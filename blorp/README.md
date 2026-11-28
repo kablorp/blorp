@@ -724,10 +724,6 @@ cannot name a private variant to build it, match it or import it. Their
 example](test/test_compile/fixtures/variants/signup.brp); without one it is
 not exhaustive, and the diagnostic names no private variant.
 
-Opaque types (`opaque type`, `into_opaque` and `from_opaque`) are gone: a
-union with a private variant hides a representation instead, and `resource
-type` became `resource union`.
-
 ### Resources and private declarations
 
 A `resource` is a value that is lent, never copied. Resources may be whole
