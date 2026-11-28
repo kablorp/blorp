@@ -1,0 +1,165 @@
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/clock:
+        CLOCK_ELAPSED_RUNTIME,
+        CLOCK_HELPERS_RUNTIME,
+        CLOCK_SLEEP_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/clock_test.c, which includes the fragments as
+-- clock_runtime.c in the order a program calling both natives
+-- emits them, and calls their C functions directly.
+private func ready(c_compiler: String, directory: String) -> Result[String, String]:
+    fragments = (
+        PROCESS_POSIX_PRELUDE
+        + MEMORY_RUNTIME
+        + STRING_RUNTIME
+        + FS_HELPERS_RUNTIME
+        + CLOCK_HELPERS_RUNTIME
+        + CLOCK_ELAPSED_RUNTIME
+        + CLOCK_SLEEP_RUNTIME
+    )
+
+    _ ?= write_file(directory + "/clock_runtime.c", fragments)
+    executable = directory + "/clock_test"
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/clock_test.c",
+            "-o",
+            executable,
+            "-lm",
+            "-lpthread"
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("clock native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("clock native build: " + built.stderr)
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr. These natives allocate nothing, so the report
+-- may count zero.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+private func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+private func clock_tests(executable: String, directory: String) -> List[(String, () -> Bool)]:
+    [
+        (
+            "elapsed starts near zero at the start and never goes back",
+            func(): reported(native_case(executable, directory, "elapsed_starts_near_zero"))
+        ),
+        (
+            "elapsed counts from the start, not from the first reading",
+            func(): reported(native_case(executable, directory, "elapsed_counts_from_the_start"))
+        ),
+        (
+            "a reading past INT64_MAX nanoseconds saturates",
+            func(): reported(native_case(executable, directory, "elapsed_saturates_at_int64_max"))
+        ),
+        (
+            "a reading just below the saturation point is exact",
+            func(): reported(
+                native_case(executable, directory, "elapsed_is_exact_below_the_saturation_point")
+            )
+        ),
+        (
+            "a sleep lasts at least its duration",
+            func(): reported(native_case(executable, directory, "sleep_lasts_its_duration"))
+        ),
+        (
+            "a sleep of more than a second, and the largest, split into seconds and nanoseconds",
+            func(): reported(native_case(executable, directory, "sleep_of_a_second_and_more"))
+        ),
+        (
+            "a sleep of zero or less returns without sleeping",
+            func(): reported(
+                native_case(executable, directory, "sleep_of_zero_or_less_returns_at_once")
+            )
+        ),
+        (
+            "a sleep a signal interrupts resumes for the time that remains",
+            func(): reported(native_case(executable, directory, "sleep_resumes_after_a_signal"))
+        ),
+        (
+            "a clock failure at the start is the errno negated at every reading",
+            func(): reported(
+                native_case(executable, directory, "clock_failure_is_the_errno_negated")
+            )
+        ),
+        (
+            "a clock failure after the origin is the errno negated",
+            func(): reported(
+                native_case(
+                    executable,
+                    directory,
+                    "clock_failure_after_the_origin_is_the_errno_negated"
+                )
+            )
+        ),
+        (
+            "a sleep failure other than EINTR is the errno negated",
+            func(): reported(
+                native_case(executable, directory, "sleep_failure_is_the_errno_negated")
+            )
+        )
+    ]
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    -- A probe that does not build is one failing test.
+    tests: List[(String, () -> Bool)] = match ready(c_compiler, directory):
+        Err(error): [("the clock probe builds", func(): reported(Err(error)))]
+        Ok(executable): clock_tests(executable, directory)
+
+    { description = "clock runtime", tests = tests }

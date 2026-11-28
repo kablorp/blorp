@@ -1448,6 +1448,47 @@ one generator and draw from it. All four are impure and infallible: the
 entropy source does not fail on a supported system, and if it ever did the
 program would stop with a message, as it does when memory runs out.
 
+#### Time and the clock
+
+The `time` module's `Duration` is a length of time, a whole number of
+nanoseconds that is never negative. `nanoseconds(count)`,
+`milliseconds(count)` and `seconds(count)` make one, saturating at `INT_MAX`
+nanoseconds (about 292 years) and giving zero for a negative count;
+`to_nanoseconds` and `to_seconds` (a Float) read one. `+` saturates, `-` stops
+at zero, and Durations compare with `==` and `<`. All of it is pure.
+
+`io/clock` reads the clock and sleeps, for pacing a loop such as a game's
+frames:
+
+```blorp
+import:
+    io/clock: elapsed, sleep_until
+    time: milliseconds
+func main() -> Int:
+    var deadline = elapsed()
+    for _ in 0..3:
+        deadline = deadline + milliseconds(10)
+        sleep_until(deadline)
+    if elapsed() >= milliseconds(30):
+        0
+    else:
+        1
+```
+
+This exits 0. `elapsed()` is the time since the program started, from the
+system's monotonic clock: setting the wall clock never moves it, and it counts
+only time the computer is awake. `sleep(duration)` blocks the thread for at
+least `duration`; a signal does not cut it short. `sleep_until(deadline)`
+returns once `elapsed()` has reached the `deadline`, a Duration on that clock,
+and at once when it already has, so a frame loop that adds its frame to the
+deadline and sleeps until it keeps its rate when one frame runs long. Both are
+impure and infallible.
+
+`io/clock` is the form before fibers: `sleep` blocks its thread. The
+[concurrency plan](CONCURRENCY_PLAN.md) puts `elapsed` and `sleep` in its
+`concurrency` module, where a sleep parks a fiber; its landing replaces
+`io/clock` and deletes it.
+
 #### Paths and the fs library
 
 A `Path` is a nonempty UTF-8 spelling with no NUL byte. `"a/b".to_path()` is the

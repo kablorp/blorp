@@ -138,6 +138,12 @@ It matches that class draw for draw, and is not cryptographic.
 `random_generator`, and `random_below` and `random_float`, which seed and draw once.
 `random_seed` stops the program through `fault` if the OS entropy source fails.
 
+`time.brp` has `Duration`, never negative and saturating: `nanoseconds`,
+`milliseconds`, `seconds`, `to_nanoseconds`, `to_seconds`, `+`, `-` and
+comparison. `io/clock.brp` has the impure `elapsed()`, a monotonic Duration
+counted from program start, `sleep(duration)` and `sleep_until(deadline)`. It is the
+pre-fiber form, which the concurrency plan replaces.
+
 `io/console/` has one module per error type, and reads and writes `Bytes`:
 
 - `output.brp`: `print` and `print_error`, and the byte writes `write`,
