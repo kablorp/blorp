@@ -266,7 +266,8 @@ done.
     - W0's core library landings: landing 1, `math`, landed as `db6f29133`,
       landing 2, `bits`, as `30d898f1a`, and landing 3, randomness, as
       `d1048b452`; time and terminal input are next;
-    - W5, Int32 and Float32;
+    - W5, Int32 and Float32, then moving the math functions into
+      `float.brp` and `int.brp` once its seed rotation lands (G1, revised);
     - Spike W, a window in plain C.
 
     The plan's "Handing this plan to an implementer" lists which landings

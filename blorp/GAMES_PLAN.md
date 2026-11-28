@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 8, 2026-11-28.
+Status: revision 9, 2026-11-28.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -10,6 +10,9 @@ Status: revision 8, 2026-11-28.
   - Its code is reference, not a deliverable.
 - **Revision 8,** at Keith's word: a structured result from C comes back as
   CBOR, which Blorp decodes, instead of a fixed byte layout (G23, G24).
+- **Revision 9,** at Keith's word: after W5's seed rotation, the math
+  functions move into `float.brp` and `int.brp`, and `math` is deleted
+  (G1).
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -218,14 +221,26 @@ label it does not know. So:
   the rounding functions, the conversions), and which come from libm and may
   differ in the last bit (G14).
 
-**G1. The math functions' home.**
-- **They cannot go in `float.brp`,** which the prelude imports and so the
-  seed reads.
-- **Moving them there after a rotation is not free:** modules do not
-  re-export, so every call site's import would change.
-- **Recommended:** a `math` module. After the next rotation, the prelude
-  selects `math: Float methods` (README, "`module: Shape methods`"), so
-  `x.sqrt()` needs no import.
+**G1. The math functions' home** (revised by Keith, 2026-11-28).
+- **For now, `math`.** The prelude imports `float`, so the seed reads
+  `float.brp`, and it rejects the new labels. A module the compiler does
+  not import is the only place they can live before a rotation.
+- **After W5's seed rotation, they move.** That seed is built from a main
+  that knows the labels, so the landing after it:
+  - moves the Float functions, `PI` and `to_int(Float)` into `float.brp`,
+    and `to_float(Int)` into `int.brp`;
+  - deletes `math`, with no shim (root `AGENTS.md`, rule 14);
+  - updates its importers: `random.brp`, `time.brp`, `test_math.brp`, the
+    math fixtures and the README.
+- **Why:** Float's functions get one home, as Int's have in `int.brp`. The
+  importers are few, so the move is cheap.
+- **No import for methods.** The prelude already selects `float: Float
+  methods` and `int: Int methods`. So in a user module, `x.sqrt()` and
+  `count.to_float()` need no import. A library module imports what it uses.
+- **That landing checks the names it adds to every user module's Float
+  methods.** Methods are told apart by receiver, so a user's `log(message:
+  String)` is unaffected. A user's own `log(value: Float)` or `round(value:
+  Float)` must get an exact message, with help that names the prelude's.
 
 **Bits (`bits`).** `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`
 and `shift_right`. Shifts are logical, a count outside 0 to 63 gives 0, and
@@ -1583,6 +1598,8 @@ by naming only the conversion that was needed first.
     `as_float32` read them.
   - W2 waits for W5's seed rotation, since W5 declares the types in
     `_base`.
+  - The rotation also lets W0's math functions move into `float.brp` and
+    `int.brp` (G1). That is its own landing, right after W5's.
 
 ## W6: library gaps
 
@@ -1932,10 +1949,14 @@ it comes back as CBOR, which Blorp decodes and C only writes (revision 8,
 G23). Bulk data stays in typed Lists, and structured arguments keep the
 fixed layout.
 
+**Keith, 2026-11-28, later:** the math functions belong in `float.brp`. G1
+is revised: they move there, and `to_float(Int)` into `int.brp`, in the
+landing after W5's seed rotation, and `math` is deleted (revision 9).
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |
-| G1 | The math functions live in a `math` module; the prelude selects their methods after the next rotation | yes |
+| G1 | The math functions live in `math` until W5's seed rotation; then they move into `float.brp` and `int.brp`, and `math` is deleted | revised (Keith, 2026-11-28) |
 | G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes |
 | G3 | `foreign func`, one declaration each, plus one module stanza for sources and flags; `= "symbol"` and `private` required | yes; spelling in the FFI plan |
 | G4 | Every List copied in both directions, with no opt-out; C returns List results in memory from `malloc`, which Blorp copies and frees | decided |
