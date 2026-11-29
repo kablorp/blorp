@@ -6,8 +6,9 @@ K6, K8, K9 and T1 to T6 (see [Decisions](#decisions)). A soundness review and
 an ergonomics review both approved it with fixes, which are folded in here.
 L1 (static string literals) and L2 (static constants) are implemented, see
 [L1](#l1-static-string-literals-measured-2026-11-27) and
-[L2](#l2-static-constants-measured-2026-11-28). L3 (computed constants) is
-landing, see [L3](#l3-computed-constants-measured-2026-11-28).
+[L2](#l2-static-constants-measured-2026-11-28). L3 (computed constants)
+landed on 2026-11-29 as b004d5e92, see
+[L3](#l3-computed-constants-measured-2026-11-28).
 
 **The direction:**
 

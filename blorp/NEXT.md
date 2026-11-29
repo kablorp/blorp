@@ -68,7 +68,7 @@ done.
   - **Overlap:** `CTFE_PLAN.md`'s L1 replaced landing 1's lazy literal site
     with static literals, and the threaded literal test now reads them.
 - **Compile-time evaluation:** [`CTFE_PLAN.md`](CTFE_PLAN.md).
-  - **Status:** planned on 2026-11-23. Constants become computed values that
+  - **Status:** in progress, L1 to L3 landed; planned on 2026-11-23. Constants become computed values that
     the compiler evaluates once, by interpreting the lowered program with
     each primitive delegated to its own compiled runtime, and emits as static
     C data. Sizes in types (principle 14) follow, as a closed size language
@@ -79,14 +79,16 @@ done.
     String at the literal base (1,530 fewer allocations in a self-compile
     built from L1's own C, peak heap -0.20%). L2, static constants: each
     reached constant is static C data, and a read borrows it (the decoder
-    witness makes 1 allocation, from 8,193).
-  - **In review:** L3, computed constants, on `claude/ctfe-l3`. An initializer
-    is any pure expression; `evaluate` runs its verified ownership IR in one
-    loop over shared slot stacks, within the limits Keith restated on
-    2026-11-28 (7,500,000 operations, 1,000,000 elements, depth 10,000).
-    It is landing, under the production ceiling Keith re-set to +2,850.
-  - **Next:** land L3. The sizes half moves to its own plan before T1 (T6);
-    a compiled form for million-element tables is a later plan.
+    witness makes 1 allocation, from 8,193). L3, computed constants, landed
+    on 2026-11-29 (b004d5e92): an initializer is any pure expression, and
+    `evaluate` runs its verified ownership IR in one loop over shared slot
+    stacks, within the limits Keith restated on 2026-11-28 (7,500,000
+    operations, 1,000,000 elements, depth 10,000). Fixed-input self-compile:
+    allocations +0.31%, instructions -0.13%.
+  - **Next:** K5's NaN-sign change to `copysign`, as its own primitive change,
+    and the seed rotation that carries L3; then L4, the consumers. The sizes
+    half moves to its own plan before T1 (T6); a compiled form for
+    million-element tables is a later plan.
 - **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).
   - **Status:** planned on 2026-11-23. Opaque types become unions with private
     variants (`union UserId: private Underlying(Int)`) in nine landings: enable
