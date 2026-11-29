@@ -95,6 +95,11 @@ enum { EVENT_CAPACITY = 1024, PATH_BYTES = 1024, LIMIT_CAPACITY = 8 };
  * case instead of hanging it. */
 enum { CALL_LIMIT = 64 };
 
+/* The bound of an alarm. A forked writer that could block arms one, so that a
+ * broken case leaves none behind, and a case that arms one fails rather than
+ * hangs. */
+enum { ALARM_SECONDS = 10 };
+
 /* One call as the runtime made it. `requested` is read's count and `result`
  * the call's return value. */
 struct event {
@@ -917,6 +922,10 @@ static int case_fifo(const char *directory) {
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
+        /* Without its copy of the write end, a parent's death is the go
+         * pipe's end of file. The alarm ends an open that no reader will
+         * ever meet. */
+        alarm(ALARM_SECONDS);
         (void)close(go_pipe[1]);
         const int writer = open(fifo, O_WRONLY);
         if (writer < 0) _exit(1);
@@ -961,7 +970,7 @@ static int case_fifo(const char *directory) {
 /* ---- streams: a FIFO waits for readiness, a cancel ends a read as its end does, and a FIFO's end is final ---- */
 
 typedef struct blorp_l_0_b bytes_t;
-enum { ALARM_SECONDS = 10, LATE_MS = 300, OPEN_MS = 100, HIGH_DESCRIPTOR = 1500 };
+enum { LATE_MS = 300, OPEN_MS = 100, HIGH_DESCRIPTOR = 1500 };
 
 /* A FIFO at `fifo`, in `directory`, with its reader opened as the natives open it and a writer in this process, so that
  * no case blocks. */

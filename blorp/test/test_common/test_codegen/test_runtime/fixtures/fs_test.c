@@ -355,10 +355,16 @@ static int case_entry_kinds(const char *directory) {
 
 /* An interval timer's ticks interrupt the reader's blocked calls. Its handler is
  * installed without SA_RESTART, so a blocked call returns EINTR. A child writer
- * waits for one byte on the go pipe before each step. */
+ * waits for one byte on the go pipe before each step.
+ *
+ * A case that fails must leave no writer behind, even when nothing kills its
+ * process group. So a writer closes its copy of the go pipe's write end, which
+ * lets it read end of file once the parent has gone, and arms an alarm, which
+ * ends it if it is blocked elsewhere. A case forks it before installing the
+ * ticks' handler, so that its alarm's SIGALRM still ends it. */
 static int go_pipe[2];
 static volatile sig_atomic_t ticks = 0;
-enum { TICK_MICROSECONDS = 20000 };
+enum { TICK_MICROSECONDS = 20000, ALARM_SECONDS = 10 };
 
 static void let_writer_go(void) {
     const char go = 1;
@@ -401,7 +407,7 @@ static void wait_for_go(void) {
     do {
         received = read(go_pipe[0], &go, 1);
     } while (received < 0 && errno == EINTR);
-    assert(received == 1);
+    if (received != 1) _exit(1);
 }
 
 static void write_all(int descriptor, const char *bytes, size_t length) {
@@ -450,6 +456,8 @@ static int case_interrupted_wait(const char *directory) {
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
+        alarm(ALARM_SECONDS);
+        (void)close(go_pipe[1]);
         wait_for_go();
         const int writer = open(fifo, O_WRONLY);
         if (writer < 0) _exit(1);
@@ -484,6 +492,10 @@ static int case_appending_writer(const char *directory) {
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
+        alarm(ALARM_SECONDS);
+        (void)close(go_pipe[1]);
+        /* The holder is the parent's alone, so that its death leaves no reader. */
+        (void)close(holder);
         for (int chunk = 0; chunk < CHUNKS; chunk++) {
             wait_for_go();
             char bytes[CHUNK_SIZE];
