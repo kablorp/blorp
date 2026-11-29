@@ -151,7 +151,10 @@ pre-fiber form, which the concurrency plan replaces.
 - `read_line.brp`: `read_line` and `ReadLineError`.
 - `read_exact.brp`: `read_exact` and `ReadExactError`.
 
-Each read returns `Result[Option[Bytes], _]`, with `None` at end of input.
+Each read returns `Result[Option[Bytes], _]`, with `None` at end of input. When
+standard input is a FIFO or pipe, its end is final: every later read returns
+`None` at once, so a second writer's bytes go unread. A file's end, or a
+terminal's ^D, is not.
 
 `output.brp`'s `print` adapts the legacy
 [`standard_library/src/io.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/io.brp). The prelude
@@ -673,7 +676,10 @@ A caller that mixes operations writes its own error union and wraps with a
   escape through results, storage, generic arguments or retained callbacks;
   owned data returned by the body remains valid after close.
 - `read_chunk(reader)` returns `Result[Option[Bytes], ReadError]`: `None` only
-  at EOF, otherwise a nonempty chunk of at most 64 KiB, possibly shorter.
+  at EOF, otherwise a nonempty chunk of at most 64 KiB, possibly shorter. A
+  FIFO's EOF is final: there the reader lets go of the FIFO, so a later writer
+  finds no reader, and every later `read_chunk` returns `None` at once. A
+  regular file's is not: bytes appended after it are read.
   Chunks have no character or line boundaries, and invalid UTF-8 is ordinary
   byte data. EINTR retries; each short nonempty read is returned immediately.
 - `with_atomic_writer(path, body, on_error)` lends a `Writer` synchronously to

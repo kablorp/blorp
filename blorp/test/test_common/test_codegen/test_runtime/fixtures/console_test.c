@@ -859,13 +859,19 @@ static int line_lock_refusal(void) {
 
 /* ---- streams that only the readiness wait watches whole ---- */
 
-/* Descriptor 0 becomes a FIFO made in `directory` and opened blocking, as a shell's `< fifo` opens it, so the open
- * returns once a writer comes. The writer is a child that writes `text` and then closes it: at once when `hold` is
- * NULL, and otherwise once the parent closes hold[1]. Returns the child. */
-static pid_t fifo_input(const char *directory, const char *text, const int *hold) {
-    char path[1024];
+/* The FIFO a case's standard input reads, in `directory`. */
+static const char *stdin_fifo(const char *directory) {
+    static char path[1024];
     const int length = snprintf(path, sizeof path, "%s/stdin-%ld.fifo", directory, (long)getpid());
     assert(length > 0 && (size_t)length < sizeof path);
+    return path;
+}
+
+/* Descriptor 0 becomes a FIFO made in `directory` and opened blocking, as a shell's `< fifo` opens it, so the open
+ * returns once a writer comes. The writer is a child that writes `text` and then closes it: at once when `hold` is
+ * NULL, and otherwise once the parent closes hold[1], passing on what the parent writes there. Returns the child. */
+static pid_t fifo_input(const char *directory, const char *text, const int *hold) {
+    const char *const path = stdin_fifo(directory);
     (void)unlink(path);
     assert(mkfifo(path, 0600) == 0);
     assert(fflush(NULL) == 0);
@@ -880,7 +886,7 @@ static pid_t fifo_input(const char *directory, const char *text, const int *hold
         if (hold != NULL) {
             close(hold[1]);
             char byte;
-            while (read(hold[0], &byte, 1) > 0) {
+            while (read(hold[0], &byte, 1) > 0 && write(output, &byte, 1) == 1) {
             }
         }
         _exit(0);
@@ -891,7 +897,6 @@ static pid_t fifo_input(const char *directory, const char *text, const int *hold
     const int input = open(path, O_RDONLY);
     assert(input >= 0 && dup2(input, STDIN_FILENO) == STDIN_FILENO);
     close(input);
-    assert(unlink(path) == 0);
     return writer;
 }
 
@@ -901,24 +906,21 @@ static void expect_child_exit(pid_t child) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-/* A FIFO whose writer writes and closes: each read sees the end once the writer has gone, which macOS's poll never
- * reports. Each FIFO's end is read once: macOS's select reports it only until a read has returned it. */
+/* A FIFO whose writer writes and closes: the reads see the end once the writer has gone, which macOS's poll never
+ * reports. Both reads refill through one wait, so the end read_line sees is read_exact's too. */
 static int fifo_stdin_end(const char *directory) {
     alarm(ALARM_SECONDS);
-    pid_t writer = fifo_input(directory, "a\nb\n", NULL);
-    expect_line_text("a\n");
+    const pid_t writer = fifo_input(directory, "a\nb\n", NULL);
+    expect_exact_text(2, "a\n");
     expect_line_text("b\n");
     expect_line_text("");
-    expect_child_exit(writer);
-    writer = fifo_input(directory, "a\nb\n", NULL);
-    expect_exact_text(2, "a\n");
-    expect_exact_text(2, "b\n");
     expect_exact_text(2, "");
     expect_child_exit(writer);
     return 0;
 }
 
-/* A FIFO whose writer holds it open and writes nothing: a cancel ends both reads with the end of input. */
+/* A FIFO whose writer holds it open and writes nothing: a cancel ends both reads with the end of input, but is no
+ * end, so what the writer then sends is read. */
 static int fifo_stdin_cancel(const char *directory) {
     alarm(ALARM_SECONDS);
     int hold[2];
@@ -927,8 +929,28 @@ static int fifo_stdin_cancel(const char *directory) {
     const int cancel = readable_cancel();
     expect_line_cancellable(cancel, "");
     (void)exact_until_cancelled((void *)(intptr_t)cancel);
+    send_text(hold[1], "late\n");
+    expect_line_text("late\n");
     close(hold[1]);
     expect_child_exit(writer);
+    return 0;
+}
+
+/* A FIFO's end is final: once a read has returned it, every later read returns the end at once, and a second writer's
+ * bytes go unread. Main's runtime waits on macOS, where select reports the end only once, and reads "b\n" on Linux. */
+static int fifo_end_is_final(const char *directory) {
+    alarm(ALARM_SECONDS);
+    const pid_t writer = fifo_input(directory, "a\n", NULL);
+    expect_line_text("a\n");
+    expect_line_text("");
+    expect_child_exit(writer);
+    expect_line_text("");
+    expect_exact_text(2, "");
+    const int second = open(stdin_fifo(directory), O_WRONLY | O_NONBLOCK);
+    assert(second >= 0);
+    send_text(second, "b\n");
+    close(second);
+    expect_line_text("");
     return 0;
 }
 
@@ -1223,6 +1245,8 @@ int main(int argc, char **argv) {
         failed = fifo_stdin_end(argv[2]);
     } else if (strcmp(name, "fifo_stdin_cancel") == 0) {
         failed = fifo_stdin_cancel(argv[2]);
+    } else if (strcmp(name, "fifo_end_is_final") == 0) {
+        failed = fifo_end_is_final(argv[2]);
     } else if (strcmp(name, "cancel_beats_ready_input") == 0) {
         failed = cancel_beats_ready_input();
     } else if (strcmp(name, "devtty_cancel") == 0) {

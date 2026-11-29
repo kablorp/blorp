@@ -116,6 +116,7 @@ CONSOLE_INPUT_RUNTIME: String =
         |#include <pthread.h>
         |#include <stdlib.h>
         |#include <string.h>
+        |#include <sys/stat.h>
         |#include <unistd.h>
         |/* A read holds the line lock from start to end, so two reads never interleave. `pending` holds bytes read from
         |   descriptor 0 that no read has taken: the rest of a chunk after a line, or a cancelled read's partial input.
@@ -127,7 +128,8 @@ CONSOLE_INPUT_RUNTIME: String =
         |    pthread_mutex_t line;
         |    uint8_t *pending;
         |    size_t start,length,capacity;
-        |} blorp_console_input={PTHREAD_MUTEX_INITIALIZER,NULL,0,0,0};
+        |    int fifo_ended; /* a read(2) returned the end of a FIFO or pipe on descriptor 0: every later read gets the end */
+        |} blorp_console_input={PTHREAD_MUTEX_INITIALIZER,NULL,0,0,0,0};
         |static void blorp_console_broken(const char *rule){
         |fprintf(stderr,"error: console invariant broken: %s\n",rule);
         |abort();
@@ -170,7 +172,7 @@ CONSOLE_INPUT_RUNTIME: String =
         |}
         |enum blorp_console_refill_result {
         |    BLORP_CONSOLE_REFILLED,   /* `pending` holds what one read(2) gave */
-        |    BLORP_CONSOLE_ENDED,      /* the end of input, which is not sticky: a terminal's ^D, then more input, is read */
+        |    BLORP_CONSOLE_ENDED,      /* the end of input: final for a FIFO, but a terminal's ^D, then more input, is read */
         |    BLORP_CONSOLE_CANCELLED,
         |    BLORP_CONSOLE_FAILED      /* the error's code is in *error */
         |};
@@ -180,8 +182,12 @@ CONSOLE_INPUT_RUNTIME: String =
         |   leaves the open file description the parent shares untouched.
         |   A signal retries. So does EAGAIN, from a description the parent made O_NONBLOCK, but only when the wait said the
         |   descriptor was ready, so another reader drained it after the wait. When the wait could not watch the
-        |   descriptor, a retry could spin, so EAGAIN is reported, as stdio's read reported it. */
+        |   descriptor, a retry could spin, so EAGAIN is reported, as stdio's read reported it.
+        |   A FIFO's end is final (Keith, 2026-11-28: "end is final"): once a read(2) returns it, every refill gives the end
+        |   at once, where macOS's select would wait for a second writer. `pending` is empty then, since a refill runs only
+        |   into an empty one. A file's end or a terminal's is not final, and a cancel is no end. */
         |static enum blorp_console_refill_result blorp_console_refill(int cancel,int64_t *error){
+        |if(blorp_console_input.fifo_ended)return BLORP_CONSOLE_ENDED;
         |for(;;){
         |const enum blorp_readiness readiness=blorp_wait_readable(STDIN_FILENO,cancel);
         |if(readiness==BLORP_READINESS_CANCELLED)return BLORP_CONSOLE_CANCELLED;
@@ -192,7 +198,11 @@ CONSOLE_INPUT_RUNTIME: String =
         |blorp_console_input.length=(size_t)received;
         |return BLORP_CONSOLE_REFILLED;
         |}
-        |if(received==0)return BLORP_CONSOLE_ENDED;
+        |if(received==0){
+        |struct stat status;
+        |blorp_console_input.fifo_ended=fstat(STDIN_FILENO,&status)==0&&S_ISFIFO(status.st_mode);
+        |return BLORP_CONSOLE_ENDED;
+        |}
         |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
         |if(errno!=EINTR&&!drained){
         |*error=blorp_console_error(errno);

@@ -145,14 +145,23 @@ FS_HELPERS_RUNTIME: String =
         |if(capacity>=maximum){return 0;}
         |return capacity>maximum/2?maximum:capacity*2;
         |}
-        |/* IsADirectory for an open directory, which no read can take, and otherwise 0, or
-        | * the fstat's failure code. */
-        |int64_t blorp_fs_refuse_directory(int descriptor){
-        |struct stat status;
+        |/* What a read's descriptor names, from the fstat that refuses a directory, and where its end stands. */
+        |enum blorp_fs_source {
+        |    BLORP_FS_SOURCE_FILE,    /* a regular file or block device: bounded, and read(2) never waits */
+        |    BLORP_FS_SOURCE_FIFO,    /* a FIFO or pipe: each read(2) waits for readiness, and its end is final */
+        |    BLORP_FS_SOURCE_STREAM,  /* a terminal, other character device or socket: each read(2) waits */
+        |    BLORP_FS_SOURCE_ENDED    /* a FIFO whose end a read has returned: every read returns the end at once */
+        |};
+        |/* The source of an open descriptor, and its status: 0, or IsADirectory for a directory, which no read can take,
+        | * or the fstat's failure code. */
+        |int64_t blorp_fs_descriptor_source(int descriptor,struct stat *status,enum blorp_fs_source *source){
         |int examined;
-        |BLORP_FS_RETRY(examined,fstat(descriptor,&status));
+        |BLORP_FS_RETRY(examined,fstat(descriptor,status));
         |if(examined<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
-        |return S_ISDIR(status.st_mode)?BLORP_FS_IS_A_DIRECTORY:0;
+        |if(S_ISDIR(status->st_mode)){return BLORP_FS_IS_A_DIRECTORY;}
+        |const int file=S_ISREG(status->st_mode)||S_ISBLK(status->st_mode);
+        |*source=file?BLORP_FS_SOURCE_FILE:S_ISFIFO(status->st_mode)?BLORP_FS_SOURCE_FIFO:BLORP_FS_SOURCE_STREAM;
+        |return 0;
         |}
         |/* A descriptor arrives as an Int. One outside int's range names no open file, so
         | * it is refused as EBADF without a system call, and the cast never truncates.
@@ -163,18 +172,61 @@ FS_HELPERS_RUNTIME: String =
         |
 
 
+-- A read's open and one read of its descriptor (CONCURRENCY_PLAN.md, "Landing
+-- 4e-2 results"). A read opens without waiting, and the fstat that refuses a
+-- directory (blorp_fs_descriptor_source) also tells a file from a stream, which
+-- waits for readiness beside a cancel before each read(2). Every fs read
+-- selects it, and not every one calls each function, so they have external
+-- linkage. It comes after READINESS_RUNTIME, whose wait it makes.
+FS_STREAM_RUNTIME: String =
+    raw
+        |/* Opens `path` and classifies it: 0, or the failure code with nothing open. O_NONBLOCK, so a FIFO's open never
+        | * waits for a writer, which its reads wait for instead. It stays on: a file's reads ignore it, and a stream's EAGAIN
+        | * after another reader drained it waits again. macOS's /dev/stdin is a dup that does not take it, so the parent's
+        | * description is never touched. On Linux an open under a conflicting lease fails with EWOULDBLOCK, as OtherOs,
+        | * where a blocking open waited for the lease's break. */
+        |int64_t blorp_fs_open_reading(const struct blorp_string *path,int *descriptor,enum blorp_fs_source *source){
+        |if(blorp_fs_has_nul(path)){return BLORP_FS_PATH_CONTAINS_NUL;}
+        |BLORP_FS_RETRY(*descriptor,open(path->bytes,O_RDONLY|O_NONBLOCK|O_CLOEXEC));
+        |if(*descriptor<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
+        |struct stat status;
+        |const int64_t refused=blorp_fs_descriptor_source(*descriptor,&status,source);
+        |if(refused!=0){(void)close(*descriptor);}
+        |return refused;
+        |}
+        |/* One read(2) of at most `request` bytes, as `*source` says: a file reads at once; a FIFO or other stream first waits
+        | * for readiness beside `cancel`, since a read before any writer would return 0, a false end; an ended FIFO returns
+        | * the end with no system call. Returns the count, 0 at the end, or -1 with errno set. A readable `cancel` ends the
+        | * read as the end does, but only a FIFO's own end makes `*source` ENDED. A signal retries, and so does EAGAIN after a
+        | * ready wait, from another reader that drained the stream, as the console's refill does; otherwise it is reported. */
+        |ssize_t blorp_fs_read_stream(int descriptor,enum blorp_fs_source *source,void *into,size_t request,int cancel){
+        |if(*source==BLORP_FS_SOURCE_ENDED){return 0;}
+        |if(request>BLORP_FS_REQUEST_MAXIMUM){request=BLORP_FS_REQUEST_MAXIMUM;}
+        |for(;;){
+        |const enum blorp_readiness readiness=*source==BLORP_FS_SOURCE_FILE?BLORP_READINESS_UNKNOWN:blorp_wait_readable(descriptor,cancel);
+        |if(readiness==BLORP_READINESS_CANCELLED){return 0;}
+        |const ssize_t received=read(descriptor,into,request);
+        |/* `request` is never 0, which every caller ensures, so a 0 is the end. */
+        |if(received==0&&*source==BLORP_FS_SOURCE_FIFO){*source=BLORP_FS_SOURCE_ENDED;}
+        |if(received>=0){return received;}
+        |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
+        |if(errno!=EINTR&&!drained){return -1;}
+        |}
+        |}
+        |
+
+
 -- Reads to end of file, so a file that changes size is read as it is, and a
 -- FIFO or device is read as far as its writer goes. read_text and read_bytes
--- share it.
+-- share it. Their reads reach the end once and then close, so a FIFO's end
+-- needs nothing more.
 FS_READ_RUNTIME: String =
     raw
         |enum {BLORP_FS_READ_INITIAL_CAPACITY=4096};
-        |/* Reads the open descriptor to end of file into a fresh buffer. Returns 0, or the
-        | * failure code with nothing allocated. A file of exactly the largest String's
-        | * length is also refused: no allocation could hold it. The caller closes. */
-        |static int64_t blorp_fs_read_descriptor(int descriptor,char **contents,size_t *length){
-        |const int64_t refused=blorp_fs_refuse_directory(descriptor);
-        |if(refused!=0){return refused;}
+        |/* Reads the open descriptor to end of file, or until `cancel` is readable, into a fresh buffer. Returns 0, or the
+        | * failure code with nothing allocated. A file of exactly the largest String's length is also refused: no
+        | * allocation could hold it. The caller closes. */
+        |static int64_t blorp_fs_read_descriptor(int descriptor,enum blorp_fs_source source,int cancel,char **contents,size_t *length){
         |size_t capacity=BLORP_FS_READ_INITIAL_CAPACITY,used=0;
         |char *buffer=blorp_memory_allocate(capacity);
         |if(buffer==NULL){abort();}
@@ -187,10 +239,7 @@ FS_READ_RUNTIME: String =
         |buffer=grown;
         |capacity=grown_capacity;
         |}
-        |size_t request=capacity-used;
-        |if(request>BLORP_FS_REQUEST_MAXIMUM){request=BLORP_FS_REQUEST_MAXIMUM;}
-        |ssize_t received;
-        |BLORP_FS_RETRY(received,read(descriptor,buffer+used,request));
+        |const ssize_t received=blorp_fs_read_stream(descriptor,&source,buffer+used,capacity-used,cancel);
         |if(received<0){
         |const int64_t failure=blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);
         |blorp_memory_release(buffer);
@@ -204,13 +253,13 @@ FS_READ_RUNTIME: String =
         |return 0;
         |}
         |/* The bytes of the file at `path` in a fresh buffer: 0, or the failure code with
-        | * nothing allocated. */
+        | * nothing allocated. Its two phases, the open and the read, are a blocking job's. */
         |static int64_t blorp_fs_read_path(const struct blorp_string *path,char **contents,size_t *length){
-        |if(blorp_fs_has_nul(path)){return BLORP_FS_PATH_CONTAINS_NUL;}
         |int descriptor;
-        |BLORP_FS_RETRY(descriptor,open(path->bytes,O_RDONLY|O_CLOEXEC));
-        |if(descriptor<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
-        |const int64_t failure=blorp_fs_read_descriptor(descriptor,contents,length);
+        |enum blorp_fs_source source;
+        |int64_t failure=blorp_fs_open_reading(path,&descriptor,&source);
+        |if(failure!=0){return failure;}
+        |failure=blorp_fs_read_descriptor(descriptor,source,-1,contents,length);
         |(void)close(descriptor);
         |return failure;
         |}
@@ -250,24 +299,35 @@ pure func fs_read_bytes_runtime(byte_list_type: String) -> String:
 
 
 -- One bounded read straight into the concrete byte List. A short read is a
--- complete chunk; an empty List is returned only when read reports EOF.
+-- complete chunk; an empty List is returned only at the end, which a cancel
+-- also gives. Its phases, classifying and reading, are a blocking job's.
 pure func fs_read_chunk_runtime(byte_list_type: String) -> String:
-    "enum {BLORP_FS_READ_CHUNK_MAXIMUM=1<<16};\nuint8_t blorp_fs_read_chunk(int64_t descriptor,${byte_list_type} *bytes,int64_t *error){\n"
-        .concat(
-            "if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_other_os_code(EBADF);return BLORP_FS_FAILED;}\n"
-        )
-        .concat(list_root_allocation(byte_list_type, "result", "BLORP_FS_READ_CHUNK_MAXIMUM"))
-        .concat(
-            "\nssize_t received;\nBLORP_FS_RETRY(received,read((int)descriptor,result->values,BLORP_FS_READ_CHUNK_MAXIMUM));\n"
-        )
-        .concat(
-            "if(received<0){const int64_t failure=blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);blorp_memory_release(result);*error=failure;return BLORP_FS_FAILED;}\n"
-        )
-        .concat("if(received==0){blorp_memory_release(result);\n")
-        .concat(list_root_allocation(byte_list_type, "empty", "0"))
-        .concat(
-            "\n*bytes=empty;return BLORP_FS_SUCCEEDED;}\nresult->length=(int64_t)received;*bytes=result;return BLORP_FS_SUCCEEDED;\n}\n"
-        )
+    |enum {BLORP_FS_READ_CHUNK_MAXIMUM=1<<16};
+    |static uint8_t blorp_fs_read_chunk_reading(int descriptor,enum blorp_fs_source source,int cancel,${byte_list_type} *bytes,int64_t *error){
+    |${list_root_allocation(byte_list_type, "result", "BLORP_FS_READ_CHUNK_MAXIMUM")}
+    |const enum blorp_fs_source classified=source;
+    |const ssize_t received=blorp_fs_read_stream(descriptor,&source,result->values,BLORP_FS_READ_CHUNK_MAXIMUM,cancel);
+    |int number=received<0?errno:0;
+    |if(classified==BLORP_FS_SOURCE_FIFO&&source==BLORP_FS_SOURCE_ENDED){number=blorp_fs_end_fifo(descriptor);}
+    |if(number!=0){blorp_memory_release(result);*error=blorp_fs_errno_code_within(number,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}
+    |if(received==0){
+    |blorp_memory_release(result);
+    |${list_root_allocation(byte_list_type, "empty", "0")}
+    |*bytes=empty;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |result->length=(int64_t)received;
+    |*bytes=result;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |uint8_t blorp_fs_read_chunk(int64_t descriptor,${byte_list_type} *bytes,int64_t *error){
+    |if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_other_os_code(EBADF);return BLORP_FS_FAILED;}
+    |enum blorp_fs_source source;
+    |const int64_t failure=blorp_fs_reader_source((int)descriptor,&source);
+    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+    |return blorp_fs_read_chunk_reading((int)descriptor,source,-1,bytes,error);
+    |}
+    |
 
 
 -- Replaces the file atomically: the text goes into a new file beside the
@@ -1120,18 +1180,97 @@ FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME: String =
 -- Opens a file for reading as read_text does, and gives the caller its
 -- descriptor, which only fs.close closes. A directory opens on POSIX but no
 -- read can take it, so it is refused and closed here. Nothing here is about
--- lines, so a later reader of bytes can open with it too.
+-- lines, so a later reader of bytes can open with it too. Each read learns the
+-- descriptor's source again, since the natives keep no state (D37).
 FS_OPEN_READ_RUNTIME: String =
     raw
         |uint8_t blorp_fs_open_read(const struct blorp_string *path,int64_t *descriptor,int64_t *error){
-        |if(blorp_fs_has_nul(path)){*error=BLORP_FS_PATH_CONTAINS_NUL;return BLORP_FS_FAILED;}
         |int opened;
-        |BLORP_FS_RETRY(opened,open(path->bytes,O_RDONLY|O_CLOEXEC));
-        |if(opened<0){*error=blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}
-        |const int64_t refused=blorp_fs_refuse_directory(opened);
-        |if(refused!=0){(void)close(opened);*error=refused;return BLORP_FS_FAILED;}
+        |enum blorp_fs_source source;
+        |const int64_t failure=blorp_fs_open_reading(path,&opened,&source);
+        |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
         |*descriptor=opened;
         |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- A FIFO's end, made final for the readers next_lines and read_chunk (Keith,
+-- 2026-11-28: "end is final"). Once a reader's read returns a FIFO's end, the
+-- ended pipe takes the FIFO's place on the reader's descriptor: the reader
+-- lets go of the FIFO, as a close would, so a second writer finds no reader,
+-- and every later read returns the end at once, where macOS's select would
+-- wait. The kernel holds that state, as it holds the offset, so the natives
+-- still keep none (D37). Both readers call every function here, so they are
+-- static. It comes after PROCESS_HELPERS_RUNTIME, whose fork lock and private
+-- pipes it uses, and FS_STREAM_RUNTIME.
+FS_READER_END_RUNTIME: String =
+    raw
+        |#include <pthread.h>
+        |#include <stdatomic.h>
+        |/* The ended pipe: one whose writer is closed, so a read of it returns 0 at once and every wait reports it ready.
+        | * Made at a FIFO's first end, private and close-on-exec, and kept until exit. `descriptor`, its read end, is -1
+        | * until it is made, and its identity is set before it is published. A failure to make it, as at the descriptor
+        | * limit, fails only that read, as OtherOs, and keeps nothing: the next FIFO's end tries again. */
+        |static pthread_mutex_t blorp_fs_ended_lock=PTHREAD_MUTEX_INITIALIZER;
+        |static struct {
+        |    atomic_int descriptor;
+        |    dev_t device;
+        |    ino_t inode;
+        |} blorp_fs_ended={-1,0,0};
+        |/* The ended pipe's read end, made now if it is absent, or -1 with the errno in *failure. */
+        |static int blorp_fs_ended_pipe(int *failure){
+        |int made=atomic_load_explicit(&blorp_fs_ended.descriptor,memory_order_acquire);
+        |if(made>=0){return made;}
+        |if(pthread_mutex_lock(&blorp_fs_ended_lock)!=0){abort();}
+        |made=atomic_load_explicit(&blorp_fs_ended.descriptor,memory_order_relaxed);
+        |if(made<0){
+        |int ends[2]={-1,-1};
+        |int number=blorp_process_pipe(ends);
+        |struct stat status;
+        |if(number==0&&fstat(ends[0],&status)!=0){number=errno;}
+        |const int closed=blorp_process_close(&ends[1]);
+        |if(number==0){number=closed;}
+        |if(number!=0){(void)blorp_process_close(&ends[0]);*failure=number;}
+        |else{
+        |blorp_fs_ended.device=status.st_dev;
+        |blorp_fs_ended.inode=status.st_ino;
+        |made=ends[0];
+        |atomic_store_explicit(&blorp_fs_ended.descriptor,made,memory_order_release);
+        |}
+        |}
+        |(void)pthread_mutex_unlock(&blorp_fs_ended_lock);
+        |return made;
+        |}
+        |/* A reader's source: as blorp_fs_descriptor_source says, or ENDED for the ended pipe, which a FIFO's reader holds
+        | * after its end. A FIFO is told from it by st_dev and st_ino, which POSIX makes unique to an open file while it
+        | * lives, and the pipe lives until exit; Linux numbers pipes with a 32-bit counter that wraps, so a collision there
+        | * is possible but remote. */
+        |static int64_t blorp_fs_reader_source(int descriptor,enum blorp_fs_source *source){
+        |struct stat status;
+        |const int64_t failure=blorp_fs_descriptor_source(descriptor,&status,source);
+        |if(failure==0&&*source==BLORP_FS_SOURCE_FIFO&&atomic_load_explicit(&blorp_fs_ended.descriptor,memory_order_acquire)>=0
+        |&&status.st_dev==blorp_fs_ended.device&&status.st_ino==blorp_fs_ended.inode){*source=BLORP_FS_SOURCE_ENDED;}
+        |return failure;
+        |}
+        |/* At a reader's FIFO's end, the ended pipe takes its place on `descriptor`: 0, or the errno, which fails the read.
+        | * dup2 clears FD_CLOEXEC on its target, so the swap and the flag are made under the fork lock's read side, and no
+        | * child can inherit the descriptor between them. That is one path on both platforms, where Linux's dup3 would need
+        | * a second for macOS. */
+        |static int blorp_fs_end_fifo(int descriptor){
+        |int number=0;
+        |const int ended=blorp_fs_ended_pipe(&number);
+        |if(ended<0){return number;}
+        |blorp_process_fork_lock_read();
+        |int swapped;
+        |BLORP_FS_RETRY(swapped,dup2(ended,descriptor));
+        |number=swapped<0?errno:0;
+        |/* F_SETFD fails only for a descriptor that is not open, and dup2 has just made this one. A failure would let a
+        | * child inherit the read end of a pipe whose writer is gone; closing it instead would free the Reader's number
+        | * for another open to take, so the program stops, as a failed fork lock does. */
+        |if(swapped>=0&&fcntl(descriptor,F_SETFD,FD_CLOEXEC)!=0){abort();}
+        |blorp_process_fork_lock_release();
+        |return number;
         |}
         |
 
@@ -1163,16 +1302,13 @@ private FS_NEXT_LINES_SUPPORT: String =
         |}
         |return 0;
         |}
-        |/* Reads until a read brings an LF or the file ends. Only the new bytes are searched,
-        | * so a long line is scanned once. */
-        |static int64_t blorp_fs_read_line_blocks(int descriptor,struct blorp_fs_line_buffer *buffer){
+        |/* Reads until a read brings an LF or the file ends, as a cancel does. Only the new
+        | * bytes are searched, so a long line is scanned once. */
+        |static int64_t blorp_fs_read_line_blocks(int descriptor,enum blorp_fs_source *source,int cancel,struct blorp_fs_line_buffer *buffer){
         |for(;;){
         |const int64_t room=blorp_fs_line_room(buffer,1);
         |if(room!=0){return room;}
-        |size_t request=buffer->capacity-buffer->used;
-        |if(request>BLORP_FS_REQUEST_MAXIMUM){request=BLORP_FS_REQUEST_MAXIMUM;}
-        |ssize_t received;
-        |BLORP_FS_RETRY(received,read(descriptor,buffer->bytes+buffer->used,request));
+        |const ssize_t received=blorp_fs_read_stream(descriptor,source,buffer->bytes+buffer->used,buffer->capacity-buffer->used,cancel);
         |if(received<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
         |if(received==0){buffer->ended=1;return 0;}
         |const int newline=memchr(buffer->bytes+buffer->used,'\n',(size_t)received)!=NULL;
@@ -1196,14 +1332,13 @@ private FS_NEXT_LINES_SUPPORT: String =
         | * at most three, so that line is a whole String. A FIFO may hold them back, which
         | * delays the batch's complete lines until the character finishes. An LF is no
         | * continuation byte, so the search never passes the last LF. End of file first, or
-        | * a byte that cannot continue the character, is InvalidUtf8. */
-        |static int64_t blorp_fs_complete_character(int descriptor,struct blorp_fs_line_buffer *buffer){
+        | * a byte that cannot continue the character, is InvalidUtf8, and so is a cancel. */
+        |static int64_t blorp_fs_complete_character(int descriptor,enum blorp_fs_source *source,int cancel,struct blorp_fs_line_buffer *buffer){
         |size_t missing=blorp_fs_utf8_missing(buffer->bytes,buffer->used);
         |const int64_t room=blorp_fs_line_room(buffer,missing);
         |if(room!=0){return room;}
         |while(missing>0){
-        |ssize_t received;
-        |BLORP_FS_RETRY(received,read(descriptor,buffer->bytes+buffer->used,missing));
+        |const ssize_t received=blorp_fs_read_stream(descriptor,source,buffer->bytes+buffer->used,missing,cancel);
         |if(received<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
         |if(received==0){return BLORP_FS_INVALID_UTF8;}
         |for(size_t index=0;index<(size_t)received;index++){
@@ -1243,7 +1378,7 @@ private FS_NEXT_LINES_SUPPORT: String =
         |/* Fills a fresh buffer, from `carried` on, and counts its elements. On success the
         | * caller releases `buffer->bytes`; on a failure it is released here and the code
         | * returned. */
-        |static int64_t blorp_fs_read_lines(int descriptor,const struct blorp_string *carried,struct blorp_fs_line_buffer *buffer,size_t *count){
+        |static int64_t blorp_fs_read_lines(int descriptor,enum blorp_fs_source *source,int cancel,const struct blorp_string *carried,struct blorp_fs_line_buffer *buffer,size_t *count){
         |const size_t carried_length=(size_t)carried->length;
         |const size_t maximum=blorp_string_maximum_capacity();
         |buffer->capacity=carried_length>maximum-BLORP_FS_LINE_BLOCK?maximum:carried_length+BLORP_FS_LINE_BLOCK;
@@ -1252,8 +1387,8 @@ private FS_NEXT_LINES_SUPPORT: String =
         |memcpy(buffer->bytes,carried->bytes,carried_length);
         |buffer->used=carried_length;
         |buffer->ended=0;
-        |int64_t failure=blorp_fs_read_line_blocks(descriptor,buffer);
-        |if(failure==0&&!buffer->ended){failure=blorp_fs_complete_character(descriptor,buffer);}
+        |int64_t failure=blorp_fs_read_line_blocks(descriptor,source,cancel,buffer);
+        |if(failure==0&&!buffer->ended){failure=blorp_fs_complete_character(descriptor,source,cancel,buffer);}
         |if(failure==0){failure=blorp_fs_check_lines(buffer,count);}
         |if(failure!=0){blorp_memory_release(buffer->bytes);}
         |return failure;
@@ -1269,7 +1404,10 @@ private FS_NEXT_LINES_SUPPORT: String =
         | * LF, and one CR just before the LF is removed, even when the CR came in
         | * `carried`. Every element is checked as UTF-8 (InvalidUtf8). Reads are
         | * BLORP_FS_LINE_BLOCK bytes, growing only while a line is longer than that, so
-        | * memory follows the block and the longest line, never the file. */
+        | * memory follows the block and the longest line, never the file. A readable
+        | * `cancel` ends the call as the end of the file does. A FIFO's end, once read, is
+        | * final, even when the call fails after it. Its phases, classifying and reading,
+        | * are a blocking job's. */
         |
 
 
@@ -1280,14 +1418,19 @@ private FS_NEXT_LINES_SUPPORT: String =
 pure func fs_next_lines_runtime(string_list_type: String) -> String:
     FS_NEXT_LINES_SUPPORT
         .concat(
-            "uint8_t blorp_fs_next_lines(int64_t descriptor,const struct blorp_string *carried,${string_list_type} *lines,int64_t *error){\n"
+            "static uint8_t blorp_fs_next_lines_reading(int descriptor,enum blorp_fs_source source,int cancel,const struct blorp_string *carried,${string_list_type} *lines,int64_t *error){\n"
         )
         .concat(
-            "if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_errno_code_within(EBADF,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}\n"
+            "struct blorp_fs_line_buffer buffer;\nsize_t count=0;\nconst enum blorp_fs_source classified=source;\n"
         )
-        .concat("struct blorp_fs_line_buffer buffer;\nsize_t count=0;\n")
         .concat(
-            "const int64_t failure=blorp_fs_read_lines((int)descriptor,carried,&buffer,&count);\n"
+            "int64_t failure=blorp_fs_read_lines(descriptor,&source,cancel,carried,&buffer,&count);\n"
+        )
+        .concat(
+            "int number=0;\nif(classified==BLORP_FS_SOURCE_FIFO&&source==BLORP_FS_SOURCE_ENDED){number=blorp_fs_end_fifo(descriptor);}\n"
+        )
+        .concat(
+            "if(failure==0&&number!=0){blorp_memory_release(buffer.bytes);failure=blorp_fs_errno_code_within(number,BLORP_FS_READ_KINDS);}\n"
         )
         .concat("if(failure!=0){*error=failure;return BLORP_FS_FAILED;}\n")
         .concat(list_root_allocation(string_list_type, "result", "count"))
@@ -1302,6 +1445,18 @@ pure func fs_next_lines_runtime(string_list_type: String) -> String:
         )
         .concat(
             "blorp_memory_release(buffer.bytes);\n*lines=result;\nreturn BLORP_FS_SUCCEEDED;\n}\n"
+        )
+        .concat(
+            "uint8_t blorp_fs_next_lines(int64_t descriptor,const struct blorp_string *carried,${string_list_type} *lines,int64_t *error){\n"
+        )
+        .concat(
+            "if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_errno_code_within(EBADF,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}\n"
+        )
+        .concat(
+            "enum blorp_fs_source source;\nconst int64_t failure=blorp_fs_reader_source((int)descriptor,&source);\nif(failure!=0){*error=failure;return BLORP_FS_FAILED;}\n"
+        )
+        .concat(
+            "return blorp_fs_next_lines_reading((int)descriptor,source,-1,carried,lines,error);\n}\n"
         )
 
 

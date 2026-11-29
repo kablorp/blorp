@@ -30,11 +30,15 @@ BLOCKING_RUNTIME: String =
         |enum {BLORP_BLOCKING_COMPLETED=0};
         |/* Whether a native can wait without bound, and whether it can be cancelled, are independent facts
         |   (CONCURRENCY_PLAN.md, "Cancelling natives"). A bounded native that can be cancelled has no use, so there are three
-        |   kinds. */
+        |   kinds, and a fourth for a read that learns which of two it is. */
         |enum blorp_job_kind {
         |    BLORP_JOB_BOUNDED,     /* a regular file: counted against the cap, may queue, runs to its end */
         |    BLORP_JOB_UNBOUNDED,   /* may block without bound, as a write to a full pipe: never queues; runs to its end */
-        |    BLORP_JOB_CANCELLABLE  /* a pipe, console or non-regular-file read, or a child's wait: never queues; a cancel reaches it */
+        |    BLORP_JOB_CANCELLABLE, /* a pipe, console or non-regular-file read, or a child's wait: never queues; a cancel reaches it */
+        |    /* a read whose descriptor only fstat can classify: counted against the cap until blorp_blocking_uncap finds it a
+        |       stream and makes it cancellable. A cancel reaches it from the start, so one that comes while it counts waits on
+        |       the descriptor. A file's read never uncaps, runs to its end, and its helper drains a cancel's byte. */
+        |    BLORP_JOB_FILE_READ
         |};
         |/* Where a job is, under the pool's lock. */
         |enum blorp_job_state {
@@ -53,7 +57,7 @@ BLOCKING_RUNTIME: String =
         |       (CONCURRENCY_PLAN.md, "Cancelling natives") once it is readable. It never reads it, since the pool drains it,
         |       and gets -1 when its kind cannot be cancelled. The descriptor does not block. */
         |    void (*run)(struct blorp_blocking_job *job,int cancel);
-        |    enum blorp_job_kind kind;
+        |    enum blorp_job_kind kind;          /* set before submit; only an uncap, under the lock, changes it */
         |    struct blorp_fiber *waiter;
         |    uint64_t generation;               /* the waiter's armed wait, which this job ends */
         |    /* The pool's own, under its lock. */
@@ -71,9 +75,9 @@ BLOCKING_RUNTIME: String =
         |static struct {
         |    struct blorp_kernel_lock lock;
         |    struct blorp_helper *idle;         /* helpers with no job, the latest to finish first */
-        |    struct blorp_blocking_job *queued; /* bounded jobs waiting for the cap, oldest first */
+        |    struct blorp_blocking_job *queued; /* jobs that count against the cap, waiting for it, oldest first */
         |    struct blorp_blocking_job *last_queued;
-        |    int bounded;                       /* helpers holding a bounded job: at most the cap, and the cap while any wait */
+        |    int bounded;                       /* helpers holding a job that counts against the cap: at most the cap */
         |} blorp_blocking_pool={BLORP_KERNEL_LOCK_INITIALIZER,NULL,NULL,NULL,0};
         |/* Written once by blorp_blocking_start, before any helper exists; read-only afterwards. */
         |static sigset_t blorp_blocking_mask;
@@ -108,17 +112,35 @@ BLOCKING_RUNTIME: String =
         |job->helper=helper;
         |job->state=BLORP_JOB_HANDED;
         |}
-        |/* Under the lock, when `helper` gives up a job of `kind`: a bounded job's place under the cap passes to the oldest
-        |   queued job, which `helper` is handed, and otherwise the helper is idle. Returns whether it was handed one. */
+        |/* Whether a job of `kind` holds a place under the cap. */
+        |static int blorp_blocking_counts(enum blorp_job_kind kind){
+        |return kind==BLORP_JOB_BOUNDED||kind==BLORP_JOB_FILE_READ;
+        |}
+        |/* Under the lock: an idle helper, or else a new one, which the caller starts once it has released the lock. */
+        |static struct blorp_helper *blorp_blocking_choose(int *fresh){
+        |struct blorp_helper *helper=blorp_blocking_pool.idle;
+        |*fresh=helper==NULL;
+        |if(*fresh){
+        |helper=calloc(1,sizeof *helper);
+        |if(helper==NULL)blorp_blocking_fail("calloc",ENOMEM);
+        |blorp_idle_init(&helper->idle);
+        |}else{
+        |blorp_blocking_pool.idle=helper->next_idle;
+        |}
+        |return helper;
+        |}
+        |/* Under the lock, when `helper` gives up a job of `kind`: if it is a job that counts against the cap, its place passes
+        |   to the oldest queued job, which `helper` is handed, and otherwise the helper is idle. Returns whether it was handed
+        |   one. */
         |static int blorp_blocking_vacate(struct blorp_helper *helper,enum blorp_job_kind kind){
         |struct blorp_blocking_job *const next=blorp_blocking_pool.queued;
-        |if(kind==BLORP_JOB_BOUNDED&&next!=NULL){
+        |if(blorp_blocking_counts(kind)&&next!=NULL){
         |blorp_blocking_pool.queued=next->next;
         |if(blorp_blocking_pool.queued==NULL)blorp_blocking_pool.last_queued=NULL;
         |blorp_blocking_give(helper,next);
         |return 1;
         |}
-        |if(kind==BLORP_JOB_BOUNDED)blorp_blocking_pool.bounded--;
+        |if(blorp_blocking_counts(kind))blorp_blocking_pool.bounded--;
         |helper->next_idle=blorp_blocking_pool.idle;
         |blorp_blocking_pool.idle=helper;
         |return 0;
@@ -169,7 +191,8 @@ BLOCKING_RUNTIME: String =
         |blorp_idle_wait(&helper->idle,observed);
         |continue;
         |}
-        |job->run(job,job->kind==BLORP_JOB_CANCELLABLE?helper->cancel[0]:-1);
+        |const int cancellable=job->kind==BLORP_JOB_CANCELLABLE||job->kind==BLORP_JOB_FILE_READ;
+        |job->run(job,cancellable?helper->cancel[0]:-1);
         |blorp_blocking_finish(helper,job);
         |}
         |return NULL;
@@ -214,23 +237,15 @@ BLOCKING_RUNTIME: String =
         |struct blorp_helper *helper=NULL;
         |int fresh=0;
         |blorp_kernel_lock(&blorp_blocking_pool.lock);
-        |if(job->kind==BLORP_JOB_BOUNDED&&blorp_blocking_pool.bounded==BLORP_BLOCKING_BOUNDED_CAP){
+        |if(blorp_blocking_counts(job->kind)&&blorp_blocking_pool.bounded==BLORP_BLOCKING_BOUNDED_CAP){
         |job->state=BLORP_JOB_QUEUED;
         |job->next=NULL;
         |if(blorp_blocking_pool.queued==NULL)blorp_blocking_pool.queued=job;
         |else blorp_blocking_pool.last_queued->next=job;
         |blorp_blocking_pool.last_queued=job;
         |}else{
-        |if(job->kind==BLORP_JOB_BOUNDED)blorp_blocking_pool.bounded++;
-        |helper=blorp_blocking_pool.idle;
-        |fresh=helper==NULL;
-        |if(fresh){
-        |helper=calloc(1,sizeof *helper);
-        |if(helper==NULL)blorp_blocking_fail("calloc",ENOMEM);
-        |blorp_idle_init(&helper->idle);
-        |}else{
-        |blorp_blocking_pool.idle=helper->next_idle;
-        |}
+        |if(blorp_blocking_counts(job->kind))blorp_blocking_pool.bounded++;
+        |helper=blorp_blocking_choose(&fresh);
         |blorp_blocking_give(helper,job);
         |}
         |blorp_kernel_unlock(&blorp_blocking_pool.lock);
@@ -263,7 +278,7 @@ BLOCKING_RUNTIME: String =
         |job->state=BLORP_JOB_RETIRED;
         |result=BLORP_CANCEL_WITHDRAWN;
         |if(blorp_blocking_vacate(job->helper,job->kind))notified=job->helper;
-        |}else if(job->state==BLORP_JOB_RUNNING&&job->kind==BLORP_JOB_CANCELLABLE){
+        |}else if(job->state==BLORP_JOB_RUNNING&&(job->kind==BLORP_JOB_CANCELLABLE||job->kind==BLORP_JOB_FILE_READ)){
         |/* At most once per job, and only while it runs on this helper, which drains the byte before taking another. The
         |   pipe never holds more than this one byte, so the write never blocks. */
         |ssize_t written;
@@ -275,5 +290,28 @@ BLOCKING_RUNTIME: String =
         |blorp_kernel_unlock(&blorp_blocking_pool.lock);
         |if(notified!=NULL)blorp_idle_notify(&notified->idle);
         |return result;
+        |}
+        |/* On the job's helper, from its run, once its descriptor proves to be a stream: the job leaves the cap, whose place
+        |   passes to the oldest queued job on an idle or new helper, and becomes cancellable. Only a running FILE_READ job
+        |   may, and a kind never changes back. */
+        |void blorp_blocking_uncap(struct blorp_blocking_job *job){
+        |struct blorp_helper *helper=NULL;
+        |int fresh=0;
+        |blorp_kernel_lock(&blorp_blocking_pool.lock);
+        |const int running=job->state==BLORP_JOB_RUNNING||job->state==BLORP_JOB_SIGNALLED;
+        |if(job->kind!=BLORP_JOB_FILE_READ||!running)blorp_blocking_broken("only a running file-read job may leave the cap");
+        |job->kind=BLORP_JOB_CANCELLABLE;
+        |struct blorp_blocking_job *const next=blorp_blocking_pool.queued;
+        |if(next!=NULL){
+        |blorp_blocking_pool.queued=next->next;
+        |if(blorp_blocking_pool.queued==NULL)blorp_blocking_pool.last_queued=NULL;
+        |helper=blorp_blocking_choose(&fresh);
+        |blorp_blocking_give(helper,next);
+        |}else{
+        |blorp_blocking_pool.bounded--;
+        |}
+        |blorp_kernel_unlock(&blorp_blocking_pool.lock);
+        |if(fresh)blorp_blocking_spawn(helper);
+        |else if(helper!=NULL)blorp_idle_notify(&helper->idle);
         |}
         |

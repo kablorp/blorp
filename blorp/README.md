@@ -1540,7 +1540,9 @@ operation's contract, edge cases and limits.
 For bounded binary I/O, `io/files/read` lends a `Reader` to
 `with_reader(path, body, on_error)`, and `read_chunk(reader)` returns
 `Result[Option[Bytes], ReadError]`. `None` means EOF; a nonempty `Some` holds
-at most 64 KiB and may be shorter, without character or line boundaries.
+at most 64 KiB and may be shorter, without character or line boundaries. A
+FIFO's EOF is final: there the reader lets go of the FIFO, so a later writer
+finds no reader, and every later `read_chunk` returns `None` at once.
 `io/files/write` lends a `Writer` to
 `with_atomic_writer(path, body, on_error)`; `write_all(writer, data)` writes
 every byte of a `Bytes` value before returning. The scopes are generic in the
@@ -1648,14 +1650,16 @@ returns the bytes it consumed, a line with its LF or the last bytes before end
 of input, so it is empty only at end of input and an empty line is `"\n"`;
 `read_exact(count)` takes the count and returns up to that many bytes, fewer
 only at end of input, never reserving the count, and reads nothing for a count
-of zero or less. Both reads share standard input's one buffer, flush standard
-output first so a prompt shows before the program waits, and drop bytes already
-read if the read then fails. The writes and the flush run under the SIGPIPE
-guard `process.capture` uses, so a reader that has gone is an error, not the
-end of the program. Every console operation also closes standard output at exit
-under that guard, so the final flush cannot raise SIGPIPE. `process.run` and
-`process.exit_interrupted` also flush standard output under the guard, and close
-it at exit the same way.
+of zero or less. Once a read has returned the end of a FIFO or pipe, every later
+read returns the end at once, so a second writer's bytes go unread; the end of a
+file, or a terminal's ^D, is not final. Both reads share standard input's one
+buffer, flush standard output first so a prompt shows before the program
+waits, and drop bytes already read if the read then fails. The writes and the
+flush run under the SIGPIPE guard `process.capture` uses, so a reader that has
+gone is an error, not the end of the program. Every console operation also
+closes standard output at exit under that guard, so the final flush cannot
+raise SIGPIPE. `process.run` and `process.exit_interrupted` also flush standard
+output under the guard, and close it at exit the same way.
 
 The library exposes them as bytes under `io/console/`, one module per error
 type:

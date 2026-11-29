@@ -52,10 +52,13 @@ done.
       console native and both prints; nothing submits the jobs yet;
     - landing 4e-1: a readiness wait, `poll` on Linux and `select` on
       macOS, which console reads use, so a read of a FIFO on standard input
-      sees its end on macOS and a cancel reaches a read of `/dev/tty`.
+      sees its end on macOS and a cancel reaches a read of `/dev/tty`;
+    - landing 4e-2: file reads that open without waiting and learn their
+      kind, stream reads that wait beside a cancel, a FIFO's end made final
+      in the console and the fs readers (Keith, 2026-11-28), and a pool kind
+      for a read that learns it is unbounded.
   - **Next:** the rest of landing 4, the kernel's runtime support, in slices
-    4e-2 to 4h with no seed rotation. 4e-2 gives file reads their kinds, a
-    file or a stream, and 4h, after it, gives the fs and process natives
+    4h, 4f and 4g with no seed rotation. 4h gives the fs and process natives
     their jobs.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own, and a decision on the buffered

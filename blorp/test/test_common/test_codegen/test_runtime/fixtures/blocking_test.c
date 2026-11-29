@@ -396,14 +396,140 @@ static int race(int count, int from_start) {
     return 1;
 }
 
+/* ---- file reads ------------------------------------------------------------------ */
+
+/* The cap of FILE_READ jobs, each held at `go`, and then one bounded job, held too: the file reads hold the cap, so it
+ * queues. With `uncapping`, the first then leaves the cap from its run, and the queued job takes its place and runs on
+ * another helper while the first still waits. */
+static struct probe_job reads[BLORP_BLOCKING_BOUNDED_CAP + 1];
+static atomic_int reads_held, uncapping, uncap_now;
+static void held_read(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    atomic_fetch_add(&reads_held, 1);
+    if (job == &reads[0].job && atomic_load(&uncapping)) {
+        until(&uncap_now);
+        blorp_blocking_uncap(job);
+    }
+    until(&go);
+}
+static void submit_read(struct task *task) {
+    struct probe_job *const job = &reads[task->index];
+    submit(task->fiber, job, task->index < BLORP_BLOCKING_BOUNDED_CAP ? BLORP_JOB_FILE_READ : BLORP_JOB_BOUNDED,
+           task->index < BLORP_BLOCKING_BOUNDED_CAP ? held_read : await_go);
+    atomic_fetch_add(&submitted, 1);
+    assert(await(job) == BLORP_BLOCKING_COMPLETED);
+}
+/* How many helpers hold a place under the cap, read under the pool's lock. */
+static int places_held(void) {
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    const int held = blorp_blocking_pool.bounded;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return held;
+}
+/* A job's kind and state, read under the pool's lock. */
+static int has(struct blorp_blocking_job *job, enum blorp_job_kind kind, enum blorp_job_state state) {
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    const int found = job->kind == kind && job->state == state;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return found;
+}
+static void *release_reads(void *argument) {
+    (void)argument;
+    while (atomic_load(&submitted) <= BLORP_BLOCKING_BOUNDED_CAP || atomic_load(&reads_held) < BLORP_BLOCKING_BOUNDED_CAP) sched_yield();
+    struct probe_job *const queued = &reads[BLORP_BLOCKING_BOUNDED_CAP];
+    assert(has(&queued->job, BLORP_JOB_BOUNDED, BLORP_JOB_QUEUED) && !atomic_load(&queued->ran));
+    if (atomic_load(&uncapping)) {
+        atomic_store(&uncap_now, 1);
+        until(&queued->ran);
+        assert(has(&reads[0].job, BLORP_JOB_CANCELLABLE, BLORP_JOB_RUNNING) && places_held() == BLORP_BLOCKING_BOUNDED_CAP);
+    }
+    atomic_store(&go, 1);
+    return NULL;
+}
+static int file_reads(int uncap) {
+    blorp_blocking_start();
+    atomic_store(&uncapping, uncap);
+    use_carriers(1);
+    for (int index = 0; index <= BLORP_BLOCKING_BOUNDED_CAP; index++) spawn(index, submit_read);
+    pthread_t controller;
+    pthread_create(&controller, NULL, release_reads, NULL);
+    run_carriers();
+    pthread_join(controller, NULL);
+    assert(atomic_load(&helpers_started) == BLORP_BLOCKING_BOUNDED_CAP + uncap);
+    return 0;
+}
+
+/* A FILE_READ job cancelled while it counts is signalled; once it leaves the cap, with nothing queued, its place is
+ * given back, and its wait on an empty pipe sees the cancel at once. */
+static struct probe_job counted;
+static atomic_int cancelled_while_counted;
+static void uncap_then_wait(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    atomic_store(&((struct probe_job *)job)->started, 1);
+    until(&cancelled_while_counted);
+    blorp_blocking_uncap(job);
+    assert(places_held() == 0);
+    int empty[2];
+    assert(pipe(empty) == 0);
+    struct pollfd waits[2] = {{empty[0], POLLIN, 0}, {cancel, POLLIN, 0}};
+    assert(poll(waits, 2, -1) == 1 && waits[1].revents != 0);
+    close(empty[0]);
+    close(empty[1]);
+    atomic_store(&((struct probe_job *)job)->cancelled, 1);
+}
+/* A FILE_READ job cancelled while it counts, which never leaves the cap, runs to its end, and the next job on its
+ * helper finds no cancel. */
+static void ignore_cancel(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    atomic_store(&((struct probe_job *)job)->started, 1);
+    until(&cancelled_while_counted);
+}
+static struct probe_job after_counted;
+static void cancelled_read(struct task *task) {
+    submit(task->fiber, &counted, BLORP_JOB_FILE_READ, task->index == 0 ? uncap_then_wait : ignore_cancel);
+    assert(await(&counted) == BLORP_BLOCKING_COMPLETED);
+    if (task->index == 0) {
+        assert(atomic_load(&counted.cancelled));
+    } else {
+        submit(task->fiber, &after_counted, BLORP_JOB_FILE_READ, note_run);
+        assert(await(&after_counted) == BLORP_BLOCKING_COMPLETED && !readable(after_counted.cancel));
+    }
+}
+static void *cancel_counted(void *argument) {
+    (void)argument;
+    until(&counted.started);
+    assert(blorp_blocking_cancel(&counted.job) == BLORP_CANCEL_SIGNALLED);
+    atomic_store(&cancelled_while_counted, 1);
+    return NULL;
+}
+static int cancel_counted_read(int uncaps) {
+    blorp_blocking_start();
+    use_carriers(1);
+    spawn(uncaps ? 0 : 1, cancelled_read);
+    pthread_t canceller;
+    pthread_create(&canceller, NULL, cancel_counted, NULL);
+    run_carriers();
+    pthread_join(canceller, NULL);
+    assert(atomic_load(&helpers_started) == 1);
+    return 0;
+}
+
 /* ---- refusals ------------------------------------------------------------------ */
 
 /* The main thread runs one fiber that submits `refused`, then waits for the program to stop. */
 static struct probe_job refused;
-static int drain_consumed;
+static int drain_consumed, uncap_bounded;
+static void uncap_self(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    blorp_blocking_uncap(job);
+}
 static void submit_refused(void *argument) {
     struct blorp_fiber *const self = *(struct blorp_fiber **)argument;
-    submit(self, &refused, drain_consumed ? BLORP_JOB_CANCELLABLE : BLORP_JOB_UNBOUNDED, drain_consumed ? read_cancel : await_go);
+    if (uncap_bounded) {
+        submit(self, &refused, BLORP_JOB_BOUNDED, uncap_self);
+    } else {
+        submit(self, &refused, drain_consumed ? BLORP_JOB_CANCELLABLE : BLORP_JOB_UNBOUNDED, drain_consumed ? read_cancel : await_go);
+    }
     (void)await(&refused);
 }
 int main(int argc, char **argv) {
@@ -416,6 +542,10 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "cancels") == 0) return cancels();
     if (strcmp(mode, "withdraw_race") == 0) return race(count, 0);
     if (strcmp(mode, "stale_cancel") == 0) return race(count, 1);
+    if (strcmp(mode, "file_read_counts") == 0) return file_reads(0);
+    if (strcmp(mode, "uncap_passes_place") == 0) return file_reads(1);
+    if (strcmp(mode, "cancel_before_uncap") == 0) return cancel_counted_read(1);
+    if (strcmp(mode, "file_read_ignores_cancel") == 0) return cancel_counted_read(0);
     /* The rest must stop the program with a message. */
     if (strcmp(mode, "cancel_unsubmitted") == 0) return (int)blorp_blocking_cancel(&refused.job);
     if (strcmp(mode, "thread_fails") == 0) {
@@ -424,6 +554,8 @@ int main(int argc, char **argv) {
         fail_pipe = 1;
     } else if (strcmp(mode, "drain_consumed") == 0) {
         drain_consumed = 1;
+    } else if (strcmp(mode, "uncap_bounded") == 0) {
+        uncap_bounded = 1;
     } else if (strcmp(mode, "ended_elsewhere") != 0 && strcmp(mode, "before_start") != 0) {
         return 2;
     }

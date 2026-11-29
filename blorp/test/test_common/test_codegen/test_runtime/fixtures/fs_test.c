@@ -1,6 +1,9 @@
 /* Native fs-helper unit probe, built with the unmodified production fragments.
  * Each case is one argument; a case that passes returns 0 and prints nothing. */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE /* before any header, so that select takes any descriptor */
+#endif
 #include <assert.h>
 #ifdef NDEBUG
 #error the cases keep their work inside assert, so NDEBUG would skip it
@@ -14,19 +17,34 @@
 #include <unistd.h>
 
 /* The production close is counted, so that each path can be shown to close the
- * descriptor it opened exactly once, and the production open's interrupted
- * calls are counted, so that a retry can be shown to have run. Both calls are
- * the real ones. */
+ * descriptor it opened exactly once, and the readiness wait's interrupted calls
+ * are counted, so that a retry can be shown to have run. All are the real calls. */
+#ifdef __APPLE__
+#include <sys/select.h>
+#define WAIT select
+#define WAIT_PARAMETERS int count, fd_set *readable, fd_set *writable, fd_set *failed, struct timeval *timeout
+#define WAIT_ARGUMENTS count, readable, writable, failed, timeout
+#else
+#include <poll.h>
+#define WAIT poll
+#define WAIT_PARAMETERS struct pollfd *descriptors, nfds_t count, int timeout
+#define WAIT_ARGUMENTS descriptors, count, timeout
+#endif
 static int close_calls = 0;
 static int last_closed = -1;
-static int interrupted_opens = 0;
+static int interrupted_waits = 0;
 static int counting_close(int descriptor);
-static int counting_open(const char *path, int flags, ...);
+static int counting_wait(WAIT_PARAMETERS);
 #define close counting_close
-#define open counting_open
+#ifdef __APPLE__
+#define select counting_wait
+#else
+#define poll counting_wait
+#endif
 #include "fs_runtime.c"
 #undef close
-#undef open
+#undef select
+#undef poll
 
 static int counting_close(int descriptor) {
     close_calls++;
@@ -34,21 +52,19 @@ static int counting_close(int descriptor) {
     return close(descriptor);
 }
 
-/* Runs after an interrupted call of the production open, before its retry. Only
- * the interrupted-open case sets it. */
-static void (*after_interrupted_open)(void) = NULL;
+/* Runs after an interrupted wait, before its retry. Only the interrupted-wait
+ * case sets it. */
+static void (*after_interrupted_wait)(void) = NULL;
 
-/* The read fragment never creates a file, so open takes no mode here. */
-static int counting_open(const char *path, int flags, ...) {
-    assert((flags & O_CREAT) == 0);
-    const int descriptor = open(path, flags);
-    if (descriptor < 0 && errno == EINTR) {
-        interrupted_opens++;
-        if (after_interrupted_open != NULL) after_interrupted_open();
+static int counting_wait(WAIT_PARAMETERS) {
+    const int result = WAIT(WAIT_ARGUMENTS);
+    if (result < 0 && errno == EINTR) {
+        interrupted_waits++;
+        if (after_interrupted_wait != NULL) after_interrupted_wait();
         /* The production retry reads errno. */
         errno = EINTR;
     }
-    return descriptor;
+    return result;
 }
 
 /* The number the next open would return, without disturbing the counts. */
@@ -278,7 +294,7 @@ static int case_read_error(const char *directory) {
     assert(descriptor >= 0);
     char *contents = NULL;
     size_t length = 0;
-    assert(blorp_fs_read_descriptor(descriptor, &contents, &length) == -(int64_t)EBADF);
+    assert(blorp_fs_read_descriptor(descriptor, BLORP_FS_SOURCE_FILE, -1, &contents, &length) == -(int64_t)EBADF);
     assert(contents == NULL);
     assert(close(descriptor) == 0);
     blorp_string_release(string_of("read error"));
@@ -411,12 +427,9 @@ static const char *make_fifo(const char *directory, const char *name) {
     return path;
 }
 
-/* No tick may come once the writer may open. On macOS, a signal that reaches
- * the blocked reader around the writer's open, before the reader runs again,
- * fails the reader's open with EINTR although the writer's open has succeeded.
- * The writer then writes to a FIFO with no reader and exits, and the retried
- * open waits for a writer that never comes. Ignoring SIGALRM before stopping
- * the timer also discards a tick already pending. */
+/* No tick comes once the writer may open, so the writer's text is read without
+ * one. Ignoring SIGALRM before stopping the timer also discards a tick already
+ * pending. */
 static void release_writer_after_interrupt(void) {
     struct sigaction ignore;
     memset(&ignore, 0, sizeof ignore);
@@ -427,12 +440,12 @@ static void release_writer_after_interrupt(void) {
     let_writer_go();
 }
 
-/* open blocks until a writer exists. Ticks come until one interrupts the
- * reader's open, which the counting open sees and which must be retried, not
- * failed. Only then does the writer open, so the retried open is the one that
- * returns. */
-static int case_interrupted_open(const char *directory) {
-    const char *fifo = make_fifo(directory, "interrupted_open.fifo");
+/* A FIFO's read opens at once and waits for a writer. Ticks come until one
+ * interrupts the reader's wait, which the counting wait sees and which must be
+ * retried, not failed. Only then does the writer open, so the retried wait is the
+ * one that sees its text. */
+static int case_interrupted_wait(const char *directory) {
+    const char *fifo = make_fifo(directory, "interrupted_wait.fifo");
     assert(pipe(go_pipe) == 0);
     const pid_t child = fork();
     assert(child >= 0);
@@ -444,12 +457,12 @@ static int case_interrupted_open(const char *directory) {
         (void)close(writer);
         _exit(0);
     }
-    after_interrupted_open = release_writer_after_interrupt;
+    after_interrupted_wait = release_writer_after_interrupt;
     start_ticks(count_tick);
     const int before = close_calls;
     expect_text(read_path(fifo), "after the tick", 14);
     assert(ticks >= 1);
-    assert(interrupted_opens >= 1);
+    assert(interrupted_waits >= 1);
     assert(close_calls == before + 1);
     expect_child_exit(child);
     return 0;
@@ -458,10 +471,8 @@ static int case_interrupted_open(const char *directory) {
 /* A FIFO has no size, and a writer appends one chunk per tick while the reader
  * is blocked. Each tick interrupts the read, which is retried, until the writer
  * closes. The writer opens before any tick and before the reader, while a
- * reader that never blocks holds the FIFO open until the read ends. So the
- * reader's open finds the writer and never sleeps, and even an interrupted open
- * could not leave the writer without a reader, as an interrupted open can on
- * macOS (see release_writer_after_interrupt). */
+ * holder that never reads keeps the FIFO open until the read ends, so the
+ * writer always has a reader. */
 static int case_appending_writer(const char *directory) {
     enum { CHUNKS = 10, CHUNK_SIZE = 20000 };
     const char *fifo = make_fifo(directory, "appending_writer.fifo");
@@ -515,7 +526,7 @@ static int child_case(int argc, char **argv) {
     if (strcmp(name, "failures") == 0) return case_failures(directory);
     if (strcmp(name, "read_error") == 0) return case_read_error(directory);
     if (strcmp(name, "entry_kinds") == 0) return case_entry_kinds(directory);
-    if (strcmp(name, "interrupted_open") == 0) return case_interrupted_open(directory);
+    if (strcmp(name, "interrupted_wait") == 0) return case_interrupted_wait(directory);
     if (strcmp(name, "appending_writer") == 0) return case_appending_writer(directory);
     return 2;
 }

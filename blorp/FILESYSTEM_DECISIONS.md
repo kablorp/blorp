@@ -95,6 +95,10 @@ has risen by about 0.18%.
   `fs.brp` passes back in. Reads are 64 KiB blocks, growing only for a longer
   line, and at most three short reads keep the unfinished line whole UTF-8.
   Rejected: a C reader behind the Int, a slot table, byte reads and seeking.
+  Since concurrency landing 4e-2 the natives still keep no state: a FIFO's
+  final end is held by the kernel, through an ended pipe that takes the FIFO's
+  place on the reader's descriptor (`CONCURRENCY_PLAN.md`, "Landing 4e-2
+  results").
 - **D38, 2026-11-05, close.** `fs.close` returns `Result[Void, Int]`, and
   `with_descriptor` ignores it: a descriptor that was only read loses
   nothing when its close fails.

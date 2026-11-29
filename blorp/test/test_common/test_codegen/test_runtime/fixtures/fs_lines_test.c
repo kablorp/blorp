@@ -7,8 +7,9 @@
  * wrappers (D6). Each wrapper appends the call to one event log and either
  * passes it through or returns an injected failure. The read wrapper can also
  * shorten a read, as a pipe or a FIFO may, so a case can split a line or a
- * character wherever it likes. Nothing in the production text changes, and no
- * other fragment here calls read. */
+ * character wherever it likes. The readiness wait's select, or poll, is
+ * recorded too, and an injected failure makes the wait unknown. Nothing in the
+ * production text changes. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -24,6 +25,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -31,9 +36,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 /* The memory runtime's optional headers, under its own conditions. */
 #if defined(__APPLE__) && defined(__has_include)
@@ -53,6 +62,15 @@ static int recording_open(const char *path, int flags, ...);
 static ssize_t recording_read(int descriptor, void *bytes, size_t count);
 static int recording_fstat(int descriptor, struct stat *status);
 static int recording_close(int descriptor);
+static int recording_pipe(int ends[2]);
+#define pipe recording_pipe
+#ifdef __APPLE__
+static int recording_select(int count, fd_set *readable, fd_set *writable, fd_set *failed, struct timeval *timeout);
+#define select recording_select
+#else
+static int recording_poll(struct pollfd *descriptors, nfds_t count, int timeout);
+#define poll recording_poll
+#endif
 #define open recording_open
 #define read recording_read
 #define fstat recording_fstat
@@ -62,11 +80,14 @@ static int recording_close(int descriptor);
 #undef read
 #undef fstat
 #undef close
+#undef pipe
+#undef select
+#undef poll
 
 /* The List[String] layout of the included runtime text. */
 typedef struct blorp_l_0_s lines_t;
 
-enum call { OPEN_CALL, READ_CALL, FSTAT_CALL, CLOSE_CALL, CALL_KINDS };
+enum call { OPEN_CALL, READ_CALL, FSTAT_CALL, CLOSE_CALL, WAIT_CALL, PIPE_CALL, CALL_KINDS };
 
 enum { EVENT_CAPACITY = 1024, PATH_BYTES = 1024, LIMIT_CAPACITY = 8 };
 
@@ -85,7 +106,8 @@ struct event {
 };
 
 static struct event events[EVENT_CAPACITY];
-static int event_count = 0;
+/* Atomic, since the readers that end FIFOs together record from several threads. */
+static atomic_int event_count;
 
 /* Fails the calls of one kind: the first `skip` pass, and the next
  * `failures` fail with `error`. */
@@ -169,6 +191,29 @@ static int recording_fstat(int descriptor, struct stat *status) {
     record(FSTAT_CALL, descriptor, 0, result, error);
     if (result < 0) errno = error;
     return result;
+}
+
+#ifdef __APPLE__
+static int recording_select(int count, fd_set *readable, fd_set *writable, fd_set *failed, struct timeval *timeout) {
+    const int injected = injected_error(WAIT_CALL);
+    const int result = injected != 0 ? -1 : select(count, readable, writable, failed, timeout);
+#else
+static int recording_poll(struct pollfd *descriptors, nfds_t count, int timeout) {
+    const int injected = injected_error(WAIT_CALL);
+    const int result = injected != 0 ? -1 : poll(descriptors, count, timeout);
+#endif
+    const int error = outcome_error(injected, result < 0);
+    record(WAIT_CALL, -1, 0, result, error);
+    if (result < 0) errno = error;
+    return result;
+}
+
+/* The ended pipe's pipe(), which a case can fail. */
+static int recording_pipe(int ends[2]) {
+    const int injected = injected_error(PIPE_CALL);
+    if (injected == 0) return pipe(ends);
+    errno = injected;
+    return -1;
 }
 
 /* An injected failure still releases the descriptor, as Linux's close does. */
@@ -846,15 +891,27 @@ static int case_descriptor_range(const char *directory) {
     return 0;
 }
 
+/* A FIFO made at `fifo` in `directory`, with no reader or writer. */
+static void make_fifo(const char *directory, const char *name, char *fifo) {
+    join(fifo, directory, name);
+    (void)unlink(fifo);
+    assert(mkfifo(fifo, 0600) == 0);
+}
+
+/* The process's ended pipe, made outside the log, as it is once a program has ended a FIFO, so that a case's own
+ * descriptors are all the log holds. */
+static void make_ended_pipe(void) {
+    int failure = 0;
+    assert(blorp_fs_ended_pipe(&failure) >= 0);
+}
+
 /* A FIFO's writer sends "ab" and waits until the reader has read it, so the
  * reader is then inside the call, waiting for the rest of its line. The
  * writer sends "c\nd" and closes. The first call returns the whole line with
  * no read after the LF, and the second finds end of file. */
 static int case_fifo(const char *directory) {
     char fifo[PATH_BYTES];
-    join(fifo, directory, "lines.fifo");
-    (void)unlink(fifo);
-    assert(mkfifo(fifo, 0600) == 0);
+    make_fifo(directory, "lines.fifo", fifo);
     int go_pipe[2];
     assert(pipe(go_pipe) == 0);
     const pid_t child = fork();
@@ -875,6 +932,7 @@ static int case_fifo(const char *directory) {
         _exit(0);
     }
     assert(close(go_pipe[0]) == 0);
+    make_ended_pipe();
     const int free_before = lowest_free_descriptor();
     begin();
     const int64_t descriptor = open_existing(fifo);
@@ -889,6 +947,7 @@ static int case_fifo(const char *directory) {
     static const struct batch last[] = {{1, {"d"}}};
     expect_batches(descriptor, "d", last, 1);
     assert(count_events(READ_CALL) == 3 && read_event(2)->result == 0);
+    assert(count_events(WAIT_CALL) == 3);
     assert(close_descriptor(descriptor) == 0);
     expect_clean(free_before);
     assert(close(go_pipe[1]) == 0);
@@ -898,6 +957,391 @@ static int case_fifo(const char *directory) {
     return 0;
 }
 
+
+/* ---- streams: a FIFO waits for readiness, a cancel ends a read as its end does, and a FIFO's end is final ---- */
+
+typedef struct blorp_l_0_b bytes_t;
+enum { ALARM_SECONDS = 10, LATE_MS = 300, OPEN_MS = 100, HIGH_DESCRIPTOR = 1500 };
+
+/* A FIFO at `fifo`, in `directory`, with its reader opened as the natives open it and a writer in this process, so that
+ * no case blocks. */
+static int fifo_pair(const char *directory, const char *name, char *fifo, int *writer) {
+    join(fifo, directory, name);
+    (void)unlink(fifo);
+    assert(mkfifo(fifo, 0600) == 0);
+    const int reader = open(fifo, O_RDONLY | O_NONBLOCK);
+    *writer = open(fifo, O_WRONLY | O_NONBLOCK);
+    assert(reader >= 0 && *writer >= 0);
+    return reader;
+}
+
+/* A child that waits `delay_ms`, opens the FIFO to write, blocking until a reader has it, writes `text` and closes. */
+static pid_t late_writer(const char *fifo, int delay_ms, const char *text) {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        alarm(ALARM_SECONDS);
+        poll(NULL, 0, delay_ms);
+        const int writer = open(fifo, O_WRONLY);
+        _exit(writer >= 0 && write(writer, text, strlen(text)) == (ssize_t)strlen(text) ? 0 : 1);
+    }
+    return child;
+}
+
+static void expect_child_exit(pid_t child) {
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* The source blorp_fs_open_reading gives `path`, whose descriptor it then closes. */
+static enum blorp_fs_source source_of(const char *path) {
+    struct blorp_string *name = string_of(path);
+    int descriptor = -1;
+    enum blorp_fs_source source = BLORP_FS_SOURCE_ENDED;
+    assert(blorp_fs_open_reading(name, &descriptor, &source) == 0 && close(descriptor) == 0);
+    blorp_string_release(name);
+    return source;
+}
+
+static void expect_text(const char *path, const char *expected) {
+    struct blorp_string *name = string_of(path), *text = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_text(name, &text, &error) == BLORP_FS_SUCCEEDED);
+    assert(text->length == (int64_t)strlen(expected) && memcmp(text->bytes, expected, strlen(expected)) == 0);
+    blorp_string_release(text);
+    blorp_string_release(name);
+}
+
+/* One read_chunk reading phase, which must give exactly `expected`, empty at the end. */
+static void expect_chunk(int descriptor, enum blorp_fs_source source, int cancel, const char *expected) {
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk_reading(descriptor, source, cancel, &bytes, &error) == BLORP_FS_SUCCEEDED);
+    assert(bytes->length == (int64_t)strlen(expected) && memcmp(bytes->values, expected, strlen(expected)) == 0);
+    blorp_list_drop_0_b(bytes);
+}
+
+/* Writes one byte to the descriptor `argument` points to once the FIFO `watched` holds no unread byte. */
+static int watched = -1;
+static void *write_once_taken(void *argument) {
+    for (int unread = 1; unread > 0; sched_yield()) assert(ioctl(watched, FIONREAD, &unread) == 0);
+    assert(write(*(const int *)argument, "", 1) == 1);
+    return NULL;
+}
+
+/* Writes one byte to the descriptor `argument` points to after LATE_MS. */
+static void *write_late(void *argument) {
+    poll(NULL, 0, LATE_MS);
+    assert(write(*(const int *)argument, "h", 1) == 1);
+    return NULL;
+}
+
+/* A FIFO opened with no writer returns at once, as a FIFO; a regular file is a file, and /dev/null a stream. */
+static int case_fifo_open_returns(const char *directory) {
+    char fifo[PATH_BYTES], file[PATH_BYTES];
+    make_fifo(directory, "no_writer.fifo", fifo);
+    case_file(file, directory, "classified", "a", 1);
+    alarm(ALARM_SECONDS);
+    struct timespec before, after;
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    assert(source_of(fifo) == BLORP_FS_SOURCE_FIFO);
+    assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    assert((after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000 < OPEN_MS);
+    assert(source_of(file) == BLORP_FS_SOURCE_FILE && source_of("/dev/null") == BLORP_FS_SOURCE_STREAM);
+    return 0;
+}
+
+/* read_text of a FIFO whose writer comes LATE_MS later waits for it, and gets its text, not the false end. */
+static int case_fifo_waits_for_writer(const char *directory) {
+    char fifo[PATH_BYTES];
+    make_fifo(directory, "late.fifo", fifo);
+    alarm(ALARM_SECONDS);
+    const pid_t writer = late_writer(fifo, LATE_MS, "late");
+    expect_text(fifo, "late");
+    expect_child_exit(writer);
+    return 0;
+}
+
+/* A writer that opens and closes without writing gives "", as before. */
+static int case_fifo_empty_writer(const char *directory) {
+    char fifo[PATH_BYTES];
+    make_fifo(directory, "empty.fifo", fifo);
+    alarm(ALARM_SECONDS);
+    const pid_t writer = late_writer(fifo, 0, "");
+    expect_text(fifo, "");
+    expect_child_exit(writer);
+    return 0;
+}
+
+/* A writer that writes and closes between the two phases, the open and the read, still gives its text. */
+static int case_fifo_writer_gone_before_read(const char *directory) {
+    char fifo[PATH_BYTES];
+    make_fifo(directory, "gone.fifo", fifo);
+    alarm(ALARM_SECONDS);
+    struct blorp_string *name = string_of(fifo);
+    int descriptor = -1;
+    enum blorp_fs_source source = BLORP_FS_SOURCE_FILE;
+    assert(blorp_fs_open_reading(name, &descriptor, &source) == 0 && source == BLORP_FS_SOURCE_FIFO);
+    blorp_string_release(name);
+    expect_child_exit(late_writer(fifo, 0, "gone"));
+    char *contents = NULL;
+    size_t length = 0;
+    assert(blorp_fs_read_descriptor(descriptor, source, -1, &contents, &length) == 0);
+    assert(length == 4 && memcmp(contents, "gone", 4) == 0);
+    blorp_memory_release(contents);
+    assert(close(descriptor) == 0);
+    return 0;
+}
+
+/* A cancel ends each reading phase as the end does, on a FIFO whose writer stays open, and keeps what was read:
+ * read_text's and read_bytes', which they share, next_lines' and read_chunk's. A cancel never makes the end final. */
+static int case_stream_cancel(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer, cancel[2];
+    watched = fifo_pair(directory, "cancel.fifo", fifo, &writer);
+    assert(pipe(cancel) == 0);
+    alarm(ALARM_SECONDS);
+    pthread_t canceller;
+    assert(write(writer, "par", 3) == 3);
+    assert(pthread_create(&canceller, NULL, write_once_taken, &cancel[1]) == 0);
+    char *contents = NULL;
+    size_t length = 0;
+    assert(blorp_fs_read_descriptor(watched, BLORP_FS_SOURCE_FIFO, cancel[0], &contents, &length) == 0);
+    assert(pthread_join(canceller, NULL) == 0 && length == 3 && memcmp(contents, "par", 3) == 0);
+    blorp_memory_release(contents);
+    /* The cancel stays readable, so read_chunk's phase ends at once. */
+    expect_chunk(watched, BLORP_FS_SOURCE_FIFO, cancel[0], "");
+    char byte;
+    assert(read(cancel[0], &byte, 1) == 1);
+    /* next_lines' bytes come back as its final line. */
+    assert(write(writer, "tial", 4) == 4);
+    assert(pthread_create(&canceller, NULL, write_once_taken, &cancel[1]) == 0);
+    struct blorp_string *carried = string_of("");
+    lines_t *lines = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_next_lines_reading(watched, BLORP_FS_SOURCE_FIFO, cancel[0], carried, &lines, &error) == BLORP_FS_SUCCEEDED);
+    assert(pthread_join(canceller, NULL) == 0);
+    static const struct batch final = {1, {"tial"}};
+    expect_batch(lines, &final);
+    blorp_list_drop_0_s(lines);
+    blorp_string_release(carried);
+    /* The FIFO is still the reader's: what the writer sends next is read. */
+    assert(write(writer, "more\n", 5) == 5);
+    assert(next(watched, "", &lines) == 0);
+    static const struct batch more = {2, {"more", ""}};
+    expect_batch(lines, &more);
+    blorp_list_drop_0_s(lines);
+    assert(close(writer) == 0 && close(watched) == 0);
+    return 0;
+}
+
+/* An injected EAGAIN after a ready wait waits again, as after another reader drained the FIFO; after a wait that
+ * failed, and so is unknown, it is reported. */
+static int case_eagain_after_ready(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer;
+    const int reader = fifo_pair(directory, "eagain.fifo", fifo, &writer);
+    assert(write(writer, "xy", 2) == 2);
+    alarm(ALARM_SECONDS);
+    begin();
+    inject(READ_CALL, 0, 1, EAGAIN);
+    expect_chunk(reader, BLORP_FS_SOURCE_FIFO, -1, "xy");
+    assert(count_events(WAIT_CALL) == 2 && count_events(READ_CALL) == 2);
+    assert(write(writer, "z", 1) == 1);
+    inject(WAIT_CALL, 0, 1, EINVAL);
+    inject(READ_CALL, 0, 1, EAGAIN);
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk_reading(reader, BLORP_FS_SOURCE_FIFO, -1, &bytes, &error) == BLORP_FS_FAILED);
+    assert(error == -(int64_t)EAGAIN && bytes == NULL);
+    assert(close(writer) == 0 && close(reader) == 0);
+    return 0;
+}
+
+/* A regular file's reads never wait: read_text, read_bytes, next_lines and read_chunk make no wait, and a FIFO's
+ * read makes one. */
+static int case_regular_files_never_wait(const char *directory) {
+    char path[PATH_BYTES], fifo[PATH_BYTES];
+    case_file(path, directory, "never_wait", "a\n", 2);
+    begin();
+    expect_text(path, "a\n");
+    struct blorp_string *name = string_of(path);
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_bytes(name, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 2);
+    blorp_list_drop_0_b(bytes);
+    blorp_string_release(name);
+    const int64_t descriptor = open_existing(path);
+    static const struct batch lines[] = {{2, {"a", ""}}, {0, {0}}};
+    expect_batches(descriptor, "", lines, 2);
+    assert(blorp_fs_read_chunk(descriptor, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    assert(close_descriptor(descriptor) == 0);
+    assert(count_events(WAIT_CALL) == 0);
+    int writer;
+    const int reader = fifo_pair(directory, "one_wait.fifo", fifo, &writer);
+    assert(write(writer, "x", 1) == 1);
+    expect_chunk(reader, BLORP_FS_SOURCE_FIFO, -1, "x");
+    assert(count_events(WAIT_CALL) == 1);
+    assert(close(writer) == 0 && close(reader) == 0);
+    return 0;
+}
+
+/* A FIFO reader's end is final: every later read returns the end at once, with no wait and no read, on both
+ * platforms, and the reader has let go of the FIFO, so a second writer's non-blocking open finds no reader. */
+static int case_fifo_end_is_final(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer;
+    const int reader = fifo_pair(directory, "final.fifo", fifo, &writer);
+    assert(write(writer, "a\n", 2) == 2 && close(writer) == 0);
+    alarm(ALARM_SECONDS);
+    static const struct batch first[] = {{2, {"a", ""}}, {0, {0}}};
+    expect_batches(reader, "", first, 2);
+    begin();
+    static const struct batch ended[] = {{0, {0}}};
+    expect_batches(reader, "", ended, 1);
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk(reader, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    assert(count_events(WAIT_CALL) == 0 && count_events(READ_CALL) == 0);
+    assert(open(fifo, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO);
+    assert(close(reader) == 0);
+    return 0;
+}
+
+/* Whether a child that execs a shell finds `descriptor` open on the file `witness` names, which it inherits: the same
+ * file, so an emulator's own descriptor of that number does not count. */
+static int inherited(int descriptor, int witness) {
+    char script[64];
+    assert(snprintf(script, sizeof script, "[ /dev/fd/%d -ef /dev/fd/%d ]", descriptor, witness) > 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const int quiet = open("/dev/null", O_WRONLY);
+        if (quiet < 0 || dup2(quiet, STDERR_FILENO) < 0) _exit(126);
+        execl("/bin/sh", "sh", "-c", script, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    return WEXITSTATUS(status) == 0;
+}
+
+/* After a FIFO's end the reader's descriptor, now the ended pipe, is close-on-exec, and a child does not inherit it;
+ * a dup of it, which is not close-on-exec, is inherited. */
+static int case_swap_is_close_on_exec(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer;
+    const int reader = fifo_pair(directory, "cloexec.fifo", fifo, &writer);
+    assert(close(writer) == 0);
+    alarm(ALARM_SECONDS);
+    expect_chunk(reader, BLORP_FS_SOURCE_FIFO, -1, "");
+    assert((fcntl(reader, F_GETFD) & FD_CLOEXEC) != 0);
+    const int control = dup(reader);
+    assert(control >= 0 && inherited(control, control) && !inherited(reader, control));
+    assert(close(control) == 0 && close(reader) == 0);
+    return 0;
+}
+
+/* A reader's descriptor above FD_SETSIZE, which macOS's wait sizes its set for: a read waits until a writer's byte
+ * comes, and a later one until its cancel. */
+static int case_high_read_descriptor(const char *directory) {
+    struct rlimit limit;
+    assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    if (limit.rlim_cur <= HIGH_DESCRIPTOR) {
+        limit.rlim_cur = HIGH_DESCRIPTOR + 1;
+        assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    }
+    char fifo[PATH_BYTES];
+    int writer, cancel[2];
+    const int reader = fifo_pair(directory, "high.fifo", fifo, &writer);
+    assert(dup2(reader, HIGH_DESCRIPTOR) == HIGH_DESCRIPTOR && close(reader) == 0 && pipe(cancel) == 0);
+    alarm(ALARM_SECONDS);
+    pthread_t late;
+    assert(pthread_create(&late, NULL, write_late, &writer) == 0);
+    expect_chunk(HIGH_DESCRIPTOR, BLORP_FS_SOURCE_FIFO, cancel[0], "h");
+    assert(pthread_join(late, NULL) == 0 && pthread_create(&late, NULL, write_late, &cancel[1]) == 0);
+    expect_chunk(HIGH_DESCRIPTOR, BLORP_FS_SOURCE_FIFO, cancel[0], "");
+    assert(pthread_join(late, NULL) == 0);
+    assert(close(writer) == 0 && close(HIGH_DESCRIPTOR) == 0);
+    return 0;
+}
+
+/* Readers on several threads reach their FIFOs' ends together: the process makes one ended pipe, once, and every
+ * reader then holds it. */
+enum { ENDING_READERS = 4 };
+static atomic_int ending;
+static void *end_together(void *argument) {
+    atomic_fetch_add(&ending, 1);
+    while (atomic_load(&ending) < ENDING_READERS) sched_yield();
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk(*(const int *)argument, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    return NULL;
+}
+static int case_ended_pipe_once(const char *directory) {
+    char fifo[PATH_BYTES], name[32];
+    int readers[ENDING_READERS], writer;
+    pthread_t threads[ENDING_READERS];
+    alarm(ALARM_SECONDS);
+    for (int index = 0; index < ENDING_READERS; index++) {
+        assert(snprintf(name, sizeof name, "ending-%d.fifo", index) > 0);
+        readers[index] = fifo_pair(directory, name, fifo, &writer);
+        assert(close(writer) == 0 && pthread_create(&threads[index], NULL, end_together, &readers[index]) == 0);
+    }
+    for (int index = 0; index < ENDING_READERS; index++) {
+        assert(pthread_join(threads[index], NULL) == 0);
+        struct stat status;
+        assert(fstat(readers[index], &status) == 0 && status.st_ino == blorp_fs_ended.inode);
+        assert(status.st_dev == blorp_fs_ended.device && close(readers[index]) == 0);
+    }
+    return 0;
+}
+
+/* A failure to make the ended pipe fails that FIFO's end alone, as OtherOs with its errno, and keeps nothing: the
+ * next FIFO's end makes the pipe, swaps and is final. */
+static int case_ended_pipe_retries(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer;
+    const int first = fifo_pair(directory, "retry_first.fifo", fifo, &writer);
+    assert(close(writer) == 0);
+    const int second = fifo_pair(directory, "retry_second.fifo", fifo, &writer);
+    assert(close(writer) == 0);
+    alarm(ALARM_SECONDS);
+    inject(PIPE_CALL, 0, 1, EMFILE);
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk(first, &bytes, &error) == BLORP_FS_FAILED && error == -(int64_t)EMFILE && bytes == NULL);
+    expect_chunk(second, BLORP_FS_SOURCE_FIFO, -1, "");
+    begin();
+    assert(blorp_fs_read_chunk(second, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    assert(count_events(WAIT_CALL) == 0 && count_events(READ_CALL) == 0);
+    assert(close(first) == 0 && close(second) == 0);
+    return 0;
+}
+
+/* A regular file's end is not final: bytes appended after a reader's end are read, by both readers. */
+static int case_file_appended_after_end(const char *directory) {
+    char path[PATH_BYTES];
+    case_file(path, directory, "appended", "a\n", 2);
+    const int64_t descriptor = open_existing(path);
+    static const struct batch first[] = {{2, {"a", ""}}, {0, {0}}};
+    expect_batches(descriptor, "", first, 2);
+    FILE *stream = fopen(path, "ab");
+    assert(stream != NULL && fputs("b\n", stream) >= 0 && fflush(stream) == 0);
+    static const struct batch second[] = {{2, {"b", ""}}, {0, {0}}};
+    expect_batches(descriptor, "", second, 2);
+    assert(fputs("c", stream) >= 0 && fclose(stream) == 0);
+    bytes_t *bytes = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_read_chunk(descriptor, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 1);
+    blorp_list_drop_0_b(bytes);
+    assert(close_descriptor(descriptor) == 0);
+    return 0;
+}
 
 /* The reviewed chunk contract is 64 KiB, independent of its runtime constant. */
 enum { CHUNK_BYTES = 65536 };
@@ -1021,6 +1465,19 @@ static int child_case(int argc, char **argv) {
     if (strcmp(name, "permission") == 0) return case_permission(directory);
     if (strcmp(name, "descriptor_range") == 0) return case_descriptor_range(directory);
     if (strcmp(name, "fifo") == 0) return case_fifo(directory);
+    if (strcmp(name, "fifo_open_returns") == 0) return case_fifo_open_returns(directory);
+    if (strcmp(name, "fifo_waits_for_writer") == 0) return case_fifo_waits_for_writer(directory);
+    if (strcmp(name, "fifo_empty_writer") == 0) return case_fifo_empty_writer(directory);
+    if (strcmp(name, "fifo_writer_gone_before_read") == 0) return case_fifo_writer_gone_before_read(directory);
+    if (strcmp(name, "stream_cancel") == 0) return case_stream_cancel(directory);
+    if (strcmp(name, "eagain_after_ready") == 0) return case_eagain_after_ready(directory);
+    if (strcmp(name, "regular_files_never_wait") == 0) return case_regular_files_never_wait(directory);
+    if (strcmp(name, "fifo_end_is_final") == 0) return case_fifo_end_is_final(directory);
+    if (strcmp(name, "swap_is_close_on_exec") == 0) return case_swap_is_close_on_exec(directory);
+    if (strcmp(name, "high_read_descriptor") == 0) return case_high_read_descriptor(directory);
+    if (strcmp(name, "file_appended_after_end") == 0) return case_file_appended_after_end(directory);
+    if (strcmp(name, "ended_pipe_once") == 0) return case_ended_pipe_once(directory);
+    if (strcmp(name, "ended_pipe_retries") == 0) return case_ended_pipe_retries(directory);
     return 2;
 }
 

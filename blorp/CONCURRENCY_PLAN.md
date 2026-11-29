@@ -515,10 +515,10 @@ that result at once, without starting anything.
 | `capture` | Kills the child's process group and returns `Ok`, with the `Exit` `Cancelled`. Its existing poll loop gains a cancel descriptor. `Cancelled` replaces `TimedOut`, which goes with `Command.timeout_ms`. |
 | `output` | The same kill, returning `Err(Unsuccessful(Cancelled))`, since it returns `Ok` only for an exit of 0. |
 | `run` (terminal) | Its child shares the program's process group, so a group kill would kill the program. It sends SIGKILL to the child's own PID, under a per-call lock, using the reservation `blorp_process_reap` already keeps against a reused PID. Grandchildren survive. |
-| `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. |
+| `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. A FIFO's end is final: once a read has returned it, every later read returns it at once. |
 | `read_input` (`io/terminal`, `TERMINAL_INPUT_PLAN.md`) | Returns `NothingYet`. A cancel wins only in the wait, which consumes nothing, so pending bytes and the wake byte stay for the next reader. If a cancelled task's completed result is discarded, the job gives `Typed`'s bytes back and re-writes the wake byte for `Resumed`, so nothing drops either. |
 | `print`, `write`, `flush` | Not cancellable. The output still happens, under a line lock so lines never tear. A write to a full pipe can block without bound. |
-| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. |
+| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. A FIFO's end is final, as the console's is. |
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
 
 `first:` is how every timeout is written. So once `capture` is cancellable,
@@ -4050,19 +4050,21 @@ no other case:
   | The suite's five entries, its import and the fragment | 22 |
 
 **Not covered:**
-- **A read after a FIFO's end, on macOS,** waits for a new writer's bytes
+- ~~**A read after a FIFO's end, on macOS,** waits for a new writer's bytes
   instead of returning the end again (above). In place it waits without
   bound, and landing 5's cancel will reach it. Linux, pipes, files and
-  terminals are unaffected.
+  terminals are unaffected.~~ Struck by landing 4e-2: a FIFO's end is
+  final, on both platforms.
 - **macOS character devices other than** `/dev/null`, `/dev/zero`,
   `/dev/urandom`, `/dev/tty` and a pty were not probed under `select`. Of
   those probed, every one but the terminals is ready at once.
 - **A `select` or `poll` that fails** other than by EINTR, as for a closed
   stdin: unknown, so the read goes on, reports EBADF for a closed stdin,
   and otherwise blocks without its cancel.
-- **A read descriptor above `FD_SETSIZE`** has no case, since the
+- ~~**A read descriptor above `FD_SETSIZE`** has no case, since the
   console's is always 0. 4e-2 adds one, rather than helpers for
-  `d%FD_SETSIZE` in `sets[d/FD_SETSIZE]`.
+  `d%FD_SETSIZE` in `sets[d/FD_SETSIZE]`.~~ Struck by landing 4e-2's
+  `high_read_descriptor`.
 - **As 4d left them:** a shared stdin drained between the wait and the
   read, which then blocks with its cancel waiting for input; the flush
   before a read, which no cancel reaches; and the gate's compiler, whose
@@ -4071,6 +4073,379 @@ no other case:
 
 **Landing 5's obligations** are 4d's, without the one about `/dev/tty`,
 which this landing strikes.
+
+### Landing 4e-2 results
+
+**What landed:** file reads that open without waiting and learn their
+kind, stream reads that wait for readiness beside a cancel, a final end
+for a FIFO in the console and the fs readers, and a pool kind for a read
+that learns it is unbounded. It is all runtime C that `emit` places: no
+checker or library code changes.
+
+**Keith's decision, 2026-11-28: "end is final".** After a read has
+returned a FIFO's end, every later read of that input returns the end at
+once, on both platforms, without waiting or reading. Before it, a read
+after a FIFO's end waited for a second writer on macOS, whose `select`
+reports the end only once (4e-1), and returned the end on Linux.
+- **It is about the input being a FIFO,** `S_ISFIFO` by `fstat`, which
+  pipes are too. A pipe can never get a new writer, so for it nothing
+  changes.
+- **It costs a named FIFO's second writer,** whose bytes are not read. Both
+  READMEs say so.
+- **It keeps** a terminal's ^D, then more input (4d's rule), and a regular
+  file's bytes appended after its end (`input_after_end`,
+  `file_appended_after_end`).
+- **A cancel is never an end:** the cancelled read returns the end, and
+  the next read still reads.
+
+**The fs reads:**
+- **In `FS_HELPERS_RUNTIME`,** where `blorp_fs_refuse_directory` was:
+  - `enum blorp_fs_source`: `FILE` (a regular file or block device),
+    `FIFO` (a FIFO or pipe), `STREAM` (a terminal, other character device
+    or socket) and `ENDED` (a FIFO whose end a read has returned);
+  - `blorp_fs_descriptor_source`: the `fstat` that refuses a directory,
+    which `blorp_fs_refuse_directory` was, now also classifies. It stays
+    in the helpers every fs operation includes, whose `static inline`
+    error helpers it uses, so none of them is ever unused.
+- **`FS_STREAM_RUNTIME`,** a new shared fragment (`FileStreams`, after
+  `Readiness`), which every fs read selects:
+  - `blorp_fs_open_reading`: `open(O_RDONLY|O_NONBLOCK|O_CLOEXEC)` and the
+    classification, so a FIFO's open never waits for a writer;
+  - `blorp_fs_read_stream`: one `read(2)`. A file reads at once. A FIFO or
+    other stream first waits (`blorp_wait_readable`), and a readable cancel
+    ends the read as the end does. An `ENDED` source returns the end with
+    no system call. EAGAIN after a ready wait waits again; after an unknown
+    one it is reported, as the console's rule is.
+- **The reading phases,** each taking `(descriptor, source, cancel)`:
+  `blorp_fs_read_descriptor`, which `read_text` and `read_bytes` share,
+  `blorp_fs_next_lines_reading` and `blorp_fs_read_chunk_reading`. Each
+  native keeps its symbol and contract and runs its phases with -1.
+- **The final end for the readers,** `FS_READER_END_RUNTIME`
+  (`FileReaderEnd`), which `next_lines` and `read_chunk` select:
+  `blorp_fs_reader_source`, which tells the ended pipe by its identity,
+  and `blorp_fs_end_fifo`, the swap.
+
+**How a read learns its kind.** A whole-path read, `read_text` or
+`read_bytes`, classifies once, at its open. A reader native, `next_lines`
+or `read_chunk`, is given only a descriptor and keeps no state (D37), so
+it classifies on each call with one `fstat`. That `fstat` also tells an
+ended reader: a FIFO whose `st_dev` and `st_ino` are the ended pipe's,
+which POSIX makes unique to an open file while it lives, is `ENDED`.
+
+**A FIFO's final end in the fs readers: the three options.**
+
+| Option | For | Against | Taken |
+| --- | --- | --- | --- |
+| A runtime table keyed by descriptor, holding each reader's kind and end | the representation a handle record would have | reverses D37, which rejected a slot table; a second record of each descriptor's life, kept in step only by open and close | no |
+| The kernel holds the end: an ended pipe takes the FIFO's place on the reader's descriptor | D37 kept; the state is the kernel object the descriptor names, as the offset is, so nothing can drift; the reader lets go of the FIFO, so a second writer meets no reader and its data waits for a real one | the fork lock comes into the fs reads | yes |
+| The console only | the smallest | `read_chunk` after `None` would wait on macOS and not on Linux, and Keith's rule covers file reads | no |
+
+- **The representation:** the source is a kind with an ended state,
+  derived on each call from the kernel. A regular file, a terminal or any
+  other stream cannot reach `ENDED`: only a FIFO's own end, a `read(2)`
+  that returned 0 on a `FIFO` source, makes the source `ENDED`, and only
+  that transition swaps. A cancel never does.
+- **Close-on-exec:** `dup2` clears `FD_CLOEXEC` on its target, so the swap
+  and `F_SETFD` are made under the fork lock's read side, and no child is
+  forked between them. That is one path on both platforms. Linux's `dup3`
+  would have needed a second, since macOS has none, and the lock still.
+  `F_SETFD` can fail only for a descriptor that is not open, which `dup2`
+  has just made. A failure would let a child inherit the read end of a
+  pipe whose writer is gone, and closing it would free the Reader's number
+  for another open, so the program stops.
+- **The ended pipe** is a pipe whose writer is closed, made at a FIFO's
+  first end by `blorp_process_pipe`, so it is private and close-on-exec
+  from birth, and kept until exit. It is made under a mutex only while it
+  is absent, and published through one atomic descriptor, -1 until made,
+  whose identity is stored before the release. A failure to make it, as
+  at the descriptor limit, fails only that read, as `OtherOs`, and keeps
+  nothing, so the next FIFO's end tries again: never a wait on an end
+  that is not final, and never a failure that outlives its cause. The
+  first round kept the failure, through `pthread_once`; the review asked
+  for this.
+- **Later reads** of a swapped descriptor are `ENDED` by the `fstat` the
+  call makes anyway, so they take no lock, wait or read.
+- **The new dependency:** a program that calls `next_lines` or
+  `read_chunk` now includes `PROCESS_HELPERS_RUNTIME`,
+  `READINESS_RUNTIME`, `FS_STREAM_RUNTIME` and `FS_READER_END_RUNTIME`; one
+  that calls `read_text`, `read_bytes` or `open_read`, the second and
+  third. Fixture C below shows each.
+
+**The console** keeps a flag beside its buffer, `fifo_ended`, set by an
+`fstat` after a `read(2)` returns 0 and checked before each refill's wait.
+Descriptor 0 is what `process.run`'s children inherit, so it is never
+swapped. `pending` is empty whenever the flag is set, since a refill runs
+only into an empty one.
+
+**The pool:** `BLORP_JOB_FILE_READ` counts against the cap until
+`blorp_blocking_uncap`, from its run, finds a stream. The job then leaves
+the cap, whose place passes to the oldest queued job on an idle or new
+helper, chosen by `blorp_blocking_choose`, which `submit` now shares, and
+becomes `CANCELLABLE`. A cancel writes the byte for a running `FILE_READ`
+job, and its helper's run gets the cancel descriptor. Uncapping any other
+job stops the program.
+
+**Differences from the brief:**
+- **Keith's rule,** above, which the coordinator added on 2026-11-28 with
+  option 2 for the fs readers.
+- **Four sources, not two:** `FIFO` apart from `STREAM`, since only a
+  FIFO's end is final, and `ENDED`.
+- **One more system call for a file in `next_lines` and `read_chunk`:** the
+  classifying `fstat` on each call, which the brief's phases need, since
+  the natives keep no state. A file still never waits, and `read_text`,
+  `read_bytes` and `open_read` make the calls they did.
+- **A cancel in the middle of a character is a false `InvalidUtf8`,** as
+  an end of file there is, in three places: `next_lines` completing a
+  character; `read_text` cancelled with a partial character read; and
+  `read_line_blocks` cancelled with a partial character at its tail, which
+  `check_lines` then rejects. No case covers a cancel mid-character. 4h
+  holds the open question (below).
+- **The fs cases are in `fs_lines_test.c`,** whose recording wrappers now
+  record the wait too, except `interrupted_wait`, in `fs_test.c`.
+  `fifo_empty_writer` is its own case.
+- **`fs_test.c` defines `_DARWIN_C_SOURCE` first.** 4e-1's guard tests the
+  macros where the readiness fragment stands, so a header included before
+  the prelude, as that fixture's were, could bind plain `select` unseen.
+  Programs always open with the prelude.
+- **Existing cases changed:** `case_interrupted_open` became
+  `interrupted_wait`; `case_read_error` passes a source and a cancel;
+  `case_fifo` makes the ended pipe before its log and counts its waits;
+  `fifo_stdin_end` reads its end once, alternating the reads, since the end
+  is now final; `fifo_stdin_cancel` also reads the writer's next line.
+
+**Tests.** New cases, each on the probes its suite builds (the fs suite
+has one, `-O0` with ASan and UBSan; the others two):
+
+| Case | What it checks |
+| --- | --- |
+| `fifo_open_returns` | `blorp_fs_open_reading` of a FIFO with no writer returns within 100 ms, as `FIFO`; a regular file is `FILE` and `/dev/null` `STREAM` |
+| `fifo_waits_for_writer` | `read_text` of a FIFO whose writer comes 300 ms later: its text, not `""` |
+| `fifo_empty_writer` | a writer that opens and closes: `""` |
+| `fifo_writer_gone_before_read` | the writer writes and closes between the open and the reading phase: its text |
+| `stream_cancel` | on a FIFO with its writer open, a cancel ends `read_descriptor`'s phase keeping `"par"`, `read_chunk`'s at once, and `next_lines`' with `"tial"` as its final line; then the writer's `"more\n"` is read |
+| `eagain_after_ready` | an injected EAGAIN after a ready wait waits again (two waits, two reads); after an injected wait failure it is reported |
+| `interrupted_wait` | ticks interrupt `read_text`'s wait on a writerless FIFO; it is retried and the writer's text arrives |
+| `regular_files_never_wait` | the recorded wait sees no call for `read_text`, `read_bytes`, `next_lines` and `read_chunk` of a regular file, and one for a FIFO's chunk |
+| `fifo_end_is_final` | after a FIFO reader's end, `next_lines` and `read_chunk` return the end with no wait and no read, and a second writer's `open(O_WRONLY|O_NONBLOCK)` fails with ENXIO |
+| `swap_is_close_on_exec` | after the end the reader's descriptor is close-on-exec, and a shell a child execs does not find it, where it finds a dup |
+| `high_read_descriptor` | a reader at descriptor 1500 waits until a writer's byte, then until its cancel |
+| `file_appended_after_end` | bytes appended to a regular file after a reader's end are read by `next_lines` and `read_chunk` |
+| `ended_pipe_once` | four threads' readers end their FIFOs together and all hold one ended pipe |
+| `ended_pipe_retries` | an injected `pipe` failure (EMFILE) at a FIFO's end fails that read as `OtherOs(EMFILE)`; a second FIFO's end then swaps and is final, with no wait or read |
+| `fifo_end_is_final` (console) | stdin a FIFO whose writer writes `"a\n"` and closes: `"a\n"`, then the end, then the end at once for both reads; a second writer's `"b\n"` is not read |
+| `file_read_counts` | 16 `FILE_READ` jobs hold the cap, and a seventeenth, bounded, job is `QUEUED` |
+| `uncap_passes_place` | one uncaps, and the queued job takes its place, 16 still held, and runs on a new helper while it still runs |
+| `cancel_before_uncap` | a `FILE_READ` job cancelled while it counts is signalled; once it uncaps with nothing queued, the pool holds no place under the cap, and its wait on an empty pipe sees the cancel at once |
+| `file_read_ignores_cancel` | a cancelled `FILE_READ` job that never uncaps runs to its end, and the next job on its helper finds no cancel |
+| `uncap_bounded` | uncapping a `BOUNDED` job stops the program with "error: blocking pool invariant broken: only a running file-read job may leave the cap" |
+
+**The bites,** each one change to a suite's generated runtime, run against
+every case of each probe it changes, on macOS and on arm64 Linux with
+Clang. After the review every bite ran again on the final runtime
+(`round2/runtimes/`, `round2/bites-out*/`, `round2/linux/arm64-bites*.log`).
+Each fails its named case on both:
+
+| Bite | Fails |
+| --- | --- |
+| No wait before a stream's read | `fifo_waits_for_writer`; also `fifo`, `stream_cancel`, `interrupted_wait` and others |
+| The read's open without `O_NONBLOCK` | `fifo_open_returns`, by its alarm; also `fifo_writer_gone_before_read` and `interrupted_wait` |
+| `next_lines` waiting without its cancel | `stream_cancel`, by its alarm |
+| A file that waits | `regular_files_never_wait` |
+| An uncap that serves no queued job | `uncap_passes_place`, by its watchdog |
+| A cancel that skips `FILE_READ` jobs | `cancel_before_uncap`; also `file_read_ignores_cancel` |
+| The console's end never final | `fifo_end_is_final`, by its alarm on macOS; there also `fifo_stdin_end` |
+| The console's end final for any input | `input_after_end`; also `exact_growth` |
+| A console cancel that makes the end final | `fifo_stdin_cancel`; also every case that cancels a read of a pipe |
+| No swap | `fifo_end_is_final`, by its alarm on macOS; also `ended_pipe_once` and `ended_pipe_retries`. Round 1's macOS run had no `ended_pipe_once`, so there it failed `fifo_end_is_final` alone |
+| A swap at any end, without the FIFO tests, both `read_stream`'s and the readers' | `file_appended_after_end`; also every regular-file case that reads past its end |
+| A cancel that swaps | `stream_cancel` |
+| The swapped descriptor left without `FD_CLOEXEC` | `swap_is_close_on_exec` |
+| The ended pipe's failure kept | `ended_pipe_retries` |
+| The cap place an uncap gives back, dropped | `cancel_before_uncap` |
+| The same place given back twice | `cancel_before_uncap` |
+
+**Evidence** (in the main checkout's ignored
+`build/concurrency/landing4e-evidence/4e-2/`, with the scripts in `tools/`):
+- **Platforms,** on the final runtime. On macOS 26.7 with Apple Clang 21,
+  the four suites pass: console 43 tests, fs 133, fiber 31 and blocking 17
+  (`logs/round2-all.log`). Every case of the four probes passes on arm64
+  Linux with Clang 18.1 and GCC 13.3 and on emulated x86-64 Linux with GCC
+  13.3: console 86 runs, fs 9, fs lines 30 and blocking 24 each
+  (`round2/linux/arm64.log`, `round2/linux/amd64.log`).
+- **ThreadSanitizer,** by hand in the arm64 image, on the final runtime
+  (`round2/linux/arm64-tsan.log`): the cases where a read runs on a helper
+  (the console's two job cases and the pool's four file-read cases, with
+  `cancels`), the fs cases with threads (`stream_cancel`,
+  `high_read_descriptor`, and the ended pipe's `ended_pipe_once` and
+  `ended_pipe_retries`), `fifo_end_is_final`, `whole_reads` and
+  `devtty_cancel`, at `-O1` and `-O2`, 3 times each with Clang and GCC: 168
+  runs, with no report.
+- **Fixture C,** every e2e fixture compiled by main's compiler, `004aa7513`,
+  and by this one (`fixture-diff/`): status, stdout and stderr are
+  identical for all 789. 614 emit identical C and 135 are rejected. The
+  other 40 differ only within this landing's fragments: the classifier
+  takes the old fragments out of the base's C and the new ones out of the
+  candidate's, raw fragments by their exact text and the two function
+  fragments by their bounds, and the rest is identical byte for byte.
+  Each class names the fragments taken out, unchanged ones included:
+
+  | Fixtures | Fragments |
+  | --- | --- |
+  | 3 that read the console | `CONSOLE_INPUT_RUNTIME`, and `FS_HELPERS_RUNTIME`, whose directory refusal moved |
+  | 7 that call `read_text` or `read_bytes` | `READINESS_RUNTIME` and `FS_STREAM_RUNTIME` added; `FS_READ_RUNTIME`, `FS_HELPERS_RUNTIME` |
+  | 2 that call `next_lines`, and 5 that call `read_chunk` | `PROCESS_HELPERS_RUNTIME`, `READINESS_RUNTIME`, `FS_STREAM_RUNTIME` and `FS_READER_END_RUNTIME` added; `FS_OPEN_READ_RUNTIME`, `FS_HELPERS_RUNTIME` and the native's own |
+  | 14 other fs programs | `FS_HELPERS_RUNTIME` alone |
+  | 9 that spawn processes, read the clock or draw random numbers | `FS_HELPERS_RUNTIME`, and `PROCESS_HELPERS_RUNTIME`, unchanged |
+
+  A stray change planted in a read's fragment, and one in a fixture's own
+  code, are both reported (`fixture-diff/planted.txt`). After the review
+  the classes are the same (`round2/fixture-diff/classify.txt`). Of the
+  fixtures' C, 14 changed in that round: the 7 that call `next_lines` or
+  `read_chunk`, in `FS_READER_END_RUNTIME` and the readers' swap, and the 7
+  that call `read_text` or `read_bytes`, by one comment line in
+  `FS_STREAM_RUNTIME` (`round2/fixture-diff/changed-since-round1.txt`).
+- **Stage B.** `scripts/blorp-fixpoint --prove` on `5030dcf84` exits 0: B
+  and C emit identical C, and A and B agree on all 789 fixtures
+  (`logs/fixpoint.log`). With B as the compiler under test, the
+  `test_lsp` components pass, 214 tests (`logs/stage-b-lsp.log`), and so do
+  the console e2e suite, 3 tests, and the `blorp` command's suite, 48
+  (`logs/stage-b-e2e.log`).
+- **The gate,** `make -C blorp compiler && make -C blorp test
+  INSTRUCTION_CHECK=on` on `5030dcf84`: exit 0, 3,833 passed and none
+  failed (`logs/gate.log`). After the review's fixes, on `6333a9579`: exit
+  0, 3,834 passed and none failed (`round2/logs/gate.log`). On the landing
+  branch, rebased onto `39ed1c8dd`: exit 0, 3,834 passed and none failed
+  (`build/concurrency/land-4e-2-gate.log`), and Seed CI run 46231965647
+  passed on all three targets. `git diff --check` is clean. Every changed
+  fixture's C also compiles under `-Wall -Wextra -Werror -pedantic` with
+  Apple Clang, and with Clang and GCC on arm64 Linux
+  (`fixture-diff/werror*.txt`).
+  - **The first gate,** on the commit before, failed one case: a program
+    that calls only `process.find_program` was not valid C under `-Werror`
+    (`logs/gate-1-find_program-failed.log`). `blorp_fs_errno_code_within`,
+    `static inline` in `FS_HELPERS_RUNTIME`, was kept in use there only by
+    the directory refusal, which had moved to `FS_STREAM_RUNTIME`.
+    `blorp_fs_descriptor_source` moved back, and nothing else changed.
+- **Cost,** not run again after the review: the compiler's own C calls
+  `read_text` and the console's reads, not `next_lines` or `read_chunk`, so
+  the review's changes reach it only as that one comment line in
+  `FS_STREAM_RUNTIME`, and no production C outside these fragments
+  changed. `self-compile-cost 004aa7513 5030dcf84 --rounds 3` (`cost/`),
+  fixed-input row:
+
+  | Measure | Base `004aa7513` | Candidate `5030dcf84` | Change |
+  | --- | ---: | ---: | ---: |
+  | Allocations | 13,863,629 | 13,863,629 | +0.0000% |
+  | Peak heap, bytes | 192,213,668 | 192,213,668 | +0.0000% |
+  | Instructions, median of 3 | 14,047,898,951 | 14,048,161,069 | +0.0019% |
+
+  - **The fixed-input C differs** (`0ef76dd7e915ea60` against
+    `385ef26ea54ad9d5`), since the compiler calls `read_text` and reads the
+    console, and only within this landing's fragments (`cost-c/`). It is
+    3,612 bytes longer.
+  - **The own-source row:** allocations +0.0183%, peak heap +0.0465%,
+    instructions +0.0031%; the candidate's source holds the new fragments.
+  - `self-compile-cost` runs the seed's runtime, and a self-compile reads
+    no FIFO, so the read path is measured below.
+- **The read path,** median of 5, each program compiled by main's compiler
+  and by this one, built at `-O2` as a program is, in alternating order on
+  macOS at a load of about 6 (`read-path/`). Both sides print the same.
+
+  | Program | Main | 4e-2 | Change | Ceiling |
+  | --- | ---: | ---: | ---: | ---: |
+  | `read_text` of each of the 43 files under `standard_library`, 20 times | 174,835,115 | 175,194,417 | +0.21% | +1% |
+  | `fold_lines` over a 40 MB regular file, 10⁶ lines | 1,130,959,169 | 1,136,245,394 | +0.47% | +1% |
+  | `read_text` of a FIFO that `cat` feeds 40 MB | 399,079,124 | 426,945,825 | +6.98% | +8%, corrected from +5% |
+
+  **The FIFO read was over its ceiling.** The reader outruns `cat`, so each
+  of its 4,884 reads of about 8 KiB finds the FIFO empty and waits for the
+  next write. Main's blocking `read(2)` waited inside the read; 4e-2's
+  read waits in `select`, so the cancel can reach it, and then reads. A
+  bare loop of the same reads (`read-path/fifo-cost/`) costs 86 to 89
+  million instructions with blocking reads and 111 to 112 million with a
+  `select` before each, about 5,000 a wait, which is the whole difference.
+  Waiting only after an EAGAIN costs more, 117 to 122 million, since it
+  makes two calls a wait. So the cost is the cancellable wait itself, on
+  macOS; Linux's `poll` was not measured.
+
+  **The FIFO ceiling, corrected by the coordinator on 2026-11-28:**
+
+  | Ceiling | Old | New |
+  | --- | ---: | ---: |
+  | `read_text` of a FIFO fed by `cat` | +5% | +8% |
+
+  The +5% was the brief's estimate from sketches. The audit above puts the
+  whole difference in one `select` a wait, about 5,000 instructions, which
+  is the wait a cancel reaches and so what this landing exists to add; the
+  one alternative, waiting after an EAGAIN, measured worse. Each wait is
+  one the reader makes after outrunning its writer, so the time is spent
+  waiting either way, and the self-compile cost is unchanged. The ceiling
+  binds the median, +6.98%; the candidate's five samples run from +6.9% to
+  +8.5% of main's median.
+
+**Lines,** from `004aa7513`, with the review's fixes:
+- **production:** +318 and −95, so +223 net, against a ceiling of +235:
+  `fs.brp` +219 and −64, `blocking.brp` +60 and −22, `system.brp` +25 and
+  −5, `console.brp` +14 and −4. Before the fixes it was +203;
+- **test:** +791 and −69, so +722 net, against a ceiling of +740:
+  `fixtures/fs_lines_test.c` +464 and −7, `fixtures/blocking_test.c` +134
+  and −2, `fs_suite.brp` +77 and −6, `fixtures/fs_test.c` +49 and −38,
+  `fixtures/console_test.c` +39 and −15, `blocking_suite.brp` +23,
+  `console_suite.brp` +5 and −1. Before the fixes it was +675;
+- **docs:** both READMEs, `FILESYSTEM_DECISIONS.md` and this plan.
+
+The coordinator raised 4e-2's ceilings from +220/+620 to +235/+680 net for
+Keith's 2026-11-28 decision that a FIFO's end is final, in the console and
+the fs readers.
+
+**The test ceiling, corrected by the coordinator on 2026-11-28:**
+
+| Ceiling | Old | New |
+| --- | ---: | ---: |
+| Test lines | +680 | +740 |
+
+The review's two should-fixes each need a case: the cap place an uncap
+gives back (`cancel_before_uncap` and `uncap_passes_place` now read it),
+and an ended pipe that a failure does not keep (`ended_pipe_retries`, with
+the recorded `pipe` it injects into). Production stays at +235.
+
+**4h's obligations:**
+- **A read job is `FILE_READ`.** It classifies first: a whole-path read
+  with `blorp_fs_open_reading`, a reader native with
+  `blorp_fs_reader_source`, once per call.
+- **It uncaps once it classifies a stream,** `FIFO` or `STREAM`, with
+  `blorp_blocking_uncap`, and then reads with its cancel. A `FILE` or an
+  `ENDED` source never waits, so its job stays bounded.
+- **It keeps its descriptor through both phases until it closes it:** a
+  whole-path read closes after its reading phase, and a reader native
+  never closes; `fs.close` does.
+- **A reader's reading phase may swap the ended pipe** onto its
+  descriptor, under the fork lock's read side, on the helper.
+- **No close until the job finishes.** The swap is sound only because no
+  one closes a reader's descriptor during a read: a `Reader` is lent to a
+  scoped body, and only `with_reader` closes it, after the body returns.
+  Under the pool, the swap must stay inside the job's `run`, before its
+  finish.
+- **Open: what a cancelled file read returns,** so that code after a
+  cancel never sees a false error. A cancel in the middle of a character
+  now gives `InvalidUtf8` in `next_lines` and `read_text` (Differences,
+  above). 4h decides.
+
+**Not covered:**
+- **A named FIFO's second writer** is not read: the rule's cost. In the fs
+  readers it finds no reader, as after a close.
+- **The console's end is the process's:** a program cannot replace
+  descriptor 0, so the input whose end is final is the one the program
+  started with. A test that puts another input on descriptor 0 in place
+  sees the end.
+- **A stream drained between the wait and the read** waits again only on
+  a description with `O_NONBLOCK`. macOS's `/dev/stdin` is a dup that does
+  not take it, so a read of it then blocks, without its cancel.
+- **Linux leases:** an `O_NONBLOCK` open under a conflicting lease fails
+  with EWOULDBLOCK, as `OtherOs`, where it waited for the lease's break.
+- **4e-1's guard** cannot see a header included before the prelude; every
+  program opens with the prelude, and the fixtures now define the macro
+  first.
 
 ## Landings
 
@@ -4179,7 +4554,10 @@ compiled code.
        waiting, and the `fstat` that refuses a directory also tells a file
        from a stream. A stream's read waits for readiness beside a cancel.
        A read job counts against the cap until it finds a stream, and then
-       becomes cancellable.
+       becomes cancellable. A FIFO's end is final, in the console and the
+       fs readers.
+
+       See "Landing 4e-2 results".
    - **4h. A job for each other blocking native,** in fs and process,
      after 4e, whose design gives the fs reads their kinds.
    - **4f. The kernel module and its cell:**
