@@ -250,9 +250,13 @@ within a module.
 
 A `pure func` may call only pure functions; a plain `func` may call either.
 Purity is declared and checked, never inferred, and every body is checked,
-including unreachable ones. A violation points at the callee and suggests
-marking it pure or removing `pure` from the caller. Pure functions may mutate
-their own local variables.
+including unreachable ones. A violation names the callee and points at it.
+For a function of the program's own, it suggests marking the callee pure or
+removing `pure` from the caller. A library function's purity is fixed, so for
+one it says the callee reads or changes something outside the program, and
+suggests calling it from an impure function and passing its result in, or
+removing `pure` from the caller. Pure functions may mutate their own local
+variables.
 
 A `Void` function evaluates and discards its final expression, whatever its
 type. A statement before the final expression must have type `Void`; bind or
