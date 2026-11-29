@@ -257,7 +257,7 @@ The pipe is the fact's only record.
   then `select` 0, while a hung-up pty stays readable. Only a second ready
   read of 0 is `EndOfInput`; a wake byte between is `Resumed`.
 - **EIO** is `EndOfInput` at once.
-- **Any other errno faults,** as `io/clock`'s do, since none can reach a
+- **Any other errno faults,** as `time`'s clock functions do, since none can reach a
   held terminal. So `read_input` returns `TerminalInput`, with no
   `ReadInputError` (principle 10).
 
@@ -468,7 +468,7 @@ errno=saved_errno;
 
 Entry, for both labels. Natives take no Bool, so there are two labels,
 `terminal.enter_raw_mode` and `terminal.enter_alternate_screen`. The error
-codes are `io/terminal`'s own tags, as `_launch`'s are, or a negated
+codes are `terminal`'s own tags, as `_launch`'s are, or a negated
 errno.
 
 ```c
@@ -524,7 +524,7 @@ its raise returns.
 ### `read_input` on the console's buffer (`runtime/console.brp`)
 
 ```c
-enum blorp_terminal_input {      /* the reply's last byte; io/terminal.brp mirrors these by the suite's literals */
+enum blorp_terminal_input {      /* the reply's last byte; terminal.brp mirrors these by the suite's literals */
     BLORP_TERMINAL_TYPED=0, BLORP_TERMINAL_NOTHING_YET=1, BLORP_TERMINAL_RESUMED=2, BLORP_TERMINAL_END_OF_INPUT=3
 };
 uint8_t blorp_terminal_read_input_cancellable(int64_t nanoseconds,${byte_list_type} *reply,int64_t *error,int cancel){
@@ -561,7 +561,7 @@ return BLORP_FS_SUCCEEDED;
 **The reply's shape.** A native has one Ok payload, so the reply is the
 bytes and then a tag byte, as `capture` packs its reply.
 
-### The library (`io/terminal.brp`)
+### The library (`terminal.brp`)
 
 ```blorp
 -- The terminal while a scope holds it. Only this module builds one. A body
@@ -768,7 +768,7 @@ prototype's `terminal_suite.brp` and `fixtures/terminal_test.c`.
 | B: SIGSTOP then `fg` writes `?1049h` once | full take from held |
 
 **Elsewhere:**
-- `test_io/test_terminal_input.brp` tests the decoders against literal
+- `test_standard_library/test_terminal_input.brp` tests the decoders against literal
   codes, and each message.
 - The e2e fixture `terminal/input` runs with a pipe on stdin, giving
   `InputNotATerminal` with its message, and no size.

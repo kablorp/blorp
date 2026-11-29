@@ -202,7 +202,7 @@ has finished, and its bindings are visible after it.
 
 ```blorp
 import:
-    io/process: Command, Captured, CaptureError, capture
+    process: Command, Captured, CaptureError, capture
 
 func check_all(target: Path) -> Report:
     concurrent:                          -- these three run at the same time
@@ -516,7 +516,7 @@ that result at once, without starting anything.
 | `output` | The same kill, returning `Err(Unsuccessful(Cancelled))`, since it returns `Ok` only for an exit of 0. |
 | `run` (terminal) | Its child shares the program's process group, so a group kill would kill the program. It sends SIGKILL to the child's own PID, under a per-call lock, using the reservation `blorp_process_reap` already keeps against a reused PID. Grandchildren survive. |
 | `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. A FIFO's end is final: once a read has returned it, every later read returns it at once. |
-| `read_input` (`io/terminal`, `TERMINAL_INPUT_PLAN.md`) | Returns `NothingYet`. A cancel wins only in the wait, which consumes nothing, so pending bytes and the wake byte stay for the next reader. If a cancelled task's completed result is discarded, the job gives `Typed`'s bytes back and re-writes the wake byte for `Resumed`, so nothing drops either. |
+| `read_input` (`terminal`, `TERMINAL_INPUT_PLAN.md`) | Returns `NothingYet`. A cancel wins only in the wait, which consumes nothing, so pending bytes and the wake byte stay for the next reader. If a cancelled task's completed result is discarded, the job gives `Typed`'s bytes back and re-writes the wake byte for `Resumed`, so nothing drops either. |
 | `print`, `write`, `flush` | Not cancellable. The output still happens, under a line lock so lines never tear. A write to a full pipe can block without bound. |
 | File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. A FIFO's end is final, as the console's is. |
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
@@ -1111,7 +1111,7 @@ builtin label at parse time, but it reads only the library modules that
 - **A rotation before a module `src` imports uses a new label.** Running
   natives on helper threads does not need one. Emit calls each system
   operation's C directly, so the move is runtime C behind unchanged labels
-  and contracts, in `io/files` and `io/console` alike. Landing 4 therefore
+  and contracts, in `files` and `console` alike. Landing 4 therefore
   rotates nothing. It still measures the self-compile cost, since the
   compiler's own C changes.
 

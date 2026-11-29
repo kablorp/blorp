@@ -1,7 +1,9 @@
 # Process API
 
 `describe` below is history: the error unions implement `Stringable` instead
-(the `Stringable` landing). The module is now `io/process`. The `Path`
+(the `Stringable` landing). The module is now `process`: on 2026-11-29 the library dropped its `io/`
+folder (`LIBRARY_LAYOUT_PLAN.md`), and P7 and the landing records below keep
+the `io/` paths they were written with. The `Path`
 landing replaced `ProcessError` and
 `ProcessErrorKind` with one exact union per operation, none holding the
 program or the directory, and made `Command.directory` an `Option[Path]` and
@@ -48,7 +50,7 @@ Five types and six functions:
 
 ```blorp
 import:
-    io/process:
+    process:
         Command, Exit(Exited, Signaled, TimedOut), Captured, SystemCallError(...),
         FindProgramError(...), CaptureError(...), OutputError(...),
         command, capture, output, find_program
@@ -331,10 +333,10 @@ Ctrl-C reaches it, and nothing times out.
 
 ```blorp
 import:
-    io/terminal:
+    terminal:
         INTERRUPT_SIGNAL, TerminalCommand, RunExit(Exited, Signaled), RunError(...),
         terminal_command, run, exit_interrupted
-    io/process: SystemCallError(...), FindProgramError, find_program
+    process: SystemCallError(...), FindProgramError, find_program
     path: Path
 
 -- What to run on this terminal. Build one with `terminal_command`, then change
@@ -469,7 +471,7 @@ reads and writes files does: `Exit.Exited(status)` beside
   Ctrl-\ is `Signaled(3)`. Ctrl-C ends only the current child, so a caller
   that runs programs in turn must stop at `Signaled(INTERRUPT_SIGNAL)`, as a
   shell does, and once it has cleaned up end with `exit_interrupted` (P11,
-  in `io/terminal`); otherwise its loop goes on, which is what P11 fixes for
+  in `terminal`); otherwise its loop goes on, which is what P11 fixes for
   `blorp run`. `run`'s documentation says so.
 - **No group kill.** `run` returns when the child ends, and nothing is killed
   afterwards: a process the child started and left running goes on, as it
@@ -798,7 +800,7 @@ with the unmodified production fragments):
   `Signaled(15)`, and each `RunError` variant (a missing program, a plain
   file, a script without `#!`, a missing directory, a NUL, a bad variable
   name), with every `Stringable` text. The five phrases `RunError` shares
-  with `CaptureError` are written in both modules, as each `io/files/` union
+  with `CaptureError` are written in both modules, as each `files/` union
   writes its own; the suite asserts both, so they cannot drift apart
   unnoticed.
 - **Native probes:**

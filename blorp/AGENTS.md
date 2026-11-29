@@ -137,8 +137,8 @@ a `test_<name>/` subfolder when the module has many suites
 `test/test_main/`, with the `blorp` command as a user runs it; `blorp compile`
 end to end is `test/test_compile/`, `src/format/` is `test/test_format/`, and
 `test/test_lsp/` arrives with `src/lsp/`. A subject outside `src/` gets a folder
-named after it: `test_standard_library/` mirrors `standard_library/` (tests of
-`io/…` modules are in `test_io/…`), `test_scripts/` tests `scripts/`,
+named after it: `test_standard_library/` mirrors `standard_library/` (a test of
+`files/read.brp` is in `test_files/`), `test_scripts/` tests `scripts/`,
 `test_driver/` tests the test driver, `test_bootstrap/` tests the bootstrap
 resolver and `test_grammar/` tests the EBNF. [test/test_layout/](test/test_layout/)
 enforces which directory may import which, and fails for a `.brp` file under
@@ -174,7 +174,7 @@ constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once pe
 invocation with the compiler under test and passes a mode (`components`
 or `e2e`), the exact compiler and C compiler paths and, for the
 component modes, the link libraries as argv; the driver makes its own e2e work
-directory with `io/files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
+directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
 does not authorize alternate fixture mains or assertion frameworks.
 Port bounded suites incrementally through ordinary target TestSuites and real
 fixture mains. Existing fixture parity checks compare compiler outputs only;

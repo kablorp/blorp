@@ -11,7 +11,7 @@ const vscode = require('vscode');
 
 const EXTENSION_ID = 'blorp.blorp';
 const LIBRARY_ROOT = path.resolve(__dirname, '..', '..', '..', 'blorp', 'standard_library');
-const PRINT_LIBRARY_PATH = '/io/console/output.brp';
+const PRINT_LIBRARY_PATH = '/console/output.brp';
 // How long the server may take to publish a broken file's diagnostics, and a
 // restarted client to answer, at -O0.
 const DIAGNOSTICS_TIMEOUT_MS = 20000;

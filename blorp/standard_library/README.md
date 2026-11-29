@@ -1,5 +1,47 @@
 # Blorp standard library
 
+## Index
+
+Modules are grouped by topic, not by effect. A module may mix pure and impure
+functions; the signature says which is which: `pure func` against `func`. Each
+line names a root module or folder, its topic, and whether it is pure, mixed
+(naming the impure part) or impure.
+
+| Module | Topic | Purity |
+| --- | --- | --- |
+| `_base` | the builtin types and the core traits | pure |
+| `prelude` | the implicit import of user modules | pure |
+| `_methods` | the implicit import of library modules | pure |
+| `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure |
+| `_launch` | what `process` and `terminal` share to start a program | internal, pure |
+| `bits`, `bool`, `float`, `int`, `math`, `uint8` | number, bit and Boolean operations | pure |
+| `bytes`, `string` | byte sequences and text | pure |
+| `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
+| `json` | RFC 8259 JSON | pure |
+| `path` | logical paths | pure |
+| `concurrency` | `parallel_map` on the thread pool | pure |
+| `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
+| `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
+| `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |
+| `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering |
+| `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure |
+| `environment` | the current directory | mixed: `get_current_directory` |
+| `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` |
+| `terminal` | running a program on this terminal | mixed: `run` and `exit_interrupted` |
+
+Three things the table does not say:
+
+- `_base` is importable: any module may import it. `_launch` and
+  `_native_errors` are internal and not API. Blorp has no module-internal
+  visibility, so their names are public, and only convention keeps programs
+  from importing them.
+- `console/` is the standard streams of the program, piped or not.
+  `terminal` is the terminal the program runs in.
+- `process` captures a program's output. `terminal.run` hands the program the
+  terminal instead.
+
+## Overview
+
 These modules are compiled by Blorp for input programs. They are separate
 from the legacy library, preserved at
 [`standard_library/src/`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/). All active Blorp tests
@@ -18,7 +60,7 @@ The library root contains three designated foundation modules:
   `Negatable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
 - `prelude.brp` imports the base types, the operation modules' methods and
-  `io/console/output`'s `print` and `print_error`. It
+  `console/output`'s `print` and `print_error`. It
   is the implicit import of user modules: application roots and ordinary user
   helper modules receive its selections, and it cannot be imported explicitly.
 - `_methods.brp` imports the methods of Option, Result and Bool. It is the
@@ -26,8 +68,8 @@ The library root contains three designated foundation modules:
   `result` and `bool`, which it imports, receives its `methods` selections,
   and it cannot be imported explicitly.
 
-A library module may live in a folder, as `io/environment.brp` imported
-as `io/environment`. A module file may not sit beside a folder of the same name; the
+A library module may live in a folder, as `files/read.brp` imported
+as `files/read`. A module file may not sit beside a folder of the same name; the
 loader rejects an import that passes through such a name. On disk any folder
 counts, but the embedded library records only `.brp` files, so a folder with none
 (a README alone) does not count there.
@@ -74,7 +116,7 @@ trait default. Imported `INT_MIN`
 and `INT_MAX` are closed scalar literals, with no runtime global storage.
 The [imports design](../README.md#modules-imports-and-the-prelude) defines the full rules.
 
-`io/environment.brp`'s explicit `get_current_directory()` import returns
+`environment.brp`'s explicit `get_current_directory()` import returns
 `Result[Path, CurrentDirectoryError]`: a `Path`, or `NotFound`, `PermissionDenied`,
 `InvalidUtf8`, `Unreachable` or `OtherOs(Int)`. The `system.current_directory`
 native returns the path as a String or an Int code of the file protocol, which a
@@ -132,19 +174,19 @@ logical `shift_right` on Int; a shift count outside 0 to 63 gives 0.
 `random.brp` has the pure SplitMix64 generator `Random`: `seeded`, `next_int`,
 `next_below`, `next_float` and `split` (which derives a gamma for the second
 generator, as Java's `SplittableRandom` does), each returning the next generator.
-It matches that class draw for draw, and is not cryptographic.
-
-`io/random.brp` has the impure seeds: `random_seed` (getentropy),
-`random_generator`, and `random_below` and `random_float`, which seed and draw once.
-`random_seed` stops the program through `fault` if the OS entropy source fails.
+It matches that class draw for draw, and is not cryptographic. It also has the
+impure seeds: `random_seed` (getentropy), `random_generator`, and
+`random_below` and `random_float`, which seed and draw once. `random_seed`
+stops the program through `fault` if the OS entropy source fails.
 
 `time.brp` has `Duration`, never negative and saturating: `nanoseconds`,
 `milliseconds`, `seconds`, `to_nanoseconds`, `to_seconds`, `+`, `-` and
-comparison. `io/clock.brp` has the impure `elapsed()`, a monotonic Duration
-counted from program start, `sleep(duration)` and `sleep_until(deadline)`. It is the
-pre-fiber form, which the concurrency plan replaces.
+comparison. It also has the impure clock: `elapsed()`, a monotonic Duration
+counted from program start, `sleep(duration)` and `sleep_until(deadline)`. The
+clock stays in `time`; the concurrency plan's landing 5 changes how `sleep`
+blocks, not where it lives.
 
-`io/console/` has one module per error type, and reads and writes `Bytes`:
+`console/` has one module per error type, and reads and writes `Bytes`:
 
 - `output.brp`: `print` and `print_error`, and the byte writes `write`,
   `write_error` and `flush`. A write a closed pipe refuses is dropped.
@@ -431,25 +473,26 @@ rejected and `int: Int methods` uses `int`'s functions on Int; no module
 reexports another module's types or methods. The prelude is a compiler input and
 cannot be imported explicitly.
 
-`io/console/output.print_error(String) -> Void` concretely adapts the host Stringable API.
+`console/output.print_error(String) -> Void` concretely adapts the host Stringable API.
 It borrows its input, writes counted bytes to stderr once, and attempts LF only
 following a full transfer; short writes (including EINTR) stop without retry.
 The host attempts LF after short writes as well. Neither API reports delivery.
 
-There is no shared file error type. Each `io/files/` module owns the error union of
+There is no shared file error type. Each `files/` module owns the error union of
 its operations, and the error carries no path: the caller knows the path and
-words it as `"${path}: ${error}"`. `io/_errors.brp` owns typed native error kinds
-and their explicit wire encoding. Its encoder is exhaustive; its decoder's
+words it as `"${path}: ${error}"`. `_native_errors.brp` owns typed native error kinds
+and their explicit wire encoding, and `fault`, which stops the program on a
+reply a native never sends. Its encoder is exhaustive; its decoder's
 inventory order and compiler variant tags do not determine wire values.
 Operation decoders preserve unsupported and unknown codes as `OtherOs` with the
-original code negated. `io/_errors` is internal by convention only: Blorp has
+original code negated. `_native_errors` is internal by convention only: Blorp has
 neither re-exports nor module-private imports, so its types and helpers are
 public by necessity, but they are not part of the library's API. Programs should
 not import it, and it may change without notice. (`_base`, the foundation
 module, is the other underscore module, and any module may import it.) The
-decoders in the `io/files/`, `io/environment`, `io/process` and `io/terminal` modules
+decoders in the `files/`, `environment`, `process` and `terminal` modules
 are public for the same reason: tests bind them to literal codes, and they are not API.
-`io/_launch`, which `io/process` and `io/terminal` share, is internal in the same way.
+`_launch`, which `process` and `terminal` share, is internal in the same way.
 
 ### JSON
 
@@ -524,7 +567,7 @@ result, and parsing and rendering cost time linear in them.
 
 ### The file modules
 
-The filesystem library is one module per operation under `io/files/`; import each
+The filesystem library is one module per operation under `files/`; import each
 explicitly. Every operation takes a `Path` and returns a union that holds only
 the failures that operation can cause (races count: another process can swap a
 directory in during the call). A union is the error: there is no separate kind
@@ -539,7 +582,7 @@ fits beside `print` and the other effects, and
 this way. The text of a variant is fixed (`"no such file"`, `"permission
 denied"`), never `strerror` text.
 
-| Module (`io/files/…`) | Operations | Error | Variants |
+| Module (`files/…`) | Operations | Error | Variants |
 | --- | --- | --- | --- |
 | `read` | `read_text`, `read_bytes`, `fold_lines`, `with_reader`, `read_chunk` | `ReadError` | `NotFound` `PermissionDenied` `NotADirectory` `IsADirectory` `FileTooLarge` `InvalidUtf8` `OtherOs` |
 | `write` | `write_text`, `write_bytes`, `with_atomic_writer`, `write_all` | `WriteError` | `NotFound` `PermissionDenied` `AlreadyExists` `NotADirectory` `IsADirectory` `DirectoryNotEmpty` `NotARegularFile` `ReadOnlyFilesystem` `NoSpace` `FileTooLarge` `OtherOs` |
@@ -557,7 +600,7 @@ a `NotFound` can be imported together:
 
 ```blorp
 import:
-    io/files/read: ReadError, read_text
+    files/read: ReadError, read_text
     path: Path
 
 -- A missing file is no failure here; any other result stays.
@@ -716,7 +759,7 @@ A caller that mixes operations writes its own error union and wraps with a
 
   ```blorp
   import:
-      io/files/read: ReadError, fold_lines
+      files/read: ReadError, fold_lines
       path: Path
       string: String methods
 
@@ -800,14 +843,14 @@ pass. `run_suite_result` prints results and returns `TestCounts { passed, failed
 
 ## Process execution
 
-`io/process` runs a program, waits for it and keeps what it printed. A program
-that should share this terminal instead, as a shell does, is `run` in `io/terminal`
+`process` runs a program, waits for it and keeps what it printed. A program
+that should share this terminal instead, as a shell does, is `run` in `terminal`
 (below). The prelude and compiler source do not import either. [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
 records the design and its decisions.
 
 ```blorp
 import:
-    io/process:
+    process:
         Command, Exit(Exited, Signaled, TimedOut), Captured, CaptureError, FindProgramError,
         OutputError, command, capture, output, find_program
     path: Path
@@ -874,22 +917,22 @@ value, so the wrapping is a `match` or a lambda.
 - `exit.succeeded()` is `Exited(0)`. Every error union is `Stringable`
   with fixed text and no program or directory: `Unsuccessful` is "exited 2"
   followed by the child's stderr, and `DirectoryFailed(cause)` is "cannot
-  enter the directory: <cause>". A `SystemCallError` is worded like the `io/files/` errors
+  enter the directory: <cause>". A `SystemCallError` is worded like the `files/` errors
   words the errno.
 
 ### Running a program on this terminal
 
-`io/terminal` is `run`: the child gets this process's terminal, as with
+`terminal` is `run`: the child gets this process's terminal, as with
 `system(3)`, Python's `subprocess.run` and Go's `cmd.Run` with inherited descriptors.
 It is a module of its own because its `RunExit` and `RunError` use variant names
-(`Exited`, `ContainsNul`) that `io/process`'s unions already hold; a file that uses
+(`Exited`, `ContainsNul`) that `process`'s unions already hold; a file that uses
 both qualifies one set, as `Exit.Exited(status)` beside `RunExit.Exited(status)`.
 `blorp run` and `blorp test` need exactly this: the user's program runs on the user's
 terminal and gets its Ctrl-C, and the caller survives it.
 
 ```blorp
 import:
-    io/terminal:
+    terminal:
         INTERRUPT_SIGNAL, RunExit(Exited, Signaled), RunError, terminal_command, run, exit_interrupted
     path: Path
 

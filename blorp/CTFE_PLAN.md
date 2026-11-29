@@ -921,6 +921,28 @@ private-variants landing 3.
 - **No grammar change.** `initializer` already takes an expression
   (`grammar.ebnf:651`).
 
+**K5: NaN's sign, in three steps.** K5 changes what `float.copysign`
+computes, so it follows [Changing a primitive](#changing-a-primitive).
+
+- **K5a, the new operation.** The label `float.copy_sign` names
+  `FloatCopySignNanPositive`, whose C, `blorp_float_copy_sign`, counts a NaN
+  sign as positive. Nothing in the library calls it yet, and `evaluate`
+  rejects it as not yet hosted.
+- **The rotation.** The seed built from K5a's commit on main hosts the label.
+  It also carries L3, which L4 needs, and the five operations L3 left
+  unhosted.
+- **K5b, the switch.** `copysign`'s body names the new label and `evaluate`
+  delegates it. The old operation, its label and its `copysign` C call are
+  deleted, and the new operation takes the old one's name. NaN's sign is then
+  unobservable, so `emit` writes every NaN as `NAN`.
+
+Two simpler routes fail. Editing `float.copysign` in place would leave
+`evaluate` calling the seed's old operation until the rotation, so on x86-64 a
+constant would disagree with run time, unless `copysign` and `abs` were
+rejected in constants meanwhile. Guarding `copysign` in the library alone
+would leave the NaN sign observable, because a program may declare
+`builtin("float.copysign")` itself.
+
 **L4: consumers.** After private-variants landing 4, and the seed rotation
 that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,
 `PROGRAM_NAMES`, an empty assembly, `STRING_APPEND_INT_RUNTIME` and the Bytes
@@ -941,6 +963,9 @@ the landing for a growth audit (`../AGENTS.md`).
 | L1 | +0.1% | +0.05% | +0.1% | +20 | +150 |
 | L2 | +0.2% | +0.1% | +0.2% | +720 (was +650) | +1,240 (was +700) |
 | L3 | +0.5% | +0.5% | +0.5% | +2,870 (was +2,850, then +2,100, first +1,300) | +1,900 |
+| K5a | +0.1% | +0.05% | +0.1% | +30 | +80 |
+| K5 rotation | reported | reported | reported | 0 | 0 |
+| K5b | +0.1% | +0.05% | +0.1% | 0 | +40 |
 | L4 | reported | reported | reported | 0 | 0 |
 
 **L2's line ceilings were corrected on 2026-11-28** by the coordinator, under
@@ -1134,7 +1159,7 @@ with ownership unchanged and the output identical.
 `main.parse_command`.
 
 **The decoder witness** (`decoder/decoder.brp`). It runs 4,096 rounds that
-decode codes 2, 12 and −37 through `io/_errors.native_error_kind`, which
+decode codes 2, 12 and −37 through `_native_errors.native_error_kind`, which
 reads `NATIVE_ERROR_KINDS`. `decoder_static.py` hand-writes L2's C for that
 read.
 

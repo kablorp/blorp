@@ -1,8 +1,9 @@
 # Organize the standard library by topic, not by effect
 
-Status: approved by Keith on 2026-11-29. It was proposed on 2026-11-28 with
-a spike (`spike/library-layout` at `ba1a4db34`, never to land). Keith made two
-decisions, D1 and D2 below. One landing.
+Status: landed on 2026-11-29, in one landing, after Keith approved it the
+same day. It was proposed on 2026-11-28 with a spike (`spike/library-layout`
+at `ba1a4db34`, never to land). Keith made two decisions, D1 and D2 below.
+The landing's evidence is under Measurements, "Landing".
 
 ## Problem
 
@@ -461,11 +462,11 @@ gh workflow run blorp.yml --ref <branch>   # src and the library change
 
 ## Acceptance criteria
 
-- [ ] `git ls-files blorp/standard_library blorp/test/test_standard_library | grep -E '(^|/)(io|test_io)/'`
+- [x] `git ls-files blorp/standard_library blorp/test/test_standard_library | grep -E '(^|/)(io|test_io)/'`
       prints nothing.
-- [ ] `git grep -nE '^ +io/' -- '*.brp' ':!**/library_inputs/**'` prints
+- [x] `git grep -nE '^ +io/' -- '*.brp' ':!**/library_inputs/**'` prints
       nothing.
-- [ ] The stale-path check finds nothing outside the leave-alone files and
+- [x] The stale-path check finds nothing outside the leave-alone files and
       dated history:
 
       ```sh
@@ -474,14 +475,14 @@ gh workflow run blorp.yml --ref <branch>   # src and the library change
       ```
 
       The landing lists every remaining line, with the reason it stays.
-- [ ] `make -C blorp test` passes. The spike's did.
-- [ ] `self-compile-cost origin/main HEAD` reports:
+- [x] `make -C blorp test` passes. The spike's did.
+- [x] `self-compile-cost origin/main HEAD` reports:
       - identical fixed-input C;
       - unchanged fixed-input allocations;
       - no repeatable rise in instructions above 0.2%.
 
       The spike's results are under Measurements.
-- [ ] Compile allocations, measured as in Load cost on the final commit, stay
+- [x] Compile allocations, measured as in Load cost on the final commit, stay
       within these ceilings:
       - `print("hi")`, `concurrency: parallel_map` and
         `process/run_terminal`: at most base + 20;
@@ -489,10 +490,10 @@ gh workflow run blorp.yml --ref <branch>   # src and the library change
       - pure `random`: at most base + 3,250;
       - `files/read`: at most base + 400;
       - `clock/frames` and `random/draws`: at most base − 16,000.
-- [ ] Production lines (`blorp/src` and `blorp/standard_library`) do not grow.
+- [x] Production lines (`blorp/src` and `blorp/standard_library`) do not grow.
       The spike's changed `blorp/src` by +24 −24 and
       `blorp/standard_library` by −7 net.
-- [ ] A program importing `io/files/read`, compiled against the embedded
+- [x] A program importing `io/files/read`, compiled against the embedded
       library (no `--library-root`), fails at load with the loader's existing
       message, at the import's span:
 
@@ -502,7 +503,8 @@ gh workflow run blorp.yml --ref <branch>   # src and the library change
       ```
 
       With `--library-root`, the path is the root's.
-- [ ] CI's `blorp.yml` passes on the landing branch.
+- [x] CI's `blorp.yml` passes on the landing branch (run 46281470220, on
+      `5b60bae87`).
 
 ## Release strategy
 
@@ -551,3 +553,92 @@ Line changes against base, from `git diff --numstat`:
 The library loses 7 lines: the two import blocks and headers that the merges
 remove. The spike did not touch the documents. The landing adds those
 changes.
+
+### Landing
+
+- **Host:** an Apple M4 with 10 cores, running macOS 26.7.1.
+- **Revisions:** base `43c318e6a` (origin/main, this plan's commit);
+  candidate `4f66cca56`, the landing commit before this subsection was added
+  (it differs from the final commit only in this file). The code move is the
+  spike's two commits, cherry-picked onto main (no conflicts), then the help
+  text, the e2e ceilings and the documents.
+- **Commands:**
+  - `make -C blorp test`, which passed (exit 0, no `[FAIL]`);
+  - `blorp/scripts/self-compile-cost origin/main HEAD --rounds 3 --output
+    blorp/build/library-layout-landing/self-compile`;
+  - for each Load cost row, `BLORP_LEAK_CHECK=strict blorp/build/blorp-test
+    compile <program> --library-root blorp/standard_library -o <scratch>.c`,
+    run on each side's own `blorp-test`.
+- **Samples:** in the worktree's ignored
+  `blorp/build/library-layout-landing/`: `make-test.log`, `self-compile.log`
+  and `self-compile/`, `load-base.txt`, `load-cand.txt`, `load.sh` and
+  `load-programs/` (the four programs that import no `io/` path).
+
+Load cost, base against the landing, with the ceiling each row holds to:
+
+| Program | Base | Landing | Change | Ceiling |
+| --- | ---: | ---: | ---: | --- |
+| `print("hi")` | 59,594 | 59,583 | −11 | base + 20 |
+| pure `time` | 72,482 | 75,957 | +3,475 (+4.8%) | base + 3,500 |
+| pure `random` | 75,962 | 79,157 | +3,195 (+4.2%) | base + 3,250 |
+| `concurrency: parallel_map` | 61,705 | 61,699 | −6 | base + 20 |
+| `fixtures/clock/frames.brp` | 101,166 | 84,825 | −16,341 (−16.2%) | base − 16,000 |
+| `fixtures/random/draws.brp` | 106,961 | 90,612 | −16,349 (−15.3%) | base − 16,000 |
+| `fixtures/files/read.brp` | 137,033 | 137,388 | +355 (+0.26%) | base + 400 |
+| `fixtures/process/run_terminal.brp` | 147,126 | 147,136 | +10 | base + 20 |
+
+The base moved from the spike's (CTFE L3 landed), so the absolute counts differ
+from the table under Load cost. The changes agree with the spike's to within 60
+allocations. The `random_draws` and `clock_frames` e2e ceilings in
+`test/test_compile/operators.brp` are now 90,618 and 84,831: the measured count
+plus 6, as the old ceilings sat 6 above the base counts. Their instruction
+ceilings are unchanged and the suite passes.
+
+Self-compile cost, `--rounds 3`:
+
+| | base | candidate | change |
+| --- | ---: | ---: | ---: |
+| fixed input allocations | 14,453,709 | 14,453,709 | +0.0000% |
+| fixed input peak heap, bytes | 198,744,041 | 198,744,041 | +0.0000% |
+| fixed input instructions, median of 3 | 14,637,471,828 | 14,638,913,739 | +0.0099% |
+| own source allocations | 14,453,709 | 14,453,054 | −0.0045% |
+| own source instructions, median of 3 | 14,656,808,637 | 14,647,125,103 | −0.0661% |
+
+The fixed-input C is identical, with hash `7329eaf006927c82` on both sides.
+
+Line changes against base, from `git diff --numstat origin/main HEAD`, with
+renames followed:
+
+| Area | Added | Removed | Net |
+| --- | ---: | ---: | ---: |
+| `blorp/src` | 24 | 24 | 0 |
+| `blorp/standard_library`, `.brp` | 183 | 188 | −5 |
+| `blorp/standard_library/README.md` | 74 | 31 | +43 |
+| `blorp/test` | 159 | 167 | −8 |
+
+Production code does not grow. The README rows are the new index and the
+reworded passages.
+
+The stale-path check leaves only these lines, each dated history or an
+option's text as written then:
+
+- `CONCURRENCY_PLAN.md:3689` and `:3998` (landing records naming `test_io`)
+  and `:4592` (names the move itself);
+- `FILESYSTEM_DECISIONS.md:3`, `:5`, `:17`, `:34`, `:765`, `:1113` and
+  `:1407` (what the `io/` names were, and commits that used them);
+- `GAMES_PLAN.md:304`, `:306`, `:311`, `:460`, `:471` and `:2024` (option (a)
+  as proposed, the W0 landing record, and decision G2 as it was before D1);
+- `LSP_PLAN.md:2063` to `:2068` (the landing that created `console/`);
+- `NEXT.md:149`, `:150` and `:220` (landing records) and `:241`, `:242` (this
+  plan's own entry);
+- `PROCESS_DECISIONS.md:518` to `:775` (decision P7 and the landing records,
+  which keep the paths they were written with; the file's opening says so);
+- `STRING_PLAN.md:86` and `:668` (`io/fs.brp`, a module that was already gone);
+- `test_nested_modules.brp:61`, a comment on the loader's synthetic library.
+
+`editor/vscode/test/suite.js`'s `PRINT_LIBRARY_PATH` is now
+`/console/output.brp`. No gate runs the editor tests, so it is unverified.
+A program importing `io/files/read` fails with `error: could not read module
+<standard library>/io/files/read.brp: no such file` and the loader's help line,
+at the import's span, against the embedded library, and with the root's path
+under `--library-root`.
