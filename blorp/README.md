@@ -1643,8 +1643,6 @@ that private Int handle and a `List[UInt8]`, while finish/discard take only the
 handle. All three return `Result[Void, Int]`. These operations are impure,
 nongeneric, borrow their parameters, and produce fresh Result payloads. A
 writer remembers its first write error and cannot publish after that failure.
-Public reader/writer scopes are deferred until the bootstrap seed supports
-these compiler mechanisms.
 
 The console builtins `console.write`, `console.write_error`, `console.flush`,
 `console.read_line` and `console.read_exact` carry standard streams as bytes,
@@ -1660,8 +1658,8 @@ only at end of input, never reserving the count, and reads nothing for a count
 of zero or less. Once a read has returned the end of a FIFO or pipe, every later
 read returns the end at once, so a second writer's bytes go unread; the end of a
 file, or a terminal's ^D, is not final. Both reads share standard input's one
-buffer, flush standard output first so a prompt shows before the program
-waits, and drop bytes already read if the read then fails. The writes and the
+buffer, flush standard output before waiting for input so a prompt shows,
+and drop bytes already read if the read then fails. The writes and the
 flush run under the SIGPIPE guard `process.capture` uses, so a reader that has
 gone is an error, not the end of the program. Every console operation also
 closes standard output at exit under that guard, so the final flush cannot
@@ -1696,6 +1694,8 @@ publishes each analysis's errors as diagnostics, as `blorp compile` would
 report them, without needing `main`. Positions count UTF-8 bytes when the
 editor offers them and UTF-16 units otherwise, and LF, CRLF and a lone CR each
 end a line. The editor sends each open file's whole text with every change.
+Header field names are case-insensitive; repeating `Content-Length` ends the
+session with a framing error even when its spellings differ in case.
 
 Each open file is the root of its own program: the file, the modules it
 imports and the standard library built into blorp, which every analysis reads,
@@ -1782,6 +1782,9 @@ grows, and each item replaces the word before the cursor. It holds:
   them;
 - after `Union.`, the variants the module may name: all of its own, and
   another module's public ones.
+
+The keyword list omits the foundation-only `type` declaration and the native-body
+marker `builtin`.
 
 A completion does not wait for the program to be analysed. The locals, a
 value's members and the module's names come from a probe: the open file's
