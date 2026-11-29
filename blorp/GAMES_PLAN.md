@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 9, 2026-11-28.
+Status: revision 10, 2026-11-28.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -13,6 +13,8 @@ Status: revision 9, 2026-11-28.
 - **Revision 9,** at Keith's word: after W5's seed rotation, the math
   functions move into `float.brp` and `int.brp`, and `math` is deleted
   (G1).
+- **Revision 10:** terminal input's design, `TERMINAL_INPUT_PLAN.md`, is
+  approved (G25 to G33).
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -169,7 +171,8 @@ this plan. Landings then fall into two groups.
 
 **Ready to brief and implement now.** Each has a settled design, and its
 work is mostly mechanical:
-- **W0,** one landing per area, against the requirements below.
+- **W0,** one landing per area, against the requirements below. Terminal
+  input follows `TERMINAL_INPUT_PLAN.md`, as landings A and B.
 - **W6:**
   - `zip`, `enumerate`, `fold` and `sum`;
   - `Int.abs`, `UInt8.to_float`, `to_bits` and `float_from_bits`;
@@ -194,10 +197,10 @@ work is mostly mechanical:
 - **W9:** its module and type names need ergonomics input.
 - **G18, G19 and G20,** each a small design with parser or ergonomics input.
 - **G22:** measure the corpus diff first.
-- **W0's `with_alternate_screen`,** whose restore on a signal needs a
-  design: leaving and re-entering the alternate screen and the cursor on
-  SIGTSTP and SIGCONT, not only raw mode.
 - **W6's infallible system-call form for `fault`.**
+
+W0's `with_alternate_screen` was in this group until its design step,
+`TERMINAL_INPUT_PLAN.md`, approved on 2026-11-28.
 
 ## W0: core libraries
 
@@ -306,6 +309,17 @@ need.
   Record the move in the concurrency plan.
 
 **Terminal input (`io/terminal`).**
+- **The design:** `TERMINAL_INPUT_PLAN.md`, approved 2026-11-28 (G25 to
+  G33). It is the specification for this area, and its two landings, A and
+  B, are ready to brief.
+- **Where it departs from the requirements below:**
+  - `read_input` takes the lent `Terminal`, and returns no `Result` (G25,
+    G32);
+  - `process.run` refuses inside a scope, instead of arming through its
+    swap (G26);
+  - the timeout has no cap (G28);
+  - a background continue, or a background entry, stops the program until
+    `fg` (G29).
 - **The interface:**
   - `with_raw_mode[T, E](body, on_error)`, the scoped primitive, after
     `with_reader`;
@@ -1656,7 +1670,8 @@ module waits for W0.
 | `UInt8.to_float` | `channel.to_int().to_float()` | add it |
 | Float bits | a state hash spells every Float as text, about 40 KB per hash | `to_bits(Float) -> Int` and `float_from_bits(Int) -> Float`, natives. A name of its own avoids a clash with a later `float32_from_bits`, since both take an Int. A negative Float gives a negative Int. NaN's sign differs between x86-64 and arm64 (`CTFE_PLAN.md`), so the bits are exact but not the same everywhere for NaN. |
 | Text to stdout without a newline | a frame goes through `write(to_bytes(text))`, a copy | `print_inline(text)` and `print_error_inline(text)` in `io/console/output`, which pair with `print` and `print_error` and do not read like `io/files`' `write_text(path, text)` |
-| An alternate-screen scope's restore | Ctrl-C leaves a full-screen program's alternate screen and hidden cursor behind, and the prototype needed a shell wrapper | W0 names `with_alternate_screen`. Its restore on a signal or an abort runs in the same handler that restores raw mode, which writes the escapes with `write(2)`, an async-signal-safe call. It is best-effort until a pty test proves each path. |
+| An alternate-screen scope's restore | Ctrl-C leaves a full-screen program's alternate screen and hidden cursor behind, and the prototype needed a shell wrapper | Designed in `TERMINAL_INPUT_PLAN.md`, landing B: the handler that restores raw mode also leaves the alternate screen, and a pty test proves each path. |
+| Key decoding | an arrow key is an escape sequence, which can arrive split across two `read_input` results | a decoder that returns the keys it finds and carries an unfinished sequence to the next result. It follows `TERMINAL_INPUT_PLAN.md`'s landing A; until then, its README gives the rule: keep leftover bytes and put them before the next result. |
 | `fault` | lives in `io/_launch` and prints "process runtime defect" | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
@@ -1996,6 +2011,9 @@ fixed layout.
 is revised: they move there, and `to_float(Int)` into `int.brp`, in the
 landing after W5's seed rotation, and `math` is deleted (revision 9).
 
+**Keith, 2026-11-28, on terminal input:** "Accept all". G25 to G33, in
+`TERMINAL_INPUT_PLAN.md`, are accepted as recommended (revision 10).
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |
@@ -2023,3 +2041,12 @@ landing after W5's seed rotation, and `math` is deleted (revision 9).
 | G22 | The chain rule: break only when needed, if the diff is acceptable | (a) yes |
 | G23 | Structured results from C come back as CBOR in Blorp's profile, decoded by a `cbor` module; structured arguments keep `binary`'s fixed layout; bulk data stays in typed Lists; C never parses | decided |
 | G24 | A write-only C writer, `blorp_cbor_writer.h`, on every adapter's include path | recommended (a) |
+| G25 | The terminal scopes lend a `Terminal`, which `read_input` takes | yes |
+| G26 | One user of the terminal at a time: `process.run` inside a scope refuses with `TerminalHeld` | (b) yes |
+| G27 | Raw mode also clears IEXTEN and ICRNL, so Enter is 13 | yes |
+| G28 | `read_input`'s timeout has no cap; long waits sleep in steps of a day | yes |
+| G29 | A background continue or entry stops the program until `fg` | yes |
+| G30 | One `TerminalError` for both scopes | yes |
+| G31 | Terminal input lands as A, raw mode with every restore, then B, the alternate screen | yes |
+| G32 | `read_input` returns `TerminalInput` directly: EIO is `EndOfInput`, and any other errno faults | yes |
+| G33 | A direct-C test wrapper may stall a call, or flush the input queue, once before passing it through; landing A amends `blorp/AGENTS.md`'s wording | approved |

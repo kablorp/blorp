@@ -516,6 +516,7 @@ that result at once, without starting anything.
 | `output` | The same kill, returning `Err(Unsuccessful(Cancelled))`, since it returns `Ok` only for an exit of 0. |
 | `run` (terminal) | Its child shares the program's process group, so a group kill would kill the program. It sends SIGKILL to the child's own PID, under a per-call lock, using the reservation `blorp_process_reap` already keeps against a reused PID. Grandchildren survive. |
 | `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. |
+| `read_input` (`io/terminal`, `TERMINAL_INPUT_PLAN.md`) | Returns `NothingYet`. A cancel wins only in the wait, which consumes nothing, so pending bytes and the wake byte stay for the next reader. If a cancelled task's completed result is discarded, the job gives `Typed`'s bytes back and re-writes the wake byte for `Resumed`, so nothing drops either. |
 | `print`, `write`, `flush` | Not cancellable. The output still happens, under a line lock so lines never tear. A write to a full pipe can block without bound. |
 | File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. |
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
@@ -3828,6 +3829,13 @@ Both sides print the same.
   on macOS, so a cancel reaches a read of a blocking `/dev/tty`.
 - **An in-place read** waits for the lock, so it must not run while the
   kernel admits readers.
+- **The terminal's `read_input`** (`TERMINAL_INPUT_PLAN.md`, from the
+  games plan's W0):
+  - its blocking job, counted among the console readers admitted one at a
+    time;
+  - a rule for a terminal scope entered during another task's
+    `process.run`, such as a `ChildRunning` refusal;
+  - keeping the refusal of a `Terminal` resource in impure tasks.
 
 ### Landing 4e-1 results
 
