@@ -364,10 +364,6 @@ None of these is planned yet. Each wants its own short design or brief.
   - **Namespace `ResolvedName` rows are heap records,** about 8.6k allocations
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.
-  - **`scripts/self-compile-cost` cannot measure a change that makes a base
-    role mandatory.** Its fixed-input workload compiles the base's library with
-    the candidate compiler, which now rejects a base without the role. UInt8
-    L3 took the fixed input from the candidate tree with an uncommitted copy.
 - **Peak heap is in the pinned seed** (`blorp-seed-d62b0aacb2f1`, rotated
   2026-11-13 with the process plan's L4). A diagnostic build's strict run
   ends with `blorp: peak heap: N bytes`, and `scripts/self-compile-cost` now

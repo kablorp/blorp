@@ -2128,6 +2128,7 @@ into callers.
 
 ```sh
 blorp/scripts/self-compile-cost BASE CANDIDATE [--rounds N] [--optimize LEVEL] [--output DIR]
+                                [--fixed-input base|candidate]
 ```
 
 Compares two git revisions' cost compiling Blorp. It builds each from the
@@ -2137,9 +2138,13 @@ source compiled by both compilers (so only the compiler differs) and each
 revision's own source, it prints strict-leak-check allocations (a leak fails
 the run) and peak heap, and the median retired instructions of `--rounds`
 (default 11) alternating runs from `/usr/bin/time -l` or `perf stat`. It also
-says whether both compilers emit identical C for the fixed input. A compiler's
-own runtime comes from the pinned seed, so the peak heap reads `missing`, with
-a note, for a revision whose seed predates the peak heap line.
+says whether both compilers emit identical C for the fixed input. With
+`--fixed-input candidate` the fixed input is the candidate's source instead,
+for a candidate that rejects the base's, such as one that removes a builtin
+label the base's library still uses; the columns and the sign of each change
+still read from base to candidate, and the identity line names that input. A
+compiler's own runtime comes from the pinned seed, so the peak heap reads
+`missing`, with a note, for a revision whose seed predates the peak heap line.
 
 Each run has its own directory,
 `blorp/build/self-compile-cost/<base>-<candidate>/run-<random>/`, so

@@ -224,16 +224,17 @@ and the whole compilation, with source, binary, flags, inputs and output
 identity. The full record goes in the owning plan and raw samples under
 `build/`; the commit message carries only the headline numbers.
 `blorp/scripts/self-compile-cost` measures the whole compilation. Its
-fixed-input row, where both compilers compile the base's source, is the row
-self-compile ceilings bind; the own-source row grows with the source itself
-and is reported, not held. Measure once per landing, on the final commit, with
-`--rounds 3`: allocations and peak heap are deterministic, and the rounds only
-steady the instruction median. Use `--rounds 5` when an instruction result
-lands within 0.05% of its ceiling. A data-model refactor commit inside a
-multi-commit landing is also measured against its own parent. Check an
-artifact's inputs and toolchain before reusing it, and run cheap publication
-checks early. Until self-compilation works, label owned-input measurements
-as proxies and say what they omit.
+fixed-input row, where both compilers compile the base's source (the
+candidate's, with `--fixed-input candidate`, when the candidate rejects the
+base's), is the row self-compile ceilings bind; the own-source row grows with
+the source itself and is reported, not held. Measure once per landing, on the
+final commit, with `--rounds 3`: allocations and peak heap are deterministic,
+and the rounds only steady the instruction median. Use `--rounds 5` when an
+instruction result lands within 0.05% of its ceiling. A data-model refactor
+commit inside a multi-commit landing is also measured against its own parent.
+Check an artifact's inputs and toolchain before reusing it, and run cheap
+publication checks early. Until self-compilation works, label owned-input
+measurements as proxies and say what they omit.
 
 **Which gates a change runs.** This paragraph is the one statement of the rule;
 other documents point here.

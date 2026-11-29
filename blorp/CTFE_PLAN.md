@@ -963,8 +963,9 @@ functions among them wait for Keith's decision on host dependence.
 **K5b landed on 2026-11-29 as 8f83834c6,** at -16 production and -19 test
 lines. Its fixed-input row uses K5b's own source as the input, because K5b
 rejects the `float.copysign` its parent's library still names, and
-`self-compile-cost` always compiles the base's source; so the run swaps base
-and candidate. Against the rotation, 5 rounds on macOS arm64 under load from
+`self-compile-cost` then always compiled the base's source; so the run swaps
+base and candidate (`--fixed-input candidate` now does this without the swap).
+Against the rotation, 5 rounds on macOS arm64 under load from
 other gates: the fixed-input C is identical, allocations and peak heap are
 unchanged, and instructions are +0.09%. Own source: 4,531 fewer allocations,
 instructions -0.07%.
