@@ -8,7 +8,9 @@ L1 (static string literals) and L2 (static constants) are implemented, see
 [L1](#l1-static-string-literals-measured-2026-11-27) and
 [L2](#l2-static-constants-measured-2026-11-28). L3 (computed constants)
 landed on 2026-11-29 as b004d5e92, see
-[L3](#l3-computed-constants-measured-2026-11-28).
+[L3](#l3-computed-constants-measured-2026-11-28). K5 (NaN's sign) landed on
+2026-11-29 in three steps, K5a 1ecf1a469, the seed rotation 456f4520f and
+K5b 8f83834c6, see [K5](#landings).
 
 **The direction:**
 
@@ -949,23 +951,23 @@ lines. Fixed-input self-compile against its parent 43c318e6a, 5 rounds on
 macOS arm64: allocations and peak heap unchanged, instructions -0.06%. The
 fixed-input C differs, since compiler source gained the operation's arms.
 
-**The rotation** pins `blorp-seed-1ecf1a4690c8`, built from 1ecf1a469.
-Against 1ecf1a469 with the old pin, 5 rounds: the fixed-input C is identical
-(`c94d03743c2b3294`), allocations -0.0084% (1,212 fewer, since the seed now
-writes compiler-source constants as static data), peak heap unchanged,
-fixed-input instructions -0.11% (own source -0.04%). The fixpoint, the bootstrap test and `make -C blorp
-test` pass on it. The five operations L3 left unhosted can now be delegated;
-that is its own change, and the libm functions among them wait for Keith's
-decision on host dependence.
+**The rotation** (456f4520f) pins `blorp-seed-1ecf1a4690c8`, built from
+1ecf1a469. Against 1ecf1a469 with the old pin, 5 rounds: the fixed-input C is
+identical (`c94d03743c2b3294`), allocations -0.0084% (1,212 fewer, since the
+seed now writes compiler-source constants as static data), peak heap
+unchanged, fixed-input instructions -0.11% (own source -0.04%). The fixpoint,
+the bootstrap test and `make -C blorp test` pass on it. The five operations L3
+left unhosted can now be delegated; that is its own change, and the libm
+functions among them wait for Keith's decision on host dependence.
 
-**K5b, measured 2026-11-29,** at -16 production and -19 test lines. Its
-fixed-input row uses K5b's own source as the input, because K5b rejects the
-`float.copysign` its parent's library still names, and `self-compile-cost`
-always compiles the base's source; so the run swaps base and candidate. Against
-the rotation, 5 rounds on macOS arm64 under load from other gates: the
-fixed-input C is identical, allocations and peak heap are unchanged, and
-instructions are +0.09%. Own source: 4,531 fewer allocations, instructions
--0.07%.
+**K5b landed on 2026-11-29 as 8f83834c6,** at -16 production and -19 test
+lines. Its fixed-input row uses K5b's own source as the input, because K5b
+rejects the `float.copysign` its parent's library still names, and
+`self-compile-cost` always compiles the base's source; so the run swaps base
+and candidate. Against the rotation, 5 rounds on macOS arm64 under load from
+other gates: the fixed-input C is identical, allocations and peak heap are
+unchanged, and instructions are +0.09%. Own source: 4,531 fewer allocations,
+instructions -0.07%.
 
 **L4: consumers.** After private-variants landing 4, and the seed rotation
 that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,

@@ -84,9 +84,9 @@ done.
     `evaluate` runs its verified ownership IR in one loop over shared slot
     stacks, within the limits Keith restated on 2026-11-28 (7,500,000
     operations, 1,000,000 elements, depth 10,000). Fixed-input self-compile:
-    allocations +0.31%, instructions -0.13%. K5, on 2026-11-29 in three
-    steps (K5a 1ecf1a469, the seed rotation, K5b): `copysign` counts a NaN
-    sign as positive, so no program reads a NaN's sign and `emit` writes
+    allocations +0.31%, instructions -0.13%. K5, on 2026-11-29 in three steps
+    (K5a 1ecf1a469, the rotation 456f4520f, K5b 8f83834c6): `copysign` counts a
+    NaN sign as positive, so no program reads a NaN's sign and `emit` writes
     every NaN as `NAN`. The seed now carries L3.
   - **Next:** L4, the consumers. Delegating the five operations L3 left
     unhosted is its own change, once Keith decides whether constants may use
