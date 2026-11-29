@@ -49,10 +49,14 @@ done.
     - landing 4d: standard input the runtime owns, behind a line lock,
       console reads that poll and that a cancel ends with the end of input,
       keeping any partial for the next reader, and a blocking job for each
-      console native and both prints; nothing submits the jobs yet.
+      console native and both prints; nothing submits the jobs yet;
+    - landing 4e-1: a readiness wait, `poll` on Linux and `select` on
+      macOS, which console reads use, so a read of a FIFO on standard input
+      sees its end on macOS and a cancel reaches a read of `/dev/tty`.
   - **Next:** the rest of landing 4, the kernel's runtime support, in slices
-    4e to 4h with no seed rotation. 4e is non-regular-file reads, and 4h,
-    after it, gives the fs and process natives their jobs.
+    4e-2 to 4h with no seed rotation. 4e-2 gives file reads their kinds, a
+    file or a stream, and 4h, after it, gives the fs and process natives
+    their jobs.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own, and a decision on the buffered
       round trip's remaining gap.

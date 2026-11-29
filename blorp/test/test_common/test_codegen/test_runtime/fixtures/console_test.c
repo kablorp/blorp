@@ -28,9 +28,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -855,6 +857,165 @@ static int line_lock_refusal(void) {
     return 0;
 }
 
+/* ---- streams that only the readiness wait watches whole ---- */
+
+/* Descriptor 0 becomes a FIFO made in `directory` and opened blocking, as a shell's `< fifo` opens it, so the open
+ * returns once a writer comes. The writer is a child that writes `text` and then closes it: at once when `hold` is
+ * NULL, and otherwise once the parent closes hold[1]. Returns the child. */
+static pid_t fifo_input(const char *directory, const char *text, const int *hold) {
+    char path[1024];
+    const int length = snprintf(path, sizeof path, "%s/stdin-%ld.fifo", directory, (long)getpid());
+    assert(length > 0 && (size_t)length < sizeof path);
+    (void)unlink(path);
+    assert(mkfifo(path, 0600) == 0);
+    assert(fflush(NULL) == 0);
+    const pid_t writer = fork();
+    assert(writer >= 0);
+    if (writer == 0) {
+        alarm(ALARM_SECONDS);
+        const int output = open(path, O_WRONLY);
+        if (output < 0 || write(output, text, strlen(text)) != (ssize_t)strlen(text)) {
+            _exit(1);
+        }
+        if (hold != NULL) {
+            close(hold[1]);
+            char byte;
+            while (read(hold[0], &byte, 1) > 0) {
+            }
+        }
+        _exit(0);
+    }
+    if (hold != NULL) {
+        close(hold[0]);
+    }
+    const int input = open(path, O_RDONLY);
+    assert(input >= 0 && dup2(input, STDIN_FILENO) == STDIN_FILENO);
+    close(input);
+    assert(unlink(path) == 0);
+    return writer;
+}
+
+static void expect_child_exit(pid_t child) {
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* A FIFO whose writer writes and closes: each read sees the end once the writer has gone, which macOS's poll never
+ * reports. Each FIFO's end is read once: macOS's select reports it only until a read has returned it. */
+static int fifo_stdin_end(const char *directory) {
+    alarm(ALARM_SECONDS);
+    pid_t writer = fifo_input(directory, "a\nb\n", NULL);
+    expect_line_text("a\n");
+    expect_line_text("b\n");
+    expect_line_text("");
+    expect_child_exit(writer);
+    writer = fifo_input(directory, "a\nb\n", NULL);
+    expect_exact_text(2, "a\n");
+    expect_exact_text(2, "b\n");
+    expect_exact_text(2, "");
+    expect_child_exit(writer);
+    return 0;
+}
+
+/* A FIFO whose writer holds it open and writes nothing: a cancel ends both reads with the end of input. */
+static int fifo_stdin_cancel(const char *directory) {
+    alarm(ALARM_SECONDS);
+    int hold[2];
+    assert(pipe(hold) == 0);
+    const pid_t writer = fifo_input(directory, "", hold);
+    const int cancel = readable_cancel();
+    expect_line_cancellable(cancel, "");
+    (void)exact_until_cancelled((void *)(intptr_t)cancel);
+    close(hold[1]);
+    expect_child_exit(writer);
+    return 0;
+}
+
+/* Input and the cancel are both readable when the read needs the descriptor: the cancel wins, and the input stays in
+ * the pipe for the next read. */
+static int cancel_beats_ready_input(void) {
+    int watch;
+    const int writer = pipe_input(&watch);
+    send_text(writer, "in\n");
+    const int cancel = readable_cancel();
+    alarm(ALARM_SECONDS);
+    expect_line_cancellable(cancel, "");
+    (void)exact_until_cancelled((void *)(intptr_t)cancel);
+    expect_line_text("in\n");
+    close(writer);
+    return 0;
+}
+
+/* A child whose controlling terminal is a fresh pty reads /dev/tty opened blocking, which macOS's poll cannot watch.
+ * The reader has POLL_MILLISECONDS to reach its wait, as in terminal_cancel; a cancel ends it, and then a line from
+ * the master is read. */
+static int devtty_cancel(void) {
+    const int terminal = posix_openpt(O_RDWR | O_NOCTTY);
+    assert(terminal >= 0 && grantpt(terminal) == 0 && unlockpt(terminal) == 0);
+    int waiting[2];
+    assert(pipe(waiting) == 0);
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        alarm(ALARM_SECONDS);
+        close(waiting[0]);
+        assert(setsid() >= 0);
+        const int user = open(ptsname(terminal), O_RDWR | O_NOCTTY);
+        assert(user >= 0 && ioctl(user, TIOCSCTTY, 0) == 0);
+        close(terminal);
+        /* No echo: a session leader's exit waits for its terminal's output to drain, which only a read of the master
+         * would do. */
+        struct termios modes;
+        assert(tcgetattr(user, &modes) == 0);
+        modes.c_lflag &= ~(tcflag_t)ECHO;
+        assert(tcsetattr(user, TCSANOW, &modes) == 0);
+        const int tty = open("/dev/tty", O_RDONLY);
+        assert(tty >= 0 && dup2(tty, STDIN_FILENO) == STDIN_FILENO);
+        close(tty);
+        close(user);
+        int cancel[2];
+        assert(pipe(cancel) == 0);
+        pthread_t reader;
+        assert(pthread_create(&reader, NULL, line_until_cancelled, (void *)(intptr_t)cancel[0]) == 0);
+        poll(NULL, 0, POLL_MILLISECONDS);
+        assert(write(cancel[1], "", 1) == 1);
+        assert(pthread_join(reader, NULL) == 0);
+        assert(write(waiting[1], "", 1) == 1);
+        expect_line_text("line\n");
+        _exit(0);
+    }
+    close(waiting[1]);
+    alarm(ALARM_SECONDS);
+    char byte;
+    assert(read(waiting[0], &byte, 1) == 1);
+    send_text(terminal, "line\n");
+    expect_child_exit(child);
+    close(terminal);
+    /* The accounting report must show allocations, and the forked child made them, not this process. */
+    blorp_list_drop_0_b(bytes_of("done", 4));
+    return 0;
+}
+
+/* A cancel above FD_SETSIZE, which macOS's wait must size its set for, ends a read waiting on an open pipe. */
+enum { HIGH_DESCRIPTOR = 1500 };
+static int high_cancel_descriptor(void) {
+    struct rlimit limit;
+    assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    if (limit.rlim_cur <= HIGH_DESCRIPTOR) {
+        limit.rlim_cur = HIGH_DESCRIPTOR + 1;
+        assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    }
+    int watch;
+    const int writer = pipe_input(&watch);
+    assert(dup2(readable_cancel(), HIGH_DESCRIPTOR) == HIGH_DESCRIPTOR);
+    alarm(ALARM_SECONDS);
+    expect_line_cancellable(HIGH_DESCRIPTOR, "");
+    close(writer);
+    return 0;
+}
+
 /* ---- the console's blocking jobs ---- */
 
 /* On a fiber: submits `job`, parks, and checks that the job's completion ended the wait. */
@@ -1058,6 +1219,16 @@ int main(int argc, char **argv) {
         failed = whole_reads();
     } else if (strcmp(name, "line_lock_refusal") == 0) {
         failed = line_lock_refusal();
+    } else if (strcmp(name, "fifo_stdin_end") == 0) {
+        failed = fifo_stdin_end(argv[2]);
+    } else if (strcmp(name, "fifo_stdin_cancel") == 0) {
+        failed = fifo_stdin_cancel(argv[2]);
+    } else if (strcmp(name, "cancel_beats_ready_input") == 0) {
+        failed = cancel_beats_ready_input();
+    } else if (strcmp(name, "devtty_cancel") == 0) {
+        failed = devtty_cancel();
+    } else if (strcmp(name, "high_cancel_descriptor") == 0) {
+        failed = high_cancel_descriptor();
     } else if (strcmp(name, "jobs_on_helpers") == 0) {
         failed = jobs_on_helpers();
     } else if (strcmp(name, "job_cancel_reaches_read") == 0) {

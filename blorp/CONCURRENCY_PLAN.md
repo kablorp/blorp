@@ -515,9 +515,9 @@ that result at once, without starting anything.
 | `capture` | Kills the child's process group and returns `Ok`, with the `Exit` `Cancelled`. Its existing poll loop gains a cancel descriptor. `Cancelled` replaces `TimedOut`, which goes with `Command.timeout_ms`. |
 | `output` | The same kill, returning `Err(Unsuccessful(Cancelled))`, since it returns `Ok` only for an exit of 0. |
 | `run` (terminal) | Its child shares the program's process group, so a group kill would kill the program. It sends SIGKILL to the child's own PID, under a per-call lock, using the reservation `blorp_process_reap` already keeps against a reused PID. Grandchildren survive. |
-| `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and polls it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. |
+| `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. |
 | `print`, `write`, `flush` | Not cancellable. The output still happens, under a line lock so lines never tear. A write to a full pipe can block without bound. |
-| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and poll-based like the console: a FIFO, `/dev/stdin` or a terminal. |
+| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. |
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
 
 `first:` is how every timeout is written. So once `capture` is cancellable,
@@ -3822,11 +3822,247 @@ Both sides print the same.
 - **The flush before a cancellable read** can block without its cancel.
   Landing 5 could flush as its own unbounded job before it submits the
   read.
-- **A cancel cannot reach a read from a stdin that `poll` does not
+- ~~**A cancel cannot reach a read from a stdin that `poll` does not
   support,** such as a blocking `/dev/tty` on macOS, so a `first:` timeout
-  around it waits for input.
+  around it waits for input.~~ Struck by landing 4e-1, whose wait selects
+  on macOS, so a cancel reaches a read of a blocking `/dev/tty`.
 - **An in-place read** waits for the lock, so it must not run while the
   kernel admits readers.
+
+### Landing 4e-1 results
+
+**What landed:** a readiness wait, and console reads that use it, so a read
+of a FIFO on standard input sees its end on macOS, and a cancel reaches a
+read of a blocking `/dev/tty`. It is all runtime C that `emit` places.
+- **`READINESS_RUNTIME`,** a shared fragment in the new
+  `runtime/readiness.brp` (`Readiness` in `system.brp`), which `read_line`
+  and `read_exact` select. Its one function,
+  `blorp_wait_readable(descriptor, cancel)`, returns
+  `BLORP_READINESS_READY`, `BLORP_READINESS_UNKNOWN` or
+  `BLORP_READINESS_CANCELLED`:
+  - **on Linux** it polls both descriptors, as 4d's refill did: POLLIN or
+    POLLHUP is ready, and POLLNVAL or POLLERR alone is unknown;
+  - **on macOS** it selects. Its set is sized for the larger descriptor in
+    whole `fd_set`s, one on the stack below `FD_SETSIZE` and one malloc'd
+    for each wait above it, and `FD_SET` marks each descriptor in the
+    `fd_set` that holds it. The build stops unless `select` binds
+    `select$DARWIN_EXTSN`, by `sys/_select.h`'s own test, since plain
+    `select` fails above `FD_SETSIZE`;
+  - **on both,** a negative cancel is ignored, a cancel wins over
+    readiness, EINTR waits again, and a negative descriptor, or a wait that
+    fails otherwise, is unknown.
+- **The console's refill** calls it in place of `poll` and keeps 4d's
+  EAGAIN rule: after a ready wait, EAGAIN waits again, and after an unknown
+  one it is reported. So on macOS a stdin that is `/dev/tty` opened
+  O_NONBLOCK now waits for a line, where 4d failed at once with EAGAIN
+  (-35) (`nonblocking-tty/` in the evidence). On macOS, EAGAIN after an
+  unknown wait now arises only from a failed `select`, and no case tests
+  it.
+
+**The review's fixes:** the `#error` above, after `fs.brp`'s guard for
+`F_BARRIERFSYNC` (`guard/` in the evidence: without `_DARWIN_C_SOURCE` the
+build stops, and without the guard it binds plain `select`); the names
+`BLORP_READINESS_*`, one prefix per enum; the wait made `static`, since
+every fragment that selects it calls it; and a message for a failed
+allocation that names no descriptor.
+
+**Differences from the brief:**
+- **`Readiness` comes before `FileReading`,** and so before `ConsoleInput`,
+  so that 4e-2's file reads, which will wait too, need no move. In a
+  program that also writes a file, as `console/prompt` does, it comes
+  before `FS_WRITE_RUNTIME`.
+- **`FD_SET` marks a descriptor in the `fd_set` that holds it,** at its
+  offset there, rather than setting bits by hand, so `FD_SET` only ever
+  sees a descriptor below `FD_SETSIZE`. A static assertion holds that an
+  array of `fd_set`s is one contiguous set. On one plain `fd_set`,
+  `FD_SET(1500)` writes past the set (`probes/fd_set_check.c`).
+- **A negative descriptor is unknown,** so the read reports EBADF. Linux's
+  `poll` would otherwise wait on the cancel alone, and macOS's `FD_SET`
+  would index before its set.
+- **`high_cancel_descriptor` runs in the case's own process,** the suite's
+  child, and its cancel is readable before the read, so it needs no
+  thread. A wait that left the high descriptor out, or sized its set too
+  small, waits on the open pipe and fails by its alarm.
+- **`fifo_stdin_end` reads each FIFO's end once,** and its `read_exact`
+  half reads `"a\n"`, `"b\n"` and then the end, because macOS's `select`
+  reports a FIFO's end only once (below).
+- **`blocking.brp`'s two comments** say that a job watches its cancel
+  descriptor, not that it polls it.
+
+**The facts table,** with this landing's rows last (`probes/` in the
+evidence). A FIFO's reader was opened `O_RDONLY|O_NONBLOCK` unless a row
+says otherwise; a dash is a row Linux does not need.
+
+| Question | macOS | Linux |
+| --- | --- | --- |
+| Opening a FIFO with no writer | returns at once | returns at once |
+| `read` with no writer | 0 | 0 |
+| `poll` before any writer | waits | waits |
+| `poll` after a writer wrote and closed | the data, then never the close | the data, then POLLHUP |
+| `poll` after a writer opened and closed without writing | never | POLLHUP |
+| `select`, the same three cases | waits; ready, then 2 bytes; ready, then 0 | — |
+| `select` when the writer closed before the wait began | ready, the data; ready, then 0 | — |
+| kqueue `EVFILT_READ` after the writer closed | never | — |
+| `poll` on `/dev/null`, `/dev/zero`, `/dev/urandom` and a directory | POLLNVAL | POLLIN |
+| `/dev/tty`, empty and then with a line | `poll`: POLLNVAL at once; `select`: waits, then ready | `poll`: waits, then POLLIN |
+| `open("/dev/stdin", O_NONBLOCK)` | a dup: it shares descriptor 0's description, and neither gets O_NONBLOCK | a new description; descriptor 0 is unchanged |
+| `select` on descriptor 1500, under the runtime's prelude | works with sets sized by hand: it binds `select$DARWIN_EXTSN` | — |
+| `/dev/tty` opened O_NONBLOCK, empty and then with a line | `poll`: POLLNVAL; `select`: waits, then ready; a read when empty: EAGAIN | `poll`: waits, then POLLIN; a read when empty: EAGAIN |
+| A FIFO opened blocking, as a shell's `< fifo` opens it, after its writer wrote and closed | `select`: ready, the data; ready, then 0 | — |
+| A FIFO, blocking or O_NONBLOCK, after a read has returned its end | `select`: waits until a new writer's bytes come; `read`: 0 at once | `poll`: POLLHUP; `read`: 0 |
+| A pipe after a read has returned its end | `select`: ready; `read`: 0, each time | `poll`: POLLHUP; `read`: 0 |
+| `select` on `/dev/null`, `/dev/zero`, `/dev/urandom` and a directory | ready at once | — |
+
+**macOS's `select` reports a FIFO's end once.** After a read has returned
+a FIFO's end, `select` waits until a new writer's bytes come, though
+`read(2)` still returns 0 at once (`probes/fifo_end_twice.c`). Pipes do
+not do this. So on macOS a console read after a FIFO's end waits for a new
+writer, where on Linux it gets the end again. No row of the brief's table
+contradicts it; see "Not covered".
+
+**Tests.** Five new cases in `fixtures/console_test.c`, each run on both
+probes:
+
+| Case | What it checks | On main's runtime, on macOS |
+| --- | --- | --- |
+| `fifo_stdin_end` | stdin a FIFO opened blocking, whose writer writes `"a\nb\n"` and closes: `read_line` gives both lines, then the end; on a second FIFO, `read_exact(2)` gives `"a\n"`, `"b\n"`, then the end | fails by its alarm |
+| `fifo_stdin_cancel` | a FIFO whose writer holds it open with nothing written: a readable cancel ends both reads with the end of input | passes |
+| `cancel_beats_ready_input` | a pipe holding `"in\n"` and a readable cancel when the read needs the descriptor: both reads give the end of input, and an in-place read then gives `"in\n"` | passes |
+| `devtty_cancel` | a forked child whose controlling terminal is a fresh pty (`setsid`, `TIOCSCTTY`, echo off) reads `/dev/tty` opened blocking: the read waits, a cancel 300 ms later ends it, and then a line written to the master is read | fails by its alarm |
+| `high_cancel_descriptor` | `RLIMIT_NOFILE` raised, a readable cancel at descriptor 1500 ends a read waiting on an open pipe | passes |
+
+- **`devtty_cancel` turns echo off,** because a session leader's exit
+  waits for its terminal's output to drain, which only a read of the
+  master does: with echo on, the probe hung at its child's exit on macOS. As
+  `terminal_cancel` does, it gives the reader 300 ms to reach its wait. A
+  cancel that comes sooner passes without testing the terminal, never
+  wrongly, and the bite that puts macOS back on `poll` fails it on both
+  probes.
+- **The 37 existing cases** run unchanged on both probes.
+
+**The bites.** Each is one change to the suite's generated
+`console_runtime.c`, run against every case of both probes on macOS
+(`bites/` and `bites-out/`). Each fails its named case on both probes, and
+no other case:
+
+| Bite | Fails |
+| --- | --- |
+| macOS's wait back on `poll` | `fifo_stdin_end` and `devtty_cancel`, by their alarms |
+| `select` on one plain `fd_set`, with `FD_SET` at each descriptor's own number | `high_cancel_descriptor`, by its alarm |
+| Readiness checked before the cancel, on both platforms | `cancel_beats_ready_input`, here and on arm64 Linux with Clang |
+
+**Evidence** (in the main checkout's ignored
+`build/concurrency/landing4e-evidence/`, with the scripts in `tools/`):
+- **Platforms.** Both probes pass all 42 cases: on macOS 26.7 with Apple
+  Clang 21 (`logs/console-r3.log`), and in 84 runs each on arm64 Linux
+  with Clang 18.1 and GCC 13.3 and on emulated x86-64 Linux with GCC 13.3
+  (`linux/final-*.log`).
+- **ThreadSanitizer,** by hand in the arm64 image: 4d's eight threaded
+  cases, `devtty_cancel`, whose child reads on a thread, and
+  `high_cancel_descriptor`, at `-O1` and `-O2`, 3 times each with Clang and
+  GCC, 120 runs, with no report (`linux/final-arm64-tsan.log`).
+- **The Problem's reproduction** (`repro/`): main's compiler, `52d3a1b0b`,
+  prints both lines and exits 142, by its alarm; this one prints both
+  lines, then `end`, and exits 0.
+- **Fixture C,** every e2e fixture compiled by main's compiler and by this
+  one (`fixture-diff/`). Status, stdout and stderr are identical for all
+  788. 650 emit identical C and 135 are rejected. The other 3 read the
+  console: `console/lines` and `console/prompt` with `read_line`, and
+  `console/protocol` with both reads. Each differs exactly by the console
+  and readiness fragments: the classifier rebuilds the candidate's C from
+  the base's, with `CONSOLE_INPUT_RUNTIME` replaced and `READINESS_RUNTIME`
+  inserted before the next shared fragment, and matches it byte for byte.
+  A stray change planted in one of them, and one in a fixture that does
+  not read, are both reported.
+- **Stage B.** `scripts/blorp-fixpoint --prove` on `e531070c8` exits 0: B
+  and C emit identical C, and A and B agree on all 788 fixtures
+  (`logs/fixpoint.log`). Stage B is linked from A's C, which has the new
+  wait, so its language server reads through it. With B as the compiler
+  under test, the `test_lsp` components pass, 214 tests
+  (`logs/stage-b-lsp.log`), and so do the console e2e suite, 3 tests, and
+  the `blorp` command's suite, 48 tests, whose `lsp` cases drive `blorp
+  lsp` on standard input (`logs/stage-b-e2e.log`).
+- **The gate,** `make -C blorp compiler && make -C blorp test
+  INSTRUCTION_CHECK=on` on `e531070c8`: exit 0, 3,788 passed and none
+  failed, among them the console runtime suite's 42, the console e2e
+  suite's 3, the fs runtime suite and the `test_io` components
+  (`logs/gate.log`). `git diff --check` is clean. Rebased onto main's
+  `cde3c38cf`, whose two new commits touch docs and three unrelated tests,
+  it ran again as `656770820`: exit 0, 3,787 passed and none failed
+  (`logs/final-gate.log`).
+- **Cost,** `self-compile-cost 52d3a1b0b e531070c8 --rounds 3`
+  (`cost/`), fixed-input row:
+
+  | Measure | Base `52d3a1b0b` | Candidate `e531070c8` | Change |
+  | --- | ---: | ---: | ---: |
+  | Allocations | 13,853,605 | 13,853,605 | +0.0000% |
+  | Peak heap, bytes | 191,995,565 | 191,995,565 | +0.0000% |
+  | Instructions, median of 3 | 14,064,228,933 | 14,044,952,636 | −0.1371% |
+
+  - **The fixed-input C differs** (`03db0a960f3981c3` against
+    `475c3c924c18e59b`), since the compiler reads the console in `blorp
+    lsp`, and only by the console and readiness fragments: the fixture
+    classifier matches it byte for byte, with the readiness fragment
+    before `FS_READ_RUNTIME` (`cost-c/`). It is 2,632 bytes longer.
+  - **The own-source row:** allocations +0.0086%, peak heap +0.0225%,
+    instructions +0.0045%; the candidate's source holds the new fragment.
+  - `self-compile-cost` runs the seed's runtime, and a self-compile never
+    reads standard input, so the read path is measured below.
+- **The read path.** 4d's two programs, each compiled by main's compiler
+  and by this one, built at `-O2` as a program is and run from a pipe,
+  `cat INPUT | program`, 5 times per side in alternating order on macOS at
+  a load of about 3.9 (`read-path/`). Both sides print the same.
+
+  | Program | Measure | Main | 4e-1 | Change |
+  | --- | --- | ---: | ---: | ---: |
+  | `read_line`, 10⁶ lines of 40 bytes | Instructions, median | 10,754,166,368 | 10,741,821,213 | −0.11% |
+  | | Wall time, median | 580.0 ms | 562.7 ms | −3.0% |
+  | `read_exact`, 4 MB in counts of 4,096 | Instructions, median | 21,900,384 | 22,130,713 | +1.05% |
+  | | Wall time, median | 6.6 ms | 7.3 ms | +11.2% |
+
+  Both are within the ceiling of +2%. `read_exact`'s difference is
+  steady across the samples, and is `select` in place of `poll` at each
+  refill; its wall time is under 8 ms, in the samples' noise.
+
+**Lines,** from `52d3a1b0b`, with the review's fixes:
+- **production:** +95 and −23, so +72 net, against a ceiling of +74:
+  `readiness.brp` +74, `console.brp` +12 and −18, `system.brp` +7 and −3,
+  and `blocking.brp` +2 and −2. Before the fixes it was +68 net. The
+  coordinator corrected the production ceiling from +70 to +74 net for the
+  review's `_DARWIN_C_SOURCE` guard (3 lines, after `fs.brp`'s) and the
+  split declaration (1 line);
+- **test:** +193 net, against a ceiling of +200:
+  `fixtures/console_test.c` +171 and `console_suite.brp` +22.
+
+  | Part | Lines |
+  | --- | ---: |
+  | The FIFO input and child-exit helpers, and the section's heading | 44 |
+  | The five cases | 115 |
+  | The fixture's dispatch and includes | 12 |
+  | The suite's five entries, its import and the fragment | 22 |
+
+**Not covered:**
+- **A read after a FIFO's end, on macOS,** waits for a new writer's bytes
+  instead of returning the end again (above). In place it waits without
+  bound, and landing 5's cancel will reach it. Linux, pipes, files and
+  terminals are unaffected.
+- **macOS character devices other than** `/dev/null`, `/dev/zero`,
+  `/dev/urandom`, `/dev/tty` and a pty were not probed under `select`. Of
+  those probed, every one but the terminals is ready at once.
+- **A `select` or `poll` that fails** other than by EINTR, as for a closed
+  stdin: unknown, so the read goes on, reports EBADF for a closed stdin,
+  and otherwise blocks without its cancel.
+- **A read descriptor above `FD_SETSIZE`** has no case, since the
+  console's is always 0. 4e-2 adds one, rather than helpers for
+  `d%FD_SETSIZE` in `sets[d/FD_SETSIZE]`.
+- **As 4d left them:** a shared stdin drained between the wait and the
+  read, which then blocks with its cancel waiting for input; the flush
+  before a read, which no cancel reaches; and the gate's compiler, whose
+  console runtime is the seed's, so stage B is where the language server
+  reads through the new wait.
+
+**Landing 5's obligations** are 4d's, without the one about `/dev/tty`,
+which this landing strikes.
 
 ## Landings
 
@@ -3925,9 +4161,17 @@ compiled code.
      2026-11-28 that the other natives' jobs wait for 4e (below).
 
      See "Landing 4d results".
-   - **4e. Non-regular-file reads.** `open` on a FIFO blocks before `fstat`
-     can run, so this slice starts with a design for telling which reads
-     are unbounded.
+   - **4e. Non-regular-file reads,** in two landings:
+     - **4e-1. A readiness wait,** `poll` on Linux and `select` on macOS,
+       whose `poll` never reports a FIFO writer's close. Console reads use
+       it, which fixes 4d's hang at a FIFO's end on standard input.
+
+       See "Landing 4e-1 results".
+     - **4e-2. Reads that learn their kind.** A read opens without
+       waiting, and the `fstat` that refuses a directory also tells a file
+       from a stream. A stream's read waits for readiness beside a cancel.
+       A read job counts against the cap until it finds a stream, and then
+       becomes cancellable.
    - **4h. A job for each other blocking native,** in fs and process,
      after 4e, whose design gives the fs reads their kinds.
    - **4f. The kernel module and its cell:**

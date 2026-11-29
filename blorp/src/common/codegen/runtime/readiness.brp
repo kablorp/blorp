@@ -1,0 +1,74 @@
+-- The wait a cancellable read makes before each read(2) of a stream
+-- (CONCURRENCY_PLAN.md, "Cancelling natives"): until the read will not block,
+-- or a cancel descriptor is readable. The console's reads select it
+-- (`Readiness` in system.brp). It is the one place where a read's wait
+-- differs by platform. Every fragment that selects it calls it, so it is static.
+READINESS_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |enum blorp_readiness {
+        |    BLORP_READINESS_READY,     /* readable, or at its end: a read will not block */
+        |    BLORP_READINESS_UNKNOWN,   /* the wait could not watch it: read once, and report EAGAIN, not wait again */
+        |    BLORP_READINESS_CANCELLED  /* `cancel`, when not negative, is readable: it wins over readiness */
+        |};
+        |/* Waits until a read of `descriptor` will not block, or `cancel` is readable. A negative `cancel` is an in-place
+        |   call, with nothing to cancel it. A cancel wins, even when input arrives with it, and a signal waits again. A
+        |   negative descriptor, or a wait that fails otherwise, is unknown: the read then reports what is wrong, or blocks
+        |   without its cancel. Linux's poll is exact; its POLLNVAL or POLLERR alone is unknown. */
+        |#ifdef __APPLE__
+        |/* macOS's poll never reports a FIFO writer's close, nor does kqueue, and poll gives POLLNVAL for /dev/tty and other
+        |   devices, so macOS selects. select reports a FIFO's end only until a read has returned it, and then waits for a
+        |   new writer's bytes, though read(2) would return 0 again (CONCURRENCY_PLAN.md, "Landing 4e-1 results").
+        |   The prelude's _DARWIN_C_SOURCE binds select$DARWIN_EXTSN, by sys/_select.h's test below, and plain select fails
+        |   above FD_SETSIZE. The set is sized for the larger descriptor in whole fd_sets, and FD_SET marks each descriptor
+        |   in the fd_set that holds it. One fd_set, on the stack, holds any descriptor below FD_SETSIZE. */
+        |#if !defined(_DARWIN_C_SOURCE)&&!defined(_DARWIN_UNLIMITED_SELECT)
+        |#error a readiness wait needs select$DARWIN_EXTSN: define _DARWIN_C_SOURCE before any header
+        |#endif
+        |#include <limits.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |#include <sys/select.h>
+        |_Static_assert(sizeof(fd_set)*CHAR_BIT==FD_SETSIZE,"an array of fd_sets is one contiguous set");
+        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel){
+        |if(descriptor<0)return BLORP_READINESS_UNKNOWN;
+        |const int larger=cancel>descriptor?cancel:descriptor;
+        |const size_t count=(size_t)larger/FD_SETSIZE+1;
+        |fd_set one;
+        |fd_set *const sets=count==1?&one:malloc(count*sizeof *sets);
+        |if(sets==NULL){
+        |fprintf(stderr,"error: cannot wait for input: malloc failed: %s\n",strerror(ENOMEM));
+        |abort();
+        |}
+        |enum blorp_readiness readiness=BLORP_READINESS_UNKNOWN;
+        |for(;;){
+        |memset(sets,0,count*sizeof *sets);
+        |FD_SET(descriptor%FD_SETSIZE,&sets[descriptor/FD_SETSIZE]);
+        |if(cancel>=0)FD_SET(cancel%FD_SETSIZE,&sets[cancel/FD_SETSIZE]);
+        |if(select(larger+1,sets,NULL,NULL,NULL)>=0){
+        |if(cancel>=0&&FD_ISSET(cancel%FD_SETSIZE,&sets[cancel/FD_SETSIZE]))readiness=BLORP_READINESS_CANCELLED;
+        |else if(FD_ISSET(descriptor%FD_SETSIZE,&sets[descriptor/FD_SETSIZE]))readiness=BLORP_READINESS_READY;
+        |break;
+        |}
+        |if(errno!=EINTR)break;
+        |}
+        |if(sets!=&one)free(sets);
+        |return readiness;
+        |}
+        |#else
+        |#include <poll.h>
+        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel){
+        |if(descriptor<0)return BLORP_READINESS_UNKNOWN;
+        |for(;;){
+        |struct pollfd waits[2]={{descriptor,POLLIN,0},{cancel,POLLIN,0}};
+        |if(poll(waits,2,-1)>=0){
+        |if(waits[1].revents!=0)return BLORP_READINESS_CANCELLED;
+        |return (waits[0].revents&(POLLIN|POLLHUP))!=0?BLORP_READINESS_READY:BLORP_READINESS_UNKNOWN;
+        |}
+        |if(errno!=EINTR)return BLORP_READINESS_UNKNOWN;
+        |}
+        |}
+        |#endif
+        |

@@ -108,11 +108,11 @@ CONSOLE_FLUSH_RUNTIME: String =
 -- Standard input as the runtime owns it (CONCURRENCY_PLAN.md, "Cancelling
 -- natives"). Only the two reads select it, so a program that only writes has
 -- none of it, and both call every function here, so they are static. It comes
--- after CONSOLE_HELPERS_RUNTIME, whose error codes it reports.
+-- after CONSOLE_HELPERS_RUNTIME, whose error codes it reports, and
+-- READINESS_RUNTIME, whose wait it makes.
 CONSOLE_INPUT_RUNTIME: String =
     raw
         |
-        |#include <poll.h>
         |#include <pthread.h>
         |#include <stdlib.h>
         |#include <string.h>
@@ -174,23 +174,17 @@ CONSOLE_INPUT_RUNTIME: String =
         |    BLORP_CONSOLE_CANCELLED,
         |    BLORP_CONSOLE_FAILED      /* the error's code is in *error */
         |};
-        |/* Refills the empty `pending` with one read(2) of descriptor 0, once poll says the read will not block: bytes, the
-        |   end of input or an error, which the read then reports. Once a read needs the descriptor, a cancel wins, even when
-        |   input arrives with it. A negative `cancel` is an in-place call, which poll ignores. Polling, not O_NONBLOCK,
-        |   leaves the open file description the parent shares untouched. Any event on descriptor 0 goes to the read,
-        |   POLLNVAL included, which macOS reports for a directory, /dev/null and /dev/tty.
-        |   A signal retries. So does EAGAIN, from a description the parent made O_NONBLOCK, but only when poll said the
-        |   descriptor was ready, POLLIN or POLLHUP, so another reader drained it after the poll. Without that, poll cannot
-        |   wait on the descriptor, as for macOS's /dev/tty, and a retry would spin, so EAGAIN is reported, as stdio's read
-        |   reported it. */
+        |/* Refills the empty `pending` with one read(2) of descriptor 0, once blorp_wait_readable says the read will not
+        |   block: bytes, the end of input or an error, which the read then reports. Once a read needs the descriptor, a
+        |   cancel wins, even when input arrives with it. A negative `cancel` is an in-place call. Waiting, not O_NONBLOCK,
+        |   leaves the open file description the parent shares untouched.
+        |   A signal retries. So does EAGAIN, from a description the parent made O_NONBLOCK, but only when the wait said the
+        |   descriptor was ready, so another reader drained it after the wait. When the wait could not watch the
+        |   descriptor, a retry could spin, so EAGAIN is reported, as stdio's read reported it. */
         |static enum blorp_console_refill_result blorp_console_refill(int cancel,int64_t *error){
         |for(;;){
-        |struct pollfd waits[2]={{STDIN_FILENO,POLLIN,0},{cancel,POLLIN,0}};
-        |if(poll(waits,2,-1)<0){
-        |if(errno==EINTR)continue;
-        |waits[0].revents=waits[1].revents=0; /* the read then reports what is wrong, or blocks without its cancel */
-        |}
-        |if(waits[1].revents!=0)return BLORP_CONSOLE_CANCELLED;
+        |const enum blorp_readiness readiness=blorp_wait_readable(STDIN_FILENO,cancel);
+        |if(readiness==BLORP_READINESS_CANCELLED)return BLORP_CONSOLE_CANCELLED;
         |blorp_console_reserve(1);
         |const ssize_t received=read(STDIN_FILENO,blorp_console_input.pending,blorp_console_input.capacity);
         |if(received>0){
@@ -199,7 +193,7 @@ CONSOLE_INPUT_RUNTIME: String =
         |return BLORP_CONSOLE_REFILLED;
         |}
         |if(received==0)return BLORP_CONSOLE_ENDED;
-        |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&(waits[0].revents&(POLLIN|POLLHUP))!=0;
+        |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
         |if(errno!=EINTR&&!drained){
         |*error=blorp_console_error(errno);
         |return BLORP_CONSOLE_FAILED;
