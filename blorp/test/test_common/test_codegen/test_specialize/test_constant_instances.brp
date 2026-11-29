@@ -1,20 +1,26 @@
 ---
-Each constant a reached body reads has one instance, numbered in order of
-first reach, whichever bodies read it; an unread constant has none. Each
-instance's row, its type and the instances it holds as callables, is published
-beside its value, the closed template translated; a function a constant holds
-is an instance of its own.
+Every user module's constant is a root, read or not, and a library constant is
+reached only when a reached body reads it. Each reached constant has one
+instance, its initializer's, which its row names; a function only an
+initializer holds is an instance of its own. The evaluation order puts each
+constant after every constant its initializer can reach, and a cycle is
+rejected with each hop named (CTFE_PLAN.md, K3 and K6).
 ---
 import:
     bool: and
     test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/ids: constant_number
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/syntax/source: label_text
-    ../../../support/input: checked_source
+    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticNote(NoteLines)
+    ../../../support/input: checked_source, setup_diagnostic
+    ../../../support/module_input: parse_modules_with_libraries
+    ../../../support/text_search: find_text
 
 
--- `main` reads NAMES and HANDLERS, in that order, and calls `first`, which
--- reads NAMES again. Nothing reads UNREAD.
+-- `main` calls `first`, which reads NAMES. Nothing reads UNREAD or HANDLERS,
+-- and only HANDLERS's initializer holds `double`.
 private SOURCE: String =
     |pure func double(value: Int) -> Int:
     |    value
@@ -25,23 +31,39 @@ private SOURCE: String =
     |    NAMES
     |func main() -> Int:
     |    names = first()
-    |    again = NAMES
-    |    handlers = HANDLERS
     |    0
     |
 
 
-private pure func specialized_source() -> Option[specialized.SpecializedContents]:
-    match checked_source(SOURCE).and_then(specialized.specialize):
-        Err(_): None
-        Ok(concrete): Some(specialized.specialized_contents(concrete))
+private pure func specialized_source(
+    source: String
+) -> Result[specialized.SpecializedContents, Diagnostic]:
+    checked_source(source)
+        .and_then(specialized.specialize)
+        .map(specialized.specialized_contents)
+
+
+private pure func instance_label(
+    contents: specialized.SpecializedContents,
+    id: specialized.FunctionInstanceId
+) -> String:
+    match contents.functions.get(specialized.function_number(id)):
+        Some(function): label_text(function.label)
+        None: ""
+
+
+private pure func labelled(
+    contents: specialized.SpecializedContents,
+    label: String
+) -> Option[specialized.ConcreteFunction]:
+    contents.functions.find(pure func(function: specialized.ConcreteFunction) -> Bool:
+        label_text(function.label) == label
+    )
 
 
 -- The instance of the constant `first` returns, by number.
 private pure func first_reads(contents: specialized.SpecializedContents) -> Option[Int]:
-    match contents.functions.find(pure func(function: specialized.ConcreteFunction) -> Bool:
-        label_text(function.label) == "module_0.first"
-    ):
+    match contents.labelled("module_0.first"):
         Some(function):
             match function.body:
                 specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
@@ -54,60 +76,246 @@ private pure func first_reads(contents: specialized.SpecializedContents) -> Opti
             None
 
 
-pure func test_each_read_constant_has_one_instance() -> Bool:
-    match specialized_source():
-        None:
+pure func test_every_user_constant_is_one_root() -> Bool:
+    match specialized_source(SOURCE):
+        Err(_):
             False
-        Some(contents):
+        Ok(contents):
+            constants = contents.constants.map(pure func(row: specialized.ConcreteConstant) -> Int:
+                constant_number(row.constant)
+            )
+
+            initializers = contents.constants.map(
+                pure func(row: specialized.ConcreteConstant) -> String:
+                    contents.instance_label(row.initializer)
+            )
+
             types_match: Bool = match contents.constants.map(
                 pure func(row: specialized.ConcreteConstant) -> specialized.TypeRef: row.value_type
             ):
-                [specialized.ListType(specialized.StringType), specialized.ListType(specialized.CallableType(_, _))]:
+                [specialized.ListType(specialized.IntegerType(_)), specialized.ListType(specialized.StringType), specialized.ListType(specialized.CallableType(_, _))]:
                     True
                 _:
                     False
 
-            first: Option[Int] = Some(0)
-            types_match.and(first_reads(contents) == first)
+            expected_constants: List[Int] = [0, 1, 2]
+            expected_initializers = ["module_0.UNREAD", "module_0.NAMES", "module_0.HANDLERS"]
+            reads_names: Option[Int] = Some(1)
+
+            (constants == expected_constants)
+                .and(initializers == expected_initializers)
+                .and(types_match)
+                .and(contents.first_reads() == reads_names)
 
 
-pure func test_instance_values_are_translated_templates() -> Bool:
-    match specialized_source():
-        None:
+-- `double` is reached only through HANDLERS's initializer, which holds it.
+pure func test_a_function_only_an_initializer_holds_is_an_instance() -> Bool:
+    match specialized_source(SOURCE):
+        Err(_):
             False
-        Some(contents):
-            match specialized.constant_values(contents.constant_values):
-                [specialized.ListConstant([specialized.StringConstant(one), specialized.StringConstant(two)]), specialized.ListConstant([specialized.FunctionConstant(body)])]:
-                    held = contents.functions.get(specialized.function_number(body))
+        Ok(contents):
+            held: Bool = match contents.labelled("module_0.HANDLERS"):
+                Some(initializer):
+                    match initializer.body:
+                        specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+                            match value.form:
+                                specialized.ConstructList([element]):
+                                    match element.form:
+                                        specialized.FreeCallable(body):
+                                            contents.instance_label(body) == "module_0.double"
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+                None:
+                    False
 
-                    -- The row indexes the callables the value holds.
-                    callables = contents.constants.map(
-                        pure func(row: specialized.ConcreteConstant) -> List[Int]:
-                            row.callables.map(specialized.function_number)
+            held.and(
+                contents
+                    .labelled("module_0.double")
+                    .is_some()
+            )
+
+
+-- A library module sees no prelude, so its constants have its own type.
+private LIBRARY: String =
+    |union Mark:
+    |    Marked
+    |READ_HERE: Mark = Marked
+    |NEVER_READ: Mark = Marked
+    |
+
+
+private USER: String =
+    |import:
+    |    library: Mark, READ_HERE
+    |pure func seen(mark: Mark) -> Int:
+    |    1
+    |func main() -> Int:
+    |    seen(READ_HERE)
+    |
+
+
+private pure func reached_constants(program: specialized.SpecializedProgram) -> List[Int]:
+    contents = specialized.specialized_contents(program)
+
+    contents.constants.map(
+        pure func(row: specialized.ConcreteConstant) -> Int: constant_number(row.constant)
+    )
+
+
+pure func test_a_library_constant_is_reached_only_when_read() -> Bool:
+    reached = parse_modules_with_libraries(
+        [{ source = USER, targets = [1] }, { source = LIBRARY, targets = [] }],
+        1
+    )
+        .and_then(pure func(parsed): check(parsed).map_err(setup_diagnostic))
+        .and_then(specialized.specialize)
+        .map(reached_constants)
+
+    expected: Result[List[Int], Diagnostic] = Ok([0])
+    reached == expected
+
+
+-- LATER reads EARLIER through `twice`, so EARLIER is computed first, though
+-- LATER is reached first.
+private ORDERED: String =
+    |LATER: Int = twice()
+    |EARLIER: Int = 4
+    |pure func twice() -> Int:
+    |    add(EARLIER, EARLIER)
+    |pure func add(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |func main() -> Int:
+    |    LATER
+    |
+
+
+pure func test_dependencies_come_first_in_evaluation_order() -> Bool:
+    match specialized_source(ORDERED):
+        Err(_):
+            False
+        Ok(contents):
+            order = contents.evaluation_order.map(specialized.constant_instance_number)
+            expected: List[Int] = [1, 0]
+            order == expected
+
+
+-- The test base has no operators, so the cycles add through the builtin.
+private ADD: String = "pure func add(left: Int, right: Int) -> Int:\n    builtin(\"int.add\")\n"
+
+
+-- The cycle's diagnostic: its message, help and span, and the note at the
+-- first constant's declaration.
+private pure func rejects_cycle(
+    source: String,
+    message: String,
+    help: String,
+    read: String,
+    declared: String
+) -> Bool:
+    match specialized_source(source):
+        Ok(_):
+            False
+        Err(error):
+            noted: Bool = match error.note:
+                Some(NoteLines([line])):
+                    (Some(line.span.start) == source.find_text(declared, 0)).and(
+                        line.text == message.declared_name() + " is declared here"
                     )
-
-                    expected_callables: List[List[Int]] = [[], [specialized.function_number(body)]]
-
-                    double: Option[String] = Some("module_0.double")
-
-                    (one == "one")
-                        .and(two == "two")
-                        .and(held.map(pure func(function): label_text(function.label)) == double)
-                        .and(callables == expected_callables)
                 _:
                     False
+
+            (error.message == message)
+                .and(error.help == help)
+                .and(Some(error.span.start) == source.find_text(read, 0))
+                .and(noted)
+
+
+-- What a cycle message says before the constant's backquoted name.
+private CYCLE_LEAD: String = "constant "
+
+
+-- The backquoted name after "constant " in a cycle message.
+private pure func declared_name(message: String) -> String:
+    match message.find_text(" depends", 0):
+        Some(end):
+            message
+                .slice(CYCLE_LEAD.length(), end)
+                .get_or("")
+        None:
+            ""
+
+
+pure func test_a_direct_cycle_reads_through_each_constant() -> Bool:
+    rejects_cycle(
+        "ALPHA: Int = add(BETA, 1)\nBETA: Int = add(ALPHA, 1)\n${ADD}func main() -> Int:\n    0\n",
+        "constant `ALPHA` depends on itself: `ALPHA` reads `BETA`, which reads `ALPHA` here",
+        "a constant is computed while compiling, so it cannot depend on itself; compute one of these constants without reading the other",
+        "ALPHA, 1",
+        "ALPHA: Int"
+    )
+
+
+pure func test_a_one_hop_cycle_names_the_held_function() -> Bool:
+    rejects_cycle(
+        "pure func show_help(code: Int) -> Int:\n    add(count(HANDLERS), code)\npure func count(handlers: List[pure (Int) -> Int]) -> Int:\n    1\nHANDLERS: List[pure (Int) -> Int] = [show_help]\n${ADD}func main() -> Int:\n    0\n",
+        "constant `HANDLERS` depends on itself: `HANDLERS` holds `show_help`, which reads `HANDLERS` here",
+        "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass `HANDLERS` to `show_help` as a parameter",
+        "HANDLERS), code",
+        "HANDLERS: List"
+    )
+
+
+-- The read is in a function the initializer's first call only reaches, so
+-- the hop names both.
+pure func test_a_read_reached_through_calls_names_the_reader() -> Bool:
+    rejects_cycle(
+        "pure func reader() -> Int:\n    LOOP\npure func caller() -> Int:\n    reader()\nLOOP: Int = caller()\nfunc main() -> Int:\n    0\n",
+        "constant `LOOP` depends on itself: `LOOP` calls `caller`, which reaches `reader`, which reads `LOOP` here",
+        "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass `LOOP` to `reader` as a parameter",
+        "LOOP\npure",
+        "LOOP: Int"
+    )
+
+
+pure func test_a_cycle_of_several_hops_names_each_call() -> Bool:
+    rejects_cycle(
+        "pure func first() -> Int:\n    SECOND\npure func second() -> Int:\n    FIRST\nFIRST: Int = first()\nSECOND: Int = second()\nfunc main() -> Int:\n    0\n",
+        "constant `FIRST` depends on itself: `FIRST` calls `first`, which reads `SECOND`; `SECOND` calls `second`, which reads `FIRST` here",
+        "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass `FIRST` to `second` as a parameter",
+        "FIRST\nFIRST",
+        "FIRST: Int"
+    )
 
 
 TESTS: TestSuite = {
     description = "Constant instances",
     tests = [
+        ("every user constant is one root, read or not", test_every_user_constant_is_one_root),
         (
-            "each read constant has one instance and an unread one none",
-            test_each_read_constant_has_one_instance
+            "a function only an initializer holds is an instance",
+            test_a_function_only_an_initializer_holds_is_an_instance
         ),
         (
-            "instance values are translated templates beside their types",
-            test_instance_values_are_translated_templates
-        )
+            "a library constant is reached only when read",
+            test_a_library_constant_is_reached_only_when_read
+        ),
+        (
+            "dependencies come first in evaluation order",
+            test_dependencies_come_first_in_evaluation_order
+        ),
+        (
+            "a direct cycle reads through each constant",
+            test_a_direct_cycle_reads_through_each_constant
+        ),
+        ("a one-hop cycle names the held function", test_a_one_hop_cycle_names_the_held_function),
+        (
+            "a read reached through calls names the reader",
+            test_a_read_reached_through_calls_names_the_reader
+        ),
+        ("a cycle of several hops names each call", test_a_cycle_of_several_hops_names_each_call)
     ]
 }

@@ -53,12 +53,24 @@ import:
         TypeSyntax,
         Purity(Pure)
     ../assemble: ParsedModuleRow
-    ../ids: DeclarationInventory, FunctionId, TraitId, TraitMethodId, UnionId, VariantId
+    ../ids:
+        DeclarationInventory,
+        FunctionId,
+        TraitId,
+        TraitMethodId,
+        UnionId,
+        VariantId,
+        constant_number,
+        inventory_constants
     ../namespace/builtins: DesignatedResult, DesignatedBoolean, DesignatedOption, RuntimeOperation
     ../namespace/namespace: Namespace
     ./callables: ResolutionContext
     ./constructors: VariantContract, ConstructionContext, construction_context
-    ./declarations: CheckedDeclarations, ResolvedType(ResolvedTypeTerm), occurrence_fields
+    ./declarations:
+        CheckedDeclarations,
+        ResolvedType(ResolvedTypeTerm),
+        occurrence_fields,
+        type_access
     ./errors:
         CheckError,
         CheckErrorKind(CallRejection, ValueRejection),
@@ -75,6 +87,7 @@ import:
         ValueError(ExpressionTypeMismatch, MissingIfElse, IfBranchWithoutValue, UnknownValue),
         value_error,
         CheckerInvariant(
+            InvalidConstantDeclaration,
             InvalidReceiverScope,
             InvalidResolvedFunction,
             InvalidInferenceWorklist,
@@ -134,7 +147,15 @@ import:
         lambda_captures,
         synthesize_value
     ./model:
-        BodyOwner(DeclaredBody, LambdaBody, DerivedEqualityBody, DerivedTupleEquality),
+        BodyOwner(
+            DeclaredBody,
+            LambdaBody,
+            DerivedEqualityBody,
+            DerivedTupleEquality,
+            InitializerBody
+        ),
+        BodyRoot(FunctionRoot, InitializerRoot),
+        ConstantHeader,
         AcceptedMethodCall,
         AcceptedTraits,
         CallableChoice(
@@ -778,11 +799,13 @@ private record ParameterScope {
 }
 
 
--- The signature was resolved from these parameters, one type each.
+-- The signature of function `owner` was resolved from these parameters, one
+-- type each.
 private pure func parameter_scope(
     parameters: List[ParsedParameter],
     types: List[TypeUse],
     scope: List[ScopedValue],
+    owner: FunctionId,
     context: ResolutionContext
 ) -> Result[ParameterScope, CheckError]:
     var resolved = scope
@@ -808,9 +831,7 @@ private pure func parameter_scope(
                         -- unnamed, so call sites erase or pass its argument as for any other.
                         origin: BindingOrigin = match value_type.value_type:
                             CallableType(_, _, _):
-                                CallableParameterBinding(
-                                    callable_parameter(context.root_function, position)
-                                )
+                                CallableParameterBinding(callable_parameter(owner, position))
                             _:
                                 ParameterBinding(data_ordinal)
 
@@ -828,7 +849,7 @@ private pure func parameter_scope(
                                     context.namespace,
                                     context.module,
                                     name,
-                                    callable_parameter(context.root_function, position),
+                                    callable_parameter(owner, position),
                                     value_type,
                                     context.caller.body,
                                     binding_id(data_ordinal)
@@ -1743,7 +1764,7 @@ private pure func finished_lambda(
     row: CheckedLambda = {
         purity = Pure,
         origin = origin,
-        root = context.root_function,
+        root = context.root,
         parameters = [],
         return_type = { value_type = result, span = span },
         bindings = body.bindings,
@@ -2352,7 +2373,14 @@ private pure func resolve_body(
                 Ok(void)
 
     tail_contract ?= tail_decision
-    bound ?= accepted.declaration.parameters.parameter_scope(signature.parameters, [], context)
+
+    bound ?= accepted.declaration.parameters.parameter_scope(
+        signature.parameters,
+        [],
+        accepted.id,
+        context
+    )
+
     initial = bound.scope
 
     block: ResolvedStatements = {
@@ -2878,11 +2906,13 @@ private pure func resolve_propagation(
 record CheckedBodies {
     functions: List[CheckedFunction],
     lambdas: List[CheckedLambda],
+    -- Every constant's checked initializer, dense by ConstantId.
+    constants: List[CheckedConstant],
     -- The names every body uses, except a synthesised entry's.
     uses: List[NameUse],
     -- What each function body, then each lambda, then each structural-equality
-    -- template calls and creates, walked once for the reach; the recursion
-    -- check reads it. Not published.
+    -- template, then each initializer calls and creates, walked once for the
+    -- reach; the recursion check reads it. Not published.
     calls: List[BodyCalls]
 }
 
@@ -2954,9 +2984,10 @@ private pure func reach_method(
             match selected.body:
                 DeclaredBody(function):
                     queue.append(function.function_number())
-                -- Structural-equality templates are seeds, and lambdas belong
-                -- to the body that creates them.
-                LambdaBody(_) | DerivedEqualityBody(_):
+                -- Structural-equality templates are seeds, lambdas belong to
+                -- the body that creates them, and no initializer implements a
+                -- trait member.
+                LambdaBody(_) | DerivedEqualityBody(_) | InitializerBody(_):
                     queue
                 -- A tuple's template is built on request and compares its elements
                 -- through the member, so any implementation of it can run.
@@ -3048,7 +3079,7 @@ pure func resolve_functions(
     inventory: DeclarationInventory,
     namespace: Namespace,
     receivers: List[AdmittedReceiverScope],
-    constants: List[CheckedConstant],
+    constants: List[ConstantHeader],
     traits: TraitAvailability,
     result: DesignatedResult[VariantId],
     boolean: DesignatedBoolean[VariantId],
@@ -3096,17 +3127,106 @@ pure func resolve_functions(
 
     -- Only a structural-equality template has an automatic origin.
     no_origin: List[AggregateId] = []
+    var lambdas: List[LambdaRow] = []
+    var lambda_reach: List[BodyCalls] = []
+    var uses: List[NameUse] = []
+    var initializers: List[CheckedConstant] = []
+    var initializer_reach: List[BodyCalls] = []
 
-    for constant in constants:
-        pending = pending.reach_calls(
-            {
-                calls = constant.value.expression_calls(),
-                requests = constant.value.expression_instance_requests(),
-                automatic = no_origin
-            },
-            trait_table,
-            members
-        )
+    -- Every constant's initializer, user and library alike, before any
+    -- function body: what it calls and creates is reached from it.
+    for row in inventory.inventory_constants():
+        if failure.is_some():
+            break
+
+        declaration = row.declaration
+        first_lambda = lambdas.length()
+
+        match (
+            constants.get(row.id.constant_number()),
+            receivers.get(declaration.module.module_number())
+        ):
+            (Some(header), Some(receiver_scope)):
+                context: ResolutionContext = {
+                    traits = traits,
+                    caller = {
+                        body = InitializerBody(row.id),
+                        purity = Pure,
+                        concurrent_task = False
+                    },
+                    root = InitializerRoot(row.id),
+                    module = declaration.module,
+                    namespace = namespace,
+                    receiver_scope = receiver_scope,
+                    body_types = {
+                        self_binding = None,
+                        inventory = inventory,
+                        namespace = namespace,
+                        module = declaration.module,
+                        access = declaration.visibility.type_access(declaration.name.id),
+                        parameters = []
+                    },
+                    signatures = functions,
+                    unions = declarations.unions,
+                    records = declarations.records,
+                    constants = constants,
+                    boolean = boolean,
+                    option = option,
+                    in_source_loop = False
+                }
+
+                empty: ResolvedStatements = {
+                    lambdas = lambdas,
+                    bindings = [],
+                    scope = [],
+                    statements = [],
+                    reassigned = [],
+                    uses = []
+                }
+
+                annotation = header.annotation
+
+                match empty.resolve_value(
+                    declaration.value,
+                    CheckedAgainst(annotation.value_type, SourceAnnotation(annotation.span)),
+                    context
+                ):
+                    Ok(resolved):
+                        checked: CheckedConstant = {
+                            id = row.id,
+                            label = header.label,
+                            annotation = annotation.span,
+                            bindings = resolved.bindings,
+                            value = { resolved.value | span = declaration.value.span }
+                        }
+
+                        initializers = initializers.append(checked)
+                        lambdas = resolved.lambdas
+                        uses = uses.concat(resolved.uses)
+
+                        reached = calls_of(
+                            [],
+                            CheckedValueBody(ReturnExpression(checked.value)),
+                            no_origin
+                        )
+
+                        initializer_reach = initializer_reach.append(reached)
+                        pending = pending.reach_calls(reached, trait_table, members)
+                    Err(error):
+                        failure = Some(error)
+            _:
+                failure = Some(
+                    checker_invariant(declaration.name.span, InvalidConstantDeclaration(row.id))
+                )
+
+        for lambda_position in first_lambda..lambdas.length():
+            match lambdas.get(lambda_position):
+                Some(CheckedLambdaRow(lambda)):
+                    reached = calls_of(lambda.statements, lambda.body, no_origin)
+                    lambda_reach = lambda_reach.append(reached)
+                    pending = pending.reach_calls(reached, trait_table, members)
+                Some(CollectingLambda(_)) | None:
+                    void
 
     var template_reach: List[BodyCalls] = []
 
@@ -3122,10 +3242,7 @@ pure func resolve_functions(
 
     no_calls: BodyCalls = { calls = [], requests = [], automatic = no_origin }
     var function_reach: List[BodyCalls] = repeat(no_calls, functions.length())
-    var lambda_reach: List[BodyCalls] = []
     var elaborations: List[FunctionElaboration] = repeat(BodyNotReached, functions.length())
-    var lambdas: List[LambdaRow] = []
-    var uses: List[NameUse] = []
     var head = 0
 
     while (
@@ -3164,7 +3281,7 @@ pure func resolve_functions(
                                 purity = accepted.signature.purity,
                                 concurrent_task = False
                             },
-                            root_function = id,
+                            root = FunctionRoot(id),
                             module = accepted.body_types.module,
                             namespace = accepted.body_types.namespace,
                             receiver_scope = receiver_scope,
@@ -3276,10 +3393,12 @@ pure func resolve_functions(
                     Ok({
                         functions = checked,
                         lambdas = rows,
+                        constants = initializers,
                         uses = uses,
                         calls = function_reach
                             .concat(lambda_reach)
                             .concat(template_reach)
+                            .concat(initializer_reach)
                     })
                 Err(error):
                     Err(error)

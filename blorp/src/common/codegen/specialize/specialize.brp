@@ -2,7 +2,14 @@ import:
     dict as dict_ops
     list: repeat
     uint8: to_uint8
-    ../../analysis/check/check: CheckedProgram
+    ../../analysis/check/check:
+        CheckedNames,
+        CheckedProgram,
+        body_description,
+        checked_functions,
+        checked_names,
+        constant_declaration,
+        user_constant
     ../../analysis/check/declarations as declarations
     ../../analysis/check/equality: tuple_equality_template
     ../../analysis/check/model as model:
@@ -92,7 +99,8 @@ import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
         Diagnostic,
-        DiagnosticNote(UnionPayloadDeclaration),
+        DiagnosticKind(ProgramProblem),
+        DiagnosticNote(UnionPayloadDeclaration, NoteLines),
         Entrypoint(NoArguments, WithArguments),
         FunctionExecution(OrdinaryCalls, SelfTailLoop),
         LiteralPattern,
@@ -102,6 +110,7 @@ import:
         internal_error,
         or_internal_error
     ../../utils/results: translated_list
+    ../../utils/stack: push_at
     ../../utils/text: concat
 
 
@@ -110,8 +119,9 @@ union FunctionInstanceId:
     private Underlying(Int)
 
 
--- Constants are monomorphic, so each constant a reached body reads has one
--- instance, numbered densely in order of first reach, as functions are.
+-- Constants are monomorphic, so each reached constant, a user module's or one
+-- a reached body reads, has one instance, numbered densely in order of first
+-- reach, as functions are.
 union ConstantInstanceId:
     private Underlying(Int)
 
@@ -520,6 +530,8 @@ union ConcreteBody:
 
 
 record ConcreteFunction {
+    -- The body this instance specializes, by which diagnostics name it.
+    origin: model.BodyOwner,
     -- A debugging annotation in generated C, never semantics.
     label: FunctionLabel,
     execution: FunctionExecution,
@@ -530,54 +542,24 @@ record ConcreteFunction {
 }
 
 
--- A constant's value, which emission writes as static data. It carries no
--- type: its constant's TypeRef and the layouts give it. An erased union's value
--- is its payload's.
-union ConstantValue:
-    VoidConstant
-    Int64Constant(Int)
-    UInt8Constant(UInt8)
-    FloatConstant(Float)
-    StringConstant(String)
-    -- Fields in layout order.
-    RecordConstant(List[ConstantValue])
-    VariantConstant(VariantInstanceId, List[ConstantValue])
-    ListConstant(List[ConstantValue])
-    FunctionConstant(FunctionInstanceId)
-
-
--- A reached constant: its type, and each instance its value holds as a
--- callable. Invoking a callable lends its arguments, so ownership pins those
--- instances, as it pins every instance a body takes as a callable. The
--- callables are an index of the value, built with it.
+-- A reached constant: the initializer instance that evaluation runs to compute
+-- its value, which no later phase emits, and its type.
 record ConcreteConstant {
+    -- For messages only.
+    constant: ConstantId,
     value_type: TypeRef,
-    callables: List[FunctionInstanceId]
+    initializer: FunctionInstanceId
 }
-
-
--- Every reached constant's value, dense by ConstantInstanceId. It travels
--- beside the IR, from specialization to emission.
-union ConstantTable:
-    private Underlying(List[ConstantValue])
-
-
-pure func constant_values(table: ConstantTable) -> List[ConstantValue]:
-    match table:
-        ConstantTable.Underlying(values): values
-
-
--- The table of a program that reads no constant.
-NO_CONSTANT_VALUES: ConstantTable = ConstantTable.Underlying([])
 
 
 record SpecializedContents {
     records: List[ConcreteRecord],
     unions: List[ConcreteUnion],
-    -- Each reached constant, dense by ConstantInstanceId. Lowering carries
-    -- these into the IR; the values stay beside it, for emission.
+    -- Each reached constant, dense by ConstantInstanceId.
     constants: List[ConcreteConstant],
-    constant_values: ConstantTable,
+    -- Every reached constant, each after every constant that an instance its
+    -- initializer reaches can read (CTFE_PLAN.md, K3).
+    evaluation_order: List[ConstantInstanceId],
     functions: List[ConcreteFunction],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
@@ -1262,6 +1244,7 @@ private pure func body_digest(body: model.BodyOwner) -> Int:
         model.DerivedEqualityBody(model.RecordAggregate(id)): id.record_number()
         model.DerivedEqualityBody(model.UnionAggregate(id)): id.union_number()
         model.DerivedTupleEquality(arity): arity
+        model.InitializerBody(id): id.constant_number()
 
 
 private pure func find_instance(
@@ -2727,6 +2710,45 @@ private pure func prepare_source_record(
     key.prepare_declared_record(selected, checked, unions, span, records, in_progress)
 
 
+-- What a lambda takes from the declaration it is written in: that
+-- declaration's type parameters, their owner, and the label it extends.
+private record LambdaRoot {
+    label: FunctionLabel,
+    owner: model.TypeParameterOwner,
+    type_parameters: List[TypeParameterId]
+}
+
+
+private pure func lambda_root(
+    lambda: model.CheckedLambda,
+    checked: model.CheckedFunctions,
+    span: Span
+) -> Result[LambdaRoot, Diagnostic]:
+    match lambda.root:
+        model.FunctionRoot(id):
+            checked.functions
+                .get(id.function_number())
+                .map(
+                    pure func(root) -> LambdaRoot: {
+                        label = root.label,
+                        owner = model.FunctionDeclaration(id),
+                        type_parameters = root.signature.type_parameters
+                    }
+                )
+                .or_internal_error(span, "unknown lambda root")
+        model.InitializerRoot(id):
+            checked.constants
+                .get(id.constant_number())
+                .map(
+                    pure func(root) -> LambdaRoot: {
+                        label = root.label,
+                        owner = model.ConstantDeclaration(id),
+                        type_parameters = []
+                    }
+                )
+                .or_internal_error(span, "unknown lambda root")
+
+
 private pure func prepare_capture_record(
     key: PartialRecordKey,
     id: LambdaId,
@@ -2740,13 +2762,11 @@ private pure func prepare_capture_record(
         .get(id.lambda_number())
         .or_internal_error(span, "unknown capture environment lambda")
 
-    root ?= checked.functions
-        .get(lambda.root.function_number())
-        .or_internal_error(span, "unknown capture environment root")
+    root ?= lambda.lambda_root(checked, span)
 
     selected: SelectedRecord = {
-        type_parameters = root.signature.type_parameters,
-        parameter_owner = model.FunctionDeclaration(lambda.root),
+        type_parameters = root.type_parameters,
+        parameter_owner = root.owner,
         fields = lambda.captures.map(pure func(capture): capture.value_type)
     }
 
@@ -3491,22 +3511,44 @@ private pure func selected_body(
                 None:
                     Err(missing_body(source, "unknown lambda identity"))
                 Some(lambda):
-                    match checked.functions.get(lambda.root.function_number()):
-                        None:
-                            Err(internal_error(lambda.return_type.span, "unknown lambda root"))
-                        Some(root):
-                            Ok({
+                    lambda
+                        .lambda_root(checked, lambda.return_type.span)
+                        .map(
+                            pure func(root) -> SelectedBody: {
                                 base_label = root.label,
                                 captures = lambda.captures,
-                                parameter_owner = model.FunctionDeclaration(root.id),
-                                type_parameters = root.signature.type_parameters,
+                                parameter_owner = root.owner,
+                                type_parameters = root.type_parameters,
                                 parameters = lambda.parameters,
                                 return_type = lambda.return_type,
                                 bindings = lambda.bindings,
                                 statements = lambda.statements,
                                 body = lambda.body,
                                 execution = OrdinaryCalls
-                            })
+                            }
+                        )
+        -- A constant's initializer: a body with no parameters whose result is
+        -- the annotation, and no type parameters, so its key has no arguments.
+        model.InitializerBody(id):
+            match checked.constants.get(id.constant_number()):
+                None:
+                    Err(missing_body(source, "unknown constant initializer"))
+                Some(constant):
+                    Ok({
+                        base_label = constant.label,
+                        captures = [],
+                        parameter_owner = model.ConstantDeclaration(id),
+                        type_parameters = [],
+                        parameters = [],
+                        return_type = {
+                            value_type = constant.value.value_type,
+                            span = constant.annotation
+                        },
+                        bindings = constant.bindings,
+                        statements = [],
+                        body = model.CheckedValueBody(model.ReturnExpression(constant.value)),
+                        execution = OrdinaryCalls
+                    })
 
         model.DerivedEqualityBody(aggregate):
             match checked.traits.equality_body(aggregate):
@@ -3883,57 +3925,38 @@ private pure func prepare_creation(
                 value.span
             )
         model.ReadConstant(id):
-            initial.reach_constant(id, request, checked, value.span)
+            initial.reach_constant(id, value.span)
         _:
             Ok(initial)
 
 
--- A constant's instance, at its first read: its template's layouts and the
--- instances of the functions it holds. A template is ground, as checking
--- accepted it with no type parameters in scope, so nothing in it depends on
--- the reading body.
+-- A constant's instance, at its first reach: its number, in order of first
+-- reach, and a request for its initializer's instance, whose expansion
+-- prepares its layouts and the instances it reaches.
 private pure func reach_constant(
     prepared: PreparedInstances,
     id: ConstantId,
-    request: FunctionRequest,
-    checked: model.CheckedFunctions,
     span: Span
 ) -> Result[PreparedInstances, Diagnostic]:
-    row ?= checked.constants
-        .get(id.constant_number())
-        .or_internal_error(span, "unknown constant")
-
     if prepared.constant_instances.get(id.constant_number()) != Some(None):
         Ok(prepared)
     else:
         instance = ConstantInstanceId.Underlying(prepared.constants.length())
 
-        var outcome: Result[PreparedInstances, Diagnostic] = Ok(
-            { prepared |
-                constants = prepared.constants.append(id),
-                constant_instances = prepared.constant_instances.set(
-                    id.constant_number(),
-                    Some(instance)
-                )
-            }
-        )
+        reached = { prepared |
+            constants = prepared.constants.append(id),
+            constant_instances = prepared.constant_instances.set(
+                id.constant_number(),
+                Some(instance)
+            )
+        }
 
-        for written in row.value.value_types():
-            outcome = outcome.prepare_written_type(written, [], False, request.source, checked)
-
-        for value in model.expression_instance_requests(row.value):
-            outcome = outcome.prepare_creation(value, request, ground_substitution(), [], checked)
-
-        outcome
+        reached.request_instance(id.initializer_key(), ConcreteRequest(span), span)
 
 
--- A constant's template is ground, so this substitution replaces nothing. A
--- substitution names the owner of the parameters it replaces, and a constant
--- has none: the zero-arity tuple's template, which owns no parameter, stands
--- in, so any parameter that reached it would be reported as foreign. L3
--- deletes this stand-in with the template translation.
-private pure func ground_substitution() -> declarations.Substitution:
-    { owner = model.TupleDeclaration(0), values = [] }
+-- A constant's initializer has no type parameters and takes no callable.
+private pure func initializer_key(id: ConstantId) -> InstanceKey:
+    { body = model.InitializerBody(id), arguments = [], callables = [] }
 
 
 private pure func method_callable(
@@ -6496,7 +6519,7 @@ private pure func translate_parameters(
     var failure: Option[Diagnostic] = None
 
     match key.body:
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
             void
         model.LambdaBody(id):
             match id.lambda_storage(
@@ -6706,10 +6729,11 @@ private pure func translate_function(
     label = match key.body:
         model.LambdaBody(_):
             function.base_label.lambda_label()
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
             function.base_label
 
     concrete: ConcreteFunction = {
+        origin = key.body,
         label = label,
         execution = function.execution,
         signature = { parameters = parameters, return_type = return_type },
@@ -6723,95 +6747,460 @@ private pure func translate_function(
     Ok(concrete)
 
 
-private record TranslatedConstant {
-    row: ConcreteConstant,
-    value: ConstantValue
+-- What an instance reaches directly (CTFE_PLAN.md, K3): an instance it calls
+-- or holds as a function value, or a constant it reads, and where.
+private union InstanceStep:
+    CallsInstance(FunctionInstanceId, Span)
+    HoldsInstance(FunctionInstanceId, Span)
+    ReadsConstant(ConstantInstanceId, Span)
+
+
+private pure func expressions_steps(
+    found: List[InstanceStep],
+    values: List[ConcreteExpr]
+) -> List[InstanceStep]:
+    var steps = found
+
+    for value in values:
+        steps = steps.expression_steps(value)
+
+    steps
+
+
+private pure func expression_steps(
+    found: List[InstanceStep],
+    value: ConcreteExpr
+) -> List[InstanceStep]:
+    match value.form:
+        InvokeFunction(call, arguments):
+            called: List[InstanceStep] = match call.target:
+                UserFunction(id):
+                    [CallsInstance(id, call.span)]
+                JoinTasks(tasks):
+                    [CallsInstance(tasks.left, call.span), CallsInstance(tasks.right, call.span)]
+                MapElements(DirectCallback(id)):
+                    [CallsInstance(id, call.span)]
+                -- A stored callback's instance is held where it was made.
+                MapElements(ClosureCallback(_)) | RuntimeFunction(_):
+                    []
+
+            found
+                .concat(called)
+                .expressions_steps(arguments)
+        InvokeCallable(callee, arguments):
+            found
+                .expression_steps(callee)
+                .expressions_steps(arguments)
+        FreeCallable(id):
+            found.append(HoldsInstance(id, value.span))
+        CapturedCallable(id, environment):
+            found
+                .append(HoldsInstance(id, value.span))
+                .expression_steps(environment)
+        ReadConstant(id):
+            found.append(ReadsConstant(id, value.span))
+        ConstructVariant(_, payload):
+            found.expressions_steps(payload)
+        ConstructList(elements):
+            found.expressions_steps(elements)
+        ConstructRecord(_, fields):
+            found.expressions_steps(fields.map(pure func(field) -> ConcreteExpr: field.value))
+        UpdateRecord(_, update):
+            found
+                .expression_steps(update.base)
+                .expressions_steps(
+                    update.replacements.map(pure func(field) -> ConcreteExpr: field.value)
+                )
+        ReadRecordField(receiver, _):
+            found.expression_steps(receiver)
+        Match(join):
+            var steps = found.expression_steps(join.scrutinee)
+
+            for arm in join.arms:
+                steps = steps
+                    .statements_steps(arm.statements)
+                    .expression_steps(arm.value)
+
+            steps
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_):
+            found
+
+
+private pure func statements_steps(
+    found: List[InstanceStep],
+    statements: List[ConcreteStatement]
+) -> List[InstanceStep]:
+    var steps = found
+
+    for statement in statements:
+        steps = match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                steps.expression_steps(value)
+            RunWhile(loop):
+                steps
+                    .expression_steps(loop.condition)
+                    .statements_steps(loop.body)
+            RunFor(loop):
+                iterated = match loop.iteration:
+                    ListIteration(values, _, _): steps.expression_steps(values)
+                    AscendingIntRange(low, high, _): steps.expressions_steps([low, high])
+
+                iterated.statements_steps(loop.body)
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                steps
+
+    steps
+
+
+private pure func exit_steps(found: List[InstanceStep], exit: ConcreteExit) -> List[InstanceStep]:
+    match exit:
+        ReturnExpression(value): found.expression_steps(value)
+        RecurWith(values, _): found.expressions_steps(values)
+
+
+private pure func function_steps(function: ConcreteFunction) -> List[InstanceStep]:
+    steps = [].statements_steps(function.statements)
+
+    match function.body:
+        ConcreteValueBody(exit):
+            steps.exit_steps(exit)
+        ConcreteMatchBody(matched):
+            var matching = steps.expression_steps(matched.scrutinee)
+
+            for arm in matched.arms:
+                matching = matching
+                    .statements_steps(arm.statements)
+                    .exit_steps(arm.body)
+
+            matching
+
+
+-- How a constant's initializer reaches a read of another constant: the read,
+-- in the instance `reader`, and how the route from the initializer starts.
+private record ConstantDependency {
+    constant: ConstantInstanceId,
+    reader: FunctionInstanceId,
+    route: DependencyRoute,
+    span: Span
 }
 
 
--- A reached constant's row and value. Its template reads no binding, so its
--- translation context holds none.
-private pure func translate_constant(
-    context: TranslationContext,
-    id: ConstantId,
-    rows: List[model.CheckedConstant]
-) -> Result[TranslatedConstant, Diagnostic]:
-    row ?= rows
-        .get(id.constant_number())
-        .or_internal_error(compiler_span(), "unknown constant")
+private union DependencyRoute:
+    -- The initializer reads the constant itself.
+    ReadDirectly
+    CallsFirst(FunctionInstanceId)
+    HoldsFirst(FunctionInstanceId)
 
-    concrete ?= translate_expr(context, row.value)
-    value ?= concrete.constant_value()
+
+-- An instance a constant's search reached, and the route the search took to it.
+private record Reached {
+    instance: FunctionInstanceId,
+    route: DependencyRoute
+}
+
+
+-- Every constant that an instance an initializer reaches can read, each once,
+-- by the first route a breadth-first search from the initializer finds.
+private pure func constant_dependencies(
+    initializer: FunctionInstanceId,
+    functions: List[ConcreteFunction]
+) -> Result[List[ConstantDependency], Diagnostic]:
+    var queue: List[Reached] = [{ instance = initializer, route = ReadDirectly }]
+
+    -- Dense by instance, so that each step's check takes constant time.
+    var visited: List[Bool] = repeat(False, functions.length()).set(
+        initializer.function_number(),
+        True
+    )
+
+    var dependencies: List[ConstantDependency] = []
+    var head = 0
+    var failure: Option[Diagnostic] = None
+
+    while (head < queue.length()).and(failure.is_none()):
+        match queue.get(head):
+            Some(reached):
+                match functions.get(reached.instance.function_number()):
+                    Some(function):
+                        for step in function.function_steps():
+                            match step:
+                                CallsInstance(next, _) | HoldsInstance(next, _):
+                                    -- A route keeps the step its initializer took first.
+                                    route: DependencyRoute = match (reached.route, step):
+                                        (ReadDirectly, HoldsInstance(_, _)): HoldsFirst(next)
+                                        (ReadDirectly, _): CallsFirst(next)
+                                        (first, _): first
+
+                                    if visited.get(next.function_number()) == Some(False):
+                                        visited = visited.set(next.function_number(), True)
+                                        queue = queue.append({ instance = next, route = route })
+                                ReadsConstant(target, span):
+                                    if (
+                                        dependencies
+                                            .any(pure func(known) -> Bool: known.constant == target)
+                                            .not()
+                                    ):
+                                        dependencies = dependencies.append({
+                                            constant = target,
+                                            reader = reached.instance,
+                                            route = reached.route,
+                                            span = span
+                                        })
+                    None:
+                        failure = Some(
+                            internal_error(compiler_span(), "a reached instance has no body")
+                        )
+            None:
+                break
+
+        head = head + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(dependencies)
+
+
+private fixed union OrderState:
+    Unordered
+    Ordering
+    Ordered
+
+
+-- A constant whose dependencies the ordering walk is visiting, and the next.
+private fixed record OrderingFrame {
+    constant: Int,
+    next: Int
+}
+
+
+-- The reached constants in dependency order, dependencies first, or the cycle
+-- that leaves none. The rule is static, as Go's is, so a constant may not
+-- depend on itself even through a function it never calls while computing.
+private pure func evaluation_order(
+    rows: List[ConcreteConstant],
+    functions: List[ConcreteFunction],
+    origins: List[model.BodyOwner],
+    names: CheckedNames
+) -> Result[List[ConstantInstanceId], Diagnostic]:
+    var dependencies: List[List[ConstantDependency]] = []
+    var failure: Option[Diagnostic] = None
+
+    for row in rows:
+        match row.initializer.constant_dependencies(functions):
+            Ok(found):
+                dependencies = dependencies.append(found)
+            Err(error):
+                failure = Some(error)
+                break
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    no_edges: List[ConstantDependency] = []
+    var states: List[OrderState] = repeat(Unordered, rows.length())
+    var order: List[ConstantInstanceId] = []
+    var cycle: Option[List[ConstantDependency]] = None
+    var stack: List[OrderingFrame] = []
+    var depth = 0
+    var root = 0
+
+    for _ in dependencies:
+        if states.get(root) == Some(Unordered):
+            states = states.set(root, Ordering)
+            stack = stack.push_at(0, { constant = root, next = 0 })
+            depth = 1
+
+        while (depth > 0).and(cycle.is_none()):
+            match stack.get(depth - 1):
+                None:
+                    depth = 0
+                Some(frame):
+                    match (
+                        dependencies
+                            .get_or(frame.constant, no_edges)
+                            .get(frame.next)
+                    ):
+                        None:
+                            states = states.set(frame.constant, Ordered)
+                            order = order.append(ConstantInstanceId.Underlying(frame.constant))
+                            depth = depth - 1
+                        Some(edge):
+                            stack = stack.set(depth - 1, { frame | next = frame.next + 1 })
+                            target = edge.constant.constant_instance_number()
+
+                            match states.get(target):
+                                Some(Unordered):
+                                    states = states.set(target, Ordering)
+
+                                    stack = stack.push_at(depth, { constant = target, next = 0 })
+
+                                    depth = depth + 1
+                                -- The edge closes a loop: the visited edge of each frame
+                                -- from the target's up, this one last.
+                                Some(Ordering):
+                                    var hops: List[ConstantDependency] = []
+                                    var inside: Bool = False
+
+                                    for entered in stack.take(depth):
+                                        inside = inside.or(entered.constant == target)
+
+                                        match (
+                                            dependencies
+                                                .get_or(entered.constant, no_edges)
+                                                .get(entered.next - 1)
+                                        ):
+                                            Some(hop):
+                                                if inside:
+                                                    hops = hops.append(hop)
+                                            None:
+                                                void
+
+                                    cycle = Some(hops)
+                                _:
+                                    void
+
+        root = root + 1
+
+    match cycle:
+        Some(hops):
+            match names.cycle_parts(hops, rows, origins):
+                Ok(rendered): Err(rendered)
+                Err(fault): Err(fault)
+        None:
+            Ok(order)
+
+
+-- What one hop of a cycle says after its constant: how it reaches the read of
+-- the next constant.
+private pure func hop_predicate(
+    hop: ConstantDependency,
+    rows: List[ConcreteConstant],
+    origins: List[model.BodyOwner],
+    names: CheckedNames
+) -> Result[String, Diagnostic]:
+    target ?= hop.constant.constant_description(rows, names)
+    reader ?= hop.reader.instance_description(origins, names)
+
+    verb = match hop.route:
+        HoldsFirst(_): "holds"
+        ReadDirectly | CallsFirst(_): "calls"
+
+    match hop.route:
+        ReadDirectly:
+            Ok("reads ${target}")
+        CallsFirst(first) | HoldsFirst(first):
+            first
+                .instance_description(origins, names)
+                .map(pure func(reached) -> String:
+                    if first == hop.reader:
+                        "${verb} ${reached}, which reads ${target}"
+                    else:
+                        "${verb} ${reached}, which reaches ${reader}, which reads ${target}"
+                )
+
+
+private pure func constant_description(
+    id: ConstantInstanceId,
+    rows: List[ConcreteConstant],
+    names: CheckedNames
+) -> Result[String, Diagnostic]:
+    row ?= rows
+        .get(id.constant_instance_number())
+        .or_internal_error(compiler_span(), "unknown constant instance")
+
+    names.body_description(model.InitializerBody(row.constant))
+
+
+private pure func instance_description(
+    id: FunctionInstanceId,
+    origins: List[model.BodyOwner],
+    names: CheckedNames
+) -> Result[String, Diagnostic]:
+    origin ?= origins
+        .get(id.function_number())
+        .or_internal_error(compiler_span(), "unknown function instance")
+
+    names.body_description(origin)
+
+
+-- The cycle's message (CTFE_PLAN.md, "Dependency order"): every hop, the read
+-- that closes the loop, the first constant's declaration, and what to change.
+private pure func cycle_parts(
+    names: CheckedNames,
+    hops: List[ConstantDependency],
+    rows: List[ConcreteConstant],
+    origins: List[model.BodyOwner]
+) -> Result[Diagnostic, Diagnostic]:
+    closing ?= hops
+        .last()
+        .or_internal_error(compiler_span(), "a constant cycle has no hop")
+
+    name ?= closing.constant.constant_description(rows, names)
+
+    -- Each hop starts at the constant the previous one reads: after a direct
+    -- read the sentence goes on from that constant, and otherwise it names it.
+    var text = name
+    var previous: Option[ConstantDependency] = None
+    var failure: Option[Diagnostic] = None
+
+    for hop in hops:
+        joined: Result[String, Diagnostic] = match previous:
+            None:
+                Ok(" ")
+            Some(before):
+                match before.route:
+                    ReadDirectly:
+                        Ok(", which ")
+                    CallsFirst(_) | HoldsFirst(_):
+                        before.constant
+                            .constant_description(rows, names)
+                            .map(pure func(source) -> String: "; ${source} ")
+
+        match (joined, hop.hop_predicate(rows, origins, names)):
+            (Ok(joining), Ok(predicate)):
+                text = "${text}${joining}${predicate}"
+            (Err(error), _) | (_, Err(error)):
+                failure = Some(error)
+                break
+
+        previous = Some(hop)
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    first ?= rows
+        .get(closing.constant.constant_instance_number())
+        .or_internal_error(closing.span, "unknown constant instance")
+
+    declaration ?= names.constant_declaration(first.constant)
+    reader ?= closing.reader.instance_description(origins, names)
+
+    help = match closing.route:
+        ReadDirectly:
+            "a constant is computed while compiling, so it cannot depend on itself; compute one of these constants without reading the other"
+        CallsFirst(_) | HoldsFirst(_):
+            "a constant is computed while compiling, so nothing it holds or calls may read it, even a function never called while computing it; pass ${name} to ${reader} as a parameter"
 
     Ok({
-        row = { value_type = concrete.value_type, callables = value.held_callables() },
-        value = value
+        span = closing.span,
+        note = Some(
+            NoteLines([{ span = declaration.name.span, text = "${name} is declared here" }])
+        ),
+        message = "constant ${name} depends on itself: ${text} here",
+        help = help,
+        kind = ProgramProblem
     })
-
-
--- The instances `value` holds as callables, in value order.
-pure func held_callables(value: ConstantValue) -> List[FunctionInstanceId]:
-    match value:
-        FunctionConstant(body):
-            [body]
-        RecordConstant(children) | VariantConstant(_, children) | ListConstant(children):
-            var held: List[FunctionInstanceId] = []
-
-            for child in children:
-                held = held.concat(child.held_callables())
-
-            held
-        VoidConstant | Int64Constant(_) | UInt8Constant(_) | FloatConstant(_) | StringConstant(_):
-            []
-
-
--- A translated closed template's value. Checking admitted only literals,
--- constructions and named functions, so any other form is a compiler fault.
--- Computed constants replace this translation (CTFE_PLAN.md, L3).
-private pure func constant_value(value: ConcreteExpr) -> Result[ConstantValue, Diagnostic]:
-    match value.form:
-        LiteralVoid:
-            Ok(VoidConstant)
-        LiteralInteger(number):
-            match value.value_type:
-                IntegerType(UInt8Format):
-                    number
-                        .to_uint8()
-                        .map(pure func(byte: UInt8) -> ConstantValue: UInt8Constant(byte))
-                        .or_internal_error(value.span, "a UInt8 constant does not fit")
-                _:
-                    Ok(Int64Constant(number))
-        LiteralFloat(number):
-            Ok(FloatConstant(number))
-        LiteralString(text):
-            Ok(StringConstant(text))
-        FreeCallable(body):
-            Ok(FunctionConstant(body))
-        ConstructList(elements):
-            elements
-                .translated_list(constant_value)
-                .map(pure func(values): ListConstant(values))
-        ConstructVariant(variant, payload):
-            payload
-                .translated_list(constant_value)
-                .map(pure func(values): VariantConstant(variant, values))
-        ConstructRecord(_, fields):
-            fields
-                .sort_by(pure func(field: ConcreteRecordField) -> Int: field.field.field_number())
-                .translated_list(
-                    pure func(field: ConcreteRecordField) -> Result[ConstantValue, Diagnostic]:
-                        constant_value(field.value)
-                )
-                .map(pure func(values): RecordConstant(values))
-        _:
-            Err(internal_error(value.span, "a closed constant computes its value"))
 
 
 pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diagnostic]:
     checked = program.checked_functions()
+    names = program.checked_names()
 
-    -- Checked entrypoint identity is the only root. Requests discover complete
-    -- callees and layouts before this local builder freezes into the concrete program.
+    -- The roots are the checked entrypoint and every user module's constant,
+    -- read or not (CTFE_PLAN.md, K6). Requests discover complete callees and
+    -- layouts before this local builder freezes into the concrete program.
     entry_key: InstanceKey = {
         body = model.DeclaredBody(checked.entrypoint.entry_function()),
         arguments = [],
@@ -6820,7 +7209,7 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
 
     unreached: Option[ConstantInstanceId] = None
 
-    initial: PreparedInstances = {
+    var initial: Result[PreparedInstances, Diagnostic] = Ok({
         functions = empty_indexed_list().append_entry(
             { key = entry_key, source = EntrypointRoot },
             entry_key.body.body_digest()
@@ -6830,9 +7219,13 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
         converted_environments = [],
         constants = [],
         constant_instances = repeat(unreached, checked.constants.length())
-    }
+    })
 
-    expanded ?= checked.expand_instances(initial)
+    for constant in checked.constants:
+        initial = initial.reach_root_constant(constant, names)
+
+    rooted ?= initial
+    expanded ?= checked.expand_instances(rooted)
     sealed_unions ?= expanded.unions.seal_unions(checked.unions)
     sealed_records ?= expanded.records.seal_records(expanded.converted_environments)
 
@@ -6851,19 +7244,13 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
                 Ok(function): translate_function(function, request.key, prepared, checked.traits)
     )
 
-    constant_context: TranslationContext = {
-        substitution = ground_substitution(),
-        callables = { traits = checked.traits, bindings = [], capture = NoCaptureBinding },
-        keys = prepared.functions,
-        unions = prepared.unions,
-        records = prepared.records,
-        constant_instances = prepared.constant_instances
-    }
-
     constants ?= prepared.constants.translated_list(
-        pure func(id: ConstantId) -> Result[TranslatedConstant, Diagnostic]:
-            constant_context.translate_constant(id, checked.constants)
+        pure func(id: ConstantId) -> Result[ConcreteConstant, Diagnostic]:
+            prepared.functions.constant_row(id, functions)
     )
+
+    origins = functions.map(pure func(function) -> model.BodyOwner: function.origin)
+    order ?= constants.evaluation_order(functions, origins, names)
 
     entry_span: Span = compiler_span()
     located ?= prepared.functions.find_instance(entry_key, entry_span)
@@ -6877,11 +7264,45 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
         SpecializedProgram.Underlying({
             records = prepared.records.layouts,
             unions = prepared.unions.layouts,
-            constants = constants.map(pure func(constant) -> ConcreteConstant: constant.row),
-            constant_values = ConstantTable.Underlying(
-                constants.map(pure func(constant) -> ConstantValue: constant.value)
-            ),
+            constants = constants,
+            evaluation_order = order,
             functions = functions,
             entrypoint = accepted
         })
     )
+
+
+-- `prepared` with constant `constant` reached when a user module declares it.
+private pure func reach_root_constant(
+    outcome: Result[PreparedInstances, Diagnostic],
+    constant: model.CheckedConstant,
+    names: CheckedNames
+) -> Result[PreparedInstances, Diagnostic]:
+    prepared ?= outcome
+    user ?= names.user_constant(constant.id)
+
+    if user:
+        prepared.reach_constant(constant.id, constant.annotation)
+    else:
+        Ok(prepared)
+
+
+-- A reached constant's row: its initializer's instance and that instance's
+-- result type, which is the constant's.
+private pure func constant_row(
+    keys: IndexedList[FunctionRequest],
+    id: ConstantId,
+    functions: List[ConcreteFunction]
+) -> Result[ConcreteConstant, Diagnostic]:
+    located ?= keys.find_instance(id.initializer_key(), compiler_span())
+
+    initializer ?= located.or_internal_error(
+        compiler_span(),
+        "a reached constant has no initializer"
+    )
+
+    function ?= functions
+        .get(initializer.function_number())
+        .or_internal_error(compiler_span(), "a reached constant has no initializer")
+
+    Ok({ constant = id, value_type = function.signature.return_type, initializer = initializer })

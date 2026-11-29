@@ -1,0 +1,423 @@
+---
+Evaluation's own rejections (CTFE_PLAN.md, "Diagnostics a user meets in L3"):
+each limit's message, help and span, run with small limits so each runs in
+milliseconds, and the language's depth limit itself, which the explicit frame
+stack holds at -O0; a value that holds a capturing closure; an operation the
+seed predates; and a library constant's failure, rendered as the library's
+fault. Each program is a root over the library on disk.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/assemble: ParsedProgram
+    ../../../../src/common/analysis/check/check: check, checked_names
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        load_program_with_sources
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(Int64Constant),
+        EvaluationLimits,
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate,
+        render_evaluation_failure
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem, CompilerFault),
+        compiler_span,
+        internal_error
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private ROOT: String = "build/constant-evaluation/main.brp"
+
+
+-- Small limits, so each rejection is reached at once.
+private SMALL: EvaluationLimits = { operations = 1000, elements = 10, depth = 50 }
+
+
+-- `source`'s first evaluation failure under `limits`, rendered as the
+-- pipeline renders it, or why there is none.
+private func evaluation_failure(
+    source: String,
+    limits: EvaluationLimits
+) -> Result[Diagnostic, String]:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_): Err("the program does not load")
+        Ok(loaded): loaded.program.failure_under(limits)
+
+
+private pure func failure_under(
+    program: ParsedProgram,
+    limits: EvaluationLimits
+) -> Result[Diagnostic, String]:
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match specialize(checked):
+                Err(error):
+                    Err("specialize: ${error.message}")
+                Ok(specialized):
+                    match (
+                        lower(specialized)
+                            .and_then(own)
+                            .and_then(verify)
+                    ):
+                        Err(error):
+                            Err("lower to verify: ${error.message}")
+                        Ok(verified):
+                            match verified.evaluate(limits):
+                                Ok(_):
+                                    Err("no failure")
+                                Err(failure):
+                                    Ok(
+                                        failure.render_evaluation_failure(
+                                            limits,
+                                            checked.checked_names(),
+                                            specialized
+                                        )
+                                    )
+
+
+-- Whether `source` fails under `limits` with exactly this message and help,
+-- at the occurrence of `at`, and of this kind.
+private func rejects(
+    source: String,
+    limits: EvaluationLimits,
+    at: String,
+    message: String,
+    help: String,
+    kind: DiagnosticKind
+) -> Bool:
+    match evaluation_failure(source, limits):
+        Err(reason):
+            print_error("no expected failure: ${reason}")
+            False
+        Ok(failure):
+            matched = (failure.message == message)
+                .and(failure.help == help)
+                .and(Some(failure.span.start) == source.find_text(at, 0))
+                .and(failure.kind == kind)
+
+            if matched.not():
+                print_error("got: ${failure.span.start} ${failure.message} / ${failure.help}")
+
+            matched
+
+
+private TOO_LONG_HELP: String = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, build the table in `main` with `table = build_table()` and pass it where it is needed"
+
+
+private TOO_LARGE_HELP: String = "a constant this large would also make the C very large; build it in a function at run time, or keep it in a file and read it in `main`"
+
+
+func test_a_loop_that_runs_too_long_reports_its_runs() -> Bool:
+    source: String =
+        |pure func spin(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        total = total + index
+        |    total
+        |SPIN: Int = spin(1000000)
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        SMALL,
+        "for index",
+        "computing `SPIN` took too long: this loop ran 82 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
+
+
+func test_a_call_that_runs_too_long_reports_the_call() -> Bool:
+    source: String =
+        |pure func fib(n: Int) -> Int:
+        |    if n < 2:
+        |        n
+        |    else:
+        |        fib(n - 1) + fib(n - 2)
+        |FIB: Int = fib(30)
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        SMALL,
+        "fib(30)",
+        "computing `FIB` took too long: this call ran past the limit of 1,000 operations",
+        "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, compute the value in `main` and pass it where it is needed",
+        ProgramProblem
+    )
+
+
+func test_a_value_too_large_is_reported_where_it_is_built() -> Bool:
+    source: String =
+        |import:
+        |    list: repeat
+        |TABLE: List[Int] = repeat(0, 1000000000000)
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        SMALL,
+        "repeat(0",
+        "`TABLE` holds more than 10 list elements and string bytes",
+        TOO_LARGE_HELP,
+        ProgramProblem
+    )
+
+
+func test_a_constant_too_large_in_all_is_reported_at_its_initializer() -> Bool:
+    source: String =
+        |ROWS: List[List[Int]] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        SMALL,
+        "[[1",
+        "`ROWS` holds more than 10 list elements and string bytes",
+        TOO_LARGE_HELP,
+        ProgramProblem
+    )
+
+
+private FOREVER: String =
+    |pure func forever(n: Int) -> Int:
+    |    forever(n + 1)
+    |FOREVER: Int = forever(0)
+    |func main() -> Int:
+    |    0
+    |
+
+
+func test_calls_nested_too_deep_name_the_recursion() -> Bool:
+    rejects(
+        FOREVER,
+        SMALL,
+        "forever(n + 1)",
+        "computing `FOREVER` nested more than 50 calls: `forever` calls itself here without stopping",
+        "check that `forever` reaches a case that returns; every constant has the same limit of 50 nested calls",
+        ProgramProblem
+    )
+
+
+-- The language's own limit: 10,000 frames on the explicit stack, which the
+-- -O0 diagnostics build of the test compiler holds without a host overflow.
+func test_the_language_depth_limit_holds_at_o0() -> Bool:
+    rejects(
+        FOREVER,
+        LANGUAGE_LIMITS,
+        "forever(n + 1)",
+        "computing `FOREVER` nested more than 10,000 calls: `forever` calls itself here without stopping",
+        "check that `forever` reaches a case that returns; every constant has the same limit of 10,000 nested calls",
+        ProgramProblem
+    )
+
+
+func test_a_capturing_closure_is_rejected_at_its_capture() -> Bool:
+    source: String =
+        |pure func adders() -> List[pure (Int) -> Int]:
+        |    n = 1
+        |    [pure func(x: Int) -> Int: x + n]
+        |ADDERS: List[pure (Int) -> Int] = adders()
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "n]",
+        "`ADDERS` would hold a function that captures `n`",
+        "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time",
+        ProgramProblem
+    )
+
+
+func test_an_operation_the_seed_predates_is_not_available() -> Bool:
+    source: String =
+        |import:
+        |    bits: bit_and
+        |MASKED: Int = bit_and(6, 3)
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        source,
+        LANGUAGE_LIMITS,
+        "bit_and(6, 3)",
+        "`int.bit_and` is not yet available while compiling a constant",
+        "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed",
+        ProgramProblem
+    )
+
+
+-- A library module's constant that never finishes: the user cannot fix it,
+-- so its failure is the library's fault, naming the constant. Supplied
+-- contents for a path in the library root are that library module's.
+func test_a_library_constant_failure_is_the_library_fault() -> Bool:
+    library: String =
+        |import:
+        |    _base: Int
+        |pure func forever(n: Int) -> Int:
+        |    forever(n)
+        |BROKEN: Int = forever(0)
+        |
+
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [
+            {
+                path = ROOT,
+                contents = "import:\n    broken: BROKEN\nfunc main() -> Int:\n    BROKEN\n"
+            },
+            { path = "${LIBRARY_ROOT}/broken.brp", contents = library }
+        ],
+        None
+    ):
+        Err(_):
+            False
+        Ok(loaded):
+            match loaded.program.failure_under(SMALL):
+                Ok(failure):
+                    (failure.message == "the standard library's constant `BROKEN` cannot be computed: it nested more than 50 calls: `forever` calls itself here without stopping")
+                        .and(
+                            (
+                                failure.help
+                                == "this is a fault in the standard library, not in your program; report it with the program that reads `BROKEN`"
+                            )
+                        )
+                        .and(failure.kind == CompilerFault)
+                Err(reason):
+                    print_error("no expected failure: ${reason}")
+                    False
+
+
+-- An initializer whose highest-numbered values are defined in an arm, before
+-- the arm calls a function: the call's window starts above them only if the
+-- extent verification publishes counts the function's nested blocks.
+private NESTED_VALUES: String =
+    |pure func one_more(n: Int) -> Int:
+    |    n + 1
+    |pure func nested(flag: Bool) -> Int:
+    |    if flag:
+    |        first = one_more(1)
+    |        second = one_more(first)
+    |        third = one_more(second)
+    |        first + second + third
+    |    else:
+    |        0
+    |NESTED: Int = nested(True)
+    |func main() -> Int:
+    |    0
+    |
+
+
+func test_a_call_from_a_nested_block_keeps_the_block_values() -> Bool:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = NESTED_VALUES }],
+        None
+    ):
+        Err(_):
+            False
+        Ok(loaded):
+            match check(loaded.program):
+                Err(_):
+                    False
+                Ok(checked):
+                    match (
+                        specialize(checked)
+                            .and_then(lower)
+                            .and_then(own)
+                            .and_then(verify)
+                            .and_then(
+                                pure func(verified) -> Result[Bool, Diagnostic]: verified
+                                    .evaluate(LANGUAGE_LIMITS)
+                                    .map(
+                                        pure func(table) -> Bool: table
+                                            .constant_values()
+                                            .any(pure func(value) -> Bool:
+                                                match value:
+                                                    Int64Constant(9): True
+                                                    _: False
+                                            )
+                                    )
+                                    .map_err(
+                                        pure func(_) -> Diagnostic: internal_error(
+                                            compiler_span(),
+                                            "evaluation failed"
+                                        )
+                                    )
+                            )
+                    ):
+                        Ok(found): found
+                        Err(_): False
+
+
+TESTS: TestSuite = {
+    description = "Constant evaluation",
+    tests = [
+        (
+            "a loop that runs too long reports its runs",
+            test_a_loop_that_runs_too_long_reports_its_runs
+        ),
+        (
+            "a call that runs too long reports the call",
+            test_a_call_that_runs_too_long_reports_the_call
+        ),
+        (
+            "a value too large is reported where it is built",
+            test_a_value_too_large_is_reported_where_it_is_built
+        ),
+        (
+            "a constant too large in all is reported at its initializer",
+            test_a_constant_too_large_in_all_is_reported_at_its_initializer
+        ),
+        ("calls nested too deep name the recursion", test_calls_nested_too_deep_name_the_recursion),
+        ("the language depth limit holds at -O0", test_the_language_depth_limit_holds_at_o0),
+        (
+            "a capturing closure is rejected at its capture",
+            test_a_capturing_closure_is_rejected_at_its_capture
+        ),
+        (
+            "a call from a nested block keeps the block's values",
+            test_a_call_from_a_nested_block_keeps_the_block_values
+        ),
+        (
+            "an operation the seed predates is not available",
+            test_an_operation_the_seed_predates_is_not_available
+        ),
+        (
+            "a library constant's failure is the library's fault",
+            test_a_library_constant_failure_is_the_library_fault
+        )
+    ]
+}

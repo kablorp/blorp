@@ -1,5 +1,6 @@
 import:
     int: INT_MIN
+    list: repeat
     ../../analysis/check/model:
         MatchArmId,
         DecisionNodeId,
@@ -76,6 +77,20 @@ import:
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
+    ../evaluate/evaluate:
+        ConstantTable,
+        ConstantValue(
+            VoidConstant,
+            Int64Constant,
+            UInt8Constant,
+            FloatConstant,
+            StringConstant,
+            RecordConstant,
+            VariantConstant,
+            ListConstant,
+            FunctionConstant
+        ),
+        constant_values
     ../lower/lower as lower: ValueId, LoopTarget
     ../own/own as own:
         OwnedArgument(UnmanagedArgument, BorrowedArgument, ConsumedArgument),
@@ -181,9 +196,7 @@ import:
         VariantFieldInstanceId,
         VariantInstanceId,
         constant_instance_number,
-        constant_values,
-        function_number,
-        held_callables
+        function_number
     ../verify/verify:
         AggregateDefinition(RecordDefinition, UnionDefinition),
         VerifiedProgram,
@@ -4063,6 +4076,11 @@ private pure func append_block(
 -- types are found once here: the callables the extended `types` adds are
 -- parameters and results of ones already found, so they add no new entry.
 private record ProgramInventory {
+    -- Whether each instance is a constant's initializer, which evaluation ran
+    -- and emission skips: exactly the instances the constants' rows name.
+    initializers: List[Bool],
+    -- Whether an emitted instance reads each constant, by ConstantInstanceId.
+    read_constants: List[Bool],
     types: List[TypeRef],
     callable_types: List[TypeRef],
     runtime_calls: List[RuntimeOperation[VariantInstanceId, TypeRef]],
@@ -4097,6 +4115,12 @@ private pure func with_entry(
 
 
 private pure func program_inventory(program: OwnershipProgram) -> ProgramInventory:
+    var initializers: List[Bool] = repeat(False, program.functions.length())
+
+    for constant in program.constants:
+        initializers = initializers.set(constant.initializer.function_number(), True)
+
+    var read_constants: List[Bool] = repeat(False, program.constants.length())
     var types: List[TypeRef] = []
     var runtime_calls: List[RuntimeOperation[VariantInstanceId, TypeRef]] = []
     var list_updates: List[ListUpdateHelper] = []
@@ -4112,7 +4136,15 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
             for value_type in fields:
                 types = types.append(value_type)
 
+    var position = 0
+
     for function in program.functions:
+        skipped = initializers.get(position) == Some(True)
+        position = position + 1
+
+        if skipped:
+            continue
+
         for block in function.function_blocks():
             for header in block.headers:
                 types = types.append(header.parameter.join_parameter().value_type)
@@ -4179,6 +4211,11 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                         )
                                     _:
                                         void
+                            ReadConstantDefinition(id):
+                                read_constants = read_constants.set(
+                                    id.constant_instance_number(),
+                                    True
+                                )
                             _:
                                 void
                     ExecuteJoin(join):
@@ -4202,6 +4239,8 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                 void
 
     {
+        initializers = initializers,
+        read_constants = read_constants,
         types = types,
         callable_types = callables,
         runtime_calls = runtime_calls,
@@ -4703,80 +4742,233 @@ private pure func or_mismatch[T](found: Option[T], constant: Int) -> Result[T, D
         None: Err(render(compiler_span(), ConstantValueMismatch(constant)))
 
 
+-- One step of the walk of a constant's value: a value to write at its type, or
+-- an aggregate to assemble from the initializers of its children, this many,
+-- which the walk wrote just before.
+private union StaticStep:
+    WriteValue(ConstantValue, TypeRef)
+    Assemble(StaticAggregate, Int)
+
+
+private union StaticAggregate:
+    StaticList(TypeRef)
+    StaticRecord(RecordInstanceId)
+    StaticVariant(VariantInstanceId)
+
+
+-- An aggregate's C: an initializer written in its parent's, or a static object,
+-- declared and linked to by its name.
+private union StaticPart:
+    InlinePart(String)
+    ObjectPart(pure (String) -> String, pure (String) -> String)
+
+
+-- How one value is written: an initializer at once, after a static String
+-- object or a callable entry, or its children before their assembly.
+private union StaticShape:
+    StaticLeaf(String)
+    StaticText(String)
+    StaticCallable(CallableEntry, String)
+    StaticChildren(StaticAggregate, List[ConstantValue], List[TypeRef])
+
+
 -- The read forms of CTFE_PLAN.md: a String, a nonempty List, a counted record
 -- or a boxed union is a static object at its base count, and a link to it is
 -- its address; an empty List links to its layout's `[]` root; any other value
--- is a C initializer, written in its parent's. The objects of constant
--- `constant` are named for it and their position among the objects.
-private pure func static_initializer(
-    data: StaticData,
-    value: specialized.ConstantValue,
+-- is a C initializer, written in its parent's.
+private pure func static_shape(
+    value: ConstantValue,
     value_type: TypeRef,
     constant: Int,
     program: OwnershipProgram
-) -> Result[StaticInitializer, Diagnostic]:
+) -> Result[StaticShape, Diagnostic]:
     match (value_type, value):
-        (VoidType, specialized.VoidConstant):
-            Ok({ data = data, initializer = "((uint8_t)0)" })
-        (IntegerType(Int64Format), specialized.Int64Constant(number)):
-            Ok({ data = data, initializer = "".append_integer(number) })
-        (IntegerType(UInt8Format), specialized.UInt8Constant(byte)):
-            Ok({ data = data, initializer = "((uint8_t)${byte})" })
-        (FloatType, specialized.FloatConstant(number)):
-            Ok({ data = data, initializer = number.c_float_literal() })
-        (StringType, specialized.StringConstant(text)):
+        (VoidType, VoidConstant):
+            Ok(StaticLeaf("((uint8_t)0)"))
+        (IntegerType(Int64Format), Int64Constant(number)):
+            Ok(StaticLeaf("".append_integer(number)))
+        (IntegerType(UInt8Format), UInt8Constant(byte)):
+            Ok(StaticLeaf("((uint8_t)${byte})"))
+        (FloatType, FloatConstant(number)):
+            Ok(StaticLeaf(number.c_float_literal()))
+        (StringType, StringConstant(text)):
+            Ok(StaticText(text))
+        (ListType(element), ListConstant([])):
             Ok(
-                data.with_object(
-                    constant,
-                    pure func(name): "${"".append_static_string(name, text)}\n",
-                    pure func(name): "&${name}.value"
+                StaticLeaf(
+                    element
+                        .list_element_key()
+                        .list_empty_root_address()
                 )
             )
-        (ListType(element), specialized.ListConstant([])):
-            Ok({
-                data = data,
-                initializer = element
-                    .list_element_key()
-                    .list_empty_root_address()
-            })
-        (ListType(element), specialized.ListConstant(items)):
-            data.static_list(element, items, constant, program)
-        (RecordType(id), specialized.RecordConstant(fields)):
-            data.static_record(id, fields, constant, program)
-        (UnionType(id), specialized.VariantConstant(variant, payload)):
-            data.static_variant(variant, payload, constant, program)
-        (CallableType(_, _), specialized.FunctionConstant(body)):
+        (ListType(element), ListConstant(items)):
+            types = items.map(pure func(_) -> TypeRef: element)
+            Ok(StaticChildren(StaticList(element), items, types))
+        (RecordType(id), RecordConstant(fields)):
+            program.records
+                .get(id.record_number())
+                .or_mismatch(constant)
+                .map(
+                    pure func(layout) -> StaticShape: StaticChildren(
+                        StaticRecord(id),
+                        fields,
+                        layout.record_fields()
+                    )
+                )
+        (UnionType(id), VariantConstant(variant, payload)):
+            types: Option[List[TypeRef]] = match program.unions.get(id.union_number()):
+                Some(layout):
+                    layout
+                        .union_variants()
+                        .get(variant.variant_number())
+                None:
+                    None
+
+            types
+                .or_mismatch(constant)
+                .map(
+                    pure func(payload_types) -> StaticShape: StaticChildren(
+                        StaticVariant(variant),
+                        payload,
+                        payload_types
+                    )
+                )
+        (CallableType(_, _), FunctionConstant(body)):
             entry: CallableEntry = { body = body, value_type = value_type, captures = False }
 
-            Ok({
-                data = { data | entries = data.entries.with_entry(entry) },
-                initializer = "{&${"".append_callable_entry_name(body, value_type)},(void*)0}"
-            })
+            Ok(
+                StaticCallable(
+                    entry,
+                    "{&${"".append_callable_entry_name(body, value_type)},(void*)0}"
+                )
+            )
         _:
             Err(render(compiler_span(), ConstantValueMismatch(constant)))
 
 
-private pure func static_list(
+-- A value's initializer, after the static objects it links to. The objects of
+-- constant `constant` are named for it and their position among its objects.
+-- The walk keeps its own stacks of steps and of initializers written but not
+-- yet assembled, each with stale slots above its depth, so a pop copies
+-- nothing and a long recursive chain cannot overflow the host's stack.
+private pure func static_initializer(
     data: StaticData,
-    element: TypeRef,
-    items: List[specialized.ConstantValue],
+    value: ConstantValue,
+    value_type: TypeRef,
     constant: Int,
     program: OwnershipProgram
 ) -> Result[StaticInitializer, Diagnostic]:
-    types = items.map(pure func(_) -> TypeRef: element)
-    elements ?= data.static_initializers(items, types, constant, program)
+    var built = data
+    var steps: List[StaticStep] = [WriteValue(value, value_type)]
+    var depth = 1
+    var written: List[String] = []
+    var count = 0
+    var failure: Option[Diagnostic] = None
+
+    while (depth > 0).and(failure.is_none()):
+        depth = depth - 1
+        var initializer: Option[String] = None
+
+        match steps.get(depth):
+            Some(WriteValue(child, child_type)):
+                match child.static_shape(child_type, constant, program):
+                    Ok(StaticLeaf(text)):
+                        initializer = Some(text)
+                    Ok(StaticText(text)):
+                        object = built.with_object(
+                            constant,
+                            pure func(name): "${"".append_static_string(name, text)}\n",
+                            pure func(name): "&${name}.value"
+                        )
+
+                        built = object.data
+                        initializer = Some(object.initializer)
+                    Ok(StaticCallable(entry, text)):
+                        built = { built | entries = built.entries.with_entry(entry) }
+                        initializer = Some(text)
+                    -- A record value short of a field would leave it zero in
+                    -- C, so the lengths must agree. Children are pushed last
+                    -- first, so they are written in order.
+                    Ok(StaticChildren(aggregate, children, types)):
+                        if children.length() != types.length():
+                            failure = Some(render(compiler_span(), ConstantValueMismatch(constant)))
+                        else:
+                            steps = steps.push_at(depth, Assemble(aggregate, children.length()))
+                            depth = depth + 1
+                            var position = children.length() - 1
+
+                            while position >= 0:
+                                match (children.get(position), types.get(position)):
+                                    (Some(element), Some(element_type)):
+                                        steps = steps.push_at(
+                                            depth,
+                                            WriteValue(element, element_type)
+                                        )
+
+                                        depth = depth + 1
+                                    _:
+                                        void
+
+                                position = position - 1
+                    Err(error):
+                        failure = Some(error)
+            -- The last `size` initializers written join into their aggregate's.
+            Some(Assemble(aggregate, size)):
+                parts = written.slice(count - size, count)
+                count = count - size
+
+                -- The part is built apart from the data, so that a failure
+                -- leaves the data untouched and each object grows it in place.
+                assembled: Result[StaticPart, Diagnostic] = match aggregate:
+                    StaticList(element): element.static_list(parts, constant, program)
+                    StaticRecord(id): id.static_record(parts, constant, program)
+                    StaticVariant(variant): variant.static_variant(parts, constant, program)
+
+                match assembled:
+                    Ok(InlinePart(text)):
+                        initializer = Some(text)
+                    Ok(ObjectPart(declare, link)):
+                        object = built.with_object(constant, declare, link)
+                        built = object.data
+                        initializer = Some(object.initializer)
+                    Err(error):
+                        failure = Some(error)
+            None:
+                failure = Some(render(compiler_span(), ConstantValueMismatch(constant)))
+
+        match initializer:
+            Some(text):
+                written = written.push_at(count, text)
+                count = count + 1
+            None:
+                void
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            match written.get(0):
+                Some(text): Ok({ data = built, initializer = text })
+                None: Err(render(compiler_span(), ConstantValueMismatch(constant)))
+
+
+private pure func static_list(
+    element: TypeRef,
+    initializers: List[String],
+    constant: Int,
+    program: OwnershipProgram
+) -> Result[StaticPart, Diagnostic]:
     element_type ?= "".append_type_name(element, program.unions, compiler_span())
 
     suffix = element
         .list_element_key()
         .list_suffix()
 
-    values = elements.initializers.join(",")
+    values = initializers.join(",")
 
     Ok(
-        elements.data.with_object(
-            constant,
-            pure func(name): "BLORP_STATIC_LIST(${name},blorp_l_${suffix},${element_type},${items.length()},{${values}});\n",
+        ObjectPart(
+            pure func(name): "BLORP_STATIC_LIST(${name},blorp_l_${suffix},${element_type},${initializers.length()},{${values}});\n",
             pure func(name): "&${name}.value"
         )
     )
@@ -4784,12 +4976,11 @@ private pure func static_list(
 
 -- A record's fields by designator; Void fields have no C member.
 private pure func static_record(
-    data: StaticData,
     id: RecordInstanceId,
-    fields: List[specialized.ConstantValue],
+    initializers: List[String],
     constant: Int,
     program: OwnershipProgram
-) -> Result[StaticInitializer, Diagnostic]:
+) -> Result[StaticPart, Diagnostic]:
     index = id.record_number()
 
     layout ?= program.records
@@ -4797,11 +4988,10 @@ private pure func static_record(
         .or_mismatch(constant)
 
     layout_fields = layout.record_fields()
-    built ?= data.static_initializers(fields, layout_fields, constant, program)
     var designated: List[String] = []
     var position = 0
 
-    for initializer in built.initializers:
+    for initializer in initializers:
         if layout_fields.get(position) != Some(VoidType):
             designated = designated.append(".blorp_rf_${index}_${position}=${initializer}")
 
@@ -4814,8 +5004,7 @@ private pure func static_record(
                 .join(",")
 
             Ok(
-                built.data.with_object(
-                    constant,
+                ObjectPart(
                     pure func(name): "static struct blorp_r_${index} ${name}={${initial}};\n",
                     pure func(name): "&${name}"
                 )
@@ -4827,17 +5016,16 @@ private pure func static_record(
             else:
                 designated.join(",")
 
-            Ok({ data = built.data, initializer = "{${text}}" })
+            Ok(InlinePart("{${text}}"))
 
 
 -- A payload-free union is an enum, and its value its tag's name.
 private pure func static_variant(
-    data: StaticData,
     variant: VariantInstanceId,
-    payload: List[specialized.ConstantValue],
+    initializers: List[String],
     constant: Int,
     program: OwnershipProgram
-) -> Result[StaticInitializer, Diagnostic]:
+) -> Result[StaticPart, Diagnostic]:
     index = variant
         .variant_owner()
         .union_number()
@@ -4846,21 +5034,15 @@ private pure func static_variant(
         .get(index)
         .or_mismatch(constant)
 
-    payload_types ?= layout
-        .union_variants()
-        .get(variant.variant_number())
-        .or_mismatch(constant)
-
-    built ?= data.static_initializers(payload, payload_types, constant, program)
     tag = "".append_variant_name(variant)
     var designated: List[String] = []
     var position = 0
 
-    for initializer in built.initializers:
+    for initializer in initializers:
         designated = designated.append(".blorp_uf_${position}=${initializer}")
         position = position + 1
 
-    fields = if payload.is_empty():
+    fields = if initializers.is_empty():
         ""
     else:
         ",.payload.blorp_up_${variant.variant_number()}={${designated.join(",")}}"
@@ -4870,56 +5052,16 @@ private pure func static_variant(
             .has_payload()
             .not()
     ):
-        Ok({ data = built.data, initializer = tag })
+        Ok(InlinePart(tag))
     else if layout.union_is_boxed():
         Ok(
-            built.data.with_object(
-                constant,
+            ObjectPart(
                 pure func(name): "static struct blorp_u_${index} ${name}={BLORP_STATIC_RECORD_REFERENCES,.tag=${tag}${fields}};\n",
                 pure func(name): "&${name}"
             )
         )
     else:
-        Ok({ data = built.data, initializer = "{.tag=${tag}${fields}}" })
-
-
--- Each value's initializer at the type in the same position. A record value
--- short of a field would leave it zero in C, so the lengths must agree.
-private pure func static_initializers(
-    data: StaticData,
-    values: List[specialized.ConstantValue],
-    types: List[TypeRef],
-    constant: Int,
-    program: OwnershipProgram
-) -> Result[StaticInitializers, Diagnostic]:
-    var built = data
-    var initializers: List[String] = []
-    var failure: Option[Diagnostic] = None
-    var position = 0
-
-    if values.length() != types.length():
-        failure = Some(render(compiler_span(), ConstantValueMismatch(constant)))
-
-    for value in values:
-        if failure.is_some():
-            break
-
-        match types.get(position):
-            Some(value_type):
-                match built.static_initializer(value, value_type, constant, program):
-                    Ok(child):
-                        built = child.data
-                        initializers = initializers.append(child.initializer)
-                    Err(error):
-                        failure = Some(error)
-            None:
-                failure = Some(render(compiler_span(), ConstantValueMismatch(constant)))
-
-        position = position + 1
-
-    match failure:
-        Some(error): Err(error)
-        None: Ok({ data = built, initializers = initializers })
+        Ok(InlinePart("{.tag=${tag}${fields}}"))
 
 
 -- `data` with constant `constant`: a `static const` C value named for its
@@ -4927,18 +5069,12 @@ private pure func static_initializers(
 -- counts live in those objects, never in it, so only they are writable.
 private pure func with_constant(
     data: StaticData,
-    value: specialized.ConstantValue,
+    value: ConstantValue,
     row: specialized.ConcreteConstant,
     constant: Int,
     program: OwnershipProgram
 ) -> Result[StaticData, Diagnostic]:
     value_type = row.value_type
-
-    -- Ownership pinned the row's callables, so the value may hold no others.
-    _: Void ?= if value.held_callables() == row.callables:
-        Ok(void)
-    else:
-        Err(render(compiler_span(), ConstantValueMismatch(constant)))
 
     built ?= { data | first = data.objects.length() }.static_initializer(
         value,
@@ -4958,10 +5094,13 @@ private pure func with_constant(
     Ok({ built.data | objects = built.data.objects.append(declaration) })
 
 
--- Every constant's static data, in instance order.
+-- The static data of every constant an emitted instance reads, in instance
+-- order. A constant only initializers read was computed and writes no C: an
+-- unread file-scope `static const` is a warning under GCC's -Wall.
 private pure func constant_statics(
     program: OwnershipProgram,
-    table: specialized.ConstantTable
+    table: ConstantTable,
+    read: List[Bool]
 ) -> Result[StaticData, Diagnostic]:
     values = table.constant_values()
     var data: StaticData = { objects = [], entries = [], first = 0 }
@@ -4972,13 +5111,14 @@ private pure func constant_statics(
         if failure.is_some():
             break
 
-        match values.get(position):
-            Some(value):
-                match data.with_constant(value, constant, position, program):
-                    Ok(next): data = next
-                    Err(error): failure = Some(error)
-            None:
-                failure = Some(render(compiler_span(), ConstantValueMismatch(position)))
+        if read.get(position) == Some(True):
+            match values.get(position):
+                Some(value):
+                    match data.with_constant(value, constant, position, program):
+                        Ok(next): data = next
+                        Err(error): failure = Some(error)
+                None:
+                    failure = Some(render(compiler_span(), ConstantValueMismatch(position)))
 
         position = position + 1
 
@@ -5010,18 +5150,14 @@ private pure func program_finish_definition(list_types: Bool) -> String:
     "static int blorp_program_finish(int status){return blorp_memory_finish(${finished_status});}\n"
 
 
--- `constants` is the table of the constants `program` reads, which travels
--- beside the IR.
-pure func emit(
-    program: VerifiedProgram,
-    constants: specialized.ConstantTable
-) -> Result[String, Diagnostic]:
+-- `constants` is evaluation's table of every constant's value.
+pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[String, Diagnostic]:
     checked = program.verified_contents()
     records = checked.records
     inventory = checked.program_inventory()
     requirements = inventory.runtime_requirements()
     lists = inventory.list_layouts()
-    statics ?= checked.constant_statics(constants)
+    statics ?= checked.constant_statics(constants, inventory.read_constants)
 
     aggregates ?= program.aggregate_runtime_contents(
         lists,
@@ -5160,12 +5296,13 @@ pure func emit(
     index = 0
 
     for function in checked.functions:
-        match "".append_signature(function, index, checked.unions):
-            Err(error):
-                failure = Some(error)
-                break
-            Ok(signature):
-                fragments = fragments.append("${signature};")
+        if inventory.initializers.get(index) != Some(True):
+            match "".append_signature(function, index, checked.unions):
+                Err(error):
+                    failure = Some(error)
+                    break
+                Ok(signature):
+                    fragments = fragments.append("${signature};")
 
         index = index + 1
 
@@ -5218,16 +5355,17 @@ pure func emit(
         index = 0
 
         for function in checked.functions:
-            match function.append_function(index, checked.unions, records):
-                Err(error):
-                    failure = Some(error)
-                    break
-                Ok(function_code):
-                    -- Each definition ends its line. Clang's -Wmisleading-indentation
-                    -- slows sharply with line length, and one line of every body
-                    -- dominated test compile time. GCC skips that check on very
-                    -- long lines, so it now runs it and compiles somewhat slower.
-                    fragments = fragments.append("${function_code}\n")
+            if inventory.initializers.get(index) != Some(True):
+                match function.append_function(index, checked.unions, records):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(function_code):
+                        -- Each definition ends its line. Clang's -Wmisleading-indentation
+                        -- slows sharply with line length, and one line of every body
+                        -- dominated test compile time. GCC skips that check on very
+                        -- long lines, so it now runs it and compiles somewhat slower.
+                        fragments = fragments.append("${function_code}\n")
 
             index = index + 1
 

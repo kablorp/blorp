@@ -66,7 +66,7 @@ import:
         TypeSyntax
     ../../utils/results: translated_list
     ../../utils/stack: push_at
-    ../ids: TraitMethodId, FunctionId, VariantId, TraitId, RecordId
+    ../ids: ConstantId, TraitMethodId, FunctionId, VariantId, TraitId, RecordId, constant_number
     ../namespace/builtins as builtins: RuntimeOperation, integer_fits
     ../namespace/namespace:
         AliasedModule,
@@ -150,7 +150,7 @@ import:
             UncallableBinding
         ),
         ImpureCallee(CalledFunction, CalledMethod),
-        ConstantError(ConstantCalled, NonClosedInitializer),
+        ConstantError(ConstantCalled),
         constant_error,
         ConcurrencyError(TaskRejection),
         TaskRule(TaskVarRead),
@@ -297,7 +297,6 @@ import:
         CheckedRecordUpdate,
         RetainedRecordField,
         CheckedExpr,
-        constant_row,
         CheckedCall,
         CallableChoice(
             MethodCallable,
@@ -393,52 +392,19 @@ record ResolvedBody {
 }
 
 
+-- Where an expression is checked: its body's context, and how that body's
+-- nested blocks resolve. A union, not a record, so that it is stored inline:
+-- as a record it cost 26,244 more allocations (+0.19%) in a self-compile.
 private union ExpressionSite:
     BodyExpression(
         ResolutionContext,
         pure (List[ScopedValue], List[BindingDefinition], ParsedBlock, TypeUse, ResolutionContext, List[LambdaRow]) -> Result[ResolvedBody, CheckError]
     )
-    ConstantInitializer(ConstructionContext, List[AcceptedFunction], TraitAvailability)
 
 
-private pure func site_construction(site: ExpressionSite) -> ConstructionContext:
+private pure func site_context(site: ExpressionSite) -> ResolutionContext:
     match site:
-        BodyExpression(context, _): context.construction_context()
-        ConstantInitializer(context, _, _): context
-
-
-private pure func site_signatures(site: ExpressionSite) -> List[AcceptedFunction]:
-    match site:
-        BodyExpression(context, _): context.signatures
-        ConstantInitializer(_, signatures, _): signatures
-
-
-private pure func site_traits(site: ExpressionSite) -> TraitAvailability:
-    match site:
-        BodyExpression(context, _): context.traits
-        ConstantInitializer(_, _, traits): traits
-
-
-private pure func site_requirements(
-    site: ExpressionSite,
-    span: Span
-) -> Result[List[model.TraitRequirement], CheckError]:
-    match site:
-        ConstantInitializer(_, _, _):
-            Ok([])
-        BodyExpression(context, _):
-            match context.signatures.get(context.root_function.function_number()):
-                Some(accepted): Ok(accepted.signature.requirements)
-                None: Err(checker_invariant(span, InvalidFunctionContract))
-
-
-private pure func body_context(
-    site: ExpressionSite,
-    span: Span
-) -> Result[ResolutionContext, CheckError]:
-    match site:
-        BodyExpression(context, _): Ok(context)
-        ConstantInitializer(_, _, _): Err(constant_error(span, NonClosedInitializer))
+        BodyExpression(context, _): context
 
 
 private union ResolvedPostfix:
@@ -663,8 +629,8 @@ private record LambdaFinish {
 }
 
 
+-- The body whose lambdas are frozen, with the lambda rows so far.
 private union CaptureScope:
-    NoCaptures
     BodyCaptures(BodyOwner, List[LambdaRow])
 
 
@@ -720,7 +686,7 @@ private pure func register_capture(
                         Ok(lambdas)
                     else:
                         match pending.parent:
-                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
+                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
                                 Err(checker_invariant(span, InvalidInferenceWorklist))
                             model.LambdaBody(parent):
                                 match lambdas.register_capture(parent, capture):
@@ -774,7 +740,7 @@ pure func capture_operands(
             Ok(ReadBinding(capture.binding.binding))
         else:
             match parent_body:
-                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
+                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
                     Err(checker_invariant(span, InvalidInferenceWorklist))
                 model.LambdaBody(owner):
                     match lambdas.lambda_captures(owner, span):
@@ -989,9 +955,7 @@ private pure func plan_base(
         StringExpression(value):
             Ok(PlannedLeaf(AcceptedString(value), StringType, NoUses))
         InterpolatedString(parts):
-            match site:
-                ConstantInitializer(_, _, _): Err(constant_error(body.span, NonClosedInitializer))
-                BodyExpression(_, _): Ok(PlannedInterpolation(parts))
+            Ok(PlannedInterpolation(parts))
         IntegerExpression(value):
             value.plan_integer_literal(expectation, slots, body.base_span)
         FloatExpression(value):
@@ -1001,11 +965,7 @@ private pure func plan_base(
                 Ok(hints): Ok(PlannedTuple(elements, hints))
                 Err(error): Err(error)
         _:
-            match site:
-                BodyExpression(context, _):
-                    scope.plan_body_base(body, expectation, context, construction, slots)
-                ConstantInitializer(_, _, _):
-                    body.plan_closed_base(expectation, construction, slots)
+            scope.plan_body_base(body, expectation, site.site_context(), construction, slots)
 
 
 -- An integer literal takes the integer type it is expected to have, waits
@@ -1030,95 +990,6 @@ private pure func plan_integer_literal(
                     Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
         None:
             Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
-
-
-private pure func plan_closed_base(
-    body: ValueExpression,
-    expectation: Option[InferenceType],
-    construction: ConstructionContext,
-    slots: List[InferenceSlot]
-) -> Result[PlannedBase, CheckError]:
-    match body.base:
-        NameExpression(name):
-            match construction.namespace.named_value(construction.module, name.id):
-                Some(NamedMethod(_)):
-                    Ok(PlannedCallable(body, expectation))
-                Some(NamedFunction(_, _)):
-                    Ok(PlannedCallable(body, expectation))
-                Some(NamedConstructor(variant)):
-                    variant.plan_variant(name, [], False, expectation, slots, construction)
-                Some(NamedVariants(first, rest)):
-                    Err(ambiguous_variant(name.span, first, rest))
-                Some(NamedConstant(_)):
-                    Err(constant_error(body.span, NonClosedInitializer))
-                _:
-                    Err(construction.unknown_value_error(name))
-        DirectApplication(name, arguments):
-            match construction.namespace.named_value(construction.module, name.id):
-                Some(NamedConstructor(variant)):
-                    variant.plan_variant(name, arguments, True, expectation, slots, construction)
-                Some(NamedVariants(first, rest)):
-                    Err(ambiguous_variant(name.span, first, rest))
-                _:
-                    Err(constant_error(body.span, NonClosedInitializer))
-        QualifiedName(qualified):
-            qualified.plan_closed_qualified([], False, body, expectation, construction, slots)
-        QualifiedApplication(qualified, arguments):
-            qualified.plan_closed_qualified(arguments, True, body, expectation, construction, slots)
-        VariantName(written):
-            written.plan_union_variant([], False, expectation, construction, slots)
-        VariantApplication(written, arguments):
-            written.plan_union_variant(arguments, True, expectation, construction, slots)
-        _:
-            Err(constant_error(body.span, NonClosedInitializer))
-
-
-private pure func plan_closed_qualified(
-    qualified: ParsedQualified,
-    arguments: List[ValueExpression],
-    called: Bool,
-    body: ValueExpression,
-    expectation: Option[InferenceType],
-    construction: ConstructionContext,
-    slots: List[InferenceSlot]
-) -> Result[PlannedBase, CheckError]:
-    aliased ?= construction.namespace.aliased_module(construction.module, qualified.module)
-
-    match construction.namespace.offered_value(aliased.target, qualified.name.id):
-        Ok(OfferedConstructor(variant)):
-            variant
-                .variant_owner()
-                .plan_qualified_variant(
-                    variant,
-                    qualified.module.name_use(ModuleReferent(aliased.target)),
-                    qualified.name,
-                    arguments,
-                    called,
-                    expectation,
-                    construction,
-                    slots
-                )
-        Ok(OfferedFunction(_)):
-            if called:
-                Err(constant_error(body.span, NonClosedInitializer))
-            else:
-                Ok(PlannedCallable(body, expectation))
-        Ok(OfferedMethod(_)):
-            Ok(PlannedCallable(body, expectation))
-        Ok(OfferedConstant(_)):
-            Err(constant_error(body.span, NonClosedInitializer))
-        Err(reason):
-            Err(
-                qualified_error(
-                    qualified.name.span,
-                    QualifiedNotOffered(
-                        qualified.module.id,
-                        qualified.name.id,
-                        aliased.path,
-                        reason
-                    )
-                )
-            )
 
 
 -- A read of an outer `var`, which a closure cannot capture; a task names it.
@@ -1393,21 +1264,15 @@ private pure func plan_body_base(
                         Some(NamedFunction(_, _)):
                             Ok(PlannedCallable(body, expectation))
                         Some(NamedConstant(id)):
-                            match (
-                                context.constants
-                                    .constant_row(id)
-                                    .or_checker_invariant(name.span, InvalidConstantDeclaration(id))
-                            ):
-                                Ok(row):
-                                    Ok(
-                                        PlannedLeaf(
-                                            AcceptedConstant(row.id),
-                                            row.value.value_type,
-                                            OneUse(name.name_use(ConstantReferent(id)))
-                                        )
+                            context
+                                .constant_type(id, name.span)
+                                .map(
+                                    pure func(annotation): PlannedLeaf(
+                                        AcceptedConstant(id),
+                                        annotation.value_type,
+                                        OneUse(name.name_use(ConstantReferent(id)))
                                     )
-                                Err(error):
-                                    Err(error)
+                                )
                         Some(NamedConstructor(variant)):
                             variant.plan_variant(name, [], False, expectation, slots, construction)
                         Some(NamedVariants(first, rest)):
@@ -1469,16 +1334,13 @@ private pure func plan_qualified(
 
     match context.namespace.offered_value(aliased.target, name.id):
         Ok(OfferedConstant(id)):
-            match (
-                context.constants
-                    .constant_row(id)
-                    .or_checker_invariant(name.span, InvalidConstantDeclaration(id))
-            ):
+            match context.constant_type(id, name.span):
                 Err(error):
                     Err(error)
-                Ok(row):
+                Ok(annotation):
                     if called:
-                        match row.constant_application(
+                        match id.constant_application(
+                            annotation,
                             name,
                             arguments,
                             { qualified.module.span | end = name.span.end },
@@ -1502,8 +1364,8 @@ private pure func plan_qualified(
                     else:
                         Ok(
                             PlannedLeaf(
-                                AcceptedConstant(row.id),
-                                row.value.value_type,
+                                AcceptedConstant(id),
+                                annotation.value_type,
                                 QualifiedUses(alias_use, name.name_use(ConstantReferent(id)))
                             )
                         )
@@ -1576,21 +1438,6 @@ private pure func plan_qualified(
                     QualifiedNotOffered(qualified.module.id, name.id, aliased.path, reason)
                 )
             )
-
-
-private pure func expression_postfixes(
-    scope: List[ScopedValue],
-    body: ValueExpression,
-    site: ExpressionSite
-) -> Result[List[ResolvedPostfix], CheckError]:
-    match site:
-        BodyExpression(context, _):
-            scope.resolve_postfixes(body, context)
-        ConstantInitializer(_, _, _):
-            if body.applications.is_empty():
-                Ok([])
-            else:
-                Err(constant_error(body.span, NonClosedInitializer))
 
 
 private pure func resolve_postfixes(
@@ -1716,7 +1563,7 @@ private pure func plan_expression(
                         )
                     Some(PendingOverloadInvocation(application, candidates)):
                         match candidates.method_sites(
-                            site.site_signatures(),
+                            site.site_context().signatures,
                             application.callee.span
                         ):
                             Err(invariant):
@@ -1746,8 +1593,12 @@ private pure func pending_receiver_contract(
     site: ExpressionSite,
     slots: List[InferenceSlot]
 ) -> Result[SelectedReceiver, CheckError]:
-    context ?= site.body_context(application.span)
-    application.select_receiver_contract(candidates, current.pending_receiver_use(), slots, context)
+    application.select_receiver_contract(
+        candidates,
+        current.pending_receiver_use(),
+        slots,
+        site.site_context()
+    )
 
 
 -- A call that reaches one function is rejected as one of several candidates
@@ -1778,7 +1629,7 @@ private pure func unfit_receiver(
     site: ExpressionSite,
     slots: List[InferenceSlot]
 ) -> Result[Void, CheckError]:
-    context ?= site.body_context(application.span)
+    context = site.site_context()
     candidates ?= context.unique_receiver_rows(application.callee)
 
     missing ?= context.missing_method(
@@ -2055,14 +1906,20 @@ private pure func elaborate_value(
     initial_site: ExpressionSite,
     initial_lambdas: List[LambdaRow]
 ) -> Result[CheckedValueResult, CheckError]:
-    assumptions ?= initial_site.site_requirements(body.span)
+    assumptions ?= initial_site
+        .site_context()
+        .root_requirements(body.span)
+
     var scope = initial_scope
     var site = initial_site
-    construction = initial_site.site_construction()
 
-    addition = match initial_site:
-        BodyExpression(context, _): context.traits.accepted_traits().canonical.addition
-        ConstantInitializer(_, _, availability): availability.accepted_traits().canonical.addition
+    construction = initial_site
+        .site_context()
+        .construction_context()
+
+    addition = initial_site
+        .site_context().traits
+        .accepted_traits().canonical.addition
 
     var bindings: List[BindingDefinition] = []
     var lambdas = initial_lambdas
@@ -2106,73 +1963,67 @@ private pure func elaborate_value(
                     EnterCallable(written, hint, pooled):
                         match written.base:
                             LambdaExpression(lambda):
-                                match site.body_context(written.span):
+                                context = site.site_context()
+                                id = lambda_id(lambdas.length())
+
+                                match id.admit_lambda(
+                                    lambda,
+                                    hint,
+                                    scope,
+                                    context,
+                                    slots,
+                                    written.applications
+                                ):
                                     Err(error):
                                         failure = Some(error)
-                                    Ok(context):
-                                        id = lambda_id(lambdas.length())
+                                    Ok(admitted):
+                                        uses = uses.concat(admitted.uses)
 
-                                        match id.admit_lambda(
-                                            lambda,
-                                            hint,
-                                            scope,
-                                            context,
-                                            slots,
-                                            written.applications
-                                        ):
-                                            Err(error):
-                                                failure = Some(error)
-                                            Ok(admitted):
-                                                uses = uses.concat(admitted.uses)
+                                        lambdas = lambdas.append(
+                                            CollectingLambda({
+                                                parent = context.caller.body,
+                                                captures = []
+                                            })
+                                        )
 
-                                                lambdas = lambdas.append(
-                                                    CollectingLambda({
-                                                        parent = context.caller.body,
-                                                        captures = []
-                                                    })
-                                                )
+                                        lambda_work = lambda_work.append(
+                                            AwaitingLambda(admitted.admission)
+                                        )
 
-                                                lambda_work = lambda_work.append(
-                                                    AwaitingLambda(admitted.admission)
-                                                )
+                                        inference_revision = inference_revision + 1
 
-                                                inference_revision = inference_revision + 1
+                                        value: PendingValue = {
+                                            span = written.span,
+                                            readiness = DeferredInference,
+                                            base = PendingLambda(id),
+                                            base_type = admitted.value_type,
+                                            base_span = written.base_span,
+                                            operations = NoPendingOperations
+                                        }
 
-                                                value: PendingValue = {
-                                                    span = written.span,
-                                                    readiness = DeferredInference,
-                                                    base = PendingLambda(id),
-                                                    base_type = admitted.value_type,
-                                                    base_span = written.base_span,
-                                                    operations = NoPendingOperations
-                                                }
+                                        operands = operands.push_at(operand_count, Some(value))
 
-                                                operands = operands.push_at(
-                                                    operand_count,
-                                                    Some(value)
-                                                )
+                                        operand_count = operand_count + 1
+                                        var position = admitted.constraints.length()
 
-                                                operand_count = operand_count + 1
-                                                var position = admitted.constraints.length()
+                                        while position > 0:
+                                            position = position - 1
 
-                                                while position > 0:
-                                                    position = position - 1
+                                            match admitted.constraints.get(position):
+                                                None:
+                                                    failure = Some(
+                                                        checker_invariant(
+                                                            written.span,
+                                                            InvalidInferenceWorklist
+                                                        )
+                                                    )
+                                                Some(equality):
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(SolveConstraint(equality))
+                                                    )
 
-                                                    match admitted.constraints.get(position):
-                                                        None:
-                                                            failure = Some(
-                                                                checker_invariant(
-                                                                    written.span,
-                                                                    InvalidInferenceWorklist
-                                                                )
-                                                            )
-                                                        Some(equality):
-                                                            work = work.push_at(
-                                                                work_count,
-                                                                Some(SolveConstraint(equality))
-                                                            )
-
-                                                            work_count = work_count + 1
+                                                    work_count = work_count + 1
 
                             _:
                                 match written.resolve_callable_operand(scope, site, slots.length()):
@@ -2219,7 +2070,7 @@ private pure func elaborate_value(
                                             Err(error):
                                                 failure = Some(error)
                     EnterExpression(written, hint):
-                        match scope.expression_postfixes(written, site):
+                        match scope.resolve_postfixes(written, site.site_context()):
                             Err(error):
                                 failure = Some(error)
                             Ok(resolved):
@@ -2345,40 +2196,36 @@ private pure func elaborate_value(
 
                                                 accepted_base: Result[PendingBase, CheckError] = match base:
                                                     PendingCapture(binding, captured):
-                                                        match site.body_context(written.span):
-                                                            Err(error):
-                                                                Err(error)
-                                                            Ok(context):
-                                                                match context.caller.body:
-                                                                    DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
-                                                                        Err(
-                                                                            checker_invariant(
-                                                                                written.span,
-                                                                                InvalidInferenceWorklist
+                                                        match site.site_context().caller.body:
+                                                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                                                                Err(
+                                                                    checker_invariant(
+                                                                        written.span,
+                                                                        InvalidInferenceWorklist
+                                                                    )
+                                                                )
+                                                            model.LambdaBody(owner):
+                                                                match lambdas.register_capture(
+                                                                    owner,
+                                                                    {
+                                                                        binding = binding,
+                                                                        name = captured,
+                                                                        value_type = {
+                                                                            value_type = value_type,
+                                                                            span = written.base_span
+                                                                        }
+                                                                    }
+                                                                ):
+                                                                    Err(error):
+                                                                        Err(error)
+                                                                    Ok(registered):
+                                                                        lambdas = registered.lambdas
+
+                                                                        Ok(
+                                                                            AcceptedCapture(
+                                                                                registered.id
                                                                             )
                                                                         )
-                                                                    model.LambdaBody(owner):
-                                                                        match lambdas.register_capture(
-                                                                            owner,
-                                                                            {
-                                                                                binding = binding,
-                                                                                name = captured,
-                                                                                value_type = {
-                                                                                    value_type = value_type,
-                                                                                    span = written.base_span
-                                                                                }
-                                                                            }
-                                                                        ):
-                                                                            Err(error):
-                                                                                Err(error)
-                                                                            Ok(registered):
-                                                                                lambdas = registered.lambdas
-
-                                                                                Ok(
-                                                                                    AcceptedCapture(
-                                                                                        registered.id
-                                                                                    )
-                                                                                )
 
                                                     _:
                                                         Ok(base)
@@ -3147,102 +2994,93 @@ private pure func elaborate_value(
                                     operands = operands.push_at(operand_count, Some(value))
                                     operand_count = operand_count + 1
                     ScheduleCall(contract, arguments, placement, hint):
-                        match site.body_context(contract.span):
-                            Err(error):
-                                failure = Some(error)
-                            Ok(context):
-                                selected: Result[PendingCallTarget, CheckError] = match contract.target:
-                                    ConstantTarget(_):
-                                        Err(
-                                            checker_invariant(
-                                                contract.span,
-                                                InvalidFunctionContract
-                                            )
-                                        )
-                                    RuntimeTarget(operation):
-                                        Ok(PendingRuntime(operation))
-                                    MethodTarget(id):
-                                        Ok(PendingMethod(id))
-                                    DeclaredTarget(id):
-                                        Ok(PendingDeclared(id))
-                                    ParameterTarget(id):
-                                        Ok(PendingParameter(id))
-                                    ValueTarget(binding, called):
-                                        value_type: TypeRef = CallableType(
-                                            contract.signature.purity,
-                                            contract.signature.parameters.map(
-                                                pure func(value): value.value_type
-                                            ),
-                                            contract.signature.return_type.value_type
-                                        )
+                        context = site.site_context()
 
-                                        if binding.owner == context.caller.body:
-                                            Ok(
-                                                PendingStored({
-                                                    form = ReadBinding(binding.binding),
+                        selected: Result[PendingCallTarget, CheckError] = match contract.target:
+                            ConstantTarget(_):
+                                Err(checker_invariant(contract.span, InvalidFunctionContract))
+                            RuntimeTarget(operation):
+                                Ok(PendingRuntime(operation))
+                            MethodTarget(id):
+                                Ok(PendingMethod(id))
+                            DeclaredTarget(id):
+                                Ok(PendingDeclared(id))
+                            ParameterTarget(id):
+                                Ok(PendingParameter(id))
+                            ValueTarget(binding, called):
+                                value_type: TypeRef = CallableType(
+                                    contract.signature.purity,
+                                    contract.signature.parameters.map(
+                                        pure func(value): value.value_type
+                                    ),
+                                    contract.signature.return_type.value_type
+                                )
+
+                                if binding.owner == context.caller.body:
+                                    Ok(
+                                        PendingStored({
+                                            form = ReadBinding(binding.binding),
+                                            value_type = value_type,
+                                            span = contract.span
+                                        })
+                                    )
+                                else:
+                                    match context.caller.body:
+                                        DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                                            Err(
+                                                checker_invariant(
+                                                    contract.span,
+                                                    InvalidInferenceWorklist
+                                                )
+                                            )
+                                        model.LambdaBody(owner):
+                                            match lambdas.register_capture(owner, {
+                                                binding = binding,
+                                                name = called,
+                                                value_type = {
                                                     value_type = value_type,
                                                     span = contract.span
-                                                })
-                                            )
-                                        else:
-                                            match context.caller.body:
-                                                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_):
-                                                    Err(
-                                                        checker_invariant(
-                                                            contract.span,
-                                                            InvalidInferenceWorklist
-                                                        )
-                                                    )
-                                                model.LambdaBody(owner):
-                                                    match lambdas.register_capture(owner, {
-                                                        binding = binding,
-                                                        name = called,
-                                                        value_type = {
+                                                }
+                                            }):
+                                                Err(error):
+                                                    Err(error)
+                                                Ok(registered):
+                                                    lambdas = registered.lambdas
+
+                                                    Ok(
+                                                        PendingStored({
+                                                            form = ReadCapture(registered.id),
                                                             value_type = value_type,
                                                             span = contract.span
-                                                        }
-                                                    }):
-                                                        Err(error):
-                                                            Err(error)
-                                                        Ok(registered):
-                                                            lambdas = registered.lambdas
+                                                        })
+                                                    )
 
-                                                            Ok(
-                                                                PendingStored({
-                                                                    form = ReadCapture(
-                                                                        registered.id
-                                                                    ),
-                                                                    value_type = value_type,
-                                                                    span = contract.span
-                                                                })
-                                                            )
+                        match selected:
+                            Err(error):
+                                failure = Some(error)
+                            Ok(target):
+                                call: PendingCall = {
+                                    target = target,
+                                    signature = contract.signature,
+                                    span = contract.span,
+                                    variable_start = slots.length(),
+                                    pooled_callbacks = contract.pooled_callbacks
+                                }
 
-                                match selected:
-                                    Err(error):
-                                        failure = Some(error)
-                                    Ok(target):
-                                        call: PendingCall = {
-                                            target = target,
-                                            signature = contract.signature,
-                                            span = contract.span,
-                                            variable_start = slots.length(),
-                                            pooled_callbacks = contract.pooled_callbacks
-                                        }
+                                for parameter in contract.signature.type_parameters:
+                                    slots = slots.append({
+                                        origin = TypeParameterSlot(parameter),
+                                        call_span = contract.span,
+                                        first_argument = None,
+                                        state = UnboundVariable(0)
+                                    })
 
-                                        for parameter in contract.signature.type_parameters:
-                                            slots = slots.append({
-                                                origin = TypeParameterSlot(parameter),
-                                                call_span = contract.span,
-                                                first_argument = None,
-                                                state = UnboundVariable(0)
-                                            })
+                                work = work.push_at(
+                                    work_count,
+                                    Some(StartCall(call, arguments, placement, hint))
+                                )
 
-                                        work = work.push_at(
-                                            work_count,
-                                            Some(StartCall(call, arguments, placement, hint))
-                                        )
-
-                                        work_count = work_count + 1
+                                work_count = work_count + 1
 
                     StartCall(call, arguments, placement, hint):
                         match call.call_argument_hints(hint, slots):
@@ -3421,41 +3259,35 @@ private pure func elaborate_value(
                                             -- A lambda in the receiver, such as `map`'s, fixes its
                                             -- type, so the lambdas resolve first. Inside a lambda
                                             -- that is resolving, they cannot: it is one of them.
-                                            match site.body_context(hole):
-                                                Ok(context):
-                                                    receiver = current.pending_receiver_use()
+                                            context = site.site_context()
+                                            receiver = current.pending_receiver_use()
 
-                                                    reading: ExpressionWork = ReadCompletionMembers(
-                                                        hole,
-                                                        receiver,
-                                                        context
+                                            reading: ExpressionWork = ReadCompletionMembers(
+                                                hole,
+                                                receiver,
+                                                context
+                                            )
+
+                                            work = work.push_at(work_count, Some(reading))
+                                            work_count = work_count + 1
+
+                                            -- Resolution reaches the hole again in a lambda that
+                                            -- is resolving, or in a construction waiting for its
+                                            -- type; the members are read at once then.
+                                            if hole_waits.not():
+                                                hole_waits = match context.caller.body:
+                                                    model.LambdaBody(_): False
+                                                    _: True
+
+                                                if hole_waits:
+                                                    resolving: ExpressionWork = ResolveContexts(
+                                                        0,
+                                                        inference_revision
                                                     )
 
-                                                    work = work.push_at(work_count, Some(reading))
+                                                    work = work.push_at(work_count, Some(resolving))
+
                                                     work_count = work_count + 1
-
-                                                    -- Resolution reaches the hole again in a lambda that
-                                                    -- is resolving, or in a construction waiting for its
-                                                    -- type; the members are read at once then.
-                                                    if hole_waits.not():
-                                                        hole_waits = match context.caller.body:
-                                                            model.LambdaBody(_): False
-                                                            _: True
-
-                                                        if hole_waits:
-                                                            resolving: ExpressionWork = ResolveContexts(
-                                                                0,
-                                                                inference_revision
-                                                            )
-
-                                                            work = work.push_at(
-                                                                work_count,
-                                                                Some(resolving)
-                                                            )
-
-                                                            work_count = work_count + 1
-                                                Err(error):
-                                                    failure = Some(error)
                                         Some(PendingReceiverInvocation(application, call)):
                                             match current.unique_receiver_fit(
                                                 application,
@@ -3614,7 +3446,9 @@ private pure func elaborate_value(
                                             Ok(head):
                                                 match construct.resume_construction(
                                                     head,
-                                                    local_site.site_construction(),
+                                                    local_site
+                                                        .site_context()
+                                                        .construction_context(),
                                                     slots
                                                 ):
                                                     Err(error):
@@ -3681,8 +3515,6 @@ private pure func elaborate_value(
 
                     ResolveLambdas(position, revision):
                         match site:
-                            ConstantInitializer(_, _, _):
-                                void
                             BodyExpression(context, resolve_block):
                                 match lambda_work.get(position):
                                     None:
@@ -3895,10 +3727,6 @@ private pure func elaborate_value(
                         match site:
                             BodyExpression(_, resolve_block):
                                 site = BodyExpression(finish.context, resolve_block)
-                            ConstantInitializer(_, _, _):
-                                failure = Some(
-                                    checker_invariant(body.span, InvalidInferenceWorklist)
-                                )
 
                         bindings = finish.bindings
 
@@ -3995,25 +3823,24 @@ private pure func elaborate_value(
                             lambdas,
                             context_work,
                             assumptions,
-                            site.site_traits()
+                            site.site_context().traits
                         ):
                             Err(error):
                                 failure = Some(error)
                             Ok(rows):
                                 lambdas = rows
 
-                                captures: CaptureScope = match site:
-                                    BodyExpression(context, _):
-                                        BodyCaptures(context.caller.body, lambdas)
-                                    ConstantInitializer(_, _, _):
-                                        NoCaptures
+                                captures: CaptureScope = BodyCaptures(
+                                    site.site_context().caller.body,
+                                    lambdas
+                                )
 
                                 match value.freeze_pending_value(
                                     slots,
                                     captures,
                                     context_work,
                                     assumptions,
-                                    site.site_traits()
+                                    site.site_context().traits
                                 ):
                                     Err(error):
                                         failure = Some(
@@ -4300,8 +4127,6 @@ private pure func freeze_callable_choice(
             Ok(ForwardedCallable(parameter))
         PendingLambda(id):
             match captures:
-                NoCaptures:
-                    Err(constant_error(value.span, NonClosedInitializer))
                 BodyCaptures(owner, lambdas):
                     match id.capture_operands(owner, lambdas, value.span):
                         Ok(environment): Ok(LambdaCallable(id, environment))
@@ -4896,43 +4721,6 @@ pure func check_value(
         )
 
 
-pure func check_constant_initializer(
-    body: ValueExpression,
-    annotation: TypeUse,
-    construction: ConstructionContext,
-    signatures: List[AcceptedFunction],
-    traits: TraitAvailability
-) -> Result[CheckedValueResult, CheckError]:
-    obligation: ExpectedValue = {
-        value_type = annotation.value_type,
-        site = SourceAnnotation(annotation.span)
-    }
-
-    checked ?= elaborate_value(
-        [],
-        body,
-        Some(annotation.value_type),
-        Some({ expected = obligation, span = body.span }),
-        ConstantInitializer(construction, signatures, traits),
-        []
-    )
-
-    -- The shared elaborator already publishes the receiving annotation's view.
-    if checked.value.value_type == annotation.value_type:
-        Ok({ checked | value = { checked.value | span = body.span } })
-    else:
-        Err(
-            value_error(
-                body.span,
-                ExpressionTypeMismatch({
-                    expected = annotation.value_type,
-                    actual = { value_type = checked.value.value_type, span = body.span },
-                    expected_site = SourceAnnotation(annotation.span)
-                })
-            )
-        )
-
-
 -- Stored calls read the same scoped binding as an ordinary data expression.
 private pure func data_callable_application(
     name: WrittenName,
@@ -4991,36 +4779,55 @@ private pure func data_callable_application(
             Err(binding.non_callable(name.span))
 
 
+-- What a read of constant `id` has: its annotation.
+private pure func constant_type(
+    context: ResolutionContext,
+    id: ConstantId,
+    span: Span
+) -> Result[TypeUse, CheckError]:
+    context.constants
+        .get(id.constant_number())
+        .map(pure func(header) -> TypeUse: header.annotation)
+        .or_checker_invariant(span, InvalidConstantDeclaration(id))
+
+
+-- A call of a callable constant calls the function its value holds, read as
+-- any other constant read.
 private pure func constant_application(
-    row: model.CheckedConstant,
+    id: ConstantId,
+    annotation: TypeUse,
     name: WrittenName,
     arguments: List[ValueExpression],
     read_span: Span,
     context: ResolutionContext
 ) -> Result[ResolvedApplication, CheckError]:
-    match row.value.value_type:
+    match annotation.value_type:
         CallableType(purity, parameters, result):
             signature: FunctionSignature = {
                 type_parameters = [],
                 requirements = [],
                 purity = purity,
                 parameters = parameters.map(
-                    pure func(value) -> TypeUse: { value_type = value, span = row.annotation }
+                    pure func(value) -> TypeUse: { value_type = value, span = annotation.span }
                 ),
-                return_type = { value_type = result, span = row.annotation }
+                return_type = { value_type = result, span = annotation.span }
             }
 
             context.caller
-                .value_callable_contract(name, arguments, ConstantTarget(row.id), signature)
+                .value_callable_contract(name, arguments, ConstantTarget(id), signature)
                 .map(
                     pure func(contract): StoredApplication(
-                        { row.value | span = read_span },
+                        {
+                            form = ReadConstant(id),
+                            value_type = annotation.value_type,
+                            span = read_span
+                        },
                         contract,
-                        name.name_use(ConstantReferent(row.id))
+                        name.name_use(ConstantReferent(id))
                     )
                 )
         _:
-            Err(constant_error(name.span, ConstantCalled(row.id)))
+            Err(constant_error(name.span, ConstantCalled(id)))
 
 
 private pure func classify_direct_call(
@@ -5061,13 +4868,11 @@ private pure func classify_direct_call(
 
             match context.namespace.named_value(context.module, name.id):
                 Some(NamedConstant(id)):
-                    match (
-                        context.constants
-                            .constant_row(id)
-                            .or_checker_invariant(name.span, InvalidConstantDeclaration(id))
-                    ):
-                        Err(error): Err(error)
-                        Ok(row): row.constant_application(name, arguments, name.span, context)
+                    match context.constant_type(id, name.span):
+                        Err(error):
+                            Err(error)
+                        Ok(annotation):
+                            id.constant_application(annotation, name, arguments, name.span, context)
                 Some(NamedMethod(method)):
                     context.caller
                         .method_contract(
@@ -5127,26 +4932,23 @@ private pure func named_callable_operand(
 ) -> Result[PendingValue, CheckError]:
     span = written.base_span
 
-    accepted ?= site
-        .site_signatures()
+    context = site.site_context()
+
+    accepted ?= context.signatures
         .get(id.function_number())
         .or_checker_invariant(span, InvalidInferenceWorklist)
 
-    _: Void ?= match site:
-        ConstantInitializer(_, _, _):
-            Ok(void)
-        BodyExpression(context, _):
-            if (context.caller.body == DeclaredBody(id)).and(
-                accepted.declaration.tail_annotation.is_some()
-            ):
-                rejection: Result[Void, CheckError] = if accepted.signature.type_parameters.is_empty():
-                    Err(recursion_error(span, AnnotatedSelfCallback))
-                else:
-                    Err(recursion_error(span, GenericTailRecursionUnsupported))
+    _: Void ?= if (context.caller.body == DeclaredBody(id)).and(
+        accepted.declaration.tail_annotation.is_some()
+    ):
+        rejection: Result[Void, CheckError] = if accepted.signature.type_parameters.is_empty():
+            Err(recursion_error(span, AnnotatedSelfCallback))
+        else:
+            Err(recursion_error(span, GenericTailRecursionUnsupported))
 
-                rejection
-            else:
-                Ok(void)
+        rejection
+    else:
+        Ok(void)
 
     Ok(accepted.named_callable_value(written, start))
 
@@ -5181,7 +4983,7 @@ private pure func method_callable_operand(
     site: ExpressionSite,
     start: Int
 ) -> Result[PendingValue, CheckError]:
-    traits = site.site_traits()
+    traits = site.site_context().traits
 
     owner ?= traits
         .accepted_traits().declarations
@@ -5236,56 +5038,7 @@ private pure func resolve_callable_operand(
     site: ExpressionSite,
     start: Int
 ) -> Result[CallableInput, CheckError]:
-    match site:
-        BodyExpression(context, _):
-            written.resolve_body_callable_operand(scope, context, site, start)
-        ConstantInitializer(construction, _, _):
-            match written.base:
-                NameExpression(name):
-                    match construction.namespace.named_value(construction.module, name.id):
-                        Some(NamedMethod(method)):
-                            method
-                                .method_callable_operand(written, site, start)
-                                .known_operand(OneUse(name.name_use(TraitMethodReferent(method))))
-                        Some(NamedFunction(id, _)):
-                            id
-                                .named_callable_operand(written, site, start)
-                                .known_operand(OneUse(name.name_use(FunctionReferent(id))))
-                        _:
-                            Ok(StoredCallableOperand)
-                VariantName(_):
-                    Ok(StoredCallableOperand)
-                QualifiedName(qualified):
-                    match construction.namespace.aliased_module(
-                        construction.module,
-                        qualified.module
-                    ):
-                        Err(error):
-                            Err(error)
-                        Ok(aliased):
-                            match construction.namespace.offered_value(
-                                aliased.target,
-                                qualified.name.id
-                            ):
-                                Ok(OfferedMethod(method)):
-                                    method
-                                        .method_callable_operand(written, site, start)
-                                        .known_operand(
-                                            qualified.qualified_uses(
-                                                aliased,
-                                                TraitMethodReferent(method)
-                                            )
-                                        )
-                                Ok(OfferedFunction(id)):
-                                    id
-                                        .named_callable_operand(written, site, start)
-                                        .known_operand(
-                                            qualified.qualified_uses(aliased, FunctionReferent(id))
-                                        )
-                                _:
-                                    Ok(StoredCallableOperand)
-                _:
-                    Err(constant_error(written.span, NonClosedInitializer))
+    written.resolve_body_callable_operand(scope, site.site_context(), site, start)
 
 
 private pure func resolve_body_callable_operand(
@@ -5745,7 +5498,7 @@ private pure func checked_lambda(
     Ok({
         purity = admission.written.purity,
         origin = model.WrittenLambda,
-        root = admission.context.root_function,
+        root = admission.context.root,
         parameters = parameters,
         return_type = { value_type = result, span = admission.written.span },
         bindings = bindings,

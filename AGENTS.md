@@ -241,8 +241,8 @@ either work or produce a helpful message.
 
 **8. Respect phase boundaries.** Lexing and parsing (`lex`, `parse`), module loading
 (`load`, `namespace`), checking (`check`), specialization (`specialize`), lowering
-(`lower`), ownership insertion (`own`), verification (`verify`) and C emission (`emit`)
-have different responsibilities. The exact current order is owned by
+(`lower`), ownership insertion (`own`), verification (`verify`), constant evaluation
+(`evaluate`) and C emission (`emit`) have different responsibilities. The exact current order is owned by
 [`blorp/README.md`](blorp/README.md) and `blorp/src/main.brp`; do not duplicate it
 here. Don't put type-checking logic in lowering or ownership passes, or parsing
 constraints in checking. If a check belongs earlier, move it there. If it must stay late

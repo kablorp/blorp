@@ -9,10 +9,15 @@ owns runnable commands; [grammar.ebnf](grammar.ebnf) is its grammar.
 The pinned Blorp seed builds the current compiler. All active Blorp tests
 are self-hosted, and every test file is selected and run. Compiler source
 stays within the eventual bootstrap subset: no concurrency, parallelism, tensors
-or dimension types, debug blocks, numeric widths other than Int64 and Float64,
-doctests, channels or FFI. Tuples and static traits are supported by the
-current seed; their use in compiler implementation remains bounded by each
-reviewed task. Compiler source writes arithmetic, ordering and equality with
+or dimension types, debug blocks, numeric widths other than Int64, UInt8 and
+Float64, doctests, channels or FFI. Tuples and static traits are supported by
+the current seed; their use in compiler implementation remains bounded by each
+reviewed task. A compiler module may declare a `builtin(...)` body to call a
+primitive no library function exposes, as `evaluate` does to delegate each
+operation: checking verifies its label and signature, so a renamed primitive
+fails loudly, but the seed must host the label, so a new primitive reaches
+compiler source only after a seed rotation (`CTFE_PLAN.md`, "Changing a
+primitive"). Compiler source writes arithmetic, ordering and equality with
 their operators; String `+` calls Addable. Other operations use concrete
 functions such as `concat`, and pattern matching. Boolean logic calls the
 `and`, `or` and `not` functions of the `bool` library module.

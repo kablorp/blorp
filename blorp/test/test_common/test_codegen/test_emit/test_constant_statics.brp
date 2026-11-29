@@ -4,7 +4,9 @@ copies it. A String, a nonempty List, a counted record and a boxed union are
 static objects at their base counts, which that value links to by address;
 an empty List links to its layout's `[]` root; a by-value record or union is
 an initializer, whose counted children are static objects; a function is its
-code entry with no environment.
+code entry with no environment. Evaluation ran each constant's initializer, so
+no initializer is emitted, and every other instance is; a constant that only
+initializers read writes no C. A NaN keeps its sign.
 ---
 import:
     test: TestSuite
@@ -219,10 +221,85 @@ pure func test_function_constant_is_its_entry() -> Bool:
     emits(
         source,
         [
-            "const struct blorp_co_p1_i_r_i_e blorp_ce_1_0_cp1_i_r_i_e=",
-            "static const struct blorp_c_p1_i_r_i_e blorp_k_0={&blorp_ce_1_0_cp1_i_r_i_e,(void*)0};\n"
+            "const struct blorp_co_p1_i_r_i_e blorp_ce_2_0_cp1_i_r_i_e=",
+            "static const struct blorp_c_p1_i_r_i_e blorp_k_0={&blorp_ce_2_0_cp1_i_r_i_e,(void*)0};\n"
         ],
         "const struct blorp_c_p1_i_r_i_e blorp_vl_0=blorp_k_0;"
+    )
+
+
+-- SEVEN's initializer calls `seven`, which nothing else reaches.
+private SKIPPED: String =
+    |pure func seven() -> Int:
+    |    7
+    |SEVEN: Int = seven()
+    |func main() -> Int:
+    |    SEVEN
+    |
+
+
+pure func test_only_initializer_instances_are_skipped() -> Bool:
+    match compile(SKIPPED):
+        Err(_):
+            False
+        Ok(code):
+            code
+                .has_text("/* module_0.seven */")
+                .and(code.has_text("/* module_0.main */"))
+                .and(
+                    code
+                        .has_text("/* module_0.SEVEN */")
+                        .not()
+                )
+
+
+-- BASE is read only by DERIVED's initializer, so it was computed but writes no C.
+pure func test_a_constant_only_initializers_read_writes_no_c() -> Bool:
+    source: String =
+        |BASE: Int = 7
+        |DERIVED: Int = BASE
+        |func main() -> Int:
+        |    DERIVED
+        |
+
+    match compile(source):
+        Err(_):
+            False
+        Ok(code):
+            code
+                .has_text("static const int64_t blorp_k_1=INT64_C(7);\n")
+                .and(
+                    code
+                        .has_text("blorp_k_0")
+                        .not()
+                )
+
+
+-- An overflow makes an infinity, and its difference with itself a NaN, whose
+-- sign `copysign` then sets: division by zero gives zero.
+pure func test_a_negative_nan_keeps_its_sign() -> Bool:
+    source: String =
+        |pure func multiply(left: Float, right: Float) -> Float:
+        |    builtin("float.multiply")
+        |pure func subtract(left: Float, right: Float) -> Float:
+        |    builtin("float.subtract")
+        |pure func copysign(value: Float, sign: Float) -> Float:
+        |    builtin("float.copysign")
+        |pure func quiet() -> Float:
+        |    infinity = multiply(1.0e300, 1.0e300)
+        |    subtract(infinity, infinity)
+        |NEGATIVE: Float = copysign(quiet(), -1.0)
+        |POSITIVE: Float = copysign(quiet(), 1.0)
+        |pure func used(value: Float) -> Int:
+        |    0
+        |func main() -> Int:
+        |    used(multiply(NEGATIVE, POSITIVE))
+        |
+
+    emits(
+        source,
+        ["static const double blorp_k_0=(-NAN);\n", "static const double blorp_k_1=NAN;\n"],
+        "=blorp_k_1;"
     )
 
 
@@ -242,6 +319,12 @@ TESTS: TestSuite = {
         ("a List is a static object", test_list_is_a_static_object),
         ("an empty List links the empty root", test_empty_list_links_the_empty_root),
         ("a String is a static object", test_string_is_a_static_object),
-        ("a function constant is its code entry", test_function_constant_is_its_entry)
+        ("a function constant is its code entry", test_function_constant_is_its_entry),
+        ("only initializer instances are skipped", test_only_initializer_instances_are_skipped),
+        (
+            "a constant only initializers read writes no C",
+            test_a_constant_only_initializers_read_writes_no_c
+        ),
+        ("a negative NaN keeps its sign", test_a_negative_nan_keeps_its_sign)
     ]
 }

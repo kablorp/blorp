@@ -13,15 +13,20 @@ import:
         Program,
         Rejection,
         exits_with,
+        compile_arguments,
         fixture_program,
+        isolated,
         once,
         prints,
         repeated,
         reported,
+        run_expecting,
+        strict_leak_check,
         verify_program,
         verify_rejection,
         verify_unpublished_rejection,
         with_arguments
+    ../driver/reports: report_memory, within_ceiling
 
 
 -- Every program's compile ceiling is its measured cost plus 15%, rounded up to
@@ -47,6 +52,126 @@ private pure func constant_rejection(
         source = FIXTURES + "constant/" + fixture + ".brp",
         diagnostic = ":" + location + ": error: " + message + "\nhelp: " + help + "\n"
     }
+
+
+-- An oracle fixture prints a value computed while compiling, then the same
+-- value computed at run time, so its two lines are equal and exact.
+private pure func agreed(line: String) -> String:
+    "${line}\n${line}\n"
+
+
+-- The memory test (CTFE_PLAN.md, "L3, computed constants, measured"). Each
+-- owner's discharge clears its slot, so no slot keeps a reference native code
+-- would not. Without the clearing both cases fail.
+--
+-- A 200,000-element List updated in a loop while compiling is updated in
+-- place: the compiler's peak heap above a program with no constant stays
+-- within half a List of the program that builds the List without updating it
+-- (measured 1.0003 times; without clearing, a copy per update, 3.2 times).
+private UPDATED_PEAK_LIMIT_PERCENT: Int = 150
+
+
+-- A 200-entry Dict literal, whose insertions update records, peaks within a
+-- few percent of the same literal compiled as a function body that is never
+-- evaluated (measured 0.98 times; without clearing, 3.88 times).
+private DICT_PEAK_LIMIT_PERCENT: Int = 105
+
+
+private MEMORY_COMPILE_TIMEOUT_MS: Int = 120000
+
+
+-- The compiler's peak heap while compiling `source` to `output`.
+private func compile_peak(compiler: String, source: String, output: String) -> Result[Int, String]:
+    invocation ?= isolated(
+        compiler,
+        compile_arguments(LIBRARY_ROOT, source, output),
+        MEMORY_COMPILE_TIMEOUT_MS
+    )
+
+    compiled ?= run_expecting(
+        "compile " + source,
+        { invocation | environment = strict_leak_check() },
+        0
+    )
+
+    memory ?= report_memory(compiled.stderr)
+    Ok(memory.peak_heap)
+
+
+private func verify_updated_list_peak(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    memory = FIXTURES + "constant/memory/"
+    output = work_directory + "/constant_memory_peak.c"
+    baseline ?= compile_peak(compiler, memory + "baseline.brp", output)
+    built ?= compile_peak(compiler, memory + "built.brp", output)
+    updated ?= compile_peak(compiler, memory + "updated.brp", output)
+
+    within_ceiling(
+        "updated List peak heap above the baseline",
+        updated - baseline,
+        (built - baseline) * UPDATED_PEAK_LIMIT_PERCENT / 100
+    )
+
+
+-- A Dict literal of `count` entries, "k0" => 0 and on.
+private pure func dict_literal(count: Int) -> String:
+    var entries: List[String] = []
+
+    for index in 0..count:
+        entries = entries.append("\"k${index}\" => ${index}")
+
+    "{ ${entries.join(", ")} }"
+
+
+-- Each program runs with its exact native allocations, then their peaks
+-- compare: the constant's, and the same literal's in a function.
+private func verify_dict_literal_peak(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    check_instructions: Bool
+) -> Result[Void, String]:
+    literal = dict_literal(200)
+    constant = work_directory + "/constant_memory_dict.brp"
+    function = work_directory + "/constant_memory_dict_function.brp"
+
+    _ ?= write_file(
+        constant,
+        "KEYS: Dict[String, Int] = ${literal}\nfunc main():\n    print(KEYS.length().to_string())\n"
+    )
+
+    _ ?= write_file(
+        function,
+        "pure func keys() -> Dict[String, Int]:\n    ${literal}\nfunc main():\n    print(keys().length().to_string())\n"
+    )
+
+    _ ?= verify_program(compiler, c_compiler, work_directory, check_instructions, {
+        name = "constant_memory_dict",
+        input = SingleSource(constant),
+        library_root = LIBRARY_ROOT,
+        ceiling = { allocations = 211308, instructions = 2473409483 },
+        runs = once(0, "200\n", 1)
+    })
+
+    _ ?= verify_program(compiler, c_compiler, work_directory, check_instructions, {
+        name = "constant_memory_dict_function",
+        input = SingleSource(function),
+        library_root = LIBRARY_ROOT,
+        ceiling = { allocations = 157192, instructions = 863775437 },
+        runs = once(0, "200\n", 206)
+    })
+
+    output = work_directory + "/constant_memory_peak.c"
+    unevaluated ?= compile_peak(compiler, function, output)
+    evaluated ?= compile_peak(compiler, constant, output)
+
+    within_ceiling(
+        "Dict literal constant peak heap",
+        evaluated,
+        unevaluated * DICT_PEAK_LIMIT_PERCENT / 100
+    )
 
 
 -- User-written function names, even ones a C compiler reserves or the emitter
@@ -738,6 +863,173 @@ func suite(
                 )
             ),
             (
+                "the integer oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_integers",
+                        "constant/oracle/integers",
+                        { allocations = 88648, instructions = 592484901 },
+                        agreed(
+                            "-9223372036854775806 9223372036854775805 9223372036854775805 0 -9223372036854775808 0 -1 -2 144 63 120 28 4 0 yes no no yes 203 253 none"
+                        ),
+                        19
+                    )
+                )
+            ),
+            (
+                "the Float oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_floats",
+                        "constant/oracle/floats",
+                        { allocations = 89128, instructions = 605768920 },
+                        agreed(
+                            "2.1+ -8.25- inf+ 0.6666666666666666+ 0.5+ -0- -0- inf+ -inf- 0+ nan- nan+ -1- no yes yes no 0.0025+ -0- none"
+                        ),
+                        18
+                    )
+                )
+            ),
+            (
+                "the String oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_strings",
+                        "constant/oracle/strings",
+                        { allocations = 91425, instructions = 610761125 },
+                        agreed(
+                            "aλb and aλb 13 13 3 n-42 123 none 206 none [λ] none [λ] none none [aλ] λ 955 none other same 9720618798 [aλb] none"
+                        ),
+                        23
+                    )
+                )
+            ),
+            (
+                "the List oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_lists",
+                        "constant/oracle/lists",
+                        { allocations = 86075, instructions = 594232619 },
+                        agreed(
+                            "7,9,7,7,11 7,9,7,7,11,1,2 5 1 none empty one 4 from 7 9 and 5 more "
+                        ),
+                        33
+                    )
+                )
+            ),
+            (
+                "the control oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_control",
+                        "constant/oracle/control",
+                        { allocations = 96069, instructions = 734921005 },
+                        agreed("at 4 5 3 111 odd 27 odd 29"),
+                        27
+                    )
+                )
+            ),
+            (
+                "the callable oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_callables",
+                        "constant/oracle/callables",
+                        { allocations = 88439, instructions = 628277060 },
+                        agreed("8 7 120 4 5 6 12"),
+                        18
+                    )
+                )
+            ),
+            (
+                "the Dict oracle computes what run time computes",
+                func(): run_program(
+                    prints(
+                        "constant_oracle_dict",
+                        "constant/oracle/dict",
+                        { allocations = 131639, instructions = 955214814 },
+                        agreed("8=v1 16=v2 32=v4 40=v5 56=v7 64=v8 1=one 7 v2 missing"),
+                        72
+                    )
+                )
+            ),
+            (
+                "a legend joined while compiling equals the one joined at run time",
+                func(): run_program(
+                    prints(
+                        "constant_legend",
+                        "constant/legend",
+                        { allocations = 77745, instructions = 542453607 },
+                        agreed("alpha, beta"),
+                        3
+                    )
+                )
+            ),
+            (
+                "a 100,000-node chain built while compiling is static data",
+                func(): run_program(
+                    prints(
+                        "constant_deep_chain",
+                        "constant/deep_chain",
+                        { allocations = 3408301, instructions = 26539318692 },
+                        agreed("4999950000"),
+                        100003
+                    )
+                )
+            ),
+            (
+                "a keyword table computed while compiling reads as at run time",
+                func(): run_program(
+                    prints(
+                        "constant_keywords",
+                        "constant/keywords",
+                        { allocations = 110410, instructions = 673570161 },
+                        "if: If If\nelse: Else Else\nwhile: none none\n",
+                        13
+                    )
+                )
+            ),
+            (
+                "a List built while compiling runs, for the memory test",
+                func(): run_program(
+                    prints(
+                        "constant_memory_built",
+                        "constant/memory/built",
+                        { allocations = 71919, instructions = 546856363 },
+                        "200000\n200000\n",
+                        3
+                    )
+                )
+            ),
+            (
+                "a List updated in a loop while compiling runs, for the memory test",
+                func(): run_program(
+                    prints(
+                        "constant_memory_updated",
+                        "constant/memory/updated",
+                        { allocations = 72016, instructions = 550939668 },
+                        "200000\n200000\n",
+                        3
+                    )
+                )
+            ),
+            (
+                "a List updated in a loop while compiling is updated in place",
+                func(): reported(verify_updated_list_peak(compiler, work_directory))
+            ),
+            (
+                "a Dict literal computed while compiling peaks as compiling it does",
+                func(): reported(
+                    verify_dict_literal_peak(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        check_instructions
+                    )
+                )
+            ),
+            (
                 "constant call rejects with teaching help",
                 func(): reject(
                     constant_rejection(
@@ -750,14 +1042,14 @@ func suite(
                 )
             ),
             (
-                "initializer call rejects without resolution",
+                "an initializer's call of an unknown function is a name error",
                 func(): reject(
                     constant_rejection(
-                        "constant_nonclosed",
-                        "nonclosed",
+                        "constant_unknown_call",
+                        "unknown_call",
                         "1:12",
-                        "constant initializer is not a closed value",
-                        "use literals, constructor data, or named function references; calls, operators, constant references and lambdas are not allowed"
+                        "unknown function",
+                        "declare the function locally or import it by name; type selections enable receiver calls only"
                     )
                 )
             ),

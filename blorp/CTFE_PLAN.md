@@ -6,7 +6,8 @@ K6, K8, K9 and T1 to T6 (see [Decisions](#decisions)). A soundness review and
 an ergonomics review both approved it with fixes, which are folded in here.
 L1 (static string literals) and L2 (static constants) are implemented, see
 [L1](#l1-static-string-literals-measured-2026-11-27) and
-[L2](#l2-static-constants-measured-2026-11-28). L3 is next.
+[L2](#l2-static-constants-measured-2026-11-28). L3 (computed constants) is
+landing, see [L3](#l3-computed-constants-measured-2026-11-28).
 
 **The direction:**
 
@@ -106,6 +107,27 @@ Approving this plan approves the new `evaluate` phase, a new pipeline layer
    K6, K8, K9 and T1 to T6. This approves the plan and the new `evaluate`
    phase. The alternatives stay listed as the record of what was weighed.
 
+### Keith, 2026-11-28
+
+8. **K4: "Restate at measured."** L3's evaluator interprets every library
+   function, so a million-element table cannot evaluate in about a second.
+   K4 now reads at what the redesigned evaluator measures: tables of about
+   100,000 elements in about a second at `-O2`. The operations limit is set
+   so that a runaway constant stops within about 10 s on the `-O0` compiler
+   `make` builds, the elements limit so that the tables that pass at that
+   speed fit, and depth stays 10,000. The values and their measurement are
+   in [L3, computed constants, measured](#l3-computed-constants-measured-2026-11-28).
+9. **Line ceiling: "Re-set to +2,100."** See [Ceilings](#ceilings).
+
+**Later.** Million-element tables in about a second need a compiled form of
+the evaluated functions, as Lean runs compiled library code at compile time.
+It is its own plan, not L3.
+
+**Follow-up, separate from this plan.** Reusing a uniquely owned record's cell
+on `{r | ...}` would remove the rebuilds that dominated the old machine and
+any program's record updates: the review estimated about 1.5× here. It is a
+compiler change in `own` and `emit`, with its own measurement.
+
 ### Settled on 2026-11-24, as recommended
 
 - **K2. Static data first: L1 and L2 before the evaluator.**
@@ -122,7 +144,7 @@ Approving this plan approves the new `evaluate` phase, a new pipeline layer
     function value, can read. It is stricter than run time, and the error
     says so.
   - The alternative: exact detection during evaluation.
-- **K4. Budgets.**
+- **K4. Budgets.** Restated by Keith on 2026-11-28 (decision 8).
   - Recommended: three fixed language limits, documented in the README, the
     same on every host, and with no command-line flag. L3 sets their values by
     measurement, so that ordinary tables pass: `sieve(1_000_000)` and a table
@@ -226,9 +248,10 @@ So `{ contents | values = contents.values.set(position, value) }`
 (`standard_library/dict.brp:243-255`) reaches the host's `set` at count 1, as
 in native code.
 
-L3's memory test builds a Dict of 2,000 entries and maps 10,000 elements,
-then repeats at double the size. The soundness review measured native code
-at 4,055 and 8,060 allocations for the two sizes.
+L3's memory tests are the two in
+[L3, computed constants, measured](#l3-computed-constants-measured-2026-11-28):
+peak heap, not allocations, separates a faithful evaluator from one that
+keeps references native code would not.
 
 **An explicit frame stack.** Frames are records on a heap `List`, and
 `evaluate` loops; it never recurses on the host stack. So depth is a
@@ -356,6 +379,22 @@ L3 oracle, and the fixpoint's fixtures rung (`../scripts/blorp-fixpoint:8-9`).
 
 At every step, each constant that a gate evaluates uses an operation whose
 semantics are the same in the seed and in the current text.
+
+**Two patterns L3 brings to compiler source** (root `AGENTS.md` rule 3):
+
+- **`builtin(...)` bodies in compiler source.** `evaluate` declares eight
+  private `host_*` functions with builtin bodies, for the primitives no library
+  function exposes (`string.byte_length` and the rest). Checking verifies each
+  label against `PRIMITIVE_BUILTINS` and each signature against the contract,
+  so a renamed or changed primitive fails to compile. The coupling is to the
+  seed: compiler source is built by the seed, so a label must be one the seed
+  hosts, which is why a new primitive follows the steps above.
+  `blorp/AGENTS.md` states the rule.
+- **The first trait-bounded generics in compiler source**, `arithmetic` and
+  `compared` (`T: Addable + Subtractable + …`, `T: Equatable + Orderable`).
+  The seed supports static traits; each has three callers (Int, UInt8 and
+  Float), and each instance's operator is the type's own builtin, so
+  delegation stays literal.
 
 ### Static storage and its read forms
 
@@ -900,7 +939,7 @@ the landing for a growth audit (`../AGENTS.md`).
 | --- | --- | --- | --- | --- | --- |
 | L1 | +0.1% | +0.05% | +0.1% | +20 | +150 |
 | L2 | +0.2% | +0.1% | +0.2% | +720 (was +650) | +1,240 (was +700) |
-| L3 | +0.5% | +0.5% | +0.5% | +1,300 | +1,900 |
+| L3 | +0.5% | +0.5% | +0.5% | +2,870 (was +2,850, then +2,100, first +1,300) | +1,900 |
 | L4 | reported | reported | reported | 0 | 0 |
 
 **L2's line ceilings were corrected on 2026-11-28** by the coordinator, under
@@ -914,6 +953,22 @@ audit found the overrun to be work the estimate missed, not bloat:
 - **Tests.** The +700 estimate predated the testing list, which asks for one
   exact-C test per read form. The review's malformed-IR tests then added
   about 90 lines.
+
+**L3's production ceiling was re-set on 2026-11-28** by Keith, from +1,300 to
++2,100, on the independent growth audit (`scratchpad/ctfe/review-l3.md`). The
+sketch missed about 800 lines of necessary work: the ownership IR's breadth
+in the machine's steps, delegation's real size (about 340 lines, not 200),
+the diagnostics' rendering, the three cycle messages, and emit's explicit
+walk.
+
+**Keith re-set it again on 2026-11-28**, from +2,100 to +2,850, on the
+round-2 audit: the remaining distance to +2,100 was about 720 lines of
+plan-required diagnostics and fail-loud checks, which no trim may remove.
+**Keith set it a third time on 2026-11-28**, to +2,870: verification owns
+each function's slot count, which it proves by checking value and owner
+ordinals dense across nested blocks, and publishes it, so each call's window
+is fixed at entry and the eight hand-kept extent sites go (round 2's R2-S2).
+The ceiling binds: past +2,870, the landing stops and reports.
 
 **Stage-2 bounds.**
 
@@ -966,14 +1021,13 @@ Fixtures cover:
 - closures, and an early `break` out of nested joins;
 - a Dict with collisions and removals.
 
-**The memory test (L3).** A Dict of 2,000 entries and a map over 10,000
-elements are evaluated as a constant, then the same at double the size.
+**The memory tests (L3).** Peak heap, as built (corrected on 2026-11-28):
+the 200,000-element List updated in a loop peaks within 1.5 times the same
+List built and not updated, above a no-constant baseline, and a 200-entry
+Dict literal constant peaks within 105% of the same literal in a function
+body that is never evaluated, each beside native code's allocation counts.
 
-- **Linear growth.** Doubling the input multiplies the evaluator's
-  allocations by at most 2.1, as native code's 4,055 to 8,060 does.
-- **The native check.** The same fixture's native run reports native code's
-  counts beside them.
-- **The proof.** Removing the slot clearing of moves must break the bound.
+- **The proof.** Removing the slot clearing of moves breaks both bounds.
 
 **Commands.**
 
@@ -996,9 +1050,10 @@ elements are evaluated as a constant, then the same at double the size.
 - [ ] **L3:**
   - `legend.brp` and `keywords.brp` from [Problem](#problem) compile and run;
   - every oracle class above has a fixture;
-  - the memory test's evaluator allocations grow at most 2.1 times when the
-    input doubles, checked against native code's counts for the same
-    fixture;
+  - the memory tests hold: the 200,000-element List updated in a loop peaks within 1.5 times the same
+    List built and not updated, above a no-constant baseline, and a 200-entry
+    Dict literal constant peaks within 105% of the same literal in a function
+    body that is never evaluated, each beside native code's allocation counts;
   - each message in [Diagnostics](#diagnostics-a-user-meets-in-l3) has an
     exact-text test;
   - the README paragraph is in.
@@ -1323,6 +1378,112 @@ coordinator then corrected the ceilings to +720 and +1,240 (see
   the table, emit's cross-check of a value against its row and `emit`'s
   second parameter, about 40 production and 25 test lines by the review's
   estimate. L3 decides which form its evaluated values take.
+
+### L3, computed constants, measured 2026-11-28
+
+**Setup.** Apple M4, macOS 26.7.1, Apple clang 21.0.0. Base `52d3a1b0b`,
+candidate the head of `claude/ctfe-l3`, built from seed
+`blorp-seed-94b463fdaa55`. `-O2` and `-O0` are the candidate's `blorp.c`
+built with `clang -std=c11 -O2` and `-O0`; the `-O0` figure is the speed of
+the compiler `make` builds. Operations were counted by a scratch variant that
+reports its step count; every figure subtracts the no-constant baseline.
+Workloads and raw `/usr/bin/time -l` output are in the worktree's
+`build/speed/` (`speed-head.txt`).
+
+**The machine.** One run loop keeps the state in its variables, and each
+call's arguments, values and owners share one window of a slot stack. On
+`tab80k`, 4.0 allocations per iteration, down from 50: the operand Lists of
+three runtime operations and a recur's moved values. The projection probe is
+linear (65.5 k, 67.9 k instructions per iteration at 10 k to 40 k, flat peak
+heap), as are `parallel_map` (23.3 k per element) and `list.map`. The 100 k deep
+chain takes 2,963,739 compiler allocations, down from 8.36 M. Union
+dup and drop are 43% of the remaining samples, mostly for loop variables the
+compiler duplicates on paths that do not reassign them.
+
+| Workload | Operations | `-O2` time | `-O2` instructions per operation | `-O0` time |
+| --- | --- | --- | --- | --- |
+| `table(100k)` and sum | 2,600,025 | 0.23 s | 3,040 | 3.35 s |
+| `sieve(100k)` | 5,908,295 | 0.90 s | 2,915 | 7.73 s |
+| `table(1M)` and sum | 26,000,025 | 5.69 s | 3,046 | 35.8 s |
+| `sieve(1M)` | 63,452,690 | 13.56 s | 2,916 | 85.3 s |
+
+That is about 4.6 M operations per second at `-O2` and 0.75 M at `-O0`.
+The old machine took 13.45 G and 29.57 G instructions on the two 100 k
+workloads where this one takes 7.99 G and 17.31 G, about 1.7× fewer.
+
+**Limits.** 7,500,000 operations: a runaway loop stops after 10.2 s on the
+`-O0` compiler. 1,000,000 elements: a table built in a loop fits the
+operations limit up to roughly 250,000 elements. Depth 10,000.
+
+**Fixed-input row**, `scripts/self-compile-cost 52d3a1b0b 1486b0ae2 --rounds 5`
+(`build/l3-cost-v3.log`): allocations +0.3103%, peak heap +0.1929%,
+instructions +0.3172%, each within +0.5%. The fixed-input C differs from the
+base's only in instance numbering, as K6's roots reorder instances. Its
+allocation split, from `BLORP_ALLOCATION_SITES` over the candidate's
+self-compile of the base source (+42,723 allocations): `evaluate` 2,807, the
+K3 order in `specialize` 1,942 and the static data `emit` writes 7,734. The
+remaining 30,000 or so come from translating each constant's initializer as a
+function instance through `specialize`, `lower`, `own` and `verify` (K9).
+
+**Gates at the head of the branch.** Stage 2 is byte-identical: the compiler
+built from the candidate's C writes the same C as the one it was built from
+(`build/l3-stage2.log`). GCC 13.3 in the Linux Docker image compiles the C of
+all 30 constant fixtures, the three math and random fixtures among them, with
+`-std=c11 -pedantic -Wall -Wextra -Werror` at `-O2` and at `-O0` with ASan and
+UBSan, and each sanitizer build runs with no report (`build/l3-gcc.log`).
+
+**Compile ceilings** (e2e, compile allocations). The four that L3 raised keep
+their original headroom over the new measurement, as L2 did. The 15 new
+cases take their measured cost plus 15%, the rule the e2e driver states
+(`test/driver/harness.brp`, `CompileCeiling`):
+
+| Fixture | Old ceiling | Measured | New ceiling |
+| --- | --- | --- | --- |
+| `math/functions` | 75,086 (measured 75,077) | 75,492 (+0.55%) | 75,501 |
+| `math/bits` | 65,552 (measured 65,551) | 65,884 (+0.51%) | 65,885 |
+| `random/draws` | 105,850 (measured 105,844) | 106,961 (+1.06%) | 106,967 |
+| `clock/frames` | 100,640 (measured 100,634) | 101,166 (+0.53%) | 101,172 |
+
+**Final figures** (2026-11-29; the code of a77140c89, on origin/main
+`39ed1c8dd`):
+
+- **Lines**, against `39ed1c8dd`: production +2,859, within +2,870; tests
+  +1,709, within +1,900.
+- **Fixed-input row**, `scripts/self-compile-cost 39ed1c8dd a77140c89 --rounds 5`
+  (`build/l3-cost-r4.log`): allocations +0.3082%, peak heap +0.2626%,
+  instructions -0.1317%, each within +0.5%.
+- **Stage 2** is byte-identical (C hash `dd6215053cf5dc59`). On the parent's
+  source, the candidate's stage-2 compiler makes 13,905,204 allocations
+  against the parent's 13,862,470 (+0.31%); L3 sets no stage-2 bound.
+- **Gates:** `make test INSTRUCTION_CHECK=on` passes; the oracle passes 10 of
+  10; `tab80k` makes 4.0 allocations per iteration; CI covers GCC.
+
+**Memory test, corrected on 2026-11-28 by the coordinator.** The plan's
+check, that allocations at most double when the workload doubles, cannot fail:
+a copy is one allocation among thousands per element. Peak heap separates the
+cases, in two e2e tests (`test/test_compile/calls.brp`, fixtures under
+`fixtures/constant/memory/`), both with their native allocation counts:
+
+| Case | Bound | With clearing | Without clearing |
+| --- | --- | --- | --- |
+| A 200k-element List updated 20 times in a loop: peak above a no-constant baseline, against the same List built and not updated | at most 1.5× | 1.0003× (5.807 against 5.806 MB) | 3.2× (18.61 MB) |
+| A 200-entry Dict literal constant: peak against the same literal compiled as a function body that is never evaluated | at most 105% | 97.7% (1.687 against 1.727 MB) | 388% (6.706 MB) |
+
+"Without clearing" is a scratch compiler whose `discharged` returns its slots
+unchanged (`build/speed/noclear-diag`). The Dict case covers the record-update
+and stored-payload discharges the List loop never runs. The first plan, a
+straight-line literal at 200 and 400 entries, measured the other phases:
+evaluation stays below their peak.
+
+**Mutation proofs.** Each mutant is a scratch compiler built from the seed;
+`build/oracle.sh` compiles the 10 oracle fixtures (7 oracles, legend, keywords,
+the deep chain) and compares each with its recorded output.
+
+- Delegation: `IntegerAdd` computes a subtraction. 9 of 10 fail
+  (`build/oracle-mutant-add.log`).
+- A step: a list suffix drops one element too many. The lists oracle fails, its
+  constant line reading "4 more" where run time reads "5 more"
+  (`build/oracle-mutant-suffix.log`).
 
 ## Handback
 

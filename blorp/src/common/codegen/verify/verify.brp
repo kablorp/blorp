@@ -110,7 +110,8 @@ fixed union AggregateDefinition:
 -- aggregate it stores by value: the completion order of the layout walk.
 private record VerifiedContents {
     program: OwnershipProgram,
-    aggregate_order: List[AggregateDefinition]
+    aggregate_order: List[AggregateDefinition],
+    extents: List[BlockEnd]
 }
 
 
@@ -126,6 +127,14 @@ union VerifiedProgram:
 pure func verified_contents(program: VerifiedProgram) -> OwnershipProgram:
     match program:
         VerifiedProgram.Underlying(contents): contents.program
+
+
+-- Each function's extent, dense by FunctionInstanceId: the value and owner
+-- ordinals after its last block, nested blocks included, which verification
+-- proved dense, so they are the counts of the values and owners it defines.
+pure func function_extents(program: VerifiedProgram) -> List[BlockEnd]:
+    match program:
+        VerifiedProgram.Underlying(contents): contents.extents
 
 
 pure func aggregate_order(program: VerifiedProgram) -> List[AggregateDefinition]:
@@ -3114,7 +3123,7 @@ private pure func enter(
 
 
 -- The ordinals after a block and the joins nested in it.
-private fixed record BlockEnd {
+fixed record BlockEnd {
     next_value: Int,
     next_owner: Int
 }
@@ -4854,7 +4863,7 @@ private pure func verify_loop_block(
 private pure func verify_function(
     function: OwnedFunction,
     program: OwnershipProgram
-) -> Result[Void, Diagnostic]:
+) -> Result[BlockEnd, Diagnostic]:
     functions = program.functions
     unions = program.unions
     records = program.records
@@ -4890,7 +4899,7 @@ private pure func verify_function(
 
     returned ?= function.result.verify_transfer(state, function.return_type, unions, records)
 
-    completed ?= verified.pending.verify_joins(
+    verified.pending.verify_joins(
         None,
         state.block_end(),
         function.parameters,
@@ -4898,8 +4907,6 @@ private pure func verify_function(
         unions,
         records
     )
-
-    Ok(void)
 
 
 -- A callable invocation and the entry wrapper pass every argument borrowed,
@@ -5008,7 +5015,8 @@ pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnosti
         Some(error): Err(error)
         None: program.records.verify_layout_graph(program.unions)
 
-    -- A constant's callables are invoked, so each is pinned, as any callable.
+    -- Evaluation calls each constant's initializer with no argument, and its
+    -- result is the constant's value.
     for constant in program.constants:
         match constant.value_type.verify_type_membership(
             program.unions,
@@ -5018,10 +5026,24 @@ pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnosti
             Ok(_): void
             Err(error): invalid = Some(error)
 
-        for body in constant.callables:
-            match body.pinned_callable(program.functions, compiler_span()):
-                Ok(_): void
-                Err(error): invalid = Some(error)
+        match program.functions.get(constant.initializer.function_number()):
+            Some(initializer):
+                if (
+                    initializer.parameters
+                        .is_empty()
+                        .not()
+                        .or(initializer.return_type != constant.value_type)
+                ):
+                    invalid = Some(
+                        verification_error(
+                            compiler_span(),
+                            "constant initializer does not compute its constant"
+                        )
+                    )
+            None:
+                invalid = Some(verification_error(compiler_span(), "constant has no initializer"))
+
+    var extents: List[BlockEnd] = []
 
     for function in program.functions:
         match function.return_type.verify_type_membership(
@@ -5074,8 +5096,8 @@ pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnosti
             break
 
         match function.verify_function(program):
-            Ok(_):
-                void
+            Ok(extent):
+                extents = extents.append(extent)
             Err(error):
                 invalid = Some(error)
                 break
@@ -5089,7 +5111,8 @@ pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnosti
                     Ok(
                         VerifiedProgram.Underlying({
                             program = program,
-                            aggregate_order = layout_order
+                            aggregate_order = layout_order,
+                            extents = extents
                         })
                     )
                 Err(error):

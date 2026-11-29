@@ -294,13 +294,18 @@ mutable local. Every initializer runs once, in source order, even when its
 binding is unused.
 
 A module constant has an explicit annotation, as in `LIMIT: Int = 7`. Its
-initializer is closed: a scalar or `void` literal (including a negative
-number), a constructor, record, List or tuple of closed values, or a named
-function. Calls, operators, other constants, lambdas and control expressions
-are rejected; name a callback as a function instead. The compiler writes
-each constant's value once, as static data, and a read borrows it, so reading
-a constant allocates nothing. A callable constant can be called; constants
-obey privacy, cannot be shadowed and take no part in UFCS.
+initializer is a pure expression: it may call pure functions, use operators,
+read other constants and loop. The compiler computes each constant once,
+while compiling, after every constant it depends on, and writes the value as
+static data; a read borrows it, so reading a constant allocates nothing. A
+constant cannot depend on itself, even through a function it would never call
+while computing. Its value may hold named functions and lambdas that capture
+nothing, but not a closure. Computing one constant has the same limits on
+every machine: 7,500,000 operations, 1,000,000 List elements and String bytes
+in the value, and 10,000 nested calls. A table built element by element in a
+loop fits these limits up to roughly a quarter of a million elements; build a
+larger one in `main`. A callable constant can be called; constants obey
+privacy, cannot be shadowed and take no part in UFCS.
 
 ### Numbers and operators
 
@@ -1580,8 +1585,8 @@ TESTS: TestSuite = {
 ```
 
 A test file declares a `TESTS: TestSuite` constant whose entries are named
-callbacks returning `Bool`; a `TESTS` function, an imported `TESTS` and inline
-lambdas are rejected. A lowercase `tests` constant is a naming error that
+callbacks returning `Bool`, or lambdas that capture nothing; a `TESTS`
+function and an imported `TESTS` are rejected. A lowercase `tests` constant is a naming error that
 says to write `TESTS`. Compile one or more suite files into one program:
 
 ```sh
@@ -1851,7 +1856,7 @@ command loads the program, runs the pure pipeline
 ([`generate_c`](src/common/codegen/generate_c.brp)) and writes the C:
 
 ```text
-lex -> parse -> load -> namespace -> check -> specialize -> lower -> own -> verify -> emit
+lex -> parse -> load -> namespace -> check -> specialize -> lower -> own -> verify -> evaluate -> emit
 ```
 
 Load drives lexing and parsing of each module, and checking begins by
@@ -1951,7 +1956,8 @@ the output may already be new.
    reachable or not, and publishes a `CheckedProgram` or a `CheckFailure`. It
    accepts declarations, constant annotations, signatures, traits and
    implementations, then constants and bodies, with expression-local
-   inference. It checks every user body and every default a resource type
+   inference; a constant's initializer is checked as a pure body. It checks
+   every user body and every default a resource type
    inherits, and any other library body only when a constant, a
    structural-equality template or a checked body can reach it; a trait call
    on a type parameter reaches every implementation of that member. Every
@@ -1964,7 +1970,8 @@ the output may already be new.
    concatenation. [`render.brp`](src/common/analysis/check/render.brp) turns a failure into
    diagnostics.
 6. **Specialize** ([`specialize`](src/common/codegen/specialize/specialize.brp)) expands the
-   call graph reachable from `main` into concrete instances, one per
+   call graph reachable from `main` and from every user module's constant into
+   concrete instances, one per
    declaration and complete list of type arguments, phantom ones included. Its
    `SpecializedProgram` holds those functions and the record, union and List
    layouts they need, children before parents. No type parameter or trait
@@ -1972,9 +1979,11 @@ the output may already be new.
    fields: an inline record, a record by value that owns one counted value, a
    counted record (one that contains itself or whose copy would acquire more
    than one counted value), a boxed union, or an inline union with or without
-   owned children. Each constant a reached body reads gets one instance, in
-   order of first reach, and its value, which travels beside the program to
-   emission.
+   owned children. Each reached constant gets one instance and its
+   initializer one function instance. It computes the order in which
+   evaluation computes them, dependencies first, and rejects a constant that
+   depends on itself, through any read, call or held function ("constant `A`
+   depends on itself").
 7. **Lower** ([`lower`](src/common/codegen/lower/lower.brp)) publishes ordered value
    definitions with function-owned `ValueId`s, separate from the bindings that
    name them. Matches become selection graphs over typed places that enter one
@@ -2008,7 +2017,15 @@ the output may already be new.
    form a by-value cycle also yields the aggregate order, every record and
    union after the layouts it stores by value, which the `VerifiedProgram`
    carries.
-10. **Emit** ([`emit`](src/common/codegen/emit/emit.brp)) projects the verified program to C
+10. **Evaluate** ([`evaluate`](src/common/codegen/evaluate/evaluate.brp)) computes
+   each constant once, in the dependency order specialization proved, by
+   running its initializer's verified ownership IR. Each primitive calls the
+   compiler's own operation of the same label, so a constant holds what the
+   same code computes at run time. It applies the language's limits on
+   operations, elements and depth, rejects a value that holds a capturing
+   closure, and alone produces the `ConstantTable` that emission writes as
+   static data.
+11. **Emit** ([`emit`](src/common/codegen/emit/emit.brp)) projects the verified program to C
    without repeating any check; retains and releases are exactly the explicit
    operations, and record and union definitions follow the verified aggregate
    order. Each constant's value becomes static data.

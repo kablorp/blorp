@@ -1,0 +1,2183 @@
+---
+The evaluate phase computes each constant once, while compiling, by running
+its initializer's verified ownership IR, in dependency order, and publishes the
+values that emission writes as static data (CTFE_PLAN.md, K9).
+
+- One loop runs every call of an initializer, and its variables are the
+  machine's state. The running calls share a stack of slots and a stack of
+  blocks, each call's window above its caller's, so a step updates them in
+  place and evaluation never recurses on the host stack: the depth limit is the
+  same at every optimization level and under sanitizers.
+- A call's slots hold every reference it keeps: its arguments, then its values
+  and owners. Each owner holds one host reference. Its discharge (a drop, a
+  consumed argument, a stored payload or a moved result) clears it and the
+  projections rooted at it, and a returning call clears its window. An update
+  then reaches the host's operation uniquely owned exactly when it would in
+  native code, and reuses storage as native code does.
+- Each primitive is the compiler's own: its arm calls the host operation of the
+  same label, so a constant computes what the same code computes at run time.
+---
+import:
+    float: copysign
+    list: drop, repeat, take
+    string: append_int, byte_at, from_codepoint, length, parse_float, parse_int, slice
+    uint8: to_int, to_uint8
+    ../../analysis/check/check:
+        CheckedNames,
+        body_description,
+        checked_spelling,
+        constant_declaration,
+        in_user_source,
+        user_constant
+    ../../analysis/check/model as model:
+        BodyOwner(LambdaBody),
+        ListLengthTest(ExactLength, MinimumLength),
+        decision_node_number,
+        lambda_number,
+        match_arm_number
+    ../../analysis/ids: ConstantId
+    ../../analysis/namespace/builtins as builtins:
+        DesignatedBoolean,
+        DesignatedOption,
+        RuntimeOperation
+    ../../syntax/syntax as syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem, CompilerFault),
+        IntegerFormat(Int64Format, UInt8Format),
+        LiteralPattern(ExactBytes, ExactInt),
+        PRIMITIVE_BUILTINS,
+        Span,
+        compiler_span,
+        internal_error
+    ../../utils/stack: push_at
+    ../lower/lower: ValueId, value_number
+    ../own/own as own: join_parameter, owner_number
+    ../specialize/specialize as specialize:
+        ConcretePatternPlace,
+        FunctionInstanceId,
+        SpecializedProgram,
+        TypeRef,
+        VariantInstanceId,
+        constant_instance_number,
+        field_number,
+        function_number,
+        specialized_contents,
+        variant_field_number
+    ../verify/verify: BlockEnd, VerifiedProgram, function_extents, verified_contents
+
+
+-- A constant's value, or one evaluation holds while computing it. It carries
+-- no type: its constant's TypeRef and specialize's layouts give it. An erased
+-- union is its payload's value, so a Dict is a RecordConstant of its contents.
+union ConstantValue:
+    VoidConstant
+    Int64Constant(Int)
+    UInt8Constant(UInt8)
+    FloatConstant(Float)
+    StringConstant(String)
+    -- Fields in layout order.
+    RecordConstant(List[ConstantValue])
+    VariantConstant(VariantInstanceId, List[ConstantValue])
+    ListConstant(List[ConstantValue])
+    -- A named function, or a lambda that captures nothing (K8).
+    FunctionConstant(FunctionInstanceId)
+    -- While evaluating only, and publish rejects a value that holds one: a
+    -- lambda and its environment record's fields. A ConstantValue payload
+    -- would make the union contain itself, so every value would be a heap node.
+    ClosureConstant(FunctionInstanceId, List[ConstantValue])
+
+
+-- Every reached constant's value, dense by ConstantInstanceId. Only `publish`
+-- builds one.
+union ConstantTable:
+    private Underlying(List[ConstantValue])
+
+
+pure func constant_values(table: ConstantTable) -> List[ConstantValue]:
+    match table:
+        ConstantTable.Underlying(values): values
+
+
+-- The limits on computing one constant (CTFE_PLAN.md, K4), the same on every
+-- machine, so that a constant that compiles on one compiles on all.
+fixed record EvaluationLimits {
+    -- Ownership operations run.
+    operations: Int,
+    -- List elements and String bytes that one value holds.
+    elements: Int,
+    -- Calls nested at once, counting the initializer's.
+    depth: Int
+}
+
+
+-- The language's limits, which the README states (CTFE_PLAN.md, K4 as Keith
+-- restated it on 2026-11-28): a runaway constant stops within about 10 s on
+-- the -O0 compiler `make` builds, and the tables that fit in that many
+-- operations fit in the elements limit.
+LANGUAGE_LIMITS: EvaluationLimits = { operations = 7500000, elements = 1000000, depth = 10000 }
+
+
+-- Why a constant could not be computed, which the renderer words with names.
+union EvaluationProblem:
+    -- The operations limit ran out while a loop ran, after its runs so far.
+    LoopRanTooLong(Span, Int)
+    -- The operations limit ran out with no loop running, in this call.
+    CallRanTooLong(Span)
+    -- A List or String would hold more than the elements limit, built here.
+    ValueTooLarge(Span)
+    -- The value holds more than the elements limit in all.
+    ConstantTooLarge
+    -- A call nested past the depth limit: where, its caller and its callee.
+    CallsTooDeep(Span, FunctionInstanceId, FunctionInstanceId)
+    -- The value holds this closure, which captures a value (K8).
+    HoldsCapturingClosure(FunctionInstanceId)
+    -- The seed predates the operation (CTFE_PLAN.md, "Changing a primitive").
+    OperationNotHostedYet(RuntimeOperation[VariantInstanceId, TypeRef], Span)
+
+
+-- A problem names where it arose, perhaps in library code; the calls running,
+-- innermost first, let the renderer point at the nearest place in the user's
+-- own source instead.
+union EvaluationFailure:
+    ConstantFailure(ConstantId, EvaluationProblem, List[Span])
+    -- Malformed IR, which verification should have rejected.
+    EvaluationFault(Diagnostic)
+
+
+-- One slot of a running call: an argument, a value it defined, or an owner.
+private union Slot:
+    -- Nothing: not yet defined, taken, vacant or cleared.
+    EmptySlot
+    -- A value with the slot's own reference: an argument, an unmanaged value,
+    -- a borrowed parameter, a constant read, or an owner's obligation.
+    HeldValue(ConstantValue)
+    -- An owner's value that a projection is rooted at, so that its discharge
+    -- clears the projections; any other owner's looks for none.
+    RootValue(ConstantValue)
+    -- A projection of the value owner `.1` holds, cleared when it is discharged.
+    ProjectedValue(ConstantValue, own.OwnerId)
+    -- An owned value, which its owner holds.
+    OwnedValue(own.OwnerId)
+
+
+-- A running call's slots on the machine's stack: its arguments from `first`,
+-- then its values and owners in turn, so that both dense id spaces share one
+-- window, up to `end`, where a call it makes begins. It is fixed as the call
+-- starts, from the extent verification published for its function.
+private fixed record Window {
+    first: Int,
+    arguments: Int,
+    end: Int
+}
+
+
+-- How a block ends, once its operations have run.
+private union BlockEnding:
+    -- A function's body: its result returns.
+    ReturnFunction(own.ReturnTransfer)
+    -- A selection edge's projections: their transfers move into the inputs
+    -- of the arm, whose block waits below.
+    EnterArm(List[own.ReturnTransfer], List[own.OwnedJoinParameter])
+    -- A join arm: its exit.
+    LeaveJoinArm(own.OwnedJoin, own.OwnedJoinExit)
+    -- A loop block: its tail.
+    FinishLoopBlock(own.OwnedLoopTail)
+
+
+-- One entry of the machine's block stack.
+private union Control:
+    -- A block's operations from the next to run, then its ending.
+    RunBlock(List[own.OwnershipOperation], Int, BlockEnding)
+    -- A loop whose body runs above it: its headers' parameters, mapped once
+    -- as it starts, and its runs so far.
+    RunLoop(own.OwnedLoop, List[own.OwnedJoinParameter], Int)
+
+
+-- What the innermost block does next.
+private union Step:
+    -- Its next operation, and the block's control once that has run.
+    Operate(own.OwnershipOperation, Control)
+    -- Its ending, once its operations have run.
+    Finish(BlockEnding)
+
+
+-- A function to call and the arguments before the call's own: a closure's
+-- environment, or a direct callback's.
+private record Callee {
+    function: FunctionInstanceId,
+    leading: List[ConstantValue]
+}
+
+
+-- What a suspended call does with the result of the call it made.
+private union Awaiting:
+    -- Its call defines this value.
+    CallResult(own.OwnedDefinition)
+    -- A join's left task returned: the right runs next.
+    LeftTaskResult(own.OwnedDefinition, Callee)
+    -- A join's right task returned: the pair holds both.
+    RightTaskResult(own.OwnedDefinition, ConstantValue)
+    -- A map's callback returned for the element before `.3`'s end: the
+    -- elements, and the results so far.
+    MappedElement(own.OwnedDefinition, Callee, List[ConstantValue], List[ConstantValue])
+
+
+-- A call suspended while the call it made runs.
+private record Suspended {
+    instance: FunctionInstanceId,
+    call: Span,
+    window: Window,
+    awaiting: Awaiting
+}
+
+
+-- Where an operand's value is read from, and whether the step moves it out.
+private union Source:
+    -- A value slot: an unmanaged value, or a borrow of a parameter, a payload
+    -- or a constant.
+    SlotSource(ValueId)
+    -- An owner that lends its value.
+    LendingOwner(own.OwnerId)
+    -- An owner whose value moves out, so that the step discharges it.
+    MovingOwner(own.OwnerId)
+
+
+-- What the machine does once a definition's operands are read and their
+-- owners discharged, or once a call returns to the call that awaits it.
+private union Production:
+    -- Defines the value, rooted at an owner when it is a projection.
+    Defining(own.OwnedDefinition, ConstantValue, Option[own.OwnerId])
+    -- Applies a runtime operation to its operands, now discharged, so an
+    -- operand the IR moved reaches it uniquely owned.
+    Applying(own.OwnedDefinition, RuntimeOperation[VariantInstanceId, TypeRef], List[ConstantValue])
+    Calling(Callee, List[ConstantValue], Awaiting, Span)
+    Stopping(EvaluationProblem)
+
+
+-- What evaluation reads besides the machine: the program, the values computed
+-- so far, dense by ConstantInstanceId, and the limits.
+private record Evaluation {
+    program: own.OwnershipProgram,
+    extents: List[BlockEnd],
+    computed: List[Option[ConstantValue]],
+    limits: EvaluationLimits
+}
+
+
+private pure func evaluation_error(span: Span, message: String) -> Diagnostic:
+    internal_error(span, "constant evaluation: ${message}")
+
+
+private pure func or_evaluation_error[T](
+    found: Option[T],
+    span: Span,
+    message: String
+) -> Result[T, Diagnostic]:
+    match found:
+        Some(value): Ok(value)
+        None: Err(evaluation_error(span, message))
+
+
+private pure func value_slot(window: Window, id: ValueId) -> Int:
+    window.first + window.arguments + 2 * id.value_number()
+
+
+private pure func owner_slot(window: Window, owner: own.OwnerId) -> Int:
+    window.first + window.arguments + 2 * owner.owner_number() + 1
+
+
+-- `slots` with `slot` at `index`: the stack grows when a call first reaches
+-- an index, and keeps the slot afterwards.
+private pure func with_slot(slots: List[Slot], index: Int, slot: Slot) -> List[Slot]:
+    if index < slots.length():
+        slots.set(index, slot)
+    else:
+        slots
+            .concat(repeat(EmptySlot, index - slots.length()))
+            .append(slot)
+
+
+private pure func argument_source(argument: own.OwnedArgument) -> Source:
+    match argument:
+        own.UnmanagedArgument(id): SlotSource(id)
+        own.BorrowedArgument(borrowed): borrowed.borrowed_source()
+        own.ConsumedArgument(_, owner): MovingOwner(owner)
+
+
+private pure func borrowed_source(borrowed: own.BorrowedValue) -> Source:
+    match borrowed.source:
+        own.OwnerBorrow(owner): LendingOwner(owner)
+        own.ParameterBorrow(_) | own.PayloadBorrow(_) | own.StaticBorrow: SlotSource(borrowed.value)
+
+
+private pure func payload_source(payload: own.StoredPayload) -> Source:
+    match payload:
+        own.UnmanagedPayload(id): SlotSource(id)
+        own.OwnedPayload(_, owner): MovingOwner(owner)
+
+
+private pure func field_source(field: own.OwnedRecordField) -> Source:
+    field.value.payload_source()
+
+
+private pure func transfer_source(transfer: own.ReturnTransfer) -> Source:
+    match transfer:
+        own.UnmanagedReturn(id): SlotSource(id)
+        own.OwnedReturn(_, owner): MovingOwner(owner)
+
+
+private pure func acquisition_source(acquisition: own.OwnerAcquisition) -> Source:
+    acquisition.borrow.borrowed_source()
+
+
+-- The value `source` names, for a read that leaves it where it is.
+private pure func source_value(
+    slots: List[Slot],
+    window: Window,
+    source: Source,
+    span: Span
+) -> Result[ConstantValue, Diagnostic]:
+    index = match source:
+        SlotSource(id): window.value_slot(id)
+        LendingOwner(owner) | MovingOwner(owner): window.owner_slot(owner)
+
+    match slots.get(index):
+        Some(HeldValue(value)) | Some(RootValue(value)) | Some(ProjectedValue(value, _)): Ok(value)
+        Some(OwnedValue(owner)): slots.source_value(window, LendingOwner(owner), span)
+        _: Err(evaluation_error(span, "a read of a slot that holds nothing"))
+
+
+-- The value of each of `items`, in order, all read before any is discharged,
+-- as a call's arguments all stay alive until it is made.
+private pure func read_all[T](
+    slots: List[Slot],
+    window: Window,
+    items: List[T],
+    source_of: pure (T) -> Source,
+    span: Span
+) -> Result[List[ConstantValue], Diagnostic]:
+    var read: List[ConstantValue] = []
+    var failure: Option[Diagnostic] = None
+
+    for item in items:
+        match slots.source_value(window, source_of(item), span):
+            Ok(value):
+                read = read.append(value)
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(read)
+
+
+-- `slots` with `source`'s owner discharged when the step moves its value out,
+-- and the projections rooted at it cleared, so that no slot keeps a
+-- reference native code would not.
+private pure func discharged(slots: List[Slot], window: Window, source: Source) -> List[Slot]:
+    match source:
+        MovingOwner(owner):
+            index = window.owner_slot(owner)
+            var kept = slots
+
+            match slots.get(index):
+                Some(RootValue(_)):
+                    for position in window.first..window.end:
+                        match kept.get(position):
+                            Some(ProjectedValue(_, root)):
+                                if root == owner:
+                                    kept = kept.set(position, EmptySlot)
+                            _:
+                                void
+                _:
+                    void
+
+            kept.set(index, EmptySlot)
+        SlotSource(_) | LendingOwner(_):
+            slots
+
+
+private pure func discharged_all[T](
+    slots: List[Slot],
+    window: Window,
+    items: List[T],
+    source_of: pure (T) -> Source
+) -> List[Slot]:
+    var kept = slots
+
+    for item in items:
+        kept = kept.discharged(window, source_of(item))
+
+    kept
+
+
+-- `slots` once `operation` has taken what it moves out of them: the owners
+-- of moved operands, and a parameter's argument. Its arms name the same
+-- operands, with the same sources, as `definition_read`'s, which reads them
+-- first; a change to one changes the other.
+private pure func discharged_operands(
+    slots: List[Slot],
+    window: Window,
+    operation: own.OwnedValueOperation
+) -> List[Slot]:
+    match operation:
+        own.CallDefinition(_, arguments):
+            slots.discharged_all(window, arguments, argument_source)
+        own.InvokeCallableDefinition(callee, arguments):
+            slots
+                .discharged(window, callee.argument_source())
+                .discharged_all(window, arguments, argument_source)
+        own.ConstructRecordDefinition(_, fields):
+            slots.discharged_all(window, fields, field_source)
+        own.ConstructDefinition(_, payloads) | own.ConstructListDefinition(payloads):
+            slots.discharged_all(window, payloads, payload_source)
+        own.CapturedCallableDefinition(_, environment):
+            slots.discharged(window, environment.payload_source())
+        own.ReadRecordFieldDefinition(_, argument) | own.ListSuffixDefinition(argument, _):
+            slots.discharged(window, argument.argument_source())
+        own.ParameterDefinition(index):
+            slots.set(window.first + index, EmptySlot)
+        own.VoidDefinition | own.IntegerDefinition(_, _) | own.FloatDefinition(_) | own.StringDefinition(_) | own.FreeCallableDefinition(_) | own.PayloadDefinition(_, _) | own.ListElementDefinition(_, _) | own.ReadConstantDefinition(_):
+            slots
+
+
+-- `slots` with `definition`'s value: an owned one held by its owner, a
+-- borrowed projection rooted at `root`, which marks that owner, and any
+-- other held by its own slot.
+private pure func defined(
+    slots: List[Slot],
+    window: Window,
+    definition: own.OwnedDefinition,
+    value: ConstantValue,
+    root: Option[own.OwnerId]
+) -> List[Slot]:
+    index = window.value_slot(definition.id)
+
+    match (definition.result, root):
+        (own.OwnedResult(owner), _):
+            slots
+                .with_slot(index, OwnedValue(owner))
+                .with_slot(window.owner_slot(owner), HeldValue(value))
+        (own.BorrowedResult(own.PayloadBorrow(_)), Some(owner)) | (own.BorrowedResult(own.OwnerBorrow(_)), Some(owner)):
+            marked = match slots.get(window.owner_slot(owner)):
+                Some(HeldValue(held)): slots.set(window.owner_slot(owner), RootValue(held))
+                _: slots
+
+            marked.with_slot(index, ProjectedValue(value, owner))
+        _:
+            slots.with_slot(index, HeldValue(value))
+
+
+-- `slots` with each parameter defined from the moved value in the same
+-- position: a managed one as owned by its new owner.
+private pure func with_parameters(
+    slots: List[Slot],
+    window: Window,
+    parameters: List[own.OwnedJoinParameter],
+    moved: List[ConstantValue]
+) -> List[Slot]:
+    var placed = slots
+    var position = 0
+
+    for parameter in parameters:
+        match moved.get(position):
+            Some(value):
+                placed = match parameter:
+                    own.UnmanagedJoinParameter(fact):
+                        placed.with_slot(window.value_slot(fact.id), HeldValue(value))
+                    own.ManagedJoinParameter(fact, owner):
+                        placed
+                            .with_slot(window.value_slot(fact.id), OwnedValue(owner))
+                            .with_slot(window.owner_slot(owner), HeldValue(value))
+            None:
+                void
+
+        position = position + 1
+
+    placed
+
+
+-- `slots` with each of `values` from `start` on.
+private pure func with_values(
+    slots: List[Slot],
+    start: Int,
+    values: List[ConstantValue]
+) -> List[Slot]:
+    var placed = slots
+    var position = start
+
+    for value in values:
+        placed = placed.with_slot(position, HeldValue(value))
+        position = position + 1
+
+    placed
+
+
+-- `slots` with each of `first` up to `end` emptied, so that a call that
+-- returns leaves no reference behind.
+private pure func cleared(slots: List[Slot], first: Int, end: Int) -> List[Slot]:
+    var emptied = slots
+
+    for index in first..end:
+        emptied = emptied.set(index, EmptySlot)
+
+    emptied
+
+
+private pure func boolean_value(
+    boolean: DesignatedBoolean[VariantInstanceId],
+    truth: Bool
+) -> ConstantValue:
+    if truth:
+        VariantConstant(boolean.true_variant, [])
+    else:
+        VariantConstant(boolean.false_variant, [])
+
+
+private pure func option_value(
+    option: DesignatedOption[VariantInstanceId],
+    found: Option[ConstantValue]
+) -> ConstantValue:
+    match found:
+        Some(value): VariantConstant(option.some, [value])
+        None: VariantConstant(option.none, [])
+
+
+-- The host operations that no library function exposes, by the same labels
+-- the library's builtins use, so that each delegates as the others do. A
+-- compiler module may declare a builtin body: checking verifies its label
+-- against PRIMITIVE_BUILTINS and its signature against the contract, so a
+-- renamed or changed primitive fails here loudly. The seed must host each
+-- label (CTFE_PLAN.md, "Changing a primitive").
+private pure func host_wrap_to_uint8(value: Int) -> UInt8:
+    builtin("int.wrap_to_uint8")
+
+
+private pure func host_byte_length(text: String) -> Int:
+    builtin("string.byte_length")
+
+
+private pure func host_byte_slice(text: String, start: Int, end: Int) -> Option[String]:
+    builtin("string.byte_slice")
+
+
+private pure func host_codepoint_length(text: String) -> Int:
+    builtin("string.codepoint_length")
+
+
+private pure func host_codepoint_slice(text: String, start: Int, end: Int) -> String:
+    builtin("string.codepoint_slice")
+
+
+private pure func host_codepoint_at(text: String, index: Int) -> Option[Int]:
+    builtin("string.codepoint_at")
+
+
+private pure func host_to_bytes(text: String) -> List[UInt8]:
+    builtin("string.to_bytes")
+
+
+private pure func host_to_text(data: List[UInt8]) -> Option[String]:
+    builtin("bytes.to_text")
+
+
+-- An operation's Option result in the program's Option layout.
+private pure func optional[T](
+    found: Option[T],
+    option: DesignatedOption[VariantInstanceId],
+    wrap: pure (T) -> ConstantValue
+) -> Applied:
+    AppliedValue(option.option_value(found.map(wrap)))
+
+
+private pure func int_value(value: Int) -> ConstantValue:
+    Int64Constant(value)
+
+
+private pure func float_value(value: Float) -> ConstantValue:
+    FloatConstant(value)
+
+
+private pure func byte_value(value: UInt8) -> ConstantValue:
+    UInt8Constant(value)
+
+
+private pure func string_value(text: String) -> ConstantValue:
+    StringConstant(text)
+
+
+-- What an operation produced: its value, or why it stopped.
+private union Applied:
+    AppliedValue(ConstantValue)
+    AppliedProblem(EvaluationProblem)
+    AppliedFault(Diagnostic)
+
+
+private pure func mismatched(span: Span) -> Applied:
+    AppliedFault(evaluation_error(span, "an operation's operands do not match its contract"))
+
+
+-- The arithmetic the integer and Float operations share, so that each
+-- operation's arm names its own.
+private fixed union Arithmetic:
+    Add
+    Subtract
+    Multiply
+    Divide
+    Remainder
+
+
+private fixed union Comparison:
+    Equal
+    Less
+
+
+-- One generic body serves Int, UInt8 and Float: specialization gives each
+-- its own operators, which are the host's operations of the same labels.
+private pure func arithmetic[T: Addable + Subtractable + Multipliable + Divisible + Modulable](
+    left: T,
+    right: T,
+    kind: Arithmetic
+) -> T:
+    match kind:
+        Add: left + right
+        Subtract: left - right
+        Multiply: left * right
+        Divide: left / right
+        Remainder: left % right
+
+
+private pure func compared[T: Equatable + Orderable](
+    left: T,
+    right: T,
+    comparison: Comparison
+) -> Bool:
+    match comparison:
+        Equal: left == right
+        Less: left < right
+
+
+-- `value`, when the operation's format is the format its operands have.
+private pure func in_format(
+    value: ConstantValue,
+    format: IntegerFormat,
+    operands_format: IntegerFormat,
+    span: Span
+) -> Applied:
+    if format == operands_format:
+        AppliedValue(value)
+    else:
+        mismatched(span)
+
+
+private pure func integer_arithmetic(
+    operands: List[ConstantValue],
+    format: IntegerFormat,
+    kind: Arithmetic,
+    span: Span
+) -> Applied:
+    match operands:
+        [Int64Constant(left), Int64Constant(right)]:
+            Int64Constant(left.arithmetic(right, kind)).in_format(format, Int64Format, span)
+        [UInt8Constant(left), UInt8Constant(right)]:
+            UInt8Constant(left.arithmetic(right, kind)).in_format(format, UInt8Format, span)
+        _:
+            mismatched(span)
+
+
+private pure func integer_comparison(
+    operands: List[ConstantValue],
+    format: IntegerFormat,
+    comparison: Comparison,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    span: Span
+) -> Applied:
+    match operands:
+        [Int64Constant(left), Int64Constant(right)]:
+            boolean
+                .boolean_value(left.compared(right, comparison))
+                .in_format(format, Int64Format, span)
+        [UInt8Constant(left), UInt8Constant(right)]:
+            boolean
+                .boolean_value(left.compared(right, comparison))
+                .in_format(format, UInt8Format, span)
+        _:
+            mismatched(span)
+
+
+private pure func float_arithmetic(
+    operands: List[ConstantValue],
+    kind: Arithmetic,
+    span: Span
+) -> Applied:
+    match operands:
+        [FloatConstant(left), FloatConstant(right)]:
+            AppliedValue(FloatConstant(left.arithmetic(right, kind)))
+        _:
+            mismatched(span)
+
+
+private pure func float_comparison(
+    operands: List[ConstantValue],
+    comparison: Comparison,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    span: Span
+) -> Applied:
+    match operands:
+        [FloatConstant(left), FloatConstant(right)]:
+            AppliedValue(boolean.boolean_value(left.compared(right, comparison)))
+        _:
+            mismatched(span)
+
+
+-- An integer in `target`'s format: wrapped into UInt8, widened into Int, and
+-- unchanged into its own.
+private pure func converted(
+    operands: List[ConstantValue],
+    source: IntegerFormat,
+    target: IntegerFormat,
+    span: Span
+) -> Applied:
+    match operands:
+        [Int64Constant(value)]:
+            match target:
+                UInt8Format:
+                    UInt8Constant(host_wrap_to_uint8(value)).in_format(source, Int64Format, span)
+                Int64Format:
+                    Int64Constant(value).in_format(source, Int64Format, span)
+        [UInt8Constant(value)]:
+            match target:
+                Int64Format: Int64Constant(value.to_int()).in_format(source, UInt8Format, span)
+                UInt8Format: UInt8Constant(value).in_format(source, UInt8Format, span)
+        _:
+            mismatched(span)
+
+
+private pure func string_length(
+    operands: List[ConstantValue],
+    measure: pure (String) -> Int,
+    span: Span
+) -> Applied:
+    match operands:
+        [StringConstant(text)]: AppliedValue(Int64Constant(measure(text)))
+        _: mismatched(span)
+
+
+private pure func string_slice(
+    operands: List[ConstantValue],
+    option: DesignatedOption[VariantInstanceId],
+    cut: pure (String, Int, Int) -> Option[String],
+    span: Span
+) -> Applied:
+    match operands:
+        [StringConstant(text), Int64Constant(start), Int64Constant(end)]:
+            cut(text, start, end).optional(option, string_value)
+        _:
+            mismatched(span)
+
+
+-- One runtime operation, delegated: each arm calls the host operation of the
+-- same label (CTFE_PLAN.md, "Primitives: delegated"). An operation that grows
+-- a value checks the result's length against `limit` before the host builds
+-- it, so that a huge `repeat` reports the limit instead of asking for the
+-- memory. `operands` is the operation's last use, and no operand is captured,
+-- so a List it updates reaches the host uniquely owned when the IR moved it.
+private pure func apply_operation(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
+    operands: List[ConstantValue],
+    limit: Int,
+    span: Span
+) -> Applied:
+    match operation:
+        builtins.IntegerAdd(format):
+            operands.integer_arithmetic(format, Add, span)
+        builtins.IntegerSubtract(format):
+            operands.integer_arithmetic(format, Subtract, span)
+        builtins.IntegerMultiply(format):
+            operands.integer_arithmetic(format, Multiply, span)
+        builtins.IntegerDivide(format):
+            operands.integer_arithmetic(format, Divide, span)
+        builtins.IntegerRemainder(format):
+            operands.integer_arithmetic(format, Remainder, span)
+        builtins.IntegerEquals(format, boolean):
+            operands.integer_comparison(format, Equal, boolean, span)
+        builtins.IntegerLessThan(format, boolean):
+            operands.integer_comparison(format, Less, boolean, span)
+        builtins.IntegerToString(_):
+            match operands:
+                [Int64Constant(value)]: AppliedValue(StringConstant(value.to_string()))
+                [UInt8Constant(value)]: AppliedValue(StringConstant(value.to_string()))
+                _: mismatched(span)
+        builtins.IntegerConvert(source, target):
+            operands.converted(source, target, span)
+        builtins.FloatAdd:
+            operands.float_arithmetic(Add, span)
+        builtins.FloatSubtract:
+            operands.float_arithmetic(Subtract, span)
+        builtins.FloatMultiply:
+            operands.float_arithmetic(Multiply, span)
+        builtins.FloatDivide:
+            operands.float_arithmetic(Divide, span)
+        builtins.FloatRemainder:
+            operands.float_arithmetic(Remainder, span)
+        builtins.FloatEquals(boolean):
+            operands.float_comparison(Equal, boolean, span)
+        builtins.FloatLessThan(boolean):
+            operands.float_comparison(Less, boolean, span)
+        builtins.FloatCopySign:
+            match operands:
+                [FloatConstant(value), FloatConstant(sign)]:
+                    AppliedValue(FloatConstant(copysign(value, sign)))
+                _:
+                    mismatched(span)
+        builtins.FloatToString:
+            match operands:
+                [FloatConstant(value)]: AppliedValue(StringConstant(value.to_string()))
+                _: mismatched(span)
+        -- The seed predates these, so the compiler cannot call them yet
+        -- (CTFE_PLAN.md, "Changing a primitive", step 1).
+        builtins.IntegerBitwise(_) | builtins.FloatUnary(_) | builtins.FloatBinary(_) | builtins.FloatToInt | builtins.IntToFloat:
+            AppliedProblem(OperationNotHostedYet(operation, span))
+        builtins.StringLength:
+            operands.string_length(pure func(text) -> Int: text.length(), span)
+        builtins.StringByteLength:
+            operands.string_length(host_byte_length, span)
+        builtins.StringCodepointLength:
+            operands.string_length(host_codepoint_length, span)
+        builtins.StringConcat:
+            match operands:
+                [StringConstant(left), StringConstant(right)]:
+                    if host_byte_length(left) + host_byte_length(right) > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(StringConstant(left + right))
+                _:
+                    mismatched(span)
+        builtins.StringAppendInt:
+            match operands:
+                [StringConstant(text), Int64Constant(value)]:
+                    if host_byte_length(text) + host_byte_length(value.to_string()) > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(StringConstant(text.append_int(value)))
+                _:
+                    mismatched(span)
+        builtins.StringParseInt(option):
+            match operands:
+                [StringConstant(text)]:
+                    text
+                        .parse_int()
+                        .optional(option, int_value)
+                _:
+                    mismatched(span)
+        builtins.StringParseFloat(option):
+            match operands:
+                [StringConstant(text)]:
+                    text
+                        .parse_float()
+                        .optional(option, float_value)
+                _:
+                    mismatched(span)
+        builtins.StringByteAtUInt8(option):
+            match operands:
+                [StringConstant(text), Int64Constant(index)]:
+                    text
+                        .byte_at(index)
+                        .optional(option, byte_value)
+                _:
+                    mismatched(span)
+        builtins.StringFromCodepoint(option):
+            match operands:
+                [Int64Constant(value)]: from_codepoint(value).optional(option, string_value)
+                _: mismatched(span)
+        builtins.StringCodepointAt(option):
+            match operands:
+                [StringConstant(text), Int64Constant(index)]:
+                    host_codepoint_at(text, index).optional(option, int_value)
+                _:
+                    mismatched(span)
+        builtins.StringSlice(option):
+            operands.string_slice(
+                option,
+                pure func(text, start, end) -> Option[String]: text.slice(start, end),
+                span
+            )
+        builtins.StringByteSlice(option):
+            operands.string_slice(option, host_byte_slice, span)
+        builtins.StringCodepointSlice:
+            match operands:
+                [StringConstant(text), Int64Constant(start), Int64Constant(end)]:
+                    AppliedValue(StringConstant(host_codepoint_slice(text, start, end)))
+                _:
+                    mismatched(span)
+        builtins.StringEquals(boolean):
+            match operands:
+                [StringConstant(left), StringConstant(right)]:
+                    AppliedValue(boolean.boolean_value(left == right))
+                _:
+                    mismatched(span)
+        builtins.StringToBytes:
+            match operands:
+                [StringConstant(text)]:
+                    AppliedValue(ListConstant(host_to_bytes(text).map(byte_value)))
+                _:
+                    mismatched(span)
+        builtins.BytesToText(option):
+            match operands:
+                [ListConstant(elements)]:
+                    var data: List[UInt8] = []
+
+                    for element in elements:
+                        match element:
+                            UInt8Constant(byte): data = data.append(byte)
+                            _: break
+
+                    if data.length() == elements.length():
+                        host_to_text(data).optional(option, string_value)
+                    else:
+                        mismatched(span)
+                _:
+                    mismatched(span)
+        builtins.ListRepeat(_):
+            match operands:
+                [element, Int64Constant(count)]:
+                    if count > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(ListConstant(repeat(element, count)))
+                _:
+                    mismatched(span)
+        builtins.ListLength(_):
+            match operands:
+                [ListConstant(elements)]: AppliedValue(Int64Constant(elements.length()))
+                _: mismatched(span)
+        builtins.ListGet(_, option):
+            match operands:
+                [ListConstant(elements), Int64Constant(index)]:
+                    AppliedValue(option.option_value(elements.get(index)))
+                _:
+                    mismatched(span)
+        builtins.ListAppend(_):
+            match operands:
+                [ListConstant(elements), element]:
+                    if elements.length() + 1 > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(ListConstant(elements.append(element)))
+                _:
+                    mismatched(span)
+        builtins.ListSet(_):
+            match operands:
+                [ListConstant(elements), Int64Constant(index), element]:
+                    AppliedValue(ListConstant(elements.set(index, element)))
+                _:
+                    mismatched(span)
+        builtins.ListConcat(_):
+            match operands:
+                [ListConstant(left), ListConstant(right)]:
+                    if left.length() + right.length() > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(ListConstant(left.concat(right)))
+                _:
+                    mismatched(span)
+        -- Checking proved every initializer pure, so reaching one is a compiler fault.
+        builtins.StringPrint | builtins.StringPrintError | builtins.SystemCall(_, _):
+            AppliedFault(evaluation_error(span, "an impure operation in a constant"))
+        -- Specialization replaces these with JoinTasks and MapElements calls.
+        builtins.ConcurrencyJoin(_) | builtins.ConcurrencyParallelMap(_):
+            AppliedFault(evaluation_error(span, "a concurrency native reached evaluation"))
+
+
+-- How a callable value is called: a closure lends its environment first.
+private pure func callable_callee(value: ConstantValue, span: Span) -> Result[Callee, Diagnostic]:
+    match value:
+        FunctionConstant(function):
+            Ok({ function = function, leading = [] })
+        ClosureConstant(function, fields):
+            Ok({ function = function, leading = [RecordConstant(fields)] })
+        _:
+            Err(evaluation_error(span, "a call of a value that is not a function"))
+
+
+-- What a projection reads of its parent: a record's field, a variant's
+-- payload field or a List's element, by position.
+private union Projection:
+    FieldOf(Int)
+    PayloadOf(Int)
+    ElementOf(Int)
+
+
+private pure func projected(
+    parent: ConstantValue,
+    projection: Projection,
+    span: Span
+) -> Result[ConstantValue, Diagnostic]:
+    part: Option[ConstantValue] = match projection:
+        FieldOf(position):
+            match parent:
+                RecordConstant(fields): fields.get(position)
+                _: None
+        PayloadOf(position):
+            match parent:
+                VariantConstant(_, payload): payload.get(position)
+                _: None
+        ElementOf(position):
+            match parent:
+                ListConstant(elements): elements.get(position)
+                _: None
+
+    part.or_evaluation_error(span, "a projection of a value with no such part")
+
+
+-- `parent`'s part, read as a projection rooted where the parent is: at the
+-- owner that lends it, or where the parent's own slot is rooted. A moved
+-- parent roots nothing, as its owner is discharged as the part is read.
+private pure func read_projection(
+    slots: List[Slot],
+    window: Window,
+    definition: own.OwnedDefinition,
+    parent: Source,
+    projection: Projection
+) -> Result[Production, Diagnostic]:
+    whole ?= slots.source_value(window, parent, definition.span)
+    part ?= whole.projected(projection, definition.span)
+
+    root: Option[own.OwnerId] = match parent:
+        LendingOwner(owner):
+            Some(owner)
+        MovingOwner(_):
+            None
+        SlotSource(id):
+            match slots.get(window.value_slot(id)):
+                Some(OwnedValue(owner)) | Some(ProjectedValue(_, owner)): Some(owner)
+                _: None
+
+    Ok(Defining(definition, part, root))
+
+
+-- A call of `target` with the arguments read: a function call, a runtime
+-- operation, a join's left task, or a map's first element.
+private pure func read_call(
+    definition: own.OwnedDefinition,
+    target: specialize.CallTarget,
+    read: List[ConstantValue],
+    program: own.OwnershipProgram
+) -> Result[Production, Diagnostic]:
+    match target:
+        specialize.UserFunction(callee):
+            Ok(
+                Calling(
+                    { function = callee, leading = [] },
+                    read,
+                    CallResult(definition),
+                    definition.span
+                )
+            )
+        specialize.RuntimeFunction(operation):
+            Ok(Applying(definition, operation, read))
+        -- A join runs its left task, then its right: both are pure, so the
+        -- pair is the one native code computes. Each task takes the next
+        -- environments in the arguments, as many as its instance's parameters.
+        specialize.JoinTasks(tasks):
+            match program.functions.get(tasks.left.function_number()):
+                Some(left):
+                    count = left.parameters.length()
+                    right: Callee = { function = tasks.right, leading = read.drop(count) }
+                    first: Callee = { function = tasks.left, leading = read.take(count) }
+                    Ok(Calling(first, [], LeftTaskResult(definition, right), definition.span))
+                None:
+                    Err(evaluation_error(definition.span, "a join's task has no instance"))
+        -- A map calls its callback on each element in order.
+        specialize.MapElements(callback):
+            definition.read_map(callback, read)
+
+
+private pure func read_map(
+    definition: own.OwnedDefinition,
+    callback: specialize.MapCallback,
+    read: List[ConstantValue]
+) -> Result[Production, Diagnostic]:
+    span = definition.span
+
+    callee: Callee ?= match callback:
+        specialize.DirectCallback(function):
+            Ok({ function = function, leading = read.drop(1) })
+        specialize.ClosureCallback(_):
+            match read.get(1):
+                Some(closure): closure.callable_callee(span)
+                None: Err(evaluation_error(span, "a map with no callback"))
+
+    match read.get(0):
+        Some(ListConstant(elements)):
+            match elements.get(0):
+                Some(first):
+                    Ok(
+                        Calling(
+                            callee,
+                            [first],
+                            MappedElement(definition, callee, elements, []),
+                            span
+                        )
+                    )
+                None:
+                    Ok(Defining(definition, ListConstant([]), None))
+        _:
+            Err(evaluation_error(span, "a map of a value that is not a List"))
+
+
+private pure func read_invocation(
+    slots: List[Slot],
+    window: Window,
+    definition: own.OwnedDefinition,
+    callee: own.OwnedArgument,
+    written: List[own.OwnedArgument]
+) -> Result[Production, Diagnostic]:
+    callable ?= slots.source_value(window, callee.argument_source(), definition.span)
+    called ?= callable.callable_callee(definition.span)
+    read ?= slots.read_all(window, written, argument_source, definition.span)
+    Ok(Calling(called, read, CallResult(definition), definition.span))
+
+
+-- What `definition` reads. Its operands stay in their slots until the machine
+-- discharges them, by the same operands as `discharged_operands` names.
+private pure func definition_read(
+    definition: own.OwnedDefinition,
+    slots: List[Slot],
+    window: Window,
+    evaluation: Evaluation
+) -> Result[Production, Diagnostic]:
+    span = definition.span
+
+    match definition.operation:
+        own.CallDefinition(target, written):
+            match slots.read_all(window, written, argument_source, span):
+                Ok(read): definition.read_call(target, read, evaluation.program)
+                Err(error): Err(error)
+        own.InvokeCallableDefinition(callee, written):
+            slots.read_invocation(window, definition, callee, written)
+        own.ConstructRecordDefinition(_, fields):
+            ordered = fields.sort_by(pure func(field) -> Int: field.field.field_number())
+
+            match slots.read_all(window, ordered, field_source, span):
+                Ok(read): Ok(Defining(definition, RecordConstant(read), None))
+                Err(error): Err(error)
+        own.ConstructDefinition(variant, payloads):
+            match slots.read_all(window, payloads, payload_source, span):
+                Ok(read): Ok(Defining(definition, VariantConstant(variant, read), None))
+                Err(error): Err(error)
+        own.ConstructListDefinition(payloads):
+            if payloads.length() > evaluation.limits.elements:
+                Ok(Stopping(ValueTooLarge(span)))
+            else:
+                match slots.read_all(window, payloads, payload_source, span):
+                    Ok(read): Ok(Defining(definition, ListConstant(read), None))
+                    Err(error): Err(error)
+        own.CapturedCallableDefinition(function, environment):
+            match slots.source_value(window, environment.payload_source(), span):
+                Ok(RecordConstant(fields)):
+                    Ok(Defining(definition, ClosureConstant(function, fields), None))
+                Ok(_):
+                    Err(evaluation_error(span, "a closure's environment is not a record"))
+                Err(error):
+                    Err(error)
+        own.FreeCallableDefinition(function):
+            Ok(Defining(definition, FunctionConstant(function), None))
+        own.ParameterDefinition(index):
+            match slots.get(window.first + index):
+                Some(HeldValue(value)): Ok(Defining(definition, value, None))
+                _: Err(evaluation_error(span, "a parameter with no argument"))
+        own.VoidDefinition:
+            Ok(Defining(definition, VoidConstant, None))
+        own.IntegerDefinition(Int64Format, value):
+            Ok(Defining(definition, Int64Constant(value), None))
+        own.IntegerDefinition(UInt8Format, value):
+            match value.to_uint8():
+                Some(byte): Ok(Defining(definition, UInt8Constant(byte), None))
+                None: Err(evaluation_error(span, "a UInt8 literal that does not fit"))
+        own.FloatDefinition(value):
+            Ok(Defining(definition, FloatConstant(value), None))
+        own.StringDefinition(text):
+            Ok(Defining(definition, StringConstant(text), None))
+        own.ReadConstantDefinition(id):
+            match evaluation.computed.get(id.constant_instance_number()):
+                Some(Some(value)): Ok(Defining(definition, value, None))
+                _: Err(evaluation_error(span, "a constant read before its value is computed"))
+        own.ReadRecordFieldDefinition(field, argument):
+            slots.read_projection(
+                window,
+                definition,
+                argument.argument_source(),
+                FieldOf(field.field_number())
+            )
+        own.PayloadDefinition(field, source):
+            slots.read_projection(
+                window,
+                definition,
+                SlotSource(source),
+                PayloadOf(field.variant_field_number())
+            )
+        own.ListElementDefinition(index, source):
+            slots.read_projection(window, definition, SlotSource(source), ElementOf(index))
+        own.ListSuffixDefinition(argument, skipped):
+            match slots.source_value(window, argument.argument_source(), span):
+                Ok(ListConstant(elements)):
+                    Ok(Defining(definition, ListConstant(elements.drop(skipped)), None))
+                Ok(_):
+                    Err(evaluation_error(span, "a suffix of a value that is not a List"))
+                Err(error):
+                    Err(error)
+
+
+-- What a suspended call does with its callee's result: define its value, or
+-- call the next task or element of a join or a map.
+private pure func resumed(awaiting: Awaiting, result: ConstantValue) -> Production:
+    match awaiting:
+        CallResult(definition):
+            Defining(definition, result, None)
+        LeftTaskResult(definition, right):
+            Calling(right, [], RightTaskResult(definition, result), definition.span)
+        RightTaskResult(definition, left):
+            Defining(definition, RecordConstant([left, result]), None)
+        MappedElement(definition, callee, elements, results):
+            mapped = results.append(result)
+
+            match elements.get(mapped.length()):
+                Some(element):
+                    next: Awaiting = MappedElement(definition, callee, elements, mapped)
+                    Calling(callee, [element], next, definition.span)
+                None:
+                    Defining(definition, ListConstant(mapped), None)
+
+
+-- The value a pattern's place reads in the scrutinee.
+private pure func place_value(
+    scrutinee: ConstantValue,
+    place: ConcretePatternPlace,
+    span: Span
+) -> Result[ConstantValue, Diagnostic]:
+    match place.route:
+        specialize.MatchRoot:
+            Ok(scrutinee)
+        specialize.UnionField(parent, field):
+            scrutinee.place_part(parent, PayloadOf(field.variant_field_number()), span)
+        specialize.RecordField(parent, field):
+            scrutinee.place_part(parent, FieldOf(field.field_number()), span)
+        specialize.ListElement(parent, index):
+            scrutinee.place_part(parent, ElementOf(index), span)
+
+
+private pure func place_part(
+    scrutinee: ConstantValue,
+    parent: ConcretePatternPlace,
+    projection: Projection,
+    span: Span
+) -> Result[ConstantValue, Diagnostic]:
+    whole ?= scrutinee.place_value(parent, span)
+    whole.projected(projection, span)
+
+
+private pure func literal_holds(
+    value: ConstantValue,
+    literal: LiteralPattern,
+    span: Span
+) -> Result[Bool, Diagnostic]:
+    match value:
+        StringConstant(text):
+            match literal:
+                ExactBytes(bytes): Ok(text == bytes)
+                ExactInt(_): Err(evaluation_error(span, "an integer test of a String"))
+        Int64Constant(number):
+            match literal:
+                ExactInt(expected): Ok(number == expected)
+                ExactBytes(_): Err(evaluation_error(span, "a String test of an integer"))
+        UInt8Constant(number):
+            match literal:
+                ExactInt(expected): Ok(number.to_int() == expected)
+                ExactBytes(_): Err(evaluation_error(span, "a String test of an integer"))
+        _:
+            Err(evaluation_error(span, "a literal test of a value of another kind"))
+
+
+-- Whether a decision node's test holds for the scrutinee.
+private pure func test_holds(
+    scrutinee: ConstantValue,
+    node: own.OwnedDecisionNode,
+    span: Span
+) -> Result[Bool, Diagnostic]:
+    match node:
+        own.TestVariant(place, variant, _, _):
+            match scrutinee.place_value(place, span):
+                Ok(VariantConstant(found, _)):
+                    Ok(found == variant)
+                Ok(_):
+                    Err(evaluation_error(span, "a variant test of a value that is not a variant"))
+                Err(error):
+                    Err(error)
+        own.TestListLength(place, test, _, _):
+            match scrutinee.place_value(place, span):
+                Ok(ListConstant(elements)):
+                    match test:
+                        ExactLength(count): Ok(elements.length() == count)
+                        MinimumLength(count): Ok(elements.length() >= count)
+                Ok(_):
+                    Err(evaluation_error(span, "a length test of a value that is not a List"))
+                Err(error):
+                    Err(error)
+        own.TestLiteral(place, literal, _, _):
+            match scrutinee.place_value(place, span):
+                Ok(value): value.literal_holds(literal, span)
+                Err(error): Err(error)
+        own.EnterArm(_):
+            Ok(True)
+
+
+-- The edge a selection enters for its scrutinee. Verification proved the
+-- graph acyclic, so the walk visits each node at most once.
+private pure func selected_edge(
+    slots: List[Slot],
+    window: Window,
+    selection: own.OwnedSelection,
+    span: Span
+) -> Result[own.OwnedSelectionEdge, Diagnostic]:
+    scrutinee ?= slots.source_value(window, selection.scrutinee.argument_source(), span)
+    var node = selection.entry
+    var entered: Option[own.OwnedSelectionEdge] = None
+    var failure: Option[Diagnostic] = None
+
+    for _ in 0..selection.nodes.length():
+        match selection.nodes.get(node.decision_node_number()):
+            Some(own.EnterArm(edge)):
+                entered = Some(edge)
+                break
+            Some(test):
+                match scrutinee.test_holds(test, span):
+                    Ok(holds):
+                        node = match test:
+                            own.TestVariant(_, _, yes, no) | own.TestListLength(_, _, yes, no) | own.TestLiteral(_, _, yes, no):
+                                if holds:
+                                    yes
+                                else:
+                                    no
+                            own.EnterArm(_):
+                                node
+                    Err(error):
+                        failure = Some(error)
+                        break
+            None:
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: entered.or_evaluation_error(span, "a selection enters no arm")
+
+
+-- The blocks a selection runs: the arm it enters below, and above it the
+-- edge's projections, whose ending moves the arm's inputs.
+private pure func entered_blocks(
+    controls: List[Control],
+    top: Int,
+    edge: own.OwnedSelectionEdge,
+    inputs: List[own.OwnedJoinParameter],
+    arm: Control
+) -> List[Control]:
+    controls
+        .push_at(top, arm)
+        .push_at(top + 1, RunBlock(edge.operations, 0, EnterArm(edge.transfers, inputs)))
+
+
+-- How a call of `function` starts: its body's block, and the slots its window
+-- needs, a value and an owner slot for each number its extent covers.
+private record CallEntry {
+    block: Control,
+    slots: Int
+}
+
+
+private pure func call_entry(
+    evaluation: Evaluation,
+    function: FunctionInstanceId
+) -> Result[CallEntry, Diagnostic]:
+    match evaluation.program.functions.get(function.function_number()):
+        Some(body):
+            match evaluation.extents.get(function.function_number()):
+                Some(extent):
+                    block: Control = RunBlock(body.operations, 0, ReturnFunction(body.result))
+                    Ok({ block = block, slots = 2 * extent.next_value.max(extent.next_owner) })
+                None:
+                    Err(evaluation_error(compiler_span(), "a function with no verified extent"))
+        None:
+            Err(evaluation_error(compiler_span(), "a call of a missing instance"))
+
+
+private pure func loop_block(block: own.OwnedLoopBlock) -> Control:
+    RunBlock(block.operations, 0, FinishLoopBlock(block.tail))
+
+
+-- What the innermost of the `top` blocks running does next.
+private pure func next_step(
+    controls: List[Control],
+    top: Int,
+    call: Span
+) -> Result[Step, Diagnostic]:
+    match controls.get(top - 1):
+        Some(RunBlock(operations, next, ending)):
+            match operations.get(next):
+                Some(operation): Ok(Operate(operation, RunBlock(operations, next + 1, ending)))
+                None: Ok(Finish(ending))
+        Some(RunLoop(_, _, _)):
+            Err(evaluation_error(call, "a loop with no block running"))
+        None:
+            Err(evaluation_error(call, "a call with nothing to run"))
+
+
+-- The position of the innermost loop running below `top`.
+private pure func innermost_loop(controls: List[Control], top: Int) -> Option[Int]:
+    var found: Option[Int] = None
+    var position = top - 1
+
+    while (position >= 0).and(found.is_none()):
+        match controls.get(position):
+            Some(RunLoop(_, _, _)): found = Some(position)
+            _: void
+
+        position = position - 1
+
+    found
+
+
+-- Why the operations limit ran out: the innermost loop running, in this call
+-- or a caller, with its runs so far, or else the call the initializer made.
+private pure func too_long(
+    controls: List[Control],
+    top: Int,
+    callers: List[Option[Suspended]],
+    call: Span
+) -> EvaluationProblem:
+    looping: Option[EvaluationProblem] = match controls.innermost_loop(top):
+        Some(position):
+            match controls.get(position):
+                Some(RunLoop(loop, _, runs)):
+                    Some(LoopRanTooLong(loop.result.join_parameter().span, runs))
+                _:
+                    None
+        None:
+            None
+
+    outermost = match callers.get(1):
+        Some(Some(suspended)): suspended.call
+        _: call
+
+    looping.get_or(CallRanTooLong(outermost))
+
+
+-- Where calls nested past the limit: the innermost call of a function that is
+-- already running further out, where the recursion repeats, or else the call
+-- that would pass the limit.
+private pure func too_deep(
+    callers: List[Option[Suspended]],
+    depth: Int,
+    instance: FunctionInstanceId,
+    call: Span,
+    attempted: Span,
+    callee: FunctionInstanceId
+) -> EvaluationProblem:
+    var functions: List[FunctionInstanceId] = []
+    var calls: List[Span] = []
+
+    for suspended in callers.take(depth - 1):
+        match suspended:
+            Some(caller):
+                functions = functions.append(caller.instance)
+                calls = calls.append(caller.call)
+            None:
+                void
+
+    functions = functions.append(instance)
+    calls = calls.append(call)
+    var found: Option[EvaluationProblem] = None
+    var position = functions.length() - 1
+
+    while (position > 0).and(found.is_none()):
+        match (functions.get(position), functions.get(position - 1), calls.get(position)):
+            (Some(called), Some(calling), Some(span)):
+                if (
+                    functions
+                        .take(position)
+                        .contains(called)
+                ):
+                    found = Some(CallsTooDeep(span, calling, called))
+            _:
+                void
+
+        position = position - 1
+
+    found.get_or(CallsTooDeep(attempted, instance, callee))
+
+
+private pure func faulted(error: Diagnostic) -> Option[Result[ConstantValue, EvaluationFailure]]:
+    Some(Err(EvaluationFault(error)))
+
+
+-- A problem of constant `constant`, with the calls running, innermost first:
+-- `call`, then its callers'.
+private pure func stopped(
+    problem: EvaluationProblem,
+    constant: ConstantId,
+    call: Span,
+    callers: List[Option[Suspended]],
+    depth: Int
+) -> Option[Result[ConstantValue, EvaluationFailure]]:
+    var calls = [call]
+    var position = depth - 2
+
+    while position >= 0:
+        match callers.get(position):
+            Some(Some(suspended)): calls = calls.append(suspended.call)
+            _: void
+
+        position = position - 1
+
+    Some(Err(ConstantFailure(constant, problem, calls)))
+
+
+-- Constant `constant`'s value, computed by running its initializer. One loop
+-- runs every call, and its variables are the machine: the slots and blocks,
+-- the suspended calls, the running call's instance, span and window, and the
+-- counts. Each step updates a stack through the variable that alone holds it,
+-- so the update is in place. A fault reads before it updates, so it leaves
+-- the rest of its step with nothing to do, and the loop ends.
+private pure func run_initializer(
+    evaluation: Evaluation,
+    constant: ConstantId,
+    initializer: FunctionInstanceId
+) -> Result[ConstantValue, EvaluationFailure]:
+    limits = evaluation.limits
+    var slots: List[Slot] = []
+    var callers: List[Option[Suspended]] = []
+
+    var controls: List[Control] = []
+    var window: Window = { first = 0, arguments = 0, end = 0 }
+    var outcome: Option[Result[ConstantValue, EvaluationFailure]] = None
+
+    match evaluation.call_entry(initializer):
+        Ok(entry):
+            controls = [entry.block]
+            window = { window | end = entry.slots }
+        Err(error):
+            outcome = faulted(error)
+
+    var instance = initializer
+    var call = compiler_span()
+    var depth = 1
+    var top = 1
+    var steps = 0
+
+    while outcome.is_none():
+        if steps >= limits.operations:
+            outcome = controls
+                .too_long(top, callers, call)
+                .stopped(constant, call, callers, depth)
+
+            break
+
+        steps = steps + 1
+        -- What the step leaves to the machine: a definition or a returned
+        -- result, a loop tail, or values that move into parameters.
+        var production: Option[Production] = None
+        var tail: Option[own.OwnedLoopTail] = None
+        var leaving: List[own.ReturnTransfer] = []
+        var entering: List[own.OwnedJoinParameter] = []
+
+        match controls.next_step(top, call):
+            Err(error):
+                outcome = faulted(error)
+            Ok(Operate(operation, advanced)):
+                controls = controls.set(top - 1, advanced)
+
+                match operation:
+                    own.DefineValue(definition):
+                        match definition.definition_read(slots, window, evaluation):
+                            Ok(read):
+                                slots = slots.discharged_operands(window, definition.operation)
+                                production = Some(read)
+                            Err(error):
+                                outcome = faulted(error)
+                    own.ExecuteJoin(join):
+                        match slots.selected_edge(window, join.selection, call):
+                            Ok(edge):
+                                match join.arms.get(edge.arm.match_arm_number()):
+                                    Some(arm):
+                                        exit: BlockEnding = LeaveJoinArm(join, arm.exit)
+                                        arm_block: Control = RunBlock(arm.operations, 0, exit)
+
+                                        controls = controls.entered_blocks(
+                                            top,
+                                            edge,
+                                            arm.inputs,
+                                            arm_block
+                                        )
+
+                                        top = top + 2
+                                    None:
+                                        outcome = faulted(
+                                            evaluation_error(call, "an edge to a missing arm")
+                                        )
+                            Err(error):
+                                outcome = faulted(error)
+                    own.ExecuteLoop(loop):
+                        acquisitions = loop.entry_acquisitions
+
+                        match slots.read_all(window, acquisitions, acquisition_source, call):
+                            Ok(acquired):
+                                -- Acquisitions precede the headers, which may move their values.
+                                var position = 0
+
+                                for acquisition in acquisitions:
+                                    match acquired.get(position):
+                                        Some(value):
+                                            slots = slots.with_slot(
+                                                window.owner_slot(acquisition.owner),
+                                                HeldValue(value)
+                                            )
+                                        None:
+                                            void
+
+                                    position = position + 1
+
+                                parameters = loop.headers.map(
+                                    pure func(header) -> own.OwnedJoinParameter: header.parameter
+                                )
+
+                                leaving = loop.headers.map(
+                                    pure func(header) -> own.ReturnTransfer: header.initial
+                                )
+
+                                entering = parameters
+
+                                controls = controls
+                                    .push_at(top, RunLoop(loop, parameters, 0))
+                                    .push_at(top + 1, loop.body.loop_block())
+
+                                top = top + 2
+                            Err(error):
+                                outcome = faulted(error)
+                    own.AcquireOwner(owner, borrowed, span):
+                        match slots.source_value(window, borrowed.borrowed_source(), span):
+                            Ok(value):
+                                slots = slots.with_slot(window.owner_slot(owner), HeldValue(value))
+                            Err(error):
+                                outcome = faulted(error)
+                    own.DropOwner(owner, span):
+                        match slots.source_value(window, MovingOwner(owner), span):
+                            Ok(_): slots = slots.discharged(window, MovingOwner(owner))
+                            Err(error): outcome = faulted(error)
+            Ok(Finish(ending)):
+                top = top - 1
+
+                match ending:
+                    -- The call's window is cleared before its caller resumes,
+                    -- so the result is the only reference the call leaves.
+                    ReturnFunction(result):
+                        match slots.source_value(window, result.transfer_source(), call):
+                            Ok(value):
+                                slots = slots.cleared(window.first, window.end)
+
+                                match callers.get(depth - 2):
+                                    Some(Some(suspended)):
+                                        callers = callers.set(depth - 2, None)
+                                        instance = suspended.instance
+                                        call = suspended.call
+                                        window = suspended.window
+                                        depth = depth - 1
+                                        production = Some(suspended.awaiting.resumed(value))
+                                    _:
+                                        -- The initializer's own call returns the value.
+                                        outcome = if depth == 1:
+                                            Some(Ok(value))
+                                        else:
+                                            faulted(
+                                                evaluation_error(call, "a return with no caller")
+                                            )
+                            Err(error):
+                                outcome = faulted(error)
+                    EnterArm(transfers, inputs):
+                        leaving = transfers
+                        entering = inputs
+                    LeaveJoinArm(join, own.Yield(outputs)):
+                        leaving = [outputs.transfer].concat(outputs.carried)
+                        entering = [join.result].concat(join.carried)
+                    LeaveJoinArm(_, own.TransferLoop(_, exit)) | FinishLoopBlock(exit):
+                        tail = Some(exit)
+
+        -- A loop block's tail: a match selects the arm whose block runs next,
+        -- a break leaves the loop and a recur runs its body again.
+        match tail:
+            Some(own.MatchLoop(matched)):
+                match slots.selected_edge(window, matched.selection, call):
+                    Ok(edge):
+                        match matched.arms.get(edge.arm.match_arm_number()):
+                            Some(arm):
+                                controls = controls.entered_blocks(
+                                    top,
+                                    edge,
+                                    arm.inputs,
+                                    arm.body.loop_block()
+                                )
+
+                                top = top + 2
+                            None:
+                                outcome = faulted(
+                                    evaluation_error(call, "an edge to a missing arm")
+                                )
+                    Err(error):
+                        outcome = faulted(error)
+            Some(own.ExitLoop(exit)):
+                match controls.innermost_loop(top):
+                    Some(position):
+                        match controls.get(position):
+                            Some(RunLoop(loop, parameters, runs)):
+                                match exit:
+                                    own.Break(outputs):
+                                        top = position
+                                        leaving = [outputs.value].concat(outputs.carried)
+                                        entering = [loop.result].concat(loop.carried)
+                                    own.Recur(transfers, _):
+                                        controls = controls
+                                            .set(position, RunLoop(loop, parameters, runs + 1))
+                                            .push_at(position + 1, loop.body.loop_block())
+
+                                        top = position + 2
+                                        leaving = transfers
+                                        entering = parameters
+                            _:
+                                outcome = faulted(
+                                    evaluation_error(call, "a loop position with no loop")
+                                )
+                    None:
+                        outcome = faulted(
+                            evaluation_error(call, "a loop exit with no loop running")
+                        )
+            None:
+                void
+
+        -- Values that move into parameters are all read before any parameter
+        -- is defined, as a loop's headers may exchange them.
+        if leaving.length() != entering.length():
+            outcome = faulted(
+                evaluation_error(call, "a transfer's values do not match its parameters")
+            )
+        else if entering.length() > 0:
+            match slots.read_all(window, leaving, transfer_source, call):
+                Ok(moved):
+                    slots = slots
+                        .discharged_all(window, leaving, transfer_source)
+                        .with_parameters(window, entering, moved)
+                Err(error):
+                    outcome = faulted(error)
+
+        match production:
+            Some(Defining(definition, value, root)):
+                slots = slots.defined(window, definition, value, root)
+            Some(Applying(definition, operation, operands)):
+                match operation.apply_operation(operands, limits.elements, definition.span):
+                    AppliedValue(value):
+                        slots = slots.defined(window, definition, value, None)
+                    AppliedProblem(problem):
+                        outcome = problem.stopped(constant, call, callers, depth)
+                    AppliedFault(error):
+                        outcome = faulted(error)
+            Some(Calling(callee, written, awaiting, span)):
+                match evaluation.call_entry(callee.function):
+                    Ok(entry):
+                        if depth >= limits.depth:
+                            problem = callers.too_deep(depth, instance, call, span, callee.function)
+                            outcome = problem.stopped(constant, call, callers, depth)
+                        else:
+                            suspended: Suspended = {
+                                instance = instance,
+                                call = call,
+                                window = window,
+                                awaiting = awaiting
+                            }
+
+                            count = callee.leading.length() + written.length()
+                            callers = callers.push_at(depth - 1, Some(suspended))
+
+                            slots = slots
+                                .with_values(window.end, callee.leading)
+                                .with_values(window.end + callee.leading.length(), written)
+
+                            window = {
+                                first = window.end,
+                                arguments = count,
+                                end = window.end + count + entry.slots
+                            }
+
+                            instance = callee.function
+                            call = span
+                            depth = depth + 1
+                            controls = controls.push_at(top, entry.block)
+                            top = top + 1
+                    Err(error):
+                        outcome = faulted(error)
+            Some(Stopping(problem)):
+                outcome = problem.stopped(constant, call, callers, depth)
+            None:
+                void
+
+    match outcome:
+        Some(computed): computed
+        None: Err(EvaluationFault(evaluation_error(call, "an evaluation with no outcome")))
+
+
+-- How many List elements and String bytes `value` holds, counting each
+-- occurrence as the static data writes it, up to just past `limit`; or the
+-- closure it holds. An explicit stack walks it, so a long chain cannot
+-- overflow the host stack.
+private pure func published_problem(value: ConstantValue, limit: Int) -> Option[EvaluationProblem]:
+    var pending: List[ConstantValue] = [value]
+    var depth = 1
+    var held = 0
+    var problem: Option[EvaluationProblem] = None
+
+    while (depth > 0).and(problem.is_none()):
+        depth = depth - 1
+        current = pending.get(depth)
+        -- The slot is cleared so a popped value leaves the stack at once.
+        pending = pending.set(depth, VoidConstant)
+
+        children: List[ConstantValue] = match current:
+            Some(StringConstant(text)):
+                held = held + host_byte_length(text)
+                []
+            Some(ListConstant(elements)):
+                held = held + elements.length()
+                elements
+            Some(RecordConstant(fields)) | Some(VariantConstant(_, fields)):
+                fields
+            Some(ClosureConstant(function, _)):
+                problem = Some(HoldsCapturingClosure(function))
+                []
+            _:
+                []
+
+        if held > limit:
+            problem = Some(ConstantTooLarge)
+
+        for child in children:
+            pending = pending.push_at(depth, child)
+            depth = depth + 1
+
+    problem
+
+
+-- Every reached constant's value, computed once, in dependency order
+-- (CTFE_PLAN.md, K3), then published.
+pure func evaluate(
+    program: VerifiedProgram,
+    limits: EvaluationLimits
+) -> Result[ConstantTable, EvaluationFailure]:
+    contents = program.verified_contents()
+    no_value: Option[ConstantValue] = None
+    var computed: List[Option[ConstantValue]] = repeat(no_value, contents.constants.length())
+    var failure: Option[EvaluationFailure] = None
+
+    for id in contents.evaluation_order:
+        match contents.constants.get(id.constant_instance_number()):
+            Some(row):
+                evaluation: Evaluation = {
+                    program = contents,
+                    extents = program.function_extents(),
+                    computed = computed,
+                    limits = limits
+                }
+
+                match evaluation.run_initializer(row.constant, row.initializer):
+                    Ok(value):
+                        match value.published_problem(limits.elements):
+                            Some(problem):
+                                failure = Some(ConstantFailure(row.constant, problem, []))
+                            None:
+                                computed = computed.set(id.constant_instance_number(), Some(value))
+                    Err(error):
+                        failure = Some(error)
+            None:
+                failure = Some(
+                    EvaluationFault(
+                        evaluation_error(
+                            compiler_span(),
+                            "an evaluation order names a missing constant"
+                        )
+                    )
+                )
+
+        if failure.is_some():
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: computed.publish()
+
+
+-- The table, once every constant has its value. Only this builds one.
+private pure func publish(
+    computed: List[Option[ConstantValue]]
+) -> Result[ConstantTable, EvaluationFailure]:
+    var values: List[ConstantValue] = []
+
+    for value in computed:
+        match value:
+            Some(found): values = values.append(found)
+            None: break
+
+    if values.length() == computed.length():
+        Ok(ConstantTable.Underlying(values))
+    else:
+        Err(
+            EvaluationFault(
+                evaluation_error(compiler_span(), "a reached constant was never computed")
+            )
+        )
+
+
+-- `count`, which is not negative, with its digits in groups of three, as
+-- `9,000,000`: each group below the first is padded to three digits.
+private pure func grouped(count: Int) -> String:
+    if count < 1000:
+        count.to_string()
+    else:
+        group = (1000 + count % 1000)
+            .to_string()
+            .slice(1, 4)
+            .get_or("")
+
+        "${grouped(count / 1000)},${group}"
+
+
+private pure func rendered(span: Span, message: String, help: String) -> Diagnostic:
+    { span = span, note = None, message = message, help = help, kind = ProgramProblem }
+
+
+-- The label of an operation the seed does not host, from the one table of labels.
+private pure func unhosted_label(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef]
+) -> Option[String]:
+    parsed: Option[syntax.ParsedRuntimeOperation] = match operation:
+        builtins.IntegerBitwise(bitwise): Some(syntax.IntegerBitwiseBuiltin(bitwise))
+        builtins.FloatUnary(function): Some(syntax.FloatUnaryBuiltin(function))
+        builtins.FloatBinary(function): Some(syntax.FloatBinaryBuiltin(function))
+        builtins.FloatToInt: Some(syntax.FloatToIntBuiltin)
+        builtins.IntToFloat: Some(syntax.IntToFloatBuiltin)
+        _: None
+
+    match parsed:
+        Some(labelled):
+            PRIMITIVE_BUILTINS
+                .find(pure func(entry) -> Bool: entry.operation == labelled)
+                .map(pure func(entry) -> String: entry.label)
+        None:
+            None
+
+
+private pure func instance_origin(
+    specialized: SpecializedProgram,
+    id: FunctionInstanceId
+) -> Result[BodyOwner, Diagnostic]:
+    specialized
+        .specialized_contents().functions
+        .get(id.function_number())
+        .map(pure func(function) -> BodyOwner: function.origin)
+        .or_evaluation_error(compiler_span(), "a failure names a missing instance")
+
+
+private pure func instance_name(
+    specialized: SpecializedProgram,
+    names: CheckedNames,
+    id: FunctionInstanceId
+) -> Result[String, Diagnostic]:
+    origin ?= specialized.instance_origin(id)
+    names.body_description(origin)
+
+
+-- The diagnostic of a problem in constant `name`, with the limits it ran into.
+-- A user's constant is its message's subject; a library constant's message
+-- says "it", after the library's own lead.
+private pure func problem_diagnostic(
+    problem: EvaluationProblem,
+    name: String,
+    user: Bool,
+    whole: Span,
+    limits: EvaluationLimits,
+    names: CheckedNames,
+    specialized: SpecializedProgram
+) -> Result[Diagnostic, Diagnostic]:
+    computing = if user:
+        "computing `${name}`"
+    else:
+        "it"
+
+    subject = if user:
+        "`${name}`"
+    else:
+        "it"
+
+    operations = limits.operations.grouped()
+    too_long_help = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, build the table in `main` with `table = build_table()` and pass it where it is needed"
+    too_large = "${subject} holds more than ${limits.elements.grouped()} list elements and string bytes"
+    too_large_help = "a constant this large would also make the C very large; build it in a function at run time, or keep it in a file and read it in `main`"
+
+    match problem:
+        LoopRanTooLong(span, runs):
+            Ok(
+                rendered(
+                    span,
+                    "${computing} took too long: this loop ran ${runs.grouped()} times before the limit of ${operations} operations",
+                    too_long_help
+                )
+            )
+        CallRanTooLong(span):
+            Ok(
+                rendered(
+                    span,
+                    "${computing} took too long: this call ran past the limit of ${operations} operations",
+                    "a constant must finish while compiling, with the same limit on every machine. If the call recurses without end, check that it reaches a case that returns; if it is just large, compute the value in `main` and pass it where it is needed"
+                )
+            )
+        ValueTooLarge(span):
+            Ok(rendered(span, too_large, too_large_help))
+        ConstantTooLarge:
+            Ok(rendered(whole, too_large, too_large_help))
+        CallsTooDeep(span, caller, callee):
+            specialized.depth_diagnostic(
+                names,
+                span,
+                caller,
+                callee,
+                computing,
+                limits.depth.grouped()
+            )
+        HoldsCapturingClosure(function):
+            specialized.closure_diagnostic(names, function, subject, whole)
+        OperationNotHostedYet(operation, span):
+            match operation.unhosted_label():
+                Some(label):
+                    Ok(
+                        rendered(
+                            span,
+                            "`${label}` is not yet available while compiling a constant",
+                            "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed"
+                        )
+                    )
+                None:
+                    Err(evaluation_error(span, "an operation the seed hosts was reported unhosted"))
+
+
+-- Calls nested past the limit, naming the caller and the callee.
+private pure func depth_diagnostic(
+    specialized: SpecializedProgram,
+    names: CheckedNames,
+    span: Span,
+    caller: FunctionInstanceId,
+    callee: FunctionInstanceId,
+    computing: String,
+    depth: String
+) -> Result[Diagnostic, Diagnostic]:
+    calling ?= specialized.instance_name(names, caller)
+    called ?= specialized.instance_name(names, callee)
+
+    what = if caller == callee:
+        "${calling} calls itself here without stopping"
+    else:
+        "${calling} calls ${called} here without stopping"
+
+    Ok(
+        rendered(
+            span,
+            "${computing} nested more than ${depth} calls: ${what}",
+            "check that ${called} reaches a case that returns; every constant has the same limit of ${depth} nested calls"
+        )
+    )
+
+
+-- A closure the value holds, at its first capture's first use (K8).
+private pure func closure_diagnostic(
+    specialized: SpecializedProgram,
+    names: CheckedNames,
+    function: FunctionInstanceId,
+    subject: String,
+    whole: Span
+) -> Result[Diagnostic, Diagnostic]:
+    origin ?= specialized.instance_origin(function)
+
+    capture: Option[model.CheckedCapture] = match origin:
+        LambdaBody(lambda):
+            match names.lambdas.get(lambda.lambda_number()):
+                Some(row): row.capture
+                None: None
+        _:
+            None
+
+    captured ?= capture.or_evaluation_error(whole, "a closure with no capture")
+    spelling ?= names.checked_spelling({ id = captured.name, span = captured.value_type.span })
+
+    Ok(
+        rendered(
+            captured.value_type.span,
+            "${subject} would hold a function that captures `${spelling}`",
+            "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time"
+        )
+    )
+
+
+-- A failure as a diagnostic. A user constant's points at its own source: a
+-- place in library code moves to the innermost running call the user wrote.
+-- A library constant's renders as a fault in the standard library, naming the
+-- constant, because the user cannot fix it.
+pure func render_evaluation_failure(
+    failure: EvaluationFailure,
+    limits: EvaluationLimits,
+    names: CheckedNames,
+    specialized: SpecializedProgram
+) -> Diagnostic:
+    match failure:
+        EvaluationFault(fault):
+            fault
+        ConstantFailure(constant, problem, calls):
+            match problem.constant_diagnostic(constant, calls, limits, names, specialized):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
+
+
+private pure func constant_diagnostic(
+    problem: EvaluationProblem,
+    constant: ConstantId,
+    calls: List[Span],
+    limits: EvaluationLimits,
+    names: CheckedNames,
+    specialized: SpecializedProgram
+) -> Result[Diagnostic, Diagnostic]:
+    declaration ?= names.constant_declaration(constant)
+    name ?= names.checked_spelling(declaration.name)
+    user ?= names.user_constant(constant)
+    whole = declaration.value.span
+    diagnostic ?= problem.problem_diagnostic(name, user, whole, limits, names, specialized)
+
+    if user:
+        place = if names.in_user_source(diagnostic.span):
+            diagnostic.span
+        else:
+            calls
+                .find(pure func(call) -> Bool: names.in_user_source(call))
+                .get_or(diagnostic.span)
+
+        Ok({ diagnostic | span = place })
+    else:
+        Ok(
+            { diagnostic |
+                message = "the standard library's constant `${name}` cannot be computed: ${diagnostic.message}",
+                help = "this is a fault in the standard library, not in your program; report it with the program that reads `${name}`",
+                kind = CompilerFault
+            }
+        )

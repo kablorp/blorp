@@ -80,8 +80,13 @@ done.
     built from L1's own C, peak heap -0.20%). L2, static constants: each
     reached constant is static C data, and a read borrows it (the decoder
     witness makes 1 allocation, from 8,193).
-  - **Next:** L3, computed constants. The sizes half moves to its own plan
-    before T1 (T6).
+  - **In review:** L3, computed constants, on `claude/ctfe-l3`. An initializer
+    is any pure expression; `evaluate` runs its verified ownership IR in one
+    loop over shared slot stacks, within the limits Keith restated on
+    2026-11-28 (7,500,000 operations, 1,000,000 elements, depth 10,000).
+    It is landing, under the production ceiling Keith re-set to +2,850.
+  - **Next:** land L3. The sizes half moves to its own plan before T1 (T6);
+    a compiled form for million-element tables is a later plan.
 - **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).
   - **Status:** planned on 2026-11-23. Opaque types become unions with private
     variants (`union UserId: private Underlying(Int)`) in nine landings: enable
@@ -373,10 +378,6 @@ None of these is planned yet. Each wants its own short design or brief.
 - **Native tables repeat `process_helpers = False`** in 14 entries of
   `src/common/codegen/runtime/system.brp`. A default, or one grouped constructor,
   could remove them.
-- **Constants cannot call functions,** so a `Bytes` constant such as a file
-  signature must be written as a function. [`CTFE_PLAN.md`](CTFE_PLAN.md)'s L3
-  lifts the restriction.
-
 - **The e2e driver prints a ceiling failure mid-line,** interleaved with the
   next PASS line, so a gate log hides it; search the raw log for "exceed the
   ceiling".

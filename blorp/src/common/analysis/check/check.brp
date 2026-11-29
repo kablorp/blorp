@@ -6,24 +6,36 @@ analysis whose root declares the entry function) or a CheckFailure carrying
 the first error.
 ---
 import:
-    ../../syntax/names: NameTable
-    ../../syntax/source: ModuleId
-    ../../syntax/syntax: Entrypoint, Span, WrittenName, entry_function
-    ../assemble: ParsedBuiltinDeclaration, ParsedProgram
+    ../../syntax/names: NameTable, name_spelling
+    ../../syntax/source: ModuleId, ModuleKind(UserModule), module_number, source_module
+    ../../syntax/syntax:
+        Diagnostic,
+        Entrypoint,
+        ParsedConstant,
+        Span,
+        WrittenName,
+        compiler_span,
+        entry_function,
+        internal_error,
+        or_internal_error
+    ../assemble: ParsedBuiltinDeclaration, ParsedContents, ParsedProgram, parsed_contents
     ../ids:
+        ConstantId,
         FunctionId,
         FunctionRole,
         RecordId,
         UnionId,
         DeclarationInventory,
+        constant_number,
         function_number,
+        inventory_constants,
         inventory_functions,
         union_number
     ../namespace/builtins: CheckedFoundation, ParsedProgram methods
     ../namespace/namespace: Namespace, NamespaceProblem, ParsedProgram methods, resolved_names
     ./bodies: resolve_functions
     ./completion_facts: CompletionFacts
-    ./constants: constant_annotations, validate_constants
+    ./constants: constant_annotations, constant_headers
     ./declarations: validate_declarations, CheckedDeclarations
     ./errors:
         BuiltinError(BuiltinTypesRejected),
@@ -45,8 +57,18 @@ import:
         CheckedLambda,
         CheckedRecord,
         CheckedUnion,
+        CheckedCapture,
         CheckedVariant,
+        BodyOwner(
+            DeclaredBody,
+            InitializerBody,
+            LambdaBody,
+            DerivedEqualityBody,
+            DerivedTupleEquality
+        ),
+        BodyRoot(FunctionRoot, InitializerRoot),
         ScopedBindingId,
+        lambda_number,
         visible_variants
     ./name_uses:
         NameUse,
@@ -67,13 +89,146 @@ import:
     ./well_formed: validate_written_bounds
 
 
+-- What compilation reads after checking: the checked facts, and the parsed
+-- program they were checked from, shared, whose names and modules the later
+-- phases read by identity.
+private record CheckedContents {
+    functions: CheckedFunctions,
+    parsed: ParsedProgram
+}
+
+
 union CheckedProgram:
-    private Underlying(CheckedFunctions)
+    private Underlying(CheckedContents)
 
 
 pure func checked_functions(program: CheckedProgram) -> CheckedFunctions:
     match program:
-        CheckedProgram.Underlying(contents): contents
+        CheckedProgram.Underlying(contents): contents.functions
+
+
+-- What diagnostics after checking need to name declarations: the parsed
+-- program, and each lambda's root and first capture, by LambdaId. It is taken
+-- from the checked program so that it outlives the checked bodies.
+record CheckedNames {
+    parsed: ParsedProgram,
+    lambdas: List[LambdaNaming]
+}
+
+
+record LambdaNaming {
+    root: BodyRoot,
+    capture: Option[CheckedCapture]
+}
+
+
+pure func checked_names(program: CheckedProgram) -> CheckedNames:
+    match program:
+        CheckedProgram.Underlying(contents):
+            {
+                parsed = contents.parsed,
+                lambdas = contents.functions.lambdas.map(
+                    pure func(lambda) -> LambdaNaming: {
+                        root = lambda.root,
+                        capture = lambda.captures.get(0)
+                    }
+                )
+            }
+
+
+-- Constant `id`'s declaration, which checking accepted.
+pure func constant_declaration(
+    names: CheckedNames,
+    id: ConstantId
+) -> Result[ParsedConstant, Diagnostic]:
+    names.parsed
+        .parsed_contents().declarations
+        .inventory_constants()
+        .get(id.constant_number())
+        .map(pure func(row) -> ParsedConstant: row.declaration)
+        .or_internal_error(compiler_span(), "unknown constant declaration")
+
+
+-- Whether `span` is in a user module's source, which the user can edit.
+pure func in_user_source(names: CheckedNames, span: Span) -> Bool:
+    match span.source.source_module():
+        Some(module):
+            match (
+                names.parsed
+                    .parsed_contents().modules
+                    .get(module.module_number())
+            ):
+                Some(row): row.role == UserModule
+                None: False
+        None:
+            False
+
+
+-- Whether a user module declares constant `id`: every such constant is
+-- computed, read or not (CTFE_PLAN.md, K6).
+pure func user_constant(names: CheckedNames, id: ConstantId) -> Result[Bool, Diagnostic]:
+    declaration ?= names.constant_declaration(id)
+
+    names.parsed
+        .parsed_contents().modules
+        .get(declaration.module.module_number())
+        .map(pure func(module) -> Bool: module.role == UserModule)
+        .or_internal_error(declaration.name.span, "unknown constant module")
+
+
+-- A checked name's spelling, for a diagnostic.
+pure func checked_spelling(names: CheckedNames, name: WrittenName) -> Result[String, Diagnostic]:
+    names.parsed
+        .parsed_contents().names
+        .name_spelling(name.id)
+        .or_internal_error(name.span, "unknown name")
+
+
+-- How a diagnostic after checking names a body: a function or a constant by
+-- its name, a lambda by the declaration it is written in, and a derived
+-- equality as such.
+pure func body_description(names: CheckedNames, owner: BodyOwner) -> Result[String, Diagnostic]:
+    match owner:
+        DeclaredBody(id):
+            match (
+                names.parsed
+                    .parsed_contents().declarations
+                    .inventory_functions()
+                    .get(id.function_number())
+            ):
+                Some(row): names.quoted_spelling(row.declaration.function_name)
+                None: Err(internal_error(compiler_span(), "unknown function declaration"))
+        InitializerBody(id):
+            names
+                .constant_declaration(id)
+                .and_then(
+                    pure func(declaration) -> Result[String, Diagnostic]: names.quoted_spelling(
+                        declaration.name
+                    )
+                )
+        LambdaBody(id):
+            match names.lambdas.get(id.lambda_number()):
+                Some(lambda):
+                    root: BodyOwner = match lambda.root:
+                        FunctionRoot(function): DeclaredBody(function)
+                        InitializerRoot(constant): InitializerBody(constant)
+
+                    names
+                        .body_description(root)
+                        .map(pure func(described) -> String: "a lambda in ${described}")
+                None:
+                    Err(internal_error(compiler_span(), "unknown lambda"))
+        DerivedEqualityBody(_) | DerivedTupleEquality(_):
+            Ok("a derived equality")
+
+
+private pure func quoted_spelling(
+    names: CheckedNames,
+    name: WrittenName
+) -> Result[String, Diagnostic]:
+    names
+        .checked_spelling(name)
+        .map(pure func(spelling) -> String: "`${spelling}`")
 
 
 private record FailureContents {
@@ -191,15 +346,8 @@ private pure func analyze_program(
         )
         .map_err(pure func(error): failed(program, error, signatures.functions))
 
-    checked_constants ?= parsed
-        .validate_constants(
-            namespace,
-            annotations.types,
-            type_declarations.records,
-            type_declarations.unions,
-            signatures.functions,
-            availability
-        )
+    headers ?= parsed
+        .constant_headers(annotations.types)
         .map_err(pure func(error): failed(program, error, signatures.functions))
 
     -- Assembly wrote a test entry itself; no source spells its names. The flag and
@@ -217,7 +365,7 @@ private pure func analyze_program(
             parsed.declarations,
             namespace,
             receivers,
-            checked_constants.constants,
+            headers,
             availability,
             foundation.designated.result,
             foundation.designated.boolean,
@@ -231,7 +379,7 @@ private pure func analyze_program(
         .validate_recursive_instantiation(traits)
         .map_err(pure func(error): failed(program, error, signatures.functions))
 
-    final ?= checked_constants.constants
+    final ?= functions.constants
         .finalize_trait_instances(functions.functions, functions.lambdas, traits, unavailable)
         .map_err(pure func(error): failed(program, error, signatures.functions))
 
@@ -251,7 +399,7 @@ private pure func analyze_program(
             records = type_declarations.records,
             functions = functions.functions,
             lambdas = functions.lambdas,
-            constants = checked_constants.constants,
+            constants = functions.constants,
             entrypoint = signatures.entrypoint,
             uses = functions.uses
                 .concat(
@@ -262,8 +410,7 @@ private pure func analyze_program(
                 .concat(declared_types.uses)
                 .concat(annotations.uses)
                 .concat(trait_contracts.uses)
-                .concat(signatures.uses)
-                .concat(checked_constants.uses),
+                .concat(signatures.uses),
             declarations = parsed.declarations,
             builtin_types = parsed.builtin_types,
             namespace = namespace,
@@ -329,7 +476,8 @@ pure func declaration_span(analysis: Analysis, referent: Referent) -> Option[Spa
                 contents.declarations,
                 contents.builtin_types,
                 contents.functions,
-                contents.lambdas
+                contents.lambdas,
+                contents.constants
             )
 
 
@@ -364,7 +512,12 @@ pure func variant_names(analysis: Analysis, id: UnionId, module: ModuleId) -> Li
 pure func declarations(analysis: Analysis) -> List[Referent]:
     match analysis:
         Analysis.Underlying(contents):
-            declared_referents(contents.declarations, contents.functions, contents.lambdas)
+            declared_referents(
+                contents.declarations,
+                contents.functions,
+                contents.lambdas,
+                contents.constants
+            )
 
 
 -- What a declared function is: free, an implementation's method or a trait's
@@ -383,11 +536,13 @@ pure func function_role(analysis: Analysis, id: FunctionId) -> Option[FunctionRo
 -- equality's.
 pure func binding_definition(analysis: Analysis, id: ScopedBindingId) -> Option[BindingDefinition]:
     match analysis:
-        Analysis.Underlying(contents): id.scoped_binding(contents.functions, contents.lambdas)
+        Analysis.Underlying(contents):
+            id.scoped_binding(contents.functions, contents.lambdas, contents.constants)
 
 
 -- What compilation needs: an analysis whose root declares the entry function.
--- The seven checked facts move into the program, so no two values hold them.
+-- The seven checked facts move into the program, so no two values hold them,
+-- beside the parsed program they were checked from.
 pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
     analysis ?= program.analyze()
 
@@ -397,13 +552,16 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
                 Some(entrypoint):
                     Ok(
                         CheckedProgram.Underlying({
-                            traits = contents.traits,
-                            unions = contents.unions,
-                            records = contents.records,
-                            functions = contents.functions,
-                            lambdas = contents.lambdas,
-                            constants = contents.constants,
-                            entrypoint = entrypoint
+                            functions = {
+                                traits = contents.traits,
+                                unions = contents.unions,
+                                records = contents.records,
+                                functions = contents.functions,
+                                lambdas = contents.lambdas,
+                                constants = contents.constants,
+                                entrypoint = entrypoint
+                            },
+                            parsed = program
                         })
                     )
                 None:
