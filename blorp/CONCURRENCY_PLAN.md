@@ -518,7 +518,7 @@ that result at once, without starting anything.
 | `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. A FIFO's end is final: once a read has returned it, every later read returns it at once. |
 | `read_input` (`terminal`, `TERMINAL_INPUT_PLAN.md`) | Returns `NothingYet`. A cancel wins only in the wait, which consumes nothing, so pending bytes and the wake byte stay for the next reader. If a cancelled task's completed result is discarded, the job gives `Typed`'s bytes back and re-writes the wake byte for `Resumed`, so nothing drops either. |
 | `print`, `write`, `flush` | Not cancellable. The output still happens, under a line lock so lines never tear. A write to a full pipe can block without bound. |
-| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. A FIFO's end is final, as the console's is. |
+| File reads and writes | Regular files are bounded and not cancellable. A non-regular file, found by `fstat`, is unbounded, cancellable and waits for readiness like the console: a FIFO, `/dev/stdin` or a terminal. A FIFO's end is final, as the console's is. A cancelled read ends at the cut and never makes an error of its own (Keith, 2026-11-29): `read_text` returns the whole characters read so far, `next_lines` the lines so far, with the final line last as at an end of file when no LF had come, and otherwise the unfinished line last (a fold carries it, and its next call's cut returns it, since a cancel is sticky), `read_bytes` every byte read, and `read_chunk` the end. An incomplete UTF-8 character at the cut is dropped; a real end of file mid-character is still `InvalidUtf8`. |
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
 
 `first:` is how every timeout is written. So once `capture` is cancellable,
@@ -4201,7 +4201,8 @@ job stops the program.
   character; `read_text` cancelled with a partial character read; and
   `read_line_blocks` cancelled with a partial character at its tail, which
   `check_lines` then rejects. No case covers a cancel mid-character. 4h
-  holds the open question (below).
+  held the open question (below), and answered it: a cancelled read ends
+  at the cut ("Landing 4h results").
 - **The fs cases are in `fs_lines_test.c`,** whose recording wrappers now
   record the wait too, except `interrupted_wait`, in `fs_test.c`.
   `fifo_empty_writer` is its own case.
@@ -4428,10 +4429,11 @@ the recorded `pipe` it injects into). Production stays at +235.
   scoped body, and only `with_reader` closes it, after the body returns.
   Under the pool, the swap must stay inside the job's `run`, before its
   finish.
-- **Open: what a cancelled file read returns,** so that code after a
-  cancel never sees a false error. A cancel in the middle of a character
-  now gives `InvalidUtf8` in `next_lines` and `read_text` (Differences,
-  above). 4h decides.
+- **Answered in 4h: what a cancelled file read returns,** so that code
+  after a cancel never sees a false error. A cancel in the middle of a
+  character gave `InvalidUtf8` in `next_lines` and `read_text`
+  (Differences, above). It now ends at the cut, with an incomplete
+  character dropped (Keith, 2026-11-29; "Landing 4h results").
 
 **Not covered:**
 - **A named FIFO's second writer** is not read: the rule's cost. In the fs
@@ -4448,6 +4450,284 @@ the recorded `pipe` it injects into). Production stays at +235.
 - **4e-1's guard** cannot see a header included before the prelude; every
   program opens with the prelude, and the fixtures now define the macro
   first.
+
+### Landing 4h results
+
+**What landed:** one table, `system_job` in `runtime/system.brp`, saying how
+each of the 35 system operations runs once a fiber makes it a blocking job;
+`fs_jobs_runtime`, the four file reads' job bodies; and a cancel that ends a
+file read at the cut. It is all runtime C and one Blorp function: no checker,
+emit or library change, and no seed rotation. Nothing emits the table or the
+bodies yet: landing 5 is their first user.
+
+**Keith's decisions, 2026-11-29,** answering the coordinator:
+- **"Table, generated."** 4h records each operation's job kind in one
+  exhaustive table and writes only the four file reads' bodies: classify,
+  leave the cap on a stream, read with the cancel. Landing 5's emitter
+  generates every plain job (store the arguments, call the native, keep the
+  results) from the operation's one C shape (`system_symbol`), and replaces
+  4d's hand-written plain console jobs. Their own `.kind` duplicates the
+  table until then.
+- **"End at the cut."** A cancelled file read never makes an error of its
+  own. An incomplete UTF-8 character at the cut is dropped: `read_text`
+  returns the whole characters read so far, `next_lines` the lines so far
+  with the final line last as at an end of file when no LF had come, and
+  otherwise the unfinished one last, `read_bytes` every
+  byte it read, and `read_chunk` the end. It matches the console, whose
+  cancelled reads return end of input.
+
+**The table,** `system_job`, a match with no wildcard, so a new operation is
+a compile error there as in the other phases' matches. `SystemJob` carries
+the body's C symbol in the two variants that have one, so a cancellable
+operation cannot lack its body:
+
+| Operations | Job | Why |
+| --- | --- | --- |
+| `FsReadText`, `FsReadBytes`, `FsNextLines`, `FsReadChunk` | `FileRead(body)` | only `fstat` tells a file from a stream |
+| `ConsoleReadLine`, `ConsoleReadExact` | `Cancellable(body)` | 4d's bodies, `blorp_console_read_line_cancellable` and `blorp_console_read_exact_cancellable` |
+| `ProcessCapture`, `ProcessRun`, `ProcessFault`, `ProcessExitInterrupted`, `ConsoleWrite`, `ConsoleWriteError`, `ConsoleFlush`, `ClockSleep` | `Unbounded` | they may wait without bound and nothing cancels them yet. `ProcessFault` writes to standard error before it aborts, and `ProcessExitInterrupted` flushes standard output, as `ConsoleFlush` does, before it raises; either write can block on a full pipe |
+| `RandomSeed`, `ClockElapsed` | `InPlace` | they never wait on a device or the file system |
+| `CurrentDirectory`, `ProcessFindProgram`, `FsOpenRead`, `FsClose`, every other `Fs*` operation | `Bounded` | the file system: a write replaces a regular file through a new one beside it and refuses anything else (`blorp_fs_check_replaced`), and an open never waits for a FIFO's writer (`O_NONBLOCK`) |
+
+The body shapes are `SystemJob`'s documented contract: a cancellable body is
+the native's shape plus a trailing `int cancel`, as the console's are, and a
+file read's adds `struct blorp_blocking_job *job` before it. Every row of the
+brief's table stood; none was challenged. `print` and `print_error` are not
+system operations, so the table does not cover them: landing 5 decides their
+jobs. **Signals:** a helper runs with the main thread's signal mask
+(`blorp_blocking_mask`, set by `blorp_blocking_start`), so `raise(SIGINT)` in
+`ProcessExitInterrupted` on a helper acts as it does in place.
+
+**The bodies,** in `fs_jobs_runtime(string_list_type, byte_list_type)`, after
+`BLOCKING_RUNTIME` and every fs read fragment. Each classifies as its native
+does, calls `blorp_blocking_uncap` once if the source is `FIFO` or `STREAM`
+and never for `FILE` or `ENDED`, and then runs its native's reading phase
+with the cancel. The two whole-path reads share `blorp_fs_read_path_job`,
+which closes the descriptor it opened; a reader's body closes nothing. It is
+a fragment of its own, so that the pool is not pulled into a program that
+reads a file. The natives are unchanged in behaviour and call the same
+phases with -1.
+
+**The cut:**
+- `blorp_fs_read_stream` returns `BLORP_FS_READ_CANCELLED` for a cancel,
+  where it returned 0, the end's value; `BLORP_FS_READ_FAILED` names its -1.
+  A cancel never touches `*source`, so it never makes a FIFO `ENDED`.
+- `blorp_fs_read_descriptor` reports in `*cancelled` which ended the read,
+  and `blorp_fs_text_from_contents`, which `read_text` and its body share,
+  drops the incomplete tail of a cancelled one before validating.
+- `next_lines` ends at the cut in both places a cancel can reach it, the
+  block read and the completion of a character, through
+  `blorp_fs_end_at_cut`.
+- `blorp_fs_utf8_partial`, in `FS_HELPERS_RUNTIME`, is the one scan that
+  finds the incomplete sequence, for the trim and for the bytes still
+  missing (it replaced `blorp_fs_utf8_missing`).
+- **Not trimmed:** `read_bytes`; `read_chunk`, whose cancel wins only in its
+  wait, before any byte; a real end of file mid-character, which stays
+  `InvalidUtf8`; and a byte that can start no sequence, which validation
+  reports.
+
+**Differences from the brief:**
+- **The table test is a native suite, `system_job_suite.brp`,** not a case
+  in `test_system.brp`. A component suite has no C compiler, and a hidden
+  `cc` lookup would be an environment-dependent input. The driver runs it
+  with the other native suites.
+- **`run_job` moved to a new `fixtures/job_harness.h`,** not
+  `carrier_harness.h`: `fiber_test.c` includes that without a pool, and an
+  unused function using the pool would not compile there.
+- **The pool is included after the renaming.** `fs_lines_test.c` renames
+  system calls around the runtime text, so the pool, the fibers and the
+  jobs are a second generated file, `fs_lines_pool.c`, included once the
+  renames end, so the pool makes the calls it means to. `ready` in
+  `fs_suite.brp` takes it as a new argument. One body's close is therefore
+  not in the call log, and its case asks `is_open` instead.
+- **`fs_jobs_runtime` needs all four reads' fragments,** since the bodies
+  call each one's phases. A program that selects one job body must select
+  them all, or landing 5 splits the fragment per operation. Landing 5
+  decides.
+- **`blorp_fs_utf8_partial` is in `FS_HELPERS_RUNTIME`,** so that `read_text`
+  and `next_lines` share it. Every program that selects the fs helpers now
+  carries its 13 lines of C, which the fixture comparison shows.
+- **Existing cases changed:** `read_error` and `fifo_writer_gone_before_read`
+  pass the new `cancelled` argument, `stream_cancel` checks it, and
+  `console_test.c` lost `run_job`.
+
+**Cases,** all in `fs_lines_test.c`, each its own process, normal and strict:
+- `cut_text`: `"a\xC3"` in a FIFO whose writer stays open, a cancel, and the
+  text is `"a"`. This is the brief's reproduction.
+- `cut_keeps_whole_characters`: a cut just after a two-, three- and
+  four-byte character keeps it; an incomplete four-byte one is dropped.
+- `end_keeps_errors`: a real end mid-character, and a byte that starts no
+  sequence, are `InvalidUtf8`.
+- `cut_lines_in_block_read`: `"a\xC3"` gives `["a"]`, and `"b\xC3\xA9"`
+  gives `["b\xC3\xA9"]`.
+- `cut_lines_completing_a_character`: `"x\ny\xE2\x82"` gives `["x", "y"]`.
+- `job_file_stays_bounded`: each of the four bodies on a regular file,
+  through the pool: it holds one place at its classification, never waits,
+  and stays `FILE_READ`.
+- `job_stream_leaves_the_cap`: each body on a FIFO: the pool holds no place
+  once it has read, a cancel in its wait ends it with what was read, and
+  its kind is `CANCELLABLE`.
+- `job_whole_path_of_a_fifo`: a writer that comes 300 ms later; the body
+  returns its text and the descriptor it opened is closed.
+- `job_ended_reader_never_uncaps`: the line and chunk bodies on a reader
+  whose FIFO has ended neither uncap, wait nor read, and return the end.
+- The table's test, `system_job_suite.brp`, builds with `-Werror` one probe
+  that includes the fragments the operations with a named body use, as an
+  emitted program does, the pool and `fs_jobs_runtime`, and takes every
+  named body's address, with no hand-kept list.
+
+**Bites,** each on macOS and in the arm64 image with Clang
+(`landing4h-evidence/bites-mac.log`, `linux/arm64-bites.log`), and each
+failing the cases named:
+
+| Bite | Fails |
+| --- | --- |
+| a body never uncaps | `job_stream_leaves_the_cap`, `job_whole_path_of_a_fifo` |
+| a body uncaps a file | `job_file_stays_bounded`, `job_ended_reader_never_uncaps` |
+| a body reads with -1 | `job_stream_leaves_the_cap` |
+| a body waits for an `ENDED` source | `job_ended_reader_never_uncaps` |
+| no trim, in `read_text` | `cut_text`, `cut_keeps_whole_characters` |
+| no trim, in `next_lines` | `cut_lines_in_block_read`, `cut_lines_completing_a_character` |
+| a trim at a real end | `end_keeps_errors` |
+| a trim that drops a whole character | `cut_keeps_whole_characters`, `end_keeps_errors`, `cut_lines_in_block_read`, `job_stream_leaves_the_cap`, `stream_cancel` |
+| `complete_character`'s cancel left as `InvalidUtf8` | `cut_lines_completing_a_character` |
+| a table body name no fragment defines | the table's probe, as an undeclared identifier (macOS, and arm64 and amd64 Linux) |
+
+The bite that makes the block read's cancel end without the trim fails
+`cut_lines_in_block_read` too.
+
+**Gates.** The full gate ran on the landing branch, on main's `d325e6fb5`,
+after the review's fixes. The first round's runs below were on `e68269910`:
+- `make -C blorp compiler && make -C blorp test INSTRUCTION_CHECK=on` on the
+  landing branch: exit 0, 3,898 passes, none failed
+  (`build/concurrency/land-4h-gate.log`). Seed CI run 46307142917 passed on
+  all three targets. On `e68269910`: exit 0, 3,882 passes, leak reports
+  clean. `git diff --check` is clean.
+- **Linux,** `fs` (9 runs), `fs_lines` (39) and `console` (86), normal and
+  strict, in the arm64 image with Clang 18 and GCC 13 and the amd64 image
+  with GCC 13, all passing with `-Wall -Wextra -Werror -pedantic`. A first
+  Clang build failed `-Wnewline-eof` on the pool file, whose last fragment
+  ended without a blank `|`; fixed. TSan at `-O1` and `-O2`, three rounds
+  each with Clang and GCC, is clean for the five cases that run through the
+  pool or wait on a FIFO.
+- **The fixpoint:** `scripts/blorp-fixpoint --prove` exits 0, B and C emit
+  identical C, and A and B agree on 803 of 803 fixtures. Under stage B, the
+  lsp component suite, the console e2e suite and the blorp command's suite
+  pass.
+- **Fixture C:** all 803 e2e fixtures, by main's compiler and by this one,
+  give identical status, stdout and stderr. 628 give identical C, 135 are
+  rejected before C, and 40 differ only in the fs fragments: 26 in
+  `FS_HELPERS_RUNTIME` alone (the new scan), and 14 that read files, in the
+  read fragments and `read_bytes`', `read_chunk`'s or `next_lines`' text
+  (`landing4h-evidence/fixture-diff/classify.txt`).
+
+**Cost,** `self-compile-cost bf3e00efc HEAD --rounds 3`, fixed-input row:
+
+| Measure | Base | 4h | Change |
+| --- | ---: | ---: | ---: |
+| Allocations | 14,451,481 | 14,451,481 | +0.0000% |
+| Peak heap, bytes | 198,747,129 | 198,747,129 | +0.0000% |
+| Instructions, median of 3 | 14,612,503,894 | 14,612,783,590 | +0.0019% |
+
+The own-source row grows with the source: allocations +0.0492%, peak heap
++0.0237%, instructions -0.0499%. The fixed-input C differs, as it holds the
+changed fragments.
+
+**The read path,** median of 5, each program built at `-O2` by main's
+compiler and by this one, in alternating order
+(`landing4h-evidence/read-path/`). Both sides print the same.
+
+| Program | Main | 4h | Change | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| `read_text` of each of the 41 files under `standard_library`, 20 times | 168,700,995 | 168,823,202 | +0.07% | +1% |
+| `fold_lines` over a 40 MB regular file, 10⁶ lines | 1,135,763,846 | 1,135,726,063 | -0.00% | +1% |
+| `read_text` of a FIFO that `cat` feeds 40 MB | 424,317,863 | 422,539,849 | -0.42% | +1% |
+
+**Lines,** from `bf3e00efc`, with the review's fixes:
+- **production:** +200 and -43, so +157 net, against a corrected ceiling of
+  +160, which the review's fixes passed. They are two table rows made `Unbounded`
+  (+5), the tail's prefix check so that a cut keeps a true error (+9), and
+  the corrected comments (+5); `fs.brp` +149 and -43, `system.brp` +51. The
+  coordinator corrected the ceiling;
+- **test:** +604 and -22, so +582 net, against a corrected ceiling of +590:
+  `fixtures/fs_lines_test.c` +355 and -4, `system_job_suite.brp` +155 (new),
+  `fs_suite.brp` +80 and -8, `job_harness.h` +11 (new),
+  `fixtures/console_test.c` +1 and -9, `driver.brp` +3, `fixtures/fs_test.c`
+  +2 and -1.
+
+**The test ceiling, corrected by the coordinator on 2026-11-29:**
+
+| Ceiling | Old | New |
+| --- | ---: | ---: |
+| Test lines | +380 | +560 |
+
+The +380 was the brief's estimate from sketches. The growth audit maps every
+case to a brief item:
+- **`fs_lines_test.c`:** the cut cases and the job cases, which wrap each
+  body in a job as landing 5's generated job will;
+- **`system_job_suite.brp` and its 3 driver lines:** the table test the
+  brief asked for. It is a native suite, since a component suite has no C
+  compiler. The estimate left out its imports and its build.
+
+Cutting either piece would drop coverage the brief requires, so the
+correction pays for it.
+
+**The test ceiling, corrected again by the coordinator on 2026-11-29:**
+
+| Ceiling | Old | New |
+| --- | ---: | ---: |
+| Test lines | +560 | +580 |
+
+The review's two new cases, a body on a `STREAM` source and a prefix that no
+continuation could make valid, need the room.
+
+**The ceilings, corrected again by the coordinator on 2026-11-29:**
+
+| Ceiling | Old | New |
+| --- | ---: | ---: |
+| Production lines | +150 | +160 |
+| Test lines | +580 | +590 |
+
+Production: the review's fixes, which are the two `Unbounded` rows, the
+valid-prefix check and the corrected comments. Tests: the `ED 9F` and
+`F4 8F BF` positives, the valid prefix's upper bounds, restored, since
+dropping coverage to fit a ceiling is not allowed. Bites that cap `ED` at
+`0x9E` and `F4` at `0x8E` each fail `cut_keeps_whole_characters`, on macOS
+and in the arm64 image with Clang. `job_device_leaves_the_cap` joins the TSan
+run, clean with Clang and GCC.
+
+**The review's round,** one commit after the first: both table rows made
+`Unbounded`; landing 5's obligations (above); `next_lines`' cut comment
+corrected; `read_text`'s body on `/dev/null` (`job_device_leaves_the_cap`);
+`blorp_fs_utf8_partial` moved into `FS_STREAM_RUNTIME`, so the 26 programs that
+only needed the fs helpers emit main's C again (654 of 803 fixtures have
+identical C); a cut drops a tail only when its bytes so far are a valid prefix
+(`E0 80`, `ED A0`, `F0 80` and `F4 90` stay `InvalidUtf8`); `read_path` keeps its
+own `cancelled`; `ready`'s `pool` is an `Option`; the table suite imports the
+harness's `reported`. Two more bites, a body on a device that is no stream
+(`job_device_leaves_the_cap` fails) and a prefix check dropped
+(`end_keeps_errors` fails), join the table, which `bites-mac.log` now lists
+whole. Each reader body still copies its native's classify step (the
+descriptor check, then `blorp_fs_reader_source`): a shared phase would take
+the error code as a parameter, since the natives' codes for EBADF differ, and
+read no shorter. The gate, the cost and the read path were not rerun: the
+review's changes touch only the cancel, cut and table paths and the helper's
+fragment, and the owning suites (fs, fs_lines, blocking, console, fiber and
+`system_job`) pass, and the Linux runs repeat on the final runtime.
+
+**Not covered:**
+- **Nothing generates or submits a job.** The table has no consumer but its
+  test until landing 5.
+- **The bytes a cut drops are consumed.** A cancelled `read_text` or
+  `next_lines` has read an incomplete character's first bytes from a FIFO,
+  and the next read does not see them, where a cancelled console read keeps
+  its partial line for the next reader. That is the decision, "end at the
+  cut", and the character's other bytes arrive later as a lead-less
+  continuation.
+- **`capture`, `run` and `sleep` are `Unbounded`** until landing 5 makes the
+  first two cancellable and `sleep` a park.
+- **`print` and `print_error`** have no table entry; landing 5 decides.
+- **One fragment for four bodies,** above.
 
 ## Landings
 
@@ -4560,8 +4840,13 @@ compiled code.
        fs readers.
 
        See "Landing 4e-2 results".
-   - **4h. A job for each other blocking native,** in fs and process,
-     after 4e, whose design gives the fs reads their kinds.
+   - **4h. Each system native's job kind,** the file reads' job bodies and
+     a cancel that ends a read at the cut. One table, `system_job`, says
+     how every system operation runs as a blocking job, and landing 5's
+     emitter generates the plain jobs from it. 4h writes only the four
+     file reads' bodies.
+
+     See "Landing 4h results".
    - **4f. The kernel module and its cell:**
      - a `KernelModule` role, designated by its path,
        `concurrency/kernel.brp`, which only the concurrency module may
@@ -4594,7 +4879,31 @@ compiled code.
      `sleep` parks a fiber, and `elapsed` reads virtual time under
      `simulate`. It keeps `elapsed()`'s program-start origin;
    - cancellable `capture`, `output` and `run`, and `Command.timeout_ms`
-     deleted;
+     deleted. 4h's table lists them `Unbounded` until then, and `sleep` too.
+     Make `capture` and `run` `Cancellable`, and make `sleep` park its fiber
+     rather than block a helper, changing each one's table entry;
+   - generate every system operation's job from `system_job` and the
+     operation's one C shape (`system_symbol`): store the arguments, call
+     the native, keep the results. 4h writes none of them, so this includes
+     the wrappers of the six operations with bodies (four file reads, two
+     console reads), which call their body with the job and the cancel.
+     Keith, 2026-11-29: landing 5 "also replaces 4d's hand-written plain
+     console jobs" (writes, flush, prints), whose own `.kind` duplicates the
+     table until then. The two console read jobs' hand-written
+     `.kind=BLORP_JOB_CANCELLABLE` (`console.brp`) duplicates the table's
+     `Cancellable` too, so the coordinator recommends landing 5 replace them
+     as well, or record why it keeps them. Decide the jobs of `print` and
+     `print_error`, which are not system operations, so the table does not
+     cover them;
+   - a cancelled task's `next_lines` must still run its cut, with its carried
+     line, and return `[carried]`, never a ready-made `[]`, or that line is
+     lost: a fold reads a batch of more than one element as lines then the
+     unfinished one, so a cut after an LF returns the last line as unfinished
+     and only the next call's cut returns it;
+   - decide how a job body's fragment is selected, and split `fs_jobs_runtime`
+     per operation then. `FileRead(String)` and `Cancellable(String)` carry
+     only the symbol, not the fragment, and `fs_jobs_runtime` needs all four
+     reads' fragments today;
    - `parallel_map`'s impure-callback help, "use a for loop for impure work"
      since landing 3, becomes "use concurrent_map for impure work"
      (`PARALLEL_CALLBACK_HELP` in `check/render.brp`);

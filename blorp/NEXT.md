@@ -56,10 +56,15 @@ done.
     - landing 4e-2: file reads that open without waiting and learn their
       kind, stream reads that wait beside a cancel, a FIFO's end made final
       in the console and the fs readers (Keith, 2026-11-28), and a pool kind
-      for a read that learns it is unbounded.
+      for a read that learns it is unbounded;
+    - landing 4h: one table, `system_job`, saying how each system operation
+      runs as a blocking job, the four file reads' job bodies, and a
+      cancelled file read that ends at the cut, dropping an incomplete
+      UTF-8 character instead of reporting `InvalidUtf8` (Keith,
+      2026-11-29); nothing emits the table or the bodies yet.
   - **Next:** the rest of landing 4, the kernel's runtime support, in slices
-    4h, 4f and 4g with no seed rotation. 4h gives the fs and process natives
-    their jobs.
+    4f and 4g with no seed rotation. Landing 5 generates every job
+    from the table.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own, and a decision on the buffered
       round trip's remaining gap.

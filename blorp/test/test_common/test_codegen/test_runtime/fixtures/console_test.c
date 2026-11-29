@@ -44,6 +44,7 @@ static int probe_fputc(int character, FILE *stream);
 #include "console_runtime.c"
 #undef fputc
 #include "carrier_harness.h"
+#include "job_harness.h"
 
 static int probe_fputc(int character, FILE *stream) {
     if (yield_before_newline) {
@@ -1085,15 +1086,6 @@ static int high_cancel_descriptor(void) {
 }
 
 /* ---- the console's blocking jobs ---- */
-
-/* On a fiber: submits `job`, parks, and checks that the job's completion ended the wait. */
-static void run_job(struct blorp_fiber *self, struct blorp_blocking_job *job) {
-    job->waiter = self;
-    job->generation = blorp_wait_arm(self);
-    blorp_blocking_submit(job);
-    blorp_fiber_park(self);
-    assert(blorp_wait_outcome(self, job->generation) == BLORP_BLOCKING_COMPLETED);
-}
 
 /* A job's bytes and its in-place native's are the same; drops both. */
 static void expect_same_bytes(bytes_list from_job, bytes_list in_place) {

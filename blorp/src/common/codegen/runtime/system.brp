@@ -183,6 +183,57 @@ pure func system_symbol(operation: SystemOperation) -> String:
         ClockSleep: "blorp_clock_sleep"
 
 
+-- How a system operation's call runs once a fiber makes it a blocking job
+-- (BLOCKING_RUNTIME's kinds). Landing 5's emitter generates each job from this
+-- and the operation's one shape (system_symbol). A body has the native's shape
+-- plus a trailing `int cancel`; a file read's adds `struct blorp_blocking_job
+-- *job` before it, so that it can leave the cap.
+union SystemJob:
+    InPlace -- never waits on a device or the file system
+    Bounded -- counts against the cap, and may queue
+    Unbounded -- may wait without bound, never queues, and runs to its end
+    Cancellable(String) -- its body, which waits beside the cancel
+    FileRead(String) -- its body, which classifies, and leaves the cap on a stream
+
+
+-- The kind of job each operation is, and why (CONCURRENCY_PLAN.md, "Landing 4h
+-- results"). A new operation is a compile error here.
+pure func system_job(operation: SystemOperation) -> SystemJob:
+    match operation:
+        FsReadText:
+            FileRead("blorp_fs_read_text_body")
+        FsReadBytes:
+            FileRead("blorp_fs_read_bytes_body")
+        FsNextLines:
+            FileRead("blorp_fs_next_lines_body")
+        FsReadChunk:
+            FileRead("blorp_fs_read_chunk_body")
+        ConsoleReadLine:
+            Cancellable("blorp_console_read_line_cancellable")
+        ConsoleReadExact:
+            Cancellable("blorp_console_read_exact_cancellable")
+        -- They may wait without bound and nothing cancels them yet (landing 5
+        -- makes capture and run cancellable, and sleep a park). Fault and
+        -- exit_interrupted write to standard error and output, which can block.
+        ProcessCapture | ProcessRun | ProcessFault | ProcessExitInterrupted:
+            Unbounded
+        ConsoleWrite | ConsoleWriteError | ConsoleFlush | ClockSleep:
+            Unbounded
+        -- They never wait on a device or the file system.
+        RandomSeed | ClockElapsed:
+            InPlace
+        -- The file system: a write replaces a regular file through a new one beside
+        -- it and refuses anything else, and an open never waits for a FIFO's writer.
+        CurrentDirectory | ProcessFindProgram | FsOpenRead | FsClose | FsEntryKind | FsListDirectory:
+            Bounded
+        FsWriteText | FsWriteBytes | FsWriterBegin | FsWriterWriteAll | FsWriterFinish | FsWriterDiscard:
+            Bounded
+        FsCreateDirectory | FsCreateDirectories | FsRemoveFile | FsRemoveDirectory | FsRename:
+            Bounded
+        FsRemoveDirectoryTree | FsCreateTemporaryDirectory:
+            Bounded
+
+
 -- C that more than one system operation's fragment calls, emitted once, in
 -- this order, before the operations' own fragments: the fs helpers first, then
 -- what calls them. Readiness comes before the reads that wait for it.

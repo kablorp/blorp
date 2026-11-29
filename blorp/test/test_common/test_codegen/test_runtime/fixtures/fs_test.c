@@ -294,7 +294,8 @@ static int case_read_error(const char *directory) {
     assert(descriptor >= 0);
     char *contents = NULL;
     size_t length = 0;
-    assert(blorp_fs_read_descriptor(descriptor, BLORP_FS_SOURCE_FILE, -1, &contents, &length) == -(int64_t)EBADF);
+    uint8_t cancelled = 1;
+    assert(blorp_fs_read_descriptor(descriptor, BLORP_FS_SOURCE_FILE, -1, &contents, &length, &cancelled) == -(int64_t)EBADF);
     assert(contents == NULL);
     assert(close(descriptor) == 0);
     blorp_string_release(string_of("read error"));

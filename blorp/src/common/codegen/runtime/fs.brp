@@ -180,6 +180,29 @@ FS_HELPERS_RUNTIME: String =
 -- linkage. It comes after READINESS_RUNTIME, whose wait it makes.
 FS_STREAM_RUNTIME: String =
     raw
+        |/* The UTF-8 sequence that `bytes` ends partway through: the bytes it holds, and in `*missing` those still to come.
+        | * Both are 0 when its last sequence is complete or can never be (a lead that starts none, E0 80, ED A0, F0 80,
+        | * F4 90): validation reports it. The cut a cancel makes (text, next_lines) and its completion call this. */
+        |size_t blorp_fs_utf8_partial(const char *bytes,size_t length,size_t *missing){
+        |*missing=0;
+        |for(size_t back=1;back<=3&&back<=length;back++){
+        |const unsigned char byte=(unsigned char)bytes[length-back];
+        |if((byte&0xC0)==0x80){continue;}
+        |const size_t needed=byte>=0xC2&&byte<=0xDF?2:byte>=0xE0&&byte<=0xEF?3:byte>=0xF0&&byte<=0xF4?4:1;
+        |if(needed<=back){return 0;}
+        |if(back>1){
+        |const unsigned char second=(unsigned char)bytes[length-back+1];
+        |const unsigned char low=byte==0xE0?0xA0:byte==0xF0?0x90:0x80;
+        |const unsigned char high=byte==0xED?0x9F:byte==0xF4?0x8F:0xBF;
+        |if(second<low||second>high){return 0;}
+        |}
+        |*missing=needed-back;
+        |return back;
+        |}
+        |return 0;
+        |}
+        |/* What blorp_fs_read_stream returns besides a byte count: a failure with errno set, and a cancel, with errno unset. */
+        |enum {BLORP_FS_READ_FAILED=-1,BLORP_FS_READ_CANCELLED=-2};
         |/* Opens `path` and classifies it: 0, or the failure code with nothing open. O_NONBLOCK, so a FIFO's open never
         | * waits for a writer, which its reads wait for instead. It stays on: a file's reads ignore it, and a stream's EAGAIN
         | * after another reader drained it waits again. macOS's /dev/stdin is a dup that does not take it, so the parent's
@@ -196,21 +219,22 @@ FS_STREAM_RUNTIME: String =
         |}
         |/* One read(2) of at most `request` bytes, as `*source` says: a file reads at once; a FIFO or other stream first waits
         | * for readiness beside `cancel`, since a read before any writer would return 0, a false end; an ended FIFO returns
-        | * the end with no system call. Returns the count, 0 at the end, or -1 with errno set. A readable `cancel` ends the
-        | * read as the end does, but only a FIFO's own end makes `*source` ENDED. A signal retries, and so does EAGAIN after a
-        | * ready wait, from another reader that drained the stream, as the console's refill does; otherwise it is reported. */
+        | * the end with no system call. Returns the count, 0 at the end, BLORP_FS_READ_CANCELLED once `cancel` is readable, or
+        | * BLORP_FS_READ_FAILED with errno set. A cancel never changes `*source`, so only a FIFO's own end makes it ENDED. A
+        | * signal retries, and so does EAGAIN after a ready wait, from another reader that drained the stream, as the
+        | * console's refill does; otherwise it is reported. */
         |ssize_t blorp_fs_read_stream(int descriptor,enum blorp_fs_source *source,void *into,size_t request,int cancel){
         |if(*source==BLORP_FS_SOURCE_ENDED){return 0;}
         |if(request>BLORP_FS_REQUEST_MAXIMUM){request=BLORP_FS_REQUEST_MAXIMUM;}
         |for(;;){
         |const enum blorp_readiness readiness=*source==BLORP_FS_SOURCE_FILE?BLORP_READINESS_UNKNOWN:blorp_wait_readable(descriptor,cancel);
-        |if(readiness==BLORP_READINESS_CANCELLED){return 0;}
+        |if(readiness==BLORP_READINESS_CANCELLED){return BLORP_FS_READ_CANCELLED;}
         |const ssize_t received=read(descriptor,into,request);
         |/* `request` is never 0, which every caller ensures, so a 0 is the end. */
         |if(received==0&&*source==BLORP_FS_SOURCE_FIFO){*source=BLORP_FS_SOURCE_ENDED;}
         |if(received>=0){return received;}
         |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
-        |if(errno!=EINTR&&!drained){return -1;}
+        |if(errno!=EINTR&&!drained){return BLORP_FS_READ_FAILED;}
         |}
         |}
         |
@@ -224,9 +248,11 @@ FS_READ_RUNTIME: String =
     raw
         |enum {BLORP_FS_READ_INITIAL_CAPACITY=4096};
         |/* Reads the open descriptor to end of file, or until `cancel` is readable, into a fresh buffer. Returns 0, or the
-        | * failure code with nothing allocated. A file of exactly the largest String's length is also refused: no
-        | * allocation could hold it. The caller closes. */
-        |static int64_t blorp_fs_read_descriptor(int descriptor,enum blorp_fs_source source,int cancel,char **contents,size_t *length){
+        | * failure code with nothing allocated. `*cancelled` says which ended the read, so the caller can cut a character
+        | * it left unfinished. A file of exactly the largest String's length is also refused: no allocation could hold it.
+        | * The caller closes. */
+        |static int64_t blorp_fs_read_descriptor(int descriptor,enum blorp_fs_source source,int cancel,char **contents,size_t *length,uint8_t *cancelled){
+        |*cancelled=0;
         |size_t capacity=BLORP_FS_READ_INITIAL_CAPACITY,used=0;
         |char *buffer=blorp_memory_allocate(capacity);
         |if(buffer==NULL){abort();}
@@ -240,11 +266,12 @@ FS_READ_RUNTIME: String =
         |capacity=grown_capacity;
         |}
         |const ssize_t received=blorp_fs_read_stream(descriptor,&source,buffer+used,capacity-used,cancel);
-        |if(received<0){
+        |if(received==BLORP_FS_READ_FAILED){
         |const int64_t failure=blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);
         |blorp_memory_release(buffer);
         |return failure;
         |}
+        |if(received==BLORP_FS_READ_CANCELLED){*cancelled=1;break;}
         |if(received==0){break;}
         |used+=(size_t)received;
         |}
@@ -253,27 +280,32 @@ FS_READ_RUNTIME: String =
         |return 0;
         |}
         |/* The bytes of the file at `path` in a fresh buffer: 0, or the failure code with
-        | * nothing allocated. Its two phases, the open and the read, are a blocking job's. */
+        | * nothing allocated. Its two phases, the open and the read, are a blocking job's. It reads with no cancel, so
+        | * nothing it reads is cut. */
         |static int64_t blorp_fs_read_path(const struct blorp_string *path,char **contents,size_t *length){
         |int descriptor;
         |enum blorp_fs_source source;
         |int64_t failure=blorp_fs_open_reading(path,&descriptor,&source);
         |if(failure!=0){return failure;}
-        |failure=blorp_fs_read_descriptor(descriptor,source,-1,contents,length);
+        |uint8_t cancelled;
+        |failure=blorp_fs_read_descriptor(descriptor,source,-1,contents,length,&cancelled);
         |(void)close(descriptor);
         |return failure;
         |}
         |
 
 
--- The file's text, which must be UTF-8.
+-- The file's text, which must be UTF-8. A cancelled read ends at the cut, so an
+-- incomplete character there is dropped, where a real end of file mid-character
+-- is InvalidUtf8 (CONCURRENCY_PLAN.md, "Landing 4h results").
 FS_READ_TEXT_RUNTIME: String =
     raw
-        |uint8_t blorp_fs_read_text(const struct blorp_string *path,struct blorp_string **text,int64_t *error){
-        |char *contents=NULL;
-        |size_t length=0;
-        |const int64_t failure=blorp_fs_read_path(path,&contents,&length);
-        |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+        |/* Takes `contents`, which the caller allocated, and releases it. */
+        |static uint8_t blorp_fs_text_from_contents(char *contents,size_t length,uint8_t cancelled,struct blorp_string **text,int64_t *error){
+        |if(cancelled){
+        |size_t missing;
+        |length-=blorp_fs_utf8_partial(contents,length,&missing);
+        |}
         |if(!blorp_utf8_is_valid(contents,length)){
         |blorp_memory_release(contents);
         |*error=BLORP_FS_INVALID_UTF8;
@@ -283,19 +315,33 @@ FS_READ_TEXT_RUNTIME: String =
         |blorp_memory_release(contents);
         |return BLORP_FS_SUCCEEDED;
         |}
+        |uint8_t blorp_fs_read_text(const struct blorp_string *path,struct blorp_string **text,int64_t *error){
+        |char *contents=NULL;
+        |size_t length=0;
+        |const int64_t failure=blorp_fs_read_path(path,&contents,&length);
+        |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+        |return blorp_fs_text_from_contents(contents,length,0,text,error);
+        |}
         |
 
 
 -- The file's bytes, whatever they are, for the emitter's List[UInt8] C type.
 -- The read stops at the largest String, so the List's size cannot overflow.
 pure func fs_read_bytes_runtime(byte_list_type: String) -> String:
-    "uint8_t blorp_fs_read_bytes(const struct blorp_string *path,${byte_list_type} *bytes,int64_t *error){\n"
-        .concat("char *contents=NULL;\nsize_t length=0;\n")
-        .concat("const int64_t failure=blorp_fs_read_path(path,&contents,&length);\n")
-        .concat("if(failure!=0){*error=failure;return BLORP_FS_FAILED;}\n")
+    "/* Takes `contents`, which the caller allocated, and releases it. A cancelled read keeps every byte it read. */\n"
+        .concat(
+            "static uint8_t blorp_fs_bytes_from_contents(char *contents,size_t length,${byte_list_type} *bytes){\n"
+        )
         .concat(list_root_allocation(byte_list_type, "result", "length"))
         .concat("\nmemcpy(result->values,contents,length);\nresult->length=(int64_t)length;\n")
         .concat("blorp_memory_release(contents);\n*bytes=result;\nreturn BLORP_FS_SUCCEEDED;\n}\n")
+        .concat(
+            "uint8_t blorp_fs_read_bytes(const struct blorp_string *path,${byte_list_type} *bytes,int64_t *error){\n"
+        )
+        .concat("char *contents=NULL;\nsize_t length=0;\n")
+        .concat("const int64_t failure=blorp_fs_read_path(path,&contents,&length);\n")
+        .concat("if(failure!=0){*error=failure;return BLORP_FS_FAILED;}\n")
+        .concat("return blorp_fs_bytes_from_contents(contents,length,bytes);\n}\n")
 
 
 -- One bounded read straight into the concrete byte List. A short read is a
@@ -307,10 +353,10 @@ pure func fs_read_chunk_runtime(byte_list_type: String) -> String:
     |${list_root_allocation(byte_list_type, "result", "BLORP_FS_READ_CHUNK_MAXIMUM")}
     |const enum blorp_fs_source classified=source;
     |const ssize_t received=blorp_fs_read_stream(descriptor,&source,result->values,BLORP_FS_READ_CHUNK_MAXIMUM,cancel);
-    |int number=received<0?errno:0;
+    |int number=received==BLORP_FS_READ_FAILED?errno:0;
     |if(classified==BLORP_FS_SOURCE_FIFO&&source==BLORP_FS_SOURCE_ENDED){number=blorp_fs_end_fifo(descriptor);}
     |if(number!=0){blorp_memory_release(result);*error=blorp_fs_errno_code_within(number,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}
-    |if(received==0){
+    |if(received==0||received==BLORP_FS_READ_CANCELLED){
     |blorp_memory_release(result);
     |${list_root_allocation(byte_list_type, "empty", "0")}
     |*bytes=empty;
@@ -1302,44 +1348,41 @@ private FS_NEXT_LINES_SUPPORT: String =
         |}
         |return 0;
         |}
-        |/* Reads until a read brings an LF or the file ends, as a cancel does. Only the new
+        |/* Ends the call at a cancel's cut, as end of file does, without the incomplete character the cut left. */
+        |static void blorp_fs_end_at_cut(struct blorp_fs_line_buffer *buffer){
+        |size_t missing;
+        |buffer->used-=blorp_fs_utf8_partial(buffer->bytes,buffer->used,&missing);
+        |buffer->ended=1;
+        |}
+        |/* Reads until a read brings an LF, the file ends, or a cancel cuts it. Only the new
         | * bytes are searched, so a long line is scanned once. */
         |static int64_t blorp_fs_read_line_blocks(int descriptor,enum blorp_fs_source *source,int cancel,struct blorp_fs_line_buffer *buffer){
         |for(;;){
         |const int64_t room=blorp_fs_line_room(buffer,1);
         |if(room!=0){return room;}
         |const ssize_t received=blorp_fs_read_stream(descriptor,source,buffer->bytes+buffer->used,buffer->capacity-buffer->used,cancel);
-        |if(received<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
+        |if(received==BLORP_FS_READ_FAILED){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
+        |if(received==BLORP_FS_READ_CANCELLED){blorp_fs_end_at_cut(buffer);return 0;}
         |if(received==0){buffer->ended=1;return 0;}
         |const int newline=memchr(buffer->bytes+buffer->used,'\n',(size_t)received)!=NULL;
         |buffer->used+=(size_t)received;
         |if(newline){return 0;}
         |}
         |}
-        |/* The bytes still missing from a UTF-8 sequence that `bytes` ends partway
-        | * through. It returns 0 when the last sequence is complete, or when its lead
-        | * byte can start no sequence; validation then reports the line. */
-        |static size_t blorp_fs_utf8_missing(const char *bytes,size_t length){
-        |for(size_t back=1;back<=3&&back<=length;back++){
-        |const unsigned char byte=(unsigned char)bytes[length-back];
-        |if((byte&0xC0)==0x80){continue;}
-        |const size_t needed=byte>=0xC2&&byte<=0xDF?2:byte>=0xE0&&byte<=0xEF?3:byte>=0xF0&&byte<=0xF4?4:1;
-        |return needed>back?needed-back:0;
-        |}
-        |return 0;
-        |}
         |/* Reads exactly the bytes still missing from the unfinished line's last character,
         | * at most three, so that line is a whole String. A FIFO may hold them back, which
         | * delays the batch's complete lines until the character finishes. An LF is no
         | * continuation byte, so the search never passes the last LF. End of file first, or
-        | * a byte that cannot continue the character, is InvalidUtf8, and so is a cancel. */
+        | * a byte that cannot continue the character, is InvalidUtf8. A cancel ends the call at the cut instead. */
         |static int64_t blorp_fs_complete_character(int descriptor,enum blorp_fs_source *source,int cancel,struct blorp_fs_line_buffer *buffer){
-        |size_t missing=blorp_fs_utf8_missing(buffer->bytes,buffer->used);
+        |size_t missing;
+        |(void)blorp_fs_utf8_partial(buffer->bytes,buffer->used,&missing);
         |const int64_t room=blorp_fs_line_room(buffer,missing);
         |if(room!=0){return room;}
         |while(missing>0){
         |const ssize_t received=blorp_fs_read_stream(descriptor,source,buffer->bytes+buffer->used,missing,cancel);
-        |if(received<0){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
+        |if(received==BLORP_FS_READ_CANCELLED){blorp_fs_end_at_cut(buffer);return 0;}
+        |if(received==BLORP_FS_READ_FAILED){return blorp_fs_errno_code_within(errno,BLORP_FS_READ_KINDS);}
         |if(received==0){return BLORP_FS_INVALID_UTF8;}
         |for(size_t index=0;index<(size_t)received;index++){
         |if(((unsigned char)buffer->bytes[buffer->used+index]&0xC0)!=0x80){return BLORP_FS_INVALID_UTF8;}
@@ -1405,9 +1448,13 @@ private FS_NEXT_LINES_SUPPORT: String =
         | * `carried`. Every element is checked as UTF-8 (InvalidUtf8). Reads are
         | * BLORP_FS_LINE_BLOCK bytes, growing only while a line is longer than that, so
         | * memory follows the block and the longest line, never the file. A readable
-        | * `cancel` ends the call as the end of the file does. A FIFO's end, once read, is
-        | * final, even when the call fails after it. Its phases, classifying and reading,
-        | * are a blocking job's. */
+        | * `cancel` ends the call at the cut, without the incomplete character there. A cut
+        | * in the block read, before any LF, returns the final line, as the end of the file
+        | * does. A cut after an LF, while completing the unfinished line's character,
+        | * returns the lines then that line as the unfinished one, so a fold's next call
+        | * carries it and its own cut returns it, since a cancel is sticky. A FIFO's end,
+        | * once read, is final, even when the call fails after it. Its phases, classifying
+        | * and reading, are a blocking job's. */
         |
 
 
@@ -1469,3 +1516,62 @@ FS_CLOSE_RUNTIME: String =
         |return BLORP_FS_SUCCEEDED;
         |}
         |
+
+
+-- The four file reads as blocking jobs (`system_job`'s FileRead; runtime/blocking.brp).
+-- A body is its native's shape plus the job and, last, the cancel. It classifies
+-- as its native does, leaves the cap once it finds a stream, and then reads with
+-- the cancel, so only a file's read counts against the cap. A whole-path read
+-- closes the descriptor it opened; a reader's body closes nothing. It is a
+-- fragment of its own because it calls the pool, which a program that reads a
+-- file without a fiber has no use for. It comes after BLOCKING_RUNTIME and every
+-- fs read fragment, and nothing emits it yet: landing 5 is its first user.
+pure func fs_jobs_runtime(string_list_type: String, byte_list_type: String) -> String:
+    |/* Whether a read of `source` can wait without bound, so that its job leaves the cap. */
+    |static int blorp_fs_source_is_stream(enum blorp_fs_source source){
+    |return source==BLORP_FS_SOURCE_FIFO||source==BLORP_FS_SOURCE_STREAM;
+    |}
+    |/* The whole-path reads' open and read, with the job's one uncap between them. */
+    |static int64_t blorp_fs_read_path_job(const struct blorp_string *path,struct blorp_blocking_job *job,int cancel,char **contents,size_t *length,uint8_t *cancelled){
+    |int descriptor;
+    |enum blorp_fs_source source;
+    |int64_t failure=blorp_fs_open_reading(path,&descriptor,&source);
+    |if(failure!=0){return failure;}
+    |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
+    |failure=blorp_fs_read_descriptor(descriptor,source,cancel,contents,length,cancelled);
+    |(void)close(descriptor);
+    |return failure;
+    |}
+    |uint8_t blorp_fs_read_text_body(const struct blorp_string *path,struct blorp_string **text,int64_t *error,struct blorp_blocking_job *job,int cancel){
+    |char *contents=NULL;
+    |size_t length=0;
+    |uint8_t cancelled=0;
+    |const int64_t failure=blorp_fs_read_path_job(path,job,cancel,&contents,&length,&cancelled);
+    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+    |return blorp_fs_text_from_contents(contents,length,cancelled,text,error);
+    |}
+    |uint8_t blorp_fs_read_bytes_body(const struct blorp_string *path,${byte_list_type} *bytes,int64_t *error,struct blorp_blocking_job *job,int cancel){
+    |char *contents=NULL;
+    |size_t length=0;
+    |uint8_t cancelled=0;
+    |const int64_t failure=blorp_fs_read_path_job(path,job,cancel,&contents,&length,&cancelled);
+    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+    |return blorp_fs_bytes_from_contents(contents,length,bytes);
+    |}
+    |uint8_t blorp_fs_next_lines_body(int64_t descriptor,const struct blorp_string *carried,${string_list_type} *lines,int64_t *error,struct blorp_blocking_job *job,int cancel){
+    |if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_errno_code_within(EBADF,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}
+    |enum blorp_fs_source source;
+    |const int64_t failure=blorp_fs_reader_source((int)descriptor,&source);
+    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+    |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
+    |return blorp_fs_next_lines_reading((int)descriptor,source,cancel,carried,lines,error);
+    |}
+    |uint8_t blorp_fs_read_chunk_body(int64_t descriptor,${byte_list_type} *bytes,int64_t *error,struct blorp_blocking_job *job,int cancel){
+    |if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_other_os_code(EBADF);return BLORP_FS_FAILED;}
+    |enum blorp_fs_source source;
+    |const int64_t failure=blorp_fs_reader_source((int)descriptor,&source);
+    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+    |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
+    |return blorp_fs_read_chunk_reading((int)descriptor,source,cancel,bytes,error);
+    |}
+    |

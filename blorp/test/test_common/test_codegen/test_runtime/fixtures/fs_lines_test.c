@@ -83,6 +83,11 @@ static int recording_poll(struct pollfd *descriptors, nfds_t count, int timeout)
 #undef pipe
 #undef select
 #undef poll
+/* The pool, the fibers a job's waiter parks on and the read jobs, kept out of the renaming above: the pool's own calls
+ * are not the runtime's. */
+#include "fs_lines_pool.c"
+#include "carrier_harness.h"
+#include "job_harness.h"
 
 /* The List[String] layout of the included runtime text. */
 typedef struct blorp_l_0_s lines_t;
@@ -189,7 +194,12 @@ static ssize_t recording_read(int descriptor, void *bytes, size_t count) {
     return result;
 }
 
+/* Called when a read classifies its descriptor, which a job's body does on the helper: where a case looks at the pool
+ * while the job holds what it holds then. */
+static void (*on_classify)(void);
+
 static int recording_fstat(int descriptor, struct stat *status) {
+    if (on_classify != NULL) on_classify();
     const int injected = injected_error(FSTAT_CALL);
     const int result = injected != 0 ? -1 : fstat(descriptor, status);
     const int error = outcome_error(injected, result < 0);
@@ -1095,8 +1105,9 @@ static int case_fifo_writer_gone_before_read(const char *directory) {
     expect_child_exit(late_writer(fifo, 0, "gone"));
     char *contents = NULL;
     size_t length = 0;
-    assert(blorp_fs_read_descriptor(descriptor, source, -1, &contents, &length) == 0);
-    assert(length == 4 && memcmp(contents, "gone", 4) == 0);
+    uint8_t cancelled = 1;
+    assert(blorp_fs_read_descriptor(descriptor, source, -1, &contents, &length, &cancelled) == 0);
+    assert(length == 4 && memcmp(contents, "gone", 4) == 0 && cancelled == 0);
     blorp_memory_release(contents);
     assert(close(descriptor) == 0);
     return 0;
@@ -1115,8 +1126,9 @@ static int case_stream_cancel(const char *directory) {
     assert(pthread_create(&canceller, NULL, write_once_taken, &cancel[1]) == 0);
     char *contents = NULL;
     size_t length = 0;
-    assert(blorp_fs_read_descriptor(watched, BLORP_FS_SOURCE_FIFO, cancel[0], &contents, &length) == 0);
-    assert(pthread_join(canceller, NULL) == 0 && length == 3 && memcmp(contents, "par", 3) == 0);
+    uint8_t cancelled = 0;
+    assert(blorp_fs_read_descriptor(watched, BLORP_FS_SOURCE_FIFO, cancel[0], &contents, &length, &cancelled) == 0);
+    assert(pthread_join(canceller, NULL) == 0 && length == 3 && memcmp(contents, "par", 3) == 0 && cancelled == 1);
     blorp_memory_release(contents);
     /* The cancel stays readable, so read_chunk's phase ends at once. */
     expect_chunk(watched, BLORP_FS_SOURCE_FIFO, cancel[0], "");
@@ -1450,6 +1462,331 @@ static int case_chunk_failures(const char *directory) {
     return 0;
 }
 
+/* ---- a cancel ends a read at the cut: an incomplete UTF-8 character there is dropped, never InvalidUtf8 ---- */
+
+/* read_text's text from a copy of `bytes`, as read_text and its job body make it. On success the caller releases it. */
+static int64_t text_from(const char *bytes, size_t length, uint8_t cancelled, struct blorp_string **text) {
+    char *contents = blorp_memory_allocate(length);
+    assert(contents != NULL);
+    memcpy(contents, bytes, length);
+    int64_t error = 0;
+    *text = NULL;
+    const uint8_t succeeded = blorp_fs_text_from_contents(contents, length, cancelled, text, &error);
+    return outcome(succeeded, error);
+}
+
+static void expect_cut_text(const char *bytes, size_t length, const char *expected) {
+    struct blorp_string *text;
+    assert(text_from(bytes, length, 1, &text) == 0);
+    assert(text->length == (int64_t)strlen(expected) && memcmp(text->bytes, expected, strlen(expected)) == 0);
+    blorp_string_release(text);
+}
+
+/* The reproduction: "a" and the first byte of a two-byte character wait in a FIFO whose writer stays open, a cancel
+ * ends the read, and the text is "a". */
+static int case_cut_text(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer, cancel[2];
+    watched = fifo_pair(directory, "cut_text.fifo", fifo, &writer);
+    assert(pipe(cancel) == 0);
+    alarm(ALARM_SECONDS);
+    assert(write(writer, "a\xC3", 2) == 2);
+    pthread_t canceller;
+    assert(pthread_create(&canceller, NULL, write_once_taken, &cancel[1]) == 0);
+    char *contents = NULL;
+    size_t length = 0;
+    uint8_t cancelled = 0;
+    assert(blorp_fs_read_descriptor(watched, BLORP_FS_SOURCE_FIFO, cancel[0], &contents, &length, &cancelled) == 0);
+    assert(pthread_join(canceller, NULL) == 0 && cancelled == 1 && length == 2);
+    struct blorp_string *text = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_text_from_contents(contents, length, cancelled, &text, &error) == BLORP_FS_SUCCEEDED);
+    assert(text->length == 1 && text->bytes[0] == 'a');
+    blorp_string_release(text);
+    return 0;
+}
+
+/* A cut just after a whole character keeps it, however many bytes it has; the cut drops only what is incomplete. */
+static int case_cut_keeps_whole_characters(void) {
+    expect_cut_text("a\xC3\xA9", 3, "a\xC3\xA9");
+    expect_cut_text("a\xE2\x82\xAC", 4, "a\xE2\x82\xAC");
+    expect_cut_text("a\xF0\x9F\x98\x80", 5, "a\xF0\x9F\x98\x80");
+    expect_cut_text("a\xF0\x9F\x98", 4, "a");
+    expect_cut_text("\xE2", 1, "");
+    expect_cut_text("a\xE0\xA0", 3, "a");
+    expect_cut_text("a\xED\x9F", 3, "a");
+    expect_cut_text("a\xF4\x8F\xBF", 4, "a");
+    return 0;
+}
+
+/* Only a cut drops bytes: a real end of file mid-character is InvalidUtf8, and so is a byte that can start no sequence,
+ * cut or not. */
+static int case_end_keeps_errors(void) {
+    struct blorp_string *text;
+    assert(text_from("a\xC3", 2, 0, &text) == BLORP_FS_INVALID_UTF8);
+    assert(text_from("a\xFF", 2, 1, &text) == BLORP_FS_INVALID_UTF8);
+    assert(text_from("a\xC3\xFF", 3, 1, &text) == BLORP_FS_INVALID_UTF8);
+    /* A prefix that no continuation could make valid is an error, not a cut. */
+    assert(text_from("a\xED\xA0", 3, 1, &text) == BLORP_FS_INVALID_UTF8);
+    assert(text_from("a\xE0\x80", 3, 1, &text) == BLORP_FS_INVALID_UTF8);
+    assert(text_from("a\xF0\x80", 3, 1, &text) == BLORP_FS_INVALID_UTF8 && text_from("a\xF4\x90", 3, 1, &text) == BLORP_FS_INVALID_UTF8);
+    return 0;
+}
+
+/* One next_lines reading phase on `watched`, after `bytes` are written to `writer`, ended by a cancel once they are
+ * read. The cancel is drained, as the pool does, so that it is ready for the next. */
+static lines_t *next_lines_cut(int writer, int cancel[2], const char *bytes) {
+    assert(write(writer, bytes, strlen(bytes)) == (ssize_t)strlen(bytes));
+    pthread_t canceller;
+    assert(pthread_create(&canceller, NULL, write_once_taken, &cancel[1]) == 0);
+    struct blorp_string *carried = string_of("");
+    lines_t *lines = NULL;
+    int64_t error = 0;
+    assert(blorp_fs_next_lines_reading(watched, BLORP_FS_SOURCE_FIFO, cancel[0], carried, &lines, &error) == BLORP_FS_SUCCEEDED);
+    assert(pthread_join(canceller, NULL) == 0);
+    blorp_string_release(carried);
+    char byte;
+    assert(read(cancel[0], &byte, 1) == 1);
+    return lines;
+}
+
+/* A cut in the block read ends the call as end of file does, without the incomplete character: the lines so far, the
+ * last of them final. A whole character before the cut stays. */
+static int case_cut_lines_in_block_read(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer, cancel[2];
+    watched = fifo_pair(directory, "cut_block.fifo", fifo, &writer);
+    assert(pipe(cancel) == 0);
+    alarm(ALARM_SECONDS);
+    lines_t *lines = next_lines_cut(writer, cancel, "a\xC3");
+    static const struct batch dropped = {1, {"a"}};
+    expect_batch(lines, &dropped);
+    blorp_list_drop_0_s(lines);
+    lines = next_lines_cut(writer, cancel, "b\xC3\xA9");
+    static const struct batch whole = {1, {"b\xC3\xA9"}};
+    expect_batch(lines, &whole);
+    blorp_list_drop_0_s(lines);
+    return 0;
+}
+
+/* A cut while the call completes the unfinished line's last character, whose first bytes an LF-bearing read brought,
+ * ends it the same way, where it was InvalidUtf8. */
+static int case_cut_lines_completing_a_character(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer, cancel[2];
+    watched = fifo_pair(directory, "cut_completing.fifo", fifo, &writer);
+    assert(pipe(cancel) == 0);
+    alarm(ALARM_SECONDS);
+    lines_t *lines = next_lines_cut(writer, cancel, "x\ny\xE2\x82");
+    static const struct batch dropped = {2, {"x", "y"}};
+    expect_batch(lines, &dropped);
+    blorp_list_drop_0_s(lines);
+    return 0;
+}
+
+/* ---- the file reads as blocking jobs: each body classifies, and only a file's read keeps its place under the cap ---- */
+
+enum body { TEXT_BODY, BYTES_BODY, LINES_BODY, CHUNK_BODY };
+static const enum body BODIES[] = {TEXT_BODY, BYTES_BODY, LINES_BODY, CHUNK_BODY};
+
+/* A job that wraps one body as landing 5's generated job will: the pool's job first, then the call's arguments, then
+ * its results. */
+struct read_job {
+    struct blorp_blocking_job job;
+    enum body body;
+    struct blorp_string *argument; /* a whole-path read's path, or the line next_lines carries */
+    int64_t descriptor;            /* a reader's */
+    struct blorp_string *text;
+    bytes_t *bytes;
+    lines_t *lines;
+    int64_t error;
+    uint8_t succeeded;
+};
+static struct read_job subject;
+
+static void run_read(struct blorp_blocking_job *job, int cancel) {
+    struct read_job *const call = (struct read_job *)job;
+    switch (call->body) {
+    case TEXT_BODY:
+        call->succeeded = blorp_fs_read_text_body(call->argument, &call->text, &call->error, job, cancel);
+        break;
+    case BYTES_BODY:
+        call->succeeded = blorp_fs_read_bytes_body(call->argument, &call->bytes, &call->error, job, cancel);
+        break;
+    case LINES_BODY:
+        call->succeeded = blorp_fs_next_lines_body(call->descriptor, call->argument, &call->lines, &call->error, job, cancel);
+        break;
+    case CHUNK_BODY:
+        call->succeeded = blorp_fs_read_chunk_body(call->descriptor, &call->bytes, &call->error, job, cancel);
+        break;
+    }
+}
+
+/* The whole-path reads take `path`, and the readers `descriptor`; next_lines carries no line. The caller releases
+ * `subject.argument`. */
+static void start_read(enum body body, const char *path, int64_t descriptor) {
+    subject = (struct read_job){.job = {.run = run_read, .kind = BLORP_JOB_FILE_READ},
+                                .body = body,
+                                .argument = string_of(body == LINES_BODY ? "" : path),
+                                .descriptor = descriptor};
+}
+
+static void read_on_fiber(struct task *task) {
+    run_job(task->fiber, &subject.job);
+}
+
+/* Runs `subject` on a fiber through the pool, with `controller`, if any, on a thread beside it. */
+static void run_through_pool(void *(*controller)(void *)) {
+    blorp_blocking_start();
+    use_carriers(1);
+    spawn(0, read_on_fiber);
+    pthread_t thread;
+    if (controller != NULL) assert(pthread_create(&thread, NULL, controller, NULL) == 0);
+    run_carriers();
+    if (controller != NULL) assert(pthread_join(thread, NULL) == 0);
+}
+
+/* How many helpers hold a place under the cap, read under the pool's lock. */
+static int places_held(void) {
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    const int held = blorp_blocking_pool.bounded;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return held;
+}
+
+static void expect_holding_one_place(void) {
+    assert(places_held() == 1);
+}
+
+/* The subject's result is exactly `expected`, as every body gives it: the text, the bytes, the one final line, or
+ * nothing, which is the end. */
+static void expect_read(const char *expected) {
+    const size_t length = strlen(expected);
+    assert(subject.succeeded == BLORP_FS_SUCCEEDED);
+    switch (subject.body) {
+    case TEXT_BODY:
+        assert(subject.text->length == (int64_t)length && memcmp(subject.text->bytes, expected, length) == 0);
+        blorp_string_release(subject.text);
+        break;
+    case BYTES_BODY:
+    case CHUNK_BODY:
+        assert(subject.bytes->length == (int64_t)length && memcmp(subject.bytes->values, expected, length) == 0);
+        blorp_list_drop_0_b(subject.bytes);
+        break;
+    case LINES_BODY:
+        assert(subject.lines->length == (length == 0 ? 0 : 1));
+        if (length > 0) expect_element(subject.lines, 0, expected);
+        blorp_list_drop_0_s(subject.lines);
+        break;
+    }
+}
+
+/* A regular file's read keeps its place under the cap from its classification to its end, and never waits or leaves. */
+static int case_job_file_stays_bounded(const char *directory) {
+    char path[PATH_BYTES];
+    case_file(path, directory, "job_file", "file", 4);
+    alarm(ALARM_SECONDS);
+    for (size_t index = 0; index < sizeof BODIES / sizeof BODIES[0]; index++) {
+        begin();
+        start_read(BODIES[index], path, open_existing(path));
+        on_classify = expect_holding_one_place;
+        run_through_pool(NULL);
+        on_classify = NULL;
+        assert(subject.job.kind == BLORP_JOB_FILE_READ && places_held() == 0 && count_events(WAIT_CALL) == 0);
+        expect_read("file");
+        blorp_string_release(subject.argument);
+        assert(close_descriptor(subject.descriptor) == 0);
+    }
+    return 0;
+}
+
+/* Ends the subject's wait on `watched` once its body has read what the writer sent, which it does after it has left
+ * the cap, so that the wait is the cancellable one. */
+static void *cancel_uncapped_read(void *unused) {
+    (void)unused;
+    for (int unread = 1; unread > 0; sched_yield()) assert(ioctl(watched, FIONREAD, &unread) == 0);
+    assert(places_held() == 0);
+    assert(blorp_blocking_cancel(&subject.job) == BLORP_CANCEL_SIGNALLED);
+    return NULL;
+}
+
+/* A FIFO's read leaves the cap before its first wait, and a cancel in that wait ends it with what was read. A chunk
+ * returns what it read at once, and has left the cap all the same. */
+static int case_job_stream_leaves_the_cap(const char *directory) {
+    alarm(ALARM_SECONDS);
+    for (size_t index = 0; index < sizeof BODIES / sizeof BODIES[0]; index++) {
+        char fifo[PATH_BYTES], name[PATH_BYTES];
+        int writer;
+        assert(snprintf(name, sizeof name, "job_stream_%d.fifo", (int)index) > 0);
+        watched = fifo_pair(directory, name, fifo, &writer);
+        assert(write(writer, "par", 3) == 3);
+        start_read(BODIES[index], fifo, watched);
+        run_through_pool(BODIES[index] == CHUNK_BODY ? NULL : cancel_uncapped_read);
+        assert(subject.job.kind == BLORP_JOB_CANCELLABLE && places_held() == 0);
+        expect_read("par");
+        blorp_string_release(subject.argument);
+        assert(close(writer) == 0 && close(watched) == 0);
+    }
+    return 0;
+}
+
+/* A whole-path read of a FIFO whose writer comes later, through its body, returns what the writer wrote, and closes
+ * the one descriptor it opened. */
+static int case_job_whole_path_of_a_fifo(const char *directory) {
+    char fifo[PATH_BYTES];
+    make_fifo(directory, "job_whole.fifo", fifo);
+    alarm(ALARM_SECONDS);
+    begin();
+    start_read(TEXT_BODY, fifo, -1);
+    const pid_t writer = late_writer(fifo, LATE_MS, "late");
+    run_through_pool(NULL);
+    expect_child_exit(writer);
+    assert(subject.job.kind == BLORP_JOB_CANCELLABLE && places_held() == 0);
+    expect_read("late");
+    blorp_string_release(subject.argument);
+    /* The body's close is the pool fragment's, which the log does not see, so the descriptor of the one open, the body's first call, is asked about. */
+    assert(count_events(OPEN_CALL) == 1 && !is_open((int)events[0].result));
+    return 0;
+}
+
+/* A device is a stream: read_text's body of /dev/null leaves the cap, and ends at its end, with no text. */
+static int case_job_device_leaves_the_cap(void) {
+    alarm(ALARM_SECONDS);
+    start_read(TEXT_BODY, "/dev/null", -1);
+    run_through_pool(NULL);
+    assert(subject.job.kind == BLORP_JOB_CANCELLABLE && places_held() == 0);
+    expect_read("");
+    blorp_string_release(subject.argument);
+    return 0;
+}
+
+/* A reader whose FIFO has ended holds the ended pipe, so its body neither leaves the cap nor waits, and returns the
+ * end. */
+static int case_job_ended_reader_never_uncaps(const char *directory) {
+    char fifo[PATH_BYTES];
+    int writer;
+    watched = fifo_pair(directory, "job_ended.fifo", fifo, &writer);
+    assert(close(writer) == 0);
+    alarm(ALARM_SECONDS);
+    lines_t *ended = NULL;
+    assert(next(watched, "", &ended) == 0 && ended->length == 0);
+    blorp_list_drop_0_s(ended);
+    static const enum body readers[] = {LINES_BODY, CHUNK_BODY};
+    for (size_t index = 0; index < sizeof readers / sizeof readers[0]; index++) {
+        begin();
+        start_read(readers[index], "", watched);
+        on_classify = expect_holding_one_place;
+        run_through_pool(NULL);
+        on_classify = NULL;
+        assert(subject.job.kind == BLORP_JOB_FILE_READ && places_held() == 0);
+        assert(count_events(WAIT_CALL) == 0 && count_events(READ_CALL) == 0);
+        expect_read("");
+        blorp_string_release(subject.argument);
+    }
+    assert(close(watched) == 0);
+    return 0;
+}
+
 static int child_case(int argc, char **argv) {
     if (argc != 3) return 2;
     const char *name = argv[1];
@@ -1487,10 +1824,21 @@ static int child_case(int argc, char **argv) {
     if (strcmp(name, "file_appended_after_end") == 0) return case_file_appended_after_end(directory);
     if (strcmp(name, "ended_pipe_once") == 0) return case_ended_pipe_once(directory);
     if (strcmp(name, "ended_pipe_retries") == 0) return case_ended_pipe_retries(directory);
+    if (strcmp(name, "cut_text") == 0) return case_cut_text(directory);
+    if (strcmp(name, "cut_keeps_whole_characters") == 0) return case_cut_keeps_whole_characters();
+    if (strcmp(name, "end_keeps_errors") == 0) return case_end_keeps_errors();
+    if (strcmp(name, "cut_lines_in_block_read") == 0) return case_cut_lines_in_block_read(directory);
+    if (strcmp(name, "cut_lines_completing_a_character") == 0) return case_cut_lines_completing_a_character(directory);
+    if (strcmp(name, "job_file_stays_bounded") == 0) return case_job_file_stays_bounded(directory);
+    if (strcmp(name, "job_stream_leaves_the_cap") == 0) return case_job_stream_leaves_the_cap(directory);
+    if (strcmp(name, "job_whole_path_of_a_fifo") == 0) return case_job_whole_path_of_a_fifo(directory);
+    if (strcmp(name, "job_device_leaves_the_cap") == 0) return case_job_device_leaves_the_cap();
+    if (strcmp(name, "job_ended_reader_never_uncaps") == 0) return case_job_ended_reader_never_uncaps(directory);
     return 2;
 }
 
 int main(int argc, char **argv) {
+    (void)jitter; /* the harness's, for the probes that race; this one does not */
     blorp_memory_start();
     return blorp_memory_finish(child_case(argc, argv));
 }

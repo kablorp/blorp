@@ -1,0 +1,155 @@
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/fiber: FIBER_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: fs_jobs_runtime
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/system:
+        NativeListTypes,
+        SHARED_FRAGMENTS,
+        SharedFragment,
+        SystemJob(InPlace, Bounded, Unbounded, Cancellable, FileRead),
+        shared_fragment_runtime,
+        system_job,
+        system_runtime
+    ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType, StringType)
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(UInt8Format),
+        SYSTEM_OPERATIONS,
+        SystemOperation
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, reported, run_expecting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+
+
+-- The C symbol of the body that runs the operation as a job, when its kind
+-- names one.
+private pure func job_body(operation: SystemOperation) -> Option[String]:
+    match system_job(operation):
+        InPlace | Bounded | Unbounded: None
+        Cancellable(body): Some(body)
+        FileRead(body): Some(body)
+
+
+private record NamedBody {
+    operation: SystemOperation,
+    body: String
+}
+
+
+-- The operations whose job kind names a body, with it.
+private pure func named_bodies() -> List[NamedBody]:
+    var named: List[NamedBody] = []
+
+    for operation in SYSTEM_OPERATIONS:
+        match job_body(operation):
+            Some(body): named = named.concat([{ operation = operation, body = body }])
+            None: named = named
+
+    named
+
+
+-- A program that includes every fragment the operations with a named body use, as an
+-- emitted program does, then the pool and the jobs' fragment, and takes each
+-- body's address, with the kernel's queue the pool calls stubbed. A body no
+-- fragment defines is a compile or link error, so the table cannot name a
+-- body that is not C.
+private pure func probe_source() -> String:
+    string_list_type = list_c_type(list_element_key(StringType))
+    byte_list_type = list_c_type(list_element_key(IntegerType(UInt8Format)))
+    lists: NativeListTypes = { strings = string_list_type, bytes = byte_list_type }
+
+    named = named_bodies()
+    users = named.map(pure func(entry: NamedBody) -> SystemOperation: entry.operation)
+
+    shared = SHARED_FRAGMENTS.filter(pure func(fragment: SharedFragment) -> Bool:
+        users.any(pure func(operation: SystemOperation) -> Bool:
+            system_runtime(operation, lists).shared.contains(fragment)
+        )
+    )
+
+    (
+        PROCESS_POSIX_PRELUDE
+        + MEMORY_RUNTIME
+        + STRING_RUNTIME
+        + "\n"
+        + LIST_SHARED_RUNTIME
+        + list_runtime(
+            list_element_key(StringType),
+            "struct blorp_string*",
+            "blorp_string_retain(element);",
+            "blorp_string_release(element);",
+            None
+        )
+        + list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None)
+        + shared
+            .map(pure func(fragment: SharedFragment) -> String: shared_fragment_runtime(fragment))
+            .join("")
+        + users
+            .map(
+                pure func(operation: SystemOperation) -> String: system_runtime(operation, lists).fragment
+            )
+            .join("")
+        + THREAD_RUNTIME
+        + FIBER_RUNTIME
+        + BLOCKING_RUNTIME
+        + fs_jobs_runtime(string_list_type, byte_list_type)
+        + "void blorp_kernel_queue(struct blorp_fiber *fiber){(void)fiber;}\nint main(void){\nvoid (*const bodies[])(void)={"
+        + named
+            .map(pure func(entry: NamedBody) -> String: "(void (*)(void))" + entry.body)
+            .join(",")
+        + "};\nreturn bodies[0]==0;\n}\n"
+    )
+
+
+private func build_probe(c_compiler: String, directory: String) -> Result[Void, String]:
+    _ ?= write_file(directory + "/system_job_probe.c", probe_source())
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            directory + "/system_job_probe.c",
+            "-o",
+            directory + "/system_job_probe",
+            "-lm"
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("system job probe build", build, 0)
+
+    if built.stderr == "":
+        Ok(void)
+    else:
+        Err("system job probe build: " + built.stderr)
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    {
+        description = "system job table",
+        tests = [
+            (
+                "every body the table names is defined by the fragments the operations use",
+                func(): reported(build_probe(c_compiler, directory))
+            )
+        ]
+    }

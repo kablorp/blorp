@@ -1,6 +1,8 @@
 import:
     process: OutputError, command, output
     test: TestSuite
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/fiber: FIBER_RUNTIME
     ../../../../src/common/codegen/runtime/fs:
         FS_HELPERS_RUNTIME,
         FS_STREAM_RUNTIME,
@@ -12,6 +14,7 @@ import:
         FS_WRITE_TEXT_RUNTIME,
         FS_WRITER_RUNTIME,
         fs_writer_write_all_runtime,
+        fs_jobs_runtime,
         fs_read_chunk_runtime,
         fs_write_bytes_runtime,
         FS_ENTRY_KIND_RUNTIME,
@@ -39,6 +42,7 @@ import:
         STRING_RUNTIME,
         string_to_bytes_runtime
     ../../../../src/common/codegen/runtime/system: SYSTEM_CURRENT_DIRECTORY_RUNTIME
+    ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
     ../../../../src/common/codegen/specialize/specialize: TypeRef(StringType, IntegerType)
     ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
     ../../../driver/file_access: path_of, write_file
@@ -54,13 +58,17 @@ private CASE_TIMEOUT_MS: Int = 30000
 -- Builds blorp/test/test_common/test_codegen/test_runtime/fixtures/<name>_test.c, which includes the
 -- fragments as <name>_runtime.c and calls their C functions directly. Each
 -- probe gets the fragments in the order a program calling its operations
--- emits them: `aggregates` are the layouts those operations use.
+-- emits them: `aggregates` are the layouts those operations use. `pool`, when
+-- given, is the fragments of a probe that runs jobs, which the probe includes as
+-- <name>_pool.c after its system calls stop being renamed, so that the pool
+-- makes the calls it means to.
 private func ready(
     c_compiler: String,
     directory: String,
     name: String,
     aggregates: String,
-    operations: String
+    operations: String,
+    pool: Option[String]
 ) -> Result[String, String]:
     fragments = (
         PROCESS_POSIX_PRELUDE
@@ -73,6 +81,11 @@ private func ready(
     )
 
     _ ?= write_file(directory + "/" + name + "_runtime.c", fragments)
+
+    _ ?= match pool:
+        Some(text): write_file(directory + "/" + name + "_pool.c", text)
+        None: Ok(void)
+
     executable = directory + "/" + name + "_test"
 
     build ?= isolated(
@@ -693,6 +706,48 @@ private func line_tests(executable: String, directory: String) -> List[(String, 
         (
             "a failure to make the ended pipe fails that FIFO's end alone, and the next end is final",
             func(): reported(native_case(executable, directory, "ended_pipe_retries"))
+        ),
+        (
+            "a cancelled read_text ends at the cut: an incomplete character there is dropped, not InvalidUtf8",
+            func(): reported(native_case(executable, directory, "cut_text"))
+        ),
+        (
+            "a cut just after a whole character keeps it, and drops only an incomplete one",
+            func(): reported(native_case(executable, directory, "cut_keeps_whole_characters"))
+        ),
+        (
+            "a real end of file mid-character, and a byte that starts no sequence, stay InvalidUtf8",
+            func(): reported(native_case(executable, directory, "end_keeps_errors"))
+        ),
+        (
+            "a cancelled next_lines whose block read ends mid-character returns the lines so far, final last",
+            func(): reported(native_case(executable, directory, "cut_lines_in_block_read"))
+        ),
+        (
+            "a cancelled next_lines completing a character returns the lines so far without it",
+            func(): reported(
+                native_case(executable, directory, "cut_lines_completing_a_character")
+            )
+        ),
+        (
+            "a regular file's read body keeps its place under the cap, never waits and never leaves it",
+            func(): reported(native_case(executable, directory, "job_file_stays_bounded"))
+        ),
+        (
+            "a FIFO's read body leaves the cap before its wait, and a cancel in the wait ends it with what was read",
+            func(): reported(native_case(executable, directory, "job_stream_leaves_the_cap"))
+        ),
+        (
+            "a whole-path read body of a FIFO returns what the writer wrote and closes its one descriptor",
+            func(): reported(native_case(executable, directory, "job_whole_path_of_a_fifo"))
+        ),
+        (
+            "a read body of a device, which is a stream, leaves the cap",
+            func(): reported(native_case(executable, directory, "job_device_leaves_the_cap"))
+        ),
+        (
+            "an ended reader's body neither leaves the cap nor waits, and returns the end",
+            func(): reported(native_case(executable, directory, "job_ended_reader_never_uncaps"))
         )
     ]
 
@@ -843,7 +898,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
             + FS_READ_RUNTIME
             + FS_READ_TEXT_RUNTIME
             + FS_ENTRY_KIND_RUNTIME
-        )
+        ),
+        None
     ):
         Err(error): [("the fs read probe builds", func(): reported(Err(error)))]
         Ok(executable): read_tests(executable, directory)
@@ -858,7 +914,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
             + FS_WRITE_TEXT_RUNTIME
             + FS_WRITER_RUNTIME
             + fs_writer_write_all_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
-        )
+        ),
+        None
     ):
         Err(error):
             [("the fs write probe builds", func(): reported(Err(error)))]
@@ -870,7 +927,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
         directory,
         "fs_directory",
         string_list_layout(),
-        directory_operations()
+        directory_operations(),
+        None
     ):
         Err(error):
             [("the fs directory probe builds", func(): reported(Err(error)))]
@@ -884,7 +942,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
         directory,
         "fs_tree",
         "",
-        FS_REMOVE_DIRECTORY_TREE_RUNTIME + FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME
+        FS_REMOVE_DIRECTORY_TREE_RUNTIME + FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME,
+        None
     ):
         Err(error):
             [("the fs tree probe builds", func(): reported(Err(error)))]
@@ -905,6 +964,17 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
             line_operations()
             + fs_read_chunk_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
             + fs_read_bytes_runtime(list_c_type(list_element_key(IntegerType(UInt8Format))))
+        ),
+        Some(
+            (
+                THREAD_RUNTIME
+                + FIBER_RUNTIME
+                + BLOCKING_RUNTIME
+                + fs_jobs_runtime(
+                    list_c_type(list_element_key(StringType)),
+                    list_c_type(list_element_key(IntegerType(UInt8Format)))
+                )
+            )
         )
     ):
         Err(error):
@@ -919,7 +989,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
         directory,
         "fs_bytes",
         bytes_layout(),
-        bytes_operations()
+        bytes_operations(),
+        None
     ):
         Err(error): [("the byte natives probe builds", func(): reported(Err(error)))]
         Ok(executable): bytes_tests(executable, directory)
@@ -929,7 +1000,8 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
         directory,
         "fs_current_directory",
         "",
-        SYSTEM_CURRENT_DIRECTORY_RUNTIME
+        SYSTEM_CURRENT_DIRECTORY_RUNTIME,
+        None
     ):
         Err(error): [("the current directory probe builds", func(): reported(Err(error)))]
         Ok(executable): current_directory_tests(executable, directory)
