@@ -215,6 +215,29 @@ static int exact_non_positive(void) {
     return 0;
 }
 
+/* Nonpositive reads preserve both buffered output and stdin's sticky EOF flag.
+ * The backing descriptor observes a flush independently of stdout's stdio state. */
+static int exact_preserves_streams(int64_t count) {
+    feed_text("");
+    assert(getc(stdin) == EOF);
+    assert(feof(stdin));
+    FILE *sink = tmpfile();
+    assert(sink != NULL);
+    assert(dup2(fileno(sink), STDOUT_FILENO) == STDOUT_FILENO);
+    static char output_buffer[BUFSIZ];
+    assert(setvbuf(stdout, output_buffer, _IOFBF, sizeof output_buffer) == 0);
+    assert(fputs("printed\n", stdout) >= 0);
+    struct stat status;
+    assert(fstat(fileno(sink), &status) == 0);
+    assert(status.st_size == 0);
+    expect_exact_text(count, "");
+    assert(fstat(fileno(sink), &status) == 0);
+    assert(status.st_size == 0);
+    assert(feof(stdin));
+    fclose(sink);
+    return 0;
+}
+
 /* The count is never reserved: ASan refuses a terabyte, so only what arrived is held. */
 static int exact_huge_count(void) {
     feed_text("hello");
@@ -369,6 +392,29 @@ static int closed_exit_without_write(int read_instead) {
         } else {
             assert(blorp_console_flush(&error) == BLORP_FS_FAILED);
         }
+        exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+    blorp_list_drop_0_b(bytes_of("done", 4));
+    return 0;
+}
+
+/* A fresh child only reads exactly count bytes after print-style output. Even
+ * when the count skips reading and flushing, shutdown must guard that output. */
+static int closed_exact_exit(int64_t count) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        feed_text("");
+        close_reader(STDOUT_FILENO);
+        static char output_buffer[BUFSIZ];
+        assert(setvbuf(stdout, output_buffer, _IOFBF, sizeof output_buffer) == 0);
+        assert(fputs("printed\n", stdout) >= 0);
+        expect_exact_text(count, "");
         exit(0);
     }
     int status = 0;
@@ -1193,6 +1239,12 @@ int main(int argc, char **argv) {
         failed = exact_short();
     } else if (strcmp(name, "exact_non_positive") == 0) {
         failed = exact_non_positive();
+    } else if (strcmp(name, "exact_zero_preserves_streams") == 0) {
+        failed = exact_preserves_streams(0);
+    } else if (strcmp(name, "exact_negative_preserves_streams") == 0) {
+        failed = exact_preserves_streams(-1);
+    } else if (strcmp(name, "exact_minimum_preserves_streams") == 0) {
+        failed = exact_preserves_streams(INT64_MIN);
     } else if (strcmp(name, "exact_huge_count") == 0) {
         failed = exact_huge_count();
     } else if (strcmp(name, "exact_growth") == 0) {
@@ -1215,6 +1267,14 @@ int main(int argc, char **argv) {
         failed = closed_exit_without_write(0);
     } else if (strcmp(name, "closed_read_exit") == 0) {
         failed = closed_exit_without_write(1);
+    } else if (strcmp(name, "closed_exact_zero_exit") == 0) {
+        failed = closed_exact_exit(0);
+    } else if (strcmp(name, "closed_exact_negative_exit") == 0) {
+        failed = closed_exact_exit(-1);
+    } else if (strcmp(name, "closed_exact_minimum_exit") == 0) {
+        failed = closed_exact_exit(INT64_MIN);
+    } else if (strcmp(name, "closed_exact_positive_exit") == 0) {
+        failed = closed_exact_exit(1);
     } else if (strcmp(name, "output_order") == 0) {
         failed = output_order();
     } else if (strcmp(name, "whole_lines") == 0) {
