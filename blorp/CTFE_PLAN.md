@@ -943,6 +943,20 @@ rejected in constants meanwhile. Guarding `copysign` in the library alone
 would leave the NaN sign observable, because a program may declare
 `builtin("float.copysign")` itself.
 
+**K5a landed on 2026-11-29 as 1ecf1a469**, at +22 production and +64 test
+lines. Fixed-input self-compile against its parent 43c318e6a, 5 rounds on
+macOS arm64: allocations and peak heap unchanged, instructions -0.06%. The
+fixed-input C differs, since compiler source gained the operation's arms.
+
+**The rotation** pins `blorp-seed-1ecf1a4690c8`, built from 1ecf1a469.
+Against 1ecf1a469 with the old pin, 5 rounds: the fixed-input C is identical
+(`c94d03743c2b3294`), allocations -0.0084% (1,212 fewer, since the seed now
+writes compiler-source constants as static data), peak heap unchanged,
+fixed-input instructions -0.11% (own source -0.04%). The fixpoint, the bootstrap test and `make -C blorp
+test` pass on it. The five operations L3 left unhosted can now be delegated;
+that is its own change, and the libm functions among them wait for Keith's
+decision on host dependence.
+
 **L4: consumers.** After private-variants landing 4, and the seed rotation
 that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,
 `PROGRAM_NAMES`, an empty assembly, `STRING_APPEND_INT_RUNTIME` and the Bytes
