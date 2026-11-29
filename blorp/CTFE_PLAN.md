@@ -10,7 +10,8 @@ L1 (static string literals) and L2 (static constants) are implemented, see
 landed on 2026-11-29 as b004d5e92, see
 [L3](#l3-computed-constants-measured-2026-11-28). K5 (NaN's sign) landed on
 2026-11-29 in three steps, K5a 1ecf1a469, the seed rotation 456f4520f and
-K5b 8f83834c6, see [K5](#landings).
+K5b 8f83834c6, see [K5](#landings). L4 (the consumers) landed on 2026-11-29,
+see [L4](#landings).
 
 **The direction:**
 
@@ -130,6 +131,14 @@ It is its own plan, not L3.
 on `{r | ...}` would remove the rebuilds that dominated the old machine and
 any program's record updates: the review estimated about 1.5× here. It is a
 compiler change in `own` and `emit`, with its own measurement.
+
+### Keith, 2026-11-29
+
+10. **L4: "Land all, speed up evaluator."** L4 lands whole, at the cost its
+    measurement records: evaluating `PROGRAM_NAMES` adds about 8.6% to the
+    component suites' CPU time and 1.26% to the compiler's own self-compile.
+    Making the evaluator faster comes next, rather than keeping the names a
+    function until it is.
 
 ### Settled on 2026-11-24, as recommended
 
@@ -976,6 +985,37 @@ that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,
 signature. Semantic tokens then stop rebuilding `program_names()` on every
 request (`tokens.brp:456`).
 
+**L4, measured 2026-11-29,** at -1 production and -2 test lines. It makes
+`PROGRAM_NAMES`, `EMPTY_ASSEMBLY` (the empty assembly), `TOKEN_LEGEND`,
+`BUILTIN_LABEL_HELP` (from `BUILTIN_LABELS`) and `STRING_APPEND_INT_RUNTIME`
+constants, and `STRING_CONCAT_RUNTIME` beside it, a builder of the same kind
+that the list above missed. The Bytes fixture's payload is the constant
+`PAYLOAD`; the `NEXT.md` note it answered was already gone. The other
+zero-argument builders, such as `root_module_id`, `compiler_span` and
+`empty_scope`, wait for a census: each wraps another constant, and converting
+them renames call sites across the tests.
+
+Fixed-input self-compile against bf3e00efc, 5 rounds on macOS arm64: the C is
+identical, allocations -255 (-0.0018%), peak heap -0.0018%, instructions
+-0.17%. The LSP's gain, semantic tokens no longer seeding the names on every
+request, is not measured. Own source: allocations +0.36% (+52,458) and
+instructions +1.26% (+185M), the evaluator computing the new constants while
+the compiler compiles itself. An estimated 90% of it is `PROGRAM_NAMES`: a
+scratch Dict seeded with the same 48 spellings costs 172M instructions to
+evaluate at `-O2`, 3.6M an insertion. Every compile of a program that imports
+the compiler's syntax modules pays it, about 1.27G instructions at the test
+compiler's `-O0`. Two e2e compile ceilings were raised for it, keeping their
+headroom: `lookup_errors/append_modules` from 9,036,308,313 to 10,343,455,402
+(+14.5% measured), and `bytes/files` from 919,901,882 to 1,161,617,751 (+26%,
+for `PAYLOAD`'s loop). Run back to back under load, the component suites take
+209.1 s of CPU, from 192.5 s (+8.6%). At run time the 64-module append fixture
+makes 1,154 allocations, from 1,405, and the Bytes fixture 25, from 27. Keith
+accepted the cost on 2026-11-29 ([decision 10](#keith-2026-11-29)). By
+`../AGENTS.md`'s rule the design stands and evaluator work removes the cost:
+record-cell reuse, the loop variables' reference counts, and Dict insertion
+itself. Emit also still writes the C of functions that only initializers
+reach, such as `seeded_program_names`, which nothing calls.
+
 **After L4.** The sizes landings T1 (sizes in types), T2 (the bounds-checked
 read for `at`) and T3 (`vector.brp`) belong to the plan that T6 splits out.
 
@@ -1110,7 +1150,7 @@ body that is never evaluated, each beside native code's allocation counts.
   - each message in [Diagnostics](#diagnostics-a-user-meets-in-l3) has an
     exact-text test;
   - the README paragraph is in.
-- [ ] **L4:**
+- [x] **L4:**
   - the five consumers and the Bytes signature are constants;
   - L4 adds no `into_opaque`.
 - [ ] **Each landing:** the ceilings hold, and the gates pass.

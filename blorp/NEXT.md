@@ -73,7 +73,7 @@ done.
   - **Overlap:** `CTFE_PLAN.md`'s L1 replaced landing 1's lazy literal site
     with static literals, and the threaded literal test now reads them.
 - **Compile-time evaluation:** [`CTFE_PLAN.md`](CTFE_PLAN.md).
-  - **Status:** in progress, L1 to L3 and K5 landed; planned on 2026-11-23. Constants become computed values that
+  - **Status:** in progress, L1 to L4 and K5 landed; planned on 2026-11-23. Constants become computed values that
     the compiler evaluates once, by interpreting the lowered program with
     each primitive delegated to its own compiled runtime, and emits as static
     C data. Sizes in types (principle 14) follow, as a closed size language
@@ -92,10 +92,18 @@ done.
     allocations +0.31%, instructions -0.13%. K5, on 2026-11-29 in three steps
     (K5a 1ecf1a469, the rotation 456f4520f, K5b 8f83834c6): `copysign` counts a
     NaN sign as positive, so no program reads a NaN's sign and `emit` writes
-    every NaN as `NAN`. The seed now carries L3.
-  - **Next:** L4, the consumers. Delegating the five operations L3 left
-    unhosted is its own change, once Keith decides whether constants may use
-    the libm functions, whose results depend on the host. The sizes
+    every NaN as `NAN`. The seed now carries L3. L4, the consumers: the program
+    names, the empty assembly, the token legend, the builtin label help and the
+    two string runtime fragments are constants. Fixed-input instructions -0.17%;
+    own source +1.26%, chiefly evaluating `PROGRAM_NAMES`, which every compile
+    importing the compiler's syntax modules pays (about 1.27G instructions at
+    `-O0`).
+  - **Next:** a faster evaluator, which Keith chose on 2026-11-29 over keeping
+    `PROGRAM_NAMES` a function: a Dict insertion takes about 3.6M instructions
+    at `-O2`, and evaluating the names adds about 8.6% to the component suites.
+    Then delegating the five operations L3 left unhosted, once Keith decides
+    whether constants may use the libm functions, whose results depend on the
+    host. The sizes
     half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
 - **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).
