@@ -4197,7 +4197,12 @@ compiled code.
    - `run` reaping through `blorp_process_reap`'s reservation, so a
      canceller can kill its child (it reaps with a plain `waitpid` today);
    - `First`, `sleep`, `timeout` and `cancelled`;
-   - `Duration`, `concurrent_map` and `simulate`;
+   - `Duration`, `concurrent_map` and `simulate`. `Duration` is on main
+     already, in `time`, in this plan's shape (`GAMES_PLAN.md` W0, landing
+     4): landing 5 reuses it. `io/clock`'s `elapsed`, `sleep` and
+     `sleep_until` are the pre-fiber forms (`GAMES_PLAN.md` G2): landing 5
+     replaces them with `concurrency`'s, keeps `elapsed()`'s
+     program-start origin, and deletes `io/clock`;
    - cancellable `capture`, `output` and `run`, and `Command.timeout_ms`
      deleted;
    - `parallel_map`'s impure-callback help, "use a for loop for impure work"

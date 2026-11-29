@@ -268,8 +268,9 @@ done.
       the FFI's CBOR results, is recommended.
   - **Next:**
     - W0's core library landings: landing 1, `math`, landed as `db6f29133`,
-      landing 2, `bits`, as `30d898f1a`, and landing 3, randomness, as
-      `d1048b452`; time and terminal input are next;
+      landing 2, `bits`, as `30d898f1a`, landing 3, randomness, as
+      `d1048b452`, and landing 4, time, as `23ffd8030`; terminal input is
+      next, after a design step for `with_alternate_screen`'s restore;
     - W5, Int32 and Float32, then moving the math functions into
       `float.brp` and `int.brp` once its seed rotation lands (G1, revised);
     - Spike W, a window in plain C.

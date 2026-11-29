@@ -436,6 +436,49 @@ need.
     - code review: 0 blockers, and 1 should-fix, the JDK mapping, which was
       taken.
   - **Evidence:** `build/games/w0-random/` in the main checkout.
+- **Landing 4, time:** `23ffd8030`, 2026-11-28.
+  - **The change:**
+    - `time`'s `Duration`, never negative, with saturating constructors and
+      arithmetic, in the concurrency plan's shape;
+    - `io/clock`'s `elapsed`, `sleep` and `sleep_until`, on two natives,
+      `clock.elapsed` and `clock.sleep`;
+    - `elapsed()` counts from program start. The emitted `main` calls
+      `blorp_clock_start()` when a program reads the clock, through a
+      `clock_origin` runtime requirement, so other programs get the same
+      `main` as before.
+
+    It was ported from the prototype branch's `1ab888b3f`, with `match`, the
+    program-start origin, and `sleep_until`, which the prototype lacked.
+  - **G2:** this is the pre-fiber form. `CONCURRENCY_PLAN.md`'s landing 5
+    now says that it reuses `time.Duration`, and replaces and deletes
+    `io/clock`.
+  - **Oracle:**
+    - eight mutations each fail a named test, among them a first-reading
+      origin, a missing start call, and the saturation at INT64_MAX;
+    - the `clock/frames` fixture sleeps 30 ms before its first reading, so a
+      first-reading origin prints `False`.
+  - **Not provable without fault injection:** a `sleep_until` that sleeps
+    once without re-checking passes every test, since `nanosleep` never
+    returns early on a supported host. The loop is covered by its contract
+    tests only. Revisit when `simulate` gives a controllable clock.
+  - **Cost:** self-compile against `f9278b0d4`, fixed input, allocations
+    +0.0000% and instructions -0.06%, with the fixed-input C identical.
+  - **Lines:** production +98 net, against a ceiling of +115. Library +144,
+    against a ceiling of +180.
+  - **The `clock/frames` fixture:** 100,634 compile allocations, against a
+    ceiling of 100,640. Instruction samples of 633 M to 664 M, against a
+    ceiling of 764 M (+15% of the highest). The run makes 0 allocations.
+  - **Gates:**
+    - the full gate passes on the final commit, rebased onto `f9278b0d4`;
+    - Seed CI run 46206929925 is green on all targets;
+    - code review: 0 blockers, and 1 should-fix, the untested saturation,
+      which was taken.
+  - **Tooling friction found:**
+    - `make test-target-components` cannot run `clock_suite.brp` or the
+      e2e suites, since they declare no `TESTS` constant;
+    - `make test-e2e` does not rebuild the compiler, so a source mutation
+      tested that way is half applied.
+  - **Evidence:** `build/games/w0-time/` in the main checkout.
 
 ## W1: Spike W, a window in plain C
 
