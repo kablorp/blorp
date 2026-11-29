@@ -356,11 +356,13 @@ first precision from 6 to 17 significant digits that round-trips:
 `(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2` prints as
 `0.30000000000000004`.
 
-The `math` module has the Float functions and the conversions between Int and
-Float, from C's math library. Import them by name, or as methods with
-`math: Float methods, Int methods` to write `x.sqrt()` and `count.to_float()`:
+The `float` module has the Float functions and `to_int`, and `int` has
+`to_float`, all from C's math library. The prelude makes them methods, so
+`x.square_root()` and `count.to_float()` need no import. `PI`, and a function
+called with call syntax such as `atan2(dy, dx)`, are imported from `float`, as
+in `float: PI, atan2`:
 
-- `sqrt` (NaN below zero), `floor`, `ceil`, `round` (halves away from zero, so
+- `square_root` (NaN below zero), `floor`, `ceil`, `round` (halves away from zero, so
   `2.5` is `3` and `-2.5` is `-3`) and `trunc`;
 - `sin`, `cos` and `tan` in radians, `atan2(y, x)`, `exp`, `log` (natural:
   `-inf` at 0, NaN below it), `pow(base, exponent)` and the constant `PI`;
@@ -368,12 +370,11 @@ Float, from C's math library. Import them by name, or as methods with
   `INT_MAX`; an infinity is the nearer limit and NaN is 0;
 - `to_float(Int) -> Float` is the nearest Float, exact up to 2^53 in magnitude.
 
-`sqrt`, `floor`, `ceil`, `round`, `trunc` and both conversions are exact or
+`square_root`, `floor`, `ceil`, `round`, `trunc` and both conversions are exact or
 correctly rounded, so every platform gives the same bits. The other functions
 are the platform's libm, which may differ in the last bit between macOS and
 glibc, so a result that must replay bit for bit on every platform should not
-depend on them. They live in `math`, not `float`, because the pinned seed
-compiler reads `float.brp` and does not know their builtin labels.
+depend on them.
 
 The `bits` module works on an Int's 64 two's-complement bits: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,

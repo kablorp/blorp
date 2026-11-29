@@ -14,7 +14,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_methods` | the implicit import of library modules | pure |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure |
-| `bits`, `bool`, `float`, `int`, `math`, `uint8` | number, bit and Boolean operations | pure |
+| `bits`, `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `json` | RFC 8259 JSON | pure |
@@ -164,9 +164,9 @@ The original modules are preserved in the legacy
 Pass `blorp/standard_library` explicitly as the argument to `blorp compile --library-root`. Bare `int: add` imports resolve here; relative
 imports still resolve beside their importer. There is no host-library fallback.
 
-`math.brp` has the Float functions `sqrt`, `floor`, `ceil`, `round`, `trunc`,
+`float.brp` has the Float functions `square_root`, `floor`, `ceil`, `round`, `trunc`,
 `sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `pow` and `PI`, and the saturating
-`to_int(Float)` and nearest `to_float(Int)`; see
+`to_int(Float)`; `int.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../README.md#numbers-and-operators).
 
 `bits.brp` has `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the
