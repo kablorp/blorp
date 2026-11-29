@@ -1159,7 +1159,7 @@ with ownership unchanged and the output identical.
 `main.parse_command`.
 
 **The decoder witness** (`decoder/decoder.brp`). It runs 4,096 rounds that
-decode codes 2, 12 and −37 through `io/_errors.native_error_kind`, which
+decode codes 2, 12 and −37 through `_native_errors.native_error_kind`, which
 reads `NATIVE_ERROR_KINDS`. `decoder_static.py` hand-writes L2's C for that
 read.
 

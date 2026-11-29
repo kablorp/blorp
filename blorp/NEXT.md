@@ -131,7 +131,7 @@ done.
     deferred integer literals and the byte natives (`0bb93894d`), have
     landed. L2 pins the seed built from L1 (`blorp-seed-0bb93894dcf2`).
   - **Landed:** L3, the library: `_base`, `uint8.brp`, `bytes.brp`, and
-    `read_bytes`/`write_bytes` in `io/files/`. `LSP_PLAN.md`'s landing 6 needs
+    `read_bytes`/`write_bytes` in `files/`. `LSP_PLAN.md`'s landing 6 needs
     only L1; its console labels ride a later rotation. Its landing 8 can
     now proceed.
   - **Landed:** L4b. `String.byte_at` returns `Option[UInt8]` through
@@ -166,8 +166,8 @@ done.
     one inline row per name used in source with its span and the identity it
     resolves to; the console labels with their runtime; a seed rotation to
     `blorp-seed-4fee244ad96f`; and the byte console library, one module per
-    error type: `io/console/output` (`print`, `write`, `write_error`,
-    `flush`), `io/console/read_line` and `io/console/read_exact`. Then 9a,
+    error type: `console/output` (`print`, `write`, `write_error`,
+    `flush`), `console/read_line` and `console/read_exact`. Then 9a,
     the `blorp lsp` server core: the command, transport, lifecycle, UTF-8
     and UTF-16 positions, open documents and diagnostics (`src/lsp/`). Then
     9b: semantic tokens, with staleness, analysis on demand and watched
@@ -237,12 +237,6 @@ done.
     `make test` checks the whole library. Its landing is in review.
   - **Next:** a faster lexer and parser, which then carry most of a small
     compile's cost (the plan's "Adjacent problems").
-- **Library layout:** [`LIBRARY_LAYOUT_PLAN.md`](LIBRARY_LAYOUT_PLAN.md).
-  - **Status:** Keith approved it on 2026-11-29. It removes `io/`, so that
-    modules group by topic: `random` takes in `io/random`, and `time` takes
-    in `io/clock`. Keith decided that the clock stays in `time`, even after
-    fibers (D1), and that `random`'s names stay (D2).
-  - **Next:** the one landing.
 - **Cost quirks:** [`COST_QUIRKS_PLAN.md`](COST_QUIRKS_PLAN.md).
   - **Status:** Keith approved four stacked landings on 2026-11-12: L1,
     interpolation as one left-nested chain; L2, loop iterations ending the
@@ -323,7 +317,7 @@ None of these is planned yet. Each wants its own short design or brief.
     and String". It should say, as the `max` clash does, that the name is
     provided by the prelude, and its help should name only the user's function.
   - **A test-visible form of `private`.** Operation decoders and the native
-    protocol helpers in `io/_errors` are public for tests that pass literal
+    protocol helpers in `_native_errors` are public for tests that pass literal
     codes; they are internal APIs by convention.
   - **An opaque `DeclaredName`,** so a declaring site cannot skip its naming
     check even by calling the token reader directly. It needs the syntax
@@ -331,7 +325,7 @@ None of these is planned yet. Each wants its own short design or brief.
     hold the checked type: measured at +120 to +170 production lines and not
     done. Revisit with the LSP plan's name identities.
   - **Embedded-library size.** A trivial compile costs about 9% more
-    instructions since `Path` and the `io/files/` modules, because it follows
+    instructions since `Path` and the `files/` modules, because it follows
     the size of the embedded library text. `Path` stays an explicit import
     for the same reason (about +31,000 allocations and +26% instructions to
     compile an empty program as a prelude name). Option (b) of

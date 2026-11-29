@@ -379,9 +379,9 @@ which fills with zeros whatever the sign. They are functions, not operators,
 and `bits: Int methods` selects them as methods. Every operand is defined: a
 shift count outside 0 to 63 gives 0, as shifting every bit out would.
 
-The `random` module makes pseudo-random numbers purely. A `Random` generator
-is a value, and each draw returns its number beside the next generator, so a
-run follows from its seed and replays exactly:
+The `random` module's generator is pure; only its seeds read the operating
+system. A `Random` generator is a value, and each draw returns its number
+beside the next generator, so a run follows from its seed and replays exactly:
 
 ```blorp
 import:
@@ -405,7 +405,9 @@ from the same seed: `seeded` is `new SplittableRandom(seed)`, `next_int` is
 gives 0 where the JDK throws), `next_float` is `nextDouble()` and `split` is
 `split()`, returned as (parent, child). It is fast and good for simulations and
 games, and not cryptographic: do not use it for keys or tokens. Only a seed
-comes from outside the program, through [`io/random`](#random-seeds).
+comes from outside the program: `random_seed` in `random` reads it, and
+`random_generator`, `random_below` and `random_float` build on it (see
+[random seeds](#random-seeds)).
 
 `UInt8` is an unsigned byte, 0 to 255, declared by the base and available
 everywhere. Its operations wrap and never fail, like Int's:
@@ -987,7 +989,7 @@ evidence is rejected rather than becoming a runtime generic.
 
 ```blorp
 import:
-    io/console/output: print
+    console/output: print
 
 
 pure func total(values: List[Int]) -> Int:
@@ -1068,7 +1070,7 @@ in the order of the input:
 ```blorp
 import:
     concurrency: parallel_map
-    io/console/output: print
+    console/output: print
 
 
 pure func square(value: Int) -> Int:
@@ -1303,12 +1305,12 @@ row names one module:
 
 - `./name` and `../name` are relative to the importing file, without `.brp`;
   a bare path such as `int` is a module under the library root. A path may
-  pass through folders, as in `io/environment` or `./shared/names`, which name
-  `io/environment.brp` under the library root or `shared/names.brp` beside the
-  importing file. A module file beside a folder of the same name (`io.brp` and
-  `io/`) is rejected at an import that passes through that name, such as `io`,
-  `io/process` or `./io/process`, because the path would read as both a module and
-  a folder. Other imports are unaffected.
+  pass through folders, as in `files/read` or `./shared/names`, which name
+  `files/read.brp` under the library root or `shared/names.brp` beside the
+  importing file. A module file beside a folder of the same name (`files.brp`
+  and `files/`) is rejected at an import that passes through that name, such as
+  `files`, `files/read` or `./files/read`, because the path would read as both
+  a module and a folder. Other imports are unaffected.
 - `module: answer, Shape(Circle, Square)` selects functions and types. A union
   selection lists the constructors it imports, and `Shape()` imports the type
   alone. A selected type also makes the module's functions on it available
@@ -1363,10 +1365,11 @@ generic `max` and `min` of any `Orderable`, the conversions
 String, List, Option and Result. So `(42 + 1).to_string().length()`,
 `args.get(1).get_or("none")` and `done.not()` need no import. Other direct
 calls need named imports: console text output is in the prelude, while byte
-console I/O, files, processes and the environment are explicit imports. A user
+console I/O, files, processes, the environment, random seeds and the clock are
+explicit imports. A user
 module cannot declare `print`, `print_error`, `max` or `min` ("max is provided
 by the prelude", with the help "give this function another name"). Selecting
-what the prelude supplies, such as `print` from `io/console/output` or
+what the prelude supplies, such as `print` from `console/output` or
 `list: List methods`, is redundant but accepted: an import of a name already
 in scope enters once. A function is rejected as well when its name is a method
 the prelude provides and its first parameter could be that method's receiver.
@@ -1434,7 +1437,7 @@ in order, and ignore extra arguments.
 
 #### Current directory
 
-`io/environment: get_current_directory` is the impure
+`environment: get_current_directory` is the impure
 `get_current_directory() -> Result[Path, CurrentDirectoryError]`. Success is a
 `Path`: a nonempty absolute UTF-8 spelling. Failure is `NotFound`,
 `PermissionDenied`, `InvalidUtf8`, `Unreachable` (Linux's working directory
@@ -1444,10 +1447,10 @@ outside the process's root) or `OtherOs(errno)`; match on the variant, and
 
 #### Random seeds
 
-`io/random` makes seeds for [`random`](#numbers-and-operators)'s pure
-generators: `random_seed() -> Int` is 64 bits from the operating system's
-entropy source (getentropy), and `random_generator()` is
-`seeded(random_seed())`. `random_below(bound)` and `random_float()` seed a
+The `random` module also makes seeds for its own
+[pure generators](#numbers-and-operators): `random_seed() -> Int` is 64 bits
+from the operating system's entropy source (getentropy), and
+`random_generator()` is `seeded(random_seed())`. `random_below(bound)` and `random_float()` seed a
 generator and draw once, for a program that needs one number; for many, make
 one generator and draw from it. All four are impure and infallible: the
 entropy source does not fail on a supported system, and if it ever did the
@@ -1460,15 +1463,15 @@ nanoseconds that is never negative. `nanoseconds(count)`,
 `milliseconds(count)` and `seconds(count)` make one, saturating at `INT_MAX`
 nanoseconds (about 292 years) and giving zero for a negative count;
 `to_nanoseconds` and `to_seconds` (a Float) read one. `+` saturates, `-` stops
-at zero, and Durations compare with `==` and `<`. All of it is pure.
+at zero, and Durations compare with `==` and `<`. Duration is pure; the clock
+functions below are not.
 
-`io/clock` reads the clock and sleeps, for pacing a loop such as a game's
+The same module reads the clock and sleeps, for pacing a loop such as a game's
 frames:
 
 ```blorp
 import:
-    io/clock: elapsed, sleep_until
-    time: milliseconds
+    time: elapsed, milliseconds, sleep_until
 func main() -> Int:
     var deadline = elapsed()
     for _ in 0..3:
@@ -1489,12 +1492,11 @@ and at once when it already has, so a frame loop that adds its frame to the
 deadline and sleeps until it keeps its rate when one frame runs long. Both are
 impure and infallible.
 
-`io/clock` is the form before fibers: `sleep` blocks its thread. The
-[concurrency plan](CONCURRENCY_PLAN.md) puts `elapsed` and `sleep` in its
-`concurrency` module, where a sleep parks a fiber; its landing replaces
-`io/clock` and deletes it.
+The clock is the form before fibers: `sleep` blocks its thread. The clock stays
+in `time`; the [concurrency plan](CONCURRENCY_PLAN.md)'s landing 5 changes how
+`sleep` blocks, parking a fiber instead of the thread, and not where it lives.
 
-#### Paths and the fs library
+#### Paths and files
 
 A `Path` is a nonempty UTF-8 spelling with no NUL byte. `"a/b".to_path()` is the
 only way to make one and returns `Result[Path, PathError]`, so an empty or NUL
@@ -1510,7 +1512,7 @@ swapped arguments no longer type-check. Notes:
 - Equality is byte-wise on the spelling, so `a//b` differs from `a/b`, and the
   NFC and NFD spellings of one name are different paths.
 
-Each file operation lives in its own module under `io/files/` (`read`, `write`,
+Each file operation lives in its own module under `files/` (`read`, `write`,
 `entry`, `list`, `create_directory`, `remove_file`, `remove_directory`,
 `remove_tree`, `rename`, `temporary_directory`), which also declares the error
 union of its operations. A union holds only the failures its operations can
@@ -1519,7 +1521,7 @@ variant, so a caller matches exactly:
 
 ```blorp
 import:
-    io/files/read: ReadError, read_text
+    files/read: ReadError, read_text
     path: Path
 
 func settings(path: Path) -> Result[String, ReadError]:
@@ -1530,7 +1532,7 @@ func settings(path: Path) -> Result[String, ReadError]:
 ```
 
 An error implements `Stringable` with fixed text: write `"${path}: ${error}"`
-to read `settings.conf: no such file`. `json.ParseError` and the `io/process`
+to read `settings.conf: no such file`. `json.ParseError` and the `process`
 errors do the same; match on the variant, never on the text.
 
 The library reads and atomically writes UTF-8 text files (`read_text`,
@@ -1542,13 +1544,13 @@ directory to a callback (`with_temporary_directory`). The
 [library README](standard_library/README.md#the-file-modules) owns every
 operation's contract, edge cases and limits.
 
-For bounded binary I/O, `io/files/read` lends a `Reader` to
+For bounded binary I/O, `files/read` lends a `Reader` to
 `with_reader(path, body, on_error)`, and `read_chunk(reader)` returns
 `Result[Option[Bytes], ReadError]`. `None` means EOF; a nonempty `Some` holds
 at most 64 KiB and may be shorter, without character or line boundaries. A
 FIFO's EOF is final: there the reader lets go of the FIFO, so a later writer
 finds no reader, and every later `read_chunk` returns `None` at once.
-`io/files/write` lends a `Writer` to
+`files/write` lends a `Writer` to
 `with_atomic_writer(path, body, on_error)`; `write_all(writer, data)` writes
 every byte of a `Bytes` value before returning. The scopes are generic in the
 body's success/error types, with a pure converter for their own open or finish
@@ -1566,8 +1568,8 @@ An error from the final directory flush can follow a successful rename, so
 that error does not mean the old target is still present. `fold_lines`'s step
 is also scoped, so it can capture a Writer while normalizing text lines.
 
-`io/process` runs a program and captures its output (`command`, `capture`,
-`output`, `find_program`); `io/terminal` runs one on this terminal (`terminal_command`,
+`process` runs a program and captures its output (`command`, `capture`,
+`output`, `find_program`); `terminal` runs one on this terminal (`terminal_command`,
 `run`, `exit_interrupted`). Their contract is in the
 [standard library README](standard_library/README.md#process-execution).
 
@@ -1631,7 +1633,7 @@ Raw filesystem handle builtins are private library mechanisms: `fs.open_read`,
 `fs.next_lines`, `fs.close`, `fs.read_chunk`, `fs.writer_begin`,
 `fs.writer_write_all`, `fs.writer_finish` and `fs.writer_discard` may only be
 implemented by loader-designated library modules. Application declarations are
-rejected at the builtin label; use the `io/files` operations instead. Selecting a
+rejected at the builtin label; use the `files` operations instead. Selecting a
 custom `--library-root` explicitly trusts that library implementation.
 
 The native chunk contract is `Int -> Result[List[UInt8], Int]`: it returns at
@@ -1647,7 +1649,7 @@ these compiler mechanisms.
 The console builtins `console.write`, `console.write_error`, `console.flush`,
 `console.read_line` and `console.read_exact` carry standard streams as bytes,
 and any module may declare them: they take no handle. Each returns
-`Result[_, Int]`, and its error is the `io/_errors` code (EISDIR is the
+`Result[_, Int]`, and its error is the `_native_errors` code (EISDIR is the
 `IsADirectory` kind, any other errno is sent negated), not a raw errno. Write
 takes a `List[UInt8]` and returns `Result[Void, Int]`, through the stdio buffer
 that `print` shares, so their order holds; `flush` sends it. `read_line`
@@ -1666,16 +1668,16 @@ closes standard output at exit under that guard, so the final flush cannot
 raise SIGPIPE. `process.run` and `process.exit_interrupted` also flush standard
 output under the guard, and close it at exit the same way.
 
-The library exposes them as bytes under `io/console/`, one module per error
+The library exposes them as bytes under `console/`, one module per error
 type:
 
-- `io/console/output`: `print` and `print_error` for text lines, and
+- `console/output`: `print` and `print_error` for text lines, and
   `write(data: Bytes)`, `write_error(data: Bytes)` and `flush()`. They return
   `Void`: a write a closed pipe refuses is dropped, by design.
-- `io/console/read_line`: `read_line() -> Result[Option[Bytes], ReadLineError]`
+- `console/read_line`: `read_line() -> Result[Option[Bytes], ReadLineError]`
   gives the line without its LF or a CR just before it (a lone CR stays), a
   last line without an LF as it is, and `None` at end of input.
-- `io/console/read_exact`:
+- `console/read_exact`:
   `read_exact(byte_count: Int) -> Result[Option[Bytes], ReadExactError]` gives
   exactly that many bytes; `Some` of the empty bytes for a count of zero or
   less; `None` when input ended before the first byte; and `Err(EndedEarly(n))`
@@ -1698,9 +1700,9 @@ end a line. The editor sends each open file's whole text with every change.
 Each open file is the root of its own program: the file, the modules it
 imports and the standard library built into blorp, which every analysis reads,
 as `blorp compile` does. A library declaration is a `blorp-library:` location,
-such as `blorp-library:///io/console/output.brp`: the file's path below the
+such as `blorp-library:///console/output.brp`: the file's path below the
 library root, percent-encoded, with no host. A client may leave out the empty
-authority, as in `blorp-library:/io/console/output.brp`, which names the same
+authority, as in `blorp-library:/console/output.brp`, which names the same
 file. The server serves these files with
 LSP 3.18's `workspace/textDocumentContent`, so it needs a client that sends the
 `workspace.textDocumentContent` capability in `initialize`; it then answers
@@ -2187,7 +2189,7 @@ The embedded standard library is a generated module,
 imports. The seed builds [`scripts/embed_library.brp`](scripts/embed_library.brp),
 and `make -C blorp compiler` runs it whenever a library file, a library folder
 or the generator changes. It embeds every `.brp` file under the library at any
-depth, named by its path below the root, such as `io/files/read.brp`. Anything that
+depth, named by its path below the root, such as `files/read.brp`. Anything that
 compiles `src/main.brp` directly (a benchmark recipe, a seed workflow) must run
 `make -C blorp build/generated/embedded_library.brp`
 first. The generated file is not formatted, and the repository formatting

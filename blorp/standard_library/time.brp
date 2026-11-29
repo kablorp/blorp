@@ -1,9 +1,10 @@
--- Duration, a length of time, and its pure arithmetic. io/clock reads the clock
--- and sleeps. This is the shape blorp/CONCURRENCY_PLAN.md gives the `time`
--- module: Equatable and Orderable, constructors and arithmetic that saturate,
--- and no negative durations.
+-- Duration, a length of time, and its pure arithmetic, then the clock that
+-- reads and sleeps. Duration has the shape blorp/CONCURRENCY_PLAN.md gives it:
+-- Equatable and Orderable, constructors and arithmetic that saturate, and no
+-- negative durations.
 import:
-    _base: Int, Float, Bool, Equatable, Orderable, Addable, Subtractable
+    _base: Int, Float, Void, Bool, Result(Ok, Err), Equatable, Orderable, Addable, Subtractable
+    _native_errors: fault, other_os_number
     int: INT_MAX
     math: to_float
 
@@ -87,3 +88,53 @@ implements Subtractable for Duration:
                     Underlying(0)
                 else:
                     Underlying(left_count - right_count)
+
+
+-- The monotonic clock and a sleep, for pacing a loop such as a game's frames.
+-- `sleep` blocks its thread until fibers land. The C side is
+-- src/common/codegen/runtime/clock.brp.
+
+
+-- Each native fails only with an errno that supported systems never report,
+-- sent as an OtherOs code.
+private func native_elapsed() -> Result[Int, Int]:
+    builtin("clock.elapsed")
+
+
+private func native_sleep(count: Int) -> Result[Void, Int]:
+    builtin("clock.sleep")
+
+
+-- The time since the program started, as the concurrency plan's `elapsed()` is,
+-- so a program's first reading is already the time its start-up took. Use it for
+-- durations, as `elapsed() - start`. It is monotonic, so setting the wall clock
+-- never moves it, and it counts only time the computer is awake.
+func elapsed() -> Duration:
+    match native_elapsed():
+        Ok(count): nanoseconds(count)
+        Err(code): fault("the monotonic clock failed with error ${other_os_number(code)}")
+
+
+-- Blocks this thread for at least `duration`, and a little more as the system
+-- schedules it. A signal does not cut it short. A zero Duration returns at once.
+func sleep(duration: Duration) -> Void:
+    match native_sleep(duration.to_nanoseconds()):
+        Ok(_):
+            void
+        -- Annotated, since fault is generic in its result and Void is not inferred.
+        Err(code):
+            stopped: Void = fault("sleeping failed with error ${other_os_number(code)}")
+            stopped
+
+
+-- Returns once elapsed() has reached `deadline`, a Duration on the same clock;
+-- at once when it already has. A frame loop adds its frame to the deadline and
+-- sleeps until it, so a slow frame shortens the next wait instead of drifting.
+func sleep_until(deadline: Duration) -> Void:
+    var now = elapsed()
+
+    while now < deadline:
+        sleep(deadline - now)
+        now = elapsed()
+
+    void

@@ -193,7 +193,7 @@ waits. `flush` covers output that no read follows.
 
 **Rejected:** `print(text, ending = "")` (named optional arguments),
 dropping `print`'s newline (breaks every call), and `read_bytes(n)` and
-`write_bytes(data)`, which clash with `io/files`'s.
+`write_bytes(data)`, which clash with `files`'s.
 
 ### The server
 
@@ -228,7 +228,7 @@ percent-encoded.
 a folder in `/tmp` for an editor to open; landing 13 drops the folder, its
 shutdown order and 9c's open folder items.
 - **URIs.** A library location is a hierarchical URI with no authority, such
-  as `blorp-library:///io/console/output.brp`: the file's path below the
+  as `blorp-library:///console/output.brp`: the file's path below the
   library root, percent-encoded as `file_uri` does. `uri_path` reads only
   `file:` URIs, so a decoder joins it, and open library files are keyed by
   the decoded path. `didOpen` tells a library file by its scheme, and `targets`
@@ -1436,7 +1436,7 @@ and `CheckFailure` (`TypeReferent` of an `OpaqueHead`), `Result` (of a
 **The console**, reviewed for ergonomics, in one module per error type:
 
 ```blorp
--- io/console/output.brp, beside print and print_error.
+-- console/output.brp, beside print and print_error.
 -- The bytes exactly as given; no newline is added. Output a closed pipe
 -- refuses is dropped, under the SIGPIPE guard `capture` already uses, so a
 -- client that has gone does not end the program.
@@ -1446,7 +1446,7 @@ func write_error(data: Bytes) -> Void
 func flush() -> Void
 
 
--- io/console/read_line.brp. Each read has its own exact error union, as the
+-- console/read_line.brp. Each read has its own exact error union, as the
 -- library's convention requires; variant names are unique within a module, so
 -- each union has its own module. Both implement Stringable.
 fixed union ReadLineError:
@@ -1456,13 +1456,13 @@ fixed union ReadLineError:
     OtherOs(Int)
 
 
--- Bytes, unlike `io/files`'s String line functions: those before the next LF,
+-- Bytes, unlike `files`'s String line functions: those before the next LF,
 -- without it or a CR just before it (a lone CR stays). A last line with no
 -- LF comes as it is; None once input has ended.
 func read_line() -> Result[Option[Bytes], ReadLineError]
 
 
--- io/console/read_exact.brp.
+-- console/read_exact.brp.
 fixed union ReadExactError:
     -- Input ended after this many of the bytes asked for.
     EndedEarly(Int)
@@ -1481,7 +1481,7 @@ The transport counts and sends the same bytes:
 ```blorp
 import:
     bytes: Bytes, String methods
-    io/console/output: write, flush
+    console/output: write, flush
     json: Json, render
 
 
@@ -1497,8 +1497,8 @@ A text prompt converts once each way, and needs no flush:
 ```blorp
 import:
     bytes: Bytes, String methods
-    io/console/output: write
-    io/console/read_line: read_line
+    console/output: write
+    console/read_line: read_line
 
 
 func main() -> Int:
@@ -1559,7 +1559,7 @@ union Command:
 
 **May touch:** `src/common/syntax/`, `src/format/`,
 `src/common/analysis/{check,namespace,load}/`, the new `src/lsp/`,
-`src/main.brp` (the `Command` case and overview), `io/console`, the runtime,
+`src/main.brp` (the `Command` case and overview), `console`, the runtime,
 the builtin tables, `editor/`, the README and the tests.
 
 **Not:** hover, signature help, rename, formatting through the server,
@@ -1604,7 +1604,7 @@ backs it out; for landing 7, re-pinning the previous seed does.
 5. **Name uses**, always recorded.
 6. **Console labels:** builtin labels, runtime and emission, no library.
 7. **Seed rotation**, pinning `blorp-seed-4fee244ad96f`.
-8. **The `io/console` functions.**
+8. **The `console` functions.**
 9. **`blorp lsp`**, in three landings (Keith, 2026-11-17): **9a** the
    command, transport, lifecycle, positions, open documents and diagnostics;
    **9b** semantic tokens, staleness and watched files; **9c** definition,
@@ -2265,7 +2265,7 @@ life took 12.6 ms against 12.8 ms before (101 runs).
   loader's two path accessors.
 - **The library as a view (Keith, 2026-11-18).** Review found that analysing
   `LibraryDirectory(folder)` let an editor's save change the library for the
-  rest of a session, and `io/files` cannot make a file read-only. Keith
+  rest of a session, and `files` cannot make a file read-only. Keith
   rejected a permissions API (several landings, consumers still
   speculative, and an IDE can clear a read-only flag) and chose this:
   analyses read the embedded library, the folder is written only to be
@@ -2292,7 +2292,7 @@ life took 12.6 ms against 12.8 ms before (101 runs).
     exits 4.
 - **Tests.** Definition and references for every referent kind, the view
   classification, the library-diagnostic location, and an e2e session that
-  overwrites the view's copy of `io/console/output.brp` mid-session and gets
+  overwrites the view's copy of `console/output.brp` mid-session and gets
   identical replies. That one runs through a small `sh` driver over a FIFO,
   since `capture` sends stdin whole; it only orchestrates, and the review
   found it needs no approval. Each mutation, run alone, failed its tests;
@@ -3105,7 +3105,7 @@ Each landing starts with a failing test.
 | 4 | Existing suites, unchanged. |
 | 5 | One case per `Referent` case, checking the use's span and, through `declaration_span`, its declaration's. Mutation proof: stop recording one case, and only its test fails. |
 | 6 | Direct C tests of the natives, under `test/test_common/test_codegen/test_runtime/`. |
-| 8 | e2e programs through `capture`: LF and CRLF, a last line without LF, header and body in one chunk, a short `read_exact`, a zero count at end of input, bytes that are not UTF-8 through each read, `write` output before a read, `print` and `write` output in order, a write after the reader closes, and `write` imported beside `io/files/write`'s `write_text`. |
+| 8 | e2e programs through `capture`: LF and CRLF, a last line without LF, header and body in one chunk, a short `read_exact`, a zero count at end of input, bytes that are not UTF-8 through each read, `write` output before a read, `print` and `write` output in order, a write after the reader closes, and `write` imported beside `files/write`'s `write_text`. |
 | 9a | `test/test_lsp/`: framing; a body that is not UTF-8; positions for `é`, an astral emoji and `\r`; lifecycle errors; a shared file's diagnostics; each message through `receive`. An e2e session in `cli.brp` runs `initialize` through `exit` and checks replies, a diagnostic and the status. |
 | 9b | Token splitting; a broken file's lexer tokens; staleness after a new import, a late open, a shared file's edit and a close. |
 | 9c | Each request through `receive`. |

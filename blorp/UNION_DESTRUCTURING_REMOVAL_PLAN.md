@@ -85,7 +85,7 @@ scope only after the `match`, so nothing is shadowed. This compiles today,
 and works as a `concurrent:` task.
 
 **Rejected: nesting the rest of the body inside the arm.** It moves up to 40
-lines one level right in `Dict` and `io/files`, and puts a statement body in
+lines one level right in `Dict` and `files`, and puts a statement body in
 an arm, where every other arm in the source is short.
 
 Some functions destructure twice in a row (`bytes.brp:64`, `:83`, `:91`;
@@ -94,8 +94,8 @@ cost more lines than the rest.
 
 **Three sites are resources:**
 
-- `Reader.Underlying(handle) = reader`, twice in `io/files/read.brp`;
-- `Writer.Underlying(handle) = writer`, once in `io/files/write.brp`.
+- `Reader.Underlying(handle) = reader`, twice in `files/read.brp`;
+- `Writer.Underlying(handle) = writer`, once in `files/write.brp`.
 
 Today a resource union cannot be matched at all (`MatchedResource`,
 `bodies.brp:296`), so this plan must open one form for them (rule 2).

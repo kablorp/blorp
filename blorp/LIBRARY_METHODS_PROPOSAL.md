@@ -7,7 +7,7 @@ A proposal for Keith, 2026-11-22. **Keith chose design 2 on 2026-11-22**
 
 User modules now receive Option's, Result's and Bool's methods from the
 prelude. Library modules receive no prelude, so 27 rows in 19 of them remain:
-13 `result: Result methods` (mostly `io/files/*`), 7 `option: Option methods`
+13 `result: Result methods` (mostly `files/*`), 7 `option: Option methods`
 and 7 `bool: Bool methods`. The prelude's own three rows define it and stay.
 Giving library modules the prelude as it is would create load cycles, because
 the prelude imports `dict`, `list`, `string` and the rest.
@@ -32,7 +32,7 @@ prelude, except the modules it imports: `option`, `result` and `bool`.
 - **Why no cycle:** those three import only `_base`. If one of them later
   imports another library module, the existing cycle check in `seal_program`
   rejects it there.
-- **Example:** `io/files/write.brp` drops `result: Result methods` and still
+- **Example:** `files/write.brp` drops `result: Result methods` and still
   writes `.map_err(...)`.
 - **Scope:** `assemble.brp` adds an edge as `PreludeEdge` does, `namespace.brp`
   passes on the selections as `provided` does, and the loader assigns the
@@ -89,7 +89,7 @@ What it showed:
 
 - It compiles the compiler, and that compiler reproduces its own C
   (`70e6a4f5edf4f69f`).
-- `io/files/write.brp` without its `Result methods` row compiles. The base
+- `files/write.brp` without its `Result methods` row compiles. The base
   compiler reports `unknown function`.
 - `option.brp`, a set member, calling `.not()` is rejected with "no method not
   for Bool is in scope".

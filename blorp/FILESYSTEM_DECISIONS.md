@@ -53,7 +53,7 @@ has risen by about 0.18%.
 - **R3.** Console output (`print`, `print_error`) is in the prelude; all other
   IO stays an explicit import. Amended 2026-11-10 from "IO stays an explicit
   import, and the prelude does not change". Amended 2026-11-11: each file
-  operation is an explicit import of its own `io/files/` module, and `Path` stays
+  operation is an explicit import of its own `files/` module, and `Path` stays
   an explicit import too, because landing 8, which would have put `Path` and
   `to_path` in the prelude, was dropped.
 - **R4, from the roadmap.** Paths stay `String`. Errors carry fixed text, never `strerror` text.
@@ -270,7 +270,7 @@ borrowed accumulator must not become the foundation of bulk collection:
 growing a List in it copies the accumulated prefix.
 
 Today `with_descriptor` in `standard_library/io/fs/read.brp` (now `with_reader`
-in `io/files/read.brp`) keeps a private descriptor alive around an ordinary
+in `files/read.brp`) keeps a private descriptor alive around an ordinary
 callback:
 
 ```blorp
@@ -293,13 +293,13 @@ before a public reader or writer is introduced.
 
 #### Public surface and syntax
 
-Keep the existing `io/files/read` and `io/files/write` modules and error unions.
+Keep the existing `files/read` and `files/write` modules and error unions.
 The first public surface is exactly these four operations and two resource
 declarations; signatures below are proposed syntax, not available today.
 The qualifier belongs after the parameter's colon, before its callable type.
 
 ```blorp
--- In io/files/read. Construction/projection remain owner-module-only.
+-- In files/read. Construction/projection remain owner-module-only.
 resource type Reader = Int
 
 func with_reader[T, E](
@@ -314,7 +314,7 @@ func with_reader[T, E](
 func read_chunk(reader: Reader) -> Result[Option[Bytes], ReadError]:
     ...
 
--- In io/files/write. The Int carries a private native transaction, not a file fd.
+-- In files/write. The Int carries a private native transaction, not a file fd.
 resource type Writer = Int
 
 func with_atomic_writer[T, E](

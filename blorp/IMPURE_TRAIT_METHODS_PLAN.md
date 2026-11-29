@@ -50,7 +50,7 @@ whose help the contract makes impossible to follow):
 
 ```blorp
 import:
-    io/files/write: Writer
+    files/write: Writer
 
 trait Described:
     pure func describe(self: Self) -> String
@@ -702,7 +702,7 @@ p10.brp:5:30: note: in Described.describe: pure functions cannot take the resour
 ```blorp
 import:
     bytes: Bytes
-    io/files/write: Writer, WriteError, write_all
+    files/write: Writer, WriteError, write_all
 
 trait Described:
     pure func describe(self: Self) -> String

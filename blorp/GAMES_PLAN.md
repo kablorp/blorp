@@ -53,7 +53,7 @@ appears only behind small C adapters.
 - gamepads and touch input;
 - any particular game.
 
-Saving and loading is already covered by `io/files`. Images are decoded and
+Saving and loading is already covered by `files`. Images are decoded and
 encoded in W9; asset pipelines are not.
 
 Int32, Float32 and the FFI prepare the ground for audio and the GPU.
@@ -250,7 +250,7 @@ and `shift_right`. Shifts are logical, a count outside 0 to 63 gives 0, and
 nothing reaches C's undefined behaviour. A sign-preserving shift waits for a
 need.
 
-**Randomness (`random` and `io/random`).**
+**Randomness (`random`).**
 - **The generator:** `Random`, a union with a private variant, so only its
   module builds or reads one. Every draw returns the value and the next
   generator:
@@ -311,7 +311,7 @@ need.
   `io/clock` (`LIBRARY_LAYOUT_PLAN.md` D1). Landing 5 changes how `sleep`
   blocks, not where it lives.
 
-**Terminal input (`io/terminal`).**
+**Terminal input (`terminal`).**
 - **The design:** `TERMINAL_INPUT_PLAN.md`, approved 2026-11-28 (G25 to
   G33). It is the specification for this area, and its two landings, A and
   B, are ready to brief.
@@ -423,7 +423,7 @@ need.
 - **Landing 3, randomness:** `d1048b452`, 2026-11-28.
   - **The change:** `random`, a pure SplitMix64 generator in Blorp that
     draws what `java.util.SplittableRandom` draws, call for call, with a
-    derived gamma for each `split`. `io/random` gives `random_seed` from
+    derived gamma for each `split`. `random` also gives `random_seed` from
     `getentropy`, through a new `system.random_seed` native, and the
     conveniences. It was ported from the prototype branch's `030a21756` and
     `e3e190e26`, with four required changes:
@@ -719,7 +719,7 @@ NaN goes quiet with no trap, as long as C leaves the FP environment alone
   name.
 - **Foreign declarations are `private`.** A public one is rejected, with
   help that shows the wrapper pattern. By convention they are named
-  `native_…`, as `io/files/read.brp`'s natives are today.
+  `native_…`, as `files/read.brp`'s natives are today.
 
 A sketch for the FFI plan's reviewers, not a settled spelling:
 
@@ -1457,7 +1457,7 @@ size. macOS first.
     return `Void` and the loop loses its error plumbing.
 
 **How `with_window` works.** The same way `with_reader` works in
-`io/files/read.brp`:
+`files/read.brp`:
 1. The library opens the window through a private foreign function.
 2. It wraps the handle in the resource.
 3. It lends the resource to the caller's body.
@@ -1515,7 +1515,7 @@ mapper, `pure func unchanged(error: WindowError) -> WindowError: error`:
 
 ```blorp
 import:
-    io/console/output: print_error
+    console/output: print_error
     window: Window, WindowError, WindowEvent(CloseRequested), with_window, present, poll_events
 
 -- `?=` may not appear inside a loop (Keith, 2026-10-15), so a failure
@@ -1672,10 +1672,10 @@ module waits for W0.
 | `Int.abs` | the prototype writes `difference.max(-difference)` | add it, wrapping at INT_MIN as negation does |
 | `UInt8.to_float` | `channel.to_int().to_float()` | add it |
 | Float bits | a state hash spells every Float as text, about 40 KB per hash | `to_bits(Float) -> Int` and `float_from_bits(Int) -> Float`, natives. A name of its own avoids a clash with a later `float32_from_bits`, since both take an Int. A negative Float gives a negative Int. NaN's sign differs between x86-64 and arm64 (`CTFE_PLAN.md`), so the bits are exact but not the same everywhere for NaN. |
-| Text to stdout without a newline | a frame goes through `write(to_bytes(text))`, a copy | `print_inline(text)` and `print_error_inline(text)` in `io/console/output`, which pair with `print` and `print_error` and do not read like `io/files`' `write_text(path, text)` |
+| Text to stdout without a newline | a frame goes through `write(to_bytes(text))`, a copy | `print_inline(text)` and `print_error_inline(text)` in `console/output`, which pair with `print` and `print_error` and do not read like `files`' `write_text(path, text)` |
 | An alternate-screen scope's restore | Ctrl-C leaves a full-screen program's alternate screen and hidden cursor behind, and the prototype needed a shell wrapper | Designed in `TERMINAL_INPUT_PLAN.md`, landing B: the handler that restores raw mode also leaves the alternate screen, and a pty test proves each path. |
 | Key decoding | an arrow key is an escape sequence, which can arrive split across two `read_input` results | a decoder that returns the keys it finds and carries an unfinished sequence to the next result. It follows `TERMINAL_INPUT_PLAN.md`'s landing A; until then, its README gives the rule: keep leftover bytes and put them before the next result. |
-| `fault` | lives in `io/_launch` and prints "process runtime defect" | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take |
+| `fault` | lives in `_native_errors` and prints "process runtime defect" | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
 **Dropped from revision 1: `cycled(values, index)`.**
