@@ -30,8 +30,9 @@ CONSOLE_HELPERS_RUNTIME: String =
         | * the program would die of SIGPIPE instead of exiting with its status: a failed
         | * fflush keeps the buffer, so stdio's flush would retry. fclose flushes once under
         | * the guard and removes the stream, leaving nothing for stdio. It flushes what print
-        | * buffered too, or drops it when the reader has gone. No other atexit handler
-        | * exists, so nothing runs after this one and writes stdout; keep it that way. It
+        | * buffered too, or drops it when the reader has gone. The only other atexit handler,
+        | * the terminal's (terminal.brp), is registered after this one, so it runs first, and
+        | * writes nothing: nothing that runs after this one writes stdout; keep it that way. It
         | * allocates nothing, and the leak check, which runs inside main, has finished. */
         |static pthread_once_t blorp_console_exit_once=PTHREAD_ONCE_INIT;
         |static void blorp_console_close_stdout(void){
@@ -42,10 +43,11 @@ CONSOLE_HELPERS_RUNTIME: String =
         |blorp_restore_sigpipe(&guard,failed&&errno==EPIPE);
         |}
         |static void blorp_console_register_exit(void){(void)atexit(blorp_console_close_stdout);}
-        |/* No retry on EINTR here: Blorp installs no catching signal handler, so a write or
-        | * flush sees it only under a handler installed elsewhere without SA_RESTART, and then
-        | * reports EINTR as its error. Some bytes may already be out when a write reports any
-        | * error. The reads retry, because a retried read cannot duplicate anything. */
+        |/* No retry on EINTR here: Blorp's catching signal handlers, the terminal's, all use
+        | * SA_RESTART, so a write or flush sees EINTR only under a handler installed elsewhere
+        | * without it, and then reports it as its error. Some bytes may already be out when a
+        | * write reports any error. The reads retry, because a retried read cannot duplicate
+        | * anything. */
         |/* Sends the stream's buffer under the SIGPIPE guard, so a reader that has gone
         | * yields EPIPE and not the end of the program. Returns 0 or the errno. */
         |int blorp_console_flush_stream(FILE *stream){
@@ -106,10 +108,12 @@ CONSOLE_FLUSH_RUNTIME: String =
 
 
 -- Standard input as the runtime owns it (CONCURRENCY_PLAN.md, "Cancelling
--- natives"). Only the two reads select it, so a program that only writes has
--- none of it, and both call every function here, so they are static. It comes
--- after CONSOLE_HELPERS_RUNTIME, whose error codes it reports, and
--- READINESS_RUNTIME, whose wait it makes.
+-- natives"). Only its three readers select it, read_line, read_exact and
+-- terminal.read_input, so a program that only writes has none of it.
+-- read_input calls neither the give-back nor the refill, so the functions have
+-- external linkage, as fs's partly used helpers do. It comes after
+-- CONSOLE_HELPERS_RUNTIME, whose error codes it reports, and READINESS_RUNTIME,
+-- whose wait it makes.
 CONSOLE_INPUT_RUNTIME: String =
     raw
         |
@@ -130,23 +134,23 @@ CONSOLE_INPUT_RUNTIME: String =
         |    size_t start,length,capacity;
         |    int fifo_ended; /* a read(2) returned the end of a FIFO or pipe on descriptor 0: every later read gets the end */
         |} blorp_console_input={PTHREAD_MUTEX_INITIALIZER,NULL,0,0,0,0};
-        |static void blorp_console_broken(const char *rule){
+        |void blorp_console_broken(const char *rule){
         |fprintf(stderr,"error: console invariant broken: %s\n",rule);
         |abort();
         |}
         |/* Held for a whole read. An in-place read, with no kernel running, may wait for it. A cancellable read never may:
         |   landing 5's kernel admits one console reader at a time, through a wait a cancel ends, and a read that waited
         |   here could not see its cancel until the one ahead of it finished. */
-        |static void blorp_console_lock_line(int cancel){
+        |void blorp_console_lock_line(int cancel){
         |const int code=cancel<0?pthread_mutex_lock(&blorp_console_input.line):pthread_mutex_trylock(&blorp_console_input.line);
         |if(code==EBUSY)blorp_console_broken("a cancellable console read found the line lock held: the kernel admits one console reader at a time");
         |if(code!=0)blorp_console_broken("the console's line lock failed");
         |}
-        |static void blorp_console_unlock_line(void){
+        |void blorp_console_unlock_line(void){
         |(void)pthread_mutex_unlock(&blorp_console_input.line);
         |}
         |/* Makes the empty `pending` hold at least `count` bytes, and at least one step, so a read(2) never asks for less. */
-        |static void blorp_console_reserve(size_t count){
+        |void blorp_console_reserve(size_t count){
         |if(blorp_console_input.capacity>=count)return;
         |const size_t capacity=count<BLORP_CONSOLE_INPUT_STEP?BLORP_CONSOLE_INPUT_STEP:count;
         |free(blorp_console_input.pending);
@@ -158,17 +162,43 @@ CONSOLE_INPUT_RUNTIME: String =
         |blorp_console_input.capacity=capacity;
         |}
         |/* Moves the first `count` bytes of `pending`, which holds at least that many, to `into`. */
-        |static void blorp_console_take(uint8_t *into,size_t count){
+        |void blorp_console_take(uint8_t *into,size_t count){
         |memcpy(into,blorp_console_input.pending+blorp_console_input.start,count);
         |blorp_console_input.start+=count;
         |blorp_console_input.length-=count;
         |}
         |/* A cancelled read's bytes, back into `pending`. It is empty, since a read waits only once it has taken all of it. */
-        |static void blorp_console_give_back(const uint8_t *bytes,size_t count){
+        |void blorp_console_give_back(const uint8_t *bytes,size_t count){
         |blorp_console_reserve(count);
         |if(count>0)memcpy(blorp_console_input.pending,bytes,count);
         |blorp_console_input.start=0;
         |blorp_console_input.length=count;
+        |}
+        |enum blorp_console_fill_result {
+        |    BLORP_CONSOLE_FILLED,      /* `pending` holds what one read(2) gave */
+        |    BLORP_CONSOLE_FILL_ENDED,  /* the read gave 0 */
+        |    BLORP_CONSOLE_FILL_AGAIN,  /* a signal, or a ready descriptor another reader drained: wait again */
+        |    BLORP_CONSOLE_FILL_FAILED  /* the error's code is in *error */
+        |};
+        |/* Fills the empty `pending` with one read(2) of descriptor 0, once blorp_wait_readable has said how the read will
+        |   go: bytes, the end of input or an error, which the read then reports. Waiting, not O_NONBLOCK, leaves the open
+        |   file description the parent shares untouched.
+        |   A signal waits again. So does EAGAIN, from a description the parent made O_NONBLOCK, but only when the wait said
+        |   the descriptor was ready, so another reader drained it after the wait. When the wait could not watch the
+        |   descriptor, waiting again could spin, so EAGAIN is reported, as stdio's read reported it. */
+        |enum blorp_console_fill_result blorp_console_fill(enum blorp_readiness readiness,int64_t *error){
+        |blorp_console_reserve(1);
+        |const ssize_t received=read(STDIN_FILENO,blorp_console_input.pending,blorp_console_input.capacity);
+        |if(received>0){
+        |blorp_console_input.start=0;
+        |blorp_console_input.length=(size_t)received;
+        |return BLORP_CONSOLE_FILLED;
+        |}
+        |if(received==0)return BLORP_CONSOLE_FILL_ENDED;
+        |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
+        |if(errno==EINTR||drained)return BLORP_CONSOLE_FILL_AGAIN;
+        |*error=blorp_console_error(errno);
+        |return BLORP_CONSOLE_FILL_FAILED;
         |}
         |enum blorp_console_refill_result {
         |    BLORP_CONSOLE_REFILLED,   /* `pending` holds what one read(2) gave */
@@ -176,38 +206,25 @@ CONSOLE_INPUT_RUNTIME: String =
         |    BLORP_CONSOLE_CANCELLED,
         |    BLORP_CONSOLE_FAILED      /* the error's code is in *error */
         |};
-        |/* Refills the empty `pending` with one read(2) of descriptor 0, once blorp_wait_readable says the read will not
-        |   block: bytes, the end of input or an error, which the read then reports. Once a read needs the descriptor, a
-        |   cancel wins, even when input arrives with it. A negative `cancel` is an in-place call. Waiting, not O_NONBLOCK,
-        |   leaves the open file description the parent shares untouched.
-        |   A signal retries. So does EAGAIN, from a description the parent made O_NONBLOCK, but only when the wait said the
-        |   descriptor was ready, so another reader drained it after the wait. When the wait could not watch the
-        |   descriptor, a retry could spin, so EAGAIN is reported, as stdio's read reported it.
+        |/* The line reads' refill: waits, with no timeout, then fills, until a fill gives bytes, the end of input or an
+        |   error. Once a read needs the descriptor, a cancel wins, even when input arrives with it. A negative `cancel` is
+        |   an in-place call.
         |   A FIFO's end is final (Keith, 2026-11-28: "end is final"): once a read(2) returns it, every refill gives the end
         |   at once, where macOS's select would wait for a second writer. `pending` is empty then, since a refill runs only
         |   into an empty one. A file's end or a terminal's is not final, and a cancel is no end. */
-        |static enum blorp_console_refill_result blorp_console_refill(int cancel,int64_t *error){
+        |enum blorp_console_refill_result blorp_console_refill(int cancel,int64_t *error){
         |if(blorp_console_input.fifo_ended)return BLORP_CONSOLE_ENDED;
         |for(;;){
-        |const enum blorp_readiness readiness=blorp_wait_readable(STDIN_FILENO,cancel);
+        |const enum blorp_readiness readiness=blorp_wait_readable(STDIN_FILENO,cancel,-1,NULL);
         |if(readiness==BLORP_READINESS_CANCELLED)return BLORP_CONSOLE_CANCELLED;
-        |blorp_console_reserve(1);
-        |const ssize_t received=read(STDIN_FILENO,blorp_console_input.pending,blorp_console_input.capacity);
-        |if(received>0){
-        |blorp_console_input.start=0;
-        |blorp_console_input.length=(size_t)received;
-        |return BLORP_CONSOLE_REFILLED;
-        |}
-        |if(received==0){
+        |const enum blorp_console_fill_result filled=blorp_console_fill(readiness,error);
+        |if(filled==BLORP_CONSOLE_FILLED)return BLORP_CONSOLE_REFILLED;
+        |if(filled==BLORP_CONSOLE_FILL_ENDED){
         |struct stat status;
         |blorp_console_input.fifo_ended=fstat(STDIN_FILENO,&status)==0&&S_ISFIFO(status.st_mode);
         |return BLORP_CONSOLE_ENDED;
         |}
-        |const int drained=(errno==EAGAIN||errno==EWOULDBLOCK)&&readiness==BLORP_READINESS_READY;
-        |if(errno!=EINTR&&!drained){
-        |*error=blorp_console_error(errno);
-        |return BLORP_CONSOLE_FAILED;
-        |}
+        |if(filled==BLORP_CONSOLE_FILL_FAILED)return BLORP_CONSOLE_FAILED;
         |}
         |}
         |
@@ -319,6 +336,60 @@ pure func console_read_exact_runtime(byte_list_type: String) -> String:
     |}
     |uint8_t blorp_console_read_exact(int64_t count,${byte_list_type} *bytes,int64_t *error){
     |return blorp_console_read_exact_cancellable(count,bytes,error,-1);
+    |}
+    |
+
+
+-- terminal's read_input, the third reader of CONSOLE_INPUT_RUNTIME's buffer,
+-- holding the line lock throughout, so what read_exact left in `pending` comes
+-- next and nothing is lost (TERMINAL_INPUT_PLAN.md, "read_input through the
+-- runtime's standard input"). It comes after TERMINAL_STATE_RUNTIME, whose wake
+-- pipe it watches, and CLOCK_HELPERS_RUNTIME, whose clock the deadline is on.
+-- A native has one Ok payload, so the reply is the bytes and then one tag byte,
+-- as capture packs its reply; terminal.brp mirrors the tags, which agree
+-- with it only by the tests.
+--
+-- A read of 0 waits again: a Ctrl-Z, or a give-back's tcflush, can empty the
+-- queue between a ready wait and the read, and only a hung-up terminal stays
+-- ready (review-probe/hangup.c). So the end of input is a second ready read of
+-- 0 in a row, or EIO at once. Any other errno is the error, which no held
+-- terminal reports. A cancel wins only in the wait, which consumes nothing.
+pure func terminal_read_input_runtime(byte_list_type: String) -> String:
+    |enum blorp_terminal_input {
+    |    BLORP_TERMINAL_TYPED=0,BLORP_TERMINAL_NOTHING_YET=1,BLORP_TERMINAL_RESUMED=2,BLORP_TERMINAL_END_OF_INPUT=3
+    |};
+    |/* What the terminal sent within `nanoseconds`, or nothing once `cancel` became readable. */
+    |uint8_t blorp_terminal_read_input_cancellable(int64_t nanoseconds,${byte_list_type} *reply,int64_t *error,int cancel){
+    |/* The frame shows before the wait. The flush is unbounded, and no cancel reaches it. */
+    |(void)blorp_console_flush_stream(stdout);
+    |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+    |blorp_console_lock_line(cancel);
+    |enum blorp_terminal_input outcome=BLORP_TERMINAL_NOTHING_YET;
+    |/* Ready waits in a row whose read gave 0: a flushed key gives one, a hangup two. */
+    |int empty_reads=0;
+    |for(;;){
+    |if(blorp_terminal_drain_wake()){outcome=BLORP_TERMINAL_RESUMED;break;}
+    |if(blorp_console_input.length>0){outcome=BLORP_TERMINAL_TYPED;break;}
+    |const enum blorp_readiness readiness=blorp_wait_readable(STDIN_FILENO,cancel,blorp_terminal.wake[0],&deadline);
+    |if(readiness==BLORP_READINESS_CANCELLED||readiness==BLORP_READINESS_TIMED_OUT)break;
+    |if(readiness==BLORP_READINESS_WOKEN)continue;
+    |const enum blorp_console_fill_result filled=blorp_console_fill(readiness,error);
+    |if(filled==BLORP_CONSOLE_FILL_ENDED&&++empty_reads==2){outcome=BLORP_TERMINAL_END_OF_INPUT;break;}
+    |if(filled==BLORP_CONSOLE_FILL_FAILED&&*error==blorp_fs_other_os_code(EIO)){outcome=BLORP_TERMINAL_END_OF_INPUT;break;}
+    |if(filled==BLORP_CONSOLE_FILL_FAILED){blorp_console_unlock_line();return BLORP_FS_FAILED;}
+    |}   /* FILLED takes it on the next pass; ENDED once, and AGAIN, wait again for the time that remains */
+    |const size_t taken=outcome==BLORP_TERMINAL_TYPED?blorp_console_input.length:0;
+    |${list_root_allocation(byte_list_type, "result", "taken+1")}
+    |/* `pending` may still be NULL when nothing was taken, and memcpy from NULL is undefined. */
+    |if(taken>0)blorp_console_take(result->values,taken);
+    |result->values[taken]=(uint8_t)outcome;
+    |result->length=(int64_t)taken+1;
+    |blorp_console_unlock_line();
+    |*reply=result;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |uint8_t blorp_terminal_read_input(int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
+    |return blorp_terminal_read_input_cancellable(nanoseconds,reply,error,-1);
     |}
     |
 

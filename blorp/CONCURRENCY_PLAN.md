@@ -3837,7 +3837,12 @@ Both sides print the same.
     time;
   - a rule for a terminal scope entered during another task's
     `process.run`, such as a `ChildRunning` refusal;
-  - keeping the refusal of a `Terminal` resource in impure tasks.
+  - keeping the refusal of a `Terminal` resource in impure tasks;
+  - two entries waiting for one stop in flight: after a leave during a
+    stop, the first entry to wake drains the stop's one wake byte, and the
+    second waits forever instead of getting `InUse`. Fix it with a recheck
+    period, or a wake that every waiter sees (`TERMINAL_INPUT_PLAN.md`,
+    "Landing 5's obligations").
 
 ### Landing 4e-1 results
 

@@ -35,7 +35,11 @@ import:
             ConsoleReadExact,
             RandomSeed,
             ClockElapsed,
-            ClockSleep
+            ClockSleep,
+            TerminalEnterRawMode,
+            TerminalLeave,
+            TerminalReadInput,
+            TerminalSize
         )
     ./clock: CLOCK_ELAPSED_RUNTIME, CLOCK_HELPERS_RUNTIME, CLOCK_SLEEP_RUNTIME
     ./console:
@@ -45,7 +49,8 @@ import:
         console_write_error_runtime,
         CONSOLE_FLUSH_RUNTIME,
         console_read_line_runtime,
-        console_read_exact_runtime
+        console_read_exact_runtime,
+        terminal_read_input_runtime
     ./fs:
         FS_ENTRY_KIND_RUNTIME,
         FS_HELPERS_RUNTIME,
@@ -81,6 +86,11 @@ import:
         PROCESS_EXIT_INTERRUPTED_RUNTIME
     ./readiness: READINESS_RUNTIME
     ./sigpipe: SIGPIPE_GUARD_RUNTIME
+    ./terminal:
+        TERMINAL_ENTER_RAW_MODE_RUNTIME,
+        TERMINAL_LEAVE_RUNTIME,
+        TERMINAL_SIZE_RUNTIME,
+        TERMINAL_STATE_RUNTIME
 
 
 -- The working directory, failing with an Int code of the shared fs protocol
@@ -181,6 +191,10 @@ pure func system_symbol(operation: SystemOperation) -> String:
         RandomSeed: "blorp_system_random_seed"
         ClockElapsed: "blorp_clock_elapsed"
         ClockSleep: "blorp_clock_sleep"
+        TerminalEnterRawMode: "blorp_terminal_enter_raw_mode"
+        TerminalLeave: "blorp_terminal_leave"
+        TerminalReadInput: "blorp_terminal_read_input"
+        TerminalSize: "blorp_terminal_size"
 
 
 -- How a system operation's call runs once a fiber makes it a blocking job
@@ -212,6 +226,10 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
             Cancellable("blorp_console_read_line_cancellable")
         ConsoleReadExact:
             Cancellable("blorp_console_read_exact_cancellable")
+        -- The third reader of the console's buffer, waiting beside the cancel as
+        -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
+        TerminalReadInput:
+            Cancellable("blorp_terminal_read_input_cancellable")
         -- They may wait without bound and nothing cancels them yet (landing 5
         -- makes capture and run cancellable, and sleep a park). Fault and
         -- exit_interrupted write to standard error and output, which can block.
@@ -219,8 +237,12 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
             Unbounded
         ConsoleWrite | ConsoleWriteError | ConsoleFlush | ClockSleep:
             Unbounded
-        -- They never wait on a device or the file system.
-        RandomSeed | ClockElapsed:
+        -- Both flush standard output first, which can block, and entry waits for
+        -- the foreground, or for a stop in flight after a leave.
+        TerminalEnterRawMode | TerminalLeave:
+            Unbounded
+        -- They never wait on a device or the file system; the size is one ioctl.
+        RandomSeed | ClockElapsed | TerminalSize:
             InPlace
         -- The file system: a write replaces a regular file through a new one beside
         -- it and refuses anything else, and an open never waits for a FIFO's writer.
@@ -236,12 +258,14 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
 
 -- C that more than one system operation's fragment calls, emitted once, in
 -- this order, before the operations' own fragments: the fs helpers first, then
--- what calls them. Readiness comes before the reads that wait for it.
+-- what calls them. The clock helpers come before Readiness, whose deadline is
+-- on their clock, and Readiness before the reads that wait for it.
 fixed union SharedFragment:
     FsHelpers
     SigpipeGuard
     ProcessHelpers
     ProcessLaunch
+    ClockHelpers
     Readiness
     FileStreams
     FileReaderEnd
@@ -250,7 +274,7 @@ fixed union SharedFragment:
     FileWritingContext
     ConsoleHelpers
     ConsoleInput
-    ClockHelpers
+    TerminalState
 
 
 SHARED_FRAGMENTS: List[SharedFragment] = [
@@ -258,6 +282,7 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
     SigpipeGuard,
     ProcessHelpers,
     ProcessLaunch,
+    ClockHelpers,
     Readiness,
     FileStreams,
     FileReaderEnd,
@@ -266,7 +291,7 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
     FileWritingContext,
     ConsoleHelpers,
     ConsoleInput,
-    ClockHelpers
+    TerminalState
 ]
 
 
@@ -285,6 +310,7 @@ pure func shared_fragment_runtime(fragment: SharedFragment) -> String:
         ConsoleHelpers: CONSOLE_HELPERS_RUNTIME
         ConsoleInput: CONSOLE_INPUT_RUNTIME
         ClockHelpers: CLOCK_HELPERS_RUNTIME
+        TerminalState: TERMINAL_STATE_RUNTIME
 
 
 -- `shared` are the shared fragments the operation's own fragment calls.
@@ -313,7 +339,14 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         ProcessRun:
             {
                 fragment = process_run_runtime(lists.strings),
-                shared = [FsHelpers, SigpipeGuard, ProcessHelpers, ProcessLaunch, ConsoleHelpers]
+                shared = [
+                    FsHelpers,
+                    SigpipeGuard,
+                    ProcessHelpers,
+                    ProcessLaunch,
+                    ConsoleHelpers,
+                    TerminalState
+                ]
             }
         ProcessFindProgram:
             { fragment = PROCESS_FIND_PROGRAM_RUNTIME, shared = [FsHelpers, ProcessHelpers] }
@@ -322,17 +355,17 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         ProcessExitInterrupted:
             {
                 fragment = PROCESS_EXIT_INTERRUPTED_RUNTIME,
-                shared = [FsHelpers, SigpipeGuard, ProcessHelpers, ConsoleHelpers]
+                shared = [FsHelpers, SigpipeGuard, ProcessHelpers, ConsoleHelpers, TerminalState]
             }
         FsReadText:
             {
                 fragment = FS_READ_TEXT_RUNTIME,
-                shared = [FsHelpers, Readiness, FileStreams, FileReading]
+                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams, FileReading]
             }
         FsReadBytes:
             {
                 fragment = fs_read_bytes_runtime(lists.bytes),
-                shared = [FsHelpers, Readiness, FileStreams, FileReading]
+                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams, FileReading]
             }
         FsWriteText:
             { fragment = FS_WRITE_TEXT_RUNTIME, shared = [FsHelpers, FileReplacing] }
@@ -357,18 +390,35 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         FsCreateTemporaryDirectory:
             { fragment = FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME, shared = [FsHelpers] }
         FsOpenRead:
-            { fragment = FS_OPEN_READ_RUNTIME, shared = [FsHelpers, Readiness, FileStreams] }
+            {
+                fragment = FS_OPEN_READ_RUNTIME,
+                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams]
+            }
         FsNextLines:
             {
                 fragment = fs_next_lines_runtime(lists.strings),
-                shared = [FsHelpers, ProcessHelpers, Readiness, FileStreams, FileReaderEnd]
+                shared = [
+                    FsHelpers,
+                    ProcessHelpers,
+                    ClockHelpers,
+                    Readiness,
+                    FileStreams,
+                    FileReaderEnd
+                ]
             }
         FsClose:
             { fragment = FS_CLOSE_RUNTIME, shared = [FsHelpers] }
         FsReadChunk:
             {
                 fragment = fs_read_chunk_runtime(lists.bytes),
-                shared = [FsHelpers, ProcessHelpers, Readiness, FileStreams, FileReaderEnd]
+                shared = [
+                    FsHelpers,
+                    ProcessHelpers,
+                    ClockHelpers,
+                    Readiness,
+                    FileStreams,
+                    FileReaderEnd
+                ]
             }
         FsWriterBegin | FsWriterFinish | FsWriterDiscard:
             { fragment = "", shared = [FsHelpers, FileReplacing, FileWritingContext] }
@@ -392,12 +442,26 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         ConsoleReadLine:
             {
                 fragment = console_read_line_runtime(lists.bytes),
-                shared = [FsHelpers, SigpipeGuard, Readiness, ConsoleHelpers, ConsoleInput]
+                shared = [
+                    FsHelpers,
+                    SigpipeGuard,
+                    ClockHelpers,
+                    Readiness,
+                    ConsoleHelpers,
+                    ConsoleInput
+                ]
             }
         ConsoleReadExact:
             {
                 fragment = console_read_exact_runtime(lists.bytes),
-                shared = [FsHelpers, SigpipeGuard, Readiness, ConsoleHelpers, ConsoleInput]
+                shared = [
+                    FsHelpers,
+                    SigpipeGuard,
+                    ClockHelpers,
+                    Readiness,
+                    ConsoleHelpers,
+                    ConsoleInput
+                ]
             }
         RandomSeed:
             { fragment = SYSTEM_RANDOM_SEED_RUNTIME, shared = [FsHelpers] }
@@ -405,3 +469,28 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
             { fragment = CLOCK_ELAPSED_RUNTIME, shared = [FsHelpers, ClockHelpers] }
         ClockSleep:
             { fragment = CLOCK_SLEEP_RUNTIME, shared = [FsHelpers, ClockHelpers] }
+        TerminalEnterRawMode:
+            {
+                fragment = TERMINAL_ENTER_RAW_MODE_RUNTIME,
+                shared = [FsHelpers, SigpipeGuard, ProcessHelpers, ConsoleHelpers, TerminalState]
+            }
+        TerminalLeave:
+            {
+                fragment = TERMINAL_LEAVE_RUNTIME,
+                shared = [FsHelpers, SigpipeGuard, ConsoleHelpers, TerminalState]
+            }
+        TerminalReadInput:
+            {
+                fragment = terminal_read_input_runtime(lists.bytes),
+                shared = [
+                    FsHelpers,
+                    SigpipeGuard,
+                    ClockHelpers,
+                    Readiness,
+                    ConsoleHelpers,
+                    ConsoleInput,
+                    TerminalState
+                ]
+            }
+        TerminalSize:
+            { fragment = TERMINAL_SIZE_RUNTIME, shared = [FsHelpers] }

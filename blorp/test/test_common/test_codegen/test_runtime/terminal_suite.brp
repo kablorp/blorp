@@ -1,0 +1,376 @@
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/console:
+        CONSOLE_HELPERS_RUNTIME,
+        CONSOLE_INPUT_RUNTIME,
+        console_read_exact_runtime,
+        console_read_line_runtime,
+        terminal_read_input_runtime
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process:
+        PROCESS_EXIT_INTERRUPTED_RUNTIME,
+        PROCESS_HELPERS_RUNTIME,
+        PROCESS_LAUNCH_RUNTIME,
+        PROCESS_POSIX_PRELUDE,
+        process_run_runtime
+    ../../../../src/common/codegen/runtime/readiness: READINESS_RUNTIME
+    ../../../../src/common/codegen/runtime/sigpipe: SIGPIPE_GUARD_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/terminal:
+        TERMINAL_ENTER_RAW_MODE_RUNTIME,
+        TERMINAL_LEAVE_RUNTIME,
+        TERMINAL_SIZE_RUNTIME,
+        TERMINAL_STATE_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType, StringType)
+    ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- As the console suite's probes: the sanitized one runs under ASan and UBSan,
+-- and the optimized one is built as a program is. Both keep the memory
+-- diagnostics, for every case's strict allocation report.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private record Probes {
+    sanitized: String,
+    optimized: String
+}
+
+
+private func build_probe(
+    c_compiler: String,
+    directory: String,
+    name: String,
+    flags: List[String]
+) -> Result[String, String]:
+    executable = directory + "/" + name
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1"
+        ]
+            .concat(flags)
+            .concat([
+                "-I",
+                directory,
+                "blorp/test/test_common/test_codegen/test_runtime/fixtures/terminal_test.c",
+                "-o",
+                executable,
+                "-lm"
+            ]),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("terminal native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("terminal native build: " + built.stderr)
+
+
+-- Builds fixtures/terminal_test.c, which includes the fragments as
+-- terminal_runtime.c in the order a program calling the four terminal natives,
+-- both line reads, process.run and process.exit_interrupted emits them, and
+-- calls their C functions directly on pseudo-terminals and pipes. The probe
+-- renames system calls around the runtime to count them, inject failures and
+-- make one interleaving deterministic, as the direct C exception allows.
+private func ready(c_compiler: String, directory: String) -> Result[Probes, String]:
+    bytes = list_element_key(IntegerType(UInt8Format))
+    strings = list_element_key(StringType)
+
+    fragments = (
+        PROCESS_POSIX_PRELUDE
+        + MEMORY_RUNTIME
+        + STRING_RUNTIME
+        + "\n"
+        + LIST_SHARED_RUNTIME
+        + list_runtime(bytes, "uint8_t", "", "", None)
+        + list_runtime(
+            strings,
+            "struct blorp_string*",
+            "blorp_string_retain(element);",
+            "blorp_string_release(element);",
+            None
+        )
+        + FS_HELPERS_RUNTIME
+        + SIGPIPE_GUARD_RUNTIME
+        + PROCESS_HELPERS_RUNTIME
+        + PROCESS_LAUNCH_RUNTIME
+        + CLOCK_HELPERS_RUNTIME
+        + READINESS_RUNTIME
+        + CONSOLE_HELPERS_RUNTIME
+        + CONSOLE_INPUT_RUNTIME
+        + TERMINAL_STATE_RUNTIME
+        + process_run_runtime(list_c_type(strings))
+        + PROCESS_EXIT_INTERRUPTED_RUNTIME
+        + console_read_line_runtime(list_c_type(bytes))
+        + console_read_exact_runtime(list_c_type(bytes))
+        + TERMINAL_ENTER_RAW_MODE_RUNTIME
+        + TERMINAL_LEAVE_RUNTIME
+        + terminal_read_input_runtime(list_c_type(bytes))
+        + TERMINAL_SIZE_RUNTIME
+    )
+
+    _ ?= write_file(directory + "/terminal_runtime.c", fragments)
+    sanitized ?= build_probe(c_compiler, directory, "terminal_test", SANITIZED)
+    optimized ?= build_probe(c_compiler, directory, "terminal_test_optimized", OPTIMIZED)
+    Ok({ sanitized = sanitized, optimized = optimized })
+
+
+-- A case passes with exit 0, nothing on stdout, and one balanced strict
+-- allocation report on stderr; most cases allocate nothing, so it may count zero.
+private func native_case(
+    executable: String,
+    directory: String,
+    name: String
+) -> Result[Void, String]:
+    case ?= isolated(executable, [name, directory], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+private func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+-- `name` passes on both probes; each reports its own failure.
+private func passes(probes: Probes, directory: String, name: String) -> Bool:
+    reported(native_case(probes.sanitized, directory, name)).and(
+        reported(native_case(probes.optimized, directory, name))
+    )
+
+
+-- One case per row of TERMINAL_INPUT_PLAN.md's test table, in its order, but
+-- for the alternate screen's, which landing B adds.
+private func terminal_tests(probes: Probes, directory: String) -> List[(String, () -> Bool)]:
+    [
+        (
+            "raw mode clears exactly ICANON, ECHO, IEXTEN, IXON and ICRNL, and leaving restores exactly",
+            func(): passes(probes, directory, "raw_flags_and_exact_restore")
+        ),
+        (
+            "Ctrl-S, Ctrl-O, Ctrl-V, Ctrl-Y and Enter arrive as 13 0f 16 19 0d",
+            func(): passes(probes, directory, "control_keys_arrive_as_bytes")
+        ),
+        (
+            "output a Ctrl-S stopped before entry flows after it",
+            func(): passes(probes, directory, "ctrl_s_before_entry_output_flows")
+        ),
+        (
+            "a scope inside a scope is InUse, from the phase the claim returned",
+            func(): passes(probes, directory, "in_use_from_the_claimed_phase")
+        ),
+        (
+            "a pipe on standard input is InputNotATerminal",
+            func(): passes(probes, directory, "input_not_a_terminal")
+        ),
+        (
+            "off the controlling terminal, a continue takes it and leaving restores it",
+            func(): passes(probes, directory, "not_the_controlling_terminal")
+        ),
+        (
+            "what read_exact leaves is read_input's next",
+            func(): passes(probes, directory, "read_exact_then_read_input")
+        ),
+        (
+            "NothingYet comes no sooner than the timeout",
+            func(): passes(probes, directory, "nothing_yet_no_sooner_than_the_timeout")
+        ),
+        (
+            "a 200-year timeout sleeps at most a day at a time",
+            func(): passes(probes, directory, "a_200_year_timeout")
+        ),
+        (
+            "an interrupted wait waits for the time that remains",
+            func(): passes(probes, directory, "an_interrupted_wait_waits_for_the_rest")
+        ),
+        (
+            "a closed controller is EndOfInput",
+            func(): passes(probes, directory, "a_closed_controller_is_the_end_of_input")
+        ),
+        (
+            "a key flushed between the wait and the read waits for the next key",
+            func(): passes(probes, directory, "a_flushed_key_waits_for_the_next")
+        ),
+        (
+            "a cancel in the wait is NothingYet at once and consumes nothing",
+            func(): passes(probes, directory, "a_cancel_in_the_wait")
+        ),
+        (
+            "a cancellable read_input that finds the line lock held stops the program",
+            func(): passes(probes, directory, "a_cancellable_read_refuses_a_held_line_lock")
+        ),
+        (
+            "exit(1) in a scope restores the terminal and exits 1",
+            func(): passes(probes, directory, "exit_in_a_scope")
+        ),
+        (
+            "SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT and abort() restore the terminal and end the program by themselves",
+            func(): passes(probes, directory, "each_fatal_signal")
+        ),
+        (
+            "a SIGTERM the parent left ignored stays ignored",
+            func(): passes(probes, directory, "a_parent_ignored_sigterm_stays_ignored")
+        ),
+        (
+            "a restore that EINTR interrupts is retried",
+            func(): passes(probes, directory, "an_interrupted_restore_is_retried")
+        ),
+        (
+            "exit_interrupted in a scope restores the terminal and ends by SIGINT",
+            func(): passes(probes, directory, "exit_interrupted_in_a_scope")
+        ),
+        (
+            "two fatal signals on two threads, the first restore slowed, restore and end by the first",
+            func(): passes(probes, directory, "two_fatal_signals_on_two_threads")
+        ),
+        (
+            "a forked child's SIGTERM leaves the parent's terminal raw",
+            func(): passes(probes, directory, "a_forked_childs_sigterm")
+        ),
+        (
+            "run in a scope is TerminalHeld and starts nothing",
+            func(): passes(probes, directory, "run_in_a_scope")
+        ),
+        (
+            "a SIGINT set back to its default between scopes is armed again",
+            func(): passes(probes, directory, "rearmed_after_a_reset")
+        ),
+        (
+            "Ctrl-Z stops by SIGTSTP with the terminal cooked, and fg makes it raw and reports Resumed",
+            func(): passes(probes, directory, "session_ctrl_z_then_fg")
+        ),
+        (
+            "bg stops the program again by SIGTTOU with nothing changed, and fg makes it raw",
+            func(): passes(probes, directory, "session_bg")
+        ),
+        (
+            "bg stops a second member of the program's group too",
+            func(): passes(probes, directory, "session_bg_with_a_second_member")
+        ),
+        (
+            "an entry in the background stops before any change, and enters at fg",
+            func(): passes(probes, directory, "session_background_entry")
+        ),
+        (
+            "an entry in the background starts from the settings at fg, which leaving restores",
+            func(): passes(probes, directory, "session_background_entry_settings_changed")
+        ),
+        (
+            "an entry waiting in the background ends by SIGTERM",
+            func(): passes(probes, directory, "session_background_entry_killed")
+        ),
+        (
+            "SIGSTOP, then fg, makes the terminal raw again and reports Resumed",
+            func(): passes(probes, directory, "session_sigstop")
+        ),
+        (
+            "a session leader's discarded stop takes the terminal back and reports Resumed",
+            func(): passes(probes, directory, "session_leader_discarded_stop")
+        ),
+        (
+            "a session leader's second Ctrl-Z during a slowed post-stop take leaves the terminal held and raw",
+            func(): passes(probes, directory, "session_leader_nested_stop")
+        ),
+        (
+            "a second Ctrl-Z during the first's give-back stops the program once, cooked, and fg resumes it raw",
+            func(): passes(probes, directory, "session_second_ctrl_z")
+        ),
+        (
+            "a second Ctrl-Z another thread takes during the first's stop joins it: one stop, and fg resumes it raw",
+            func(): passes(probes, directory, "session_second_ctrl_z_during_the_stop")
+        ),
+        (
+            "a second Ctrl-Z another thread claims after fg resumed the first's stop joins it: no second stop",
+            func(): passes(probes, directory, "session_second_ctrl_z_after_the_resume")
+        ),
+        (
+            "after fg, the first stop's post-stop check leaves a later stop's suspension: that stop is cooked",
+            func(): passes(probes, directory, "session_post_stop_leaves_a_later_stop")
+        ),
+        (
+            "Ctrl-Z after bg with SIGTTOU ignored and fg stops the program, and fg then takes the terminal raw",
+            func(): passes(probes, directory, "session_ctrl_z_after_an_ignored_sigttou")
+        ),
+        (
+            "a Ctrl-Z another thread takes while a stop's re-install is slowed stops the program cooked",
+            func(): passes(probes, directory, "session_ctrl_z_during_the_reinstall")
+        ),
+        (
+            "a continue between a stop's give-back and its raise leaves the stop cooked",
+            func(): passes(probes, directory, "session_continue_before_the_raise")
+        ),
+        (
+            "with two stops in flight, only the last one's post-stop check takes the terminal: both stops are cooked",
+            func(): passes(probes, directory, "session_two_stops_in_flight")
+        ),
+        (
+            "an entry after a leave during a stop waits for that stop, which stops the program cooked",
+            func(): passes(probes, directory, "session_leave_and_enter_during_a_stop")
+        ),
+        (
+            "a continue ends another thread's wait with Resumed",
+            func(): passes(probes, directory, "resumed_ends_another_threads_wait")
+        ),
+        (
+            "a continue an earlier scope never read reports nothing in the next",
+            func(): passes(probes, directory, "a_stale_wake_reports_nothing")
+        ),
+        (
+            "the size is the window's columns and rows",
+            func(): passes(probes, directory, "the_size_is_the_windows")
+        ),
+        (
+            "the size off a terminal fails",
+            func(): passes(probes, directory, "the_size_off_a_terminal")
+        )
+    ]
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    -- A probe that does not build is one failing test.
+    tests: List[(String, () -> Bool)] = match ready(c_compiler, directory):
+        Err(error): [("the terminal probe builds", func(): reported(Err(error)))]
+        Ok(probes): terminal_tests(probes, directory)
+
+    { description = "terminal runtime", tests = tests }

@@ -73,7 +73,8 @@ PROCESS_HELPERS_RUNTIME: String =
         |    BLORP_PROCESS_CONTAINS_NUL = 4,
         |    BLORP_PROCESS_STDOUT_NOT_UTF8 = 5,
         |    BLORP_PROCESS_STDERR_NOT_UTF8 = 6,
-        |    BLORP_PROCESS_NOT_ON_PATH = 7
+        |    BLORP_PROCESS_NOT_ON_PATH = 7,
+        |    BLORP_PROCESS_TERMINAL_HELD = 8
         |};
         |/* A reply the library cannot decode is a defect in this runtime, never an outcome:
         | * the natives and the library ship together, so it is reported and the program
@@ -91,7 +92,7 @@ PROCESS_HELPERS_RUNTIME: String =
         |    return (int64_t)kind * BLORP_PROCESS_EXIT_SPAN + value;
         |}
         |int64_t blorp_process_error(int64_t detail, int tag) {
-        |    if (tag < BLORP_PROCESS_LAUNCH_FAILED || tag > BLORP_PROCESS_NOT_ON_PATH ||
+        |    if (tag < BLORP_PROCESS_LAUNCH_FAILED || tag > BLORP_PROCESS_TERMINAL_HELD ||
         |        detail > INT64_MAX / BLORP_PROCESS_TAG_SPAN || detail < INT64_MIN / BLORP_PROCESS_TAG_SPAN) {
         |        blorp_process_defect("an error code outside the tags the library decodes");
         |    }
@@ -903,7 +904,10 @@ private RUN_SUPPORT: String =
 -- process group, so there are no pipes, no poll loop and no group kill. SIGINT and
 -- SIGQUIT are ignored from before the fork until the child is reaped; the child
 -- starts with each as the caller had it. Once the swap is entered, every path
--- reaches the one leave after the wait.
+-- reaches the one leave after the wait. Inside a terminal scope the child would get
+-- the raw terminal, so run refuses, from the phase its claim returns, under the fork
+-- lock's write side and before the swap, so nothing starts (TerminalHeld,
+-- TERMINAL_INPUT_PLAN.md's G26).
 private RUN_BODY: String =
     raw
         |    const struct blorp_process_strings argument_strings = {arguments->values, arguments->length};
@@ -916,7 +920,8 @@ private RUN_BODY: String =
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
-        |    struct blorp_process_launch launch;
+        |    /* Initialized only for GCC 13's -O2, which cannot see that prepare fills it before every use. */
+        |    struct blorp_process_launch launch = {NULL, NULL};
         |    failure = blorp_process_prepare(program, argument_strings, environment_strings, &launch);
         |    if (failure != 0) {
         |        *error = failure;
@@ -924,7 +929,7 @@ private RUN_BODY: String =
         |    }
         |    struct blorp_process_dispositions caller;
         |    int report[2] = {-1, -1};
-        |    int entered = 0, status = 0;
+        |    int entered = 0, held = 0, status = 0;
         |    pid_t child = -1;
         |    int number = blorp_process_pipe(report);
         |    if (number == 0) {
@@ -938,8 +943,11 @@ private RUN_BODY: String =
         |        (void)blorp_console_flush_stream(stdout);
         |        (void)fflush(stderr);
         |        blorp_process_fork_lock_write();
-        |        number = blorp_process_enter_interrupts(&caller);
-        |        entered = number == 0;
+        |        held = blorp_terminal_observe() != BLORP_TERMINAL_IDLE;
+        |        if (!held) {
+        |            number = blorp_process_enter_interrupts(&caller);
+        |            entered = number == 0;
+        |        }
         |        if (entered) {
         |            child = fork();
         |            number = child < 0 ? errno : 0;
@@ -947,6 +955,13 @@ private RUN_BODY: String =
         |        if (child != 0) {
         |            blorp_process_fork_lock_release();
         |        }
+        |    }
+        |    if (held) {
+        |        (void)blorp_process_close(&report[0]);
+        |        (void)blorp_process_close(&report[1]);
+        |        blorp_process_release_launch(&launch);
+        |        *error = blorp_process_error(0, BLORP_PROCESS_TERMINAL_HELD);
+        |        return BLORP_PROCESS_ERROR;
         |    }
         |    if (child == 0) {
         |        blorp_process_child_tail(blorp_process_child_interrupts(&caller), report[1], place,
@@ -1060,7 +1075,12 @@ PROCESS_FAULT_RUNTIME: String =
 -- is the errno of the failed call, or 0 when the signal was raised and did nothing.
 -- It flushes as run does, so a reader that has gone cannot turn SIGINT into SIGPIPE.
 -- It holds the fork lock's write side from its sigaction to its raise, so no run on
--- another thread ignores SIGINT again in between.
+-- another thread ignores SIGINT again in between. Inside that section, with every
+-- signal blocked, it claims the terminal and gives it back if a scope holds it, so a
+-- program that ends this way leaves the terminal cooked. The raised SIGINT waits,
+-- blocked, until the caller's mask is put back, so it ends the process with the claim
+-- kept, and the claim is released only if it did not: a caller that had SIGINT
+-- blocked keeps it blocked.
 PROCESS_EXIT_INTERRUPTED_RUNTIME: String =
     raw
         |uint8_t blorp_process_exit_interrupted(int64_t *error) {
@@ -1070,11 +1090,23 @@ PROCESS_EXIT_INTERRUPTED_RUNTIME: String =
         |    memset(&default_action, 0, sizeof default_action);
         |    default_action.sa_handler = SIG_DFL;
         |    int number = 0;
+        |    sigset_t caller;
         |    blorp_process_fork_lock_write();
+        |    const enum blorp_terminal_phase was = blorp_terminal_claim_blocked(&caller);
+        |    if (was == BLORP_TERMINAL_HELD) {
+        |        blorp_terminal_give_back();
+        |    }
         |    if (sigemptyset(&default_action.sa_mask) != 0 || sigaction(SIGINT, &default_action, NULL) != 0 ||
         |        raise(SIGINT) != 0) {
         |        number = errno;
         |    }
+        |    if (number == 0 && sigismember(&caller, SIGINT) == 0) {
+        |        sigset_t interrupt;
+        |        (void)sigemptyset(&interrupt);
+        |        (void)sigaddset(&interrupt, SIGINT);
+        |        (void)pthread_sigmask(SIG_UNBLOCK, &interrupt, NULL);
+        |    }
+        |    blorp_terminal_release_blocked(was == BLORP_TERMINAL_HELD ? BLORP_TERMINAL_IDLE : was, &caller);
         |    blorp_process_fork_lock_release();
         |    *error = number;
         |    return BLORP_PROCESS_ERROR;

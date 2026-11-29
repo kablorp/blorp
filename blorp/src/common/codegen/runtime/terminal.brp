@@ -1,0 +1,412 @@
+-- The C half of standard_library/terminal.brp's terminal scope: the state
+-- every party shares, the signal handlers that keep the terminal safe, entry,
+-- leave and the window's size. TERMINAL_INPUT_PLAN.md is the design, and
+-- console.brp's terminal_read_input_runtime is read_input.
+--
+-- One state word orders every party: entry, leave, read_input's wake, run's
+-- refusal, exit_interrupted, the exit handler and the handlers on any thread.
+-- Each claims it, decides from the phase its claim returned, and releases the
+-- next phase. A party that changes the terminal holds the claim meanwhile, so
+-- no two change it at once and none acts on a phase another is changing.
+
+
+-- Shared by the terminal natives, process.run and process.exit_interrupted,
+-- after PROCESS_HELPERS_RUNTIME and CONSOLE_HELPERS_RUNTIME. Not every program
+-- calls every function, so they have external linkage, as fs's partly used
+-- helpers do.
+--
+-- Deadlock on one thread is impossible: a handler blocks every signal, and
+-- re-blocks SIGTSTP and SIGCONT after its stop, and ordinary code blocks every
+-- signal around its claimed section. A claimed section holds only system calls,
+-- so nothing in it can abort into the SIGABRT handler, which would claim again.
+-- Only async-signal-safe calls are made here: lock-free atomics, getpid,
+-- getpgrp, tcgetpgrp, tcsetattr, tcflush, tcflow, read, write, poll and
+-- pthread_sigmask.
+TERMINAL_STATE_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <poll.h>
+        |#include <signal.h>
+        |#include <stdatomic.h>
+        |#include <termios.h>
+        |#include <unistd.h>
+        |_Static_assert(ATOMIC_INT_LOCK_FREE==2,"a signal handler may touch only lock-free atomics (C11 7.14.1.1)");
+        |_Static_assert(sizeof(pid_t)<=sizeof(int),"the owner's pid fits the lock-free atomic_int");
+        |enum blorp_terminal_phase {
+        |    BLORP_TERMINAL_IDLE,      /* no scope: the terminal is as the program found it */
+        |    BLORP_TERMINAL_HELD,      /* a scope holds it, raw */
+        |    BLORP_TERMINAL_SUSPENDED, /* a scope holds it, and a stop gave it back: published only after the give-back */
+        |    BLORP_TERMINAL_CHANGING   /* claimed: one party is changing the terminal, and every other waits */
+        |};
+        |/* The first entry writes `owner` and `wake`, before any handler is installed, and every entry writes the settings
+        |   inside its claim, before it publishes HELD; every reader claims first. A handler reads `owner` before it
+        |   claims, since in a forked child the claim may never be released, and `stops_ended` before it claims too, so
+        |   both are atomic. */
+        |struct blorp_terminal {
+        |    atomic_int phase;
+        |    atomic_int owner;       /* the entering process, once set up: in a forked child every handler acts as the default */
+        |    atomic_int stops_ended; /* counts continues, and stops' post-stop takes; wraps, and is only compared */
+        |    int suspended_at;       /* SUSPENDED's stop: stops_ended at its give-back or takeover; under way while equal */
+        |    int stopping;           /* stops in flight, past their give-back's release and not yet at their post-stop claim */
+        |    int wake[2];            /* every take writes [1], as does the last stop in flight to find IDLE; read_input and a
+        |                               waiting entry wait on [0]; private, both O_NONBLOCK */
+        |    struct termios saved;   /* the settings the scope found */
+        |    struct termios raw;
+        |};
+        |struct blorp_terminal blorp_terminal={.phase=BLORP_TERMINAL_IDLE,.owner=0,.stops_ended=0,.suspended_at=0,.stopping=0,.wake={-1,-1}};
+        |/* Waits until no party is changing the terminal, takes the claim, and returns the phase it replaced. */
+        |enum blorp_terminal_phase blorp_terminal_claim(void){
+        |for(;;){
+        |int seen=atomic_load(&blorp_terminal.phase);
+        |if(seen!=BLORP_TERMINAL_CHANGING&&atomic_compare_exchange_weak(&blorp_terminal.phase,&seen,BLORP_TERMINAL_CHANGING))return (enum blorp_terminal_phase)seen;
+        |(void)poll(NULL,0,1);
+        |}
+        |}
+        |void blorp_terminal_release(enum blorp_terminal_phase next){atomic_store(&blorp_terminal.phase,(int)next);}
+        |/* Ordinary code, not a handler, claims with every signal blocked and keeps them blocked until it releases, so no
+        |   handler runs on this thread inside its claim and waits for it forever. `caller` keeps the mask for the release. */
+        |enum blorp_terminal_phase blorp_terminal_claim_blocked(sigset_t *caller){
+        |sigset_t all;
+        |(void)sigfillset(&all);
+        |(void)pthread_sigmask(SIG_SETMASK,&all,caller);
+        |return blorp_terminal_claim();
+        |}
+        |void blorp_terminal_release_blocked(enum blorp_terminal_phase next,const sigset_t *caller){
+        |blorp_terminal_release(next);
+        |(void)pthread_sigmask(SIG_SETMASK,caller,NULL);
+        |}
+        |/* A terminal that is not the controlling one (ENOTTY) may be another session's; the user redirected standard
+        |   input there, so it is accepted, with job control off: no handler finds it in the background. */
+        |int blorp_terminal_foreground(void){
+        |const pid_t group=tcgetpgrp(STDIN_FILENO);
+        |return group<0||group==getpgrp();
+        |}
+        |/* TCSANOW, so a handler never waits for output to drain, and retried, since EINTR changed nothing. Returns 0, or
+        |   -1 with errno set. */
+        |int blorp_terminal_set(const struct termios *settings){
+        |int result;
+        |do{result=tcsetattr(STDIN_FILENO,TCSANOW,settings);}while(result!=0&&errno==EINTR);
+        |return result;
+        |}
+        |/* Keys typed for the program are dropped, so they never reach the shell, then the settings the scope found. */
+        |void blorp_terminal_give_back(void){
+        |(void)tcflush(STDIN_FILENO,TCIFLUSH);
+        |(void)blorp_terminal_set(&blorp_terminal.saved);
+        |}
+        |/* The raw settings, IXON off first, then output restarted, since clearing IXON leaves an earlier Ctrl-S in force.
+        |   Returns 0 or the raw settings' errno, which the handlers ignore. */
+        |int blorp_terminal_take(void){
+        |if(blorp_terminal_set(&blorp_terminal.raw)!=0)return errno;
+        |(void)tcflow(STDIN_FILENO,TCOON);
+        |return 0;
+        |}
+        |/* Every take writes one byte to the wake pipe, the "resumed" report's only record; a full pipe already holds one. */
+        |void blorp_terminal_wake(void){
+        |const ssize_t written=write(blorp_terminal.wake[1],"",1);
+        |(void)written;
+        |}
+        |/* Empties the wake pipe; 1 when it held a byte. */
+        |int blorp_terminal_drain_wake(void){
+        |char drained[16];
+        |int woken=0;
+        |for(;;){
+        |const ssize_t received=read(blorp_terminal.wake[0],drained,sizeof drained);
+        |if(received>0)woken=1;
+        |else if(received==0||errno!=EINTR)return woken;
+        |}
+        |}
+        |/* The phase now, from a claim released unchanged, with every signal blocked meanwhile. process.run refuses to
+        |   start for any phase but idle. */
+        |enum blorp_terminal_phase blorp_terminal_observe(void){
+        |sigset_t caller;
+        |const enum blorp_terminal_phase was=blorp_terminal_claim_blocked(&caller);
+        |blorp_terminal_release_blocked(was,&caller);
+        |return was;
+        |}
+        |/* The end of a scope, and the exit handler's work: gives the terminal back if held, and releases idle. */
+        |void blorp_terminal_end_scope(void){
+        |sigset_t caller;
+        |if(blorp_terminal_claim_blocked(&caller)==BLORP_TERMINAL_HELD)blorp_terminal_give_back();
+        |blorp_terminal_release_blocked(BLORP_TERMINAL_IDLE,&caller);
+        |}
+        |
+
+
+-- Raw mode's entry, with the handlers it installs and the set-up its first
+-- call makes. The error codes are terminal.brp's own tags, which agree with
+-- it only by the tests, or an errno negated.
+--
+-- Every handler has a full sa_mask and SA_RESTART, saves errno, and acts as
+-- the default in a forked child. Entry installs each only over a default
+-- disposition, inside its claim, so one the parent left ignored stays ignored
+-- and none is installed between a fatal handler's SIG_DFL and its raise; every
+-- entry installs, so a disposition set back to the default between two scopes
+-- is armed again.
+--
+-- SIGINT, SIGQUIT, SIGTERM, SIGHUP and SIGABRT (a fault, a failed allocation,
+-- any abort()) give the terminal back and end the program by the default
+-- action, keeping the claim, so nothing takes the terminal back before the end.
+-- SIGTSTP gives it back and stops, and after its continue in the foreground
+-- takes it again and writes the wake byte. A continue in the background stops
+-- the group again by SIGTTOU, as the kernel stops a background tcsetattr, so
+-- the shell's fg continues it in the foreground; one in the foreground with no
+-- stop in flight, as after SIGSTOP, takes the terminal itself. An entry after a
+-- leave during a stop waits for that stop. SIGKILL, SIGSTOP and SIGSEGV leave
+-- it raw; the README suggests `reset`.
+TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
+    raw
+        |#include <fcntl.h>
+        |#include <pthread.h>
+        |#include <string.h>
+        |enum {BLORP_TERMINAL_INPUT_NOT_A_TERMINAL=1,BLORP_TERMINAL_IN_USE=2};
+        |static const int blorp_terminal_endings[]={SIGINT,SIGQUIT,SIGTERM,SIGHUP,SIGABRT};
+        |static int blorp_terminal_disposition_is(int number,void (*disposition)(int)){
+        |struct sigaction current;
+        |return sigaction(number,NULL,&current)==0&&(current.sa_flags&SA_SIGINFO)==0&&current.sa_handler==disposition;
+        |}
+        |static void blorp_terminal_install(int number,void (*handler)(int)){
+        |struct sigaction action;
+        |memset(&action,0,sizeof action);
+        |action.sa_handler=handler;
+        |action.sa_flags=SA_RESTART;
+        |(void)sigfillset(&action.sa_mask);
+        |(void)sigaction(number,&action,NULL);
+        |}
+        |/* The default action now: SIG_DFL, `number` raised while the handler still blocks it, then `number` and `also`
+        |   unblocked on this thread. Raised first, the signal merges with one of its kind already pending, as a second
+        |   Ctrl-Z during a give-back is, so it acts once; unblocked first, the pending one would stop the program and the
+        |   raise stop it again after fg, raw. A continue discards a stop still pending. Returns only if the default action
+        |   neither ends nor stops the process, or once a stop is continued. */
+        |static void blorp_terminal_act_by_default(int number,int also){
+        |struct sigaction action;
+        |memset(&action,0,sizeof action);
+        |action.sa_handler=SIG_DFL;
+        |(void)sigemptyset(&action.sa_mask);
+        |(void)sigaction(number,&action,NULL);
+        |(void)raise(number);
+        |sigset_t unblock;
+        |(void)sigemptyset(&unblock);
+        |(void)sigaddset(&unblock,number);
+        |if(also!=0)(void)sigaddset(&unblock,also);
+        |(void)pthread_sigmask(SIG_UNBLOCK,&unblock,NULL);
+        |}
+        |static int blorp_terminal_owned(void){
+        |return getpid()==(pid_t)atomic_load(&blorp_terminal.owner);
+        |}
+        |static void blorp_terminal_on_end(int number){
+        |const int saved_errno=errno;
+        |if(!blorp_terminal_owned()){blorp_terminal_act_by_default(number,0);errno=saved_errno;return;}
+        |const enum blorp_terminal_phase was=blorp_terminal_claim();
+        |if(was==BLORP_TERMINAL_HELD)blorp_terminal_give_back();
+        |/* The claim is kept until the process ends. */
+        |blorp_terminal_act_by_default(number,0);
+        |blorp_terminal_release(was==BLORP_TERMINAL_HELD?BLORP_TERMINAL_IDLE:was);
+        |errno=saved_errno;
+        |}
+        |static void blorp_terminal_on_stop(int number){
+        |const int saved_errno=errno;
+        |if(!blorp_terminal_owned()){blorp_terminal_act_by_default(number,0);errno=saved_errno;return;}
+        |/* The stop path keeps TERMINAL_INPUT_PLAN.md's invariant ("The stop path"). A stop is numbered by stops_ended when it
+        |   gives back, and SUSPENDED belongs to that stop, which is under way until a continue counts. A Ctrl-Z, numbered when
+        |   it arrives, is served already when a stop has ended since, which a continue discards it with, or when a stop is
+        |   under way, which it joins, as default stops pending at once stop the program once: it then does nothing.
+        |   Otherwise it owns the suspension and stops, in flight from its release to its post-stop claim: meanwhile SIGTSTP
+        |   may be at SIG_DFL, so nothing takes the suspension or enters, and the last stop in flight to reach its post-stop
+        |   check takes the terminal back. */
+        |const int arrived=atomic_load(&blorp_terminal.stops_ended);
+        |enum blorp_terminal_phase was=blorp_terminal_claim();
+        |const int ended=atomic_load(&blorp_terminal.stops_ended);
+        |if(ended!=arrived||(was==BLORP_TERMINAL_SUSPENDED&&blorp_terminal.suspended_at==ended)){
+        |blorp_terminal_release(was);
+        |errno=saved_errno;
+        |return;
+        |}
+        |/* Held, this gives the terminal back; suspended already, after a continue in the background whose SIGTTOU was
+        |   ignored, it was given back then. Either way this stop now owns the suspension. */
+        |if(was==BLORP_TERMINAL_HELD)blorp_terminal_give_back();
+        |if(was!=BLORP_TERMINAL_IDLE){blorp_terminal.suspended_at=ended;was=BLORP_TERMINAL_SUSPENDED;}
+        |blorp_terminal.stopping++;
+        |blorp_terminal_release(was);
+        |/* Stops, with SIGCONT unblocked, so a continue runs on_continue, here or on another thread, before this returns. */
+        |blorp_terminal_act_by_default(SIGTSTP,SIGCONT);
+        |/* Neither may nest on the claim below, and a Ctrl-Z taken on another thread meanwhile finds this handler, not
+        |   SIG_DFL, so both come before the claim. */
+        |sigset_t pair;
+        |(void)sigemptyset(&pair);
+        |(void)sigaddset(&pair,SIGTSTP);
+        |(void)sigaddset(&pair,SIGCONT);
+        |(void)pthread_sigmask(SIG_BLOCK,&pair,NULL);
+        |blorp_terminal_install(SIGTSTP,blorp_terminal_on_stop);
+        |/* The last stop in flight takes the suspension back in the foreground, whichever stop owns it, whether a continue
+        |   ended the stops or the kernel discarded them, as it does a session leader's (`exec ./game`); counting it ended
+        |   serves a Ctrl-Z that arrived meanwhile. Another stop still in flight may yet raise, after a later stop took its
+        |   ended suspension over and reached this check first, so only the last may take. Finding IDLE, after a leave, the
+        |   last writes the wake byte for an entry waiting for it, which drains it. */
+        |was=blorp_terminal_claim();
+        |blorp_terminal.stopping--;
+        |if(was==BLORP_TERMINAL_SUSPENDED&&blorp_terminal.stopping==0&&blorp_terminal_foreground()){
+        |atomic_fetch_add(&blorp_terminal.stops_ended,1);
+        |(void)blorp_terminal_take();
+        |blorp_terminal_wake();
+        |was=BLORP_TERMINAL_HELD;
+        |}else if(was==BLORP_TERMINAL_IDLE&&blorp_terminal.stopping==0)blorp_terminal_wake();
+        |blorp_terminal_release(was);
+        |errno=saved_errno;
+        |}
+        |static void blorp_terminal_on_continue(int number){
+        |const int saved_errno=errno;
+        |(void)number;
+        |if(blorp_terminal_owned()){
+        |/* Every continue ends a stop, and discards any still pending: a Ctrl-Z whose handler began before it joins it. */
+        |atomic_fetch_add(&blorp_terminal.stops_ended,1);
+        |const enum blorp_terminal_phase was=blorp_terminal_claim();
+        |const int held=was==BLORP_TERMINAL_HELD||was==BLORP_TERMINAL_SUSPENDED;
+        |const int foreground=held&&blorp_terminal_foreground();
+        |if(foreground&&blorp_terminal.stopping==0){
+        |/* From held too: SIGSTOP, which no handler sees, or this continue run on another thread after a stop's post-stop
+        |   check took the terminal back. */
+        |(void)blorp_terminal_take();
+        |blorp_terminal_wake();
+        |blorp_terminal_release(BLORP_TERMINAL_HELD);
+        |}else if(held&&!foreground){
+        |/* Taking the terminal here would take the shell's. kill(0), not raise, stops a second member of the group,
+        |   such as `tee` in `game | tee log`. */
+        |blorp_terminal_release(was);
+        |(void)kill(0,SIGTTOU);
+        |}else{
+        |/* Idle, or in the foreground with a stop in flight, whose post-stop check takes the terminal after its
+        |   re-install. */
+        |blorp_terminal_release(was);
+        |}
+        |}
+        |errno=saved_errno;
+        |}
+        |/* Inside the claim. */
+        |static void blorp_terminal_arm(void){
+        |for(size_t index=0;index<sizeof blorp_terminal_endings/sizeof blorp_terminal_endings[0];index++){
+        |if(blorp_terminal_disposition_is(blorp_terminal_endings[index],SIG_DFL))blorp_terminal_install(blorp_terminal_endings[index],blorp_terminal_on_end);
+        |}
+        |if(blorp_terminal_disposition_is(SIGTSTP,SIG_DFL))blorp_terminal_install(SIGTSTP,blorp_terminal_on_stop);
+        |if(blorp_terminal_disposition_is(SIGCONT,SIG_DFL))blorp_terminal_install(SIGCONT,blorp_terminal_on_continue);
+        |}
+        |/* exit(), such as join's BLORP_THREADS failure, skips the scope's leave. Registered after the console's, so it
+        |   runs first. */
+        |static void blorp_terminal_at_exit(void){
+        |if(blorp_terminal_owned())blorp_terminal_end_scope();
+        |}
+        |static pthread_mutex_t blorp_terminal_set_up_lock=PTHREAD_MUTEX_INITIALIZER;
+        |/* Once, outside any claim, since the pipe's fork lock and the mutex can abort: the wake pipe and the exit handler,
+        |   then the owner, which says it is done. Returns 0 or the error code. */
+        |static int64_t blorp_terminal_set_up(void){
+        |if(pthread_mutex_lock(&blorp_terminal_set_up_lock)!=0)abort();
+        |int number=0;
+        |if(atomic_load(&blorp_terminal.owner)==0){
+        |number=blorp_process_pipe(blorp_terminal.wake);
+        |for(int end=0;number==0&&end<2;end++){
+        |const int flags=fcntl(blorp_terminal.wake[end],F_GETFL);
+        |if(flags<0||fcntl(blorp_terminal.wake[end],F_SETFL,flags|O_NONBLOCK)!=0)number=errno;
+        |}
+        |if(number==0&&atexit(blorp_terminal_at_exit)!=0)number=ENOMEM;
+        |if(number==0){
+        |atomic_store(&blorp_terminal.owner,(int)getpid());
+        |}else{
+        |(void)blorp_process_close(&blorp_terminal.wake[0]);
+        |(void)blorp_process_close(&blorp_terminal.wake[1]);
+        |}
+        |}
+        |if(pthread_mutex_unlock(&blorp_terminal_set_up_lock)!=0)abort();
+        |return -(int64_t)number;
+        |}
+        |/* In the background, with the caller's mask, so a pending SIGTERM still acts. A tcflow(TCOON) with SIGTTOU
+        |   unblocked changes no settings, and lets the kernel decide: it stops a background process, as it stops any,
+        |   and gives an orphaned one EIO, which ends the wait. Not tcsetattr: Linux restarts it after fg, and would write
+        |   the settings read while the shell held the terminal. Not tcdrain: after fg it could wait behind output the
+        |   shell's user stopped with Ctrl-S. Returns 0 to look again, or the error code. */
+        |static int64_t blorp_terminal_wait_for_foreground(void){
+        |sigset_t output,caller;
+        |(void)sigemptyset(&output);
+        |(void)sigaddset(&output,SIGTTOU);
+        |(void)pthread_sigmask(SIG_UNBLOCK,&output,&caller);
+        |const int result=tcflow(STDIN_FILENO,TCOON);
+        |const int number=errno;
+        |(void)pthread_sigmask(SIG_SETMASK,&caller,NULL);
+        |return result==0||number==EINTR?0:-(int64_t)number;
+        |}
+        |/* After a leave during a stop in flight, until the last such stop's post-stop check writes the wake byte: taking
+        |   the terminal before it would let that stop's raise stop the program raw. The caller drained the pipe under the
+        |   claim, so a byte is that check's. With the caller's mask, so a pending SIGTERM still acts. Returns 0 to look
+        |   again, or the error code. */
+        |static int64_t blorp_terminal_wait_for_stop(void){
+        |struct pollfd wake={.fd=blorp_terminal.wake[0],.events=POLLIN,.revents=0};
+        |return poll(&wake,1,-1)>=0||errno==EINTR?0:-(int64_t)errno;
+        |}
+        |uint8_t blorp_terminal_enter_raw_mode(int64_t *error){
+        |/* Earlier output is out first, and this registers the console's exit handler before the terminal's. */
+        |(void)blorp_console_flush_stream(stdout);
+        |int64_t code=blorp_terminal_set_up();
+        |while(code==0){
+        |sigset_t caller;
+        |const enum blorp_terminal_phase was=blorp_terminal_claim_blocked(&caller);
+        |/* Read under the claim on every pass, so settings changed while the program waited for the foreground count. */
+        |struct termios found;
+        |int64_t (*wait_for)(void)=NULL;
+        |if(was!=BLORP_TERMINAL_IDLE)code=BLORP_TERMINAL_IN_USE;
+        |else if(blorp_terminal.stopping>0){(void)blorp_terminal_drain_wake();wait_for=blorp_terminal_wait_for_stop;}
+        |else if(tcgetattr(STDIN_FILENO,&found)!=0)code=errno==ENOTTY?BLORP_TERMINAL_INPUT_NOT_A_TERMINAL:-(int64_t)errno;
+        |else if(!blorp_terminal_foreground()&&!blorp_terminal_disposition_is(SIGTTOU,SIG_IGN))wait_for=blorp_terminal_wait_for_foreground;
+        |else{
+        |blorp_terminal_arm();
+        |blorp_terminal.saved=found;
+        |/* G27: IEXTEN swallows Ctrl-O and Ctrl-V and makes Ctrl-Y suspend on macOS, and ICRNL off makes Enter 13.
+        |   ISIG and OPOST stay, so Ctrl-C, Ctrl-\ and Ctrl-Z still signal and "\n" still starts a line. */
+        |blorp_terminal.raw=found;
+        |blorp_terminal.raw.c_lflag&=~(tcflag_t)(ICANON|ECHO|IEXTEN);
+        |blorp_terminal.raw.c_iflag&=~(tcflag_t)(IXON|ICRNL);
+        |blorp_terminal.raw.c_cc[VMIN]=0;
+        |blorp_terminal.raw.c_cc[VTIME]=0;
+        |const int number=blorp_terminal_take();
+        |if(number!=0)code=-(int64_t)number;
+        |}
+        |const int entered=code==0&&wait_for==NULL;
+        |blorp_terminal_release_blocked(entered?BLORP_TERMINAL_HELD:was,&caller);
+        |/* After the mask is restored, so a continue during a background entry, or one an earlier scope left, reports
+        |   nothing. */
+        |if(entered){(void)blorp_terminal_drain_wake();return BLORP_FS_SUCCEEDED;}
+        |if(wait_for!=NULL)code=wait_for();
+        |}
+        |*error=code;
+        |return BLORP_FS_FAILED;
+        |}
+        |
+
+
+-- The one leave of every terminal scope. Output is flushed first, then the
+-- terminal is given back if held. It never fails: a terminal that has gone
+-- leaves nothing to do.
+TERMINAL_LEAVE_RUNTIME: String =
+    raw
+        |uint8_t blorp_terminal_leave(int64_t *error){
+        |(void)error;
+        |(void)blorp_console_flush_stream(stdout);
+        |blorp_terminal_end_scope();
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- Standard output's window, from TIOCGWINSZ, as columns times
+-- BLORP_TERMINAL_SIZE_SPAN plus rows, which terminal.brp mirrors: winsize
+-- holds unsigned shorts, so both fit. A terminal that knows no size reports
+-- zero, which the library reads as no size, as it does any failure.
+TERMINAL_SIZE_RUNTIME: String =
+    raw
+        |#include <sys/ioctl.h>
+        |enum {BLORP_TERMINAL_SIZE_SPAN=65536};
+        |uint8_t blorp_terminal_size(int64_t *size,int64_t *error){
+        |struct winsize window;
+        |if(ioctl(STDOUT_FILENO,TIOCGWINSZ,&window)!=0){*error=blorp_fs_errno_code_within(errno,0);return BLORP_FS_FAILED;}
+        |*size=(int64_t)window.ws_col*BLORP_TERMINAL_SIZE_SPAN+(int64_t)window.ws_row;
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |

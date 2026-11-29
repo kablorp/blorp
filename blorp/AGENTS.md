@@ -188,7 +188,9 @@ production runtime/emission fragments as normal compilation and test-local
 allocator wrappers that delegate to actual allocation/free. Observe allocation
 occurrences independently; never dereference freed objects. Tests may also
 rename system calls around the included runtime text, with wrappers that
-record each call and pass it through or return an injected failure. This permits
+record each call and pass it through, return an injected failure, or act
+once before passing it through: a stall or a flush of the input queue, to
+make one interleaving deterministic (Keith, 2026-11-28). This permits
 runtime-helper tests, not calls to generated language functions or a language
 fixture's alternate main, and authorizes no production tracing.
 

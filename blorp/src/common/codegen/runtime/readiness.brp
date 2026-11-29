@@ -1,8 +1,14 @@
 -- The wait a cancellable read makes before each read(2) of a stream
 -- (CONCURRENCY_PLAN.md, "Cancelling natives"): until the read will not block,
--- or a cancel descriptor is readable. The console's reads select it
--- (`Readiness` in system.brp). It is the one place where a read's wait
--- differs by platform. Every fragment that selects it calls it, so it is static.
+-- a cancel descriptor or a wake descriptor is readable, or a deadline passes.
+-- The console's reads and terminal.read_input select it (`Readiness` in
+-- system.brp). It is the one place where a read's wait differs by platform.
+-- Every fragment that selects it calls it, so it is static. It comes after
+-- CLOCK_HELPERS_RUNTIME, whose clock a deadline is on.
+--
+-- The line reads pass no wake descriptor and no deadline, so they wait with no
+-- timeout and read no clock. terminal.read_input passes both
+-- (TERMINAL_INPUT_PLAN.md, "read_input through the runtime's standard input").
 READINESS_RUNTIME: String =
     raw
         |
@@ -10,18 +16,31 @@ READINESS_RUNTIME: String =
         |enum blorp_readiness {
         |    BLORP_READINESS_READY,     /* readable, or at its end: a read will not block */
         |    BLORP_READINESS_UNKNOWN,   /* the wait could not watch it: read once, and report EAGAIN, not wait again */
-        |    BLORP_READINESS_CANCELLED  /* `cancel`, when not negative, is readable: it wins over readiness */
+        |    BLORP_READINESS_CANCELLED, /* `cancel`, when not negative, is readable: it wins over the rest */
+        |    BLORP_READINESS_WOKEN,     /* `wake`, when not negative, is readable: it wins over readiness */
+        |    BLORP_READINESS_TIMED_OUT  /* `deadline`, when not NULL, has passed with nothing readable */
         |};
-        |/* Waits until a read of `descriptor` will not block, or `cancel` is readable. A negative `cancel` is an in-place
-        |   call, with nothing to cancel it. A cancel wins, even when input arrives with it, and a signal waits again. A
-        |   negative descriptor, or a wait that fails otherwise, is unknown: the read then reports what is wrong, or blocks
-        |   without its cancel. Linux's poll is exact; its POLLNVAL or POLLERR alone is unknown. */
+        |/* One sleep is at most a day, and a longer wait sleeps again, so a deadline needs no cap: macOS's select refuses
+        |   a timeout above 10^8 seconds, and Linux's poll takes an int of milliseconds. */
+        |enum {BLORP_READINESS_LONGEST_SLEEP_SECONDS=86400};
+        |/* The nanoseconds of the next sleep: what is left until `deadline`, at least 0 and at most a day. */
+        |static int64_t blorp_readiness_sleep(const int64_t *deadline){
+        |const int64_t left=*deadline-blorp_clock_now();
+        |const int64_t longest=(int64_t)BLORP_READINESS_LONGEST_SLEEP_SECONDS*BLORP_CLOCK_NANOSECONDS_PER_SECOND;
+        |return left<0?0:left>longest?longest:left;
+        |}
+        |/* Waits until a read of `descriptor` will not block, `cancel` or `wake` is readable, or `deadline` has passed. A
+        |   negative `cancel` or `wake` is none, and a NULL `deadline` is no timeout. A cancel wins over a wake, and a wake
+        |   over input arriving with it. A sleep a signal interrupts, or the day's cap ends, waits again for what is left,
+        |   and a sleep rounds up, so a timeout never comes early; a deadline already passed still looks once. A negative
+        |   descriptor, or a wait that fails otherwise, is unknown: the read then reports what is wrong, or blocks without
+        |   its cancel. Linux's poll is exact; its POLLNVAL or POLLERR alone is unknown. */
         |#ifdef __APPLE__
         |/* macOS's poll never reports a FIFO writer's close, nor does kqueue, and poll gives POLLNVAL for /dev/tty and other
         |   devices, so macOS selects. select reports a FIFO's end only until a read has returned it, and then waits for a
         |   new writer's bytes, though read(2) would return 0 again (CONCURRENCY_PLAN.md, "Landing 4e-1 results").
         |   The prelude's _DARWIN_C_SOURCE binds select$DARWIN_EXTSN, by sys/_select.h's test below, and plain select fails
-        |   above FD_SETSIZE. The set is sized for the larger descriptor in whole fd_sets, and FD_SET marks each descriptor
+        |   above FD_SETSIZE. The set is sized for the largest descriptor in whole fd_sets, and FD_SET marks each descriptor
         |   in the fd_set that holds it. One fd_set, on the stack, holds any descriptor below FD_SETSIZE. */
         |#if !defined(_DARWIN_C_SOURCE)&&!defined(_DARWIN_UNLIMITED_SELECT)
         |#error a readiness wait needs select$DARWIN_EXTSN: define _DARWIN_C_SOURCE before any header
@@ -32,9 +51,10 @@ READINESS_RUNTIME: String =
         |#include <string.h>
         |#include <sys/select.h>
         |_Static_assert(sizeof(fd_set)*CHAR_BIT==FD_SETSIZE,"an array of fd_sets is one contiguous set");
-        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel){
+        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel,int wake,const int64_t *deadline){
         |if(descriptor<0)return BLORP_READINESS_UNKNOWN;
-        |const int larger=cancel>descriptor?cancel:descriptor;
+        |int larger=cancel>descriptor?cancel:descriptor;
+        |if(wake>larger)larger=wake;
         |const size_t count=(size_t)larger/FD_SETSIZE+1;
         |fd_set one;
         |fd_set *const sets=count==1?&one:malloc(count*sizeof *sets);
@@ -47,27 +67,44 @@ READINESS_RUNTIME: String =
         |memset(sets,0,count*sizeof *sets);
         |FD_SET(descriptor%FD_SETSIZE,&sets[descriptor/FD_SETSIZE]);
         |if(cancel>=0)FD_SET(cancel%FD_SETSIZE,&sets[cancel/FD_SETSIZE]);
-        |if(select(larger+1,sets,NULL,NULL,NULL)>=0){
+        |if(wake>=0)FD_SET(wake%FD_SETSIZE,&sets[wake/FD_SETSIZE]);
+        |struct timeval timeout={0,0};
+        |if(deadline!=NULL){
+        |const int64_t microseconds=(blorp_readiness_sleep(deadline)+999)/1000;
+        |timeout.tv_sec=(time_t)(microseconds/1000000);
+        |timeout.tv_usec=(suseconds_t)(microseconds%1000000);
+        |}
+        |const int found=select(larger+1,sets,NULL,NULL,deadline!=NULL?&timeout:NULL);
+        |if(found>0){
         |if(cancel>=0&&FD_ISSET(cancel%FD_SETSIZE,&sets[cancel/FD_SETSIZE]))readiness=BLORP_READINESS_CANCELLED;
+        |else if(wake>=0&&FD_ISSET(wake%FD_SETSIZE,&sets[wake/FD_SETSIZE]))readiness=BLORP_READINESS_WOKEN;
         |else if(FD_ISSET(descriptor%FD_SETSIZE,&sets[descriptor/FD_SETSIZE]))readiness=BLORP_READINESS_READY;
         |break;
         |}
-        |if(errno!=EINTR)break;
+        |/* A 0 is the end of a timed sleep. With no deadline there is no timeout, and POSIX never returns 0; one would wait
+        |   again. */
+        |if(found==0&&deadline!=NULL&&blorp_clock_now()>=*deadline){readiness=BLORP_READINESS_TIMED_OUT;break;}
+        |if(found<0&&errno!=EINTR)break;
         |}
         |if(sets!=&one)free(sets);
         |return readiness;
         |}
         |#else
         |#include <poll.h>
-        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel){
+        |static enum blorp_readiness blorp_wait_readable(int descriptor,int cancel,int wake,const int64_t *deadline){
         |if(descriptor<0)return BLORP_READINESS_UNKNOWN;
         |for(;;){
-        |struct pollfd waits[2]={{descriptor,POLLIN,0},{cancel,POLLIN,0}};
-        |if(poll(waits,2,-1)>=0){
+        |struct pollfd waits[3]={{descriptor,POLLIN,0},{cancel,POLLIN,0},{wake,POLLIN,0}};
+        |const int timeout=deadline==NULL?-1:(int)((blorp_readiness_sleep(deadline)+999999)/1000000);
+        |const int found=poll(waits,3,timeout);
+        |if(found>0){
         |if(waits[1].revents!=0)return BLORP_READINESS_CANCELLED;
+        |if(waits[2].revents!=0)return BLORP_READINESS_WOKEN;
         |return (waits[0].revents&(POLLIN|POLLHUP))!=0?BLORP_READINESS_READY:BLORP_READINESS_UNKNOWN;
         |}
-        |if(errno!=EINTR)return BLORP_READINESS_UNKNOWN;
+        |/* As on macOS, a 0 is the end of a timed sleep, and one with no deadline waits again. */
+        |if(found==0&&deadline!=NULL&&blorp_clock_now()>=*deadline)return BLORP_READINESS_TIMED_OUT;
+        |if(found<0&&errno!=EINTR)return BLORP_READINESS_UNKNOWN;
         |}
         |}
         |#endif

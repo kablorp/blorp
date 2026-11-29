@@ -1,10 +1,17 @@
--- Run a program on this terminal: the child shares this process's standard
--- streams and process group, so its output appears as it is written, it reads the
--- real stdin and Ctrl-C reaches it. process captures a child's output instead.
--- src/common/codegen/runtime/process.brp owns the C side, and _launch the
+-- This terminal: running a program on it, and taking it for a program that
+-- reads each key as it is typed, such as a game.
+--
+-- A program run here shares this process's standard streams and process group,
+-- so its output appears as it is written, it reads the real stdin and Ctrl-C
+-- reaches it. process captures a child's output instead.
+-- src/common/codegen/runtime/process.brp owns that C side, and _launch the
 -- protocol this module shares with process.
+--
+-- with_raw_mode lends a Terminal, which read_input takes, as with_reader lends
+-- a Reader. src/common/codegen/runtime/terminal.brp owns their C side, with
+-- console.brp's read_input, and TERMINAL_INPUT_PLAN.md is their design.
 import:
-    _base: Int, String, Void, List, Bool, Option(Some, None), Result(Ok, Err), Stringable
+    _base: Int, UInt8, String, Void, List, Bool, Option(Some, None), Result(Ok, Err), Stringable
     _launch:
         CONTAINS_NUL_TAG,
         DIRECTORY_FAILED_TAG,
@@ -12,15 +19,19 @@ import:
         LAUNCH_FAILED_TAG,
         NOT_EXECUTABLE_TAG,
         SIGNALED_KIND,
+        TERMINAL_HELD_TAG,
         directory_argument,
         environment_entries,
         invalid_variable_name,
         split_error_code,
         split_exit_code
-    _native_errors: fault
+    _native_errors: fault, other_os_number
+    bytes: Bytes, from_list
     dict: Dict
+    list: List methods
     path: Path
     process: SystemCallError, decode_system_call_error
+    time: Duration, to_nanoseconds
 
 
 -- What to run on this terminal. Build one with `terminal_command`, then change
@@ -64,6 +75,8 @@ union RunError:
     NotExecutable
     -- The child could not enter `directory`.
     DirectoryFailed(SystemCallError)
+    -- A terminal scope holds the terminal: leave with_raw_mode before process.run.
+    TerminalHeld
 
 
 -- Program, arguments, then the directory as a list of zero or one element and
@@ -115,6 +128,8 @@ pure func decode_run_error(code: Int) -> Option[RunError]:
         Some(DirectoryFailed(detail.decode_system_call_error()))
     else if (tag == CONTAINS_NUL_TAG).and(detail == 0):
         Some(ContainsNul)
+    else if (tag == TERMINAL_HELD_TAG).and(detail == 0):
+        Some(TerminalHeld)
     else:
         None
 
@@ -131,7 +146,8 @@ pure func decode_run_error(code: Int) -> Option[RunError]:
 -- Nothing is killed afterwards: a process the child started and left running goes on.
 -- With SIGCHLD not at its default, which only foreign code can change, the call is
 -- LaunchFailed(OtherOs(ECHILD)) before anything starts: the system would reap the
--- child itself.
+-- child itself. Inside with_raw_mode it is Err(TerminalHeld), before anything
+-- starts, since the child would get the raw terminal.
 func run(invocation: TerminalCommand) -> Result[RunExit, RunError]:
     match invocation.environment.invalid_variable_name():
         Some(name):
@@ -159,7 +175,8 @@ func run(invocation: TerminalCommand) -> Result[RunExit, RunError]:
 -- loop stops too: flushes stdout and stderr, resets SIGINT to its default and raises
 -- it. For a caller whose child run reported Signaled(INTERRUPT_SIGNAL). It returns
 -- only if SIGINT cannot end the process, as when a parent left SIGINT blocked across
--- exec; the caller then returns 130.
+-- exec; the caller then returns 130. Inside with_raw_mode it gives the terminal
+-- back first.
 func exit_interrupted() -> Void:
     ignored = native_exit_interrupted()
     void
@@ -180,3 +197,183 @@ implements Stringable for RunError:
                 "not a program the system can run; a script needs a #! line"
             DirectoryFailed(cause):
                 "cannot enter the directory: ${cause}"
+            TerminalHeld:
+                "a terminal scope holds the terminal; leave with_raw_mode before run"
+
+
+-- The terminal while a scope holds it. Only this module builds one. A body
+-- cannot keep it past its scope, and a concurrent task cannot use it.
+resource union Terminal:
+    private Held(Void)
+
+
+-- Why a scope could not take the terminal.
+fixed union TerminalError:
+    -- Standard input is a pipe or a file, not a terminal.
+    InputNotATerminal
+    -- A scope already holds the terminal: one cannot start inside another.
+    InUse
+    -- Any other errno, such as EIO in a process group whose shell has gone.
+    OtherOs(Int)
+
+
+-- What read_input found.
+union TerminalInput:
+    -- The bytes the terminal sent, at least one, not decoded keys: a letter
+    -- is its UTF-8, Enter is 13, and an arrow key is an escape sequence that
+    -- may be split across two results, so keep an unfinished one and put it
+    -- before the next result's bytes. Pasted text arrives as one large result.
+    Typed(Bytes)
+    -- The timeout passed with nothing typed.
+    NothingYet
+    -- The program was stopped and continued, and the screen may be blank:
+    -- redraw everything. It carries no bytes; keys come with the next call.
+    Resumed
+    -- The terminal has gone, as when its window closed.
+    EndOfInput
+
+
+-- A window's size in character cells.
+fixed record TerminalSize {
+    columns: Int,
+    rows: Int
+}
+
+
+private func native_enter_raw_mode() -> Result[Void, Int]:
+    builtin("terminal.enter_raw_mode")
+
+
+private func native_leave() -> Result[Void, Int]:
+    builtin("terminal.leave")
+
+
+-- The bytes typed, then one tag byte.
+private func native_read_input(nanoseconds: Int) -> Result[List[UInt8], Int]:
+    builtin("terminal.read_input")
+
+
+-- Columns times SIZE_SPAN plus rows.
+private func native_terminal_size() -> Result[Int, Int]:
+    builtin("terminal.size")
+
+
+-- The codes of runtime/terminal.brp's and runtime/console.brp's enums, which
+-- agree with these only by the tests: an entry's own error tags, read_input's
+-- tag byte, and the size's span.
+private INPUT_NOT_A_TERMINAL_TAG: Int = 1
+private IN_USE_TAG: Int = 2
+private TYPED_TAG: UInt8 = 0
+private NOTHING_YET_TAG: UInt8 = 1
+private RESUMED_TAG: UInt8 = 2
+private END_OF_INPUT_TAG: UInt8 = 3
+private SIZE_SPAN: Int = 65536
+
+
+-- The decoders are public so that their test binds them to literal native
+-- codes; they are not API for programs.
+--
+-- An entry's error is one of its own tags, or an errno negated. Any other code
+-- stays visible as OtherOs, as _native_errors keeps an unsupported kind.
+pure func decode_terminal_error(code: Int) -> TerminalError:
+    if code == INPUT_NOT_A_TERMINAL_TAG:
+        InputNotATerminal
+    else if code == IN_USE_TAG:
+        InUse
+    else:
+        OtherOs(other_os_number(code))
+
+
+-- read_input's reply, the bytes typed and then one tag byte. Only Typed has
+-- bytes, at least one; None is anything else, which the caller faults.
+pure func decode_input(reply: List[UInt8]) -> Option[TerminalInput]:
+    typed = reply.length() - 1
+
+    match reply.get(typed):
+        None:
+            None
+        Some(tag):
+            if typed > 0:
+                if tag == TYPED_TAG:
+                    Some(Typed(from_list(reply.take(typed))))
+                else:
+                    None
+            else if tag == NOTHING_YET_TAG:
+                Some(NothingYet)
+            else if tag == RESUMED_TAG:
+                Some(Resumed)
+            else if tag == END_OF_INPUT_TAG:
+                Some(EndOfInput)
+            else:
+                None
+
+
+-- A size of zero is a terminal that does not know its size.
+pure func decode_terminal_size(code: Int) -> Option[TerminalSize]:
+    columns = code / SIZE_SPAN
+    rows = code % SIZE_SPAN
+
+    if (columns > 0).and(rows > 0):
+        Some({ columns = columns, rows = rows })
+    else:
+        None
+
+
+implements Stringable for TerminalError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InputNotATerminal:
+                "standard input is not a terminal; run the program directly in a terminal, not with a pipe or a file as its input"
+            InUse:
+                "the terminal is already in raw mode; use one terminal scope, since one cannot start inside another"
+            OtherOs(number):
+                "operating system error ${number} while taking the terminal"
+
+
+-- Takes the terminal for body: keys arrive as they are typed, unseen, and
+-- Ctrl-C, Ctrl-\ and Ctrl-Z still work. It comes back when body returns and
+-- on every exit except SIGKILL and SIGSTOP, after which `reset` restores it.
+-- Leaving discards keys typed and not yet read. Started in the background
+-- (`./game &`), it waits stopped until `fg`; continued in the background
+-- (`bg`), the program stops again until `fg`. process.run refuses to start
+-- inside it, and one scope cannot start inside another.
+func with_raw_mode[T, E](
+    body: scoped (Terminal) -> Result[T, E],
+    on_error: pure (TerminalError) -> E
+) -> Result[T, E]:
+    entered ?= native_enter_raw_mode()
+        .map_err(decode_terminal_error)
+        .map_err(on_error)
+
+    outcome = body(Terminal.Held(entered))
+    -- Bound because only a Void call can stand alone; a failure leaves nothing to do.
+    left = native_leave()
+    outcome
+
+
+-- Waits up to `timeout` for input. A zero Duration only looks, and the timeout
+-- has no cap. Enter arrives as 13. Resumed comes first after Ctrl-Z and fg. It
+-- flushes standard output first, so what the program drew shows before it
+-- waits, and reads through the buffer read_line and read_exact share, so bytes
+-- they left come first.
+func read_input(terminal: Terminal, timeout: Duration) -> TerminalInput:
+    match native_read_input(timeout.to_nanoseconds()):
+        Ok(reply):
+            match reply.decode_input():
+                Some(input):
+                    input
+                None:
+                    fault("terminal.read_input replied with ${reply.length()} bytes it cannot send")
+        Err(code):
+            fault(
+                "reading the terminal failed with error ${other_os_number(code)}, which a held terminal does not report"
+            )
+
+
+-- Standard output's window, read each call, so a resized window shows at once.
+-- None when standard output is not a terminal, or the terminal does not know
+-- its size.
+func terminal_size() -> Option[TerminalSize]:
+    match native_terminal_size():
+        Ok(code): decode_terminal_size(code)
+        Err(_): None

@@ -173,23 +173,38 @@ Two oracles bite only on macOS: the IEXTEN keys, and the 200-year timeout.
 **Every handler** has a full `sa_mask` and SA_RESTART, saves `errno`, and
 acts as the default in a forked child.
 
-**SIGTSTP:**
-1. If held, give back: leave the screen, show the cursor, `tcflush`, and
-   restore the settings with `TCSANOW`, retried on EINTR. Release as
-   suspended.
-2. Stop by the default action, with SIGTSTP and SIGCONT unblocked, so a
-   continue runs `on_continue` nested first.
-3. **Re-block both and re-install,** before claiming, so a Ctrl-Z taken
-   on another thread meanwhile finds the handler, not SIG_DFL. Then claim
-   and check: still suspended in the foreground means the stop was
-   discarded, as for `exec ./game`, so take the terminal back.
+**SIGTSTP,** by the stop path's invariant (section 6):
+1. **Number the Ctrl-Z** by the count of ended stops, then claim.
+2. **Do nothing if it is served:** a stop has ended since it arrived, or a
+   stop is under way. Release unchanged.
+3. **Own the suspension.** If held, give back: leave the screen, show the
+   cursor, `tcflush`, and restore the settings with `TCSANOW`, retried on
+   EINTR. If suspended by an ended stop, it is cooked already. Either way,
+   number the suspension with the count. Then count the stop in flight,
+   idle or not, and release.
+4. **Stop by the default action:** SIG_DFL, then raise SIGTSTP while the
+   handler still blocks it, then unblock SIGTSTP and SIGCONT. Raised
+   first, it merges with a second Ctrl-Z already pending, so the program
+   stops once, and a continue runs `on_continue` nested first.
+5. **Re-block both and re-install,** before claiming, so a Ctrl-Z taken on
+   another thread meanwhile finds the handler, not SIG_DFL. Then claim, and
+   end the flight. The last stop in flight takes the terminal back from
+   suspended in the foreground, whichever stop owns it, whether a continue
+   ended the stops or the kernel discarded them, as for `exec ./game`:
+   count it ended, take, and write the wake byte. Finding idle, after a
+   leave, the last writes the wake byte for an entry waiting for it.
+
+**Every continue** counts an ended stop before it claims.
 
 **SIGCONT,** from held or suspended:
-- **In the foreground,** from suspended it takes the terminal; from held,
-  which means SIGSTOP or the post-stop check winning on another thread, it
-  sets only the raw settings, so `?1049h` is written once. Then it writes
-  the wake byte. After SIGSTOP, a redraw lands on whatever screen is
-  showing.
+- **In the foreground with no stop in flight,** from suspended it takes the
+  terminal; from held, which means SIGSTOP, or this continue run on another
+  thread after a stop's post-stop take, it sets only the raw settings, so
+  `?1049h` is written once. Then it writes the wake byte. After SIGSTOP, a
+  redraw lands on whatever screen is showing.
+- **In the foreground with a stop in flight,** it releases the phase
+  unchanged. The last stop in flight's post-stop check takes the terminal,
+  once SIGTSTP is its handler again.
 - **In the background,** it releases the phase unchanged and calls
   `kill(0, SIGTTOU)`, which stops a second group member, as `raise` does
   not.
@@ -224,7 +239,9 @@ after SIGSTOP are raw.
 **The pipe.** The first entry makes it with `blorp_process_pipe`, private,
 with both ends O_NONBLOCK.
 
-**Writing:** every take writes one byte.
+**Writing:** every take writes one byte. So does the last stop in flight to
+find idle, after a leave, for an entry waiting for it; no scope reads it,
+and that entry drains it.
 
 **Reading:**
 - `read_input` drains the pipe before anything else, and reports
@@ -232,7 +249,9 @@ with both ends O_NONBLOCK.
 - Its wait watches the pipe, so a continue ends a wait in progress on any
   thread. A flag alone would leave a helper waiting until its timeout.
 - Entry drains the pipe after restoring its mask, so a continue during a
-  background entry, or one left from an earlier scope, reports nothing.
+  background entry, or one left from an earlier scope, reports nothing. An
+  entry that waits for a stop in flight drains it under the claim first,
+  so it waits for the stop's byte, not a stale one.
 
 The pipe is the fact's only record.
 
@@ -315,6 +334,7 @@ scope entered during another task's run is landing 5's.
 | `with_alternate_screen` on a non-terminal stdout | `Err(OutputNotATerminal)` |
 | a terminal that is not the controlling one | accepted, without job control |
 | `./game &` | waits, stopped, until `fg` |
+| an entry after a leave during a stop | waits for that stop's post-stop check, then enters |
 | a `Terminal` after its scope, or in a task | refused at compile time: scoped, and "terminal is a resource, so a concurrent task cannot use it" |
 
 ### 6. Threads
@@ -325,8 +345,185 @@ scope entered during another task's run is landing 5's.
   SIGABRT runs on the aborting thread.
 - **After landing 5:** helpers and carriers too.
 
-The claim orders handlers, and the wake pipe reaches any wait, so no thread
-choice matters.
+The claim orders handlers, and the wake pipe reaches any wait. For every
+handler but the stop, no thread choice matters.
+
+**The stop path's invariant.** The phase, `suspended_at` and `stopping`
+change only under the claim. `stops_ended` changes only by an atomic add:
+every continue adds one at its handler's start, and every post-stop take
+adds one.
+- **S1. Suspended means given back.** The phase is suspended only after a
+  give-back. The terminal is then cooked.
+- **S2. A suspension belongs to one stop.** `suspended_at` is the count
+  when that stop took the suspension, by a give-back or by taking over an
+  ended one.
+  - **Under way** while the count still equals it: no continue has ended
+    that stop.
+  - **Ended** otherwise: the program runs cooked until a take, as after
+    `bg` with SIGTTOU ignored.
+- **S3. Held means raw,** and no stop is under way or in flight.
+- **S4. A Ctrl-Z is numbered** by the count when its handler starts.
+  - **It is served** if, at its claim, a stop has ended since then, or a
+    stop is under way. A continue discards a pending stop, and default
+    stops pending at once stop the program once.
+  - **A served Ctrl-Z does nothing.**
+- **S5. Only an unserved Ctrl-Z raises a stop,** and first it makes the
+  suspension one under way that it owns:
+  - from held, it gives back;
+  - from an ended suspension, it takes it over;
+  - from idle, there is no terminal to give back.
+
+  It is **in flight** from that release to its post-stop claim, idle or
+  not. Meanwhile SIGTSTP is at SIG_DFL from the raise to the re-install.
+- **S6. Only two parties take the terminal from suspended:**
+  - a continue in the foreground with no stop in flight, which has counted
+    the stop ended first;
+  - the last stop in flight's post-stop check, in the foreground, whichever
+    stop owns the suspension, which counts it ended first, whether a
+    continue ended it or the kernel discarded it.
+- **S7. While a stop is in flight, nothing takes its suspension or enters
+  held.** A stop that raises, and a Ctrl-Z that stops the program by
+  SIG_DFL meanwhile, find the terminal cooked. With stops in flight, a
+  suspension is the latest one's: a later stop takes over only an ended
+  suspension, and one that finds idle owns none. A stop still in flight
+  may yet raise, so no post-stop check but the last takes.
+
+**Every transition, against it:**
+- **`on_stop`'s start** reads the count, outside the claim, before
+  anything that could freeze it but `getpid`.
+- **The join** releases the phase unchanged.
+- **The give-back** goes from held to a suspension under way (S1, S2), and
+  the stop is in flight (S7). Held had none in flight (S3).
+- **The takeover** goes from an ended suspension to one under way, and
+  changes no setting. The stop is in flight.
+- **A stop that finds idle** owns no suspension, and is in flight too, so
+  an entry waits for it.
+- **The raise** follows the release. A continue that arrives before it, by
+  SIGSTOP then `fg` or a stray SIGCONT, leaves the suspension (S7), so the
+  raise stops the program cooked.
+- **The re-install** ends the window in which SIGTSTP is at SIG_DFL. A
+  Ctrl-Z another thread takes in that window stops the program by the
+  default action, cooked, since nothing took the suspension (S7).
+- **The post-stop check** ends its flight. Only if it was the last in
+  flight does it take the suspension, in the foreground, whichever stop
+  owns it: every stop that could raise has raised, and no other party took
+  the suspension meanwhile (S7). An earlier stop may still be in flight
+  when a later one's check comes first, since the later stop can take the
+  earlier one's ended suspension over before the earlier raise (round 4).
+  Its count serves a Ctrl-Z that arrived meanwhile. As the last, finding
+  idle, it writes the wake byte for an entry that waits.
+- **`on_continue`** counts, then claims:
+  - from held or suspended, in the foreground with no stop in flight, it
+    takes and wakes (S3, S6);
+  - in the foreground with a stop in flight, it releases unchanged (S7);
+  - in the background, it leaves the phase unchanged and sends SIGTTOU;
+  - from held in the background, after SIGSTOP, it leaves the terminal raw.
+    That is SIGSTOP's documented limit.
+- **The fatal restore** gives back from held, and from suspended has
+  nothing to give back. It keeps the claim until the process ends.
+- **Leave and the exit handler** go from held or suspended to idle. A stop
+  in flight then raises with no terminal to hold, and its post-stop check
+  finds idle.
+- **Entry** goes from idle to held only with no stop in flight (S7).
+  Otherwise it drains the wake pipe under the claim, releases, and waits
+  for the byte the last post-stop check writes, then looks again.
+- **`exit_interrupted`** goes from held to idle; held has no stop in
+  flight.
+
+**So a stop always finds the terminal cooked,** and only a continue with no
+stop in flight, or the last stop in flight's post-stop check, makes it raw
+again.
+
+**The stop path, found in landing A's reviews.**
+- **On one thread** (round 1). `act_by_default` first unblocked, then
+  raised. A second Ctrl-Z, pending while the give-back ran, stopped the
+  program at the unblock, cooked. At `fg`, the nested `on_continue` took
+  the terminal, and the raise then stopped the program again, raw.
+  - Raising while still blocked merges the two (step 4), and a continue
+    discards a stop still pending.
+  - The same order serves every re-raise: the fatal signals' and a forked
+    child's. `exit_interrupted` already raised SIGINT while it was blocked.
+- **On a second thread** (round 1). A pool worker, or after landing 5 a
+  helper or a carrier, with signals unmasked takes the second Ctrl-Z while
+  the first handler's give-back holds the claim. Without S4 it stopped the
+  program a second time, and could stop it raw.
+- **The post-stop take** (round 2). It took any suspension in the
+  foreground, so it took a later stop's: the first stop's check, after
+  `fg`, found the suspension of a second thread's Ctrl-Z, numbered after
+  the resume, and made the terminal raw before that stop's raise. S6's
+  number closed it, until round 4 replaced the number with the last stop
+  in flight.
+- **The ended suspension** (round 2). Joining every suspension dropped a
+  Ctrl-Z after `bg` with SIGTTOU ignored and a shell's `fg`, which sends no
+  SIGCONT to a running job. S2's ended suspension lets that Ctrl-Z stop
+  the program, and `fg` then takes the terminal raw.
+- **The take apart from its stop** (round 3). `on_continue` took any
+  suspension in the foreground, so its take could land between a stop's
+  give-back and its raise, each time stopping the program raw:
+  - SIGSTOP then `fg` in that instant, or a stray SIGCONT;
+  - a Ctrl-Z another thread took while SIGTSTP was at SIG_DFL, between a
+    stop's continue and its re-install;
+  - a leave, then an entry on another thread, which took the terminal from
+    idle.
+
+  S7 closes all three: the stops in flight keep every other take away
+  until a post-stop check, which now takes the terminal after every
+  foreground continue, and entry waits for it.
+- **A later stop's check first** (round 4). A stray SIGCONT, or SIGSTOP
+  then `fg`, before a stop's raise ended its suspension; a Ctrl-Z another
+  thread took then took the suspension over and stopped the program. At
+  `fg`, its post-stop check took its own suspension back raw, and the
+  first stop's raise then stopped the program raw. Only the last stop in
+  flight takes back now.
+- **What remains.**
+  1. **A second stop, cooked.** A second thread's Ctrl-Z frozen between its
+     handler's start and its read of the count is numbered after the stop
+     it would have joined. It stops the program a second time, cooked.
+  2. **A second `Resumed`.** `fg`'s continue can run its handler on
+     another thread after the stopped thread's post-stop check has taken
+     the terminal. No stop is then in flight, so `on_continue` takes it
+     again from held and wakes the reader again: a second redraw. It cannot
+     tell that order from SIGSTOP then `fg`, which no handler sees and which
+     needs the take from held. A continue whose handler runs before the
+     post-stop check leaves the terminal to it, so only this order remains.
+     Seed CI's Linux x64 job showed it in round 2.
+  3. **A dropped Ctrl-Z.** A Ctrl-Z typed in the instant after a continue
+     is dropped, and a second Ctrl-Z stops the program:
+     - before that continue's handler counts, on another thread, it finds
+       the stop still under way and joins it;
+     - after it counts, but with its claim after the stop's post-stop take,
+       which counts too, it finds a stop ended since it arrived.
+- **Rejected:** every runtime thread blocking SIGTSTP and SIGCONT. A child
+  inherits the mask of the thread that forks it, and helpers fork, so its
+  Ctrl-Z would stop nothing. The invariant keeps this in the terminal's
+  code, whatever threads exist.
+- **Tests:**
+  - a second Ctrl-Z during a slowed give-back on one thread;
+  - on a second thread in each order its claim can take: during the first
+    stop, and after `fg`'s resume;
+  - a second thread's handler frozen at its start until `fg`'s continue has
+    counted, whose stop must be cooked (residual 1), with no `Resumed`
+    before it;
+  - Ctrl-Z after `bg` with SIGTTOU ignored and `fg`;
+  - S7's three windows, each forced and each followed by a cooked stop: a
+    Ctrl-Z another thread takes during a slowed re-install; a stray
+    SIGCONT, taken by another thread, during a slowed SIG_DFL before the
+    raise; and a leave, then an entry on another thread, during the stop,
+    with a stale wake byte that the waiting entry must drain, waiting once;
+  - two stops in flight: the stray SIGCONT, then a Ctrl-Z another thread
+    takes over the ended suspension with, whose stop and post-stop check
+    come before the first stop's raise. Both stops must be cooked.
+
+  Each must stop the program the expected number of times, cooked, and
+  resume raw with one `Resumed`. The second thread blocks SIGCONT, but for
+  the stray continue it takes, so `fg`'s continue runs on the stopped
+  thread; residual 2 is not tested.
+
+**The wait of an entry for a stop in flight** is the wake pipe, not a timed
+retry like the claim's. The post-stop check already claims, so one byte it
+writes there ends the wait exactly when entry may take the terminal. No
+scope reads the pipe while idle, and the entry drains it, so the byte
+reports nothing.
 
 **No deadlock on one thread:**
 - A handler blocks every signal, and re-blocks SIGTSTP and SIGCONT after
@@ -362,12 +559,16 @@ enum blorp_terminal_phase {
 struct blorp_terminal {
     atomic_int phase;
     pid_t owner;            /* the entering process: in a forked child, every handler acts as the default */
+    atomic_int stops_ended; /* every continue, and every post-stop take; a stop compares it */
+    int suspended_at;       /* SUSPENDED's stop: stops_ended when it took the suspension; under way while equal */
+    int stopping;           /* stops in flight: past their give-back's release, not yet at their post-stop claim */
     int screen;             /* with_alternate_screen's scope (landing B) */
-    int wake[2];            /* every take writes [1]; read_input waits on [0]; private, both O_NONBLOCK */
+    int wake[2];            /* every take writes [1], and the last stop in flight to find IDLE; read_input and a
+                               waiting entry wait on [0]; private, both O_NONBLOCK */
     struct termios saved;   /* the settings the scope found */
     struct termios raw;
 };
-struct blorp_terminal blorp_terminal={BLORP_TERMINAL_IDLE,0,0,{-1,-1}};
+struct blorp_terminal blorp_terminal={BLORP_TERMINAL_IDLE,0,0,0,0,0,{-1,-1}};
 /* xterm's DECSET 1049 and DECTCEM 25, from XTerm Control Sequences (landing B). */
 static const char BLORP_TERMINAL_ENTER_SCREEN[]="\x1b[?1049h\x1b[?25l";
 static const char BLORP_TERMINAL_LEAVE_SCREEN[]="\x1b[?1049l\x1b[?25h";
@@ -408,7 +609,8 @@ const int number=blorp_terminal_take_settings();
 if(number==0&&blorp_terminal.screen)blorp_terminal_put(BLORP_TERMINAL_ENTER_SCREEN);
 return number;
 }
-/* The default action now: SIG_DFL, `number` (and `also`) unblocked here, raised. Returns only if it neither
+/* The default action now: SIG_DFL, `number` raised while still blocked, then it (and `also`) unblocked here, so a
+   pending one of its kind merges with the raise (landing A's review). Returns only if it neither
    ends nor stops the process. */
 void blorp_terminal_act_by_default(int number,int also);
 void blorp_terminal_block(int first,int second);   /* pthread_sigmask(SIG_BLOCK) of the two */
@@ -426,21 +628,32 @@ blorp_terminal_act_by_default(number,0);   /* the claim is kept until the proces
 blorp_terminal_release(was==BLORP_TERMINAL_HELD?BLORP_TERMINAL_IDLE:was);
 errno=saved_errno;
 }
-static void blorp_terminal_on_stop(int number){
+static void blorp_terminal_on_stop(int number){   /* the stop path's invariant, section 6 */
 const int saved_errno=errno;
 if(getpid()!=blorp_terminal.owner){blorp_terminal_act_by_default(number,0);errno=saved_errno;return;}
+const int arrived=atomic_load(&blorp_terminal.stops_ended);   /* S4: this Ctrl-Z's number */
 enum blorp_terminal_phase was=blorp_terminal_claim();
-if(was==BLORP_TERMINAL_HELD){blorp_terminal_give_back();was=BLORP_TERMINAL_SUSPENDED;}
+const int ended=atomic_load(&blorp_terminal.stops_ended);
+if(ended!=arrived||(was==BLORP_TERMINAL_SUSPENDED&&blorp_terminal.suspended_at==ended)){   /* served */
 blorp_terminal_release(was);
-blorp_terminal_act_by_default(SIGTSTP,SIGCONT);   /* stops; a continue runs on_continue before this returns */
+errno=saved_errno;
+return;
+}
+if(was==BLORP_TERMINAL_HELD)blorp_terminal_give_back();
+if(was!=BLORP_TERMINAL_IDLE){blorp_terminal.suspended_at=ended;was=BLORP_TERMINAL_SUSPENDED;}   /* S5: owned, under way */
+blorp_terminal.stopping++;                        /* S7: in flight, idle or not, until the post-stop claim */
+blorp_terminal_release(was);
+blorp_terminal_act_by_default(SIGTSTP,SIGCONT);   /* raised blocked, then unblocked: stops once; a continue runs on_continue first */
 blorp_terminal_block(SIGTSTP,SIGCONT);            /* no stop or continue may nest on the claim below */
 blorp_terminal_install(SIGTSTP,blorp_terminal_on_stop);   /* before the claim: a Ctrl-Z on another thread meanwhile */
 was=blorp_terminal_claim();
-if(was==BLORP_TERMINAL_SUSPENDED&&blorp_terminal_foreground()){   /* the stop was discarded */
+blorp_terminal.stopping--;
+if(was==BLORP_TERMINAL_SUSPENDED&&blorp_terminal.stopping==0&&blorp_terminal_foreground()){
+atomic_fetch_add(&blorp_terminal.stops_ended,1);   /* S6: the last in flight, continued or discarded */
 (void)blorp_terminal_take();
 (void)write(blorp_terminal.wake[1],"",1);
 was=BLORP_TERMINAL_HELD;
-}
+}else if(was==BLORP_TERMINAL_IDLE&&blorp_terminal.stopping==0)(void)write(blorp_terminal.wake[1],"",1);   /* a waiting entry */
 blorp_terminal_release(was);
 errno=saved_errno;
 }
@@ -448,19 +661,21 @@ static void blorp_terminal_on_continue(int number){
 const int saved_errno=errno;
 (void)number;
 if(getpid()==blorp_terminal.owner){
+atomic_fetch_add(&blorp_terminal.stops_ended,1);   /* every continue ends a stop */
 const enum blorp_terminal_phase was=blorp_terminal_claim();
 const int held=was==BLORP_TERMINAL_HELD||was==BLORP_TERMINAL_SUSPENDED;
-if(held&&blorp_terminal_foreground()){
-/* From held (SIGSTOP, or the post-stop check winning on another thread) the screen was never left. */
+const int foreground=held&&blorp_terminal_foreground();
+if(foreground&&blorp_terminal.stopping==0){
+/* From held (SIGSTOP, or this continue run after a post-stop take) the screen was never left. */
 (void)(was==BLORP_TERMINAL_SUSPENDED?blorp_terminal_take():blorp_terminal_take_settings());
 (void)write(blorp_terminal.wake[1],"",1);
 blorp_terminal_release(BLORP_TERMINAL_HELD);
-}else if(held){
+}else if(held&&!foreground){
 /* Taking the terminal here would take the shell's: stop the group, as the kernel stops a background
    tcsetattr, so that the shell's fg continues it in the foreground. */
 blorp_terminal_release(was);
 (void)kill(0,SIGTTOU);
-}else blorp_terminal_release(was);
+}else blorp_terminal_release(was);   /* S7: the last stop in flight takes the suspension */
 }
 errno=saved_errno;
 }
@@ -481,11 +696,13 @@ while(code==0){
 (void)pthread_sigmask(SIG_SETMASK,&all,&caller);
 const enum blorp_terminal_phase was=blorp_terminal_claim();
 struct termios found;   /* read under the claim, on every pass */
-int waiting=0;
+int64_t (*wait_for)(void)=NULL;
 if(was!=BLORP_TERMINAL_IDLE)code=BLORP_TERMINAL_IN_USE;
+/* S7: after a leave during a stop, until its post-stop check writes the wake byte; drained first, so it is that byte. */
+else if(blorp_terminal.stopping>0){blorp_terminal_drain_wake();wait_for=blorp_terminal_wait_for_stop;}
 else if(tcgetattr(STDIN_FILENO,&found)!=0)code=errno==ENOTTY?BLORP_TERMINAL_INPUT_NOT_A_TERMINAL:-(int64_t)errno;
 else if(screen&&!isatty(STDOUT_FILENO))code=BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL;
-else if(!blorp_terminal_foreground()&&!blorp_terminal_ignored(SIGTTOU))waiting=1;
+else if(!blorp_terminal_foreground()&&!blorp_terminal_ignored(SIGTTOU))wait_for=blorp_terminal_wait_for_foreground;
 else{
 blorp_terminal_arm();                    /* inside the claim; each over a default disposition only */
 blorp_terminal.saved=found;
@@ -494,7 +711,7 @@ blorp_terminal.screen=screen;
 const int number=blorp_terminal_take();  /* 0, or the raw settings' errno, before anything is written */
 if(number!=0)code=-(int64_t)number;
 }
-const int entered=code==0&&!waiting;
+const int entered=code==0&&wait_for==NULL;
 blorp_terminal_release(entered?BLORP_TERMINAL_HELD:was);
 (void)pthread_sigmask(SIG_SETMASK,&caller,NULL);
 if(entered){blorp_terminal_drain_wake();return BLORP_FS_SUCCEEDED;}
@@ -502,8 +719,9 @@ if(entered){blorp_terminal_drain_wake();return BLORP_FS_SUCCEEDED;}
    tcflow(TCOON) with SIGTTOU unblocked changes no settings, and lets the kernel decide: it stops a background
    process, as it stops any, and gives an orphaned one EIO, which ends the loop. Not tcsetattr: Linux restarts
    it after fg, and would write the settings `found` read while the shell held the terminal. Not tcdrain: after
-   fg it could wait behind output the shell's user stopped with Ctrl-S. The next pass reads the settings again. */
-if(waiting)code=blorp_terminal_wait_for_foreground();
+   fg it could wait behind output the shell's user stopped with Ctrl-S. The next pass reads the settings again.
+   For a stop in flight, poll the wake pipe's read end. */
+if(wait_for!=NULL)code=wait_for();
 }
 *error=code;
 return BLORP_FS_FAILED;
@@ -752,8 +970,8 @@ prototype's `terminal_suite.brp` and `fixtures/terminal_test.c`.
 | a forked child's SIGTERM: parent stays raw | drop the owner check |
 | `run` in a scope: `TerminalHeld`, nothing started | drop run's check |
 | re-armed after a reset between scopes | arm once |
-| Ctrl-Z: SIGTSTP, cooked; `fg`: raw, `Resumed` | no SIGTSTP handler; no wake |
-| `bg`: SIGTTOU, cooked, nothing written; `fg`: raw | drop the foreground check |
+| Ctrl-Z: SIGTSTP, cooked; `fg`: raw, `Resumed` | no SIGTSTP handler; no wake from the post-stop take |
+| `bg`: SIGTTOU, cooked, nothing written; `fg`: raw | drop either foreground check, the continue's or the post-stop take's |
 | `bg` with a second group member: both stop | `raise` for `kill(0)` |
 | `./game &`: stopped before any change; `fg`: raw | round 1's entry, with no foreground check |
 | `./game &`, settings changed, `fg`: leaving restores those at `fg` | wait by `tcsetattr` (Linux) |
@@ -761,6 +979,14 @@ prototype's `terminal_suite.brp` and `fixtures/terminal_test.c`.
 | SIGSTOP, `fg`: raw, `Resumed` | take only from suspended |
 | session leader, Ctrl-Z: running, raw, `Resumed` | drop the post-stop check |
 | session leader, a second Ctrl-Z in a slowed post-stop take | drop the re-block |
+| a second Ctrl-Z in a slowed give-back: one stop, cooked; `fg`: raw, `Resumed`, no second stop | unblock, then raise |
+| the same, the second Ctrl-Z taken by another thread | no join; join only a stop under way |
+| a second thread's Ctrl-Z frozen until after `fg`: its stop cooked | the post-stop take with another stop in flight |
+| Ctrl-Z after `bg` with SIGTTOU ignored and `fg`: stops; `fg`: raw | join every suspension |
+| a Ctrl-Z another thread takes during a slowed re-install: cooked | the continue takes with a stop in flight |
+| a continue between a give-back and its raise: cooked | the continue takes with a stop in flight |
+| two stops in flight, the later one's check first: both stops cooked | the post-stop take of its own suspension |
+| a leave, then an entry, during a stop: the entry waits once; the stop cooked | enter with a stop in flight; no wake byte for it; wait without draining |
 | `Resumed` ends another thread's wait | a flag without the byte |
 | a stale wake: nothing in the next scope | no drain at entry |
 | `terminal_size`; None off a terminal | (prototype's) |
@@ -814,7 +1040,16 @@ estimates, so they are growth-audit triggers.
   time;
 - a rule for a scope entered during another task's `run`, such as
   `ChildRunning`;
-- keeping the resource refusal in impure tasks.
+- keeping the resource refusal in impure tasks;
+- **two entries waiting for one stop in flight.** After a leave during a
+  stop, an entry waits on the wake pipe for the last post-stop check's one
+  byte. With two entries waiting, as two tasks could once impure tasks may
+  hold the terminal, the first wakes, enters and drains the byte; the
+  second then waits on an empty pipe forever, instead of looking again and
+  getting `InUse`. Nothing reaches it today, since impure tasks are
+  rejected. Two fixes: a recheck period in the entry's wait, or a wake that
+  every waiter sees rather than one byte the first consumes, such as a
+  byte for each waiting entry, counted under the claim.
 
 ## Owner decisions
 

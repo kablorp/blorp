@@ -1498,6 +1498,94 @@ The clock is the form before fibers: `sleep` blocks its thread. The clock stays
 in `time`; the [concurrency plan](CONCURRENCY_PLAN.md)'s landing 5 changes how
 `sleep` blocks, parking a fiber instead of the thread, and not where it lives.
 
+#### Terminal input
+
+`terminal` takes the terminal for a program that reacts to each key as it
+is typed, such as a game. `with_raw_mode(body, on_error)` lends a `Terminal` to
+`body`, as `with_reader` lends a `Reader`: keys arrive as they are typed,
+unseen, and Ctrl-C, Ctrl-\ and Ctrl-Z still work. `read_input(terminal,
+timeout)` waits up to a `Duration` for input. A frame loop:
+
+```blorp
+import:
+    bytes: to_text
+    terminal:
+        Terminal,
+        TerminalError,
+        TerminalInput(Typed, NothingYet, Resumed, EndOfInput),
+        with_raw_mode,
+        read_input
+    time: milliseconds
+
+-- Counts frames until q is typed, and redraws after Ctrl-Z and fg.
+func play(terminal: Terminal) -> Int:
+    var frames = 0
+    var playing: Bool = True
+    print("press q to stop")
+
+    while playing:
+        match terminal.read_input(milliseconds(16)):
+            Typed(bytes): playing = bytes.to_text() != Some("q")
+            NothingYet: frames = frames + 1
+            -- Redraw everything: the screen may be blank, and no keys came with it.
+            Resumed: print("press q to stop")
+            EndOfInput: playing = False
+
+    frames
+
+func main() -> Int:
+    played = with_raw_mode(
+        func(terminal: Terminal) -> Result[Int, String]: Ok(play(terminal)),
+        pure func(error: TerminalError) -> String: "${error}"
+    )
+
+    match played:
+        Ok(frames):
+            print("${frames} frames")
+            0
+        Err(message):
+            print_error("error: ${message}")
+            1
+```
+
+- `with_raw_mode` returns the body's result, or `Err(on_error(error))` when it
+  cannot take the terminal: `InputNotATerminal` when standard input is a pipe
+  or a file, `InUse` inside another terminal scope, and `OtherOs(errno)`
+  otherwise. Each `TerminalError` reads as text. Raw mode is the settings the
+  scope found with line buffering, echo, IEXTEN, IXON and ICRNL off; signals
+  and output processing stay, so `print`'s LF still starts a line.
+- `read_input` returns `Typed(bytes)`, `NothingYet` when the timeout passed,
+  `Resumed`, or `EndOfInput` when the terminal has gone, as when its window
+  closed. A zero timeout only looks. It flushes standard output first, so a
+  frame shows before the wait, and shares the buffer of `read_line` and
+  `read_exact`, so bytes they left come first.
+- `terminal_size()` is standard output's window, `Some` of a `TerminalSize`
+  with `columns` and `rows`, read each call; `None` when standard output is not
+  a terminal or the terminal does not know its size.
+
+Terminal gotchas:
+
+- `Typed` holds bytes, not keys: a letter is its UTF-8, and an arrow key is an
+  escape sequence that may be split across two results, so keep an unfinished
+  sequence and put it before the next result's bytes. Pasted text arrives as
+  one large result.
+- Enter arrives as 13, not 10.
+- `Resumed` comes first after Ctrl-Z and `fg`. The screen may be blank, so
+  redraw everything; it carries no bytes.
+- Started with `./game &`, the program waits, stopped, until `fg`; continued
+  with `bg`, it stops again until `fg`. Neither changes the terminal while the
+  shell has it.
+- The terminal comes back when the body returns, at `exit`, on SIGINT, SIGQUIT,
+  SIGTERM and SIGHUP, on a fault or a failed allocation, and around Ctrl-Z,
+  `fg` and `bg`. After SIGKILL, SIGSTOP or SIGSEGV, such as a stack overflow, it
+  stays raw: type `reset`.
+- Leave the scope before `process.run`, which refuses inside it with
+  `TerminalHeld`, since the child would get the raw terminal.
+  `exit_interrupted` gives the terminal back itself.
+- Leaving discards keys typed and not yet read, so they never reach the shell.
+- The timeout has no cap: a long one sleeps a day at a time.
+- One terminal scope at a time: a scope cannot start inside another (`InUse`).
+
 #### Paths and files
 
 A `Path` is a nonempty UTF-8 spelling with no NUL byte. `"a/b".to_path()` is the

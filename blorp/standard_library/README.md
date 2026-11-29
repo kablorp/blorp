@@ -27,7 +27,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure |
 | `environment` | the current directory | mixed: `get_current_directory` |
 | `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` |
-| `terminal` | running a program on this terminal | mixed: `run` and `exit_interrupted` |
+| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `read_input` and `terminal_size` |
 
 Three things the table does not say:
 
@@ -186,6 +186,16 @@ comparison. It also has the impure clock: `elapsed()`, a monotonic Duration
 counted from program start, `sleep(duration)` and `sleep_until(deadline)`. The
 clock stays in `time`; the concurrency plan's landing 5 changes how `sleep`
 blocks, not where it lives.
+
+`terminal.brp`, beside `run`, has terminal input: `with_raw_mode(body, on_error)`
+lends a `Terminal`, which `read_input(terminal, timeout)` takes and answers with a
+`TerminalInput`, and `terminal_size()` reads the window as a `TerminalSize`; entry's
+failure is a `TerminalError`. See [Terminal input](../README.md#terminal-input). Its
+natives take no handle: `terminal.enter_raw_mode` and `terminal.leave` return Void,
+entry failing with terminal's own codes (1 for `InputNotATerminal`, 2 for `InUse`)
+or an errno negated; `terminal.read_input` takes nanoseconds and returns the bytes
+typed and then one tag byte (0 `Typed`, 1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`);
+and `terminal.size` returns columns times 65,536 plus rows.
 
 `console/` has one module per error type, and reads and writes `Bytes`:
 
@@ -956,10 +966,13 @@ func run_suite(suite: Path) -> Result[RunExit, RunError]:
   `program`, `arguments`, `directory` and `environment` of a `Command`, which mean
   the same here; there is no `stdin` text and no `timeout_ms`.
 - `run(command)` returns `Ok(Exited(status))` or `Ok(Signaled(signal))` when the
-  child ends; every `RunExit` is `Ok`. Its error is a `RunError`, `CaptureError`
+  child ends; every `RunExit` is `Ok`. Its error is a `RunError`: `CaptureError`
   without the UTF-8 variants, with the same checks, the same causes and the same
-  text. There is no shell and no PATH search, and a relative program is found
-  from `directory`.
+  text, and `TerminalHeld`. There is no shell and no PATH search, and a relative
+  program is found from `directory`.
+- Inside a terminal scope (`with_raw_mode`), `run` is `Err(TerminalHeld)` before
+  anything starts, since the child would get the raw terminal; `exit_interrupted`
+  gives the terminal back before it raises SIGINT.
 - The child keeps this process's stdin, stdout, stderr and process group, so
   its output appears as it is written, it reads the real stdin, and Ctrl-C, Ctrl-\
   and Ctrl-Z reach both it and this process. With no terminal (a pipe, a file, CI)
