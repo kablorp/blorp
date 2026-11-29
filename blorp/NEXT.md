@@ -85,8 +85,9 @@ done.
     stacks, within the limits Keith restated on 2026-11-28 (7,500,000
     operations, 1,000,000 elements, depth 10,000). Fixed-input self-compile:
     allocations +0.31%, instructions -0.13%.
-  - **Next:** K5's NaN-sign change to `copysign`, as its own primitive change,
-    and the seed rotation that carries L3; then L4, the consumers. The sizes
+  - **Next:** K5 in three steps: K5a adds the sign copy that counts a NaN sign
+    as positive, the seed rotation carries it and L3, and K5b moves `copysign`
+    onto it; then L4, the consumers. The sizes
     half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
 - **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).
