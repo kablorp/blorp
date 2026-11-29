@@ -1,0 +1,1057 @@
+# Int32 and Float32
+
+Plan revision 2, 2026-11-29, written against origin/main `7618bcbaa`.
+`GAMES_PLAN.md` W5 owns the decisions (G12, G13); this plan turns them into
+landings with ceilings set from a spike that never lands (S0, below).
+Revision 2 takes one soundness and one ergonomics review: 3 blockers, and
+should-fixes and nits, all folded in.
+
+**Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
+Q5 (below); Q6 was already decided. A round-2 soundness check found no
+blockers, and its four should-fixes are folded in. L0 is in progress.
+
+## Problem
+
+Blorp has `Int` (64-bit), `UInt8` and `Float` (64-bit). Games and the FFI
+need 32-bit numbers both ways (`GAMES_PLAN.md`, W5 and G6):
+- a `List[Float32]` is a C `float` array, so vertex and sample buffers
+  cross to C with no conversion;
+- C APIs that take `int32_t` and `float` need one-line adapters, with no
+  conversion loops;
+- large arrays take half the memory bandwidth and fit twice the SIMD lanes.
+
+Today none of this can be written. At `7618bcbaa`:
+
+```blorp
+func main() -> Void:
+    vertices: List[Float32] = [0.0, 0.5, -0.5]
+    print("${vertices.length()}")
+```
+```
+problem.brp:2:20: error: unknown type
+help: declare or import this type; builtin types and declared type parameters are also available
+```
+
+and a `_base` cannot declare the type either: `type Float32 = builtin` is
+"unknown builtin type".
+
+After W5, a first program reads like this. It is checked against the spike,
+with `index.to_float().to_float32()` standing in for Q4's
+`index.to_float32()`, and prints `4 4`:
+
+```blorp
+func main() -> Void:
+    vertices: List[Float32] = [0.0, 0.5, -0.5, 0.5]
+    var scaled: List[Float32] = []
+    var index = 0
+
+    for vertex in vertices:
+        scaled = scaled.append(vertex * 2.0 + index.to_float32())
+        index = index + 1
+
+    print("${scaled.length()} ${scaled.get_or(3, 0.0)}")
+```
+
+A literal bound to a name is a Float, so it does not mix with Float32. The
+help names the fix:
+
+```blorp
+    gain = 0.5
+    total = total + vertex * gain
+```
+```
+error: argument type does not match the parameter type
+help: Float32 and Float do not mix: convert the Float with to_float32(), or the Float32 with to_float(); or declare gain: Float32 = 0.5
+```
+
+## Decisions
+
+Settled; not reopened here.
+
+- **G12, one conversion family** (`GAMES_PLAN.md`, W5). On an Int
+  receiver, a narrowing, `to_int32()` is an `Option`, `wrapped_to_int32()` wraps modulo
+  2^32 and `clamped_to_int32()` saturates. `to_int()` and `to_float()`
+  widen and are total. `to_float32()` rounds to nearest, and overflow gives
+  infinity. On a Float, every conversion to an integer width is total: it
+  truncates, saturates, and gives 0 for NaN. UInt8 gets `wrapped_to_uint8`
+  and `clamped_to_uint8`. "Conversions", below, gives every pair.
+- **G13, literals and order.** `x: Float32 = 0.1` rounds; a literal that
+  overflows to infinity is rejected; an unconstrained literal takes its type
+  from context, so `a32 * 0.5` is Float32. The math functions compute in
+  Float and round back. `UInt32` waits. W5 lands before the FFI.
+- **UInt8's pattern** (`UINT8_BYTES_PLAN.md`): literals typed by context, no
+  implicit conversion, the arithmetic and comparison traits, `type X =
+  builtin` in `_base` after a seed rotation, and landings L0 to L3.
+- **G1 lands first, now,** as `9a40adea0` on `games/g1-float-functions`.
+  It moves `math` into `float.brp` and `int.brp`, deletes `math`, and
+  renames `sqrt` to `square_root`. It need not wait for
+  W5's rotation: the pinned seed `blorp-seed-1ecf1a4690c8` already hosts the
+  math labels (their commit `db6f29133` is an ancestor of its source,
+  `1ecf1a469`). `GAMES_PLAN.md`'s G1 text ("until W5's seed rotation") and
+  `NEXT.md`'s games entry say otherwise and are stale.
+- **Principles:** no runtime panics, so Int32 division by zero gives 0,
+  overflow wraps and `INT32_MIN / -1` wraps; no type erasure.
+
+### Questions
+
+**Keith, 2026-11-30:** "1. We'll just deal with the cost for now 2. yes
+3. ok 4. agree, agree, agree 5. ok". Each recommendation below is decided.
+
+- **Q1, the prelude's cost.** L3 puts `int32` and `float32` in the prelude,
+  as `uint8` is, so every program reads them. Measured with the spike's L3
+  library:
+  - hello world compiles in 69,999 allocations instead of 59,418
+    (**+17.8%**), and about 92M more instructions (**about +21%**);
+  - an e2e run exceeds **79** of the 698 allocation ceilings, which
+    `make test` always holds;
+  - **about 650** instruction ceilings, which only `INSTRUCTION_CHECK=on`
+    holds, have less headroom than 92M.
+
+  The cost is about 30 allocations per prelude line, and the same for every
+  program that reads the prelude (9,101 to 10,651 across 16 sampled
+  fixtures).
+  - **(a)** As UInt8: both modules in the prelude, and L3 re-derives the
+    ceilings that move.
+  - **(b)** The types stay visible from `_base`, and a module that uses them
+    imports `float32: Float32 methods` or `int32: Int32 methods`. Only
+    programs that use them pay. Without the import, the operators fail too,
+    with a help that points the wrong way (spike, Float32 in `_base` but not
+    imported):
+
+    ```
+    noimport.brp:3:20: error: receiver does not implement Multipliable
+    help: declare a matching implementation; generic functions must declare their required trait bounds
+    ```
+
+    (b) would need that help to name the import.
+  - **Decided: (a).** The types are as basic as UInt8, and their
+    operators should work without ceremony. A possible later idea, not part
+    of this plan, is to make checking cost follow the program rather than
+    the library (`LIBRARY_COST_PLAN.md`).
+- **Q2, constants.** `evaluate` delegates each operation to the seed's own
+  primitive (`CTFE_PLAN.md`, "Changing a primitive"). Compiler source may
+  not hold an Int32 or Float32 (`blorp/AGENTS.md`, "Scope"), so before L4
+  every Int32 and Float32 operation in a constant is rejected. A literal
+  constant, such as `HALF: Float32 = 0.5`, works.
+  - **(a)** L4: the bootstrap subset gains Int32 and Float32, and
+    `evaluate` delegates their operations (step 3).
+  - **(b)** Emulate them in Int and Float inside `evaluate`. Rejected: a
+    second implementation, which CTFE's rule exists to prevent.
+  - **(c)** Leave constants on these types to literals.
+  - **Decided: (a), landing with L3 as its second commit.** L4 cannot
+    come first: compiler source names the types only once L3's `_base`
+    declares them. Landing them together means no release rejects
+    `FRAME: Float32 = 1.0 / 60.0`. If they must land apart, L3 says in the
+    README that Float32 and Int32 constants are literal-only until L4, and
+    the rejection must not leak builtin labels, as today's
+    "`float32.multiply` is not yet available while compiling a constant"
+    does:
+
+    ```
+    error: `*` on Float32 is not yet available in a constant
+    help: write the value as a literal, such as `FRAME: Float32 = 0.016666668`, or compute it in `main`
+    ```
+- **Q3, the Float32 literal's conversion.** The compiler cannot call a
+  `strtof` primitive before the rotation, so the spike converts in Blorp: the
+  nearest binary64 (the existing `strtod`), rounded again, except when that
+  binary64 is exactly halfway between two binary32s, where an exact decimal
+  comparison decides ("Soundness", 2). It is about 180 lines of the 293 in
+  `float32_rounding.brp`.
+  - **(a)** Keep it: exact, no rotation, no dependence on the host's
+    `strtof`.
+  - **(b)** After L4, replace the comparison with a `strtof` primitive,
+    which would also give users a correctly rounded `parse_float32`.
+  - **Decided: (a)**; revisit (b) when a consumer needs
+    `parse_float32`.
+- **Q4, conversions G12's table leaves out.** Decided as recommended:
+  - **Yes** to `count.to_float32()` on an Int, as its own primitive, a C
+    `(float)` of the `int64_t`, which rounds once.
+    `count.to_float().to_float32()` rounds twice above 2^53, and
+    `index.to_float32()` is the common game idiom.
+  - **Yes** to `parse_int32`, as `parse_uint8` is.
+  - **Not yet** to `parse_float32`. When it comes, it must be a native
+    `strtof`. Meanwhile the README says that `parse_float()` followed by
+    `to_float32()` rounds twice in rare halfway cases.
+- **Q5, the mixing help.** UInt8's help, which Int32 inherits, says "convert
+  the Int with to_int32()", but that returns an `Option`.
+  - **(a)** Keep UInt8's text (decided under U4).
+  - **(b)** Name every form, on one line, for both types: "convert the Int
+    with to_int32() (an Option), clamped_to_int32() or wrapped_to_int32(),
+    or the Int32 with to_int()".
+  - **Decided: (b).** Int32's lands in L1a. UInt8's lands in L3, when
+    `clamped_to_uint8` and `wrapped_to_uint8` exist, so the help never names
+    a missing function. README.md:427 changes with each.
+- **Q6, names the prelude reserves. Decided: (c),** as G1 decided. A prelude
+  module's free function takes its name from user trait methods. The spike
+  showed `effects/trait_methods.brp` failing on its trait method `log` once
+  Float32's `log` is in the prelude, and G1 hits it first with Float's `log`.
+  G1 renames that fixture's `log` to `write`. Narrowing the clash rule is an
+  optional follow-up, not a precondition. Today's help is wrong for a
+  prelude function, since the user cannot rename it:
+
+  ```
+  trait_methods.brp:2:10: error: trait method family conflicts with a free function
+  help: rename the free function, or import one declaration through a module alias
+  prelude.brp:33:14: note: previous declaration or import here
+  ```
+
+  When the free function arrives through the prelude, the help should read
+  "`log` is also a function in the prelude; rename the trait method" (L3's
+  acceptance, unless G1 lands it first).
+
+## The design, phase by phase
+
+Every fact about a format comes from one exhaustive projection in the phase
+that owns it, as UInt8's L0 set up. L1 adds one arm to each.
+
+### Parse
+
+- `IntegerFormat` (`syntax.brp:522`) gains `Int32Format`. A new
+  `FloatFormat: Float64Format | Float32Format` sits beside it, and
+  `FloatBuiltin(WrittenName)` (`syntax.brp:529`) carries one.
+- The seeded words `Int32` and `Float32` follow `run` in `names.brp`, so
+  every earlier seed keeps its id. `BUILTIN_TYPE_HELP` (`parse.brp:6415`)
+  and the grammar's `builtin_type` (`grammar.ebnf:779`) name them.
+- **Labels:**
+  - `int32.{equals, less_than, add, subtract, multiply, divide, remainder,
+    to_string, to_int}` and `int.wrap_to_int32`;
+  - `float32.{add, subtract, multiply, divide, remainder, to_string, equals,
+    less_than, to_float}` and `float.to_float32`;
+  - `float.to_int32` and `float.to_uint8`, primitives because `float.brp`
+    cannot import `int32` or `uint8` without a cycle ("Conversions");
+  - `int.to_float32`, if Q4 agrees.
+- **Float conversions name their direction.** A conversion between Float
+  formats is `FloatConvertBuiltin(FloatConversion)`, never a pair of
+  formats, so an identity conversion cannot be represented:
+
+  ```blorp
+  fixed union FloatConversion:
+      -- Exact: every Float32 is a Float.
+      WidenToFloat
+      -- To the nearest Float32, with an infinity beyond range.
+      NarrowToFloat32
+  ```
+- **The literal.** `FloatExpression(Float)` (`syntax.brp:381`) becomes
+  `FloatExpression(WrittenFloat)`, which parse builds from the digits:
+
+  ```blorp
+  -- A Float literal as written, and its nearest value in each format.
+  -- `nearest` is authoritative; the spelling is display text for
+  -- diagnostics only, and includes a folded `-`. Parse builds every
+  -- WrittenFloat through one constructor, from the digits through
+  -- `float32_literal`, and tests build them the same way, so the two
+  -- fields cannot disagree.
+  record WrittenFloat {
+      spelling: String,
+      nearest: FloatLiteralValue
+  }
+
+  -- The nearest binary32 is not always the nearest binary64 rounded again.
+  fixed record FloatLiteralValue {
+      float64: Float,
+      float32: Float
+  }
+  ```
+
+  Parse still rejects a literal beyond binary64 (`parse.brp:1106`). A
+  binary32 value beyond range is an infinity, which check rejects once the
+  format is known. The spike carried `FloatLiteralValue` alone, inline. The
+  spelling makes `WrittenFloat` a counted record per Float literal, which L1b
+  measures; Float literals are rare in compiler source.
+
+### Check
+
+- **Format arms:** limits (`builtins.brp:171`), primitive, role, spelling,
+  fixed storage, pattern domain, render spelling and the conversion
+  names. `integer_limits` gives `Int32Format` its range, so the literal
+  pattern `fits` rule (`patterns.brp:920`) and verify's range check need no
+  new code.
+- **The deferred literal** generalizes UInt8's. `UnboundIntegerVariable`
+  (`inference.brp:1123`) becomes a literal variable with a kind:
+
+  ```blorp
+  union InferenceVariableState:
+      UnboundVariable(Int)
+      UnboundLiteralVariable(Int, LiteralKind)
+      BoundVariable(InferenceType)
+      LinkedVariable(InferenceVariableId)
+
+  -- Which formats a literal may take: an integer literal any integer format,
+  -- defaulting to Int, and a Float literal any Float format, defaulting to Float.
+  fixed union LiteralKind:
+      IntegerLiteralKind
+      FloatLiteralKind
+  ```
+
+  One kind accepts only its own formats, and two literal variables of
+  different kinds do not merge, so `1 + 0.5` keeps today's message. The four
+  defaulting points (a call, variant, record or list finishing; lambda
+  resolution stalling; publication) now default every literal variable.
+- **One fact for the planned literal.** `PlannedIntegerLiteral(Int)`
+  (`constructors.brp:1428`) becomes `PlannedLiteral(DeferredLiteral)`. The
+  kind and the pending base are both derived from it, so they cannot
+  disagree, and `PlannedLiteral(AcceptedString(_), FloatLiteralKind)` cannot
+  be built:
+
+  ```blorp
+  -- A literal whose expected type is an unsolved variable.
+  union DeferredLiteral:
+      DeferredInteger(Int)
+      DeferredFloat(WrittenFloat)
+  ```
+
+  `AcceptedFloat` carries the `WrittenFloat`. Its format is fixed when its
+  type publishes: `LiteralFloat` then holds that format's value, or check
+  reports the range error with the spelling.
+- **Range messages,** exact. The Int32 and UInt8 helps gain their last
+  clause in L1a:
+
+  ```
+  error: 2147483648 does not fit in Int32
+  help: Int32 holds -2147483648 to 2147483647; use an Int for values outside it
+
+  error: 300 does not fit in UInt8
+  help: UInt8 holds 0 to 255; use an Int for values outside it
+
+  error: 1e39 does not fit in Float32 (it would round to infinity)
+  help: Float32 reaches about 3.4028235e38; use a smaller magnitude, or use a Float, which reaches about 1.8e308
+  ```
+
+  A literal that underflows to zero is accepted, as Float accepts `1e-400`.
+- **Mixing,** "Soundness", 4.
+
+### Specialize and lower
+
+- `FloatType` (`model.brp:109`, `specialize.brp:256`) becomes
+  `FloatType(FloatFormat)` in both TypeRefs, with its own type hash.
+- `FloatValue(FloatFormat, Float)` in lower and `FloatDefinition(FloatFormat,
+  Float)` in own carry the format, as `IntegerValue` does since UInt8's L1.
+
+### Verify
+
+- An Int32 literal fits its format through `integer_fits`.
+- A Float32 literal must be exactly a binary32: zero of either sign, or
+  finite with magnitude at most `FLT_MAX` and `v / 2^-149` an integer whose
+  odd part (the significand `m`, normalized odd) is below 2^24. Verify
+  computes this with its own normalization, not with parse's
+  `nearest_float32`, so a wrong rounding cannot verify itself. Its tests
+  cover 2^-150 (rejected), 2^-149, `FLT_MAX`, `FLT_MAX` plus one binary64
+  ulp (rejected), and -0.0; its mutation drops the exponent bound, after
+  which 2^-150 verifies.
+
+### Evaluate
+
+- `Int32Constant(Int)` and `Float32Constant(Float)` hold literal values.
+  Compiler source holds no Int32 or Float32 until L4 (Q2).
+- Every Int32 and Float32 operation returns `OperationNotHostedYet` until
+  L4.
+
+### Emit
+
+- **C types:** `int32_t` and `float`.
+- **List keys:** `IntegerElement(Int32Format)` with suffix `i32`, and
+  `FloatElement(Float32Format)` with suffix `f32`, plus their ranks. No type
+  suffix starts with a digit, so these cannot collide (`list.brp:171`). A
+  `List[Int32]` is `struct blorp_l_0_i32 { ...; int32_t values[]; }`, a
+  contiguous `int32_t` array, as the FFI needs. A fixed record of two
+  Float32s and an Int32 is `struct { float; float; int32_t; }`.
+- **Literals follow the format.** The integer case was fixed by UInt8's L1:
+  `IntegerDefinition(Int32Format, v)` emits `((int32_t)v)`. The Float
+  equivalent was the risk: `FloatDefinition` (`emit.brp:1335`) wrote a
+  `double` literal. A `Float32Format` definition now emits the binary64 hex
+  form with an `f` suffix, `0x1.99999a0000000p-4f`. That form is exact, and C
+  converts a hex constant exactly. Static constants (`emit.brp:4771`) do the
+  same.
+- **Conversions:** into Int32 calls `blorp_int32_wrap`, because C makes an
+  out-of-range conversion into a signed type implementation-defined
+  (`emit.brp:1394` already says so). Each `FloatConversion` calls its
+  helper.
+- **Requirements:** a Float32 type selects `FLOAT_RUNTIME` (its checks and
+  contraction policy) and `FLOAT32_RUNTIME`; `to_string` selects
+  `FLOAT32_STRING_RUNTIME`; any Int32 arithmetic selects
+  `INT32_ARITHMETIC_RUNTIME`.
+
+### Runtime
+
+```c
+/* Int32: a sum, difference or product is exact in int64_t and then wrapped;
+   division and remainder guard zero and the one overflowing quotient. */
+int32_t blorp_int32_wrap(int64_t value){uint32_t bits=(uint32_t)value;return bits<=INT32_MAX?(int32_t)bits:-INT32_C(1)-(int32_t)(UINT32_MAX-bits);}
+int32_t blorp_int32_add(int32_t first,int32_t second){return blorp_int32_wrap((int64_t)first+second);}
+int32_t blorp_int32_divide(int32_t first,int32_t second){if(second==0)return 0;if(first==INT32_MIN&&second==-1)return INT32_MIN;return first/second;}
+int32_t blorp_int32_remainder(int32_t first,int32_t second){if(second==0||(first==INT32_MIN&&second==-1))return 0;return first%second;}
+
+/* Float32, after FLOAT_RUNTIME: */
+_Static_assert(FLT_MANT_DIG==24&&FLT_MIN_EXP==(-125)&&FLT_MAX_EXP==128&&FLT_HAS_SUBNORM==1&&sizeof(float)==sizeof(uint32_t),"Blorp Float32 requires binary32 with subnormals");
+float blorp_float32_divide(float first,float second){return second==0.0f?0.0f:first/second;}
+float blorp_float32_remainder(float first,float second){return second==0.0f?0.0f:fmodf(first,second);}
+double blorp_float32_to_float(float value){return (double)value;}
+/* 0x1.ffffffp127 is halfway between FLT_MAX and 2^128: the least magnitude
+   that rounds to infinity. */
+float blorp_float_to_float32(double value){
+if(value>=0x1.ffffffp127){return INFINITY;}
+if(value<=-0x1.ffffffp127){return -INFINITY;}
+if(value>(double)FLT_MAX){return FLT_MAX;}
+if(value<-(double)FLT_MAX){return -FLT_MAX;}
+return (float)value;
+}
+
+/* Not spiked; written as blorp_float_to_int is. */
+int32_t blorp_float_to_int32(double value){if(isnan(value)){return 0;}if(value>=0x1p31){return INT32_MAX;}if(value<=-0x1p31){return INT32_MIN;}return (int32_t)value;}
+uint8_t blorp_float_to_uint8(double value){if(isnan(value)||value<=-1.0){return 0;}if(value>=256.0){return UINT8_MAX;}return (uint8_t)value;}
+float blorp_int_to_float32(int64_t value){return (float)value;}
+```
+
+Subtract and multiply follow add, and Float32's add, subtract and multiply
+are the plain operators. `blorp_float32_to_string` is Float's loop over
+`%.*g` from precision 6, up to `FLT_DECIMAL_DIG` (9), reading back with
+`strtof` and comparing the 32 bits.
+
+## Conversions
+
+Every pair across the five types. A module may declare only one function of
+each name, and imports may not form a cycle (README, "Modules"). So
+`to_int32` on Int, Float, Float32 and UInt8 must live in four modules, and
+`float.brp` cannot import `int32`. Where a module needs a primitive whose
+module it cannot import, it declares the builtin privately, as
+`string.brp` already does for `uint8.to_int`.
+
+| From \ to | Int | Int32 | UInt8 | Float | Float32 |
+| --- | --- | --- | --- | --- | --- |
+| **Int** | — | `to_int32` (Option), `wrapped_to_int32`, `clamped_to_int32`: `int32` | `to_uint8` (Option, exists), `wrapped_to_uint8`, `clamped_to_uint8`: `uint8` | `to_float` (nearest; `int` after G1) | `to_float32` (one rounding, `int.to_float32`, Q4): `float32` |
+| **Int32** | `to_int`: `int32` | — | `to_uint8` (Option), `wrapped_to_uint8`, `clamped_to_uint8`, through `to_int()`: `int32` | `to_float` (exact): `int32` | `to_float32` (one rounding: exact to Float, then narrowed): `int32` |
+| **UInt8** | `to_int` (exists): `uint8` | `to_int32` (total): `uint8` | — | `to_float` (exact): W6, or L3 if W6 has not landed it | `to_float32` (exact, for colours): `uint8` |
+| **Float** | `to_int` (G1, `float`) | `to_int32` (truncates, saturates, NaN gives 0; `float.to_int32`): `float` | `to_uint8` (the same; `float.to_uint8`): `float` | — | `to_float32` (nearest, infinity beyond): `float` |
+| **Float32** | `to_int` (through Float): `float32` | `to_int32`: `float32` | `to_uint8`: `float32` | `to_float` (exact): `float32` | — |
+
+The README says that `to_int32()` returns an Option only on Int, where a
+value can be out of range without a rounding question, and is total on
+Float, Float32 and UInt8. `UInt8.to_int32` and `UInt8.to_float32` are
+widenings, every UInt8 fitting exactly, so they are total under G12's
+widening row; G12's table names only `to_int()` and `to_float()` there, and
+this extends the row to the new widths (coordinator, 2026-11-30, round-2
+review).
+
+## Soundness
+
+Each point has a probe or a test. The probes, their logs and an exact
+oracle (Python `fractions`, independent of any libc) are under
+`build/games/w5/probes/` and `build/games/w5/scratch/` in the main checkout.
+The review's own probes agree.
+
+1. **Int32 arithmetic has no undefined behaviour.**
+   - Add, subtract and multiply compute exactly in `int64_t`: no Int32 sum,
+     difference or product overflows it. `blorp_int32_wrap` keeps the low 32
+     bits, through a conversion to `uint32_t` that C defines, and converts
+     back only representable values, as `blorp_int_signed` does.
+   - Division and remainder stay 32-bit and guard zero and `INT32_MIN / -1`
+     (which wraps to `INT32_MIN`, and whose remainder is 0), as Int's do. A
+     64-bit form also works, but it costs a 64-bit `idiv` on x86-64.
+   - **Evidence:** 14,000,847 checks per configuration against oracles that
+     the compilers' `__builtin_*_overflow` provide, with
+     `-fsanitize=undefined,integer,implicit-conversion` and no recovery, on
+     clang arm64, clang x86-64 (Rosetta), and GCC 16 arm64, at `-O0` and
+     `-O2`: 0 failures, 0 reports. At `-O2`, clang compiles `add` and
+     `multiply` to single `add w0` and `mul w0` instructions.
+   - **Shifts:** `bits` stays Int-only in W5, as UInt8's U7 left it. A later
+     32-bit form shifts the `uint32_t` bits, and a count outside 0 to 31
+     gives 0.
+2. **A Float32 literal rounds once.**
+   - **The argument** assumes, as Float literals already do, that the
+     host's `strtod` is correctly rounded. Rounding the nearest binary64
+     again then errs only when that binary64 is exactly halfway between two
+     binary32s. Every halfway point is a binary64, so no halfway point can
+     lie strictly between the decimal and its nearest binary64.
+   - The compiler resolves exactly that case by comparing the decimal with
+     the halfway point as exact integers. The same rule covers the overflow
+     edge, the halfway point between `FLT_MAX` and 2^128.
+   - **The probe** (`probes/literal_compare.out`) shows the problem is real:
+     decimal to binary64 to binary32 differs from the exact result on 7 of
+     15 cases. It errs above and below a halfway point, at the overflow
+     edge (it would reject `3.4028235677973366e38`) and among subnormals.
+     macOS `strtof` is exact on all 15.
+   - **The corpus:** 10,867 generated literals near halfway points, exact
+     halfway points (ties to even), truncations just below, values just
+     above, the 17-digit text that lands on a halfway point, subnormals,
+     the top binade and random decimals, a seventh of them negative. The
+     spike gets 0 wrong.
+   - **The review's added classes:** 3,172 more literals, with 0 wrong:
+     - halfway points on both sides of every power of two binary32 has (2,014);
+     - 2^-150 exactly and from above (79);
+     - `E`, `e+`, `e-0N` and no-point spellings on the halfway path
+       (1,177);
+     - the overflow edge from below (2).
+
+     Ten overflow cases, both signs, are each rejected with the range
+     message, and three spellings of the edge's lower side are accepted as
+     `FLT_MAX`.
+   - **The mutant,** with the halfway resolution removed, gets 3,685 of
+     10,863 wrong. It ran on 4 fewer cases than the corpus: the four whose
+     answer is ±`FLT_MAX`. The mutant rejects those as overflow, which stops
+     the program compiling, and that rejection is itself a failure.
+3. **Float32 arithmetic rounds at every operation.**
+   - `FLOAT_RUNTIME` asserts `FLT_EVAL_METHOD==0`: a `float` operation is
+     evaluated in `float`. It is 0 on arm64 and on x86-64, whose SSE is the
+     default there. Float32 relies on the same assertion.
+   - Contraction into fused multiply-adds is off by `#pragma STDC
+     FP_CONTRACT OFF` (clang) and `#pragma GCC optimize
+     ("fp-contract=off")`. Both stay active for later functions, so they
+     cover `FLOAT32_RUNTIME`.
+   - **Evidence, from a probe and not a suite:** a Blorp `a * b + c` whose
+     exact product needs 48 bits, with inputs parsed at run time. It prints
+     0, the twice-rounded result:
+     - under GCC 16 `-O2` and `-O3 -march=armv8.2-a`;
+     - under clang `-O2` on arm64;
+     - under clang x86-64, with and without `-mfma`.
+
+     With the pragmas removed, only GCC in its default gnu mode at `-O2`
+     fuses it, printing 5.9604645e-08. Under `-std=c11`, or at `-O0`, it
+     does not, and clang never does.
+   - **No suite can test this.** The e2e harness compiles with `-std=c11
+     -O0` (`harness.brp:168`), where nothing fuses, so a mutation removing
+     the pragmas would pass. Risks records it.
+   - **Caveat:** an explicit `clang -ffp-contract=fast` overrides both
+     pragmas, and `#pragma clang fp contract(off)` too. No macro reveals
+     the flag, so `FLOAT_RUNTIME` cannot reject it, as it rejects
+     `__FAST_MATH__`. This is true of Float today.
+4. **Mixed expressions.** No implicit conversion. A literal takes the other
+   side's format:
+
+   ```blorp
+   step: Float32 = 0.25
+   half = step * 0.5        -- Float32
+   ```
+
+   A Float value does not. These are the spike's messages; the hint now
+   echoes the literal as written:
+
+   ```blorp
+   a32: Float32 = 2.0
+   x64 = 3.0
+   print("${a32 * x64}")
+   ```
+   ```
+   error: argument type does not match the parameter type
+   help: Float32 and Float do not mix: convert the Float with to_float32(), or the Float32 with to_float(); or declare x64: Float32 = 3.0
+   ```
+   ```blorp
+   step: Float32 = 0.25
+   var speed = 0.0
+   speed = speed + step
+   ```
+   ```
+   help: Float and Float32 do not mix: convert the Float32 with to_float(), or the Float with to_float32(); or declare var speed: Float32 = 0.0
+   ```
+
+   - **The hint stores the literal**, `DeclaredFloat(WrittenFloat)`. It shows
+     when the literal's own Float32 value is finite, and echoes its
+     spelling. The spike's version printed the binary64 again, so
+     `x64 = 1.0000000596046447753906` suggested `1.0000000596046448`, which
+     is a different Float32. It also skipped `3.4028235677973366e38`, whose
+     Float is infinite in Float32 although the literal is not.
+   - **Int32,** with Q5: "Int32 and Int do not mix: convert the Int with
+     to_int32() (an Option), clamped_to_int32() or wrapped_to_int32(), or
+     the Int32 with to_int(); or declare count: Int32 = 7".
+   - **Unchanged:** `1 + 0.5` keeps today's "use an expression of type Int
+     here", and `count = 7` then `0.5 + count` keeps "use an expression of
+     type Float here".
+   - **A weak help:** `count32 * 0.5`, an Int32 times a Float literal, says
+     "use an expression of type Int32 here".
+   - **Operators:** for an operator, "cannot multiply Float32 by Float" would
+     read better than "argument type does not match the parameter type".
+     It is not cheap here. The conflict carries only Addable's member, for
+     the text-join help (`inference.brp:1617`), so every arithmetic member
+     would need threading through `GenericConflict`. It is recorded as a
+     follow-up for every format, UInt8 and Int included, with
+     `count32 * 0.5`.
+5. **Printing.** `to_string` gives the shortest `%g` text from 6 to 9
+   significant digits that `strtof` reads back to the same bits, so a Float32
+   prints as a Float32, not as its widened Float. `print` takes a String, so
+   a Float32 prints through interpolation:
+
+   ```blorp
+   a32: Float32 = 0.1
+   third: Float32 = 1.0 / 3.0
+   print("${a32} ${a32.to_float()} ${third}")
+   ```
+   ```
+   0.1 0.10000000149011612 0.33333334
+   ```
+
+   **Evidence:** 4,025 values went through `to_float32`, `to_string` and
+   `to_int32`: halfway points, their binary64 neighbours, random binary32s
+   and binary64s, and range ends. On arm64 and x86-64, under
+   `-fsanitize=undefined,float-cast-overflow`, they match the oracle's
+   shortest text. The one flagged line is the oracle's: `Fraction` drops
+   zero's sign, and Blorp correctly prints `-0`.
+6. **Traits.**
+   - `Equatable` and `Orderable` as Float's: every comparison with NaN is
+     false, so `less_than_or_equal` and `greater_than_or_equal` ask `equals`
+     (`float.brp`).
+   - All five arithmetic traits, and `Negatable` as `value.multiply(-1.0)`,
+     which flips zero's sign. Int32's `Negatable` wraps, so `-INT32_MIN` is
+     `INT32_MIN`.
+   - Dict keys require `Hashable`; there is no `DictKey` trait. Int32
+     implements it as `value.to_int()`, as UInt8 does. Float32 does not, as
+     Float does not.
+   - `Stringable` for both, so interpolation works.
+7. **The conversions' C.**
+   - Float to Int32 and to UInt8 are two small primitives written as
+     `blorp_float_to_int` is: NaN gives 0, the ends saturate, and only an
+     in-range value is cast (C11 6.3.1.4). The spike composed them from
+     `to_int()` and the clamps instead. Its probe of the semantics stands,
+     but `float.brp` cannot import `int32` without a cycle. A Float32
+     widens exactly first.
+   - Float to Float32 takes the ends itself, since C11 6.3.1.5 leaves a
+     conversion from beyond `float`'s range undefined without Annex F.
+     Within range, the hardware rounds to nearest, which `FLOAT_RUNTIME`
+     already assumes for every Float operation.
+   - Probed with the 4,025 values above: `(-1.0e300).to_int32()` is
+     `-2147483648`, `(1.0e39).to_float32()` is `inf`, and nothing traps.
+
+Two examples a reader might misread, both correct:
+
+```blorp
+edge: Float32 = 3.4028235677973366e38      -- FLT_MAX: the literal rounds once
+(3.4028235677973366e38).to_float32()       -- inf: that Float is exactly halfway
+big: Float32 = 16777216.0
+print("${big + 1.0} ${big + 2.0}")         -- 16777216 16777218
+```
+
+## S0 results
+
+The spike ran on 2026-11-29 on branch `spike/w5-int32-float32` (never
+pushed). Raw data is in the main checkout's ignored `build/games/w5/`:
+`cost/` (self-compile samples), `compare/` (fixture comparisons), `probes/`,
+`scratch/` (the libraries, corpora and programs) and `logs/`.
+
+- **Host:** Apple M4, macOS 26 (Darwin 25.6.0), Apple clang 21.0.0, Homebrew
+  GCC 16.2.0; seed `blorp-seed-1ecf1a4690c8`. Two other implementers shared
+  the machine.
+- **Revisions:** base `7618bcbaa`; spike commits `49d612f25` (L0),
+  `fb68a466d` (Int32), `859b1c686` (Float32 and the deferred literal).
+- **Commands:**
+  - `blorp/scripts/self-compile-cost BASE CANDIDATE --rounds 3` for each
+    commit against its parent, and `--rounds 5` for the whole spike;
+  - `tools/compare_fixtures.sh`, a scratch script in `build/games/w5/`. It
+    compiles every one of the 803 e2e fixtures and the compiler's
+    `main.brp` with two compilers, and compares exit status, stdout, stderr
+    and C, as `blorp-fixpoint`'s fixture rung does for its own pair.
+    Committing it as a script needs Keith's approval (`blorp/AGENTS.md`,
+    "Get approval before adding mechanisms"). Without that, each landing
+    reruns the same loop from this description.
+- **Output identity:** each step's fixed-input C is byte-identical to its
+  base's (`self-compile-cost`). Against base `7618bcbaa`, all 804 inputs are
+  identical for each of the three spike compilers: 669 accepted fixtures emit
+  the same C, every rejection prints the same diagnostic, and every existing
+  Float literal keeps its type.
+
+| Step | Production lines | Fixed-input allocations | Fixed-input instructions | Own-source allocations | Own-source instructions |
+| --- | --- | --- | --- | --- | --- |
+| L0, the float format | +243 −160 (+83 net, 403 gross) | +0 | +0.065% | +0.19% | +0.25% |
+| Int32 | +150 −16 (+134) | +10 (+0.0001%) | +0.042% | +0.21% | +0.20% |
+| Float32 and the deferred literal | +886 −145 (+741) | +56 (+0.0004%) | +0.058% | +0.80% | +0.84% |
+| **Whole spike, `--rounds 5`** | +1,279 −321 (+958) | +66 (+0.0005%) | **+0.164%** | +1.20% | +1.35% |
+
+- **Noise.** Single steps' instruction medians sit inside their own samples'
+  spread: base samples alone vary by 0.14%, and one Float32 candidate sample
+  read 15.10G against about 14.68G. In the five-round row every candidate
+  sample (14.589G to 14.609G) is above every base sample (14.568G to
+  14.588G), and the three steps' medians sum to the same +0.165%.
+- **Where the instructions go,** a hypothesis for L1b's brief: UInt8's
+  `integer_action` let a bind to an integer type skip the slot lookup;
+  `literal_action` looks the variable's kind up on every bind.
+- **Where Float32's lines go:**
+  - `float32_rounding.brp`, 293: about 70 for `nearest_float32`, 180 for
+    the exact halfway comparison, and the rest blank lines and comments;
+  - literal kinds in check, +190 −96;
+  - render (mixing, the declaration hint for Float literals, the range
+    error), +132 −20;
+  - emit and runtime, +114 −8;
+  - format arms elsewhere, about +135 −16.
+- **e2e runs** (`make -C blorp test-e2e`, logs under `logs/`):
+  - The spike compiler with today's library: 1,346 pass, 1 fails. The one
+    is the `lookup_errors/append_modules` pin, 1,405 to 1,415 strict
+    allocations for the two seeded words, as UInt8's L1 moved it by 7. No
+    allocation ceiling moves.
+  - With the L3 library swapped in: 79 allocation ceilings are exceeded,
+    listed with each one's excess in `l3-moved-ceilings.txt`. The pin
+    fails as above, and Q6's `effects/trait_methods.brp` fails.
+- **Hello world**, compiled by the spike with the base library: 59,427
+  allocations, against 59,418 (+9). With the spike's L3 library: 69,999
+  (Q1). With the instruction check, 412M to 441M instructions became 503M
+  to 536M. Wall time on the loaded machine was 77 ms against 108 ms.
+- **What the spike did not build,** and L1 must:
+  - the tests;
+  - `float.to_int32`, `float.to_uint8` and `int.to_float32` (Q4);
+  - `WrittenFloat`'s spelling, `DeferredLiteral` and `FloatConversion`,
+    which the review asked for;
+  - verify's own representability check;
+  - the Q5 wording and the new range helps;
+  - the grammar's `builtin_type` names and `BUILTIN_TYPE_HELP`;
+  - L3's mandatory roles.
+- **Spike shortcuts L1 must not copy:**
+  - The midpoint's digits reuse `DecimalNumber` with a dummy exponent; give
+    the binary side its own record.
+  - Render's `float_literal_text` uses byte codes 46 and 101; name them.
+  - Evaluate's `converted` has unreachable Int32 arms returning
+    `mismatched`; make the Int32 check exhaustive instead.
+  - `publish_inference_type` calls `literal.get_or(IntegerLiteralKind)`
+    after `is_some()`; match on the Option.
+  - `c_float32_literal` and two places in render test finiteness as
+    `value - value == 0.0`; call `is_finite()`.
+  - `float32_rounding.brp` and the scratch library import `math`, which G1
+    deletes; they import `float` instead.
+- **Measured at `7618bcbaa`.** Main has moved under files the spike edits:
+  - `655b5158a` changes `program_names()`, which the seeded words edit;
+  - `1fe75bbd0` changes `check/signatures.brp`, which L0 and L1b edit;
+  - G1 (`9a40adea0`) rewrites `float.brp`, `int.brp` and the prelude,
+    which L3 extends.
+
+  The `append_modules` pin and every delta here were measured at the old
+  base, so each landing rebases onto main first and re-measures there
+  before any ceiling binds.
+
+## Landings
+
+Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
+is the brief's core. Tests are Blorp TestSuites in the folder that mirrors
+the source (`blorp/AGENTS.md`), and rejections check message, help and
+span. Each mutation is an oracle: break the named behaviour, and the named
+test fails. Each landing rebases onto main and re-measures its costs there.
+
+### L0, the float format model
+
+- **Problem:** Float has no format, so Float32 has nowhere to attach, and the
+  compiler would not list the sites that need it.
+- **Change:** `fixed union FloatFormat: Float64Format`, with one variant.
+  `FloatType` becomes `FloatType(Float64Format)` in both TypeRefs.
+  `FloatBuiltin`, the eight shared operations (`FloatAdd(format)` and the
+  rest, `FloatEquals(format, boolean)`), `FloatValue` and `FloatDefinition`
+  carry it. Each fact that depends on the format comes from one exhaustive
+  function: primitive, role and spelling, fixed storage, C type, List
+  suffix and rank, type hash and literal emission. `FloatType(_)` remains
+  only where a fact holds for every format. The math functions,
+  `copy_sign` and the conversions stay Float64-only, since G13 computes in
+  Float.
+- **Code:** `model.brp:109` and `specialize.brp:256`, now `FloatType`,
+  become `FloatType(FloatFormat)`. Each format fact becomes a single-arm
+  projection that L1b extends. At `emit.brp:893`, now
+
+  ```blorp
+  FloatType:
+      Ok(output.concat("double"))
+  ```
+
+  the C type comes from the format:
+
+  ```blorp
+  FloatType(format):
+      Ok(output.concat(float_c_type(format)))
+
+  private pure func float_c_type(format: FloatFormat) -> String:
+      match format:
+          Float64Format: "double"
+  ```
+- **Tests:** migrate the 28 test sites in 9 files that name the changed
+  constructors; one callback per new projection.
+- **Mutations:** a projection returning `"float"` for Float64 changes the
+  fixed-input C, which must stay identical.
+- **Acceptance:** fixed-input C byte-identical; all e2e fixtures identical
+  under the fixture comparison; `make -C blorp test` passes; within the L0
+  ceilings.
+
+### L1a, the compiler learns Int32
+
+- **Problem:** `type Int32 = builtin` is "unknown builtin type".
+- **Change:**
+  - `Int32Format` and its arms, as in the spike, and the `Int32` word;
+  - the twelve labels, `float.to_int32` and `float.to_uint8` among them;
+  - `INT32_ARITHMETIC_RUNTIME`, and `blorp_int32_wrap` for conversions into
+    Int32;
+  - `Int32Constant`, with its operations unhosted;
+  - the grammar's `builtin_type` names and `BUILTIN_TYPE_HELP`;
+  - Int32's Q5 wording, the range helps' "use an Int for values outside it",
+    and README.md:427.
+
+  The role stays optional until L3, so today's `_base` still compiles.
+- **Code:** `emit.brp:1391`, now
+
+  ```blorp
+  -- C defines the conversion into each format named here: into Int64, which
+  -- holds every source value, exactly, and into the unsigned UInt8, modulo 256.
+  -- A signed format narrower than Int64 would need a helper instead.
+  CallDefinition(RuntimeFunction(IntegerConvert(_, target)), [argument]):
+      match target:
+          Int64Format | UInt8Format:
+              Ok(
+                  output
+                      .concat("(${integer_c_type(target)})")
+                      .append_local_name(argument.argument_value())
+              )
+  ```
+
+  gains the helper its comment foresaw:
+
+  ```blorp
+          Int32Format:
+              Ok(
+                  output
+                      .concat("blorp_int32_wrap(")
+                      .append_local_name(argument.argument_value())
+                      .concat(")")
+              )
+  ```
+- **Tests,** on fixtures with their own `_base`, as UInt8's L1 did:
+  - an e2e program, run under the harness's `-fsanitize=address,undefined`
+    (clang's `undefined` group includes `float-cast-overflow`, as W0's math
+    landing relied on) and the strict leak check, covering:
+    - wrapping at both ends, `INT32_MIN / -1` and `% -1`;
+    - division and remainder by zero, and `-INT32_MIN`;
+    - `-2147483648` accepted as an Int32 literal;
+    - a `List[Int32]`, a literal pattern, and literals typed by context;
+    - Float to Int32 and to UInt8 at NaN and both ends;
+  - rejections, with exact text:
+    - `2147483648` and `-2147483649`;
+    - mixing, with the Q5 help and the declaration hint;
+    - a constant using `+`;
+  - a C runtime test (`test_common/test_codegen/test_runtime/`, the direct C
+    exception) gets the probe's edge table for every helper;
+  - `test_check/test_integer_literals.brp` and `test_int_literal_patterns.brp`
+    get Int32 cases.
+- **Mutations:**
+  - `blorp_int32_divide` without its `INT32_MIN` guard fails the e2e under
+    UBSan;
+  - an `Int32Format` limit of `INT_MAX` passes `2147483648`;
+  - `IntegerDefinition(Int32Format, v)` emitted as `INT64_C(v)` fails a
+    `test_codegen/test_emit` case that reads the definition's C;
+  - `blorp_int32_wrap` replaced by a cast fails the same suite's conversion
+    case;
+  - `blorp_float_to_int32` without its NaN guard, and `blorp_float_to_uint8`
+    without its `<= -1.0` guard, each fail the C runtime test, which runs
+    under `-fsanitize=address,undefined` as its siblings do. On arm64 a bare cast of NaN
+    saturates or gives 0, so only the sanitizer catches a missing guard; the
+    edge table holds -0.5, -1.0, 255.9, 256, ±2^31 and their neighbours.
+- **Acceptance:** tests above; fixtures and fixed-input C identical; within
+  the L1a ceilings.
+
+### L1b, the compiler learns Float32
+
+- **Problem:** `type Float32 = builtin` is "unknown builtin type", and
+  `x: Float32 = 0.1` would be a type error even then, because a Float
+  literal is always Float.
+- **Change:**
+  - `Float32Format` and its arms; the labels; `FloatConversion` and
+    `int.to_float32` (Q4);
+  - `WrittenFloat`, `FloatLiteralValue`, and `float32_rounding.brp`
+    (`nearest_float32`, `float32_literal`);
+  - in check: literal kinds and `DeferredLiteral`; the range error with the
+    spelling; the Float mixing help; the declaration hint, storing
+    `DeclaredFloat(WrittenFloat)`;
+  - `FLOAT32_RUNTIME`, `FLOAT32_STRING_RUNTIME` and `c_float32_literal`;
+  - verify's own representability check, and `Float32Constant`;
+  - the grammar.
+
+  **A preparatory commit** generalizes the integer literal variable to
+  `LiteralKind` with only `IntegerLiteralKind`. Fixtures must be identical
+  across it, and it is measured against its own parent, as a data-model
+  commit inside a landing must be.
+- **Code:** `expressions.brp:961`, now
+
+  ```blorp
+  FloatExpression(value):
+      Ok(PlannedLeaf(AcceptedFloat(value), FloatType, NoUses))
+  ```
+
+  becomes `value.plan_float_literal(expectation, slots, body.base_span)`,
+  the twin of `plan_integer_literal` (`expressions.brp:974`). It is the one
+  place that creates both the `DeferredLiteral` and its
+  `UnboundLiteralVariable`'s kind, from the same value, so they cannot
+  disagree. It returns
+  `PlannedLiteral(DeferredFloat(value))` when the expectation is an unsolved
+  variable. At freezing:
+
+  ```blorp
+  AcceptedFloat(literal):
+      match value.base_type.publish_inference_type(slots, CompleteInference, value.base_span):
+          Ok(FloatType(format)):
+              selected = literal.nearest.in_format(format)
+
+              if selected.is_finite():
+                  Ok(LiteralFloat(selected))
+              else:
+                  Err(value_error(value.base_span, FloatLiteralOutOfRange(literal.spelling, format)))
+          Ok(_):
+              Err(checker_invariant(value.base_span, InvalidInferenceWorklist))
+          Err(error):
+              Err(error)
+  ```
+- **Tests:**
+  - **Unit** (`test_common/test_syntax/test_float32_rounding.brp`):
+    - `float32_literal` and `nearest_float32` on about 300 cases drawn from
+      both corpora, every class represented, with expected values from the
+      exact oracle written into the suite;
+    - named cases for each review class: halfway points below and above a
+      power of two; 2^-150 exactly (0) and just above (2^-149); the
+      overflow edge (`...447.0` accepted, `...448.0` rejected); ties to even
+      and subnormals; and the `E`, `e+`, `e-0N` and no-point spellings of
+      one halfway point.
+
+    The landing reruns both corpora in full as evidence, with their
+    generators kept under `build/`. A Python oracle inside the test run
+    would need approval (`blorp/AGENTS.md`).
+  - **Check:**
+    - literal kinds: `a32 * 0.5`, `Some(0.5)` against `Option[Float32]`,
+      `[0.5]` against `List[Float32]`, and a Float literal meeting an
+      integer literal;
+    - `1 + 0.5`, and `count = 7` then `0.5 + count`, unchanged;
+    - the range error;
+    - both mixing helps, with the hint echoing `1.0000000596046447753906`
+      and offered for `3.4028235677973366e38`;
+    - `count32 * 0.5`, rejected with "use an expression of type Int32
+      here".
+  - **e2e:** printing, conversions at the ends, NaN comparisons, `0.0`
+    divisors, `16777216.0 + 1.0`, a fixed record of Float32s, and a
+    `List[Float32]`; under ASan and UBSan with `float-cast-overflow`.
+  - **C runtime:** the conversions' ends and NaN.
+- **Mutations:**
+  - no halfway resolution: the unit suite fails, and the full corpus
+    fails 3,685 cases;
+  - `nearest_float32` without the overflow check accepts `...448.0`;
+  - a `Float32Format` definition emitted without its `f` suffix fails a
+    `test_emit` case;
+  - `literal_accepts` letting a Float kind take an integer format makes
+    `count = 7` then `0.5 + count` compile, binding `0.5` to Int;
+  - the hint built from the binary64 again suggests `1.0000000596046448`.
+- **Acceptance:** tests above; all fixtures identical (the deferred literal
+  changes no existing program); fixed-input C identical; within the L1b
+  ceilings.
+
+### L2, the seed rotation
+
+A plain rotation onto L1b (`scripts/README.md`, "Rotating the seed pin"),
+with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`.
+
+### L3, the library
+
+- **Change:**
+  - `type Int32 = builtin` and `type Float32 = builtin` in `_base`, which
+    makes both roles mandatory, with a test that a `_base` missing either is
+    rejected;
+  - each module's functions as the conversions table assigns them, with
+    the traits, `INT32_MIN`, `INT32_MAX` and `parse_int32` in `int32.brp`,
+    and `is_nan`, `is_finite`, `abs` and the math functions in
+    `float32.brp`, each computing in Float and rounding once;
+  - `uint8.brp`'s `wrapped_to_uint8`, `clamped_to_uint8`, and UInt8's Q5
+    help;
+  - the prelude (Q1);
+  - the README's numeric types section, saying:
+    - a literal bound to a name is a Float; annotate it to use another
+      format;
+    - `to_int32()` is an Option only on Int;
+    - `parse_float()` then `to_float32()` rounds twice in rare halfway
+      cases (Q4);
+  - e2e examples of each user-facing example in this plan, the first-use
+    program among them.
+- **Code:**
+
+  ```blorp
+  -- float32.brp. Computes in Float and rounds again: binary64 carries more
+  -- than twice binary32's precision plus two bits, so this is the correctly
+  -- rounded binary32 square root, as are +, -, * and /.
+  pure func square_root(value: Float32) -> Float32:
+      value.to_float().square_root().to_float32()
+  ```
+- **Tests:** the e2e examples above under ASan and the strict leak check; a
+  rejection for each mixing help; `parse_int32` strictness; the clash help
+  for a prelude name (Q6).
+- **Acceptance:** the e2e allocation ceilings that move are re-derived on
+  main, each as old times new cost over old cost, as UInt8's L3 did.
+  `self-compile-cost` needs `--fixed-input candidate`, since the candidate
+  rejects a `_base` without the roles. The prelude clash reads "`log` is
+  also a function in the prelude; rename the trait method", unless G1 has
+  already made it so.
+- **Depends on** G1 (`9a40adea0`), which edits `float.brp`, `int.brp` and
+  the prelude first: L3 builds on its `float.brp` and uses `square_root`.
+  Also on Q1.
+
+### L4, constants (Q2)
+
+After L2, and with L3 as its second commit (Q2):
+- `blorp/AGENTS.md`'s bootstrap subset gains Int32 and Float32;
+- `Int32Constant(Int32)` and `Float32Constant(Float32)` replace their
+  stand-ins;
+- `evaluate` delegates each operation to a `host_*` builtin;
+- oracle fixtures for constants on both types follow `CTFE_PLAN.md`'s
+  step 3.
+
+Not spiked: its line ceiling is an estimate, and so a growth-audit trigger.
+
+## Ceilings
+
+Set from the spike's compiled code, plus a stated allowance for the review's
+small additions, which were not compiled. Production lines exclude tests,
+which are reported separately and allowed to grow as needed. Every figure is
+re-measured on main at landing time before it binds.
+
+| Landing | Production lines | Fixed input | Own source | Hello world |
+| --- | --- | --- | --- | --- |
+| L0 | at most 450 gross, +100 net | C identical; allocations +0; instructions at most +0.1% | reported | +0 |
+| L1a | at most +180 net | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
+| L1b | at most +840 net | C identical; allocations at most +100; instructions at most +0.15% | reported | at most +15 |
+| L2 | `bootstrap.env` only | — | — | — |
+| L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
+| L4 | estimated +120, a growth-audit trigger | allocations +0 | reported | +0 |
+
+- The fixed-input row binds, as `blorp/AGENTS.md` says; the own-source row
+  grows with the source and is reported. L0's instruction ceiling and the
+  spike's +0.065% are within 0.05%, so L0 measures with `--rounds 5`.
+- **The allowances,** not compiled:
+  - L1a, over the spike's +134: the two Float primitives, Q5 and the range
+    helps, and the grammar and help names;
+  - L1b, over +741: `int.to_float32`, `WrittenFloat`, `DeferredLiteral`,
+    `FloatConversion`, the reworked hint and verify's own check;
+  - L3, over the spike's 324 library lines: the table's added pairs.
+- **e2e ceilings that move,** measured by the spike's e2e runs at
+  `7618bcbaa`:
+  - **L1:** no allocation ceiling. The `append_modules` pin goes from 1,405
+    to 1,415, and L1a and L1b each seed one word.
+  - **L3:** 79 allocation ceilings, which the L3 library's compile exceeds
+    by 8,920 to 10,424 allocations each; that column of
+    `build/games/w5/l3-moved-ceilings.txt` is the excess over each ceiling.
+    Q6's fixture fails until G1's rename.
+  - With `INSTRUCTION_CHECK=on`: about 650 of 698 instruction ceilings,
+    against about 92M instructions per compile. The CI jobs do not hold
+    instruction ceilings.
+
+## Risks
+
+- **The prelude's cost (Q1)** is the largest user-visible cost, and G1 adds
+  to it.
+- **No suite tests that Float32 rounds at every operation.** The e2e
+  harness's `-std=c11 -O0` cannot fuse, so removing the contraction pragmas
+  would pass every test. A future GCC build in gnu mode at `-O2` is the
+  first place a regression could show. The probe in "Soundness", 3 is the
+  evidence, and it reruns by hand.
+- **`-ffp-contract=fast`** defeats Float's and Float32's rounding guarantee,
+  and nothing can detect it. W2 lets programs pass C flags (G8); W2 must
+  keep them off the generated C, or reject `-ffp-contract`.
+- **The halfway comparison** is new arithmetic in the compiler. Both
+  corpora and the 3,685-case mutation make a regression visible. The
+  literal's exponent must fit Int; a literal whose exponent does not cannot
+  be near a binary32, so that case keeps the binary64's rounding.
+- **The optional roles in L1** are a temporary state until L3, as UInt8's
+  was.
+- **Pre-existing, found by the spike, not W5's to fix:**
+  - The compiler segfaults (exit 139) on a function of about 4,000
+    statements, at base `7618bcbaa` too: stack exhaustion on long bodies.
+  - `evaluate`'s "The seed predates these" arm for bitwise, math and Int and
+    Float conversions is stale: seed `1ecf1a4690c8` hosts them
+    (`db6f29133` is its ancestor), so constants could delegate them now.
+
+## Follow-ups
+
+- Operator-specific mixing messages, such as "cannot multiply Float32 by
+  Float", for every format ("Soundness", 4).
+- Narrowing the trait-method clash rule, optional (Q6).
+- `parse_float32` as a native `strtof`, when a consumer needs it (Q4).
