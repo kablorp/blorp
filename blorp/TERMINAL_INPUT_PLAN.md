@@ -1,7 +1,9 @@
 # W0 terminal input: raw mode, the alternate screen, and their restore
 
 Status: approved, 2026-11-28. Keith accepted every recommendation, G25 to
-G33.
+G33. Landing A landed as `468cff47d` on 2026-11-29, after five soundness
+review rounds that produced §6's stop-path invariant; its results are in
+`GAMES_PLAN.md`'s W0 "Landed". Landing B waits for Keith's go.
 - **What it is:** the design for `GAMES_PLAN.md` W0, "Terminal input". It
   settles the nine questions of its brief,
   `build/games/w0-terminal/DESIGN_BRIEF.md` in the main checkout.

@@ -496,6 +496,92 @@ need.
     - `make test-e2e` does not rebuild the compiler, so a source mutation
       tested that way is half applied.
   - **Evidence:** `build/games/w0-time/` in the main checkout.
+- **Terminal input, landing A, raw mode:** `468cff47d`, 2026-11-29.
+  - **The change:** `terminal`'s `with_raw_mode`, `read_input` and
+    `terminal_size`, as `TERMINAL_INPUT_PLAN.md`'s landing A specifies:
+    - one claimed state word orders entry, leave, `read_input`'s wake and
+      every handler;
+    - the terminal is restored on every exit the runtime controls (normal
+      exit, `exit(n)`, SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT and
+      `abort()`) and on Ctrl-Z, and taken back on `fg` and `bg`;
+    - `process.run` inside a scope refuses with `TerminalHeld` (G26);
+    - `read_input` is a third reader on the console's standard input
+      buffer and line lock;
+    - the four operations join concurrency's `system_job` table:
+      `read_input` is `Cancellable`, entry and leave are `Unbounded`, and
+      `terminal_size` is `InPlace` (`CONCURRENCY_PLAN.md`, "Landing 4h
+      results").
+  - **Review:** five soundness rounds, and a check of the job kinds. Each
+    of rounds 1 to 4 found a way for a second stop to leave the program
+    stopped with the terminal raw:
+    - round 1: a second Ctrl-Z during the first's give-back;
+    - round 2: the same Ctrl-Z taken by another thread;
+    - round 3: a late post-stop take;
+    - round 4: a take landing between another stop's give-back and its
+      raise, and a later stop's take while an earlier stop's raise was
+      pending.
+
+    Each was fixed test-first, with a forced pty case that fails on the
+    old code. The plan's §6 now states the stop path's invariant, S1 to S7,
+    and checks every transition against it. Round 5 checked the code
+    against it and found nothing.
+  - **Residuals,** recorded in the plan: a second stop, cooked; a second
+    `Resumed`, which costs one redraw; a dropped Ctrl-Z. None stops the
+    program raw. Landing 5's obligations gain one: two entries waiting for
+    one stop can lose a wakeup. Nothing reaches that before impure tasks
+    exist.
+  - **Cost:** self-compile against `8e9b0ef45`, fixed input, allocations
+    +0.0000% and instructions -0.05%; stage 2, allocations identical and
+    instructions -0.001%. The fixed-input C differs outside the brief's two
+    fragments in three places, accepted by the coordinator:
+    - the 22-line clock helpers, since a readiness deadline reads the
+      clock;
+    - two corrected console-helper comments;
+    - `FS_STREAM_RUNTIME`'s wait call, which gains `-1, NULL`.
+  - **Lines,** against `655b5158a`:
+    - production +692 net, against a growth-audit trigger of +550. The
+      coordinator accepted it from the audit: about +480 is code, and the
+      rest is comments. The review found only nits' worth of redundancy,
+      which were fixed;
+    - library +198, against a trigger of +250;
+    - tests +2,692, most of it `terminal_test.c`, the pty fixture.
+  - **Fixtures:**
+    - **`terminal/input`:** compile allocations 133,658, against a ceiling
+      of 133,660; instructions against 1,014,484,394 (+15%); run
+      allocations exactly 1.
+    - **Ceiling raise** (Keith, 2026-11-29: "Raise them"). Programs that
+      import `terminal` now compile raw mode's library half too, about
+      +12,000 allocations and +9% instructions, because the compiler
+      checks every function of an imported library module. The allocation
+      ceilings are unchanged. The instruction ceilings are each the
+      highest reading +15%, re-derived after the seed rotation:
+      - `process/run_terminal`: 960,519,388 to 1,115,969,931;
+      - `process/run_exit_interrupted`: 969,632,584 to 1,128,998,478.
+    - **Console cases:** the 14 `test_compile/console.brp` cases now hold
+      exact strict run allocations, so the new case could too.
+  - **Oracle:**
+    - the pty suite: 45 cases;
+    - the mutation table: 54 rows. 53 bite on macOS, where the exception
+      is a Linux-only row. 52 bite on Linux arm64, where the exceptions
+      are the IEXTEN keys and "no `tcflow`", both explained in the table;
+    - 4,500 repeats of the cases on Linux x64 in Docker, with no failures.
+  - **G33:** `blorp/AGENTS.md` now lets a test wrapper act once before
+    passing a call through: a stall, or a flush of the input queue, to make
+    one interleaving deterministic.
+  - **Gates:**
+    - the full gate passes on `468cff47d`;
+    - Seed CI run 46318175075 is green on every target on `468cff47d`.
+  - **Found, not done:**
+    - `capture` likely has `run`'s GCC 13 `-O2` maybe-uninitialized
+      `launch` warning;
+    - compile allocations vary by about 10 with the output path's length,
+      so a ceiling rounded up to ten can be crossed by the path alone;
+    - the compiler checks every function of an imported library module.
+      An unused constant costs about 51 allocations, and `terminal`'s raw
+      mode costs every `run` user about 9%. `LIBRARY_COST_PLAN.md`'s
+      option (b) is the fix.
+  - **Evidence:** `build/games/w0-terminal/` in the main checkout.
+- **Terminal input, landing B, the alternate screen:** next, on Keith's go.
 
 ## W1: Spike W, a window in plain C
 

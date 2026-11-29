@@ -299,9 +299,10 @@ done.
   - **Next:**
     - W0's core library landings: landing 1, `math`, landed as `db6f29133`,
       landing 2, `bits`, as `30d898f1a`, landing 3, randomness, as
-      `d1048b452`, and landing 4, time, as `23ffd8030`. Terminal input is
-      next, as landings A and B of `TERMINAL_INPUT_PLAN.md`, approved
-      2026-11-28;
+      `d1048b452`, and landing 4, time, as `23ffd8030`. Terminal input's
+      landing A, raw mode with every restore, landed as `468cff47d`.
+      Landing B, the alternate screen, is next on Keith's go
+      (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32, then moving the math functions into
       `float.brp` and `int.brp` once its seed rotation lands (G1, revised);
     - Spike W, a window in plain C.

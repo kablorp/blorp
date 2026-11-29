@@ -4494,6 +4494,19 @@ operation cannot lack its body:
 | `RandomSeed`, `ClockElapsed` | `InPlace` | they never wait on a device or the file system |
 | `CurrentDirectory`, `ProcessFindProgram`, `FsOpenRead`, `FsClose`, every other `Fs*` operation | `Bounded` | the file system: a write replaces a regular file through a new one beside it and refuses anything else (`blorp_fs_check_replaced`), and an open never waits for a FIFO's writer (`O_NONBLOCK`) |
 
+**Added by terminal input's landing A** (`468cff47d`, 2026-11-29):
+- `TerminalReadInput` is `Cancellable(blorp_terminal_read_input_cancellable)`.
+  It is the console buffer's third reader, and waits beside the cancel as
+  the line reads do.
+- `TerminalEnterRawMode` and `TerminalLeave` are `Unbounded`. Both flush
+  standard output first, and entry may wait for the foreground or for a
+  stop in flight. Running to its end is what a cancelled task's leave
+  needs.
+- `TerminalSize` is `InPlace`: one `ioctl`.
+
+Landing 5's emitter must special-case `read_input`'s discard, which gives
+the bytes back and re-writes the wake byte ("Cancelling natives").
+
 The body shapes are `SystemJob`'s documented contract: a cancellable body is
 the native's shape plus a trailing `int cancel`, as the console's are, and a
 file read's adds `struct blorp_blocking_job *job` before it. Every row of the
