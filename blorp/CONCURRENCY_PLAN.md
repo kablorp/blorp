@@ -706,20 +706,22 @@ that never ends hangs `simulate`.
 | `first:` | block | runs branches concurrently, takes the first, cancels the rest; always `First[A]` |
 | `First[A]`, `Finished`, `Timeout` | union | what every `first:` returns |
 | `timeout(Duration)` | clause of `first:` | the block's deadline |
-| `sleep(Duration)` | function | parks the fiber |
+| `sleep(Duration)` | function, in `time` | parks the fiber |
 | `cancelled() -> Bool` | function | whether this task was cancelled |
 | `Duration`, `milliseconds`, `seconds` | type, constructors | a length of time |
 | `Channel[T]`, `channel`, `send`, `receive`, `close` | type, functions | a bounded channel |
 | `for item in channel:` | loop | receives until closed |
 | `Message` | bound | a type a channel can carry |
-| `simulate`, `elapsed`, `Deadlock` | function, function, type | the deterministic test runtime |
+| `simulate`, `elapsed`, `Deadlock` | function, function in `time`, type | the deterministic test runtime |
 
 That is 2 blocks, two `for` forms, one bound, and about 15 functions and
 types.
 
 `Duration` is in the `time` module. It is `Equatable` and `Orderable`, its
-constructors and arithmetic saturate, and a negative duration is zero.
-Everything else is in `concurrency`. Its functions are impure, except
+constructors and arithmetic saturate, and a negative duration is zero. The
+clock is in `time` too: `elapsed`, `sleep` and `sleep_until` (Keith,
+2026-11-28, `LIBRARY_LAYOUT_PLAN.md` D1). Everything else is in
+`concurrency`. Its functions are impure, except
 `milliseconds`, `seconds` and `parallel_map`, which are pure.
 
 ### The rules, and their messages
@@ -804,8 +806,8 @@ clock. The rules:
 
 ```blorp
 import:
-    concurrency: Deadlock, Channel, First(Finished, Timeout), channel, simulate, elapsed, timeout
-    time: Duration, seconds
+    concurrency: Deadlock, Channel, First(Finished, Timeout), channel, simulate, timeout
+    time: Duration, elapsed, seconds
     test: TestSuite
 
 -- The timeout fires at exactly one second of virtual time, instantly.
@@ -4585,10 +4587,12 @@ compiled code.
    - `First`, `sleep`, `timeout` and `cancelled`;
    - `Duration`, `concurrent_map` and `simulate`. `Duration` is on main
      already, in `time`, in this plan's shape (`GAMES_PLAN.md` W0, landing
-     4): landing 5 reuses it. `io/clock`'s `elapsed`, `sleep` and
-     `sleep_until` are the pre-fiber forms (`GAMES_PLAN.md` G2): landing 5
-     replaces them with `concurrency`'s, keeps `elapsed()`'s
-     program-start origin, and deletes `io/clock`;
+     4): landing 5 reuses it. `elapsed`, `sleep` and `sleep_until`
+     are in `time` too, in their pre-fiber forms (`GAMES_PLAN.md` G2;
+     `LIBRARY_LAYOUT_PLAN.md` moves them out of `io/clock`). Landing 5
+     changes how they work but leaves them in `time` (Keith, 2026-11-28):
+     `sleep` parks a fiber, and `elapsed` reads virtual time under
+     `simulate`. It keeps `elapsed()`'s program-start origin;
    - cancellable `capture`, `output` and `run`, and `Command.timeout_ms`
      deleted;
    - `parallel_map`'s impure-callback help, "use a for loop for impure work"

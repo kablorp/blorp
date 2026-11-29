@@ -307,6 +307,9 @@ need.
   - (b) Wait for landing 5.
 - **Recommended: (a).** Real-time programs need a clock before landing 5.
   Record the move in the concurrency plan.
+- **Later (Keith, 2026-11-28):** the clock stays in `time`, which takes in
+  `io/clock` (`LIBRARY_LAYOUT_PLAN.md` D1). Landing 5 changes how `sleep`
+  blocks, not where it lives.
 
 **Terminal input (`io/terminal`).**
 - **The design:** `TERMINAL_INPUT_PLAN.md`, approved 2026-11-28 (G25 to
@@ -2018,7 +2021,7 @@ landing after W5's seed rotation, and `math` is deleted (revision 9).
 | # | Decision | Accepted |
 | --- | --- | --- |
 | G1 | The math functions live in `math` until W5's seed rotation; then they move into `float.brp` and `int.brp`, and `math` is deleted | revised (Keith, 2026-11-28) |
-| G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes |
+| G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes; revised (Keith, 2026-11-28): the clock moves into `time` and stays there (`LIBRARY_LAYOUT_PLAN.md` D1) |
 | G3 | `foreign func`, one declaration each, plus one module stanza for sources and flags; `= "symbol"` and `private` required | yes; spelling in the FFI plan |
 | G4 | Every List copied in both directions, with no opt-out; C returns List results in memory from `malloc`, which Blorp copies and frees | decided |
 | G5 | Every foreign function is impure | decided |

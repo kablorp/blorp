@@ -236,6 +236,12 @@ done.
     `make test` checks the whole library. Its landing is in review.
   - **Next:** a faster lexer and parser, which then carry most of a small
     compile's cost (the plan's "Adjacent problems").
+- **Library layout:** [`LIBRARY_LAYOUT_PLAN.md`](LIBRARY_LAYOUT_PLAN.md).
+  - **Status:** Keith approved it on 2026-11-29. It removes `io/`, so that
+    modules group by topic: `random` takes in `io/random`, and `time` takes
+    in `io/clock`. Keith decided that the clock stays in `time`, even after
+    fibers (D1), and that `random`'s names stay (D2).
+  - **Next:** the one landing.
 - **Cost quirks:** [`COST_QUIRKS_PLAN.md`](COST_QUIRKS_PLAN.md).
   - **Status:** Keith approved four stacked landings on 2026-11-12: L1,
     interpolation as one left-nested chain; L2, loop iterations ending the
