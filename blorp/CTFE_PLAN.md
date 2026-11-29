@@ -575,8 +575,9 @@ part in UFCS.
 - **Text.** `to_string` and parsing rely on `snprintf` and `strtod`, which
   round correctly on glibc, macOS and musl.
 
-**NaN's sign is the one exception** (K5). It differs between x86-64 and
-arm64, and `copysign` exposes it (`emit.brp:293`).
+**NaN's sign is unobservable** (K5). It differs between x86-64 and arm64,
+so `copysign` counts a NaN sign as positive, and `emit` writes every NaN as
+`NAN` (`emit/float_literal.brp`).
 
 **Natives.** Every pure native is a `RuntimeOperation`. A future
 `foreign func` reached from an initializer is rejected in the dependency
@@ -956,6 +957,15 @@ fixed-input instructions -0.11% (own source -0.04%). The fixpoint, the bootstrap
 test` pass on it. The five operations L3 left unhosted can now be delegated;
 that is its own change, and the libm functions among them wait for Keith's
 decision on host dependence.
+
+**K5b, measured 2026-11-29,** at -16 production and -19 test lines. Its
+fixed-input row uses K5b's own source as the input, because K5b rejects the
+`float.copysign` its parent's library still names, and `self-compile-cost`
+always compiles the base's source; so the run swaps base and candidate. Against
+the rotation, 5 rounds on macOS arm64 under load from other gates: the
+fixed-input C is identical, allocations and peak heap are unchanged, and
+instructions are +0.09%. Own source: 4,531 fewer allocations, instructions
+-0.07%.
 
 **L4: consumers.** After private-variants landing 4, and the seed rotation
 that carries L3. It makes constants of `TOKEN_LEGEND`, `BUILTIN_LABEL_HELP`,

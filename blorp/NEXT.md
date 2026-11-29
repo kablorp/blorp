@@ -68,7 +68,7 @@ done.
   - **Overlap:** `CTFE_PLAN.md`'s L1 replaced landing 1's lazy literal site
     with static literals, and the threaded literal test now reads them.
 - **Compile-time evaluation:** [`CTFE_PLAN.md`](CTFE_PLAN.md).
-  - **Status:** in progress, L1 to L3 and K5a landed; planned on 2026-11-23. Constants become computed values that
+  - **Status:** in progress, L1 to L3 and K5 landed; planned on 2026-11-23. Constants become computed values that
     the compiler evaluates once, by interpreting the lowered program with
     each primitive delegated to its own compiled runtime, and emits as static
     C data. Sizes in types (principle 14) follow, as a closed size language
@@ -84,10 +84,13 @@ done.
     `evaluate` runs its verified ownership IR in one loop over shared slot
     stacks, within the limits Keith restated on 2026-11-28 (7,500,000
     operations, 1,000,000 elements, depth 10,000). Fixed-input self-compile:
-    allocations +0.31%, instructions -0.13%.
-  - **Next:** K5b moves `copysign` onto the sign copy that counts a NaN sign
-    as positive, which K5a added (1ecf1a469) and the seed now hosts; then L4,
-    the consumers. The sizes
+    allocations +0.31%, instructions -0.13%. K5, on 2026-11-29 in three
+    steps (K5a 1ecf1a469, the seed rotation, K5b): `copysign` counts a NaN
+    sign as positive, so no program reads a NaN's sign and `emit` writes
+    every NaN as `NAN`. The seed now carries L3.
+  - **Next:** L4, the consumers. Delegating the five operations L3 left
+    unhosted is its own change, once Keith decides whether constants may use
+    the libm functions, whose results depend on the host. The sizes
     half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
 - **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).

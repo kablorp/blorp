@@ -349,10 +349,12 @@ the limits.
 Float division and remainder by zero give `0.0`; other arithmetic follows
 IEEE, including infinities and NaN. Every ordering comparison with NaN is
 false, and NaN is unequal to itself. `float` also has `abs`, `copysign`,
-`is_nan` and `is_finite`. `to_string` spells non-finite values `nan`, `inf` and
-`-inf`, keeps `-0`, and uses the first precision from 6 to 17 significant
-digits that round-trips: `(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2`
-prints as `0.30000000000000004`.
+`is_nan` and `is_finite`. `copysign` counts a NaN sign as positive, so no
+program can read a NaN's sign, which differs between machines. `to_string`
+spells non-finite values `nan`, `inf` and `-inf`, keeps `-0`, and uses the
+first precision from 6 to 17 significant digits that round-trips:
+`(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2` prints as
+`0.30000000000000004`.
 
 The `math` module has the Float functions and the conversions between Int and
 Float, from C's math library. Import them by name, or as methods with

@@ -138,7 +138,8 @@ requires `_base: MathError(DivisionByZero, Overflow)`.
 The Float adapter implements the same six traits for Float64, with `negate` as
 `multiply(value, -1.0)` so that the sign of zero flips, `Stringable` with a
 builtin `to_string`, plus concrete `copysign`, `equals`, `is_nan`, `is_finite`
-and `abs`. `is_nan`
+and `abs`. `copysign` counts a NaN sign as positive, so a NaN's sign bit, which
+differs between x86-64 and arm64, is never observable. `is_nan`
 uses ordinary self-equality, and `is_finite` compares
 ordinary self-subtraction with zero; neither requires a builtin label.
 Float implements `Orderable`: every comparison with NaN is false, so
