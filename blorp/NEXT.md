@@ -306,8 +306,8 @@ done.
     - W5, Int32 and Float32:
       [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), approved
       2026-11-30; L0 is next;
-    - G1, moving the math functions into `float.brp` and `int.brp`, which
-      need not wait for W5's rotation: the pinned seed hosts their labels;
+    - G1, the math functions' move into `float.brp` and `int.brp`, with
+      `sqrt` renamed `square_root`, landed as `5cb9f14a5`;
     - Spike W, a window in plain C.
 
     The plan's "Handing this plan to an implementer" lists which landings

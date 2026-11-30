@@ -15,6 +15,9 @@ Status: revision 10, 2026-11-28.
   (G1).
 - **Revision 10:** terminal input's design, `TERMINAL_INPUT_PLAN.md`, is
   approved (G25 to G33).
+- **Revision 11:** G1 landed before W5 (`5cb9f14a5`), because the pinned
+  seed already hosts the math labels. `sqrt` is renamed `square_root`
+  (Keith, 2026-11-29).
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -214,22 +217,24 @@ label it does not know. So:
 - new natives go in modules the compiler does not import;
 - or they wait for a seed rotation.
 
-**Math (`math`).**
-- **Functions:** `PI`, `sqrt`, `floor`, `ceil`, `round` (half away from
+**Math (landed in `math`; G1 moved it into `float` and `int`).**
+- **Functions:** `PI`, `square_root` (first named `sqrt`), `floor`, `ceil`, `round` (half away from
   zero), `trunc`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log` and `pow`.
 - **`to_int(Float) -> Int`:** truncates, saturates at Int's limits, and
   gives 0 for NaN.
 - **`to_float(Int) -> Float`.**
-- **Docs:** they state which functions are exact on every platform (`sqrt`,
+- **Docs:** they state which functions are exact on every platform (`square_root`,
   the rounding functions, the conversions), and which come from libm and may
   differ in the last bit (G14).
 
-**G1. The math functions' home** (revised by Keith, 2026-11-28).
-- **For now, `math`.** The prelude imports `float`, so the seed reads
-  `float.brp`, and it rejects the new labels. A module the compiler does
-  not import is the only place they can live before a rotation.
-- **After W5's seed rotation, they move.** That seed is built from a main
-  that knows the labels, so the landing after it:
+**G1. The math functions' home** (revised by Keith, 2026-11-28; landed
+`5cb9f14a5`, 2026-11-30).
+- **At first, `math`.** The prelude imports `float`, so the seed read
+  `float.brp`, and it rejected the new labels. A module the compiler does
+  not import was the only place they could live before a rotation.
+- **They moved once a seed knew the labels.** The plan expected W5's
+  rotation, but the seed pinned from `1ecf1a469` already hosts them, since
+  `db6f29133` is its ancestor. So G1 landed before W5, and:
   - moves the Float functions, `PI` and `to_int(Float)` into `float.brp`,
     and `to_float(Int)` into `int.brp`;
   - deletes `math`, with no shim (root `AGENTS.md`, rule 14);
@@ -238,7 +243,7 @@ label it does not know. So:
 - **Why:** Float's functions get one home, as Int's have in `int.brp`. The
   importers are few, so the move is cheap.
 - **No import for methods.** The prelude already selects `float: Float
-  methods` and `int: Int methods`. So in a user module, `x.sqrt()` and
+  methods` and `int: Int methods`. So in a user module, `x.square_root()` and
   `count.to_float()` need no import. A library module imports what it uses.
 - **That landing checks the names it adds to every user module's Float
   methods.** Methods are told apart by receiver, so a user's `log(message:
@@ -581,6 +586,38 @@ need.
       mode costs every `run` user about 9%. `LIBRARY_COST_PLAN.md`'s
       option (b) is the fix.
   - **Evidence:** `build/games/w0-terminal/` in the main checkout.
+- **G1, the math functions' move:** `5cb9f14a5`, 2026-11-30.
+  - **The change:** the Float functions, `PI` and `to_int(Float)` move into
+    `float.brp`, and `to_float(Int)` into `int.brp`; `math` is deleted with
+    no shim. `sqrt` becomes `square_root`; its builtin label stays
+    `float.sqrt`, which names C's function. The prelude's
+    `float: Float methods` and `int: Int methods` make them methods with no
+    import. `random` and `time`, library modules without the prelude,
+    import `int: Int methods, INT_MAX`.
+  - **Prelude names:** every user module now has these names as Float and
+    Int methods, and a trait method cannot share a name with a free
+    function in scope ("trait method family conflicts with a free
+    function"). `effects/trait_methods.brp`'s `Logger.log` became `write`
+    (Keith: "Land G1, rename fixture"). Follow-up, not planned: let a trait
+    method family and a free function share a name when they cannot accept
+    the same receiver, as two free functions may, and give the clash a
+    help that names the prelude.
+  - **Cost:** self-compile against `7618bcbaa`, fixed input, allocations
+    +0.0000% and instructions +0.08%, with the C identical. Hello world
+    compiles with 59,444 to 60,877 allocations (+2.41%) and about +2.5%
+    instructions, every program now reading 15 more prelude functions.
+  - **Trigger correction** (the coordinator, under the standing
+    delegation): hello world's allocation trigger from 2% to 2.5%. The cost
+    is G1's design, as UInt8's +4.36% was.
+  - **Ceiling:** `bits/operations` (once `math/bits`) allocations 65,885 to
+    67,160. Its test keys stay `math_functions` and `math_bits`, since a
+    rename changes the output path and so the counts.
+  - **Lines:** production 0; library -8 net; tests +19.
+  - **Gates:** the full gate passes on the landed commit, after rebases
+    over `1fe75bbd0` and `046feb587`; Seed CI run 46320464769 is green on
+    every target on the same change before those rebases; code review: 0
+    blockers, 1 should-fix (the commit message's numbers, taken).
+  - **Evidence:** `build/games/g1/` in the main checkout.
 - **Terminal input, landing B, the alternate screen:** next, on Keith's go.
 
 ## W1: Spike W, a window in plain C
@@ -1744,8 +1781,8 @@ by naming only the conversion that was needed first.
     `as_float32` read them.
   - W2 waits for W5's seed rotation, since W5 declares the types in
     `_base`.
-  - The rotation also lets W0's math functions move into `float.brp` and
-    `int.brp` (G1). That is its own landing, right after W5's.
+  - G1 did not need the rotation. It landed first (`5cb9f14a5`), because
+    the pinned seed already hosts the math labels.
 
 ## W6: library gaps
 
@@ -1780,7 +1817,7 @@ module waits for W0.
 
 **Recommended: (a) now.** A program that needs replays to match across
 platforms can keep its simulation to exact operations meanwhile:
-arithmetic, `sqrt` and the conversions.
+arithmetic, `square_root` and the conversions.
 
 ## W7: language friction
 
@@ -2103,10 +2140,14 @@ landing after W5's seed rotation, and `math` is deleted (revision 9).
 **Keith, 2026-11-28, on terminal input:** "Accept all". G25 to G33, in
 `TERMINAL_INPUT_PLAN.md`, are accepted as recommended (revision 10).
 
+**Keith, 2026-11-29, on G1:** "let's change sqrt to square_root", and, when
+the prelude's new names clashed with a test's trait method `Logger.log`,
+"Land G1, rename fixture" (revision 11).
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |
-| G1 | The math functions live in `math` until W5's seed rotation; then they move into `float.brp` and `int.brp`, and `math` is deleted | revised (Keith, 2026-11-28) |
+| G1 | The math functions move into `float.brp` and `int.brp`, and `math` is deleted, once a seed knows their labels; `sqrt` becomes `square_root` | revised (Keith, 2026-11-28 and 2026-11-29); landed `5cb9f14a5` |
 | G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes; revised (Keith, 2026-11-28): the clock moves into `time` and stays there (`LIBRARY_LAYOUT_PLAN.md` D1) |
 | G3 | `foreign func`, one declaration each, plus one module stanza for sources and flags; `= "symbol"` and `private` required | yes; spelling in the FFI plan |
 | G4 | Every List copied in both directions, with no opt-out; C returns List results in memory from `malloc`, which Blorp copies and frees | decided |
