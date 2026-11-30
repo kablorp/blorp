@@ -1,0 +1,223 @@
+---
+A trait-method call whose selected body is `builtin(...)` is a call of the
+operation, not of a wrapper instance (EVALUATOR_SPEED_PLAN.md, E1), while the
+method used as a value keeps its wrapper. Each program is a root over the
+library on disk, run through every phase; its constants run in the evaluator.
+---
+import:
+    bool: not
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        load_program_with_sources
+    ../../../../src/common/analysis/namespace/builtins as builtins
+    ../../../../src/common/codegen/emit/emit: emit
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(Int64Constant),
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verified_contents, verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/text_search: has_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+
+private ROOT: String = "build/builtin-methods/main.brp"
+
+
+-- A program after every phase: its ownership IR, its C and its constants.
+private record Compiled {
+    program: own.OwnershipProgram,
+    code: String,
+    values: List[ConstantValue]
+}
+
+
+private func compiled(source: String) -> Result[Compiled, String]:
+    loaded ?= load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ).map_err(pure func(_): "the program does not load")
+
+    checked ?= check(loaded.program).map_err(
+        pure func(failure): "check: ${render_failure(failure).first.message}"
+    )
+
+    verified ?= specialized.specialize(checked)
+        .and_then(lower)
+        .and_then(own.own)
+        .and_then(verify)
+        .map_err(pure func(error): "specialize to verify: ${error.message}")
+
+    table ?= verified
+        .evaluate(LANGUAGE_LIMITS)
+        .map_err(pure func(_): "a constant failed")
+
+    code ?= verified
+        .emit(table)
+        .map_err(pure func(error): "emit: ${error.message}")
+
+    Ok({ program = verified.verified_contents(), code = code, values = table.constant_values() })
+
+
+-- Whether `source` compiles and `holds` of the result, saying why not.
+private func holds(source: String, check_compiled: pure (Compiled) -> Bool) -> Bool:
+    match compiled(source):
+        Err(reason):
+            print_error(reason)
+            False
+        Ok(result):
+            check_compiled(result)
+
+
+-- Emit labels each C definition with its function's module and name, so the
+-- wrapper `int.add` declares is `/* int.add */`.
+private pure func emits_no_wrapper(code: String, label: String) -> Bool:
+    not(code.has_text("/* ${label} */"))
+
+
+private pure func holds_value(values: List[ConstantValue], expected: Int) -> Bool:
+    values.any(pure func(value) -> Bool:
+        match value:
+            Int64Constant(held): held == expected
+            _: False
+    )
+
+
+func test_int_addition_calls_its_operation_and_emits_no_wrapper() -> Bool:
+    source: String =
+        |pure func total(left: Int, right: Int) -> Int:
+        |    left + right
+        |func main() -> Int:
+        |    total(20, 22)
+        |
+
+    holds(
+        source,
+        pure func(result) -> Bool: result.code
+            .has_text("=blorp_int_add(blorp_vl_0,blorp_vl_1);")
+            .and(result.code.emits_no_wrapper("int.add"))
+    )
+
+
+-- No Bool is written here, and no wrapper's `-> Bool` is instantiated, so the
+-- condition's own type is what prepares the designated Bool.
+func test_an_unannotated_comparison_compiles_and_runs() -> Bool:
+    source: String =
+        |pure func pick(left: Int, right: Int) -> Int:
+        |    if left == right:
+        |        41
+        |    else:
+        |        2
+        |PICKED: Int = pick(4, 4)
+        |func main() -> Int:
+        |    pick(1, 2) + PICKED
+        |
+
+    holds(
+        source,
+        pure func(result) -> Bool: result.values
+            .holds_value(41)
+            .and(result.code.emits_no_wrapper("int.equals"))
+    )
+
+
+-- The runtime call consumes a left operand's last owner, as `text`'s, an owned
+-- parameter's, and `louder`'s; `loud` is read again, so its call takes a copy.
+func test_string_addition_moves_its_last_use_left_operand() -> Bool:
+    source: String =
+        |pure func shout(text: String) -> String:
+        |    loud = text + "?"
+        |    louder = loud + "!"
+        |    louder + loud
+        |func main() -> Int:
+        |    print(shout("hey"))
+        |    0
+        |
+
+    holds(source, pure func(result) -> Bool:
+        var acquired: List[Int] = []
+        var moved: List[Bool] = []
+
+        for function in result.program.functions:
+            if function.label.label_text() == "main.shout":
+                for operation in function.operations:
+                    match operation:
+                        own.AcquireOwner(owner, _, _):
+                            acquired = acquired.append(own.owner_number(owner))
+                        own.DefineValue(defined):
+                            match defined.operation:
+                                own.CallDefinition(specialized.RuntimeFunction(builtins.StringConcat), arguments):
+                                    taken: Bool = match arguments:
+                                        [own.ConsumedArgument(_, owner), ..._]:
+                                            acquired
+                                                .contains(own.owner_number(owner))
+                                                .not()
+                                        _:
+                                            False
+
+                                    moved = moved.append(taken)
+                                _:
+                                    void
+                        _:
+                            void
+
+        expected: List[Bool] = [True, False, True]
+        moved == expected
+    )
+
+
+-- A program may implement a trait with a generic builtin: the operation's
+-- element is the implementation's parameter, which the selected body's
+-- arguments name, not the caller's.
+func test_a_generic_builtin_method_is_its_operation_under_its_own_arguments() -> Bool:
+    source: String =
+        |trait Sized:
+        |    pure func size(value: Self) -> Int
+        |implements Sized for List[T]:
+        |    pure func size(value: Self) -> Int:
+        |        builtin("list.length")
+        |SIZE: Int = [1, 2, 3].size()
+        |func main() -> Int:
+        |    SIZE + ["a"].size()
+        |
+
+    holds(
+        source,
+        pure func(result) -> Bool: result.values
+            .holds_value(3)
+            .and(result.code.emits_no_wrapper("main.size"))
+    )
+
+
+TESTS: TestSuite = {
+    description = "A trait method whose body is a builtin is its operation",
+    tests = [
+        (
+            "Int addition calls its operation and emits no wrapper",
+            test_int_addition_calls_its_operation_and_emits_no_wrapper
+        ),
+        (
+            "an unannotated comparison compiles and runs",
+            test_an_unannotated_comparison_compiles_and_runs
+        ),
+        (
+            "String addition moves its last-use left operand",
+            test_string_addition_moves_its_last_use_left_operand
+        ),
+        (
+            "a generic builtin method is its operation under its own arguments",
+            test_a_generic_builtin_method_is_its_operation_under_its_own_arguments
+        )
+    ]
+}

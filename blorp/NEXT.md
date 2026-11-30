@@ -127,7 +127,9 @@ done.
     at `-O2`, and evaluating the names adds about 8.6% to the component suites.
     [`EVALUATOR_SPEED_PLAN.md`](EVALUATOR_SPEED_PLAN.md), approved on
     2026-11-29: E1 makes a primitive trait-method call its operation, and E2
-    keeps the running block in the run loop's variables. E1 is next.
+    keeps the running block in the run loop's variables. E1 landed on
+    2026-11-30 (evaluator steps -23% to -31%, fixed-input instructions
+    -0.33%); E2 is next.
     Then delegating the five operations L3 left unhosted, once Keith decides
     whether constants may use the libm functions, whose results depend on the
     host. The sizes

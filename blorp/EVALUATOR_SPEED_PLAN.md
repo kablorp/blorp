@@ -129,6 +129,40 @@ of them in the Dict workload.
   C calls the operation directly, so the compiler's own C, and with it the
   `-O0` test compiler, gains only after a seed rotation carries E1.
 
+**E1, measured 2026-11-30,** rebased onto 35288b5a2 for landing, at +27
+production and +252 test lines. `check` publishes
+`ElaboratedBuiltin(operation, body)`, built at the one elaboration site from
+the accepted `BuiltinBody`. It keeps the body, which a use as a value and the
+natives still need, so the operation is stored twice; both copies come from
+that one site, and recovering the operation from the body's shape would be the
+worse heuristic. `specialize` asks one predicate, `builtin_method`, on both
+sides of a trait-method call, and the written-call match is now
+`concrete_operation`, shared by both.
+
+Two premises moved. A user may write a trait-method builtin that takes type
+arguments, such as `implements Sized for List[T]` with
+`builtin("list.length")`, so the operation is made concrete under the selected
+body's own substitution, as its wrapper instance was, not the caller's; a test
+covers it. And no result layout needs requesting: preparation already requests
+every expression type of the caller, and a test of an unannotated `if left ==
+right` with no written `Bool` passes.
+
+Steps, by the counter on 86af62257 and its candidate: `table.brp` 2,600,025 to
+1,800,025 (-30.8%), `sieve.brp` 5,908,295 to 4,320,991 (-26.9%), `dict.brp`
+3,913,077 to 3,031,565 (-22.5%). No primitive trait-method wrapper is called.
+Fixed-input self-compile against 35288b5a2, its parent at landing, 5 rounds:
+allocations -0.10%, peak heap -0.02%, instructions -0.33% (-0.49% against
+8a26f5b70, before main's later changes); the C differs, as every program's
+does. Own source: instructions -0.27%. A table built in a loop and summed in
+another now fits the limits up to 416,665 elements, from about 288,000, and
+the README says roughly 400,000.
+
+The value-use path, a builtin trait method passed as a callable, is covered by
+the e2e case `list/supplement/bounds`, whose `.map(to_string)` passes Int's
+builtin `to_string` and needs its wrapper. The new suite's value-use and
+comparison tests were cut as overlapping that case, the `Orderable` e2e case
+and the oracles.
+
 ### E2: the running block lives in the run loop's variables
 
 The innermost block's operations, its next position and its ending move into
@@ -379,8 +413,16 @@ exceeding one stops the landing for a growth audit.
 
 | Landing | Instructions | Allocations | Peak heap | Production lines | Test lines |
 | --- | --- | --- | --- | --- | --- |
-| E1 | +0% | +0.05% | +0.1% | +70 | +150 |
+| E1 | +0% | +0.05% | +0.1% | +70 | +260 (was +150) |
 | E2 | +0.1% | +0.05% | +0.1% | +70 | +100 |
+
+**E1's test ceiling was corrected on 2026-11-30** by the coordinator, under
+the standing delegation for routine budget corrections (`../AGENTS.md`), from
++150 to +260. The growth audit found work the sketch missed, not bloat: the
+new suite needs a harness that runs a source over the real library through
+every phase, the evaluator and `emit` (about 96 lines), and the tests the plan
+requires. The audit's trims were made first: two tests that overlapped
+existing coverage were cut, from +306 to +252.
 
 ## Decisions for Keith
 

@@ -303,9 +303,9 @@ while computing. Its value may hold named functions and lambdas that capture
 nothing, but not a closure. Computing one constant has the same limits on
 every machine: 7,500,000 operations, 1,000,000 List elements and String bytes
 in the value, and 10,000 nested calls. A table built element by element in a
-loop fits these limits up to roughly a quarter of a million elements; build a
-larger one in `main`. A callable constant can be called; constants obey
-privacy, cannot be shadowed and take no part in UFCS.
+loop, then summed in another, fits these limits up to roughly 400,000
+elements; build a larger one in `main`. A callable constant can be called;
+constants obey privacy, cannot be shadowed and take no part in UFCS.
 
 ### Numbers and operators
 

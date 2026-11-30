@@ -3602,7 +3602,7 @@ private pure func selected_body(
                     Err(missing_body(source, "unknown function declaration"))
                 Some(function):
                     match function.elaboration:
-                        model.ElaboratedBody(elaborated):
+                        model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
                             Ok({
                                 base_label = function.label,
                                 captures = [],
@@ -3895,6 +3895,47 @@ private pure func selected_method_body(
     traits
         .method_body(model.accepted_method(method.method_identity(), receiver))
         .or_internal_error(span, "accepted method has no implementation body")
+
+
+-- A selected trait-method body that check accepted as `builtin(...)`: a call
+-- of the method runs `operation`, whose types the body's own parameters name,
+-- so `substitution` is the one the body's instance would have.
+private record BuiltinMethod {
+    operation: RuntimeOperation[VariantId, model.TypeRef],
+    substitution: declarations.Substitution
+}
+
+
+-- What a call of the selected body runs in place of its instance, when its
+-- body is a builtin. A native keeps its instance: its call names the
+-- instances of its own callable parameters, a join's tasks or a parallel map's
+-- or filter's callback. So does a kernel operation, which names its cell and
+-- which specialization replaces.
+private pure func builtin_method(
+    functions: List[model.CheckedFunction],
+    selected: model.SelectedMethodBody
+) -> Option[BuiltinMethod]:
+    match selected.body:
+        model.DeclaredBody(id):
+            match (
+                functions
+                    .get(id.function_number())
+                    .map(pure func(function): function.elaboration)
+            ):
+                Some(model.ElaboratedBuiltin(ConcurrencyJoin(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(KernelCall(_, _), _)):
+                    None
+                Some(model.ElaboratedBuiltin(operation, _)):
+                    Some({
+                        operation = operation,
+                        substitution = {
+                            owner = model.FunctionDeclaration(id),
+                            values = selected.arguments
+                        }
+                    })
+                Some(model.ElaboratedBody(_)) | Some(model.BodyNotReached) | None:
+                    None
+        model.LambdaBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+            None
 
 
 private pure func prepare_body_instance(
@@ -4225,12 +4266,18 @@ private pure func prepare_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    selected.body.prepare_body_instance(
-                        selected.arguments,
-                        checked,
-                        prepared,
-                        call.span
-                    )
+                    match checked.functions.builtin_method(selected):
+                        -- The call's result is a type of this body, prepared with
+                        -- the others, and the operation needs no instance.
+                        Some(_):
+                            Ok(prepared)
+                        None:
+                            selected.body.prepare_body_instance(
+                                selected.arguments,
+                                checked,
+                                prepared,
+                                call.span
+                            )
         model.RuntimeFunction(builtins.ConcurrencyJoin(_)):
             var tasks: Result[PreparedInstances, Diagnostic] = Ok(prepared)
 
@@ -4699,6 +4746,8 @@ private record TranslationBindings {
 private record TranslationContext {
     substitution: declarations.Substitution,
     callables: TranslationBindings,
+    -- Check's rows, which say which selected trait-method bodies are builtins.
+    functions: List[model.CheckedFunction],
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
@@ -4857,9 +4906,21 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    context.keys
-                        .runtime_instance(selected.body, selected.arguments, call.span)
-                        .map(pure func(id): UserFunction(id))
+                    match context.functions.builtin_method(selected):
+                        Some(method_builtin):
+                            method_builtin.operation
+                                .concrete_operation(
+                                    method_builtin.substitution,
+                                    result_type,
+                                    context.unions,
+                                    context.records,
+                                    call.span
+                                )
+                                .map(pure func(concrete): RuntimeFunction(concrete))
+                        None:
+                            context.keys
+                                .runtime_instance(selected.body, selected.arguments, call.span)
+                                .map(pure func(id): UserFunction(id))
         model.RuntimeFunction(builtins.ConcurrencyJoin(_)):
             context.joined_tasks(call)
         model.RuntimeFunction(builtins.ConcurrencyParallelMap(types)):
@@ -4869,232 +4930,15 @@ private pure func translate_call(
         model.RuntimeFunction(builtins.ConcurrencyParallelFilter(element, boolean)):
             context.filtered_callback(call, element, boolean)
         model.RuntimeFunction(operation):
-            concrete_result: Result[RuntimeOperation[VariantInstanceId, TypeRef], Diagnostic] = match operation:
-                IntegerAdd(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerAdd(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerSubtract(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerSubtract(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerMultiply(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerMultiply(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerDivide(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerDivide(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerRemainder(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerRemainder(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerToString(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerToString(
-                        format
-                    )
-
-                    Ok(accepted)
-                IntegerConvert(source, target):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerConvert(
-                        source,
-                        target
-                    )
-
-                    Ok(accepted)
-                FloatAdd(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatAdd(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatSubtract(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatSubtract(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatMultiply(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatMultiply(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatDivide(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatDivide(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatRemainder(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatRemainder(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatToString(format):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatToString(
-                        format
-                    )
-
-                    Ok(accepted)
-                FloatCopySign:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatCopySign
-                    Ok(accepted)
-                FloatUnary(function):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatUnary(
-                        function
-                    )
-
-                    Ok(accepted)
-                FloatBinary(function):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatBinary(
-                        function
-                    )
-
-                    Ok(accepted)
-                FloatToInt:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.FloatToInt
-                    Ok(accepted)
-                IntToFloat:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntToFloat
-                    Ok(accepted)
-                IntegerBitwise(bitwise):
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.IntegerBitwise(
-                        bitwise
-                    )
-
-                    Ok(accepted)
-                ListRepeat(element):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete): Ok(builtins.ListRepeat(concrete))
-                        Err(error): Err(error)
-                ListLength(element):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete): Ok(builtins.ListLength(concrete))
-                        Err(error): Err(error)
-                ListAppend(element):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete): Ok(builtins.ListAppend(concrete))
-                        Err(error): Err(error)
-                ListSet(element):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete): Ok(builtins.ListSet(concrete))
-                        Err(error): Err(error)
-                ListConcat(element):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete): Ok(builtins.ListConcat(concrete))
-                        Err(error): Err(error)
-                StringLength:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringLength
-                    Ok(accepted)
-                StringConcat:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringConcat
-                    Ok(accepted)
-                StringAppendInt:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringAppendInt
-                    Ok(accepted)
-                StringPrint:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringPrint
-                    Ok(accepted)
-                StringPrintError:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringPrintError
-                    Ok(accepted)
-                StringParseInt(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringParseInt(translated))
-                        Err(error): Err(error)
-                StringParseFloat(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringParseFloat(translated))
-                        Err(error): Err(error)
-                StringByteAtUInt8(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringByteAtUInt8(translated))
-                        Err(error): Err(error)
-                SystemCall(system, result):
-                    match result.translate_result(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.SystemCall(system, translated))
-                        Err(error): Err(error)
-                StringFromCodepoint(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringFromCodepoint(translated))
-                        Err(error): Err(error)
-                StringSlice(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringSlice(translated))
-                        Err(error): Err(error)
-                StringByteLength:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringByteLength
-                    Ok(accepted)
-                StringByteSlice(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringByteSlice(translated))
-                        Err(error): Err(error)
-                StringCodepointLength:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringCodepointLength
-                    Ok(accepted)
-                StringCodepointSlice:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringCodepointSlice
-                    Ok(accepted)
-                StringCodepointAt(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringCodepointAt(translated))
-                        Err(error): Err(error)
-                StringToBytes:
-                    accepted: RuntimeOperation[VariantInstanceId, TypeRef] = builtins.StringToBytes
-                    Ok(accepted)
-                BytesToText(option):
-                    match option.translate_option(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.BytesToText(translated))
-                        Err(error): Err(error)
-                ListGet(element, option):
-                    match context.translated_type(element, call.span):
-                        Ok(concrete):
-                            match option.translate_option(result_type, context.unions, call.span):
-                                Ok(translated): Ok(builtins.ListGet(concrete, translated))
-                                Err(error): Err(error)
-                        Err(error):
-                            Err(error)
-                IntegerEquals(format, boolean):
-                    match boolean.translate_boolean(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.IntegerEquals(format, translated))
-                        Err(error): Err(error)
-                IntegerLessThan(format, boolean):
-                    match boolean.translate_boolean(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.IntegerLessThan(format, translated))
-                        Err(error): Err(error)
-                FloatEquals(format, boolean):
-                    match boolean.translate_boolean(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.FloatEquals(format, translated))
-                        Err(error): Err(error)
-                FloatLessThan(format, boolean):
-                    match boolean.translate_boolean(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.FloatLessThan(format, translated))
-                        Err(error): Err(error)
-                StringEquals(boolean):
-                    match boolean.translate_boolean(result_type, context.unions, call.span):
-                        Ok(translated): Ok(builtins.StringEquals(translated))
-                        Err(error): Err(error)
-                ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
-                    Err(internal_error(call.span, "a native's call names its callables"))
-                KernelCall(_, _):
-                    Err(internal_error(call.span, "a kernel operation names its cell"))
-
-            match concrete_result:
-                Ok(concrete): Ok(RuntimeFunction(concrete))
-                Err(error): Err(error)
+            operation
+                .concrete_operation(
+                    context.substitution,
+                    result_type,
+                    context.unions,
+                    context.records,
+                    call.span
+                )
+                .map(pure func(concrete): RuntimeFunction(concrete))
         model.ValueCall(_):
             Err(internal_error(call.span, "stored call reached direct call context.callables"))
         model.CallableParameter(parameter):
@@ -5211,6 +5055,164 @@ private pure func translate_call(
 
     target ?= target_result
     Ok({ target = target, span = call.span })
+
+
+-- A call's operation made concrete: its types under `substitution`, which
+-- names the parameters they are written in, and its designated results'
+-- variants from the call's concrete result.
+private pure func concrete_operation(
+    operation: RuntimeOperation[VariantId, model.TypeRef],
+    substitution: declarations.Substitution,
+    result_type: TypeRef,
+    unions: SealedUnions,
+    records: SealedRecords,
+    span: Span
+) -> Result[RuntimeOperation[VariantInstanceId, TypeRef], Diagnostic]:
+    match operation:
+        IntegerAdd(format):
+            Ok(builtins.IntegerAdd(format))
+        IntegerSubtract(format):
+            Ok(builtins.IntegerSubtract(format))
+        IntegerMultiply(format):
+            Ok(builtins.IntegerMultiply(format))
+        IntegerDivide(format):
+            Ok(builtins.IntegerDivide(format))
+        IntegerRemainder(format):
+            Ok(builtins.IntegerRemainder(format))
+        IntegerToString(format):
+            Ok(builtins.IntegerToString(format))
+        IntegerConvert(source, target):
+            Ok(builtins.IntegerConvert(source, target))
+        FloatAdd(format):
+            Ok(builtins.FloatAdd(format))
+        FloatSubtract(format):
+            Ok(builtins.FloatSubtract(format))
+        FloatMultiply(format):
+            Ok(builtins.FloatMultiply(format))
+        FloatDivide(format):
+            Ok(builtins.FloatDivide(format))
+        FloatRemainder(format):
+            Ok(builtins.FloatRemainder(format))
+        FloatToString(format):
+            Ok(builtins.FloatToString(format))
+        FloatCopySign:
+            Ok(builtins.FloatCopySign)
+        FloatUnary(function):
+            Ok(builtins.FloatUnary(function))
+        FloatBinary(function):
+            Ok(builtins.FloatBinary(function))
+        FloatToInt:
+            Ok(builtins.FloatToInt)
+        IntToFloat:
+            Ok(builtins.IntToFloat)
+        IntegerBitwise(bitwise):
+            Ok(builtins.IntegerBitwise(bitwise))
+        ListRepeat(element):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete): Ok(builtins.ListRepeat(concrete))
+                Err(error): Err(error)
+        ListLength(element):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete): Ok(builtins.ListLength(concrete))
+                Err(error): Err(error)
+        ListAppend(element):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete): Ok(builtins.ListAppend(concrete))
+                Err(error): Err(error)
+        ListSet(element):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete): Ok(builtins.ListSet(concrete))
+                Err(error): Err(error)
+        ListConcat(element):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete): Ok(builtins.ListConcat(concrete))
+                Err(error): Err(error)
+        StringLength:
+            Ok(builtins.StringLength)
+        StringConcat:
+            Ok(builtins.StringConcat)
+        StringAppendInt:
+            Ok(builtins.StringAppendInt)
+        StringPrint:
+            Ok(builtins.StringPrint)
+        StringPrintError:
+            Ok(builtins.StringPrintError)
+        StringParseInt(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringParseInt(translated))
+                Err(error): Err(error)
+        StringParseFloat(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringParseFloat(translated))
+                Err(error): Err(error)
+        StringByteAtUInt8(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringByteAtUInt8(translated))
+                Err(error): Err(error)
+        SystemCall(system, result):
+            match result.translate_result(result_type, unions, span):
+                Ok(translated): Ok(builtins.SystemCall(system, translated))
+                Err(error): Err(error)
+        StringFromCodepoint(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringFromCodepoint(translated))
+                Err(error): Err(error)
+        StringSlice(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringSlice(translated))
+                Err(error): Err(error)
+        StringByteLength:
+            Ok(builtins.StringByteLength)
+        StringByteSlice(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringByteSlice(translated))
+                Err(error): Err(error)
+        StringCodepointLength:
+            Ok(builtins.StringCodepointLength)
+        StringCodepointSlice:
+            Ok(builtins.StringCodepointSlice)
+        StringCodepointAt(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringCodepointAt(translated))
+                Err(error): Err(error)
+        StringToBytes:
+            Ok(builtins.StringToBytes)
+        BytesToText(option):
+            match option.translate_option(result_type, unions, span):
+                Ok(translated): Ok(builtins.BytesToText(translated))
+                Err(error): Err(error)
+        ListGet(element, option):
+            match concrete_type(element, substitution, unions, span, records):
+                Ok(concrete):
+                    match option.translate_option(result_type, unions, span):
+                        Ok(translated): Ok(builtins.ListGet(concrete, translated))
+                        Err(error): Err(error)
+                Err(error):
+                    Err(error)
+        IntegerEquals(format, boolean):
+            match boolean.translate_boolean(result_type, unions, span):
+                Ok(translated): Ok(builtins.IntegerEquals(format, translated))
+                Err(error): Err(error)
+        IntegerLessThan(format, boolean):
+            match boolean.translate_boolean(result_type, unions, span):
+                Ok(translated): Ok(builtins.IntegerLessThan(format, translated))
+                Err(error): Err(error)
+        FloatEquals(format, boolean):
+            match boolean.translate_boolean(result_type, unions, span):
+                Ok(translated): Ok(builtins.FloatEquals(format, translated))
+                Err(error): Err(error)
+        FloatLessThan(format, boolean):
+            match boolean.translate_boolean(result_type, unions, span):
+                Ok(translated): Ok(builtins.FloatLessThan(format, translated))
+                Err(error): Err(error)
+        StringEquals(boolean):
+            match boolean.translate_boolean(result_type, unions, span):
+                Ok(translated): Ok(builtins.StringEquals(translated))
+                Err(error): Err(error)
+        ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
+            Err(internal_error(span, "a native's call names its callables"))
+        KernelCall(_, _):
+            Err(internal_error(span, "a kernel operation names its cell"))
 
 
 -- A join call names the instances of its two tasks, as a call of a static
@@ -6891,7 +6893,8 @@ private pure func translate_function(
     function: SelectedBody,
     key: InstanceKey,
     prepared: SealedInstances,
-    traits: AcceptedTraits
+    traits: AcceptedTraits,
+    functions: List[model.CheckedFunction]
 ) -> Result[ConcreteFunction, Diagnostic]:
     span = function.return_type.span
     substitution ?= function.function_substitution(key.arguments, span)
@@ -6905,6 +6908,7 @@ private pure func translate_function(
     context: TranslationContext = {
         substitution = substitution,
         callables = runtime.translation,
+        functions = functions,
         keys = prepared.functions,
         unions = unions,
         records = records,
@@ -7442,8 +7446,16 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
     functions ?= prepared.functions.entries.translated_list(
         pure func(request: FunctionRequest) -> Result[ConcreteFunction, Diagnostic]:
             match checked.selected_body(request.key.body, request.source):
-                Err(error): Err(error)
-                Ok(function): translate_function(function, request.key, prepared, checked.traits)
+                Err(error):
+                    Err(error)
+                Ok(function):
+                    translate_function(
+                        function,
+                        request.key,
+                        prepared,
+                        checked.traits,
+                        checked.functions
+                    )
     )
 
     constants ?= prepared.constants.translated_list(
