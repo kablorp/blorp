@@ -74,7 +74,7 @@ import:
         ConcretePatternPlace,
         ConcretePatternRoute(MatchRoot, UnionField, RecordField, ListElement),
         ConcreteConstant,
-        ConcreteRecord(InlineFields, ValueFields, CountedFields),
+        ConcreteRecord(InlineFields, ValueFields, CountedFields, LockedValue),
         ConcreteUnion(PlainCases, OwningCases, BoxedCases),
         FieldInstanceId,
         FunctionInstanceId,
@@ -615,23 +615,31 @@ private pure func verify_runtime_signature(
         ValueResult(_):
             Ok(void)
         OptionalResult(payload, option):
-            option.some.verify_two_variant_union(
-                [payload.runtime_type_ref()],
-                option.none,
-                [],
-                unions,
-                span,
-                "runtime Option constructors do not cover one result union"
-            )
+            match payload.runtime_type_ref(span):
+                Err(failure):
+                    Err(failure)
+                Ok(payload_type):
+                    option.some.verify_two_variant_union(
+                        [payload_type],
+                        option.none,
+                        [],
+                        unions,
+                        span,
+                        "runtime Option constructors do not cover one result union"
+                    )
         ResultResult(success, error, constructors):
-            constructors.ok.verify_two_variant_union(
-                [success.runtime_type_ref()],
-                constructors.err,
-                [error.runtime_type_ref()],
-                unions,
-                span,
-                "runtime Result constructors do not cover one result union"
-            )
+            match (success.runtime_type_ref(span), error.runtime_type_ref(span)):
+                (Ok(success_type), Ok(error_type)):
+                    constructors.ok.verify_two_variant_union(
+                        [success_type],
+                        constructors.err,
+                        [error_type],
+                        unions,
+                        span,
+                        "runtime Result constructors do not cover one result union"
+                    )
+                (Err(failure), _) | (_, Err(failure)):
+                    Err(failure)
         BooleanResult(boolean):
             boolean.true_variant.verify_two_variant_union(
                 [],
@@ -929,8 +937,10 @@ private pure func valid_union_layout(
                         match records.get(id.record_number()):
                             Some(child):
                                 match child:
-                                    ValueFields(_) | CountedFields(_): owning = True
-                                    InlineFields(_): void
+                                    ValueFields(_) | CountedFields(_) | LockedValue(_):
+                                        owning = True
+                                    InlineFields(_):
+                                        void
 
                                 True
                             None:
@@ -1120,7 +1130,8 @@ private pure func verify_layout_graph(
                                                 )
 
                                                 pending_count = pending_count + 1
-                                            CountedFields(_):
+                                            -- A cell is a pointer edge, as a counted record is.
+                                            CountedFields(_) | LockedValue(_):
                                                 void
                             UnionType(id):
                                 match unions.get(id.union_number()):
@@ -1310,7 +1321,7 @@ private pure func verify_layout_graph(
                                                     match child_layout:
                                                         InlineFields(_):
                                                             void
-                                                        ValueFields(_) | CountedFields(_):
+                                                        ValueFields(_) | CountedFields(_) | LockedValue(_):
                                                             inline = False
                                                 None:
                                                     invalid = Some(
@@ -1329,7 +1340,7 @@ private pure func verify_layout_graph(
                                     -- By-value and counted storage permit any field; Spec owns
                                     -- the storage choice, and the layout walk above keeps
                                     -- by-value nesting finite. Only inline storage constrains fields.
-                                    ValueFields(_) | CountedFields(_): True
+                                    ValueFields(_) | CountedFields(_) | LockedValue(_): True
 
                                 if (
                                     invalid
@@ -1362,6 +1373,23 @@ private pure func record_layout(
         .or_verification_error(span, "unknown record layout")
 
     layout.valid_record_layout(span)
+
+
+-- The type a field read takes from `owner`'s field. A kernel cell's value is
+-- read only under its lock, by 4g's take, so no field read reaches it; a
+-- construction still fills it, through record_field_type. A pattern place
+-- needs no check of its own: only a field read publishes one.
+private pure func projected_field_type(
+    field: FieldInstanceId,
+    owner: RecordInstanceId,
+    layout: ConcreteRecord,
+    span: Span
+) -> Result[TypeRef, Diagnostic]:
+    match layout:
+        LockedValue(_):
+            Err(verification_error(span, "a kernel cell's value is read only under its lock"))
+        InlineFields(_) | ValueFields(_) | CountedFields(_):
+            field.record_field_type(owner, layout, span)
 
 
 private pure func record_field_type(
@@ -1565,7 +1593,8 @@ private pure func operation_value(
                                                     Err(error)
                                                 Ok(layout):
                                                     match layout:
-                                                        InlineFields(_) | ValueFields(_):
+                                                        -- A kernel cell holds a value, never an environment.
+                                                        InlineFields(_) | ValueFields(_) | LockedValue(_):
                                                             Err(
                                                                 verification_error(
                                                                     definition.span,
@@ -2234,7 +2263,7 @@ private pure func record_projection_value(
         owners
     )
 
-    expected ?= field.record_field_type(owner, layout, definition.span)
+    expected ?= field.projected_field_type(owner, layout, definition.span)
 
     match projection:
         NoProjection:
@@ -3564,6 +3593,9 @@ private pure func verify_record_place(
 
     owner ?= owner_result
     layout ?= owner.record_layout(records, span)
+    -- No place reaches a kernel cell's value: a RecordField place is published
+    -- only by record_projection_value, whose projected_field_type refuses one
+    -- before it publishes the place.
     expected ?= field.record_field_type(owner, layout, span)
 
     if expected == place.value_type:

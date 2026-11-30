@@ -1,0 +1,196 @@
+---
+The concurrency kernel is a module kind of its own, designated by its path,
+and only the concurrency module may import it. The loader reads it only
+through that import, so a program that does not make it loads nothing new.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/syntax/source:
+        KERNEL_MODULE,
+        ModuleKind(KernelModule),
+        ModuleSource,
+        SourceFile,
+        module_id,
+        module_source,
+        root_module_id
+    ../../../../src/common/syntax/syntax: Diagnostic, Span
+    ../../../support/loader_rows: absolute
+
+
+private ROOT: String = "build/kernel-module/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+private CONCURRENCY: String = "blorp/standard_library/concurrency.brp"
+-- A library module the test supplies, beside the kernel.
+private PROBE: String = "blorp/standard_library/kernel_probe.brp"
+
+
+-- A concurrency module that imports the kernel and offers one function.
+private CONCURRENCY_IMPORTING_KERNEL: String =
+    |import:
+    |    concurrency_kernel: Guarded
+    |
+    |
+    |pure func ready() -> Int:
+    |    0
+    |
+
+
+private CALLING_READY: String =
+    |import:
+    |    concurrency: ready
+    |
+    |func main() -> Int:
+    |    ready()
+    |
+
+
+private IMPORTING_KERNEL: String =
+    |import:
+    |    concurrency_kernel: Guarded
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+private IMPORTING_PROBE: String =
+    |import:
+    |    kernel_probe: probe
+    |
+    |func main() -> Int:
+    |    probe()
+    |
+
+
+private PROBE_IMPORTING_KERNEL: String =
+    |import:
+    |    concurrency_kernel: Guarded
+    |
+    |
+    |pure func probe() -> Int:
+    |    0
+    |
+
+
+private WITH_BLOCK: String =
+    |func main() -> Int:
+    |    concurrent:
+    |        a = 1
+    |    a
+    |
+
+
+-- The import row `concurrency_kernel: Guarded`, after `import:` and its indent.
+private IMPORT_ROW_START: Int = 12
+private IMPORT_ROW_END: Int = 39
+
+
+private func loaded_rows(sources: List[SourceFile]) -> List[ModuleSource]:
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), sources, None):
+        Ok(loaded): loaded.sources.modules
+        Err(_): []
+
+
+private func load_failure(sources: List[SourceFile]) -> Option[Diagnostic]:
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), sources, None):
+        Err(LoadingFailed(failure)): Some(failure.diagnostic)
+        _: None
+
+
+private func kernel_rows(rows: List[ModuleSource]) -> List[ModuleSource]:
+    kernel = absolute("${LIBRARY}/${KERNEL_MODULE}.brp")
+    rows.filter(pure func(row: ModuleSource) -> Bool: row.path == kernel)
+
+
+func test_the_concurrency_module_imports_the_kernel_by_its_role() -> Bool:
+    rows = loaded_rows([
+        { path = ROOT, contents = CALLING_READY },
+        { path = CONCURRENCY, contents = CONCURRENCY_IMPORTING_KERNEL }
+    ])
+
+    match rows.kernel_rows():
+        [only]: only.role == KernelModule
+        _: False
+
+
+func test_a_user_module_cannot_import_the_kernel() -> Bool:
+    expected: Span = {
+        source = root_module_id().module_source(),
+        start = IMPORT_ROW_START,
+        end = IMPORT_ROW_END
+    }
+
+    match load_failure([{ path = ROOT, contents = IMPORTING_KERNEL }]):
+        Some(error):
+            [
+                error.message == "concurrency_kernel is private to the concurrency library",
+                error.help == "use a concurrent: block, or import from concurrency instead",
+                error.span == expected
+            ].all(pure func(held: Bool) -> Bool: held)
+        None:
+            False
+
+
+-- The probe is the first module discovered, after the root and the three
+-- foundation inputs.
+func test_another_library_module_cannot_import_the_kernel() -> Bool:
+    match (
+        load_failure([
+            { path = ROOT, contents = IMPORTING_PROBE },
+            { path = PROBE, contents = PROBE_IMPORTING_KERNEL }
+        ]),
+        module_id(4)
+    ):
+        (Some(error), Some(probe)):
+            expected: Span = {
+                source = probe.module_source(),
+                start = IMPORT_ROW_START,
+                end = IMPORT_ROW_END
+            }
+
+            [
+                error.message == "concurrency_kernel is private to the concurrency library",
+                (
+                    error.help
+                    == "import from concurrency instead; only concurrency.brp may import the kernel"
+                ),
+                error.span == expected
+            ].all(pure func(held: Bool) -> Bool: held)
+        _:
+            False
+
+
+-- The library's concurrency module does not import the kernel yet, so a
+-- block loads the concurrency module and nothing more.
+func test_a_block_loads_no_kernel() -> Bool:
+    rows = loaded_rows([{ path = ROOT, contents = WITH_BLOCK }])
+
+    [
+        rows
+            .is_empty()
+            .not(),
+        rows
+            .kernel_rows()
+            .is_empty()
+    ].all(pure func(held: Bool) -> Bool: held)
+
+
+TESTS: TestSuite = {
+    description = "Loading the concurrency kernel",
+    tests = [
+        (
+            "the concurrency module imports the kernel by its role",
+            test_the_concurrency_module_imports_the_kernel_by_its_role
+        ),
+        ("a user module cannot import the kernel", test_a_user_module_cannot_import_the_kernel),
+        (
+            "another library module cannot import the kernel",
+            test_another_library_module_cannot_import_the_kernel
+        ),
+        ("a block loads no kernel", test_a_block_loads_no_kernel)
+    ]
+}

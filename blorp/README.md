@@ -1069,6 +1069,22 @@ or imports the module. `join` is the native `concurrency.join`, which only
 that module may declare ("concurrency.join is private to the concurrency
 library").
 
+The concurrency kernel, `concurrency_kernel.brp`, is the concurrency module's
+own: the state that several threads share lives there, behind locks, in its
+one builtin type, the locked cell `Guarded[T]`. Only the concurrency module may
+import it, so a program never names a cell or a kernel builtin:
+
+| A module that | Rejection |
+| --- | --- |
+| imports the kernel, from a user module | `concurrency_kernel is private to the concurrency library`, help `use a concurrent: block, or import from concurrency instead` |
+| imports the kernel, from another library module | the same, help `import from concurrency instead; only concurrency.brp may import the kernel` |
+| declares a `kernel.*` builtin outside the kernel | `kernel builtins are private to the concurrency kernel` |
+| declares `type Guarded[T] = builtin` outside the kernel | `type Guarded[T] = builtin belongs in the concurrency kernel` |
+
+A copy of a cell shares it, and dropping its last reference drops the value
+it holds, on whichever thread drops it. Nothing in the library uses the kernel
+yet: the concurrency runtime will.
+
 `parallel_map`, imported from `concurrency`, applies a pure function to each
 element of a List, possibly at once on the same pool, and returns the results
 in the order of the input:

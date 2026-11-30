@@ -59,7 +59,8 @@ import:
             FloatRemainder,
             FloatToString,
             ConcurrencyJoin,
-            ConcurrencyParallelMap
+            ConcurrencyParallelMap,
+            KernelCall
         ),
         SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
         system_signature
@@ -123,7 +124,9 @@ import:
         ResultOwnership(UnmanagedResult, BorrowedResult, OwnedResult),
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         StoredPayload(UnmanagedPayload, OwnedPayload),
+        OwnedRecordField,
         parameter_type
+    ../runtime/fiber: KERNEL_LOCK_RUNTIME
     ../runtime/float:
         FLOAT_PARSE_RUNTIME,
         FLOAT_RUNTIME,
@@ -171,13 +174,13 @@ import:
         shared_fragment_runtime,
         system_runtime,
         system_symbol
-    ../runtime/thread: THREAD_RUNTIME
+    ../runtime/thread: THREAD_RUNTIME, THREAD_PAUSE_RUNTIME
     ../specialize/specialize as specialized:
         CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements),
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
-        ConcreteRecord(InlineFields, ValueFields, CountedFields),
+        ConcreteRecord(InlineFields, ValueFields, CountedFields, LockedValue),
         ConcretePatternPlace,
         ConcreteUnion(PlainCases, OwningCases, BoxedCases),
         FieldInstanceId,
@@ -220,7 +223,8 @@ import:
             MissingJoinedTask,
             InvalidMapCallback,
             ConstantValueMismatch,
-            NonCallableEntry
+            NonCallableEntry,
+            MisusedKernelCell
         ),
         render
     ./float_literal: c_float_literal
@@ -384,8 +388,9 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some(SetUpdate.list_update_name(element.list_element_key()))
                 ListConcat(element):
                     Some(ConcatUpdate.list_update_name(element.list_element_key()))
-                -- append_operation writes a conversion as a C cast.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_) | FloatLessThan(_) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_):
+                -- append_operation writes a conversion as a C cast, and refuses a
+                -- kernel operation, which specialization replaces.
+                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_) | FloatLessThan(_) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | KernelCall(_, _):
                     None
 
 
@@ -581,6 +586,10 @@ private pure func append_record(
     match layout:
         CountedFields(_):
             result = "${result}_Atomic uint64_t references;"
+        -- The count stays at offset 0, where deep release links a dead cell;
+        -- the lock's state word, its last member, then sits beside the value.
+        LockedValue(_):
+            result = "${result}_Atomic uint64_t references;struct blorp_kernel_lock lock;"
         InlineFields(fields):
             if fields.all(pure func(field) -> Bool: field == VoidType):
                 result = "${result}uint8_t blorp_rf_${index}_unit;"
@@ -1173,54 +1182,11 @@ private pure func append_record_ownership(
         ValueFields(fields):
             prefix.append_value_record_ownership(fields, index, unions)
         CountedFields(fields):
-            release = record_release_name(index)
-
-            body: String = if joins:
-                "void ${release}(blorp_r_${index} value,unsigned depth){"
-            else:
-                "void ${release}(blorp_r_${index} value){"
-
-            action: OwnershipAction = if joins:
-                DestroyNested
-            else:
-                DestroyValue
-
-            var result = "${prefix}(void)blorp_record_count_add(&value->references);}${body}"
-            var position = 0
-            var invalid: Option[Diagnostic] = None
-
-            for field in fields:
-                match (result.append_storage_operation(
-                    field,
-                    action,
-                    "value->blorp_rf_${index}_${position}",
-                    unions,
-                    compiler_span()
-                )):
-                    Ok(updated):
-                        result = updated
-                    Err(error):
-                        invalid = Some(error)
-                        break
-
-                position = position + 1
-
-            match invalid:
-                Some(error):
+            match prefix.append_counted_release(fields, index, unions, joins, ""):
+                Err(error):
                     Err(error)
-                None:
-                    decrement = "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
-                    drop = "void blorp_record_drop_${index}(blorp_r_${index} value)"
-                    nested = "void blorp_record_drop_at_${index}(blorp_r_${index} value,unsigned depth){"
-
-                    released = if joins:
-                        "${nested}${decrement}${depth_checked_release(release)}".concat(
-                            top_level_drop(drop, "blorp_record_drop_at_${index}")
-                        )
-                    else:
-                        "${drop}{${decrement}${release}(value);}${nested}(void)depth;blorp_record_drop_${index}(value);}"
-
-                    result = "${result}blorp_memory_release(value);}${released}"
+                Ok(released):
+                    made = released
                         .concat(
                             "blorp_r_${index} blorp_record_make_${index}(struct blorp_r_${index} fields){"
                         )
@@ -1229,7 +1195,8 @@ private pure func append_record_ownership(
                         )
                         .concat("atomic_init(&value->references,UINT64_C(1));")
 
-                    position = 0
+                    var result = made
+                    var position = 0
 
                     for value_type in fields:
                         match value_type:
@@ -1244,6 +1211,144 @@ private pure func append_record_ownership(
                         position = position + 1
 
                     Ok("${result}return value;}")
+        -- A kernel cell: a counted record whose release first retires its
+        -- lock, and whose make takes the value and starts the lock unlocked.
+        LockedValue(value):
+            match prefix.append_counted_release(
+                [value],
+                index,
+                unions,
+                joins,
+                "blorp_kernel_cell_retire(&value->lock);"
+            ):
+                Err(error):
+                    Err(error)
+                Ok(released):
+                    match value:
+                        -- C has no Void parameter, and no Void slot is stored.
+                        VoidType:
+                            Ok("${released}${cell_make(index, "void", "")}")
+                        _:
+                            ""
+                                .append_type_name(value, unions, compiler_span())
+                                .map(
+                                    pure func(held) -> String: released.concat(
+                                        cell_make(
+                                            index,
+                                            "${held} value",
+                                            "cell->blorp_rf_${index}_0=value;"
+                                        )
+                                    )
+                                )
+
+
+-- A kernel cell's make, which takes its value's ownership: it starts the lock
+-- unlocked and stores the value. `parameters` is the C parameter list.
+private pure func cell_make(index: Int, parameters: String, store: String) -> String:
+    "blorp_r_${index} blorp_record_make_${index}(${parameters}){blorp_r_${index} cell=blorp_memory_allocate(sizeof *cell);if(!cell)abort();".concat(
+        "atomic_init(&cell->references,UINT64_C(1));blorp_kernel_lock_init(&cell->lock);${store}return cell;}"
+    )
+
+
+-- The dup, the release body and the drops of a counted cell whose fields are
+-- `fields`. `retire` opens the release body: a kernel cell retires its lock
+-- there, before its value is dropped.
+private pure func append_counted_release(
+    prefix: String,
+    fields: List[TypeRef],
+    index: Int,
+    unions: List[ConcreteUnion],
+    joins: Bool,
+    retire: String
+) -> Result[String, Diagnostic]:
+    release = record_release_name(index)
+
+    body: String = if joins:
+        "void ${release}(blorp_r_${index} value,unsigned depth){${retire}"
+    else:
+        "void ${release}(blorp_r_${index} value){${retire}"
+
+    action: OwnershipAction = if joins:
+        DestroyNested
+    else:
+        DestroyValue
+
+    var result = "${prefix}(void)blorp_record_count_add(&value->references);}${body}"
+    var position = 0
+    var invalid: Option[Diagnostic] = None
+
+    for field in fields:
+        match (result.append_storage_operation(
+            field,
+            action,
+            "value->blorp_rf_${index}_${position}",
+            unions,
+            compiler_span()
+        )):
+            Ok(updated):
+                result = updated
+            Err(error):
+                invalid = Some(error)
+                break
+
+        position = position + 1
+
+    match invalid:
+        Some(error):
+            Err(error)
+        None:
+            decrement = "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
+            drop = "void blorp_record_drop_${index}(blorp_r_${index} value)"
+            nested = "void blorp_record_drop_at_${index}(blorp_r_${index} value,unsigned depth){"
+
+            released = if joins:
+                "${nested}${decrement}${depth_checked_release(release)}".concat(
+                    top_level_drop(drop, "blorp_record_drop_at_${index}")
+                )
+            else:
+                "${drop}{${decrement}${release}(value);}${nested}(void)depth;blorp_record_drop_${index}(value);}"
+
+            Ok("${result}blorp_memory_release(value);}${released}")
+
+
+-- A record's fields as a C compound literal, closing the call or cast that
+-- `output` opened. An all-Void record writes its unit byte's 0.
+private pure func append_record_literal(
+    output: String,
+    owner: RecordInstanceId,
+    layout_fields: List[TypeRef],
+    fields: List[OwnedRecordField]
+) -> String:
+    var result = "${output}struct blorp_r_${owner.record_number()}){"
+    var position = 0
+
+    for field in fields:
+        match layout_fields.get(field.field.field_number()):
+            Some(VoidType): continue
+            _: void
+
+        if position > 0:
+            result = "${result},"
+
+        result = result
+            .concat(".")
+            .append_field_name(field.field)
+            .concat("=")
+            .append_local_name(field.value.stored_payload_value())
+
+        position = position + 1
+
+    if position == 0:
+        result = "${result}0"
+
+    "${result}})"
+
+
+-- The value a stored payload writes, whether or not it carries an owner.
+private pure func stored_payload_value(payload: StoredPayload) -> ValueId:
+    match payload:
+        UnmanagedPayload(value): value
+        OwnedPayload(value, _): value
 
 
 private pure func append_operation(
@@ -1257,41 +1362,32 @@ private pure func append_operation(
 ) -> Result[String, Diagnostic]:
     match operation:
         ConstructRecordDefinition(owner, fields):
-            match records.get(owner.record_number()):
-                Some(layout):
+            number = owner.record_number()
 
-                    var result = match layout:
-                        InlineFields(_) | ValueFields(_): "${output}(("
-                        CountedFields(_): "${output}blorp_record_make_${owner.record_number()}(("
-
-                    result = "${result}struct blorp_r_${owner.record_number()}){"
-                    var position = 0
-                    layout_fields = layout.record_fields()
-
-                    for field in fields:
-                        match layout_fields.get(field.field.field_number()):
-                            Some(VoidType): continue
-                            _: void
-
-                        if position > 0:
-                            result = "${result},"
-
-                        stored = match field.value:
-                            UnmanagedPayload(value): value
-                            OwnedPayload(value, _): value
-
-                        result = result
-                            .concat(".")
-                            .append_field_name(field.field)
-                            .concat("=")
-                            .append_local_name(stored)
-
-                        position = position + 1
-
-                    if position == 0:
-                        result = "${result}0"
-
-                    Ok("${result}})")
+            match records.get(number):
+                Some(InlineFields(layout_fields) | ValueFields(layout_fields)):
+                    Ok("${output}((".append_record_literal(owner, layout_fields, fields))
+                Some(CountedFields(layout_fields)):
+                    Ok(
+                        "${output}blorp_record_make_${number}((".append_record_literal(
+                            owner,
+                            layout_fields,
+                            fields
+                        )
+                    )
+                -- A cell's make takes its one value, or nothing for Void.
+                Some(LockedValue(VoidType)):
+                    Ok("${output}blorp_record_make_${number}()")
+                Some(LockedValue(_)):
+                    match fields:
+                        [field]:
+                            Ok(
+                                "${output}blorp_record_make_${number}("
+                                    .append_local_name(field.value.stored_payload_value())
+                                    .concat(")")
+                            )
+                        _:
+                            Err(render(span, MisusedKernelCell(owner)))
                 None:
                     Err(render(span, MissingRecordLayout(owner)))
         ReadRecordFieldDefinition(field, argument):
@@ -1311,16 +1407,24 @@ private pure func append_operation(
                                 ConsumedArgument(value, _): value
                                 BorrowedArgument(borrow): borrow.value
 
-                            selector = match layout:
-                                InlineFields(_) | ValueFields(_): "."
-                                CountedFields(_): "->"
-
-                            Ok(
-                                output
-                                    .append_local_name(value)
-                                    .concat(selector)
-                                    .append_field_name(field)
-                            )
+                            match layout:
+                                InlineFields(_) | ValueFields(_):
+                                    Ok(
+                                        output
+                                            .append_local_name(value)
+                                            .concat(".")
+                                            .append_field_name(field)
+                                    )
+                                CountedFields(_):
+                                    Ok(
+                                        output
+                                            .append_local_name(value)
+                                            .concat("->")
+                                            .append_field_name(field)
+                                    )
+                                -- Only 4g's take reads a cell's value, under its lock.
+                                LockedValue(_):
+                                    Err(render(span, MisusedKernelCell(field.field_owner())))
                 None:
                     Err(render(span, MissingRecordLayout(field.field_owner())))
         ParameterDefinition(index):
@@ -2010,9 +2114,11 @@ private pure func append_task_join(
 
     pair = "(struct blorp_r_${owner.record_number()}){${values}}"
 
-    made = match layout:
-        CountedFields(_): "blorp_record_make_${owner.record_number()}(${pair})"
-        InlineFields(_) | ValueFields(_): "(${pair})"
+    made: String ?= match layout:
+        CountedFields(_): Ok("blorp_record_make_${owner.record_number()}(${pair})")
+        InlineFields(_) | ValueFields(_): Ok("(${pair})")
+        -- A join's pair is a tuple, never a cell.
+        LockedValue(_): Err(render(span, MisusedKernelCell(owner)))
 
     declared ?= output
         .concat("struct ${job} ${scratch}={${filled}};")
@@ -2956,11 +3062,11 @@ private pure func c_pattern_record_field(
         VoidType:
             Ok("0")
         _:
-            selector = match layout:
-                InlineFields(_) | ValueFields(_): "."
-                CountedFields(_): "->"
-
-            Ok("(${base})${selector}".append_field_name(field))
+            match layout:
+                InlineFields(_) | ValueFields(_): Ok("(${base}).".append_field_name(field))
+                CountedFields(_): Ok("(${base})->".append_field_name(field))
+                -- No pattern projects a cell's value.
+                LockedValue(_): Err(render(span, MisusedKernelCell(field.field_owner())))
 
 
 private pure func c_variant_test(
@@ -3868,8 +3974,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             IntegerToString(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatAdd | FloatSubtract | FloatMultiply | FloatDivide | FloatRemainder | StringLength | StringByteLength | StringCodepointLength | StringByteAtUInt8(_) | StringCodepointAt(_) | StringFromCodepoint(_):
                 void
             -- Specialization turns join into a JoinTasks call, and a parallel
-            -- map into a MapElements one: see pool_jobs.
-            FloatEquals(_) | FloatLessThan(_) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_):
+            -- map into a MapElements one: see pool_jobs. It turns kernel.guard
+            -- into its cell's construction, whose layout selects the lock.
+            FloatEquals(_) | FloatLessThan(_) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | KernelCall(_, _):
                 void
             -- Each takes or returns a Float, which selects FLOAT_RUNTIME: math.h,
             -- the sign copy and the two conversions.
@@ -4497,6 +4604,7 @@ private pure func record_joins_release(
 ) -> Result[Bool, Diagnostic]:
     match layout:
         CountedFields(fields): fields.any_may_release_owner(unions, records)
+        LockedValue(value): [value].any_may_release_owner(unions, records)
         InlineFields(_) | ValueFields(_): Ok(False)
 
 
@@ -4621,7 +4729,7 @@ private pure func aggregate_runtime_contents(
 
         pointer_marker: String = match layout:
             InlineFields(_) | ValueFields(_): " "
-            CountedFields(_): "* "
+            CountedFields(_) | LockedValue(_): "* "
 
         fragments = fragments.append("${typedef_prefix}${pointer_marker}blorp_r_${index};\n")
         index = index + 1
@@ -4996,6 +5104,9 @@ private pure func static_record(
                 designated.join(",")
 
             Ok(InlinePart("{${text}}"))
+        -- Constants are checked as pure bodies, and kernel.guard is impure.
+        LockedValue(_):
+            Err(render(compiler_span(), MisusedKernelCell(id)))
 
 
 -- A payload-free union is an enum, and its value its tag's name.
@@ -5168,14 +5279,24 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
             )
         )
 
-    -- Every system operation's fragment, the thread pool, and print and
-    -- print_error, which lock their stream with flockfile, need POSIX.1-2008,
-    -- with the XSI and Darwin extensions, requested before any header. These
-    -- fragments start the file, so the prelude precedes its first #include.
+    -- A kernel cell's layout holds the kernel lock, so its fragment comes before
+    -- the aggregates.
+    kernel_cells = checked.records.any(pure func(layout) -> Bool:
+        match layout:
+            LockedValue(_): True
+            InlineFields(_) | ValueFields(_) | CountedFields(_): False
+    )
+
+    -- Every system operation's fragment, the thread pool, the kernel lock's
+    -- sched_yield, and print and print_error, which lock their stream with
+    -- flockfile, need POSIX.1-2008, with the XSI and Darwin extensions,
+    -- requested before any header. These fragments start the file, so the
+    -- prelude precedes its first #include.
     needs_posix = system
         .is_empty()
         .not()
         .or(requirements.thread_pool)
+        .or(kernel_cells)
         .or(requirements.string_output)
         .or(requirements.string_error_output)
 
@@ -5194,7 +5315,7 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
         False:
             match checked.records.any(pure func(layout):
                 match layout:
-                    CountedFields(_): True
+                    CountedFields(_) | LockedValue(_): True
                     InlineFields(_) | ValueFields(_): False
             ):
                 True: True
@@ -5203,10 +5324,18 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
     if needs_allocation_headers:
         fragments = fragments.append("#include <stdlib.h>\n#include <stdatomic.h>\n")
 
+    -- THREAD_RUNTIME holds the pause the kernel lock spins with. A program
+    -- without the pool takes the pause alone: the stack helper would be an
+    -- unused static function, which -Werror refuses.
     if requirements.thread_pool:
         fragments = fragments
             .append(THREAD_RUNTIME)
             .append(JOIN_RUNTIME)
+    else if kernel_cells:
+        fragments = fragments.append(THREAD_PAUSE_RUNTIME)
+
+    if kernel_cells:
+        fragments = fragments.append(KERNEL_LOCK_RUNTIME)
 
     if requirements.range_splitter:
         fragments = fragments.append(JOIN_RANGE_RUNTIME)

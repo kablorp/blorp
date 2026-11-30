@@ -13,6 +13,7 @@ import:
     test: TestSuite
     ../driver/harness:
         CompileCeiling,
+        CompileInput(SingleSource),
         NativeRun,
         Program,
         Rejection,
@@ -33,6 +34,12 @@ private pure func at_thread_counts(
     stdout: String,
     allocations: Int
 ) -> Program:
+    fixture_program(name, fixture, ceiling, thread_count_runs(stdout, allocations))
+
+
+-- A run at each thread count that prints `stdout` after `allocations`
+-- balanced allocations.
+private pure func thread_count_runs(stdout: String, allocations: Int) -> List[NativeRun]:
     counts: List[(String, Option[String])] = [
         ("threads-unset", None),
         ("threads-1", Some("1")),
@@ -48,7 +55,29 @@ private pure func at_thread_counts(
             }
         )
 
-    fixture_program(name, fixture, ceiling, runs)
+    runs
+
+
+-- A reduced library whose concurrency module hands a program kernel cells,
+-- since the library's own kernel lets nothing outside it build one yet.
+private KERNEL_LIBRARY: String = "blorp/test/test_compile/kernel_inputs/library"
+
+
+-- A program of the kernel inputs, against the reduced library, at each
+-- thread count. It prints nothing and exits 0.
+private pure func kernel_program(
+    name: String,
+    input: String,
+    ceiling: CompileCeiling,
+    allocations: Int
+) -> Program:
+    {
+        name = name,
+        input = SingleSource("blorp/test/test_compile/kernel_inputs/${input}.brp"),
+        library_root = KERNEL_LIBRARY,
+        ceiling = ceiling,
+        runs = thread_count_runs("", allocations)
+    }
 
 
 -- `program` also run with a BLORP_THREADS that is not a thread count, which
@@ -271,6 +300,35 @@ func suite(
             (
                 "an impure task is rejected",
                 func(): reported(verify_rejection(compiler, work_directory, impure_task))
+            ),
+            -- Construction, copies, and dups and drops of one count on several
+            -- threads at once. A join lends each task its environment, so main
+            -- drops the cell last: the runtime suite drops one on another thread.
+            (
+                "two tasks each copy one kernel cell on the pool, and main drops it last",
+                func(): run_program(
+                    kernel_program(
+                        "concurrency_kernel_shared_tasks",
+                        "shared_tasks",
+                        { allocations = 9844, instructions = 76894295 },
+                        4
+                    )
+                )
+            ),
+            -- The one case with a cell and no pool: the pause without the rest of
+            -- THREAD_RUNTIME, built under -Werror, a cell of Void, whose make
+            -- takes nothing, and a chain of cells deeper than the release depth
+            -- limit, which deep release parks by its count word.
+            (
+                "kernel cells build without the pool, and a deep chain of them is released",
+                func(): run_program(
+                    kernel_program(
+                        "concurrency_kernel_cells",
+                        "cells",
+                        { allocations = 9689, instructions = 70473790 },
+                        1005
+                    )
+                )
             )
         ]
     }

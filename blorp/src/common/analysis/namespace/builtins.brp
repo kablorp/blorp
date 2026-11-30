@@ -1,12 +1,21 @@
 import:
     int: INT_MAX, INT_MIN
     ../../syntax/names: FoundationWords, NameId, NameTable
+    ../../syntax/source: KERNEL_MODULE, ModuleKind(KernelModule), module_number
     ../../syntax/syntax:
         Diagnostic,
         DiagnosticKind(ProgramProblem),
+        internal_error,
         IntegerFormat(Int64Format, UInt8Format),
         UnionKind(FixedUnion),
-        ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
+        ParsedBuiltinType(
+            IntegerBuiltin,
+            FloatBuiltin,
+            StringBuiltin,
+            VoidBuiltin,
+            ListBuiltin,
+            GuardedBuiltin
+        ),
         BitwiseOperation,
         FloatBinaryFunction,
         FloatUnaryFunction,
@@ -60,8 +69,10 @@ import:
             IntegerEqualsBuiltin,
             IntegerLessThanBuiltin,
             ConcurrencyJoinBuiltin,
-            ConcurrencyParallelMapBuiltin
+            ConcurrencyParallelMapBuiltin,
+            KernelBuiltin
         ),
+        KernelOperation(CellGuard),
         SystemOperation(
             CurrentDirectory,
             ProcessCapture,
@@ -252,6 +263,10 @@ union RuntimeOperation[Variant, Element]:
     -- returns the results in order. Specialization replaces it with a call
     -- that names the callback, as it does join.
     ConcurrencyParallelMap(MapTypes[Element])
+    -- An operation on a kernel cell holding an Element. Specialization
+    -- replaces each with the cell's construction or a call that names the
+    -- cell's instance, so no later phase sees this operation.
+    KernelCall(KernelOperation, Element)
 
 
 -- A join's two result types, in one record: a copy of the operation then
@@ -288,6 +303,8 @@ union RuntimeType[Element]:
     -- A pure callable a native calls: a join's task takes nothing, and a
     -- parallel map's callback one element.
     PureCallableRuntimeType(CallableTypes[Element])
+    -- A kernel cell holding an Element, `Guarded[T]`.
+    GuardedRuntimeType(Element)
 
 
 -- A pure callable's parameter and result types, in one record so that a copy
@@ -602,6 +619,14 @@ pure func runtime_contract[Variant, Element](
                 ],
                 return_type = ValueResult(ListRuntimeType(types.result))
             }
+        -- Impure: each call makes a cell that later puts change, so two calls
+        -- are not interchangeable.
+        KernelCall(CellGuard, value):
+            {
+                purity = Impure,
+                parameters = [ElementRuntimeType(value)],
+                return_type = ValueResult(GuardedRuntimeType(value))
+            }
 
 
 -- A system call's parameter, always borrowed.
@@ -841,6 +866,8 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             "declare join[A, B] as a pure function with pure () -> A and pure () -> B parameters returning (A, B)"
         ConcurrencyParallelMapBuiltin:
             "declare parallel_map[A, B] as a pure function with List[A] and pure (A) -> B parameters returning List[B]"
+        KernelBuiltin(CellGuard):
+            "declare guard[T] as an impure function with one T parameter returning Guarded[T]"
 
 
 private pure func parameter_spelling(parameter: SystemParameter) -> String:
@@ -884,13 +911,22 @@ private pure func system_declaration_help(operation: SystemOperation) -> String:
     "declare an impure nongeneric function with ${parameters} returning Result[${signature.success.payload_spelling()}, ${signature.error.payload_spelling()}]"
 
 
-fixed union BuiltinTypeRole:
+-- The builtin types the foundation module must declare, each exactly once.
+fixed union FoundationTypeRole:
     IntRole
     UInt8Role
     FloatRole
     StringRole
     VoidRole
     ListRole
+
+
+-- Each builtin type, by the module that declares it. Only the foundation's
+-- are required, so a missing Guarded is not representable.
+fixed union BuiltinTypeRole:
+    FoundationType(FoundationTypeRole)
+    -- The concurrency kernel's cell, declared only in the kernel module.
+    GuardedRole
 
 
 fixed union DesignatedUnionRole:
@@ -901,12 +937,16 @@ fixed union DesignatedUnionRole:
 
 fixed union BuiltinTypeErrorKind:
     DuplicateBuiltinType(BuiltinTypeRole)
-    MissingBuiltinType(BuiltinTypeRole)
+    MissingBuiltinType(FoundationTypeRole)
     MissingDesignatedUnion(DesignatedUnionRole)
     MalformedDesignatedUnion(DesignatedUnionRole)
     BuiltinOutsideFoundation
+    GuardedOutsideKernel
     FoundationImports
     FoundationFunctions
+    -- A declaration whose module has no row: the assembly appends a module's
+    -- builtin declarations with its row, so this is a compiler fault.
+    UnknownDeclaringModule
 
 
 record BuiltinTypeError {
@@ -926,15 +966,17 @@ pure func builtin_type_name(declaration: ParsedBuiltinType) -> WrittenName:
         StringBuiltin(name): name
         VoidBuiltin(name): name
         ListBuiltin(name, _): name
+        GuardedBuiltin(name, _): name
 
 
 private pure func builtin_type_role(declaration: ParsedBuiltinType) -> BuiltinTypeRole:
     match declaration:
-        IntegerBuiltin(_, format): format.integer_role()
-        FloatBuiltin(_): FloatRole
-        StringBuiltin(_): StringRole
-        VoidBuiltin(_): VoidRole
-        ListBuiltin(_, _): ListRole
+        IntegerBuiltin(_, format): FoundationType(format.integer_role())
+        FloatBuiltin(_): FoundationType(FloatRole)
+        StringBuiltin(_): FoundationType(StringRole)
+        VoidBuiltin(_): FoundationType(VoidRole)
+        ListBuiltin(_, _): FoundationType(ListRole)
+        GuardedBuiltin(_, _): GuardedRole
 
 
 private pure func reject_at(
@@ -998,7 +1040,9 @@ private pure func check_foundation_shape(parsed: ParsedContents) -> Result[Void,
     reject_at(import_span, FoundationImports)
 
 
--- Each builtin declaration must be in the foundation module and the first of its role.
+-- Each builtin declaration must be the first of its role, in the module its
+-- role names: the foundation's types in the foundation module, and Guarded in
+-- the concurrency kernel.
 private pure func accept_builtins(
     parsed: ParsedContents,
     accepted: List[ParsedBuiltinDeclaration]
@@ -1014,24 +1058,44 @@ private pure func accept_builtins(
             for earlier in accepted:
                 repeated = repeated.or(earlier.declaration.builtin_type_role() == role)
 
-            if row.module != parsed.foundation.types:
-                Err(builtin_type_error(span, BuiltinOutsideFoundation))
-            else if repeated:
-                Err(builtin_type_error(span, DuplicateBuiltinType(role)))
-            else:
-                parsed.accept_builtins(accepted.append(row))
+            declaring: Option[ModuleKind] = parsed.modules
+                .get(row.module.module_number())
+                .map(pure func(module) -> ModuleKind: module.role)
+
+            misplaced: Option[BuiltinTypeErrorKind] = match (role, declaring):
+                (_, None):
+                    Some(UnknownDeclaringModule)
+                (FoundationType(_), Some(_)):
+                    if row.module == parsed.foundation.types:
+                        None
+                    else:
+                        Some(BuiltinOutsideFoundation)
+                (GuardedRole, Some(kind)):
+                    if kind == KernelModule:
+                        None
+                    else:
+                        Some(GuardedOutsideKernel)
+
+            match misplaced:
+                Some(kind):
+                    Err(builtin_type_error(span, kind))
+                None:
+                    if repeated:
+                        Err(builtin_type_error(span, DuplicateBuiltinType(role)))
+                    else:
+                        parsed.accept_builtins(accepted.append(row))
 
 
 -- Accepted declarations name each role at most once; a missing one ends the foundation module.
 private pure func builtin_head(
     accepted: List[ParsedBuiltinDeclaration],
-    role: BuiltinTypeRole,
+    role: FoundationTypeRole,
     end: Span
 ) -> Result[NameId, BuiltinTypeError]:
     var head: Option[NameId] = None
 
     for row in accepted:
-        if row.declaration.builtin_type_role() == role:
+        if row.declaration.builtin_type_role() == FoundationType(role):
             head = Some(row.declaration.builtin_type_name().id)
 
     match head:
@@ -1210,7 +1274,7 @@ pure func check_builtin_types(
     Ok({ designated = designated })
 
 
-private pure func integer_role(format: IntegerFormat) -> BuiltinTypeRole:
+private pure func integer_role(format: IntegerFormat) -> FoundationTypeRole:
     match format:
         Int64Format: IntRole
         UInt8Format: UInt8Role
@@ -1219,10 +1283,10 @@ private pure func integer_role(format: IntegerFormat) -> BuiltinTypeRole:
 pure func integer_spelling(format: IntegerFormat) -> String:
     format
         .integer_role()
-        .builtin_type_spelling()
+        .foundation_type_spelling()
 
 
-private pure func builtin_type_spelling(role: BuiltinTypeRole) -> String:
+private pure func foundation_type_spelling(role: FoundationTypeRole) -> String:
     match role:
         IntRole: "Int"
         UInt8Role: "UInt8"
@@ -1234,8 +1298,9 @@ private pure func builtin_type_spelling(role: BuiltinTypeRole) -> String:
 
 private pure func builtin_type_declaration(role: BuiltinTypeRole) -> String:
     match role:
-        ListRole: "type List[T] = builtin"
-        _: "type ${role.builtin_type_spelling()} = builtin"
+        FoundationType(ListRole): "type List[T] = builtin"
+        FoundationType(foundation): "type ${foundation.foundation_type_spelling()} = builtin"
+        GuardedRole: GUARDED_DECLARATION
 
 
 private pure func designated_union_spelling(role: DesignatedUnionRole) -> String:
@@ -1252,37 +1317,56 @@ private pure func designated_union_declaration(role: DesignatedUnionRole) -> Str
         ResultUnion: "union Result[Value, Error] with exactly the variants Ok(Value) and Err(Error)"
 
 
+private GUARDED_DECLARATION: String = "type Guarded[T] = builtin"
+
+
 pure func render_builtin_type_error(error: BuiltinTypeError) -> Diagnostic:
-    message = match error.kind:
-        DuplicateBuiltinType(_):
-            "duplicate builtin type declaration"
-        MissingBuiltinType(role):
-            "missing ${role.builtin_type_spelling()} builtin declaration"
-        MissingDesignatedUnion(role):
-            "missing ${role.designated_union_spelling()} union declaration"
-        MalformedDesignatedUnion(role):
-            "foundation union ${role.designated_union_spelling()} does not have its designated shape"
-        BuiltinOutsideFoundation:
-            "builtin type declarations belong in the configured foundation module"
-        FoundationImports:
-            "foundation types cannot import modules"
-        FoundationFunctions:
-            "foundation types cannot declare functions"
+    span = error.span
 
-    help = match error.kind:
+    match error.kind:
         DuplicateBuiltinType(role):
-            "declare ${role.builtin_type_declaration()} exactly once"
+            span.builtin_problem(
+                "duplicate builtin type declaration",
+                "declare ${role.builtin_type_declaration()} exactly once"
+            )
         MissingBuiltinType(role):
-            "add ${role.builtin_type_declaration()} to _base.brp"
+            span.builtin_problem(
+                "missing ${role.foundation_type_spelling()} builtin declaration",
+                "add ${FoundationType(role).builtin_type_declaration()} to _base.brp"
+            )
         MissingDesignatedUnion(role):
-            "add ${role.designated_union_declaration()} to _base.brp"
+            span.builtin_problem(
+                "missing ${role.designated_union_spelling()} union declaration",
+                "add ${role.designated_union_declaration()} to _base.brp"
+            )
         MalformedDesignatedUnion(role):
-            "declare it as ${role.designated_union_declaration()}"
+            span.builtin_problem(
+                "foundation union ${role.designated_union_spelling()} does not have its designated shape",
+                "declare it as ${role.designated_union_declaration()}"
+            )
         BuiltinOutsideFoundation:
-            "remove this declaration; builtin types are supplied by _base.brp under --library-root"
+            span.builtin_problem(
+                "builtin type declarations belong in the configured foundation module",
+                "remove this declaration; builtin types are supplied by _base.brp under --library-root"
+            )
+        GuardedOutsideKernel:
+            span.builtin_problem(
+                "${GUARDED_DECLARATION} belongs in the concurrency kernel",
+                "remove this declaration; only ${KERNEL_MODULE}.brp declares Guarded"
+            )
         FoundationImports:
-            "keep _base.brp independent; put operation imports in prelude.brp"
+            span.builtin_problem(
+                "foundation types cannot import modules",
+                "keep _base.brp independent; put operation imports in prelude.brp"
+            )
         FoundationFunctions:
-            "move functions to a library operation module and select its methods in prelude.brp"
+            span.builtin_problem(
+                "foundation types cannot declare functions",
+                "move functions to a library operation module and select its methods in prelude.brp"
+            )
+        UnknownDeclaringModule:
+            internal_error(span, "a builtin type declaration names a module with no row")
 
-    { span = error.span, note = None, message = message, help = help, kind = ProgramProblem }
+
+private pure func builtin_problem(span: Span, message: String, help: String) -> Diagnostic:
+    { span = span, note = None, message = message, help = help, kind = ProgramProblem }

@@ -1,0 +1,244 @@
+---
+A kernel cell, `Guarded[T]`, is a record instance that no declaration names,
+one per value type, as a tuple is one per element types. It is prepared as a
+counted record and locked when sealed, and kernel.guard's call becomes the
+cell's construction in guard's instance. No later phase reads a kernel
+operation's signature.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/namespace/builtins: RuntimeOperation(KernelCall)
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(Int64Format),
+        KernelOperation(CellGuard),
+        compiler_span
+    ../../../support/kernel_cells: KERNEL_CELLS, specialized_kernel_program
+
+
+-- What the library kernel's cell and guard are tested with, after them.
+private KERNEL_TESTS: String =
+    |
+    |
+    |pure func same[T](value: T) -> T:
+    |    value
+    |
+    |
+    |-- A chained call of guard, whose argument is the receiver's call.
+    |func chained[T](value: T) -> Guarded[T]:
+    |    value.same().guard()
+    |
+    |
+    |-- A union that reaches itself through a cell has finite storage. A test
+    |-- library input sees no base type, so it holds none.
+    |union Chain:
+    |    End
+    |    Next(Guarded[Chain])
+    |
+    |
+    |func linked() -> Chain:
+    |    Next(guard(End))
+    |
+
+
+private ROOT: String =
+    |import:
+    |    ./kernel: Guarded, Chain, cell_of, chained, linked
+    |
+    |-- A record that reaches itself through a cell, an Option and itself.
+    |record Node { next: Guarded[Option[Node]] }
+    |
+    |func leaf() -> Node:
+    |    { next = cell_of(None) }
+    |
+    |func main() -> Int:
+    |    first = cell_of(1)
+    |    second = cell_of(2)
+    |    names = cell_of(["a"])
+    |    receiver = chained(3)
+    |    chain = linked()
+    |    node = leaf()
+    |    0
+    |
+
+
+private pure func specialized_program() -> Option[specialized.SpecializedContents]:
+    match specialized_kernel_program(ROOT, KERNEL_CELLS + KERNEL_TESTS):
+        Ok(program): Some(specialized.specialized_contents(program))
+        Err(_): None
+
+
+private pure func cells_holding(
+    contents: specialized.SpecializedContents,
+    value: specialized.TypeRef
+) -> Int:
+    contents.records
+        .filter(pure func(layout: specialized.ConcreteRecord) -> Bool:
+            match layout:
+                specialized.LockedValue(held): held == value
+                _: False
+        )
+        .length()
+
+
+pure func test_each_value_type_has_one_locked_cell() -> Bool:
+    match specialized_program():
+        Some(contents):
+            and(
+                contents.cells_holding(specialized.IntegerType(Int64Format)) == 1,
+                contents.cells_holding(specialized.ListType(specialized.StringType)) == 1
+            )
+        None:
+            False
+
+
+-- Preparation asks for a counted cell; only sealing adds the lock, so a cell
+-- left counted would have no lock to take.
+pure func test_no_cell_is_sealed_without_its_lock() -> Bool:
+    match specialized_program():
+        Some(contents):
+            contents.records.all(pure func(layout: specialized.ConcreteRecord) -> Bool:
+                match layout:
+                    specialized.CountedFields([specialized.IntegerType(Int64Format)]): False
+                    specialized.CountedFields([specialized.ListType(specialized.StringType)]): False
+                    _: True
+            )
+        None:
+            False
+
+
+-- Whether `function` returns the construction of a cell, with field 0 holding
+-- a value whose form `operand` accepts.
+private pure func constructs_cell(
+    contents: specialized.SpecializedContents,
+    function: specialized.ConcreteFunction,
+    operand: pure (specialized.ConcreteForm) -> Bool
+) -> Bool:
+    match (function.signature.return_type, function.body):
+        (specialized.RecordType(returned), specialized.ConcreteValueBody(specialized.ReturnExpression(value))):
+            match (value.form, contents.records.get(specialized.record_number(returned))):
+                (specialized.ConstructRecord(owner, [field]), Some(specialized.LockedValue(held))):
+                    and(
+                        and(owner == returned, specialized.field_number(field.field) == 0),
+                        and(field.value.value_type == held, operand(field.value.form))
+                    )
+                _:
+                    False
+        _:
+            False
+
+
+-- A builtin body calls its operation on its parameters, so each instance of
+-- guard, one per value type, is its cell's construction from its parameter.
+pure func test_guard_becomes_its_cells_construction() -> Bool:
+    match specialized_program():
+        Some(contents):
+            constructed = contents.functions.filter(pure func(function) -> Bool:
+                contents.constructs_cell(function, pure func(form) -> Bool:
+                    match form:
+                        specialized.ReadBinding(_): True
+                        _: False
+                )
+            )
+
+            -- At Int, List[String], Chain and Option[Node].
+            constructed.length() == 4
+        None:
+            False
+
+
+-- A call of guard goes to guard's instance, so a chain's receiver is that
+-- call's argument; translate_cell's `first` is not reached until 4g's take and
+-- put have bodies that chain.
+pure func test_a_chained_guard_call_passes_its_receivers_call() -> Bool:
+    match specialized_program():
+        Some(contents):
+            contents.functions.any(pure func(function) -> Bool:
+                match (function.signature.return_type, function.body):
+                    (specialized.RecordType(returned), specialized.ConcreteValueBody(specialized.ReturnExpression(value))):
+                        match (
+                            value.form,
+                            contents.records.get(specialized.record_number(returned))
+                        ):
+                            (specialized.InvokeFunction(_, [operand]), Some(specialized.LockedValue(_))):
+                                match operand.form:
+                                    specialized.InvokeFunction(_, [_]): True
+                                    _: False
+                            _:
+                                False
+                    _:
+                        False
+            )
+        None:
+            False
+
+
+pure func test_a_union_reaching_itself_through_a_cell_specializes() -> Bool:
+    match specialized_program():
+        Some(contents):
+            contents.records.any(pure func(layout: specialized.ConcreteRecord) -> Bool:
+                match layout:
+                    specialized.LockedValue(specialized.UnionType(_)): True
+                    _: False
+            )
+        None:
+            False
+
+
+-- Node holds its cell by one count, and the cell holds an Option of Node.
+pure func test_a_record_reaching_itself_through_a_cell_specializes() -> Bool:
+    match specialized_program():
+        Some(contents):
+            contents.records.any(pure func(layout: specialized.ConcreteRecord) -> Bool:
+                match layout:
+                    specialized.ValueFields([specialized.RecordType(cell)]):
+                        match contents.records.get(specialized.record_number(cell)):
+                            Some(specialized.LockedValue(specialized.UnionType(_))): True
+                            _: False
+                    _:
+                        False
+            )
+        None:
+            False
+
+
+-- A cell's concrete type is its record instance, which no runtime signature
+-- can name, so reaching one is a compiler fault.
+pure func test_a_kernel_operation_has_no_runtime_signature() -> Bool:
+    operation: RuntimeOperation[specialized.VariantInstanceId, specialized.TypeRef] = KernelCall(
+        CellGuard,
+        specialized.IntegerType(Int64Format)
+    )
+
+    match specialized.runtime_signature(operation, compiler_span()):
+        Ok(_):
+            False
+        Err(error):
+            error.message == "internal compiler error: a kernel cell reached a runtime signature"
+
+
+TESTS: TestSuite = {
+    description = "Specializing kernel cells",
+    tests = [
+        ("each value type has one locked cell", test_each_value_type_has_one_locked_cell),
+        ("no cell is sealed without its lock", test_no_cell_is_sealed_without_its_lock),
+        ("guard becomes its cell's construction", test_guard_becomes_its_cells_construction),
+        (
+            "a chained guard call passes its receiver's call",
+            test_a_chained_guard_call_passes_its_receivers_call
+        ),
+        (
+            "a union reaching itself through a cell specializes",
+            test_a_union_reaching_itself_through_a_cell_specializes
+        ),
+        (
+            "a record reaching itself through a cell specializes",
+            test_a_record_reaching_itself_through_a_cell_specializes
+        ),
+        (
+            "a kernel operation has no runtime signature",
+            test_a_kernel_operation_has_no_runtime_signature
+        )
+    ]
+}

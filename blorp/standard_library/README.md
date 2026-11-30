@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
 | `concurrency` | `parallel_map` on the thread pool | pure |
+| `concurrency_kernel` | the concurrency kernel's locked cell, `Guarded[T]`; only `concurrency` may import it | internal, mixed: `guard` is impure |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |
@@ -34,7 +35,8 @@ Three things the table does not say:
 - `_base` is importable: any module may import it. `_launch` and
   `_native_errors` are internal and not API. Blorp has no module-internal
   visibility, so their names are public, and only convention keeps programs
-  from importing them.
+  from importing them. `concurrency_kernel` is internal by rule instead: the
+  loader refuses an import of it from any module but `concurrency`.
 - `console/` is the standard streams of the program, piped or not.
   `terminal` is the terminal the program runs in.
 - `process` captures a program's output. `terminal.run` hands the program the

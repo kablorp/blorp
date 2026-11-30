@@ -902,8 +902,10 @@ test callbacks is a separate change; until then, a failing property is
 narrowed by printing `failing`.
 
 The kernel's state transitions are pure, and touch no native. They live in
-a module that tests can import, `concurrency/transitions`, so most of the
-kernel is tested with no threads at all:
+a module that tests can import, `concurrency_transitions`, so most of the
+kernel is tested with no threads at all. (Not `concurrency/transitions`: the
+loader refuses an import through a name that is both a module and a folder,
+and `concurrency.brp` exists; see "Landing 4f results".)
 
 ```blorp
 -- A send to a channel with a parked receiver hands the value straight over.
@@ -995,8 +997,10 @@ by design. So the kernel gets one private builtin type, a locked cell, and
 two natives around it:
 
 ```blorp
--- Kernel-private. A value several carriers share, behind a lock.
-private type Guarded[T] = builtin
+-- Kernel-private, since only the concurrency module may import the kernel.
+-- A builtin type cannot be private, so the import rule guards it.
+-- A value several carriers share, behind a lock.
+type Guarded[T] = builtin
 
 -- Locks the cell and moves its value out. Only `update` calls it.
 private func take[T](cell: Guarded[T]) -> T:
@@ -1078,7 +1082,7 @@ the reference it is checked against under `simulate`.
   this is new.
 - **Private wrappers.** Each native is a `private func` that nothing can
   import. The pure transitions, which touch no native, are public in
-  `concurrency/transitions`, so tests can import them.
+  `concurrency_transitions`, so tests can import them.
 - **A custom `--library-root`** is trusted code, as it is today, and is
   outside this guarantee.
 - **`foreign func`, later, is the one hole.** A thread started through C is
@@ -1114,8 +1118,10 @@ the reference it is checked against under `simulate`.
    - `Guarded[T]`, a builtin type outside `_base`;
    - natives whose parameters are callables, for `join`, which `RuntimeType`
      has no form for today;
-   - `put` receiving its operand's ownership, by generalizing
-     `reuses_first_operand` to name the operand;
+   - `put` receiving its operand's ownership. Landing 4f found that
+     `reuses_first_operand` cannot express it, since it lends operand 0 when
+     it cannot move it: specialization makes `put` a call target that names
+     the cell, which own passes with the owned-parameter rule (4g);
    - per-instance trampolines emitted for a native that calls a closure,
      since a C fragment cannot name a closure's per-signature struct.
 4. **M:N, later:** thread-local state is read only through `noinline`
@@ -2119,6 +2125,9 @@ switch.
   retain it. That is 2 count operations per `put`.
 - **Landing 4 still needs `put` to own its operand by name,** by
   generalizing `reuses_first_operand`. A placeholder is not a contract.
+  (Corrected by landing 4f: that rule lends operand 0 when it cannot move
+  it, so it cannot express an owned operand. 4g gives `put` the rule owned
+  user parameters have instead; see "Landing 4f results".)
 
 **`update` stays Blorp, and is a direct call.** `update_queue` calls its step,
 `next_ready`, as `blorp_f_41`, and the program has no closure.
@@ -2502,7 +2511,9 @@ sections were not edited.
 7. **Landing 6: channel operations loop a pure step and a claim under the
    held cell,** rather than one `update`.
 8. **Landing 6: channels wait for in-place reuse of a uniquely owned
-   record.** Landing 5, the MVP, has no channels.
+   record.** Landing 5, the MVP, has no channels. That reuse must exclude a
+   kernel cell's layout, `LockedValue`: retiring a cell destroys its lock,
+   and a reused cell would skip the lock's init (landing 4f).
 9. **Landing 4: the emitted file sets feature macros before its first
    include.** glibc declares `clock_gettime` and `nanosleep` under
    `-std=c11` only with `_POSIX_C_SOURCE`, and the runtime arrives mid-file;
@@ -4770,6 +4781,205 @@ fragment, and the owning suites (fs, fs_lines, blocking, console, fiber and
 - **`print` and `print_error`** have no table entry; landing 5 decides.
 - **One fragment for four bodies,** above.
 
+### Landing 4f results
+
+**What landed:** the concurrency kernel module and its locked cell, with no
+seed rotation: `src` imports neither module, and the embed generator only
+copies text. Nothing calls the kernel yet. The design is
+`build/concurrency/landing4f/DESIGN.md`, revision 2, after a soundness review;
+the evidence is in the main checkout's `build/concurrency/landing4f-evidence/`.
+
+**The landing gate.** 4f landed together with the seed pinned from
+`1fe75bbd0`, as two commits on one branch, gated once.
+- `make -C blorp test INSTRUCTION_CHECK=on`: exit 0, 4,015 passed and none
+  failed (`build/concurrency/land-4f-logs/gate.log`).
+- `scripts/blorp-fixpoint --prove` and the bootstrap test: exit 0.
+- Seed CI run 46487443073 passed on all three targets. Its macOS Seed job
+  was rerun once, after it was cancelled before any runner took it.
+- **The module.** `concurrency_kernel.brp`, the `KernelModule` kind,
+  designated by one constant, `KERNEL_MODULE` (`syntax/source.brp`). Keith
+  settled the name on 2026-11-30. The plan's `concurrency/kernel.brp` cannot
+  sit beside `concurrency.brp`: the loader refuses an import through a name
+  that is both a module and a folder, so landing 5's transitions module is
+  `concurrency_transitions`.
+- **The import rule,** in load's `import_diagnostic`: only the concurrency
+  module may import the kernel ("concurrency_kernel is private to the
+  concurrency library").
+- **The label and the type.** Kernel labels are one group,
+  `KernelBuiltin(KernelOperation)`, restricted to the kernel as a group, so a
+  new label is restricted by construction. `type Guarded[T] = builtin` is
+  accepted only in the kernel. A builtin type cannot be private, so the import
+  rule guards it. `FoundationTypeRole` splits from `BuiltinTypeRole`, so
+  `MissingBuiltinType` cannot name Guarded.
+- **Check** treats a cell as it treats a List: `GuardedHead`, `GuardedType`,
+  `InferredGuarded` with its `GuardedEquality`, the `GuardedElement`
+  recursion slot and `GuardedRuntimeType`. The design lists the audit of all
+  75 `TypeRef`, 42 `InferenceType` and 23 `TypeHead` matches.
+- **After check,** a cell is a record instance no declaration names (origin
+  `GuardedCell`), prepared as a counted record and locked when sealed,
+  `LockedValue(T)`. Guard's builtin body becomes the cell's construction, so
+  no later phase reads a kernel operation's signature; specialization's
+  `runtime_type_ref` fails loudly on a cell. Verify refuses a field read of a
+  cell's value, which keeps any pattern from it too, since only that read
+  publishes a record field's pattern place, and refuses a cell as a closure
+  environment; emit refuses one in a field selector, a join pair and a static
+  constant.
+- **The C.** The count first, where deep release links a dead cell, then
+  `struct blorp_kernel_lock`, then the value. The lock moved out of
+  `FIBER_RUNTIME` into `KERNEL_LOCK_RUNTIME`, which adds an init (POSIX
+  allows the static initializers only for static storage) and a retire that
+  aborts on a taken cell, "kernel invariant broken: a cell was dropped while
+  taken". `THREAD_RUNTIME` is its stack part then `THREAD_PAUSE_RUNTIME`,
+  byte for byte, and a program with a cell and no pool takes the pause alone,
+  since `-Werror` refuses the stack part's unused static helper.
+- **A preparatory refactor in emit.** Construction's compound literal and the
+  value a stored payload writes became `append_record_literal` and
+  `stored_payload_value`, which plain and counted records share with the
+  cell's make. It changes no output: the fixture C below is byte-identical.
+
+**An obligation for 4g: `guard`'s wrapper borrows its value.** A builtin
+function is an instance whose body calls its operation on its parameters, so a
+caller calls the wrapper, and own infers the wrapper's parameter borrowed. The
+construction inside then acquires the value. Each cell made therefore costs
+one dup in the wrapper and one drop at the caller: Spike K's mismatch, at the
+wrapper's boundary. Counts stay balanced, and cells are made rarely, so 4f
+keeps it (the coordinator, 2026-11-30). 4g gives kernel wrappers owned
+parameters, which `put` needs on its hot path, and that covers `guard`.
+
+**Where 4g meets `first`.** `translate_cell` takes the translated receiver of
+a chained call, `first`, as every builtin call's translation does. No 4f
+program reaches it: a call of `guard` goes to guard's instance, whose body
+calls the operation on its parameter, so a chain's receiver is that call's
+argument (the specialize case "a chained guard call passes its receiver's
+call"). 4g's `take` and `put` are where a chain first reaches it.
+
+**Line ceilings, corrected by the coordinator** (standing delegation,
+2026-11-30), from the growth audit:
+
+| Ceiling | Old | New | Reason |
+| --- | ---: | ---: | --- |
+| Production, net | +670 | +710 | emit's shared counted release and the cell's helpers, its three refusal arms and the fragment choice; the lock fragment's init and retire; the builtin renderer as one exhaustive match and the role split |
+| Tests, net | +1,320 | +1,800 | the approved test plan and review findings 2 to 4 and 10 are necessary coverage, after three cuts that delete none: a shared kernel header in the check suite, one owned-program builder for the specialize, verify and runtime suites (`test/support/kernel_cells.brp`), and `probed` shared with `value_record_suite` (`strict_probes.brp`) |
+| Tests, net | +1,800 | +1,900 | the code review's three missing cases, a cell of Void, a record reaching itself through a cell and `Guarded[Reader]`, and each test input paired with its role in one record |
+
+**Lines,** net, against the base:
+
+| Phase | Net | Estimate |
+| --- | ---: | --- |
+| Syntax | +45 | 30 to 40 |
+| Load | +31 | 35 to 50 |
+| Namespace | +96 | 60 to 80 |
+| Check | +152 | 150 to 210 |
+| Specialize | +128 | 95 to 120 |
+| Own, lower, evaluate | +3 | 0 to 5 |
+| Verify | +32 | 20 to 30 |
+| Emit | +135 | 55 to 75 |
+| Runtime C | +60 | 25 to 35 |
+| LSP and formatter | +9 | 5 to 10 |
+| Library | +16 | 10 to 15 |
+| **Production** | **+707** | ceiling +710 |
+| **Tests** | **+1,899** | ceiling +1,900 |
+
+**Tests:**
+- **Load,** 4: the role by path, both refusals with exact message, help and
+  span, and no kernel row for a block.
+- **Parse,** 3: `Guarded[T]`, its parameter count, and the reworded
+  `private` help, which no test held before.
+- **Check,** 13: both label refusals, Guarded refused in a user module,
+  another library module and `_base`, a duplicate, an impure `guard`, the
+  argument count, inference through an annotation, a call that grows through
+  a cell, the bounds inside `Guarded[Dict[Float, Int]]`, and `Guarded[Reader]`
+  refused as `List[Reader]` is.
+- **Specialize,** 7, among them a union and a record that each reach
+  themselves through a cell; **own and verify,** 6, on programs whose layouts
+  are marked as cells.
+- **Runtime,** `guarded_cell_suite`, a direct-C probe of the emitted helpers
+  under the strict leak check, ASan and UBSan: copies and drops of
+  `Guarded[List[String]]` (joined release), `Guarded[Int]` (not joined) and
+  `Guarded[Void]` (no slot, a make without parameters), the last drop on a
+  second thread, 1,000 racing drops, and a dropped taken cell, which must
+  abort with the invariant.
+- **End to end,** two programs on a reduced library,
+  `test_compile/kernel_inputs/`, whose kernel makes `guard` public. Two pool
+  tasks each copy one cell 100 times; since a join lends each task its
+  environment, main drops the cell last, so this proves construction, copies
+  and concurrent dup and drop pairs. The other program has no block: the one
+  case that emits the pause without `THREAD_RUNTIME`, under `-Werror`, a cell
+  of Void, whose make is called with no argument, and a chain of 1,000 cells,
+  past the release depth limit.
+- **The first compile of an e2e run** reported about 30M more retired
+  instructions than later ones, with 424 page faults, while it was the
+  suite's first case. The kernel cases now come last, where that cost falls
+  on a case whose ceiling absorbs it; at the landing they cost 62.4M (pool)
+  and 62.5M (no pool) instructions, under ceilings of 76.9M and 70.5M.
+
+**Bites,** each in its own build (`bites/`):
+
+| Change | Result |
+| --- | --- |
+| The user import refusal dropped | the user case fails |
+| The library import refusal dropped | the library case fails |
+| `KernelNative`'s arm dropped | both label cases fail |
+| Guarded's placement by role dropped | the three type cases fail |
+| `GuardedElement` dropped | the growing-recursion case fails |
+| `prove_applied`'s cell arm dropped | the bound case fails |
+| Sealing leaves `CountedFields` | both layout cases fail |
+| The field-read refusal dropped | the read and pattern cases fail |
+| A cell admitted as a resource's type argument | the `Guarded[Reader]` case fails |
+| Check walks a cell as if it stored its value | the self-reaching record case fails |
+| `runtime_type_ref` returns a type | its case fails |
+| The release skips the value | the strict leak count fails |
+| The dup removed | ASan reports the use after free |
+| The Void make's own arm dropped | the probe no longer builds: the make stores a slot the cell lacks |
+| The Void call's own arm dropped | the Void cells program no longer builds: its call passes the unit value |
+| The retire check removed | the abort case fails |
+
+The field read's refusal is verify's only one for a cell's value. A pattern
+on a record field checks a place that only `record_projection_value`
+publishes, after that refusal, so a second refusal in `verify_record_place`
+could not be reached alone; it is gone, with a comment that says why.
+
+**Fixture C,** at the landing's source (`fixture-diff-final/`): every e2e
+fixture compiled by the base, `8a26f5b70`, and by 4f, against the same
+library. All 804 fixtures give the same status, stdout and stderr, and the 669
+that compile give byte-identical C, so the emit refactor and the moved lock
+fragment change no program without a cell.
+
+**Cost,** `self-compile-cost 8a26f5b70 HEAD --rounds 3`, on `eefa74201`,
+whose source, library and tests are the final commit's (`cost/`), fixed-input
+row, against the design's ceilings:
+
+| Measure | Base | 4f | Change | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Allocations | 13,445,617 | 13,445,154 | -0.0034% | +0.01% |
+| Peak heap, bytes | 199,190,045 | 199,190,093 | +0.0000% | +0.01% |
+| Instructions, median of 3 | 14,379,243,509 | 14,405,885,526 | +0.1853% | ±0.5% |
+
+The fixed-input C is identical. The instruction samples do not overlap, base
+14.377G to 14.391G and 4f 14.403G to 14.445G, so the change is within the
+ceiling but above the design's expected ±0.05%; it is not yet attributed to a
+phase. The run before the review, on `48bbd1126`, gave +0.3931% with
+overlapping samples (`cost-48bbd1126/`). The own-source row grows with the
+source: allocations +0.7814%, peak heap +0.5751%, instructions +1.0211%.
+
+**Linux,** in the cached test images (`linux/run.sh`), on the final C: the
+probe and both programs built with `-Werror`, ASan and UBSan, by clang 18.1.3
+and GCC 13.3 on arm64 and GCC 13.3 on amd64. Every probe mode balances under
+the strict leak check, the taken cell aborts with the invariant (exit 134),
+and each program runs at memory diagnostics 0 and 1 and at 1 and 4 threads.
+ThreadSanitizer, clang and GCC on arm64 at `-O1` and `-O2`, three runs each:
+the probe's last drop on a thread and its racing drops, and the pool program
+at 4 threads, with no report. GCC builds the pool program with
+`-Wno-error=tsan`: its `-Wtsan` warns that TSan does not support
+`atomic_thread_fence`, which the join runtime used before this landing.
+
+**Not covered:**
+- **Nothing calls the kernel.** Landing 5 is its first user.
+- **The cross-thread last drop** is proved only by the direct-C probe; in
+  the programs, main drops a cell last.
+- **A cell stored in a module constant** is refused by emit, not by check:
+  check rejects the impure `guard` in a constant, so none can reach emit.
+
 ## Landings
 
 Each is a vertical slice that can be tested on its own. Every one runs
@@ -4914,13 +5124,25 @@ compiled code.
      See "Landing 4h results".
    - **4f. The kernel module and its cell:**
      - a `KernelModule` role, designated by its path,
-       `concurrency/kernel.brp`, which only the concurrency module may
+       `concurrency_kernel.brp`, which only the concurrency module may
        import;
      - the `Guarded[T]` type, and its constructor, `kernel.guard`.
+
+     See "Landing 4f results".
    - **4g. `kernel.take`, `kernel.put` and `update`.**
-     - `put` receives its value through a new rule that names the operand a
-       runtime operation owns. In-place reuse moves only operand 0, so it
-       cannot express this.
+     - specialization makes `take` and `put` call targets that name the
+       cell's record instance, `TakeCell` and `PutCell`, as `join` becomes
+       `JoinTasks`;
+     - own passes `PutCell` with `OwnedPositions([False, True])`, the rule
+       owned user parameters have, and verify's owned-row rule requires a
+       transferred value at position 1 when T is managed. In-place reuse
+       lends operand 0 when it cannot move it, so it cannot express this;
+     - neither dups: `take` moves the slot out to its owned result, and
+       `put` moves its value in. They are paired by structure, not checked
+       at run time beyond `put` refusing an unlocked cell, and nothing may
+       park between them;
+     - decide whether `put`'s and `guard`'s wrappers own their value, so
+       a caller's last use moves in (see "Landing 4f results").
 
    **No seed rotation.** Every native keeps its label and contract, so the
    modules that `src` imports do not change.
@@ -4992,7 +5214,8 @@ compiled code.
    - Spike K's design changes 7 and 8.
 
    It waits for in-place reuse of a uniquely owned record, a compiler change
-   of its own. Without it, Spike K's channel messages allocated twice each.
+   of its own, which must exclude kernel cells. Without it, Spike K's channel
+   messages allocated twice each.
 
 **Only for a named workload that needs them:**
 

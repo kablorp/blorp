@@ -1,0 +1,302 @@
+---
+A kernel cell's construction owns its value, and nothing else reads or holds a
+cell as a record: no field read, no pattern, no closure environment. Ownership
+insertion is checked on the cell's construction; verification is checked on
+malformed programs, made by marking an ordinary layout as a cell's.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/codegen/lower/lower: ValueId, lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../support/kernel_cells: KERNEL_CELLS, specialized_kernel_program
+
+
+-- Verification meets each read before the construction of its value: the
+-- record read is in a function called with the result of the one that builds
+-- it, and the tuple pattern is in main, which is verified first. The pattern
+-- tests a variant inside the tuple, so it reads the tuple through a pattern
+-- place, not a field read.
+private ROOT: String =
+    |import:
+    |    ./kernel: Guarded, cell_of
+    |
+    |record Holder { items: List[Int] }
+    |
+    |pure func count(values: List[Int]) -> Int:
+    |    builtin("list.length")
+    |
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+    |pure func items_of(held: Holder) -> Int:
+    |    count(held.items)
+    |
+    |pure func holder() -> Holder:
+    |    { items = [1] }
+    |
+    |pure func pair() -> (Option[List[Int]], List[Int]):
+    |    (Some([1]), [2])
+    |
+    |func main() -> Int:
+    |    shared = cell_of(["a"])
+    |    offset = 1
+    |    callback: pure (Int) -> Int = pure func(extra: Int) -> Int: plus(extra, offset)
+    |    both = pair()
+    |
+    |    firsts = match both:
+    |        (Some(first), _): count(first)
+    |        (None, _): 0
+    |
+    |    plus(plus(items_of(holder()), firsts), callback(1))
+    |
+
+
+private pure func owned_program() -> Option[own.OwnershipProgram]:
+    match (
+        specialized_kernel_program(ROOT, KERNEL_CELLS)
+            .and_then(lower)
+            .and_then(own.own)
+    ):
+        Ok(program): Some(program)
+        Err(_): None
+
+
+-- `program` with each layout `matches` accepts replaced by `replacement`.
+private pure func relabelled(
+    program: own.OwnershipProgram,
+    matches: pure (specialized.ConcreteRecord) -> Bool,
+    replacement: specialized.ConcreteRecord
+) -> own.OwnershipProgram:
+    { program |
+        records = program.records.map(
+            pure func(layout: specialized.ConcreteRecord) -> specialized.ConcreteRecord:
+                if matches(layout):
+                    replacement
+                else:
+                    layout
+        )
+    }
+
+
+-- Prints what was reported when it is not `message`.
+private func rejected_with(program: own.OwnershipProgram, message: String) -> Bool:
+    match verify(program):
+        Ok(_):
+            False
+        Err(error):
+            if error.message == "ownership verification failed: " + message:
+                error.help == "report this compiler error with the input program"
+            else:
+                print_error("reported: ${error.message}")
+                False
+
+
+private LIST_OF_INT: specialized.TypeRef = specialized.ListType(
+    specialized.IntegerType(Int64Format)
+)
+
+
+-- The cell of the program's List[String], which guard's instance constructs.
+private pure func string_cell(
+    program: own.OwnershipProgram
+) -> Option[specialized.RecordInstanceId]:
+    var found: Option[specialized.RecordInstanceId] = None
+
+    for definition in program.definitions():
+        match definition.operation:
+            own.ConstructRecordDefinition(owner, _):
+                match program.records.get(specialized.record_number(owner)):
+                    Some(specialized.LockedValue(specialized.ListType(specialized.StringType))):
+                        found = Some(owner)
+                    _:
+                        void
+            _:
+                void
+
+    found
+
+
+-- The definitions of every operation list of every function, nested blocks
+-- left out: guard's instance has none.
+private pure func definitions(program: own.OwnershipProgram) -> List[own.OwnedDefinition]:
+    var found: List[own.OwnedDefinition] = []
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition): found = found.append(definition)
+                _: void
+
+    found
+
+
+pure func test_the_program_verifies() -> Bool:
+    match owned_program():
+        Some(program): verify(program).is_ok()
+        None: False
+
+
+-- guard's parameter is borrowed, so its instance acquires the value it stores:
+-- the cell owns what it holds, and the caller keeps its own reference.
+pure func test_a_cells_construction_owns_its_value() -> Bool:
+    match owned_program():
+        Some(program):
+            match program.string_cell():
+                Some(cell):
+                    program
+                        .definitions()
+                        .any(pure func(definition) -> Bool:
+                            match definition.operation:
+                                own.ConstructRecordDefinition(owner, [field]):
+                                    if owner == cell:
+                                        match field.value:
+                                            own.OwnedPayload(_, _): True
+                                            own.UnmanagedPayload(_): False
+                                    else:
+                                        False
+                                _:
+                                    False
+                        )
+                None:
+                    False
+        None:
+            False
+
+
+-- Holder's one field is a List, so marking Holder a cell leaves its
+-- construction well formed and refuses only the read.
+func test_verify_refuses_a_read_of_a_cells_value() -> Bool:
+    match owned_program():
+        Some(program):
+            marked = program.relabelled(
+                pure func(layout) -> Bool: layout == specialized.ValueFields([LIST_OF_INT]),
+                specialized.LockedValue(LIST_OF_INT)
+            )
+
+            rejected_with(marked, "a kernel cell's value is read only under its lock")
+        None:
+            False
+
+
+-- The tuple holds an Option[List[Int]] and a List[Int]; marked a cell of the
+-- Option, its construction is still checked after main's pattern.
+func test_verify_refuses_a_pattern_on_a_cell() -> Bool:
+    match owned_program():
+        Some(program):
+            tuple = program.records.find(pure func(layout) -> Bool:
+                match layout:
+                    specialized.CountedFields([specialized.UnionType(_), second]):
+                        second == LIST_OF_INT
+                    _:
+                        False
+            )
+
+            match tuple:
+                Some(specialized.CountedFields([option, second])):
+                    marked = program.relabelled(
+                        pure func(layout) -> Bool: (
+                            layout
+                            == specialized.CountedFields([option, second])
+                        ),
+                        specialized.LockedValue(option)
+                    )
+
+                    rejected_with(marked, "a kernel cell's value is read only under its lock")
+                _:
+                    False
+        None:
+            False
+
+
+-- The runtime closure's environment holds `offset`.
+func test_verify_refuses_a_cell_as_a_closure_environment() -> Bool:
+    match owned_program():
+        Some(program):
+            marked = program.relabelled(
+                pure func(layout) -> Bool: (
+                    layout
+                    == specialized.CountedFields([specialized.IntegerType(Int64Format)])
+                ),
+                specialized.LockedValue(specialized.IntegerType(Int64Format))
+            )
+
+            rejected_with(marked, "callable environment must be a counted record")
+        None:
+            False
+
+
+-- A cell must own the value it stores, so a lent one is refused.
+func test_verify_refuses_a_cell_built_from_a_lent_value() -> Bool:
+    match owned_program():
+        Some(program):
+            match program.string_cell():
+                Some(cell):
+                    lent = { program |
+                        functions = program.functions.map(pure func(function) -> own.OwnedFunction:
+                            { function |
+                                operations = function.operations.map(
+                                    pure func(operation) -> own.OwnershipOperation:
+                                        match operation:
+                                            own.DefineValue(definition):
+                                                match definition.operation:
+                                                    own.ConstructRecordDefinition(owner, [field]):
+                                                        if owner == cell:
+                                                            own.DefineValue(
+                                                                { definition |
+                                                                    operation = own.ConstructRecordDefinition(
+                                                                        owner,
+                                                                        [
+                                                                            { field |
+                                                                                value = own.UnmanagedPayload(
+                                                                                    field.value.stored_value()
+                                                                                )
+                                                                            }
+                                                                        ]
+                                                                    )
+                                                                }
+                                                            )
+                                                        else:
+                                                            operation
+                                                    _:
+                                                        operation
+                                            _:
+                                                operation
+                                )
+                            }
+                        )
+                    }
+
+                    rejected_with(lent, "managed payload requires an owner transfer")
+                None:
+                    False
+        None:
+            False
+
+
+private pure func stored_value(payload: own.StoredPayload) -> ValueId:
+    match payload:
+        own.UnmanagedPayload(value): value
+        own.OwnedPayload(value, _): value
+
+
+TESTS: TestSuite = {
+    description = "Owning and verifying kernel cells",
+    tests = [
+        ("the program verifies", test_the_program_verifies),
+        ("a cell's construction owns its value", test_a_cells_construction_owns_its_value),
+        ("verify refuses a read of a cell's value", test_verify_refuses_a_read_of_a_cells_value),
+        ("verify refuses a pattern on a cell", test_verify_refuses_a_pattern_on_a_cell),
+        (
+            "verify refuses a cell as a closure environment",
+            test_verify_refuses_a_cell_as_a_closure_environment
+        ),
+        (
+            "verify refuses a cell built from a lent value",
+            test_verify_refuses_a_cell_built_from_a_lent_value
+        )
+    ]
+}

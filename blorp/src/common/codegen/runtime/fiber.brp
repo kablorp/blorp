@@ -1,14 +1,99 @@
+-- The concurrency kernel's lock, which spins, yields, then blocks, and the
+-- lock of a kernel cell, `Guarded[T]`: started in the cell's make and retired
+-- by its release (CONCURRENCY_PLAN.md, "Landing 4f results"). It comes after
+-- THREAD_RUNTIME or THREAD_PAUSE_RUNTIME, whose pause it spins with, and a
+-- program with it also needs PROCESS_POSIX_PRELUDE, since glibc declares
+-- sched_yield under -std=c11 only with it. FIBER_RUNTIME and BLOCKING_RUNTIME
+-- follow it.
+KERNEL_LOCK_RUNTIME: String =
+    raw
+        |
+        |#include <pthread.h>
+        |#include <sched.h>
+        |#include <stdatomic.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#include <string.h>
+        |/* Spins, then yields, then blocks: Spike K's design change 4, in the three phases of Go's runtime locks. A waiter
+        |   reads the word until it looks free and only then tries to take it, so the holder keeps its cache line. After
+        |   BLORP_KERNEL_LOCK_SPINS rounds it yields the processor, which lets a holder that was preempted run, and after
+        |   BLORP_KERNEL_LOCK_YIELDS more it sleeps rather than spend its core (CONCURRENCY_PLAN.md, "Landing 4b results").
+        |   The word is the lock, after Drepper's "Futexes Are Tricky": a mutex and a condition variable stand in for the
+        |   futex, which keeps it portable, and are touched only when a thread sleeps. It is never held across a switch. */
+        |enum {BLORP_KERNEL_LOCK_SPINS=64,BLORP_KERNEL_LOCK_YIELDS=16};
+        |enum {BLORP_KERNEL_LOCK_FREE,BLORP_KERNEL_LOCK_HELD,BLORP_KERNEL_LOCK_SLEEPERS};
+        |/* The word is last, beside what the lock guards when it heads a structure, so that taking the lock and touching that
+        |   data usually share a cache line. */
+        |struct blorp_kernel_lock {
+        |    pthread_mutex_t sleep;
+        |    pthread_cond_t wake;
+        |    atomic_int state;
+        |};
+        |#define BLORP_KERNEL_LOCK_INITIALIZER {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,BLORP_KERNEL_LOCK_FREE}
+        |void blorp_kernel_lock(struct blorp_kernel_lock *lock){
+        |for(int round=0;round<BLORP_KERNEL_LOCK_SPINS+BLORP_KERNEL_LOCK_YIELDS;round++){
+        |int expected=BLORP_KERNEL_LOCK_FREE;
+        |if(atomic_load_explicit(&lock->state,memory_order_relaxed)==BLORP_KERNEL_LOCK_FREE&&
+        |atomic_compare_exchange_weak_explicit(&lock->state,&expected,BLORP_KERNEL_LOCK_HELD,memory_order_acquire,memory_order_relaxed))return;
+        |if(round<BLORP_KERNEL_LOCK_SPINS)blorp_thread_pause();
+        |else sched_yield();
+        |}
+        |/* Marks the lock as having sleepers, so that its unlock wakes one. A thread that finds it free this way holds it. */
+        |while(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_SLEEPERS,memory_order_acquire)!=BLORP_KERNEL_LOCK_FREE){
+        |pthread_mutex_lock(&lock->sleep);
+        |/* Read under the mutex, which an unlock takes after freeing the word, so its wake cannot fall between read and
+        |   wait. */
+        |while(atomic_load_explicit(&lock->state,memory_order_relaxed)==BLORP_KERNEL_LOCK_SLEEPERS)pthread_cond_wait(&lock->wake,&lock->sleep);
+        |pthread_mutex_unlock(&lock->sleep);
+        |}
+        |}
+        |void blorp_kernel_unlock(struct blorp_kernel_lock *lock){
+        |if(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_FREE,memory_order_release)!=BLORP_KERNEL_LOCK_SLEEPERS)return;
+        |pthread_mutex_lock(&lock->sleep);
+        |pthread_cond_signal(&lock->wake);
+        |pthread_mutex_unlock(&lock->sleep);
+        |}
+        |/* A failure here is the system's, as an allocation's is. */
+        |static void blorp_kernel_lock_fail(const char *step,int code){
+        |fprintf(stderr,"error: cannot make a kernel lock: %s failed: %s\n",step,strerror(code));
+        |abort();
+        |}
+        |/* Starts a heap cell's lock, unlocked. POSIX lets BLORP_KERNEL_LOCK_INITIALIZER's mutex and condition variable
+        |   initializers set only static storage. */
+        |void blorp_kernel_lock_init(struct blorp_kernel_lock *lock){
+        |int code=pthread_mutex_init(&lock->sleep,NULL);
+        |if(code!=0)blorp_kernel_lock_fail("pthread_mutex_init",code);
+        |code=pthread_cond_init(&lock->wake,NULL);
+        |if(code!=0)blorp_kernel_lock_fail("pthread_cond_init",code);
+        |atomic_init(&lock->state,BLORP_KERNEL_LOCK_FREE);
+        |}
+        |/* Retires the lock of a cell whose last reference was dropped, before its value is. No other thread holds the
+        |   cell, and the count's acq_rel subtract orders every earlier write before this read, so it may be relaxed. A
+        |   taken cell is locked and its slot empty: the kernel dropped a cell it had taken, and dropping the slot would
+        |   release a value twice. The lock word has no owner, so this tells that a carrier took the cell, not which. */
+        |void blorp_kernel_cell_retire(struct blorp_kernel_lock *lock){
+        |if(atomic_load_explicit(&lock->state,memory_order_relaxed)!=BLORP_KERNEL_LOCK_FREE){
+        |fputs("error: kernel invariant broken: a cell was dropped while taken\n",stderr);
+        |abort();
+        |}
+        |pthread_cond_destroy(&lock->wake);
+        |pthread_mutex_destroy(&lock->sleep);
+        |}
+        |
+
+
 -- The C a fiber needs, for the concurrency kernel (CONCURRENCY_PLAN.md,
 -- "Concurrency: a kernel written in Blorp"): the context switch, stacks of
--- the main thread's size behind a guard, kept in a bounded cache, the ASan and
--- TSan hooks on every switch, and the kernel's lock, which spins, yields, then
--- blocks. Then what waits: parking with permits, a wait word that exactly one
--- party ends, and the idle wait of a thread with nothing to run.
+-- the main thread's size behind a guard, kept in a bounded cache, and the ASan
+-- and TSan hooks on every switch. Then what waits: parking with permits, a
+-- wait word that exactly one party ends, and the idle wait of a thread with
+-- nothing to run.
 -- It follows Spike K's runtime, with the changes "Landing 4b results" and
 -- "Landing 4c results" record. Fibers stay on the carrier that started them.
--- It comes after THREAD_RUNTIME, and a program with it also needs PROCESS_POSIX_PRELUDE,
--- since glibc declares MAP_ANON and MAP_NORESERVE under -std=c11 only with
--- _DEFAULT_SOURCE. Nothing emits it yet: landing 5 is its first user.
+-- It comes after THREAD_RUNTIME and KERNEL_LOCK_RUNTIME, and a program with it
+-- also needs PROCESS_POSIX_PRELUDE, since glibc declares MAP_ANON and
+-- MAP_NORESERVE under -std=c11 only with _DEFAULT_SOURCE. Nothing emits it yet:
+-- landing 5 is its first user.
 FIBER_RUNTIME: String =
     raw
         |
@@ -51,46 +136,6 @@ FIBER_RUNTIME: String =
         |static void blorp_fiber_broken(const char *rule){
         |fprintf(stderr,"error: fiber runtime invariant broken: %s\n",rule);
         |abort();
-        |}
-        |/* ---- the kernel lock ---- */
-        |/* Spins, then yields, then blocks: Spike K's design change 4, in the three phases of Go's runtime locks. A waiter
-        |   reads the word until it looks free and only then tries to take it, so the holder keeps its cache line. After
-        |   BLORP_KERNEL_LOCK_SPINS rounds it yields the processor, which lets a holder that was preempted run, and after
-        |   BLORP_KERNEL_LOCK_YIELDS more it sleeps rather than spend its core (CONCURRENCY_PLAN.md, "Landing 4b results").
-        |   The word is the lock, after Drepper's "Futexes Are Tricky": a mutex and a condition variable stand in for the
-        |   futex, which keeps it portable, and are touched only when a thread sleeps. It is never held across a switch. */
-        |enum {BLORP_KERNEL_LOCK_SPINS=64,BLORP_KERNEL_LOCK_YIELDS=16};
-        |enum {BLORP_KERNEL_LOCK_FREE,BLORP_KERNEL_LOCK_HELD,BLORP_KERNEL_LOCK_SLEEPERS};
-        |/* The word is last, beside what the lock guards when it heads a structure, so that taking the lock and touching that
-        |   data usually share a cache line. */
-        |struct blorp_kernel_lock {
-        |    pthread_mutex_t sleep;
-        |    pthread_cond_t wake;
-        |    atomic_int state;
-        |};
-        |#define BLORP_KERNEL_LOCK_INITIALIZER {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,BLORP_KERNEL_LOCK_FREE}
-        |void blorp_kernel_lock(struct blorp_kernel_lock *lock){
-        |for(int round=0;round<BLORP_KERNEL_LOCK_SPINS+BLORP_KERNEL_LOCK_YIELDS;round++){
-        |int expected=BLORP_KERNEL_LOCK_FREE;
-        |if(atomic_load_explicit(&lock->state,memory_order_relaxed)==BLORP_KERNEL_LOCK_FREE&&
-        |atomic_compare_exchange_weak_explicit(&lock->state,&expected,BLORP_KERNEL_LOCK_HELD,memory_order_acquire,memory_order_relaxed))return;
-        |if(round<BLORP_KERNEL_LOCK_SPINS)blorp_thread_pause();
-        |else sched_yield();
-        |}
-        |/* Marks the lock as having sleepers, so that its unlock wakes one. A thread that finds it free this way holds it. */
-        |while(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_SLEEPERS,memory_order_acquire)!=BLORP_KERNEL_LOCK_FREE){
-        |pthread_mutex_lock(&lock->sleep);
-        |/* Read under the mutex, which an unlock takes after freeing the word, so its wake cannot fall between read and
-        |   wait. */
-        |while(atomic_load_explicit(&lock->state,memory_order_relaxed)==BLORP_KERNEL_LOCK_SLEEPERS)pthread_cond_wait(&lock->wake,&lock->sleep);
-        |pthread_mutex_unlock(&lock->sleep);
-        |}
-        |}
-        |void blorp_kernel_unlock(struct blorp_kernel_lock *lock){
-        |if(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_FREE,memory_order_release)!=BLORP_KERNEL_LOCK_SLEEPERS)return;
-        |pthread_mutex_lock(&lock->sleep);
-        |pthread_cond_signal(&lock->wake);
-        |pthread_mutex_unlock(&lock->sleep);
         |}
         |/* ---- the idle wait ---- */
         |/* Spike K's eventcount. A thread with nothing to do reads the epoch, looks for work, and waits with what it read, so

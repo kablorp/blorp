@@ -61,16 +61,21 @@ done.
       runs as a blocking job, the four file reads' job bodies, and a
       cancelled file read that ends at the cut, dropping an incomplete
       UTF-8 character instead of reporting `InvalidUtf8` (Keith,
-      2026-11-29); nothing emits the table or the bodies yet.
-  - **Next:** the rest of landing 4, the kernel's runtime support, in slices
-    4f and 4g with no seed rotation. Landing 5 generates every job
-    from the table.
+      2026-11-29); nothing emits the table or the bodies yet;
+    - landing 4f: the kernel module, `concurrency_kernel.brp`, which only the
+      concurrency module may import, and its locked cell `Guarded[T]`, a
+      counted record instance whose layout holds the kernel lock, made by
+      `kernel.guard`; nothing calls the kernel yet.
+  - **Next:** landing 4g, `kernel.take`, `kernel.put` and `update`, with no
+    seed rotation. Landing 5 generates every job from the table.
+    - 4g decides whether `put`'s and `guard`'s wrappers own their value
+      ("Landing 4f results").
     - Then landing 3b: `values.parallel(pure func(items): items.map(f))`
       over an opaque `ParallelList` replaces `.parallel_map` (Keith,
-      2026-11-30). `PARALLEL_LIST_PLAN.md` designs it first.
+      2026-11-30). `PARALLEL_LIST_PLAN.md` designs it, in four steps.
     - Before landing 6's channels: in-place reuse of a uniquely owned
-      record, a compiler change of its own, and a decision on the buffered
-      round trip's remaining gap.
+      record, a compiler change of its own that must exclude kernel cells,
+      and a decision on the buffered round trip's remaining gap.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
       fan-out (Keith, 2026-11-30), and the impure-callback help becomes
       "use concurrently for impure work".

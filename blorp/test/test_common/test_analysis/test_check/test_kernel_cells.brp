@@ -1,0 +1,448 @@
+---
+Only the concurrency kernel may declare `Guarded[T]` and kernel builtins, and
+a cell is a type like List to the checker: inferred through, proved through
+and grown through. Programs load the library on disk, with the concurrency
+module, the kernel or a probe library module supplied as source; every body
+is checked, as the whole-library suite checks them. Each rejection marks the
+span of its one diagnostic with `[[` and `]]`.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: analyze_whole_library, check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: ModuleId, SourceFile, module_id, module_source
+    ../../../../src/common/syntax/syntax: Diagnostics, compiler_span, diagnostic
+    ../../../support/loader_rows: absolute
+    ../../../support/marked_rejection: rejects_marked, rejects_marked_in
+    ../../../support/module_input: FOUNDATION_TYPES, parse_modules_with_base
+
+
+private ROOT: String = "build/kernel-cells/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+private CONCURRENCY: String = "blorp/standard_library/concurrency.brp"
+private KERNEL: String = "blorp/standard_library/concurrency_kernel.brp"
+private PROBE: String = "blorp/standard_library/kernel_probe.brp"
+
+-- Modules are numbered root first, the three foundation inputs, then in the
+-- order imports discover them, so the root's one import is module 4. The
+-- kernel follows the prelude's imports, so its number is read from the load.
+private FIRST_DISCOVERED: Int = 4
+
+
+-- A concurrency module that imports the kernel and calls its `probe`, which
+-- each kernel below declares.
+private CONCURRENCY_IMPORTING_KERNEL: String =
+    |import:
+    |    _base: Int
+    |    concurrency_kernel: probe
+    |
+    |
+    |func ready() -> Int:
+    |    probe()
+    |
+
+
+-- A concurrency module that imports the kernel's cell type and nothing else,
+-- for the library's own kernel.
+private CONCURRENCY_IMPORTING_GUARDED: String =
+    |import:
+    |    _base: Int
+    |    concurrency_kernel: Guarded
+    |
+    |
+    |pure func ready() -> Int:
+    |    0
+    |
+
+
+private CALLING_READY: String =
+    |import:
+    |    concurrency: ready
+    |
+    |func main() -> Int:
+    |    ready()
+    |
+
+
+private CALLING_PROBE: String =
+    |import:
+    |    kernel_probe: probe
+    |
+    |func main() -> Int:
+    |    probe()
+    |
+
+
+-- Loading `source` as the root, with `library` standing in for library files,
+-- and checking every body of every module it loads.
+private func diagnose(source: String, library: List[SourceFile]) -> Result[Void, Diagnostics]:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }].concat(library)
+
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), sources, None):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    compiler_span(),
+                    "the test's sources did not load",
+                    "list each once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze_whole_library(loaded.program)
+                .map(pure func(_) -> Void: void)
+                .map_err(render_failure)
+
+
+-- A kernel of the test's own, which the concurrency module imports.
+private func with_kernel(kernel: String) -> Result[Void, Diagnostics]:
+    diagnose(CALLING_READY, [
+        { path = CONCURRENCY, contents = CONCURRENCY_IMPORTING_KERNEL },
+        { path = KERNEL, contents = kernel }
+    ])
+
+
+-- The kernel's module, which a kernel's own text does not move.
+private func kernel_module() -> Option[ModuleId]:
+    sources: List[SourceFile] = [
+        { path = ROOT, contents = CALLING_READY },
+        { path = CONCURRENCY, contents = CONCURRENCY_IMPORTING_KERNEL },
+        { path = KERNEL, contents = "import:\n    _base: Int\n\n\nfunc probe() -> Int:\n    0\n" }
+    ]
+
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), sources, None):
+        Ok(loaded):
+            kernel = absolute(KERNEL)
+            var position = 0
+            var found: Option[ModuleId] = None
+
+            for row in loaded.sources.modules:
+                if row.path == kernel:
+                    found = module_id(position)
+
+                position = position + 1
+
+            found
+        Err(_):
+            None
+
+
+private func kernel_rejects(marked: String, message: String, help: String) -> Bool:
+    match kernel_module():
+        Some(module):
+            rejects_marked_in(
+                marked,
+                module,
+                message,
+                help,
+                func(kernel: String) -> Result[Void, Diagnostics]: with_kernel(kernel)
+            )
+        None:
+            False
+
+
+private func probe_rejects(marked: String, message: String, help: String) -> Bool:
+    match module_id(FIRST_DISCOVERED):
+        Some(module):
+            rejects_marked_in(
+                marked,
+                module,
+                message,
+                help,
+                func(probe: String) -> Result[Void, Diagnostics]: diagnose(CALLING_PROBE, [
+                    { path = PROBE, contents = probe }
+                ])
+            )
+        None:
+            False
+
+
+private KERNEL_BUILTIN_MESSAGE: String = "kernel builtins are private to the concurrency kernel"
+
+
+private KERNEL_BUILTIN_HELP: String = "remove this builtin body; only concurrency_kernel.brp declares kernel builtins"
+
+
+private GUARDED_MESSAGE: String = "type Guarded[T] = builtin belongs in the concurrency kernel"
+
+
+private GUARDED_HELP: String = "remove this declaration; only concurrency_kernel.brp declares Guarded"
+
+
+-- Every kernel below opens with the base types it names and the cell. A pipe
+-- String ends without a line break, so each kernel's text starts on a line
+-- of its own after this.
+private KERNEL_HEAD: String =
+    |import:
+    |    _base: Int, List
+    |
+    |
+    |type Guarded[T] = builtin
+    |
+    |
+
+
+-- The library kernel's guard, for the kernels that call it.
+private GUARD: String =
+    |private func guard[T](value: T) -> Guarded[T]:
+    |    builtin("kernel.guard")
+    |
+    |
+
+
+func test_the_library_kernel_checks_once_imported() -> Bool:
+    diagnose(CALLING_READY, [{ path = CONCURRENCY, contents = CONCURRENCY_IMPORTING_GUARDED }]).is_ok()
+
+
+func test_a_user_module_cannot_declare_a_kernel_builtin() -> Bool:
+    marked: String =
+        |func guard(value: Int) -> Int:
+        |    builtin([["kernel.guard"]])
+        |
+        |func main() -> Int:
+        |    guard(0)
+        |
+
+    rejects_marked(
+        marked,
+        KERNEL_BUILTIN_MESSAGE,
+        KERNEL_BUILTIN_HELP,
+        func(source: String) -> Result[Void, Diagnostics]: diagnose(source, [])
+    )
+
+
+func test_another_library_module_cannot_declare_a_kernel_builtin() -> Bool:
+    marked: String =
+        |import:
+        |    _base: Int
+        |
+        |
+        |func probe() -> Int:
+        |    builtin([["kernel.guard"]])
+        |
+
+    probe_rejects(marked, KERNEL_BUILTIN_MESSAGE, KERNEL_BUILTIN_HELP)
+
+
+func test_a_user_module_cannot_declare_guarded() -> Bool:
+    marked: String =
+        |type [[Guarded]][T] = builtin
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        GUARDED_MESSAGE,
+        GUARDED_HELP,
+        func(source: String) -> Result[Void, Diagnostics]: diagnose(source, [])
+    )
+
+
+func test_another_library_module_cannot_declare_guarded() -> Bool:
+    marked: String =
+        |import:
+        |    _base: Int
+        |
+        |
+        |type [[Guarded]][T] = builtin
+        |
+        |
+        |pure func probe() -> Int:
+        |    0
+        |
+
+    probe_rejects(marked, GUARDED_MESSAGE, GUARDED_HELP)
+
+
+-- The foundation is not the kernel either. The test foundation follows the
+-- root, so it is module 1.
+func test_the_foundation_cannot_declare_guarded() -> Bool:
+    types = FOUNDATION_TYPES + "type Guarded[T] = builtin\n"
+    start = FOUNDATION_TYPES.length() + "type ".length()
+
+    match (
+        parse_modules_with_base([{ source = "func main() -> Int:\n    0\n", targets = [] }], {
+            types = types,
+            prelude_selections = "Int"
+        }),
+        module_id(1)
+    ):
+        (Ok(parsed), Some(foundation)):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    first = render_failure(failure).first
+
+                    [
+                        first.message == GUARDED_MESSAGE,
+                        first.help == GUARDED_HELP,
+                        first.span.source == foundation.module_source(),
+                        first.span.start == start,
+                        first.span.end == start + "Guarded".length()
+                    ].all(pure func(held: Bool) -> Bool: held)
+        _:
+            False
+
+
+func test_the_kernel_declares_guarded_once() -> Bool:
+    rest: String =
+        |type [[Guarded]][T] = builtin
+        |
+        |
+        |func probe() -> Int:
+        |    0
+        |
+
+    kernel_rejects(
+        KERNEL_HEAD + rest,
+        "duplicate builtin type declaration",
+        "declare type Guarded[T] = builtin exactly once"
+    )
+
+
+func test_guard_must_be_impure() -> Bool:
+    rest: String =
+        |private pure func guard[T](value: T) -> Guarded[T]:
+        |    builtin([["kernel.guard"]])
+        |
+        |
+        |func probe() -> Int:
+        |    0
+        |
+
+    kernel_rejects(
+        KERNEL_HEAD + rest,
+        "builtin declaration does not match its runtime contract",
+        "declare guard[T] as an impure function with one T parameter returning Guarded[T]"
+    )
+
+
+func test_guarded_takes_one_type_argument() -> Bool:
+    rest: String =
+        |pure func bare(cell: [[Guarded]]) -> Int:
+        |    0
+        |
+        |
+        |func probe() -> Int:
+        |    0
+        |
+
+    kernel_rejects(
+        KERNEL_HEAD + rest,
+        "Guarded requires one type argument",
+        "write Guarded[T] for a cell holding a T"
+    )
+
+
+-- An empty List's element comes from the annotation, through the cell.
+func test_a_cell_infers_its_value_through_an_annotation() -> Bool:
+    rest: String =
+        |func probe() -> Int:
+        |    queue: Guarded[List[Int]] = guard([])
+        |    0
+        |
+
+    with_kernel((KERNEL_HEAD + GUARD) + rest).is_ok()
+
+
+-- Each call wraps the argument in one more cell, so specialization would make
+-- grow[Guarded[T]], grow[Guarded[Guarded[T]]] and so on without end.
+func test_a_recursive_call_through_a_cell_grows() -> Bool:
+    rest: String =
+        |func grow[T](value: T) -> Int:
+        |    [[grow]](guard(value))
+        |
+        |
+        |func probe() -> Int:
+        |    grow(1)
+        |
+
+    kernel_rejects(
+        (KERNEL_HEAD + GUARD) + rest,
+        "recursive calls grow type arguments without bound",
+        "pass recursive type arguments unchanged, permute them, or reset them to concrete types"
+    )
+
+
+-- A cell declares no bound of its own, but what it holds must be well formed.
+-- The span is the key argument, `Float`, which `[[` cannot mark inside `[`.
+func test_a_cell_proves_the_bounds_of_its_value() -> Bool:
+    head = "import:\n    _base: Float, Int\n    dict: Dict\n\n\ntype Guarded[T] = builtin\n\n\npure func keyed(cell: Guarded[Dict["
+    kernel = head + "Float, Int]]) -> Int:\n    0\n\n\nfunc probe() -> Int:\n    0\n"
+
+    match (with_kernel(kernel), kernel_module()):
+        (Err(diagnostics), Some(module)):
+            first = diagnostics.first
+
+            [
+                first.message == "Dict[Float, Int] requires Float: Hashable",
+                first.help == "implement Hashable for Float, or use a type that implements it",
+                first.span.source == module.module_source(),
+                first.span.start == head.length(),
+                first.span.end == head.length() + "Float".length()
+            ].all(pure func(held: Bool) -> Bool: held)
+        _:
+            False
+
+
+-- A cell is refused a resource as a List is: a resource's scope cannot be
+-- tracked through either.
+func test_a_cell_cannot_hold_a_resource() -> Bool:
+    head = "import:\n    _base: Int, Void\n    files/read: Reader\n\n\ntype Guarded[T] = builtin\n\n\nfunc hold(cell: "
+    written = "Guarded[Reader]"
+    kernel = head + written + ") -> Void:\n    void\n\n\nfunc probe() -> Int:\n    0\n"
+
+    match (with_kernel(kernel), kernel_module()):
+        (Err(diagnostics), Some(module)):
+            first = diagnostics.first
+
+            [
+                first.message == "the resource type Reader cannot be a type argument",
+                first.help == "use a whole Reader parameter on an impure function instead",
+                first.span.source == module.module_source(),
+                first.span.start == head.length(),
+                first.span.end == head.length() + written.length()
+            ].all(pure func(held: Bool) -> Bool: held)
+        _:
+            False
+
+
+TESTS: TestSuite = {
+    description = "Kernel cells in check",
+    tests = [
+        ("the library kernel checks once imported", test_the_library_kernel_checks_once_imported),
+        (
+            "a user module cannot declare a kernel builtin",
+            test_a_user_module_cannot_declare_a_kernel_builtin
+        ),
+        (
+            "another library module cannot declare a kernel builtin",
+            test_another_library_module_cannot_declare_a_kernel_builtin
+        ),
+        ("a user module cannot declare Guarded", test_a_user_module_cannot_declare_guarded),
+        (
+            "another library module cannot declare Guarded",
+            test_another_library_module_cannot_declare_guarded
+        ),
+        ("the foundation cannot declare Guarded", test_the_foundation_cannot_declare_guarded),
+        ("the kernel declares Guarded once", test_the_kernel_declares_guarded_once),
+        ("guard must be impure", test_guard_must_be_impure),
+        ("Guarded takes one type argument", test_guarded_takes_one_type_argument),
+        (
+            "a cell infers its value through an annotation",
+            test_a_cell_infers_its_value_through_an_annotation
+        ),
+        ("a recursive call through a cell grows", test_a_recursive_call_through_a_cell_grows),
+        ("a cell proves the bounds of its value", test_a_cell_proves_the_bounds_of_its_value),
+        ("a cell cannot hold a resource", test_a_cell_cannot_hold_a_resource)
+    ]
+}
