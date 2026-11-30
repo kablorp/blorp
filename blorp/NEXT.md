@@ -74,7 +74,8 @@ done.
       over an opaque `ParallelList` replaces `.parallel_map` (Keith,
       2026-11-30). `PARALLEL_LIST_PLAN.md` designs it, in four steps.
     - Before landing 6's channels: in-place reuse of a uniquely owned
-      record, a compiler change of its own that must exclude kernel cells,
+      record, a compiler change of its own that must exclude kernel cells
+      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), approved 2026-11-30),
       and a decision on the buffered round trip's remaining gap.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
       fan-out (Keith, 2026-11-30), and the impure-callback help becomes
