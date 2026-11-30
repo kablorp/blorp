@@ -110,6 +110,12 @@ Six rules:
 
 ## Usage
 
+**Data parallelism is being redesigned** (Keith, 2026-11-30). `parallel_map`
+and `concurrent_map` give way to `parallel` and its impure counterpart, which
+take a pipeline over an opaque list: see landing 3b and landing 5 under
+"Landings". The examples below keep the old names until those landings
+replace them.
+
 ### Pure tasks, which come first
 
 A pure task runs on every core and gives exactly what the serial code gives.
@@ -4805,6 +4811,30 @@ compiled code.
 3. **`parallel_map`:** native, specialized per callback, and splitting
    adaptively on the pool. Done: see "Landing 3 results".
 
+   **Landing 3b: `parallel` over a `ParallelList`,** replacing
+   `.parallel_map` (Keith, 2026-11-30). A program writes
+   `values.parallel(pure func(items): items.map(f).filter(g))`, and gets a
+   `List` back.
+   - **The pipeline:** `parallel[A, B](values: List[A], pipeline: pure
+     (ParallelList[A]) -> ParallelList[B]) -> List[B]`. `ParallelList` is
+     opaque, a private variant, and has only parallel-safe operations:
+     `map` and `filter` to start. Results keep input order.
+   - **No terminal step:** what follows the call is an ordinary List
+     method, and the `ParallelList` never leaves the lambda.
+   - **Where it lives:** a module of its own, or several. The prelude
+     imports `parallel`, so programs need no import.
+   - **Each operation is one parallel pass.** `map` reuses the
+     `concurrency.parallel_map` native, and `filter` gets a native of its
+     own, after a seed rotation. Fusion is deferred until measurement asks
+     for it.
+   - **Superseded:** the move of `parallel_map` into `list`. Its first step,
+     accepting the native in any library module (`1fe75bbd0`), and its seed
+     pin stay, since the new module needs both.
+   - **Design first:** `PARALLEL_LIST_PLAN.md` settles the module, the names,
+     the messages and the rotation, reviewed for ergonomics and data
+     handling before implementation. It starts after 4f lands, since both
+     edit check's restriction of the native.
+
 **Concurrency, after Spike K:**
 
 4. **Kernel support.** The coordinator split it on 2026-11-26 into seven
@@ -4888,14 +4918,20 @@ compiled code.
    - `run` reaping through `blorp_process_reap`'s reservation, so a
      canceller can kill its child (it reaps with a plain `waitpid` today);
    - `First`, `sleep`, `timeout` and `cancelled`;
-   - `Duration`, `concurrent_map` and `simulate`. `Duration` is on main
-     already, in `time`, in this plan's shape (`GAMES_PLAN.md` W0, landing
-     4): landing 5 reuses it. `elapsed`, `sleep` and `sleep_until`
-     are in `time` too, in their pre-fiber forms (`GAMES_PLAN.md` G2;
-     `LIBRARY_LAYOUT_PLAN.md` moves them out of `io/clock`). Landing 5
-     changes how they work but leaves them in `time` (Keith, 2026-11-28):
-     `sleep` parks a fiber, and `elapsed` reads virtual time under
-     `simulate`. It keeps `elapsed()`'s program-start origin;
+   - `Duration`, `concurrently` and `simulate`.
+     - **`concurrently`,** the impure counterpart of `parallel`, replaces
+       `concurrent_map`: `values.concurrently(func(items): items.map(fetch))`
+       over a `ConcurrentList`, in the shape of landing 3b. Keith suggested
+       the name on 2026-11-30, beside `concurrent`; landing 5 settles the
+       name and the bound.
+     - **`Duration`** is on main already, in `time`, in this plan's shape
+       (`GAMES_PLAN.md` W0, landing 4): landing 5 reuses it. `elapsed`,
+       `sleep` and `sleep_until` are in `time` too, in their pre-fiber
+       forms (`GAMES_PLAN.md` G2; `LIBRARY_LAYOUT_PLAN.md` moves them out of
+       `io/clock`). Landing 5 changes how they work but leaves them in `time`
+       (Keith, 2026-11-28): `sleep` parks a fiber, and `elapsed` reads
+       virtual time under `simulate`. It keeps `elapsed()`'s program-start
+       origin;
    - cancellable `capture`, `output` and `run`, and `Command.timeout_ms`
      deleted. 4h's table lists them `Unbounded` until then, and `sleep` too.
      Make `capture` and `run` `Cancellable`, and make `sleep` park its fiber
@@ -4922,8 +4958,8 @@ compiled code.
      per operation then. `FileRead(String)` and `Cancellable(String)` carry
      only the symbol, not the fragment, and `fs_jobs_runtime` needs all four
      reads' fragments today;
-   - `parallel_map`'s impure-callback help, "use a for loop for impure work"
-     since landing 3, becomes "use concurrent_map for impure work"
+   - the impure-callback help of `parallel`'s pipeline, "use a for loop for
+     impure work" since landing 3, names the impure counterpart instead
      (`PARALLEL_CALLBACK_HELP` in `check/render.brp`);
    - Spike K's design changes 1, 2, 3, 5 and 6, so a cancel never claims a
      join's wait.
@@ -5018,12 +5054,15 @@ Keith settled these on 2026-11-24:
 - **A cancelled `first:` with no winner returns `Timeout`,** with or without
   a deadline.
 - **`concurrent for` and `concurrent_map` always run fibers.** Only
-  `concurrent:`'s direct statements are placed by purity.
+  `concurrent:`'s direct statements are placed by purity. (`concurrent_map`
+  has since given way to landing 5's `concurrently`, Keith, 2026-11-30.)
 - **Deadlocks:** outside `simulate`, a deadlock stops the program without
   running user code, after writing its report.
 - **The blocks are contextual words.**
 - **Renames:** `map_concurrently` is `concurrent_map`, matching
   `parallel_map`'s word order, and `now` is `elapsed`. `collect` is cut.
+  (Both maps have since given way to `parallel` and `concurrently`, landings
+  3b and 5, Keith, 2026-11-30.)
 
 **Approvals Keith gives later:**
 - **Spike P's build** patches emitted C on a branch that never lands
@@ -5129,7 +5168,8 @@ Also folded in from round 2:
 - the qualified determinism claim;
 - the 64 KiB stack guard and defined failures;
 - channels confined to `simulate`;
-- `concurrent_map` and `concurrent for` always running fibers;
+- `concurrent_map` (now landing 5's `concurrently`) and `concurrent for`
+  always running fibers;
 - task purity published by check;
 - `cancelled().not()`, final `void`s and other corrected examples;
 - the transitions module public for tests;

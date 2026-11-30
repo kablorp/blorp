@@ -65,6 +65,9 @@ done.
   - **Next:** the rest of landing 4, the kernel's runtime support, in slices
     4f and 4g with no seed rotation. Landing 5 generates every job
     from the table.
+    - Then landing 3b: `values.parallel(pure func(items): items.map(f))`
+      over an opaque `ParallelList` replaces `.parallel_map` (Keith,
+      2026-11-30). `PARALLEL_LIST_PLAN.md` designs it first.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own, and a decision on the buffered
       round trip's remaining gap.
