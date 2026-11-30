@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 10, 2026-11-28.
+Status: revision 12, 2026-11-30.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -18,6 +18,10 @@ Status: revision 10, 2026-11-28.
 - **Revision 11:** G1 landed before W5 (`5cb9f14a5`), because the pinned
   seed already hosts the math labels. `sqrt` is renamed `square_root`
   (Keith, 2026-11-29).
+- **Revision 12,** at Keith's word: the window library is generic, with one
+  Blorp API over our own small C adapter per platform and no third-party
+  library (G34). The plan recommends that Spike W and W3 cover macOS and
+  Linux's X11 together.
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -54,7 +58,12 @@ appears only behind small C adapters.
 - asset pipelines;
 - engines;
 - gamepads and touch input;
-- any particular game.
+- any particular game;
+- recommended, not decided: Microsoft Windows, until Blorp's runtime runs
+  there. It is POSIX today (pthreads, termios, `select`), and CI covers
+  macOS arm64 and Linux x64 and arm64;
+- recommended, not decided: a native Wayland window. X11 serves Wayland
+  desktops through XWayland.
 
 Saving and loading is already covered by `files`. Images are decoded and
 encoded in W9; asset pipelines are not.
@@ -119,6 +128,9 @@ This plan quotes what an implementer needs.
 - **The FFI:** minimal and safe (G3 to G11).
 - **Revision 7:** the plan is game-agnostic.
 
+**Keith, 2026-11-30:** the window library is generic, over our own C
+adapters, with no third-party dependencies (G34).
+
 **Earlier decisions this plan must respect:**
 - **2026-10-02, reconfirmed 2026-10-15** ("let's enforce it"): no
   shadowing. G15 asks whether to relax it.
@@ -136,9 +148,9 @@ Each names its owning document, where one already exists.
 | # | Workstream | Capability | Size | Depends on | Owner decisions |
 | --- | --- | --- | --- | --- | --- |
 | W0 | Core libraries: math, bits, randomness, time, terminal input | 1 to 4 | medium, several landings | none | G1, G2 |
-| W1 | Spike W: a window in plain C | 5 | small | none | none |
+| W1 | Spike W: a window in plain C, on macOS and X11 | 5 | small | none | G34 |
 | W2 | The FFI, in its own plan | 8 | large | W1, W5; W0's `bits` and W6's `to_bits` and `float_from_bits` for its `cbor` decoder and `binary` encoders; F3 after `RUN_AND_TEST_PLAN.md`'s CLI landing | G3 to G11, G23, G24 |
-| W3 | The window library | 5 | medium | W1, W2 | none |
+| W3 | The window library | 5 | medium | W1, W2 | G34 |
 | W4 | The pool on small maps, and `map`'s cost | 7 | medium | `CONCURRENCY_PLAN.md`; W0's clock for an in-process probe | none |
 | W5 | Int32 and Float32, in their own plan, before W2 | 1 | medium, with a seed rotation | `UINT8_BYTES_PLAN.md`'s pattern | G12, G13 |
 | W6 | Library gaps | 9 | small, several landings | W0, for rows that extend its modules | G14 |
@@ -625,12 +637,19 @@ need.
 **Question:** what does the platform layer cost and need, before the FFI
 plan is designed around it?
 
-**The spike:** one C file with its own `main`, outside `blorp/`.
-1. Open an AppKit window through the Objective-C runtime (`objc_msgSend`,
-   with no Objective-C source).
+**The spike:** one C file per platform, each with its own `main`, outside
+`blorp/`, and no third-party library (G34). Each one does the same four
+things:
+1. Open a window:
+   - on macOS, through AppKit and the Objective-C runtime (`objc_msgSend`,
+     with no Objective-C source);
+   - on Linux, through Xlib.
 2. Present an RGBA buffer each frame.
 3. Poll keyboard and mouse events.
 4. Close cleanly.
+
+The X11 half runs in the Linux Docker images under Xvfb, whose timings are
+not a real display's, and on a Linux desktop if one is at hand.
 
 **Measurements:**
 - the cost of a present at 640×360 and at 1280×720, both scaled to the
@@ -642,7 +661,11 @@ plan is designed around it?
 
 **Output:**
 - the minimal set of calls and their C signatures, which is the window
-  library's foreign surface;
+  library's foreign surface. Both adapters implement exactly this set, so
+  the Blorp side never names a platform;
+- where the platforms differ, and how the surface hides it: AppKit's
+  main-thread rule, X11's connection, the pixel order each expects, and
+  scaling on high-density screens;
 - what C must hand back to Blorp: events, sizes and errors.
 
 ## W2: the FFI
@@ -890,7 +913,8 @@ private foreign func native_close(window: Int) -> Int = "blorp_window_close"
 **G10. Where a foreign call runs.**
 - **Inline, on the calling carrier,** never on a helper or pool thread.
 - **The carrier that runs `main` is the process's main thread,** which
-  AppKit needs. Fibers stay on their first thread (`CONCURRENCY_PLAN.md`,
+  AppKit needs. Xlib has its own rule: one connection is used from one
+  thread, unless `XInitThreads` runs first. Fibers stay on their first thread (`CONCURRENCY_PLAN.md`,
   landing 4b results).
 - **Promptness:** a foreign call is expected to return promptly, since a
   blocking one stalls every fiber on its carrier. The FFI plan decides
@@ -898,7 +922,8 @@ private foreign func native_close(window: Int) -> Int = "blorp_window_close"
   layer blocks.
 - **More than one carrier.** The concurrency plan's landing 7 (M:N) would let
   fibers on different carriers call the same C function at once, and call it
-  off the main thread, which AppKit forbids. Landing 7 must then do one of:
+  off the main thread, which AppKit forbids, or from two threads on one Xlib
+  connection. Landing 7 must then do one of:
   - keep every foreign call on `main`'s carrier;
   - bring a `main_thread` mark, with foreign functions declared thread-safe
     or not.
@@ -1204,9 +1229,9 @@ static inline void blorp_cbor_bytes(blorp_cbor_writer *out, const uint8_t *data,
 static inline int64_t blorp_cbor_finish(blorp_cbor_writer *out, uint8_t **data);
 ```
 
-**The C side of a structured result,** in `window_macos.c`, written with
-G24 (a)'s writer. The forced prototypes make its signature match
-`native_poll(window: Int) -> List[UInt8]`:
+**The C side of a structured result,** in each adapter, here
+`window_macos.c`, written with G24 (a)'s writer. The forced prototypes make
+its signature match `native_poll(window: Int) -> List[UInt8]`:
 
 ```c
 #include "blorp_cbor_writer.h"
@@ -1258,8 +1283,9 @@ import:
     cbor: Cbor(Array, Integer, FloatingPoint), CborError, decode, as_list, unknown_value
 
 
--- The kinds are window_macos.c's. Each pattern checks an event's exact
--- shape, so an item missing, extra or of another type is an unknown value.
+-- The kinds are the adapters' shared table. Each pattern checks an event's
+-- exact shape, so an item missing, extra or of another type is an unknown
+-- value.
 -- key_of is total: a code it does not know is Key.Other(code).
 private pure func decoded_event(event: Cbor) -> Result[WindowEvent, CborError]:
     match event:
@@ -1558,7 +1584,10 @@ usually callbacks, so it is its own later decision.
 ## W3: the window library
 
 **Its foreign surface** comes from Spike W: open, present, poll, close and
-size. macOS first.
+size. Two adapters implement it, `window_macos.c` and `window_x11.c`, and
+each calls only the platform's own system libraries: AppKit and
+CoreGraphics, or libX11 (G34). Recommended: they land together, so no
+platform comes first.
 
 **In Blorp:**
 - `with_window[T, E](title, width, height, body, on_error)`, following
@@ -1678,11 +1707,13 @@ func main() -> Int:
             1
 ```
 
-**After macOS: an X11 backend for Linux.**
+**Both platforms in CI:**
 - **CI runs on GitHub's runners** (the `blorp.yml` and `blorp-seed.yml`
   matrices), not in the local Docker images. So X11 and Xvfb need packages
   on the Linux runners, and in the local images used to reproduce CI.
-- **The macOS-15 runner** may not be able to open a window. Spike W checks.
+- **Linux CI opens its window under Xvfb.** The macOS-15 runner may not be
+  able to open one; Spike W checks. If it can't, the macOS half runs only
+  its stubbed tests in CI, and the plan records that.
 - **The C layer** gets tests that stub the OS calls, as the terminal's do.
 
 Drawing what is presented is W9's.
@@ -2144,6 +2175,11 @@ landing after W5's seed rotation, and `math` is deleted (revision 9).
 the prelude's new names clashed with a test's trait method `Logger.log`,
 "Land G1, rename fixture" (revision 11).
 
+**Keith, 2026-11-30, on the window library:** "It should be generic if
+possible". Asked whether to write our own small adapter per OS or build on
+one portable C library such as SDL3: "Ok, the current approach sounds good.
+I don't want third party dependencies" (revision 12, G34).
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |
@@ -2180,3 +2216,4 @@ the prelude's new names clashed with a test's trait method `Logger.log`,
 | G31 | Terminal input lands as A, raw mode with every restore, then B, the alternate screen | yes |
 | G32 | `read_input` returns `TerminalInput` directly: EIO is `EndOfInput`, and any other errno faults | yes |
 | G33 | A direct-C test wrapper may stall a call, or flush the input queue, once before passing it through; landing A amends `blorp/AGENTS.md`'s wording | approved |
+| G34 | The window library is generic: one Blorp API over our own small C adapter per platform, with no third-party library | yes (Keith, 2026-11-30) |
