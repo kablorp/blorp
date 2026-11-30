@@ -453,9 +453,10 @@ The review's own probes agree.
      clang arm64, clang x86-64 (Rosetta), and GCC 16 arm64, at `-O0` and
      `-O2`: 0 failures, 0 reports. At `-O2`, clang compiles `add` and
      `multiply` to single `add w0` and `mul w0` instructions.
-   - **Shifts:** `bits` stays Int-only in W5, as UInt8's U7 left it. A later
-     32-bit form shifts the `uint32_t` bits, and a count outside 0 to 31
-     gives 0.
+   - **Shifts:** Int32 does not implement `Bitwise` in W5; Int and UInt8 do
+     (the `Bitwise` trait replaced `bits` on 2026-11-30). A later
+     implementation in `int32.brp` shifts the `uint32_t` bits, and a count
+     outside 0 to 31 gives 0.
 2. **A Float32 literal rounds once.**
    - **The argument** assumes, as Float literals already do, that the
      host's `strtod` is correctly rounded. Rounding the nearest binary64

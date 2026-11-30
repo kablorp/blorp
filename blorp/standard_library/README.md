@@ -14,7 +14,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_methods` | the implicit import of library modules | pure |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure |
-| `bits`, `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
+| `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `json` | RFC 8259 JSON | pure |
@@ -171,8 +171,10 @@ imports still resolve beside their importer. There is no host-library fallback.
 `to_int(Float)`; `int.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../README.md#numbers-and-operators).
 
-`bits.brp` has `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the
-logical `shift_right` on Int; a shift count outside 0 to 63 gives 0.
+`_base.brp` declares the `Bitwise` trait, which `int.brp` implements on an
+Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
+`bit_not`, `shift_left` and the logical `shift_right`. A shift count outside
+the width gives 0.
 
 `random.brp` has the pure SplitMix64 generator `Random`: `seeded`, `next_int`,
 `next_below`, `next_float` and `split` (which derives a gamma for the second

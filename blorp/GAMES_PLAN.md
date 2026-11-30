@@ -149,7 +149,7 @@ Each names its owning document, where one already exists.
 | --- | --- | --- | --- | --- | --- |
 | W0 | Core libraries: math, bits, randomness, time, terminal input | 1 to 4 | medium, several landings | none | G1, G2 |
 | W1 | Spike W: a window in plain C, on macOS and X11 | 5 | small | none | G34 |
-| W2 | The FFI, in its own plan | 8 | large | W1, W5; W0's `bits` and W6's `to_bits` and `float_from_bits` for its `cbor` decoder and `binary` encoders; F3 after `RUN_AND_TEST_PLAN.md`'s CLI landing | G3 to G11, G23, G24 |
+| W2 | The FFI, in its own plan | 8 | large | W1, W5; the `Bitwise` trait (W0's `bits`) and W6's `to_bits` and `float_from_bits` for its `cbor` decoder and `binary` encoders; F3 after `RUN_AND_TEST_PLAN.md`'s CLI landing | G3 to G11, G23, G24 |
 | W3 | The window library | 5 | medium | W1, W2 | G34 |
 | W4 | The pool on small maps, and `map`'s cost | 7 | medium | `CONCURRENCY_PLAN.md`; W0's clock for an in-process probe | none |
 | W5 | Int32 and Float32, in their own plan, before W2 | 1 | medium, with a seed rotation | `UINT8_BYTES_PLAN.md`'s pattern | G12, G13 |
@@ -262,7 +262,8 @@ label it does not know. So:
   String)` is unaffected. A user's own `log(value: Float)` or `round(value:
   Float)` must get an exact message, with help that names the prelude's.
 
-**Bits (`bits`).** `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`
+**Bits (`bits`, since 2026-11-30 the `Bitwise` trait on Int and UInt8).**
+`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`
 and `shift_right`. Shifts are logical, a count outside 0 to 63 gives 0, and
 nothing reaches C's undefined behaviour. A sign-preserving shift waits for a
 need.
@@ -437,6 +438,20 @@ need.
     Under each guard mutation, the sanitized fixture reports a "shift
     exponent" error, checked by hand.
   - **Evidence:** `build/games/w0-bits/` in the main checkout.
+  - **2026-11-30, the `Bitwise` trait (Keith):** `_base` declares it, `int.brp`
+    implements it on the natives and `uint8.brp` in Blorp over Int's, and
+    `bits.brp` is deleted. The prelude brings it to every user module, so its
+    six names cannot also name a user's free function, as for the other
+    prelude traits.
+    - **Cost** against `d1c0e9eba` on the Apple M4 host, compile allocations
+      with `BLORP_LEAK_CHECK=strict`: hello world 42,820 to 44,318 (+3.5%),
+      `random/draws` 68,911 to 70,306, `bits/operations` 48,596 to 49,760;
+      every program now checks the trait's two implementations' signatures.
+      `self-compile-cost --rounds 3`: fixed-input C identical
+      (`d06df1cb4dd02865`), allocations +0.0000%, instructions +0.04%.
+    - **Gates:** `make -C blorp test` and CI run 46495300775 green on
+      `53cf4fa83`; review 0 blockers, 0 majors, its minors taken.
+    - **Evidence:** `blorp/build/bitwise/` in `.claude/worktrees/library-layout`.
 - **Landing 3, randomness:** `d1048b452`, 2026-11-28.
   - **The change:** `random`, a pure SplitMix64 generator in Blorp that
     draws what `java.util.SplittableRandom` draws, call for call, with a
@@ -988,7 +1003,7 @@ data:
 - `false`, `true` and `null`, in their one-byte forms `f4`, `f5` and `f6`;
 - floats in half, single and double precision (`f9`, `fa` and `fb`), each
   widened to Float exactly, NaN and -0.0 included. The widening builds the
-  double's bits with `bits` and `float_from_bits`, never through libm.
+  double's bits with `Bitwise` and `float_from_bits`, never through libm.
 
 An integer or length argument need not be in its shortest form: Blorp only
 decodes, so it has no canonical form to protect.
@@ -1173,7 +1188,8 @@ pure func unknown_value(value: Cbor) -> CborError
   readers only for the types the FFI carries, plus text and bytes, which
   CBOR itself carries.
 - **The names** are settled in W2's own plan, with ergonomics input.
-- **Needs** W0's `bits`, W6's `float_from_bits`, and W5 for `as_int32` and
+- **Needs** the `Bitwise` trait (W0's `bits`, now on Int and UInt8), W6's
+  `float_from_bits`, and W5 for `as_int32` and
   `as_float32`. The module has no foreign code, so it lands before F1, and
   reads CBOR from files or any other bytes as well.
 
@@ -1565,7 +1581,8 @@ These are the risks of any FFI, and none can be removed by design.
 
 - **F0:** the `cbor` module. It has no foreign code, so it lands before F1,
   once W2's own plan has settled its names, and W5 and W6's
-  `float_from_bits` have landed. W0's `bits` is on main (`30d898f1a`).
+  `float_from_bits` have landed. W0's `bits` is on main (`30d898f1a`), as the
+  `Bitwise` trait since 2026-11-30.
 - **F1:** the stanza, `foreign func`, the checks and the teaching messages,
   with no emission.
 - **F2:**

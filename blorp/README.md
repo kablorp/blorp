@@ -376,11 +376,13 @@ are the platform's libm, which may differ in the last bit between macOS and
 glibc, so a result that must replay bit for bit on every platform should not
 depend on them.
 
-The `bits` module works on an Int's 64 two's-complement bits: `bit_and`,
+`Int` and `UInt8` implement the prelude's `Bitwise` trait: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,
-which fills with zeros whatever the sign. They are functions, not operators,
-and `bits: Int methods` selects them as methods. Every operand is defined: a
-shift count outside 0 to 63 gives 0, as shifting every bit out would.
+which fills with zeros whatever the sign. They are methods, not operators, as
+in `state.bit_xor(state.shift_right(30))`, and code bounded by `T: Bitwise`
+takes either width. An Int works on its 64 two's-complement bits and a UInt8
+on its 8. Every operand is defined: a shift count outside 0 to 63 for an Int,
+or 0 to 7 for a UInt8, gives 0, as shifting every bit out would.
 
 The `random` module's generator is pure; only its seeds read the operating
 system. A `Random` generator is a value, and each draw returns its number
@@ -431,7 +433,8 @@ everywhere. Its operations wrap and never fail, like Int's:
   `None` outside 0 to 255, and `text.parse_uint8()` is `parse_int` followed by
   `to_uint8`. `byte.to_string()` and `"${byte}"` give decimal digits.
 - `UInt8` is `Equatable`, `Orderable` (so `max` and `min` work), `Hashable` and
-  has every arithmetic trait but `Negatable`. A `fixed record` may hold one.
+  `Bitwise`, and has every arithmetic trait but `Negatable`. A `fixed record`
+  may hold one.
 
 A sequence of bytes is `Bytes`, in the [`bytes` module](standard_library/README.md#bytes).
 
@@ -1221,7 +1224,9 @@ level.
 A method name names a family across receivers: importing `int: equals` makes
 `equals` available for every type with an implementation, not only Int. Two
 traits that declare the same method name are different families and need an
-alias to be used together. A method can be a function value when the expected
+alias to be used together. A user module cannot also declare a free function
+named after a method of a prelude trait, such as `add`, `negate`, `equals` or
+`shift_left`: rename the function, or implement the trait for its type. A method can be a function value when the expected
 callable type determines `Self`: with `int: hash` imported,
 `callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int: to_string`
 imported, `ratios.map(to_string)` converts a List of Float.
@@ -1380,7 +1385,7 @@ receiver type or import a function accepting it.
 The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
 selections: the base types, `Bool`, `Option` and `Result`
-with their constructors, the operator traits, `Equatable`, `Hashable`,
+with their constructors, the operator traits, `Bitwise`, `Equatable`, `Hashable`,
 `Stringable`, `Dict`, the console functions `print` and `print_error`, the
 generic `max` and `min` of any `Orderable`, the conversions
 `to_uint8` and `parse_uint8`, and the methods of Bool, Int, UInt8, Float,
