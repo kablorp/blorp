@@ -442,12 +442,12 @@ private pure func expected_syntax(state: ParserState, message: String, help: Str
         diagnostic(state.parser_span(), message, help)
 
 
+-- An annotation sits above the function, so it comes before `private` too.
+private ANNOTATION_PLACEMENT_HELP: String = "put @tail_recursive on its own line above the function, before private, pure or func"
+
+
 private pure func misplaced_annotation(state: ParserState) -> Diagnostic:
-    expected_syntax(
-        state,
-        "misplaced function annotation",
-        "put @tail_recursive before the optional pure and func keywords at column 1"
-    )
+    expected_syntax(state, "misplaced function annotation", ANNOTATION_PLACEMENT_HELP)
 
 
 -- The symbol at the parser position, or None for any other token or the end.
@@ -5349,52 +5349,73 @@ private record ParsedAnnotation {
 }
 
 
--- `@tail_recursive` precedes `pure` or `func` on its line or on the next one.
+-- `@tail_recursive` takes a line of its own, directly above the function's
+-- first keyword: `private`, `pure` or `func`. `next` is at that keyword.
+-- `next_line` and `keyword` mean something only once `after_name` is the
+-- annotation line's end, which the checks below test first.
 private pure func consume_annotation_target(
     span: Span,
     after_name: ParserState
 ) -> Result[ParsedAnnotation, Diagnostic]:
-    declaration = if after_name.at_newline():
-        after_name.shifted(1)
+    next_line = after_name.shifted(1)
+
+    keyword = if next_line.at_private():
+        next_line.shifted(1)
     else:
-        after_name
+        next_line
 
     if after_name.at_left_paren():
         Err(
             expected_syntax(
                 after_name,
                 "@tail_recursive takes no arguments",
-                "write @tail_recursive before the optional pure and func keywords"
+                "write @tail_recursive alone on its line, with no parentheses"
             )
         )
-    else if declaration.at_at_sign():
-        Err(
-            expected_syntax(
-                declaration,
-                "multiple function annotations are not supported",
-                "write @tail_recursive only once before a function"
-            )
-        )
-    else if declaration.at_end():
+    else if (
+        after_name
+            .at_end()
+            .or(next_line.at_end())
+    ):
         Err(
             diagnostic(
                 span,
                 "@tail_recursive has no function declaration",
-                "put a function declaration immediately after @tail_recursive"
+                "put a function declaration on the line after @tail_recursive"
             )
         )
     else if (
-        declaration
-            .at_pure()
-            .or(declaration.at_func())
+        after_name
+            .at_newline()
+            .not()
     ):
-        Ok({ span = Some(span), next = declaration })
+        Err(
+            expected_syntax(
+                after_name,
+                "@tail_recursive must be on its own line",
+                "start the function on the line after @tail_recursive"
+            )
+        )
+    else if keyword.at_at_sign():
+        Err(
+            expected_syntax(
+                keyword,
+                "multiple function annotations are not supported",
+                "write @tail_recursive only once before a function"
+            )
+        )
+    else if (
+        keyword
+            .at_pure()
+            .or(keyword.at_func())
+    ):
+        Ok({ span = Some(span), next = next_line })
     else:
         Err(
             expected_syntax(
-                declaration,
+                keyword,
                 "@tail_recursive requires a function declaration",
-                "put @tail_recursive before the optional pure and func keywords"
+                "remove @tail_recursive; it applies only to functions"
             )
         )
 
@@ -5464,14 +5485,16 @@ private pure func holding_hole(
             None
 
 
+-- `start` is at `pure` or `func`; the caller has read any annotation and
+-- `private` before it.
 private pure func consume_function(
     start: ParserState,
     declaration_start: Span,
     module: ModuleId,
-    visibility: Visibility
+    visibility: Visibility,
+    tail_annotation: Option[Span]
 ) -> Result[FunctionResult, Diagnostic]:
-    annotation ?= start.consume_annotation()
-    header ?= annotation.next.consume_header()
+    header ?= start.consume_header()
     body ?= header.next.consume_function_lines()
 
     Ok({
@@ -5479,7 +5502,7 @@ private pure func consume_function(
             start = declaration_start,
             module = module,
             visibility = visibility,
-            tail_annotation = annotation.span,
+            tail_annotation = tail_annotation,
             purity = header.header.purity,
             function_name = header.header.function_name,
             type_parameters = header.header.type_parameters,
@@ -5720,8 +5743,16 @@ private pure func consume_implementation_methods(
     hole_owner: Option[WrittenName]
 ) -> Result[ImplementationMethods, Diagnostic]:
     -- A free function can start at `private`, so the caller names the start; a
-    -- method starts at its own first token.
-    method ?= state.consume_function(state.parser_span(), module, visibility)
+    -- method starts at its own first token, its annotation if it has one.
+    annotation ?= state.consume_annotation()
+
+    method ?= annotation.next.consume_function(
+        state.parser_span(),
+        module,
+        visibility,
+        annotation.span
+    )
+
     gathered = methods.append(method.function)
 
     owner = match hole_owner:
@@ -7180,12 +7211,54 @@ private pure func consume_declaration(
                 )
             Err(error):
                 Err(error)
+    else if state.at_at_sign():
+        state.consume_annotated_function(module)
     else if state.at_private():
         state
             .shifted(1)
             .consume_visible_declaration(module, Private(state.parser_span()))
     else:
         state.consume_visible_declaration(module, Public)
+
+
+-- An annotated free function starts at its annotation, which sits above any
+-- `private`.
+private pure func consume_annotated_function(
+    state: ParserState,
+    module: ModuleId
+) -> Result[DeclarationResult, Diagnostic]:
+    annotation ?= state.consume_annotation()
+    keyword = annotation.next
+
+    if keyword.at_private():
+        keyword
+            .shifted(1)
+            .consume_free_function(
+                state.parser_span(),
+                module,
+                Private(keyword.parser_span()),
+                annotation.span
+            )
+    else:
+        keyword.consume_free_function(state.parser_span(), module, Public, annotation.span)
+
+
+private pure func consume_free_function(
+    state: ParserState,
+    declaration_start: Span,
+    module: ModuleId,
+    visibility: Visibility,
+    tail_annotation: Option[Span]
+) -> Result[DeclarationResult, Diagnostic]:
+    parsed ?= state.consume_function(declaration_start, module, visibility, tail_annotation)
+
+    Ok({
+        declaration = FunctionDeclaration(
+            FreeFunction(parsed.function),
+            state.holding_hole(parsed.next, parsed.function.function_name)
+        ),
+        next = parsed.next
+    })
 
 
 -- The declarations that may carry `private`.
@@ -7301,17 +7374,7 @@ private pure func consume_remaining_declaration(
             )
         )
     else:
-        match state.consume_function(declaration_start, module, visibility):
-            Ok(parsed):
-                Ok({
-                    declaration = FunctionDeclaration(
-                        FreeFunction(parsed.function),
-                        state.holding_hole(parsed.next, parsed.function.function_name)
-                    ),
-                    next = parsed.next
-                })
-            Err(error):
-                Err(error)
+        state.consume_free_function(declaration_start, module, visibility, None)
 
 
 pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedModule, Diagnostic]:

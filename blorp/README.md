@@ -889,9 +889,9 @@ loop. A loop's assignments to an enclosing `var` are visible after it.
 
 #### Tail recursion
 
-`@tail_recursive`, on the line before a function or before `pure func` or
-`func` on the same line, guarantees that direct self calls in tail position
-run as a loop with constant C stack:
+`@tail_recursive`, on its own line directly above a function, guarantees that
+direct self calls in tail position run as a loop with constant C stack. It
+goes above `private` too, and nothing else shares its line:
 
 ```blorp
 @tail_recursive
