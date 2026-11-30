@@ -792,7 +792,10 @@ parameters.
 
 `private` before a declaration keeps it inside its module: it cannot be
 imported or reached through an alias. A public function, field or payload
-cannot mention a private type, even inside a type argument; bodies may.
+cannot mention a private type, even inside a type argument; bodies may. A
+method cannot be private on its own: it is as visible as its implementation
+or trait, so `private` goes before `implements` or `trait`. A private helper
+is a private free function.
 
 ### Pattern matching
 
