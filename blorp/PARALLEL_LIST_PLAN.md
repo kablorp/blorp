@@ -1,0 +1,373 @@
+# `parallel` over a `ParallelList`: concurrency landing 3b
+
+Status: design note, revised after the ergonomics and data reviews. Keith
+chose the API on 2026-11-30. Implementation starts after concurrency landing
+4f lands, because 4f edits check's restriction arm, which step 1 also edits.
+
+The name `parallel` is final: Keith chose it on 2026-11-30, over
+`in_parallel`. Its cost, stated in section 1, is that no program can use
+`parallel` for a local, a parameter or a function.
+
+Probe sources, emitted C, binaries and the run record (host, toolchain,
+commands, run order, samples, output identity) are in the main checkout's
+`build/parallel-list/evidence/`, in `RUN_RECORD.md`. A probe is a copy of
+`standard_library` with a `parallel.brp` and one prelude row, run with the
+compiler built from `8a26f5b70`.
+
+## Problem
+
+`values.parallel_map(f)` is the only parallel operation, so a map then a
+filter takes two calls and builds an intermediate List between them:
+
+```blorp
+-- today
+import:
+    concurrency: parallel_map
+
+evens = values.parallel_map(square).filter(is_even)   -- filter runs serially
+
+-- wanted: one region, no import
+evens = values.parallel(pure func(items): items.map(square).filter(is_even))
+```
+
+## Decisions
+
+The API is Keith's: `parallel[A, B](values: List[A], pipeline: pure
+(ParallelList[A]) -> ParallelList[B]) -> List[B]`; `ParallelList` is opaque,
+with `map` and `filter`; no `to_list`; input order; fusion deferred;
+`.parallel_map` removed with no shim. This note settles the rest.
+
+### 1. Module and names
+
+One module, `standard_library/parallel.brp`, holding `ParallelList`,
+`parallel`, `map`, `filter` and two private natives.
+
+- **Free names.** `lex.brp:810-839` reserves neither `parallel` nor
+  `ParallelList`. No `parallel/` folder exists, and none may: the loader
+  refuses `a.brp` beside `a/`. A module and a function that share a spelling
+  compile.
+- **Why not `concurrency.brp`.** 4f's kernel is `concurrency_kernel.brp` at the
+  root, so there is no folder to collide with. The reason is the surface:
+  the pure region lives here, and landing 5's impure `concurrently` and
+  `ConcurrentList` live with the fibers, so each import says which kind of
+  work it runs. `concurrency.brp` stays loaded only for blocks.
+- **Prelude.** One row, `parallel: parallel, ParallelList`; a selected type
+  brings its functions as UFCS methods, and `ParallelList methods` beside it is
+  rejected ("name selected more than once"). The prelude is read for every
+  program, `src` included, so the pinned seed reads `parallel.brp` once the row
+  exists (see the landing sequence).
+- **The reservation, in full.** A prelude name cannot be a user's function,
+  type, local binding or parameter. `parallel = 3` and `func build(parallel:
+  Bool)` are both refused today with the false text "`parallel` is already a
+  function in this module" and help "choose a different name for this
+  binding"; `max` has the same text now (probe `max_param`). No `.brp` file in
+  the repository uses either name. Keith accepted the reservation with the name; step 0c
+  makes the message true.
+
+### 2. The type
+
+```blorp
+-- Parallel-safe operations on a List. Only `parallel` makes or consumes one.
+union ParallelList[T]:
+    private Underlying(List[T])
+```
+
+It holds the List and is erased, as `Bytes` is, so `parallel` and each
+operation copy nothing. User code can neither build nor open one: probes
+`construct` and `matchopen` give "ParallelList.Underlying is private to module
+parallel". It cannot escape, because `parallel` unwraps the pipeline's result
+type and nothing else returns one.
+
+### 3. Shared names
+
+`map` and `filter` can share List's names. The probe compiles
+`items.map(square).filter(is_even)` with both imported through the prelude and
+resolves each by receiver. Inside `parallel.brp` the module imports `list:
+List methods` and calls List's by receiver.
+
+### 4. `map` reaches the native as a known callback
+
+Confirmed. The probe wraps the native in `parallel.map`, called from a lambda
+passed to `parallel`. The emitted C has `blorp_map_11_piece` calling
+`blorp_f_11`, which is `p1.square`, directly, and `blorp_map_13_piece`
+calling `p1.is_even`. The wrapper is instanced per callback, takes only the
+List, and the erased union allocates nothing. Allocations, strict-leak build,
+4 threads: `values.parallel_map(work)` and `values.parallel(pure
+func(items): items.map(work))` both report 20,002 allocations, 0 leaked, peak
+heap 1,648. An empty input allocates nothing. The native needs no change.
+
+### 5. `filter`
+
+**Native.** `concurrency.parallel_filter`, in the `concurrency.` namespace with
+the other pool natives, declared private in `parallel.brp`:
+
+```blorp
+private pure func parallel_filter[A](values: List[A], keep: pure (A) -> Bool) -> List[A]:
+    builtin("concurrency.parallel_filter")
+```
+
+**Contract.** Pure; a `List[A]` and a `pure (A) -> Bool`; a `List[A]` of the
+kept elements in input order. The callback borrows each element; a kept element
+is acquired for the result, as `list.concat`'s per-type element copy does
+(`emit.brp:385`, `4283`).
+
+**C strategy: flags, then a serial compaction.** The run function:
+1. returns the empty root for an empty input;
+2. allocates a byte buffer of `count` flags and runs `blorp_join_range` with a
+   piece that stores 1 for a kept element and 0 otherwise, since Bool's `True`
+   is tag 0. Flags are bytes, not bits: neighbouring bits at a piece boundary
+   would be written by two threads, a race;
+3. counts the flags. None kept: free the buffer and return the empty root. All
+   kept: free the buffer and return the input with one retain, with no copies.
+   Otherwise allocate the result at the kept count, copy and acquire the kept
+   elements in order, and free the buffer.
+
+Allocations, at every thread count: 0 for empty input; 1 for all-kept (the
+buffer); 1 for none kept (the buffer); 2 otherwise. Output order is input
+order because flags are written by index and read in index order.
+
+**Rejected.** *A List per piece, then a concatenation:* pieces depend on which
+threads fall idle, so the allocation count would vary with threads, which
+landing 3 promised never to do. *A parallel compaction in v1:* see 10.
+
+**Rotation.** The seed rejects an unknown label ("unknown builtin operation")
+and predates `1fe75bbd0`. The compiler learns the label first, a seed built
+from that commit is pinned, and only then does the prelude read the module.
+
+**Restriction.** The label is admitted in `LibraryModule` and
+`ConcurrencyModule`, as `parallel_map` is today after `1fe75bbd0`, which
+stays. A user module is refused. There is no new module role.
+
+### 6. Purity and diagnostics
+
+**The gap.** `ParallelList.map(read_text)` today gives (probe `impure_map`):
+
+```
+12:54: error: a pure callable type requires a pure function
+help: pass a pure function, or make the expected callable type impure
+```
+
+The help is false for a library function: the user cannot change its parameter.
+The same text is wrong today for `List.map`, `filter`, `any`, `all`, `find` and
+`sort_by`.
+
+**General fix, step 0a.** Key on the callee's module kind, an explicit fact. For
+a pure callable parameter declared in a library module, an impure callback is
+reported as `<function> needs a pure function: <callee> is impure`, help
+`use a for loop for impure work`. A callee in the user's own modules keeps
+today's text, where making the parameter impure is a real fix. The pooled
+distinction (`pooled_callbacks`, `ImpureParallelCallback`) is untouched and
+waits for landing 5, where the help names `concurrently`; step 0a's text
+subsumes what it says until then.
+
+| Case | Message | Help | Span |
+| --- | --- | --- | --- |
+| Impure function or method to `map`, `filter` or `List.map` | `map needs a pure function: read_text is impure` | `use a for loop for impure work` | the argument |
+| Impure pipeline lambda | `pure callback requires a pure lambda` (exists) | `write pure func for this callback` | the lambda |
+| Impure named pipeline | `parallel needs a pure function: shout is impure` | `use a for loop for impure work` | the argument |
+| A user module declaring either native | `concurrency.parallel_filter is private to the standard library` | `call filter on the ParallelList inside parallel(values, pipeline)` | the `builtin` operation |
+
+The last row replaces `concurrency.parallel_map is private to the concurrency
+library` / `import parallel_map from concurrency`, which is false once the map
+leaves `concurrency.brp`. `parallel` is not marked as pooling its callbacks:
+its pipeline runs on the caller's thread.
+
+**B1: wrong pipelines teach the wrong fix, step 0d.** `values.parallel(square)`,
+`pure func(items): 3` and `pure func(items): [1, 2]` all report "cannot infer
+the type parameter from the argument", help "pass a value whose type determines
+the declared type parameter", because `B` occurs only inside the result's
+`ParallelList` and the argument mismatch is never reached. A wrong callback to
+`List.map` reports instead `argument type does not match the parameter type`,
+help `use an expression of type pure (Int) -> U here` (probe `list_wrong_cb`).
+The change: when a call's inference cannot complete and an argument failed to
+unify with its parameter type, report that argument's mismatch before the
+uninferable-parameter error. The two raising sites are
+`call_inference_ready` (`inference.brp:353`) and the `CompleteInference` arm
+(`inference.brp:1478`). I read those two, not the worklist that decides when an
+argument is unified, so the first action of 0d is a spike confirming where the
+mismatch is available. Expected output for `values.parallel(square)`: `argument
+type does not match the parameter type`, help `use an expression of type pure
+(ParallelList[Int]) -> ParallelList[B] here`.
+
+**S1: the arity help, step 0b.** `values.parallel().map(square)`, the rayon and
+Java reflex, gives "argument count does not match the function parameters",
+help "pass one expression for each declared parameter; UFCS supplies the
+receiver first". The help becomes `parallel takes values and pipeline; UFCS
+supplies values, so write values.parallel(pipeline)` in general form: it names
+the declared parameters, then the count passed.
+
+### 7. What a ParallelList refuses
+
+| Try | Error |
+| --- | --- |
+| `items[0]` | `indexed field access requires a tuple`, help `use a tuple value with a literal index, such as value[0]` (a List gets the same) |
+| `items.length()` | `no method length for ParallelList[Int] is in scope`, help `use a value of a declared receiver type, or import a function accepting this type`, with six candidate notes |
+| `for item in items` | `for iterable must be a List or an Int range`, help `iterate a List value, or write start..end with Int bounds` |
+| `items.append(2)` | `no method append for ParallelList[Int] is in scope` |
+
+Accurate, but none teaches "call methods after `parallel(...)`". A
+type-specific help needs a per-type message table, a new mechanism, so I
+recommend leaving it to the README and the `parallel` docstring, and flag it
+as Keith's call.
+
+**S2.** A block-body pipeline needs an annotation: without it, "block lambda
+needs a complete result type" (probe `block_body`). The README shows both forms:
+
+```blorp
+evens = values.parallel(pure func(items): items.map(square).filter(is_even))
+
+evens = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]:
+    squares = items.map(square)
+    squares.filter(is_even)
+)
+```
+
+### 8. Migration
+
+No shim. Callers of `.parallel_map` at `8a26f5b70`:
+
+| File | Change |
+| --- | --- |
+| `README.md` (8; section 1069-1099, pool paragraph 1102) | rewrite around `parallel`, both lambda forms, the refusals |
+| `standard_library/README.md` (3) | add `parallel`; `concurrency` loses the map |
+| `test/test_compile/concurrency.brp` (3); `fixtures/concurrency/map_*.brp` (8 files) | file names stay; drop the import; `x.parallel_map(f)` becomes `x.parallel(pure func(items): items.map(f))` |
+| `fixtures/constant/oracle/callables.brp` (2) | same; the evaluator handles the new call target |
+| `test_concurrent_blocks.brp` (22), `test_parallel_maps.brp` (4), `test_builtin_functions.brp` (1), `test_conformance.brp:304`, parse tests (3), `driver.brp:207` | label lists and sources |
+| `CONCURRENCY_PLAN.md` "Usage" (119-145) | examples; landing results stay as history |
+| `NEXT.md` (35, 71) | status |
+
+Before and after, `map_named.brp`:
+
+```blorp
+import:
+    concurrency: parallel_map
+    console/output: print
+...
+    squares = values.parallel_map(square)
+
+-- after
+import:
+    console/output: print
+...
+    squares = values.parallel(pure func(items): items.map(square))
+```
+
+## Landing sequence
+
+| Step | What | Gates and measures |
+| --- | --- | --- |
+| 0. General diagnostics | four separate commits: **0a** the library-callee message; **0b** arity help names the declared parameters; **0c** the true message for a binding or parameter that reuses a prelude name, `` `max` is provided by the prelude, so a binding cannot use it ``, help `choose a different name for this binding`; **0d** B1. They help `List.map` and every prelude function, and land before 3b | `make -C blorp test` each; no seed change (diagnostics only) |
+| 1. Compiler and module | the label through syntax, builtins, check, specialize (`FilterElements(MapCallback)`), own, verify, evaluate, emit; `parallel.brp` added **not** in the prelude, so the seed never reads it; the e2e fixtures import it explicitly | `make -C blorp test`; Seed CI; self-compile ceilings below |
+| 2. Rotation | pin a seed built from step 1's commit | all three gates in `blorp/AGENTS.md` |
+| 3. Prelude, removal, docs | the prelude row; `parallel_map` removed from `concurrency.brp`; the migration; README | `make -C blorp test`; Seed CI; `self-compile-cost`; the map-only gate |
+
+Step 1 may land the module because a module is loaded only when imported; the
+seed reads `parallel.brp` only at step 3, after rotation. Fixtures written at
+step 1 lose their explicit import at step 3.
+
+## 10. Costs
+
+**Map-only pipeline against `parallel_map`** (probes `cost_*`, `-O2`,
+instructions retired, three runs each; raw samples in `RUN_RECORD.md`):
+
+| Workload, threads | `parallel_map` (median) | `parallel(... map)` | Difference |
+| --- | ---: | ---: | ---: |
+| Heavy, 1 | 8,163.8 M | 8,169.3 M | +0.07% |
+| Heavy, 4 | 8,116.8 M | 8,134.2 M | +0.21% |
+| Light, 1 | 76.7 M | 76.5 M | -0.3% |
+
+**The gate runs on the light workload (20,000 calls of 100 elements) at
+`BLORP_THREADS=1`:** the heavy one hides the wrapper and 4 threads swing 505 M
+to 914 M from pool wakes. The mechanism is three pass-through calls per
+`parallel` call (`parallel`, the pipeline, the wrapper) with no dup or drop, so
+the difference is a few dozen instructions a call. Ceiling: +1% instructions
+and identical allocations at 1, 4 and unset threads. The pool's idle spin,
+which makes 4-thread instruction counts noisy, belongs in `CONCURRENCY_PLAN.md`
+as a landing-2b finding; it is not 3b's to fix.
+
+**`filter`'s scaling.** Target: at least 3.0x at 4 threads for a CPU-bound
+predicate (`map` gave 3.48x), exact output against `List.filter` at all thread
+counts, and the allocation counts in 5.
+
+**When to stop deferring the parallel compaction.** Measure three workloads,
+CPU-bound Int, cheap Int and cheap String (each kept String costs an atomic
+acquire), as wall time at 4 threads interleaved as landing 3 ran it (seven
+runs after a warm-up), plus a 1-thread instruction comparison against
+`List.filter`. If the serial pass is over 5% of a workload's 4-thread time, or
+1-thread filter is slower than `List.filter`, open the parallel compaction as
+its own landing. Its design is recorded: pass 1 accumulates per-block kept
+counts as it writes flags, so no third pass is needed; a serial prefix over
+blocks then lets pass 2 copy blocks in parallel.
+
+**Self-compile cost, step 1.** `parallel.brp` is not loaded by `src`, so the
+compiler's C must be identical. Landing 3 reached +0.0476% instructions and +1
+allocation. Ceilings on the fixed-input row: allocations at most +2,
+instructions at most +0.10%, C identical. Filter jobs join the existing
+`pool_jobs` list (`emit.brp:4107`); a separate List would cost about 0.1%,
+because each extra List `program_inventory` carries is dup'd and dropped once
+per operation.
+
+**Self-compile cost, step 3 (the prelude row).** Measured with the scratch
+library: C identical (`cmp`, 33,115,094 bytes), instructions +0.10% (78,947.6 M
+to 79,026.7 M, three runs each, spread 0.1%), allocations +0.051%, peak heap
++0.010%. Ceilings: +0.3% instructions, +0.1% allocations, +0.05% peak heap.
+E2e compile ceilings are each program's measured cost plus 15%
+(`harness.brp:319`), so a +0.05% row cannot approach one; step 3 confirms by
+running the suite.
+
+**Lines.** Estimated from sketches, so exceeding a ceiling triggers a growth
+audit. Landing 3's native cost +533 production and +725 tests; its eight
+fixtures were +277 of those tests.
+
+| Step | Production | Tests, by kind |
+| --- | ---: | --- |
+| 0a | +40 | +60: the six List functions, the user-module case |
+| 0b | +30 | +40 |
+| 0c | +25 | +40: local, parameter, function, type |
+| 0d | +40 (spike first) | +70: `parallel(square)`, a lambda returning an Int, one returning a List |
+| **Step 0** | **+135** | **+210** |
+| 1 | +310: emit job +130, label, contract and restriction +60, specialize +25, verify +35, evaluate +10, own +5, `parallel.brp` +45 | +770: fixture library root +140 (precedent 143), verify +110, check +60, emit and label lists +50, about 12 e2e fixtures at 3 thread counts +410 |
+| 2 | 0 | 0 |
+| 3 | -5 | +100: refusals and diagnostics in 7, less the rewrites |
+
+Ceilings: step 0, +170 production and +260 tests; step 1, +380 and +900; step 3,
++10 and +140.
+
+## 11. Tests and bites
+
+Each is shown to bite by breaking the protected behavior. Steps in brackets.
+
+- **[0a]** Each of `map`, `filter`, `any`, `all`, `find`, `sort_by` with an
+  impure function; a user-module callee keeps the old text. Bite: key on
+  nothing and the user case changes.
+- **[0b]** The arity help for `values.parallel().map(square)` and a plain
+  function; **[0c]** each binding kind; **[0d]** the three wrong pipelines,
+  each with exact message, help and span.
+- **[1] Order.** `filter` and `map` over 10,000 Ints at 1, 4 and unset threads,
+  six positions and the sum; bite: write kept elements in reverse.
+- **[1] Emptiness.** Empty, all-kept (1 allocation, no copies), all-rejected
+  (1) and mixed (2), with exact counts; bite: skip the buffer's free, which
+  leaks in the strict build.
+- **[1] Owning elements.** Strings kept and rejected, balanced, ASan; bite: omit
+  a kept element's acquire.
+- **[1] Known callbacks.** A named function, a lambda capturing a List, and a
+  stored closure through `filter`; a `map` then `filter` then `map` chain equal
+  to List's; bite: verify's pinned-parameter check removed.
+- **[1] Nesting.** `parallel` inside a callback and inside a block's task.
+- **[1] Check and restriction.** A user module and a library module declaring
+  either native; a fixture library root.
+- **[1] Verify.** Landing 3's cases for the filter call: wrong result, owned
+  parameter, second and third parameters, a closure of the wrong type.
+- **[1] ThreadSanitizer.** The fixtures at 4 threads; bite: a piece that writes
+  the length, or a flag stored as a bit.
+- **[3] Refusals.** Each row of 7 with its message; the lambda forms in 7.
+- **[3] Identity.** Every fixture other than the migrated ones compiles to the
+  same C as the base.
+
+## Settled by the coordinator after review
+
+- **No teaching help per type for the refusals in 7.** The ergonomics review
+  found the same texts equally unhelpful for a plain `List` (`items[0]`,
+  `length`), so they are not this design's problem. The general fix, a note
+  on "no method X for T" that lists T's methods in scope ("ParallelList[Int]
+  has map, filter"), is a follow-up of its own, outside 3b.
