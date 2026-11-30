@@ -220,7 +220,8 @@ private record VerificationFacts {
     first_owner: Int,
     parameters: List[ValueId],
     -- The program's constant catalogue, which every block shares.
-    constants: List[ConcreteConstant]
+    constants: List[ConcreteConstant],
+    owner_types: List[TypeRef]
 }
 
 
@@ -354,13 +355,14 @@ private pure func known_owner(
 
 
 private pure func validate_next_owner(
-    first_owner: Int,
+    state: VerificationFacts,
     owners: List[OwnerState],
     id: OwnerId,
+    value_type: TypeRef,
     span: Span
 ) -> Result[Void, Diagnostic]:
     ordinal = id.owner_number()
-    next_owner = first_owner + owners.length()
+    next_owner = state.first_owner + owners.length()
 
     if ordinal < 0:
         Err(verification_error(span, "negative owner identity"))
@@ -369,7 +371,19 @@ private pure func validate_next_owner(
     else if ordinal != next_owner:
         Err(verification_error(span, "owner identity is not the next function ordinal"))
     else:
-        Ok(void)
+        match state.owner_types.get(ordinal):
+            None:
+                Err(verification_error(span, "owner type table is missing owner ${ordinal}"))
+            Some(published):
+                if published == value_type:
+                    Ok(void)
+                else:
+                    Err(
+                        verification_error(
+                            span,
+                            "owner type table disagrees with owner ${ordinal}"
+                        )
+                    )
 
 
 private pure func argument_value(argument: OwnedArgument) -> ValueId:
@@ -399,7 +413,19 @@ private pure func verify_borrow(
     owners: List[OwnerState]
 ) -> Result[Void, Diagnostic]:
     borrowed ?= state.known_value(borrow.value, span)
+    borrow.verify_known_borrow(borrowed, state, span, discharged, owners)
 
+
+-- The caller resolved this borrow's exact value. Ancestors still resolve
+-- their own value through verify_borrow before validating its lifetime.
+private pure func verify_known_borrow(
+    borrow: BorrowedValue,
+    borrowed: KnownValue,
+    state: VerificationFacts,
+    span: Span,
+    discharged: List[Bool],
+    owners: List[OwnerState]
+) -> Result[Void, Diagnostic]:
     managed: Void ?= match borrowed.result:
         UnmanagedResult: Err(verification_error(span, "borrow requires a managed value"))
         _: Ok(void)
@@ -747,7 +773,7 @@ private pure func verify_argument(
                     Err(error):
                         Err(error)
             BorrowedArgument(borrow):
-                borrow.verify_borrow(state, span, discharged, owners)
+                borrow.verify_known_borrow(known, state, span, discharged, owners)
 
 
 -- Borrow validation uses the complete pre-call state, in which each
@@ -2655,7 +2681,12 @@ private pure func introduce_join_parameter(
                 UnmanagedJoinParameter(_):
                     Err(verification_error(parameter.span, "managed result requires an owner"))
                 ManagedJoinParameter(_, owner):
-                    match state.first_owner.validate_next_owner(owners, owner, parameter.span):
+                    match state.validate_next_owner(
+                        owners,
+                        owner,
+                        parameter.value_type,
+                        parameter.span
+                    ):
                         Ok(_):
                             owners = owners.append(ActiveOwner(parameter.id))
                             Ok(void)
@@ -2804,9 +2835,10 @@ private pure func verify_operations(
                                             None:
                                                 Ok(void)
                                             Some(id):
-                                                match state.first_owner.validate_next_owner(
+                                                match state.validate_next_owner(
                                                     owners,
                                                     id,
+                                                    candidate.value_type,
                                                     definition.span
                                                 ):
                                                     Err(error):
@@ -2900,16 +2932,20 @@ private pure func verify_operations(
                                 Ok(void)
 
             AcquireOwner(id, borrow, span):
-                match borrow.verify_borrow(state, span, discharged, owners):
+                match state.known_value(borrow.value, span):
                     Err(error):
                         Err(error)
-                    Ok(_):
-                        match state.first_owner.validate_next_owner(owners, id, span):
+                    Ok(value):
+                        match borrow.verify_known_borrow(value, state, span, discharged, owners):
                             Err(error):
                                 Err(error)
                             Ok(_):
-                                owners = owners.append(ActiveOwner(borrow.value))
-                                Ok(void)
+                                match state.validate_next_owner(owners, id, value.value_type, span):
+                                    Err(error):
+                                        Err(error)
+                                    Ok(_):
+                                        owners = owners.append(ActiveOwner(borrow.value))
+                                        Ok(void)
             DropOwner(id, span):
                 match id.verified_drop(span, state, discharged, owners):
                     Err(error):
@@ -4907,7 +4943,8 @@ private pure func verify_function(
             values = [],
             first_owner = 0,
             parameters = [],
-            constants = program.constants
+            constants = program.constants,
+            owner_types = function.owner_types
         },
         discharged = [],
         owners = []
@@ -4931,7 +4968,7 @@ private pure func verify_function(
 
     returned ?= function.result.verify_transfer(state, function.return_type, unions, records)
 
-    verified.pending.verify_joins(
+    extent ?= verified.pending.verify_joins(
         None,
         state.block_end(),
         function.parameters,
@@ -4939,6 +4976,16 @@ private pure func verify_function(
         unions,
         records
     )
+
+    if function.owner_types.length() == extent.next_owner:
+        Ok(extent)
+    else:
+        Err(
+            verification_error(
+                compiler_span(),
+                "owner type table length does not match verified owner count"
+            )
+        )
 
 
 -- A callable invocation and the entry wrapper pass every argument borrowed,

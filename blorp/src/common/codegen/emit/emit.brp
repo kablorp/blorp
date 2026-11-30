@@ -210,7 +210,6 @@ import:
             MissingUnionLayout,
             MissingRecordLayout,
             MissingOwnerType,
-            MissingValueType,
             MissingRuntimeArgument,
             MissingFunctionRow,
             MissingJoinTransfer,
@@ -2544,74 +2543,6 @@ private pure func append_owned_definition(
                 Err(error): Err(error)
 
 
--- Disposable owner-type projection of accepted IR; value types stay local.
-private pure func owner_types(function: OwnedFunction) -> Result[List[TypeRef], Diagnostic]:
-    blocks = function.function_blocks()
-    var values: List[TypeRef] = []
-    var owners: List[TypeRef] = []
-    var failure: Option[Diagnostic] = None
-
-    for block in blocks:
-        for header in block.headers:
-            fact = header.parameter.join_parameter()
-            values = values.append(fact.value_type)
-
-            match header.parameter:
-                UnmanagedJoinParameter(_): void
-                ManagedJoinParameter(_, _): owners = owners.append(fact.value_type)
-
-        for input in block.inputs:
-            fact = input.join_parameter()
-            values = values.append(fact.value_type)
-
-            match input:
-                UnmanagedJoinParameter(_): void
-                ManagedJoinParameter(_, _): owners = owners.append(fact.value_type)
-
-        for operation in block.operations:
-            match operation:
-                DefineValue(definition):
-                    values = values.append(definition.value_type)
-
-                    match definition.result:
-                        OwnedResult(_): owners = owners.append(definition.value_type)
-                        _: void
-                ExecuteJoin(join):
-                    for output in [join.result].concat(join.carried):
-                        parameter = output.join_parameter()
-                        values = values.append(parameter.value_type)
-
-                        match output:
-                            UnmanagedJoinParameter(_): void
-                            ManagedJoinParameter(_, _): owners = owners.append(parameter.value_type)
-
-                ExecuteLoop(loop):
-                    for output in [loop.result].concat(loop.carried):
-                        parameter = output.join_parameter()
-                        values = values.append(parameter.value_type)
-
-                        match output:
-                            UnmanagedJoinParameter(_): void
-                            ManagedJoinParameter(_, _): owners = owners.append(parameter.value_type)
-
-                AcquireOwner(_, borrowed, span):
-                    match values.get(borrowed.value.value_number()):
-                        Some(value_type):
-                            owners = owners.append(value_type)
-                        None:
-                            failure = Some(render(span, MissingValueType(borrowed.value)))
-                            break
-                DropOwner(_, _):
-                    void
-
-        if failure.is_some():
-            break
-
-    match failure:
-        Some(error): Err(error)
-        None: Ok(owners)
-
-
 -- DestroyNested drops a child inside a drop helper, whose C parameter `depth`
 -- counts the counted releases running below it (RELEASE_RUNTIME).
 private fixed union OwnershipAction:
@@ -3793,8 +3724,14 @@ private pure func append_function(
     records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
     header ?= "".append_signature(function, index, unions)
-    types ?= function.owner_types()
-    body ?= "".append_ownership_operations(function.operations, unions, types, records, None)
+
+    body ?= "".append_ownership_operations(
+        function.operations,
+        unions,
+        function.owner_types,
+        records,
+        None
+    )
 
     -- The comment names the source function in profiles of the generated program.
     Ok(
@@ -4050,107 +3987,6 @@ private pure func type_list_layouts(value_type: TypeRef) -> List[ListLayout]:
         _: []
 
 
--- One transient traversal item. H has no synthetic value definition, so its
--- types enter the value projection when this child interval is visited.
-private record EmissionBlock {
-    headers: List[own.OwnedLoopHeader],
-    inputs: List[own.OwnedJoinParameter],
-    operations: List[OwnershipOperation]
-}
-
-
-private pure func function_blocks(function: OwnedFunction) -> List[EmissionBlock]:
-    append_block([], function.operations, [], [])
-
-
-private pure func append_selection_blocks(
-    blocks: List[EmissionBlock],
-    selection: own.OwnedSelection
-) -> List[EmissionBlock]:
-    var collected = blocks
-
-    for node in selection.nodes:
-        match node:
-            own.TestVariant(_, _, _, _) | own.TestListLength(_, _, _, _) | own.TestLiteral(_, _, _, _):
-                void
-            own.EnterArm(edge):
-                collected = collected.append_block(edge.operations, [], [])
-
-    collected
-
-
-private pure func append_loop_blocks(
-    blocks: List[EmissionBlock],
-    block: own.OwnedLoopBlock,
-    headers: List[own.OwnedLoopHeader],
-    inputs: List[own.OwnedJoinParameter]
-) -> List[EmissionBlock]:
-    blocks
-        .append_block(block.operations, headers, inputs)
-        .append_loop_tail_blocks(block.tail)
-
-
-private pure func append_loop_tail_blocks(
-    blocks: List[EmissionBlock],
-    tail: own.OwnedLoopTail
-) -> List[EmissionBlock]:
-    var collected = blocks
-
-    match tail:
-        own.ExitLoop(_):
-            void
-        own.MatchLoop(matched):
-            collected = collected.append_selection_blocks(matched.selection)
-
-            for arm in matched.arms:
-                collected = collected.append_loop_blocks(arm.body, [], arm.inputs)
-
-    collected
-
-
-private pure func append_block(
-    blocks: List[EmissionBlock],
-    operations: List[OwnershipOperation],
-    headers: List[own.OwnedLoopHeader],
-    inputs: List[own.OwnedJoinParameter]
-) -> List[EmissionBlock]:
-    var collected: List[EmissionBlock] = blocks.append({
-        headers = headers,
-        inputs = inputs,
-        operations = operations
-    })
-
-    for operation in operations:
-        match operation:
-            ExecuteJoin(join):
-                collected = collected.append_selection_blocks(join.selection)
-
-                for arm in join.arms:
-                    collected = collected.append_block(arm.operations, [], arm.inputs)
-
-                    match arm.exit:
-                        own.Yield(_):
-                            void
-                        own.TransferLoop(_, tail):
-                            collected = collected.append_loop_tail_blocks(tail)
-            ExecuteLoop(loop):
-                acquisitions: List[OwnershipOperation] = loop.entry_acquisitions.map(
-                    pure func(acquisition):
-                        AcquireOwner(
-                            acquisition.owner,
-                            acquisition.borrow,
-                            loop.result.join_parameter().span
-                        )
-                )
-
-                collected = collected.append_block(acquisitions, [], [])
-                collected = collected.append_loop_blocks(loop.body, loop.headers, [])
-            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _):
-                void
-
-    collected
-
-
 -- What emission inventories, found in one walk of the verified program: the
 -- type of every declared field and payload and of every defined value, and
 -- every runtime operation called. The list layouts read the types, the list
@@ -4231,7 +4067,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         if skipped:
             continue
 
-        for block in function.function_blocks():
+        for block in own.ownership_blocks(function.operations):
             for header in block.headers:
                 types = types.append(header.parameter.join_parameter().value_type)
 

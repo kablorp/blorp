@@ -1,0 +1,355 @@
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(Int64Format),
+        Diagnostic,
+        DiagnosticKind(CompilerFault),
+        Entrypoint(NoArguments),
+        EntryResult(IntegerExitStatus),
+        Span,
+        compiler_span
+    ../../../support/list_update_inputs: placeholder_label
+    ../../../support/ownership_inputs: InputIds, input_ids, span
+
+
+-- Only opaque value and function identities come from lowering. Ownership,
+-- expected type rows and every malformed table below are authored independently.
+private pure func program_with(ids: InputIds, body: own.OwnedFunction) -> own.OwnershipProgram:
+    main: own.OwnedFunction = {
+        label = placeholder_label("main"),
+        parameters = [],
+        return_type = specialized.IntegerType(Int64Format),
+        owner_types = [],
+        operations = [
+            own.DefineValue({
+                id = ids.first,
+                value_type = specialized.IntegerType(Int64Format),
+                operation = own.IntegerDefinition(Int64Format, 0),
+                result = own.UnmanagedResult,
+                span = span(1)
+            })
+        ],
+        result = own.UnmanagedReturn(ids.first)
+    }
+
+    {
+        records = [],
+        unions = [],
+        constants = [],
+        evaluation_order = [],
+        functions = [main, body],
+        entrypoint = NoArguments(ids.entrypoint, IntegerExitStatus)
+    }
+
+
+private pure func worker(
+    operations: List[own.OwnershipOperation],
+    result: lower.ValueId,
+    parameters: List[own.OwnedParameter],
+    types: List[specialized.TypeRef]
+) -> own.OwnedFunction:
+    {
+        label = placeholder_label("worker"),
+        parameters = parameters,
+        return_type = specialized.StringType,
+        owner_types = types,
+        operations = operations,
+        result = own.OwnedReturn(result, own.owner_id(0))
+    }
+
+
+private pure func parameter(value: lower.ValueId, owned: Bool) -> own.OwnershipOperation:
+    result: own.ResultOwnership = if owned:
+        own.OwnedResult(own.owner_id(0))
+    else:
+        own.BorrowedResult(own.ParameterBorrow(value))
+
+    own.DefineValue({
+        id = value,
+        value_type = specialized.StringType,
+        operation = own.ParameterDefinition(0),
+        result = result,
+        span = span(10)
+    })
+
+
+private pure func parameter_rows(owned: Bool) -> List[own.OwnedParameter]:
+    [own.ManagedParameter({ value_type = specialized.StringType, owned = owned })]
+
+
+private pure func output(value: lower.ValueId, owner: Int, at: Int) -> own.OwnedJoinParameter:
+    own.ManagedJoinParameter(
+        { id = value, value_type = specialized.StringType, span = span(at) },
+        own.owner_id(owner)
+    )
+
+
+private pure func nested_worker(ids: InputIds) -> own.OwnedFunction:
+    loop: own.OwnedLoop = {
+        result = output(ids.fourth, 3, 50),
+        carried = [],
+        entry_acquisitions = [
+            {
+                owner = own.owner_id(4),
+                borrow = { value = ids.third, source = own.OwnerBorrow(own.owner_id(2)) }
+            }
+        ],
+        headers = [
+            {
+                parameter = output(ids.fifth, 5, 60),
+                initial = own.OwnedReturn(ids.third, own.owner_id(4))
+            }
+        ],
+        body = {
+            operations = [],
+            tail = own.ExitLoop(
+                own.Break({
+                    value = own.OwnedReturn(ids.fifth, own.owner_id(5)),
+                    carried = [],
+                    span = span(65)
+                })
+            )
+        }
+    }
+
+    join: own.OwnedJoin = {
+        result = output(ids.second, 0, 20),
+        carried = [],
+        entering = [],
+        selection = {
+            scrutinee = own.BorrowedArgument({
+                value = ids.first,
+                source = own.ParameterBorrow(ids.first)
+            }),
+            entry = model.decision_node_id(0),
+            nodes = [
+                own.EnterArm({
+                    arm = model.match_arm_id(0),
+                    operations = [
+                        own.AcquireOwner(
+                            own.owner_id(1),
+                            { value = ids.first, source = own.ParameterBorrow(ids.first) },
+                            span(30)
+                        )
+                    ],
+                    transfers = [own.OwnedReturn(ids.first, own.owner_id(1))]
+                })
+            ]
+        },
+        arms = [
+            {
+                id = model.match_arm_id(0),
+                inputs = [output(ids.third, 2, 40)],
+                operations = [own.ExecuteLoop(loop), own.DropOwner(own.owner_id(2), span(70))],
+                exit = own.Yield({
+                    transfer = own.OwnedReturn(ids.fourth, own.owner_id(3)),
+                    carried = []
+                })
+            }
+        ]
+    }
+
+    worker(
+        [parameter(ids.first, False), own.ExecuteJoin(join)],
+        ids.second,
+        parameter_rows(False),
+        [
+            specialized.StringType,
+            specialized.StringType,
+            specialized.StringType,
+            specialized.StringType,
+            specialized.StringType,
+            specialized.StringType
+        ]
+    )
+
+
+private pure func rejection_is(error: Diagnostic, message: String, at: Span) -> Bool:
+    (error.message == "ownership verification failed: " + message)
+        .and(error.help == "report this compiler error with the input program")
+        .and(error.kind == CompilerFault)
+        .and(error.span == at)
+        .and(error.note.is_none())
+
+
+private pure func rejects(
+    ids: InputIds,
+    function: own.OwnedFunction,
+    message: String,
+    at: Span
+) -> Bool:
+    match verify(program_with(ids, function)):
+        Ok(_): False
+        Err(error): rejection_is(error, message, at)
+
+
+pure func test_nested_table_uses_the_final_verified_extent() -> Bool:
+    match input_ids():
+        Err(_): False
+        Ok(ids): verify(program_with(ids, nested_worker(ids))).is_ok()
+
+
+pure func test_owned_definition_type_is_checked() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            literal: own.OwnershipOperation = own.DefineValue({
+                id = ids.first,
+                value_type = specialized.StringType,
+                operation = own.StringDefinition("text"),
+                result = own.OwnedResult(own.owner_id(0)),
+                span = span(10)
+            })
+
+            rejects(
+                ids,
+                worker([literal], ids.first, [], [specialized.ListType(specialized.StringType)]),
+                "owner type table disagrees with owner 0",
+                span(10)
+            )
+
+
+pure func test_owned_parameter_type_is_checked() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            rejects(
+                ids,
+                worker([parameter(ids.first, True)], ids.first, parameter_rows(True), [
+                    specialized.ListType(specialized.StringType)
+                ]),
+                "owner type table disagrees with owner 0",
+                span(10)
+            )
+
+
+pure func test_acquisition_type_is_checked() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            acquired: own.OwnershipOperation = own.AcquireOwner(
+                own.owner_id(0),
+                { value = ids.first, source = own.ParameterBorrow(ids.first) },
+                span(15)
+            )
+
+            rejects(
+                ids,
+                worker([parameter(ids.first, False), acquired], ids.first, parameter_rows(False), [
+                    specialized.ListType(specialized.StringType)
+                ]),
+                "owner type table disagrees with owner 0",
+                span(15)
+            )
+
+
+private pure func rejects_nested_row(ordinal: Int, at: Int) -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            function = nested_worker(ids)
+
+            rejects(
+                ids,
+                { function |
+                    owner_types = function.owner_types.set(
+                        ordinal,
+                        specialized.ListType(specialized.StringType)
+                    )
+                },
+                "owner type table disagrees with owner ${ordinal}",
+                span(at)
+            )
+
+
+pure func test_join_result_type_is_checked() -> Bool:
+    rejects_nested_row(0, 20)
+
+
+pure func test_selection_edge_type_is_checked() -> Bool:
+    rejects_nested_row(1, 30)
+
+
+pure func test_arm_input_type_is_checked() -> Bool:
+    rejects_nested_row(2, 40)
+
+
+pure func test_loop_result_type_is_checked() -> Bool:
+    rejects_nested_row(3, 50)
+
+
+pure func test_loop_entry_acquisition_type_is_checked() -> Bool:
+    rejects_nested_row(4, 50)
+
+
+pure func test_loop_header_type_is_checked() -> Bool:
+    rejects_nested_row(5, 60)
+
+
+pure func test_truncated_nested_table_is_rejected() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            function = nested_worker(ids)
+
+            rejects(
+                ids,
+                { function |
+                    owner_types = [
+                        specialized.StringType,
+                        specialized.StringType,
+                        specialized.StringType,
+                        specialized.StringType,
+                        specialized.StringType
+                    ]
+                },
+                "owner type table is missing owner 5",
+                span(60)
+            )
+
+
+pure func test_surplus_nested_table_is_rejected() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            function = nested_worker(ids)
+
+            rejects(
+                ids,
+                { function | owner_types = function.owner_types.append(specialized.StringType) },
+                "owner type table length does not match verified owner count",
+                compiler_span()
+            )
+
+
+TESTS: TestSuite = {
+    description = "Independent verification of published owner types",
+    tests = [
+        (
+            "nested table uses the final verified extent",
+            test_nested_table_uses_the_final_verified_extent
+        ),
+        ("owned definition type is checked", test_owned_definition_type_is_checked),
+        ("owned parameter type is checked", test_owned_parameter_type_is_checked),
+        ("acquisition type is checked", test_acquisition_type_is_checked),
+        ("join result type is checked", test_join_result_type_is_checked),
+        ("selection edge type is checked", test_selection_edge_type_is_checked),
+        ("arm input type is checked", test_arm_input_type_is_checked),
+        ("loop result type is checked", test_loop_result_type_is_checked),
+        ("loop entry acquisition type is checked", test_loop_entry_acquisition_type_is_checked),
+        ("loop header type is checked", test_loop_header_type_is_checked),
+        ("truncated nested table is rejected", test_truncated_nested_table_is_rejected),
+        ("surplus nested table is rejected", test_surplus_nested_table_is_rejected)
+    ]
+}
