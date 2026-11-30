@@ -76,9 +76,10 @@ Six rules:
      parallel; an impure task runs as a fiber, and waits on time, I/O and
      other tasks.
    - **Purity.** A block of only pure tasks may appear in a pure function.
-   - **The other two forms always use fibers.** `concurrent for` and
-     `concurrent_map` take bodies whose purity they cannot see. Pure data
-     parallelism is `parallel_map`.
+   - **The other two forms always use fibers.** `first:` rejects a pure
+     branch, and `concurrently` takes its work through an ordinary `func`
+     parameter, whose purity it cannot see. Pure data parallelism is
+     `parallel_map`.
    - **Why one block.** For pure work, the first draft's two blocks computed
      the same thing and differed only in speed, so Keith merged them
      (decision 16). The two mechanisms stay separate.
@@ -111,10 +112,11 @@ Six rules:
 ## Usage
 
 **Data parallelism is being redesigned** (Keith, 2026-11-30). `parallel_map`
-and `concurrent_map` give way to `parallel` and its impure counterpart, which
-take a pipeline over an opaque list: see landing 3b and landing 5 under
-"Landings". The examples below keep the old names until those landings
-replace them.
+and `concurrent_map` give way to `parallel` and its impure counterpart,
+`concurrently`, which take a pipeline over an opaque list: see landing 3b
+and landing 5 under "Landings". Fan-out goes through `concurrently` too,
+and a plain `for` stays sequential (decision 10). The examples below keep
+`parallel_map` until landing 3b replaces it.
 
 ### Pure tasks, which come first
 
@@ -309,30 +311,37 @@ The MVP surface:
 - `First`, with `Finished` and `Timeout`;
 - `sleep`, `timeout` and `cancelled`;
 - `Duration`, with `milliseconds` and `seconds`;
-- `concurrent_map`, below, which needs no channels;
+- `concurrently`, below, which needs no channels;
 - the testing entry point `simulate`.
 
-### Concurrent loops and bounded fan-out
+### Bounded fan-out with `concurrently`
 
-**`concurrent for` runs each iteration as its own task,** always as a fiber,
-and waits for all of them, wherever it appears. A plain `for` is always
-sequential, even inside `concurrent:`. A line therefore shows on its face
-whether it fans out.
+**`concurrently` runs impure work over a List, one fiber per element**
+(Keith, 2026-11-30). It is the impure counterpart of landing 3b's
+`parallel`: `values.concurrently(func(items): items.map(fetch))` runs the
+pipeline over a `ConcurrentList` and returns a `List` in input order. A
+bound caps how many fibers run at once, and the call returns once every
+one has finished. A plain `for` is always sequential, even inside
+`concurrent:`, so a line still shows on its face whether it fans out.
+
+Landing 5 settles two details:
+- **The bound.** `concurrent_map` required a limit, and `concurrently`
+  keeps one, in a form landing 5 decides. The examples below leave it out.
+- **Fan-out with no results.** Work done only for its effects needs an
+  effect-only operation on `ConcurrentList`, such as `each`. `read_all`
+  below assumes `each`.
 
 ```blorp
--- One task per file. The close runs once every iteration has finished.
--- concurrent for starts every iteration at once: for many paths, use a
--- bounded worker pool, as below.
+-- One task per file. The close runs once every task has finished.
+-- each stands in for the effect-only operation landing 5 decides.
 func read_all(paths: List[Path], lines: Channel[String]):
-    concurrent for path in paths:
-        send_lines(path, lines)
+    paths.concurrently(func(items): items.each(func(path): send_lines(path, lines)))
     lines.close()
 ```
 
-`concurrent for` has no bound, and each iteration is a fiber. Linux allows
-about 32,000 of them at its default mapping limit, so bound any loop over
-data of unknown size. For a bound, or for results in input order, use
-`concurrent_map`:
+Linux allows about 32,000 fibers at its default mapping limit, so fan-out
+over data of unknown size needs the bound. Results come back in input
+order:
 
 ```blorp
 union Outcome:
@@ -341,9 +350,10 @@ union Outcome:
     TimedOut
 
 
--- At most four suites run at once, each with its own deadline.
+-- Each suite runs with its own deadline, and the bound limits how many run
+-- at once.
 func run_suites(suites: List[Suite]) -> List[Outcome]:
-    suites.concurrent_map(4, run_one)
+    suites.concurrently(func(items): items.map(run_one))
 
 
 func run_one(suite: Suite) -> Outcome:
@@ -356,19 +366,21 @@ func run_one(suite: Suite) -> Outcome:
         Timeout: TimedOut
 ```
 
-`parallel_map` takes a pure function and no bound, because the pool already
-has one thread per core. `concurrent_map` takes any function, through an
-ordinary parameter, and requires a bound, because waiting work has no
-natural limit. A limit below 1 is treated as 1.
+`parallel` takes a pure pipeline and no bound, because the pool already
+has one thread per core. `concurrently` takes impure work, through an
+ordinary `func` parameter, and keeps a bound, because waiting work has no
+natural limit. `concurrent_map` treated a limit below 1 as 1; landing 5
+decides the bound's form.
 
 **Work that discovers more work** nests blocks, so each task's parent stays
 visible:
 
 ```blorp
 func check_tree(directory: Path) -> List[Problem]:
+    subdirectories: List[Path] = directory.subdirectories()
     concurrent:
         here: List[Problem] = check_files(directory)
-        below: List[List[Problem]] = directory.subdirectories().concurrent_map(4, check_tree)
+        below: List[List[Problem]] = subdirectories.concurrently(func(items): items.map(check_tree))
     here.concat(flattened(below))
 ```
 
@@ -426,7 +438,10 @@ help: a channel ends only when it is closed; call close() after its last produce
 
 ```blorp
 func process_all(jobs: Channel[Job], results: Channel[Outcome]):
-    concurrent for _ in 0..4:
+    concurrent:                                  -- four tasks, one per worker
+        work(jobs, results)
+        work(jobs, results)
+        work(jobs, results)
         work(jobs, results)
     results.close()
 
@@ -438,8 +453,9 @@ func work(jobs: Channel[Job], results: Channel[Outcome]):
     void
 ```
 
-A `concurrent for` over a channel starts one task per item, as fast as they
-arrive. The worker pool is its bounded form.
+A plain `for item in channel:` takes one item at a time, as each worker
+does. To handle several items at once, start several workers, as
+`process_all` does: the number of workers is the bound.
 
 **Choosing between channels.** A `first:` branch that is one channel
 operation, a call that resolves to `receive` or `send` in either call syntax,
@@ -508,7 +524,8 @@ phase ends each value's last obligation. The README says those labels
 "change where a program copies, never what it computes". The rule also has
 exceptions, such as a value a loop iteration inherits, which ends at the back
 edge. An explicit `close` is placed by the code that knows producing is done,
-usually after a `concurrent for`, as in `read_all`.
+usually after the `concurrently` call or `concurrent:` block that runs the
+producers, as in `read_all`.
 
 ### Cancelling natives
 
@@ -620,8 +637,7 @@ These are the ways a channel can deadlock:
 
 ```blorp
 func read_all(paths: List[Path], lines: Channel[String]):
-    concurrent for path in paths:
-        send_lines(path, lines)
+    paths.concurrently(func(items): items.each(func(path): send_lines(path, lines)))
     -- lines.close() is missing, so `for line in lines` in sum_scores waits forever
 ```
 
@@ -693,8 +709,8 @@ that never ends hangs `simulate`.
   under a kernel lock.
 
 **How users avoid deadlocks:**
-- close each channel after its last producer, usually just after a
-  `concurrent for`;
+- close each channel after its last producer, usually just after the
+  `concurrently` call or `concurrent:` block that runs the producers;
 - make consumers tasks of the same block as their producers;
 - put a `timeout` on any wait that depends on something outside the
   program;
@@ -707,8 +723,7 @@ that never ends hangs `simulate`.
 | --- | --- | --- |
 | `concurrent:` | block | each direct statement as a task, pure ones on the pool and impure ones as fibers; waits for all |
 | `parallel_map(f)` | List method | pure data parallelism, in order |
-| `concurrent for` | loop | each iteration as a fiber; waits for all |
-| `concurrent_map(Int, f)` | List method | bounded fan-out, as fibers, in input order |
+| `concurrently(pipeline)` | List method | impure work over a `ConcurrentList`, a fiber per element; bounded; waits for all; in input order |
 | `first:` | block | runs branches concurrently, takes the first, cancels the rest; always `First[A]` |
 | `First[A]`, `Finished`, `Timeout` | union | what every `first:` returns |
 | `timeout(Duration)` | clause of `first:` | the block's deadline |
@@ -720,7 +735,7 @@ that never ends hangs `simulate`.
 | `Message` | bound | a type a channel can carry |
 | `simulate`, `elapsed`, `Deadlock` | function, function in `time`, type | the deterministic test runtime |
 
-That is 2 blocks, two `for` forms, one bound, and about 15 functions and
+That is 2 blocks, one `for` form, one bound, and about 15 functions and
 types.
 
 `Duration` is in the `time` module. It is `Equatable` and `Orderable`, its
@@ -736,8 +751,10 @@ clock is in `time` too: `elapsed`, `sleep` and `sleep_until` (Keith,
 an ordinary parameter. Its purity is published from what it calls. The tasks
 are:
 - a direct statement of `concurrent:`;
-- the body of `concurrent for`;
 - a work branch of `first:`.
+
+`concurrently`'s work is already a function passed to an ordinary
+parameter, so it is checked as any closure is.
 
 Today's closure rules then settle most cases with their existing messages:
 - no `var` capture;
@@ -755,8 +772,8 @@ see it, with an exact message, help and span:
 | `?=` is not allowed in a task | `?= cannot leave a concurrent task` / `match the result inside the task, or use ?= after the block` |
 | A task may not assign an outer `var` | `a concurrent task cannot assign var total` / `bind the task's result, and assign it after the block` |
 | A `concurrent:` block in a pure function has only pure tasks | `fetch(url) is impure, so this concurrent block cannot be in a pure function` / `remove pure from the function, or keep only pure tasks in the block` |
-| `first:`, `concurrent for`, channels, time and `cancelled` are impure | `first is impure, so a pure function cannot use it` / `remove pure from the function` |
-| `parallel_map`'s function is pure | `parallel_map needs a pure function: read_text is impure` / `use concurrent_map for impure work` (until landing 5, `use a for loop for impure work`) |
+| `first:`, `concurrently`, channels, time and `cancelled` are impure | `first is impure, so a pure function cannot use it` / `remove pure from the function` |
+| `parallel_map`'s function is pure | `parallel_map needs a pure function: read_text is impure` / `use concurrently for impure work` (until landing 5, `use a for loop for impure work`) |
 | A `first:` branch may not be pure | `solve(puzzle) is pure, so first: cannot stop it` / `run pure work before or after the race, as its own concurrent: task` |
 | The work branches of `first:` have one type | `the branches of first: have different types: this one is Int, the first is Result[Page, String]` / `give every branch one type, for example by wrapping each in a variant of one union, as Event does` |
 | `timeout(...)` is a clause of `first:`, used once | `timeout(...) is the deadline of a first: block, so it cannot be used here` / `timeout takes no value; write it once, directly inside first:, where it ends the block with Timeout` |
@@ -1071,11 +1088,11 @@ the reference it is checked against under `simulate`.
 ### What the compiler needs
 
 1. **Syntax:**
-   - `concurrent:`, `first:` and `concurrent for`. These are contextual
-     words, as `fixed` is, recognized only at the head of a statement or
-     initializer, before `:` and a newline. `first` appears on 628 lines of
-     `src` today, and `first: T = value` is a valid annotated binding, so the
-     parser needs two tokens of lookahead;
+   - `concurrent:` and `first:`. These are contextual words, as `fixed`
+     is, recognized only at the head of a statement or initializer, before
+     `:` and a newline. `first` appears on 628 lines of `src` today, and
+     `first: T = value` is a valid annotated binding, so the parser needs
+     two tokens of lookahead;
    - the unused `select` and `detach` keywords are released.
 2. **Check:**
    - the rules above;
@@ -4923,7 +4940,9 @@ compiled code.
        `concurrent_map`: `values.concurrently(func(items): items.map(fetch))`
        over a `ConcurrentList`, in the shape of landing 3b. Keith suggested
        the name on 2026-11-30, beside `concurrent`; landing 5 settles the
-       name and the bound.
+       name and the bound. All fan-out goes through it (Keith, 2026-11-30;
+       decision 10), so landing 5 also decides an effect-only operation on
+       `ConcurrentList`, such as `each`, for fan-out with no results.
      - **`Duration`** is on main already, in `time`, in this plan's shape
        (`GAMES_PLAN.md` W0, landing 4): landing 5 reuses it. `elapsed`,
        `sleep` and `sleep_until` are in `time` too, in their pre-fiber
@@ -4968,7 +4987,7 @@ compiled code.
    with timeouts: exactly the MVP's shape, outside compiler source.
 6. **Channels:**
    - `Channel[T]` and the `Message` bound;
-   - `concurrent for`, and `for item in channel:`;
+   - `for item in channel:`;
    - channel branches in `first:`;
    - Spike K's design changes 7 and 8.
 
@@ -5009,7 +5028,8 @@ Keith settled these on 2026-11-24:
 8. **No task-group value.**
 9. **Channels close explicitly, and are one handle.**
 10. **`concurrent for`** runs each iteration as a task. A plain `for` is
-    always sequential.
+    always sequential. Replaced on 2026-11-30 (Keith): `concurrent for` is
+    dropped for `concurrently`; a plain `for` stays sequential.
 11. **A channel's element type contains no `Channel` or callable,** so
     queues of closures are ruled out. This is enforced by the `Message`
     bound (decision 19).
@@ -5054,8 +5074,8 @@ Keith settled these on 2026-11-24:
 - **A cancelled `first:` with no winner returns `Timeout`,** with or without
   a deadline.
 - **`concurrent for` and `concurrent_map` always run fibers.** Only
-  `concurrent:`'s direct statements are placed by purity. (`concurrent_map`
-  has since given way to landing 5's `concurrently`, Keith, 2026-11-30.)
+  `concurrent:`'s direct statements are placed by purity. (Both have since
+  given way to landing 5's `concurrently`, Keith, 2026-11-30.)
 - **Deadlocks:** outside `simulate`, a deadlock stops the program without
   running user code, after writing its report.
 - **The blocks are contextual words.**
@@ -5168,8 +5188,8 @@ Also folded in from round 2:
 - the qualified determinism claim;
 - the 64 KiB stack guard and defined failures;
 - channels confined to `simulate`;
-- `concurrent_map` (now landing 5's `concurrently`) and `concurrent for`
-  always running fibers;
+- `concurrent_map` and `concurrent for` (both now landing 5's
+  `concurrently`) always running fibers;
 - task purity published by check;
 - `cancelled().not()`, final `void`s and other corrected examples;
 - the transitions module public for tests;

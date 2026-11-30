@@ -71,8 +71,9 @@ done.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own, and a decision on the buffered
       round trip's remaining gap.
-    - Landing 5 changes `parallel_map`'s impure-callback help to "use
-      concurrent_map for impure work".
+    - Landing 5's `concurrently` replaces `concurrent_map` and carries all
+      fan-out (Keith, 2026-11-30), and the impure-callback help becomes
+      "use concurrently for impure work".
   - **Overlap:** `CTFE_PLAN.md`'s L1 replaced landing 1's lazy literal site
     with static literals, and the threaded literal test now reads them.
 - **Compile-time evaluation:** [`CTFE_PLAN.md`](CTFE_PLAN.md).
