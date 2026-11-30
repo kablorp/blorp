@@ -43,6 +43,7 @@ import:
         Visibility(Public),
         WrittenName,
         internal_error,
+        ParsedBinder(NamedBinder, DiscardBinder),
         ParsedReceiverHead(ReceiverName, QualifiedReceiverName)
     ../../utils/results: translated_list
     ../../utils/text as text_utils: concat
@@ -98,7 +99,11 @@ import:
         )
     ./check: CheckFailure
     ./errors as errors
-    ./model as check: BodyOwner(InitializerBody), FieldId, TypeParameterId
+    ./model as check:
+        BodyOwner(InitializerBody),
+        CallIdentity(DeclaredTarget),
+        FieldId,
+        TypeParameterId
     ./name_uses: entity_referent, referent_declaration
     ./resource_types: as_resource
     ./signatures: AcceptedFunction
@@ -1313,6 +1318,12 @@ private pure func missing_implementation(
 private PURE_CALLABLE_HELP: String = "pass a pure function, or make the expected callable type impure"
 
 
+-- A library function's callable parameter is the library's to declare, so the
+-- fix is in the caller's code. It reads like the parallel map's below, but that
+-- one changes in landing 5 and this one does not, so they stay separate.
+private LIBRARY_CALLBACK_HELP: String = "use a for loop for impure work"
+
+
 -- A parallel map's callback runs on the thread pool. Landing 5 of
 -- CONCURRENCY_PLAN.md changes this to "use concurrent_map for impure work".
 private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
@@ -1325,6 +1336,42 @@ private REMOVE_PURE_HELP: String = "remove pure from the caller (and from the tr
 -- The sole abstract member must itself be written pure.
 private pure func canonical_abstract_help(member: String) -> String:
     "write pure func ${member} without a body; every other method needs a default body"
+
+
+-- An impure callback to a declared function. The caller can make its parameter
+-- impure only when the caller owns the module that declares it.
+private pure func render_declared_callback(
+    span: Span,
+    function: FunctionId,
+    callee: errors.ImpureCallee,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(function.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(function))
+
+    module ?= context.parsed.modules
+        .get(row.declaration.module.module_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(function))
+
+    if module.role == UserModule:
+        Ok(render_call_error(span, errors.ImpureCallback(callee), context))
+    else:
+        render_library_callback(span, row.declaration.function_name, callee, context)
+
+
+-- `function` is the library function that asked for a pure callback.
+private pure func render_library_callback(
+    span: Span,
+    function: WrittenName,
+    callee: errors.ImpureCallee,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    label ?= callee.callee_label(context, span)
+    name ?= function.id.parsed_spelling(context.parsed.names, span)
+
+    Ok(rendered(span, "${name} needs a pure function: ${label} is impure", LIBRARY_CALLBACK_HELP))
 
 
 private pure func render_call_error(
@@ -1430,6 +1477,10 @@ private pure func render_call_error(
                     )
                 Err(fault):
                     fault
+        errors.ImpureDeclaredCallback(function, callee):
+            match render_declared_callback(span, function, callee, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.CallableValueRequired:
             rendered(
                 span,
@@ -1547,11 +1598,86 @@ private pure func render_arity_mismatch(
             "pass one expression of the declared parameter type"
         )
     else:
-        rendered(
-            span,
-            "argument count does not match the function parameters",
-            "pass one expression for each declared parameter; UFCS supplies the receiver first"
-        )
+        match arity.parameters_help(context, span):
+            Ok(help): rendered(span, "argument count does not match the function parameters", help)
+            Err(fault): fault
+
+
+-- The help for a wrong count of two or more: the callee's declared parameters,
+-- and how to write the call. A callee with no declared parameter names keeps
+-- the general help.
+private pure func parameters_help(
+    arity: errors.ArityMismatch,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match arity.target:
+        check.DeclaredTarget(function): function.declared_parameters_help(arity, context, span)
+        _: Ok(GENERAL_ARITY_HELP)
+
+
+private GENERAL_ARITY_HELP: String = "pass one expression for each declared parameter; UFCS supplies the receiver first"
+
+
+-- Relies on at least two parameters, which `render_arity_mismatch` guarantees
+-- by handling a callee of none or one first. A `_` parameter has no name to
+-- show, and no real name is `_`, so such a callee keeps the general help.
+private pure func declared_parameters_help(
+    function: FunctionId,
+    arity: errors.ArityMismatch,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    names ?= function.parameter_names(context, span)
+    callee ?= arity.callee.parsed_spelling(context.parsed.names, span)
+
+    if names.any(pure func(name): name == DISCARDED_PARAMETER):
+        Ok(GENERAL_ARITY_HELP)
+    else:
+        Ok(arity.write_call(callee, names))
+
+
+private DISCARDED_PARAMETER: String = "_"
+
+
+-- `names` holds at least two, so the last is not the first.
+private pure func write_call(
+    arity: errors.ArityMismatch,
+    callee: String,
+    names: List[String]
+) -> String:
+    last = names.length() - 1
+    listed = "${names.take(last).join(", ")} and ${names.drop(last).join("")}"
+
+    if arity.receiver_call:
+        supplied = names
+            .take(1)
+            .join("")
+
+        rest = names
+            .drop(1)
+            .join(", ")
+
+        "${callee} takes ${listed}; UFCS supplies ${supplied}, so write ${supplied}.${callee}(${rest})"
+    else:
+        "${callee} takes ${listed}; write ${callee}(${names.join(", ")})"
+
+
+private pure func parameter_names(
+    function: FunctionId,
+    context: RenderContext,
+    span: Span
+) -> Result[List[String], Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(function.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(function))
+
+    row.declaration.parameters.translated_list(pure func(parameter) -> Result[String, Diagnostic]:
+        match parameter.binder:
+            NamedBinder(name): name.id.parsed_spelling(context.parsed.names, span)
+            DiscardBinder(_): Ok(DISCARDED_PARAMETER)
+    )
 
 
 private pure func render_method_error(
@@ -2025,24 +2151,60 @@ private pure func binding_conflict(
             )
 
 
+-- The prelude is not this module's to edit, so the binding is told to change.
+private pure func prelude_binding_conflict(
+    span: Span,
+    previous: WrittenName,
+    context: RenderContext
+) -> Diagnostic:
+    match previous.id.parsed_spelling(context.parsed.names, span):
+        Err(error):
+            error
+        Ok(spelling):
+            noted(
+                span,
+                "`${spelling}` is provided by the prelude, so a binding cannot use it",
+                "choose a different name for this binding",
+                PreviousDeclaration(previous.span)
+            )
+
+
+private pure func claimed_name(binding: ValueBinding) -> WrittenName:
+    match binding:
+        MethodName(name) | FunctionName(name) | ConstantName(name) | ConstructorName(name) | ModuleAliasName(name):
+            name
+
+
+private pure func binding_noun(binding: ValueBinding) -> String:
+    match binding:
+        MethodName(_): "trait method"
+        FunctionName(_): "function"
+        ConstantName(_): "constant"
+        ConstructorName(_): "constructor"
+        ModuleAliasName(_): "module alias"
+
+
 private pure func render_binding_error(
     span: Span,
     rejection: errors.BindingError,
     context: RenderContext
 ) -> Diagnostic:
     match rejection:
-        errors.ModuleBindingConflict(previous):
-            match previous:
-                MethodName(name):
-                    binding_conflict(span, name.id, "trait method", "module", name.span, context)
-                FunctionName(name):
-                    binding_conflict(span, name.id, "function", "module", name.span, context)
-                ConstantName(name):
-                    binding_conflict(span, name.id, "constant", "module", name.span, context)
-                ConstructorName(name):
-                    binding_conflict(span, name.id, "constructor", "module", name.span, context)
-                ModuleAliasName(name):
-                    binding_conflict(span, name.id, "module alias", "module", name.span, context)
+        errors.ModuleBindingConflict(claimed):
+            previous = claimed.binding.claimed_name()
+
+            match claimed.origin:
+                Implicit:
+                    prelude_binding_conflict(span, previous, context)
+                Declared(_) | Imported:
+                    binding_conflict(
+                        span,
+                        previous.id,
+                        claimed.binding.binding_noun(),
+                        "module",
+                        previous.span,
+                        context
+                    )
         errors.CallableBindingConflict(_, _):
             rendered(
                 span,

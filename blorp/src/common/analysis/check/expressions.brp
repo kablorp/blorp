@@ -82,6 +82,7 @@ import:
         OfferedValue(OfferedMethod, OfferedFunction, OfferedConstant, OfferedConstructor),
         Namespace
     ./callables:
+        CallbackOwner(DeclaredCallee, PooledCallee, UndeclaredCallee),
         FunctionContract,
         method_id_contract,
         declared_id_contract,
@@ -146,6 +147,7 @@ import:
             CallableReceiverSyntax,
             ImpureCallback,
             ImpureParallelCallback,
+            ImpureDeclaredCallback,
             CallableValueRequired,
             UnknownFunction,
             UncallableBinding
@@ -521,9 +523,8 @@ private fixed record OperandRange {
 
 private union ExpressionWork:
     EnterExpression(ValueExpression, Option[InferenceType])
-    -- A callable argument, and whether the thread pool runs it, as a parallel
-    -- map's callback.
-    EnterCallable(ValueExpression, Option[InferenceType], Bool)
+    -- A callable argument, and who owns the callee's callable parameters.
+    EnterCallable(ValueExpression, Option[InferenceType], CallbackOwner)
     ResolveContexts(Int, Int)
     FinishContext(Int, List[ScopedValue], ExpressionSite, Int)
     ScheduleVariant(PendingVariantContract, List[ValueExpression], Span)
@@ -827,20 +828,19 @@ private pure func record_operands(
         None: Ok(fields)
 
 
--- An impure callee given as a callback, which the thread pool runs when it is
--- `pooled`, as a parallel map's.
-private pure func impure_callback(callee: ImpureCallee, pooled: Bool) -> CallError:
-    if pooled:
-        ImpureParallelCallback(callee)
-    else:
-        ImpureCallback(callee)
+-- An impure callee given as a callback to a callee owned by `owner`.
+private pure func impure_callback(callee: ImpureCallee, owner: CallbackOwner) -> CallError:
+    match owner:
+        PooledCallee: ImpureParallelCallback(callee)
+        DeclaredCallee(function): ImpureDeclaredCallback(function, callee)
+        UndeclaredCallee: ImpureCallback(callee)
 
 
 -- Context can weaken outer purity; parameter/result equality stays exact.
 private pure func callable_permission(
     value: PendingValue,
     expected: Option[InferenceType],
-    pooled: Bool,
+    owner: CallbackOwner,
     slots: List[InferenceSlot]
 ) -> Result[PendingValue, CheckError]:
     match expected:
@@ -861,7 +861,7 @@ private pure func callable_permission(
                                         Err(
                                             call_error(
                                                 value.span,
-                                                CalledFunction(id).impure_callback(pooled)
+                                                CalledFunction(id).impure_callback(owner)
                                             )
                                         )
                                 PendingMethodCallable(method, signature, _):
@@ -871,7 +871,7 @@ private pure func callable_permission(
                                         Err(
                                             call_error(
                                                 value.span,
-                                                CalledMethod(method).impure_callback(pooled)
+                                                CalledMethod(method).impure_callback(owner)
                                             )
                                         )
                                 _:
@@ -933,7 +933,7 @@ private pure func argument_work(
         .or_checker_invariant(call.span, MissingCallParameter(argument_position))
 
     match written.value_type:
-        CallableType(_, _, _): Ok(EnterCallable(argument, hint, call.pooled_callbacks))
+        CallableType(_, _, _): Ok(EnterCallable(argument, hint, call.callbacks))
         _: Ok(EnterExpression(argument, hint))
 
 
@@ -1961,7 +1961,7 @@ private pure func elaborate_value(
         match next:
             Some(Some(action)):
                 match action:
-                    EnterCallable(written, hint, pooled):
+                    EnterCallable(written, hint, owner):
                         match written.base:
                             LambdaExpression(lambda):
                                 context = site.site_context()
@@ -2060,7 +2060,7 @@ private pure func elaborate_value(
                                             _:
                                                 void
 
-                                        match value.callable_permission(hint, pooled, slots):
+                                        match value.callable_permission(hint, owner, slots):
                                             Ok(viewed):
                                                 operands = operands.push_at(
                                                     operand_count,
@@ -2187,7 +2187,11 @@ private pure func elaborate_value(
                                                 work = work.push_at(
                                                     work_count,
                                                     Some(
-                                                        EnterCallable(value, callable_hint, False)
+                                                        EnterCallable(
+                                                            value,
+                                                            callable_hint,
+                                                            UndeclaredCallee
+                                                        )
                                                     )
                                                 )
 
@@ -2329,7 +2333,7 @@ private pure func elaborate_value(
                                                     signature = contract.signature,
                                                     span = contract.span,
                                                     variable_start = slots.length(),
-                                                    pooled_callbacks = contract.pooled_callbacks
+                                                    callbacks = contract.callbacks
                                                 }
 
                                                 work = work.push_at(
@@ -3065,7 +3069,7 @@ private pure func elaborate_value(
                                     signature = contract.signature,
                                     span = contract.span,
                                     variable_start = slots.length(),
-                                    pooled_callbacks = contract.pooled_callbacks
+                                    callbacks = contract.callbacks
                                 }
 
                                 for parameter in contract.signature.type_parameters:
@@ -3097,7 +3101,7 @@ private pure func elaborate_value(
                                                 hints
                                                     .get(0)
                                                     .get_or(None),
-                                                False,
+                                                call.callbacks,
                                                 slots
                                             )
                                             .map(pure func(viewed): ReceiverPlacement(viewed, span))
@@ -3194,7 +3198,11 @@ private pure func elaborate_value(
                                 failure = Some(error)
                             Ok(current):
                                 if position == postfixes.length():
-                                    match current.callable_permission(expected, False, slots):
+                                    match current.callable_permission(
+                                        expected,
+                                        UndeclaredCallee,
+                                        slots
+                                    ):
                                         Ok(viewed):
                                             operands = operands.push_at(
                                                 operand_count,

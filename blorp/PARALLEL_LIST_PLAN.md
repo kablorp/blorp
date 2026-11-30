@@ -371,3 +371,33 @@ Each is shown to bite by breaking the protected behavior. Steps in brackets.
   `length`), so they are not this design's problem. The general fix, a note
   on "no method X for T" that lists T's methods in scope ("ParallelList[Int]
   has map, filter"), is a follow-up of its own, outside 3b.
+
+## Step 0 results
+
+Step 0 landed as one commit: the four diagnostic fixes 0a to 0d. Brief, logs
+and bites are in the main checkout's ignored `build/parallel-list/`
+(`STEP0_BRIEF.md`, `step0-evidence/`, `land-step0-logs/`).
+
+- **Bites:** reverting each fix fails only its own cases. 0a fails the
+  impure-callback cases for the List functions, 0b the two arity cases, 0c the
+  local and parameter cases, and 0d its three pipeline cases. The review's
+  fallback cases (a callable value, a trait method, discarded `_` parameters)
+  fail when the general help is removed.
+- **Self-compile cost** (`self-compile-cost 82c9e024d 886a15d6b --rounds 3`):
+  - fixed input: allocations +0.0000% (ceiling +0.01%), instructions +0.0855%
+    (ceiling ±0.3%), C identical (`11263e6cae71ac7b`);
+  - own source: allocations +0.26%, instructions +0.23%, from the compiler's
+    own new code.
+- **Lines:** production +267 net, tests +404 net. The coordinator corrected
+  the ceilings twice under the standing delegation:
+  - **+170 to +240 production, +260 to +350 tests.** The fixes came to +239
+    and +347. The growth audit found a `CallbackOwner` union, which keeps a
+    library callee apart from a user one as an explicit fact, and the
+    formatter laying test lists out one item a line. Accepted.
+  - **+240 to +270 production, +350 to +410 tests.** The review's fixes added
+    28 production and 57 test lines: the general help's three fallback cases,
+    and splitting `render_library_callback`, because `?=` cannot appear inside
+    an `if` branch.
+- **Gate:** on `c3866538b`, after the e2e ceiling reset, `make -C blorp test
+  INSTRUCTION_CHECK=on` passed 4,064 checks with none failed
+  (`land-step0-logs/gate3.log`); CI run 46562047214.

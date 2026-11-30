@@ -16,6 +16,7 @@ import:
         TypeHead(ListHead, GuardedHead),
         offered_value
     ./callables:
+        CallbackOwner,
         FunctionContract,
         accept_method_call,
         accepted_function,
@@ -134,7 +135,7 @@ record PendingCall {
     signature: FunctionSignature,
     span: Span,
     variable_start: Int,
-    pooled_callbacks: Bool
+    callbacks: CallbackOwner
 }
 
 
@@ -161,7 +162,7 @@ pure func static_pending_call(
         signature = contract.signature,
         span = contract.span,
         variable_start = start,
-        pooled_callbacks = contract.pooled_callbacks
+        callbacks = contract.callbacks
     })
 
 
@@ -484,22 +485,37 @@ private pure func validate_complete_argument(
     if expected == value:
         Ok(void)
     else:
-        span = if contract.signature.parameters.length() == 1:
-            contract.span
-        else:
-            actual.span
-
         Err(
-            call_error(
-                span,
-                ArgumentTypeMismatch({
-                    expected = expected,
-                    actual = { value_type = value, span = actual.span },
-                    argument_position = position,
-                    expected_site = SourceAnnotation(written.span)
-                })
-            )
+            contract.argument_mismatch(written, position, expected, {
+                value_type = value,
+                span = actual.span
+            })
         )
+
+
+-- An argument that is not the parameter's type. A call of one parameter reports
+-- at the call, any other at the argument.
+private pure func argument_mismatch(
+    contract: PendingCall,
+    written: TypeUse,
+    position: Int,
+    expected: TypeRef,
+    actual: TypeUse
+) -> CheckError:
+    span = if contract.signature.parameters.length() == 1:
+        contract.span
+    else:
+        actual.span
+
+    call_error(
+        span,
+        ArgumentTypeMismatch({
+            expected = expected,
+            actual = actual,
+            argument_position = position,
+            expected_site = SourceAnnotation(written.span)
+        })
+    )
 
 
 -- These hints choose a constructor's already established nominal head. They are
@@ -1585,6 +1601,8 @@ private pure func inference_origin_span(origin: ConstraintOrigin) -> Span:
         ReceiverOverlapConstraint(span): span
 
 
+-- A clash of a call's arguments over one generic parameter. A clash of one
+-- argument with its own parameter type is `argument_mismatch_found`'s.
 private pure func inference_conflict(
     equality: InferenceEquality,
     slots: List[InferenceSlot],
@@ -1929,7 +1947,50 @@ pure func inspect_inference_equality(
                                 Ok(error): Err(error)
                                 Err(error): Err(error)
                 CollectArguments:
-                    Ok(CompleteEquality)
+                    match current.origin:
+                        ArgumentConstraint(call, position, occurrence, written):
+                            -- Reported now, not left to the complete call's check: a
+                            -- parameter that only the result holds, which this argument
+                            -- would have determined, never lets the call complete.
+                            match current.argument_mismatch_found(
+                                slots,
+                                call,
+                                position,
+                                occurrence,
+                                written
+                            ):
+                                Ok(error): Err(error)
+                                Err(error): Err(error)
+                        _:
+                            Ok(CompleteEquality)
+
+
+-- A collected argument that is not its parameter's type, reported when found
+-- because a parameter only the result holds may keep the call from completing.
+private pure func argument_mismatch_found(
+    equality: InferenceEquality,
+    slots: List[InferenceSlot],
+    call: PendingCall,
+    position: Int,
+    occurrence: InferenceUse,
+    written: TypeUse
+) -> Result[CheckError, CheckError]:
+    expected ?= written.value_type
+        .inference_type(call.signature.type_parameters, call.variable_start)
+        .publish_inference_type(slots, DiagnosticInference, occurrence.span)
+
+    actual ?= occurrence.value_type.publish_inference_type(
+        slots,
+        DiagnosticInference,
+        occurrence.span
+    )
+
+    Ok(
+        call.argument_mismatch(written, position, expected, {
+            value_type = actual,
+            span = occurrence.span
+        })
+    )
 
 
 -- Two unbound variables become one: the lower-ranked links to the other.
@@ -2749,8 +2810,10 @@ private pure func lambda_constraint_error(
     slots: List[InferenceSlot],
     span: Span
 ) -> Result[CheckError, CheckError]:
-    expected ?= equality.expected.publish_inference_type(slots, CompleteInference, span)
-    actual ?= equality.actual.publish_inference_type(slots, CompleteInference, span)
+    -- Diagnostic, not complete: a parameter that only the call's result holds is
+    -- still unsolved, and the mismatch is the error to report, not that.
+    expected ?= equality.expected.publish_inference_type(slots, DiagnosticInference, span)
+    actual ?= equality.actual.publish_inference_type(slots, DiagnosticInference, span)
 
     Ok(
         value_error(
