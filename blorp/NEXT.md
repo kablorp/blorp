@@ -364,7 +364,13 @@ done.
 
     He declined T3 (one binary per program) and the Developer Tools
     exemption.
-  - **Next:** T1. T2 follows it, and T4 waits for concurrency landing 5.
+  - **Landed:** T1, the test compiler at `-O2`, with the 721 e2e
+    instruction ceilings measured again there. Component compiles dropped
+    from 85.5 to 14.8 s, and a local `make test` from 954 to 811 s. Under
+    memory pressure, a cold compile can now exceed its ceiling; Keith kept
+    the rule and recorded the limit (the plan's "T1 results").
+  - **Next:** T2. T4 waits for concurrency landing 5, and T1b, the Seed
+    workflow's diagnostic compiler at `-O2`, waits for T1's CI numbers.
 
 ## Smaller follow-ups
 
@@ -484,6 +490,10 @@ None of these is planned yet. Each wants its own short design or brief.
   ceiling".
 - **`test/test_common/test_codegen/test_runtime/fixtures/argv_test.c` is run by no
   suite,** like the two String probes that L1 brought back under `string_suite.brp`.
+- **Superseded on 2026-12-01:** T1 of
+  [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md) measured every ceiling again
+  with the `-O2` test compiler, by the same rule. Its figures are under that
+  plan's "T1 results". The note below records the last reset at `-O0`.
 - **The e2e instruction ceilings were reset on 2026-11-30,** by the rule of
   `blorp/LIBRARY_METHODS_PROPOSAL.md`'s "The e2e instruction ceiling reset":
   each of the 701 ceilings is the largest of three serial readings plus 15%,

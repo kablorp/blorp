@@ -1796,6 +1796,10 @@ against its `library_root` (the standard library unless the program names
 another), within its allocation ceiling, then each run with its exact status, stdout,
 stderr and strict allocation count. `INSTRUCTION_CHECK=on` also holds the
 compile to its retired-instruction ceiling, read from macOS `/usr/bin/time -l`.
+That count includes the kernel's work. A compile that must page the test
+compiler back in can retire about 25% more instructions, more than a
+ceiling's 15% margin, so run the check on a machine without memory pressure,
+and rerun a case that fails before suspecting a cost regression.
 
 ## The standard library
 

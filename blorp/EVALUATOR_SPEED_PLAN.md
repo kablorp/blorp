@@ -11,8 +11,10 @@ and E2, and one candidate after them, E1b. Neither landing has started.
 
 `evaluate` (`src/common/codegen/evaluate/evaluate.brp`) computes every
 constant while compiling, by running its verified ownership IR. It takes about
-3,000 instructions per step at `-O2`, and the compiler that `make` builds runs
-at `-O0`, 6 to 8 times slower. L4 made the compiler's own names a constant
+3,000 instructions per step at `-O2`, and the compiler that `make` built then
+ran at `-O0`, 6 to 8 times slower. (`make` builds at `-O2` since T1 of
+[`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md); the Seed workflow's compiler B is
+still `-O0`.) L4 made the compiler's own names a constant
 (`PROGRAM_NAMES`, `src/common/syntax/names.brp:125`), so every program that
 imports the compiler's syntax modules computes about 50 Dict insertions while
 it compiles:

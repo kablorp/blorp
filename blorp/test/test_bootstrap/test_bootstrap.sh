@@ -308,9 +308,9 @@ printf 'cwd:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0arg:%s\0' "$fixture" \
 	compile blorp/src/main.brp --library-root blorp/standard_library -o blorp/build/blorp.c >>"$scratch/expected"
 cmp -s "$TEST_SEED_LOG" "$scratch/expected" || fail 'make seed CLI or generation count'
 printf '%s\0' -O1 blorp/build/generated/embed_library.c -o blorp/build/generated/embed_library -lm -lpthread \
-	-O0 -DBLORP_MEMORY_DIAGNOSTICS=0 blorp/build/blorp.c -o blorp/build/blorp -lm -lpthread \
-	-O0 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread \
-	-O0 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread >"$scratch/expected"
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=0 blorp/build/blorp.c -o blorp/build/blorp -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread \
+	-O2 -DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/blorp.c -o blorp/build/blorp-test -lm -lpthread >"$scratch/expected"
 cmp -s "$TEST_CC_ARGS" "$scratch/expected" || fail 'link flags or operand argv'
 pass 'parallel requested normal/diagnostic builds generate once and link serially'
 

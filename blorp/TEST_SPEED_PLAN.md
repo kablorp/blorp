@@ -12,15 +12,15 @@ Keith took every decision as recommended:
 
 The landings:
 
-- **T1:** the test compiler at `-O2`. It needs no new mechanism and comes
-  next.
+- **T1:** the test compiler at `-O2`. It needed no new mechanism, and it has
+  landed: see [T1 results](#t1-results).
 - **T2:** the binary cache, a mechanism Keith approved under
   [`AGENTS.md`](AGENTS.md)'s rule.
 - **T4:** parallel cases, approved the same way. It waits for concurrency
   landing 5.
 
-T1b, the Seed diagnostic compiler at `-O2`, waits on T1's CI numbers. The
-investigation S2 can run at any time. Nothing has started.
+T1b, the Seed diagnostic compiler at `-O2`, waits on T1's CI numbers. T2 is
+next. The investigation S2 can run at any time.
 
 ## Problem
 
@@ -247,6 +247,65 @@ record its hash, so moving it is a separate question, D1(c).
 Rejected: keeping `-O0` and relinking only when `blorp.c` changes. That saves
 the relink, not the compiles, and the compiles are the larger part. It can
 still follow as its own small change.
+
+#### T1 results
+
+Measured on 2026-12-01, in a scratch worktree at 073485e66 plus the change,
+at a load average of 4 to 6.
+
+- **The ceilings.** Three serial `make -C blorp test-e2e INSTRUCTION_CHECK=on`
+  runs with the `-O2` test compiler, under the temporary harness patch from
+  the 2026-11-30 reset, all passed.
+  - Each of the 718 ceilings (17 more than in c3866538b) became the largest
+    of its three readings plus 15%, rounded up.
+  - The readings differed by 0.41% at the median and 8.93% at most
+    (`kernel_shared_tasks`).
+  - Every ceiling fell: by 80.9% at the median, between 30.7% and 88.0%. The
+    sum fell 79.9%.
+  - Main moved three times before the landing, to 3eda5f031. It added or
+    changed six fixtures: `filter_blocks`, `filter_block_strings`,
+    `arithmetic/operators`, `constant/oracle/integers`, `float/functions` and
+    `generic_tasks`.
+    - Their ceilings were measured on 2b0ddfeff, and `generic_tasks`'s on
+      3eda5f031, by the same rule: three serial timed compiles each, run as
+      the harness runs them (`BLORP_LEAK_CHECK=strict /usr/bin/time -l`).
+    - Three of them arrived with `-O0` ceilings: 629,888,722 became
+      131,883,003, 578,678,936 became 122,356,145, and 532,282,504 became
+      128,251,928.
+    - The other 715 ceilings stand on the readings at 073485e66. On the final
+      base an unchanged fixture compiles about 1.6% dearer, because the `^`
+      operator's trait joined the prelude. That is within their margin.
+    - That makes 721 ceilings.
+- **The components.** Under the wrappers, the 26 programs' compiles took
+  14.8 s, against 85.5 s at `-O0`. The acceptance bound was 25 s.
+- **The gate.** `make -C blorp test`, with `INSTRUCTION_CHECK=on` for e2e,
+  passed 2,718 component tests and 1,428 e2e cases:
+
+  | Phase | Before | After |
+  | --- | ---: | ---: |
+  | Test compiler | 13 s | 46 s |
+  | Format check and driver | 26 s | 15 s |
+  | Components | 252 s | 158 s |
+  | e2e | 663 s | 592 s, with the instruction timer |
+  | Whole run | 954 s | 811 s |
+
+- **The bootstrap test.** `test_bootstrap.sh` passed all 38 tests. The
+  recipes' expected flags are now `-O2`.
+- **Limit: a cold compile can exceed its ceiling.** After main moved, the
+  gate ran again at a load average of 12 to 18. Two of the 720 ceilings
+  failed: `ordering_operators` by 2.3% and `concurrency_summary` by 8.8%.
+  Timed again at a load of 8, neither compile had grown. The first of five
+  `ordering_operators` compiles retired 146.3M instructions with 335 page
+  faults; the next four retired 118.2M to 118.6M with 23.
+  - `/usr/bin/time -l` counts the kernel's work, and paging the compiler back
+    in costs about 28M instructions. At `-O0` that was about 5% of a compile;
+    at `-O2` it is about 24%, more than the 15% margin.
+  - Keith chose to keep the rule and record the limit (2026-12-01). The check
+    is opt-in and never runs in CI. The Makefile and the README now say to
+    run it without memory pressure, and to rerun a failing case before
+    suspecting a regression.
+  - The same commit passed e2e without the check: 1,430 cases, none failed.
+- The readings, scripts and table are in `build/ceilings-2026-12-01/`.
 
 ### T2: link an e2e program only when its C changed (decision D2)
 

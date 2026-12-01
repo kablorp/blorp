@@ -17,7 +17,11 @@ BLORP_CC ?= clang
 BLORP_COMPILER := blorp/build/blorp
 BLORP_TEST_COMPILER := blorp/build/blorp-test
 BLORP_COMPILER_C := blorp/build/blorp.c
-TEST_COMPILER_FLAGS := -O0
+# Both links are optimized, because the test compiler compiles every e2e
+# fixture and component program, at -O0 4.5 to 5.8 times as slowly
+# (TEST_SPEED_PLAN.md, T1). The e2e instruction ceilings are measured at -O2.
+# Debug with TEST_COMPILER_FLAGS=-O0.
+TEST_COMPILER_FLAGS := -O2
 TEST_COMPILER_LIBRARIES := -lm -lpthread
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
@@ -26,6 +30,10 @@ TARGET_COMPONENT_SOURCES :=
 # ported e2e compile to its retired-instruction ceiling, measured with
 # /usr/bin/time -l. Empty by default: only the allocation ceilings are held.
 # Any other value is an error, so `INSTRUCTION_CHECK=off` cannot enable it.
+# The count includes the kernel's work, and paging the -O2 test compiler back
+# in can add about 25% to a compile, more than a ceiling's 15%. Under memory
+# pressure, run the check on a quieter machine, or rerun a case that fails
+# (TEST_SPEED_PLAN.md, T1).
 INSTRUCTION_CHECK :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs are built from `test_*.brp`

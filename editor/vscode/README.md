@@ -20,11 +20,11 @@ same way.
 
 ## Build and install
 
-Build the server at `-O2`. The default `-O0` build answers several times more
-slowly:
+Build the server. `make` builds it at `-O2`; a `-O0` build, for debugging,
+answers several times more slowly:
 
 ```sh
-make -C blorp compiler TEST_COMPILER_FLAGS=-O2
+make -C blorp compiler
 ```
 
 Then install the client:
