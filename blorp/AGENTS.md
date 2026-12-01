@@ -229,7 +229,10 @@ identity. The full record goes in the owning plan and raw samples under
 fixed-input row, where both compilers compile the base's source (the
 candidate's, with `--fixed-input candidate`, when the candidate rejects the
 base's), is the row self-compile ceilings bind; the own-source row grows with
-the source itself and is reported, not held. Measure once per landing, on the
+the source itself and is reported, not held. A change to what the compiler
+emits (runtime fragments, ownership, code generation) also reports the
+`--stage2` rows, which the other rows cannot show; they are reported, not held,
+unless the owning plan sets a ceiling on them. Measure once per landing, on the
 final commit, with `--rounds 3`: allocations and peak heap are deterministic,
 and the rounds only steady the instruction median. Use `--rounds 5` when an
 instruction result lands within 0.05% of its ceiling. A data-model refactor

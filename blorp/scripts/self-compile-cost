@@ -2,7 +2,7 @@
 """Measure what a change costs the Blorp compiler compiling Blorp.
 
     self-compile-cost BASE CANDIDATE [--rounds N] [--optimize LEVEL] [--output DIR]
-                      [--fixed-input base|candidate]
+                      [--fixed-input base|candidate] [--stage2]
 
 BASE and CANDIDATE are git revisions. Each is checked out as a detached
 worktree and built from the pinned seed with the Makefile's own recipes
@@ -30,8 +30,20 @@ run of the diagnostic binary, which is deterministic; a leak fails the script.
 A compiler's runtime comes from the pinned seed, so the peak is reported as
 missing for a revision whose seed predates the peak heap line. Raw samples are
 written under --output, by default the run's directory; the run prints which.
-Concurrent runs need different --output directories. Python 3 standard library
-only.
+Concurrent runs need different --output directories.
+
+--stage2 adds a third workload for a change to what the compiler emits (runtime
+fragments, ownership, codegen), which the workloads above cannot see because
+each compiler is linked from C the pinned seed emitted. Each side's compiler
+compiles the fixed input to C; that C is linked at --optimize, normally and
+with -DBLORP_MEMORY_DIAGNOSTICS=1, into the side's stage-2 compilers; and those
+are measured on the fixed input exactly as above, with their own identity line.
+It costs two more links per side and a whole extra workload: one strict run and
+--rounds timed compiles per side. Its C comes free from the fixed-input runs.
+Compare a figure only within its row: the stage-2 peak heap differs from
+stage 1's by a few bytes because argv[0] is longer.
+
+Python 3 standard library only.
 """
 
 import argparse
@@ -52,13 +64,16 @@ SIDES = ("base", "candidate")
 DEFAULT_FIXED_INPUT = "base"
 # Both binaries live here inside each worktree.
 BINARY_DIRECTORY = "blorp/build/compiler-cost"
+# The stage-2 compilers (linked from C a stage-1 compiler emitted) live beside them.
+STAGE2_BINARY_DIRECTORY = "blorp/build/compiler-cost-stage2"
 MAIN_SOURCE = "blorp/src/main.brp"
 LIBRARY_ROOT = "blorp/standard_library"
 LEAK_LINE = re.compile(r"blorp: leak check: (\d+) allocs, (\d+) releases, (\d+) leaked, (\d+) bytes")
 PEAK_LINE = re.compile(r"^blorp: peak heap: (\d+) bytes$", re.MULTILINE)
-# argv[0] of both sides' strict runs, under BINARY_DIRECTORY.
-DIAGNOSTIC_PROGRAM_NAME = BINARY_DIRECTORY + "/compiler-diagnostic"
 MISSING = "missing"
+FIXED_INPUT_NAME = "fixed input"
+# measure_workload's key for a workload name; link_stage2 reads this one's C.
+FIXED_INPUT_KEY = FIXED_INPUT_NAME.replace(" ", "-")
 MACOS_INSTRUCTIONS = re.compile(r"^\s*(\d+)\s+instructions retired", re.MULTILINE)
 PERF_INSTRUCTIONS = re.compile(r"^(\d+),,instructions", re.MULTILINE)
 
@@ -78,26 +93,35 @@ def git(*arguments):
     return result.stdout.strip()
 
 
+def link_compiler(worktree, optimize, target, compiler_c, binary, stage=""):
+    """Links `compiler_c` into `binary` with the Makefile's own recipe `target`."""
+    result = subprocess.run(
+        # link-test-compiler writes BLORP_TEST_COMPILER, and before that
+        # Makefile change it wrote BLORP_COMPILER; naming both builds either
+        # revision's binary at this path.
+        ["make", "-C", "blorp", "--no-print-directory", target, "TEST_COMPILER_FLAGS=" + optimize,
+         "BLORP_COMPILER_C=" + compiler_c, "BLORP_COMPILER=" + binary,
+         "BLORP_TEST_COMPILER=" + binary],
+        cwd=worktree, capture_output=True, text=True)
+    if result.returncode != 0:
+        fail("%sbuild failed in %s:\n%s" % (stage, worktree, result.stderr[-2000:]))
+
+
 def build_side(worktree, optimize):
     """Builds the normal and diagnostic compilers from the pinned seed."""
-    flags = "TEST_COMPILER_FLAGS=" + optimize
-    for variant, target in (("", "link-compiler"), ("-diagnostic", "link-test-compiler")):
-        binary = "%s/compiler%s" % (BINARY_DIRECTORY, variant)
-        steps = ["generate-compiler", target] if not variant else [target]
-        result = subprocess.run(
-            # link-test-compiler writes BLORP_TEST_COMPILER, and before that
-            # Makefile change it wrote BLORP_COMPILER; naming both builds either
-            # revision's binary at this path.
-            ["make", "-C", "blorp", "--no-print-directory", *steps, flags,
-             "BLORP_COMPILER_C=%s/compiler.c" % BINARY_DIRECTORY, "BLORP_COMPILER=" + binary,
-             "BLORP_TEST_COMPILER=" + binary],
-            cwd=worktree, capture_output=True, text=True)
-        if result.returncode != 0:
-            fail("build failed in %s:\n%s" % (worktree, result.stderr[-2000:]))
+    compiler_c = BINARY_DIRECTORY + "/compiler.c"
+    result = subprocess.run(
+        ["make", "-C", "blorp", "--no-print-directory", "generate-compiler",
+         "BLORP_COMPILER_C=" + compiler_c], cwd=worktree, capture_output=True, text=True)
+    if result.returncode != 0:
+        fail("build failed in %s:\n%s" % (worktree, result.stderr[-2000:]))
+    link_compiler(worktree, optimize, "link-compiler", compiler_c, BINARY_DIRECTORY + "/compiler")
+    link_compiler(worktree, optimize, "link-test-compiler", compiler_c,
+                  BINARY_DIRECTORY + "/compiler-diagnostic")
 
 
-def compile_command(worktree, output_c):
-    binary = worktree / BINARY_DIRECTORY / "compiler"
+def compile_command(binary_directory, output_c):
+    binary = binary_directory / "compiler"
     return [str(binary), "compile", MAIN_SOURCE, "--library-root", LIBRARY_ROOT, "-o", str(output_c)]
 
 
@@ -158,6 +182,8 @@ def main():
     parser.add_argument("--optimize", default="-O2")
     parser.add_argument("--output")
     parser.add_argument("--fixed-input", choices=SIDES, default=DEFAULT_FIXED_INPUT)
+    parser.add_argument("--stage2", action="store_true",
+                        help="also measure compilers linked from C the compilers under test emitted")
     arguments = parser.parse_args()
     if arguments.rounds < 1:
         fail("--rounds must be at least 1")
@@ -181,7 +207,8 @@ def main():
             git("worktree", "add", "--detach", str(worktrees[side]), revisions[side])
             print("building %s %s" % (side, revisions[side][:9]), flush=True)
             build_side(worktrees[side], arguments.optimize)
-        report = measure(counter, arguments.rounds, worktrees, arguments.fixed_input, output)
+        report = measure(counter, arguments.rounds, worktrees, arguments.fixed_input, output,
+                         arguments.stage2, arguments.optimize)
     finally:
         for side in SIDES:
             subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force",
@@ -193,60 +220,107 @@ def main():
     (output / "report.txt").write_text(report + "\n")
 
 
-def measure(counter, rounds, worktrees, fixed_input, output):
+def emitted_c_path(output, key, side):
+    """Where a timed run of `side`'s compiler on workload `key` leaves its C."""
+    return output / ("%s-%s.c" % (key, side))
+
+
+def measure_workload(counter, rounds, name, binary_directory, worktrees, cwds, output):
+    """Measures each worktree's compilers in `binary_directory` (relative to each worktree)
+    compiling blorp/src/main.brp from `cwds`. Returns the table's rows and each side's
+    emitted-C hash."""
+    key = name.replace(" ", "-")
+    allocations, peaks, samples = {}, {}, {side: [] for side in SIDES}
+    identity = {}
+    # The compiler holds its arguments, argv[0] included, as Strings live at
+    # the peak, so both sides get the same argv and output path: a longer
+    # path on one side would read as a change in its peak heap. Each side's
+    # C is then kept under its own name.
+    emitted = output / ("%s-diagnostic.c" % key)
+    command = [binary_directory + "/compiler-diagnostic", "compile",
+               MAIN_SOURCE, "--library-root", LIBRARY_ROOT, "-o", str(emitted)]
+    for side in SIDES:
+        diagnostic = worktrees[side] / binary_directory / "compiler-diagnostic"
+        allocations[side], peaks[side] = strict_accounting(
+            diagnostic, command, cwds[side], output / ("%s-%s-strict.stderr" % (key, side)))
+        kept = emitted.replace(output / ("%s-%s-diagnostic.c" % (key, side)))
+        identity[side] = sha256(kept)
+    for round_number in range(rounds):
+        order = SIDES if round_number % 2 == 0 else SIDES[::-1]
+        for side in order:
+            command = compile_command(worktrees[side] / binary_directory, emitted_c_path(output, key, side))
+            samples[side].append(timed_run(
+                counter, command, cwds[side], output / ("%s-%s-%d.stderr" % (key, side, round_number))))
+    (output / (key + "-instructions.txt")).write_text(
+        "".join("%s %d\n" % (side, value) for side in SIDES for value in samples[side]))
+    median = {side: int(statistics.median_low(samples[side])) for side in SIDES}
+    rows = [(name + " allocations", allocations["base"], allocations["candidate"]),
+            (name + " peak heap, bytes", peaks["base"], peaks["candidate"]),
+            (name + " instructions, median of %d" % rounds, median["base"], median["candidate"])]
+    return rows, identity
+
+
+def link_stage2(worktrees, optimize, output):
+    """Links each side's stage-2 compilers from the C its stage-1 compiler emitted
+    for the fixed input (the last of the fixed-input workload's timed runs)."""
+    for side in SIDES:
+        print("linking stage 2 %s" % side, flush=True)
+        emitted = emitted_c_path(output, FIXED_INPUT_KEY, side)
+        for variant, target in (("", "link-compiler"), ("-diagnostic", "link-test-compiler")):
+            link_compiler(worktrees[side], optimize, target, str(emitted),
+                          "%s/compiler%s" % (STAGE2_BINARY_DIRECTORY, variant), stage="stage 2 ")
+
+
+def measure(counter, rounds, worktrees, fixed_input, output, stage2, optimize):
     # Each workload is its name and the directory each side's compiler runs in;
     # every compiler binary is its own worktree's. `fixed_input` is the side
     # whose tree both compilers compile in the fixed-input workload.
+    # `stage2` adds the stage-2 workload, whose compilers are linked at `optimize`.
     fixed_tree = worktrees[fixed_input]
-    workloads = (("fixed input", {side: fixed_tree for side in SIDES}),
-                 ("own source", dict(worktrees)))
-    rows, identity = [], {}
-    for name, cwds in workloads:
-        key = name.replace(" ", "-")
-        allocations, peaks, samples = {}, {}, {side: [] for side in SIDES}
-        # The compiler holds its arguments, argv[0] included, as Strings live at
-        # the peak, so both sides get the same argv and output path: a longer
-        # path on one side would read as a change in its peak heap. Each side's
-        # C is then kept under its own name.
-        emitted = output / ("%s-diagnostic.c" % key)
-        command = [DIAGNOSTIC_PROGRAM_NAME, "compile", MAIN_SOURCE, "--library-root", LIBRARY_ROOT,
-                   "-o", str(emitted)]
-        for side in SIDES:
-            diagnostic = worktrees[side] / BINARY_DIRECTORY / "compiler-diagnostic"
-            allocations[side], peaks[side] = strict_accounting(
-                diagnostic, command, cwds[side], output / ("%s-%s-strict.stderr" % (key, side)))
-            kept = emitted.replace(output / ("%s-%s-diagnostic.c" % (key, side)))
-            identity[(key, side)] = sha256(kept)
-        for round_number in range(rounds):
-            order = SIDES if round_number % 2 == 0 else SIDES[::-1]
-            for side in order:
-                command = compile_command(worktrees[side], output / ("%s-%s.c" % (key, side)))
-                samples[side].append(timed_run(
-                    counter, command, cwds[side], output / ("%s-%s-%d.stderr" % (key, side, round_number))))
-        (output / (key + "-instructions.txt")).write_text(
-            "".join("%s %d\n" % (side, value) for side in SIDES for value in samples[side]))
-        median = {side: int(statistics.median_low(samples[side])) for side in SIDES}
-        rows.append((name + " allocations", allocations["base"], allocations["candidate"]))
-        rows.append((name + " peak heap, bytes", peaks["base"], peaks["candidate"]))
-        rows.append((name + " instructions, median of %d" % rounds, median["base"], median["candidate"]))
+    fixed_cwds = {side: fixed_tree for side in SIDES}
+    rows, identity = measure_workload(
+        counter, rounds, FIXED_INPUT_NAME, BINARY_DIRECTORY, worktrees, fixed_cwds, output)
+    more_rows, _ = measure_workload(
+        counter, rounds, "own source", BINARY_DIRECTORY, worktrees, dict(worktrees), output)
+    rows += more_rows
+    # Stage 1's runtime comes from the pinned seed, hence the seed's note below.
+    missing = missing_peaks(rows)
+    stage2_identity, stage2_missing = None, []
+    if stage2:
+        link_stage2(worktrees, optimize, output)
+        more_rows, stage2_identity = measure_workload(
+            counter, rounds, "stage 2", STAGE2_BINARY_DIRECTORY, worktrees, fixed_cwds, output)
+        rows += more_rows
+        stage2_missing = missing_peaks(more_rows)
     lines = ["%-36s %16s %16s %10s" % ("", "base", "candidate", "change")]
     for label, base, candidate in rows:
         lines.append("%-36s %16s %16s %10s" % (label, figure(base), figure(candidate),
                                                percent(base, candidate)))
-    # Only a peak heap can be missing; a row's figures follow SIDES.
-    missing = [side for column, side in enumerate(SIDES, start=1)
-               if any(row[column] is None for row in rows)]
     if missing:
-        lines.append("peak heap missing for %s: a compiler's own runtime comes from its pinned "
-                     "seed, which predates the peak heap line; a seed rotation brings it"
+        lines.append("stage-1 peak heap missing for %s: a compiler's own runtime comes from its "
+                     "pinned seed, which predates the peak heap line; a seed rotation brings it"
                      % " and ".join(missing))
-    same = identity[("fixed-input", "base")] == identity[("fixed-input", "candidate")]
+    if stage2_missing:
+        lines.append("stage-2 peak heap missing for %s: its runtime predates the peak heap line"
+                     % " and ".join(stage2_missing))
     input_note = ("" if fixed_input == DEFAULT_FIXED_INPUT
                   else "; input: the %s's source" % fixed_input)
-    lines.append("fixed-input C: %s (base %s, candidate %s)%s" % (
-        "identical" if same else "DIFFERENT", identity[("fixed-input", "base")][:16],
-        identity[("fixed-input", "candidate")][:16], input_note))
+    lines.append(identity_line("fixed-input C", identity, input_note))
+    if stage2_identity is not None:
+        lines.append(identity_line("stage-2 fixed-input C", stage2_identity, input_note))
     return "\n".join(lines)
+
+
+def missing_peaks(rows):
+    """The sides with a row whose peak heap is missing (a row's figures follow SIDES)."""
+    return [side for column, side in enumerate(SIDES, start=1)
+            if any(row[column] is None for row in rows)]
+
+
+def identity_line(label, identity, note):
+    return "%s: %s (base %s, candidate %s)%s" % (
+        label, "identical" if identity["base"] == identity["candidate"] else "DIFFERENT",
+        identity["base"][:16], identity["candidate"][:16], note)
 
 
 if __name__ == "__main__":

@@ -2246,7 +2246,7 @@ into callers.
 
 ```sh
 blorp/scripts/self-compile-cost BASE CANDIDATE [--rounds N] [--optimize LEVEL] [--output DIR]
-                                [--fixed-input base|candidate]
+                                [--fixed-input base|candidate] [--stage2]
 ```
 
 Compares two git revisions' cost compiling Blorp. It builds each from the
@@ -2264,14 +2264,27 @@ still read from base to candidate, and the identity line names that input. A
 compiler's own runtime comes from the pinned seed, so the peak heap reads
 `missing`, with a note, for a revision whose seed predates the peak heap line.
 
+Every compiler above is linked from C the pinned seed emitted, so a change to
+what the compiler emits (runtime fragments, ownership, code generation) does
+not reach the compiler being measured. `--stage2` adds a stage-2 workload for
+such a change. Each side's compiler compiles the fixed input, that C is linked
+at `--optimize`, normally and with `-DBLORP_MEMORY_DIAGNOSTICS=1`, and the
+resulting compilers are measured on the fixed input like the others, with a
+`stage-2 fixed-input C` identity line and `stage 2` table rows. It costs two
+more links per side and a whole extra workload, one strict run and `--rounds`
+timed compiles per side; its C comes free from the fixed-input runs. Compare a
+figure only within its row: the stage-2 peak heap differs from stage 1's by a
+few bytes, because `argv[0]` is longer. Without the flag the output is
+unchanged.
+
 Each run has its own directory,
 `blorp/build/self-compile-cost/<base>-<candidate>/run-<random>/`, so
 concurrent runs, of one pair or of several, do not touch each other's
 worktrees or binaries. Raw samples stay under `--output`, by default that
 directory; the run prints which before it builds. Concurrent runs need
 different `--output` directories. Nothing deletes old samples (a run keeps
-about 240 MB, mostly emitted C), so delete the `run-*` directories you no
-longer need. A run removes its worktrees when it ends; after a killed one,
+about 240 MB, or about 380 MB with `--stage2`, mostly emitted C), so delete
+the `run-*` directories you no longer need. A run removes its worktrees when it ends; after a killed one,
 `git worktree remove --force` those left in its directory.
 
 ### Self-compile attribution
