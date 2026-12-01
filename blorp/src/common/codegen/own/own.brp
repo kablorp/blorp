@@ -1,4 +1,5 @@
 import:
+    bool: or
     list: repeat
     ../../analysis/check/model: MatchArmId, DecisionNodeId, ListLengthTest
     ../../analysis/namespace/builtins: reuses_first_operand
@@ -59,15 +60,16 @@ import:
         MapCallback(DirectCallback),
         ConcretePatternPlace,
         ConcreteConstant,
-        ConcreteRecord,
+        ConcreteRecord(CountedFields),
         ConcreteUnion,
         ConstantInstanceId,
         FieldInstanceId,
         FunctionInstanceId,
         RecordInstanceId,
-        TypeRef,
+        TypeRef(RecordType),
         VariantInstanceId,
-        VariantFieldInstanceId
+        VariantFieldInstanceId,
+        record_number
 
 
 -- This identity names an obligation in an unverified function body. Only the
@@ -123,8 +125,25 @@ record OwnedRecordField {
 }
 
 
+-- A dropped record's cell, held from its release until one later construction
+-- of the same record in the same operation list fills it. Only the verifier
+-- establishes that pairing.
+fixed union ReuseCell:
+    private Underlying(Int)
+
+
+pure func reuse_cell_number(cell: ReuseCell) -> Int:
+    match cell:
+        ReuseCell.Underlying(number): number
+
+
+fixed union RecordCell:
+    FreshCell
+    ReusedCell(ReuseCell)
+
+
 union OwnedValueOperation:
-    ConstructRecordDefinition(RecordInstanceId, List[OwnedRecordField])
+    ConstructRecordDefinition(RecordInstanceId, List[OwnedRecordField], RecordCell)
     ReadRecordFieldDefinition(FieldInstanceId, OwnedArgument)
     ParameterDefinition(Int)
     VoidDefinition
@@ -158,6 +177,8 @@ union OwnershipOperation:
     ExecuteLoop(OwnedLoop)
     AcquireOwner(OwnerId, BorrowedValue, Span)
     DropOwner(OwnerId, Span)
+    -- Discharges the owner as DropOwner does, keeping a unique record's cell.
+    ReleaseForReuse(OwnerId, ReuseCell, Span)
 
 
 -- A value leaving its block on a return or yield edge, with the owner a
@@ -774,7 +795,7 @@ private pure func build_definition(
                                 break
 
                     if stored.length() == fields.length():
-                        Ok(ConstructRecordDefinition(owner, stored))
+                        Ok(ConstructRecordDefinition(owner, stored, FreshCell))
                     else:
                         Err(internal_error(definition.span, "record field has no stored payload"))
         ReadRecordFieldValue(field, value):
@@ -923,7 +944,7 @@ private pure func build_definition(
                     Ok(BorrowedResult(PayloadBorrow(parent)))
                 ReadConstantDefinition(_):
                     Ok(BorrowedResult(StaticBorrow))
-                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ListSuffixDefinition(_, _) | ConstructRecordDefinition(_, _):
+                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ListSuffixDefinition(_, _) | ConstructRecordDefinition(_, _, _):
                     Ok(OwnedResult(owner_id(next)))
                 _:
                     Err(internal_error(definition.span, "unsupported managed value operation"))
@@ -3673,19 +3694,90 @@ private pure func append_block(
 
                 collected = collected.append_block(acquisitions, [], [])
                 collected = collected.append_loop_blocks(loop.body, loop.headers, [])
-            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _):
+            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
                 void
 
     collected
 
 
--- Project the final inserted operations once; value types stay transient.
-private pure func owner_types(
-    operations: List[OwnershipOperation]
-) -> Result[List[TypeRef], Diagnostic]:
-    blocks = operations.ownership_blocks()
+-- Label solving retains unpublished bodies; only the final insertion publishes
+-- the owner-type table in OwnedFunction.
+private record FunctionBody {
+    label: FunctionLabel,
+    parameters: List[OwnedParameter],
+    return_type: TypeRef,
+    operations: List[OwnershipOperation],
+    result: ReturnTransfer
+}
+
+
+-- A drop of a counted record in the list being walked, which no later
+-- construction in that list has paired yet.
+private fixed record PendingRelease {
+    position: Int,
+    owner: OwnerId,
+    instance: RecordInstanceId,
+    span: Span
+}
+
+
+-- A reuse the publishing walk found: the drop at `release_position` in one
+-- list releases `cell`, and the construction `construction`, later in that
+-- list, fills it.
+private fixed record ReusePairing {
+    construction: ValueId,
+    release_position: Int,
+    owner: OwnerId,
+    span: Span,
+    cell: ReuseCell
+}
+
+
+-- Whether running `join` may leave the list it is in: an arm, or a join
+-- nested in an arm outside a nested loop, transfers to a loop. A loop is left
+-- only through its own break, which continues the list.
+private pure func may_leave(join: OwnedJoin) -> Bool:
+    join.arms.any(pure func(arm) -> Bool:
+        match arm.exit:
+            TransferLoop(_, _):
+                True
+            Yield(_):
+                arm.operations.any(pure func(operation) -> Bool:
+                    match operation:
+                        ExecuteJoin(nested): nested.may_leave()
+                        _: False
+                )
+    )
+
+
+-- The nearest earlier drop in `pending` of a record of `instance`.
+private pure func nearest_release(
+    pending: List[PendingRelease],
+    instance: RecordInstanceId
+) -> Option[PendingRelease]:
+    var nearest: Option[PendingRelease] = None
+
+    for release in pending:
+        if release.instance == instance:
+            nearest = Some(release)
+
+    nearest
+
+
+-- One walk of a finished function's operations, in dense owner and value
+-- order, projects its owner-type table and pairs, in each list, a construction
+-- of a counted record with the nearest earlier unpaired drop of that record,
+-- if nothing between them may leave the list. Kernel cells are LockedValue, so
+-- never pair: a reused cell would skip its lock's init. Only a function with a
+-- pairing is rebuilt.
+private pure func publish_function(
+    function: FunctionBody,
+    records: List[ConcreteRecord]
+) -> Result[OwnedFunction, Diagnostic]:
+    blocks = function.operations.ownership_blocks()
     var values: List[TypeRef] = []
     var owners: List[TypeRef] = []
+    var pairings: List[ReusePairing] = []
     var failure: Option[Diagnostic] = None
 
     for block in blocks:
@@ -3705,6 +3797,9 @@ private pure func owner_types(
                 UnmanagedJoinParameter(_): void
                 ManagedJoinParameter(_, _): owners = owners.append(fact.value_type)
 
+        var pending: List[PendingRelease] = []
+        var position = 0
+
         for operation in block.operations:
             match operation:
                 DefineValue(definition):
@@ -3713,6 +3808,27 @@ private pure func owner_types(
                     match definition.result:
                         OwnedResult(_): owners = owners.append(definition.value_type)
                         _: void
+
+                    if pending.length() > 0:
+                        match definition.operation:
+                            ConstructRecordDefinition(instance, _, FreshCell):
+                                match pending.nearest_release(instance):
+                                    Some(release):
+                                        pairings = pairings.append({
+                                            construction = definition.id,
+                                            release_position = release.position,
+                                            owner = release.owner,
+                                            span = release.span,
+                                            cell = ReuseCell.Underlying(pairings.length())
+                                        })
+
+                                        pending = pending.filter(pure func(row):
+                                            row.position != release.position
+                                        )
+                                    None:
+                                        void
+                            _:
+                                void
                 ExecuteJoin(join):
                     for output in [join.result].concat(join.carried):
                         parameter = output.join_parameter()
@@ -3722,6 +3838,9 @@ private pure func owner_types(
                             UnmanagedJoinParameter(_): void
                             ManagedJoinParameter(_, _): owners = owners.append(parameter.value_type)
 
+                    if pending.length() > 0:
+                        if join.may_leave():
+                            pending = []
                 ExecuteLoop(loop):
                     for output in [loop.result].concat(loop.carried):
                         parameter = output.join_parameter()
@@ -3738,39 +3857,169 @@ private pure func owner_types(
                         None:
                             failure = Some(internal_error(span, "missing inserted value type"))
                             break
-                DropOwner(_, _):
+                DropOwner(owner, span):
+                    match owners.get(owner.owner_number()):
+                        Some(RecordType(instance)):
+                            match records.get(instance.record_number()):
+                                Some(CountedFields(_)):
+                                    pending = pending.append({
+                                        position = position,
+                                        owner = owner,
+                                        instance = instance,
+                                        span = span
+                                    })
+                                _:
+                                    void
+                        _:
+                            void
+                ReleaseForReuse(_, _, _):
                     void
+
+            position = position + 1
 
         if failure.is_some():
             break
 
-    match failure:
+    _: Void ?= match failure:
         Some(error): Err(error)
-        None: Ok(owners)
+        None: Ok(void)
 
+    operations: List[OwnershipOperation] ?= if pairings.is_empty():
+        Ok(function.operations)
+    else:
+        (rebuilt, applied) = function.operations.reused_operations(pairings)
 
--- Label solving retains unpublished bodies; only the final insertion publishes
--- the owner-type table in OwnedFunction.
-private record FunctionBody {
-    label: FunctionLabel,
-    parameters: List[OwnedParameter],
-    return_type: TypeRef,
-    operations: List[OwnershipOperation],
-    result: ReturnTransfer
-}
-
-
-private pure func publish_function(function: FunctionBody) -> Result[OwnedFunction, Diagnostic]:
-    types ?= function.operations.owner_types()
+        -- Each pairing names a construction in a list the rebuild visits.
+        if applied == pairings.length():
+            Ok(rebuilt)
+        else:
+            Err(internal_error(compiler_span(), "a record reuse pairing was not applied"))
 
     Ok({
         label = function.label,
         parameters = function.parameters,
         return_type = function.return_type,
-        owner_types = types,
-        operations = function.operations,
+        owner_types = owners,
+        operations = operations,
         result = function.result
     })
+
+
+-- `operations` with each pairing whose construction it holds applied, and
+-- the lists nested in it rebuilt the same way, with the number it applied:
+-- with none, the list comes back as it was. A selection edge holds no
+-- construction, so it is never rebuilt.
+private pure func reused_operations(
+    operations: List[OwnershipOperation],
+    pairings: List[ReusePairing]
+) -> (List[OwnershipOperation], Int):
+    var rebuilt = operations
+    var applied = 0
+    var position = 0
+
+    for operation in operations:
+        match operation:
+            DefineValue(definition):
+                match definition.operation:
+                    ConstructRecordDefinition(instance, fields, FreshCell):
+                        for pairing in pairings:
+                            if pairing.construction == definition.id:
+                                reused: OwnedValueOperation = ConstructRecordDefinition(
+                                    instance,
+                                    fields,
+                                    ReusedCell(pairing.cell)
+                                )
+
+                                rebuilt = rebuilt
+                                    .set(
+                                        pairing.release_position,
+                                        ReleaseForReuse(pairing.owner, pairing.cell, pairing.span)
+                                    )
+                                    .set(position, DefineValue({ definition | operation = reused }))
+
+                                applied = applied + 1
+                    _:
+                        void
+            ExecuteJoin(join):
+                var arms = join.arms
+                var arms_applied = 0
+                var index = 0
+
+                for arm in join.arms:
+                    (body, body_applied) = arm.operations.reused_operations(pairings)
+
+                    rebuilt_exit: (OwnedJoinExit, Int) = match arm.exit:
+                        Yield(_):
+                            (arm.exit, 0)
+                        TransferLoop(target, tail):
+                            (rebuilt_tail, tail_applied) = tail.reused_tail(pairings)
+                            (TransferLoop(target, rebuilt_tail), tail_applied)
+
+                    (exit, exit_applied) = rebuilt_exit
+
+                    if body_applied + exit_applied > 0:
+                        arms = arms.set(index, { arm | operations = body, exit = exit })
+                        arms_applied = arms_applied + body_applied + exit_applied
+
+                    index = index + 1
+
+                if arms_applied > 0:
+                    rebuilt = rebuilt.set(position, ExecuteJoin({ join | arms = arms }))
+                    applied = applied + arms_applied
+            ExecuteLoop(loop):
+                (body, body_applied) = loop.body.reused_block(pairings)
+
+                if body_applied > 0:
+                    rebuilt = rebuilt.set(position, ExecuteLoop({ loop | body = body }))
+                    applied = applied + body_applied
+            AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
+                void
+
+        position = position + 1
+
+    (rebuilt, applied)
+
+
+private pure func reused_block(
+    block: OwnedLoopBlock,
+    pairings: List[ReusePairing]
+) -> (OwnedLoopBlock, Int):
+    (operations, operations_applied) = block.operations.reused_operations(pairings)
+    (tail, tail_applied) = block.tail.reused_tail(pairings)
+    applied = operations_applied + tail_applied
+
+    if applied > 0:
+        rebuilt: OwnedLoopBlock = { operations = operations, tail = tail }
+        (rebuilt, applied)
+    else:
+        (block, 0)
+
+
+private pure func reused_tail(
+    tail: OwnedLoopTail,
+    pairings: List[ReusePairing]
+) -> (OwnedLoopTail, Int):
+    match tail:
+        ExitLoop(_):
+            (tail, 0)
+        MatchLoop(matched):
+            var arms = matched.arms
+            var applied = 0
+            var index = 0
+
+            for arm in matched.arms:
+                (body, body_applied) = arm.body.reused_block(pairings)
+
+                if body_applied > 0:
+                    arms = arms.set(index, { arm | body = body })
+                    applied = applied + body_applied
+
+                index = index + 1
+
+            if applied > 0:
+                (MatchLoop({ matched | arms = arms }), applied)
+            else:
+                (tail, 0)
 
 
 -- One inserted function with its owner and value ordinal counts, which size
@@ -3868,7 +4117,7 @@ pure func insert_function(
         records
     )
 
-    inserted.function.publish_function()
+    inserted.function.publish_function(records)
 
 
 -- The walk of one inserted function that finds which owned parameters reach
@@ -4070,7 +4319,7 @@ private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[
                                                         failure = Some(error)
                                             _:
                                                 void
-                                ConstructRecordDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | CapturedCallableDefinition(_, _):
+                                ConstructRecordDefinition(_, _, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | CapturedCallableDefinition(_, _):
                                     match carrier.stored_carried(definition.operation):
                                         Err(error):
                                             failure = Some(error)
@@ -4113,7 +4362,7 @@ private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[
                                             failure = Some(error)
                         -- Dropping a carrier leaves the acquisitions still pending
                         -- on it as possibly the only reference to its value.
-                        Some(DropOwner(owner, _)):
+                        Some(DropOwner(owner, _) | ReleaseForReuse(owner, _, _)):
                             match carrier.row_at(owner.owner_number()):
                                 Err(error):
                                     failure = Some(error)
@@ -4238,7 +4487,7 @@ private pure func stored_carried(
     var stored: Result[Carried, Diagnostic] = Ok(CarriesNothing)
 
     match operation:
-        ConstructRecordDefinition(_, fields):
+        ConstructRecordDefinition(_, fields, _):
             for field in fields:
                 stored = carrier.carried_with(stored, field.value)
         ConstructDefinition(_, payloads) | ConstructListDefinition(payloads):
@@ -4973,7 +5222,10 @@ pure func insert_ownership(
 ) -> Result[OwnershipProgram, Diagnostic]:
     contents = program.lowered_functions()
     inserted ?= contents.inserted_instances(labelling)
-    functions ?= inserted.translated_list(pure func(function): function.function.publish_function())
+
+    functions ?= inserted.translated_list(
+        pure func(function): function.function.publish_function(contents.records)
+    )
 
     Ok({
         records = contents.records,

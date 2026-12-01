@@ -121,13 +121,22 @@ import:
             ReadConstantDefinition
         ),
         OwnerId,
-        OwnershipOperation(DefineValue, ExecuteJoin, ExecuteLoop, AcquireOwner, DropOwner),
+        OwnershipOperation(
+            DefineValue,
+            ExecuteJoin,
+            ExecuteLoop,
+            AcquireOwner,
+            DropOwner,
+            ReleaseForReuse
+        ),
         OwnershipProgram,
         ResultOwnership(UnmanagedResult, BorrowedResult, OwnedResult),
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         StoredPayload(UnmanagedPayload, OwnedPayload),
         OwnedRecordField,
-        parameter_type
+        RecordCell(FreshCell, ReusedCell),
+        parameter_type,
+        reuse_cell_number
     ../runtime/fiber: KERNEL_LOCK_RUNTIME
     ../runtime/float:
         FLOAT_PARSE_RUNTIME,
@@ -225,7 +234,8 @@ import:
             InvalidMapCallback,
             ConstantValueMismatch,
             NonCallableEntry,
-            MisusedKernelCell
+            MisusedKernelCell,
+            MisusedReuseCell
         ),
         render
     ./float_literal: c_float_literal
@@ -1180,7 +1190,8 @@ private pure func append_record_ownership(
     layout: ConcreteRecord,
     index: Int,
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    reused: Bool
 ) -> Result[String, Diagnostic]:
     prefix = "${output}void blorp_record_dup_${index}(blorp_r_${index} value){"
     joins ?= layout.record_joins_release(unions, records)
@@ -1208,22 +1219,12 @@ private pure func append_record_ownership(
                         )
                         .concat("atomic_init(&value->references,UINT64_C(1));")
 
-                    var result = made
-                    var position = 0
+                    made_value = "${made.append_counted_stores(fields, index)}return value;}"
 
-                    for value_type in fields:
-                        match value_type:
-                            VoidType:
-                                position = position + 1
-                                continue
-                            _:
-                                void
-
-                        field = "blorp_rf_${index}_${position}"
-                        result = "${result}value->${field}=fields.${field};"
-                        position = position + 1
-
-                    Ok("${result}return value;}")
+                    if reused:
+                        made_value.append_record_reuse(fields, index, unions, joins)
+                    else:
+                        Ok(made_value)
         -- A kernel cell: a counted record whose release first retires its
         -- lock, and whose make takes the value and starts the lock unlocked.
         LockedValue(value):
@@ -1283,30 +1284,44 @@ private pure func cell_helpers(index: Int, held: String, slot: CellSlot) -> Stri
         .concat("${slot.store}blorp_kernel_unlock(&cell->lock);return 0;}")
 
 
--- The dup, the release body and the drops of a counted cell whose fields are
--- `fields`. `retire` opens the release body: a kernel cell retires its lock
--- there, before its value is dropped.
-private pure func append_counted_release(
-    prefix: String,
+-- The stores of a counted record's make into its cell `value`.
+private pure func append_counted_stores(
+    output: String,
+    fields: List[TypeRef],
+    index: Int
+) -> String:
+    var result = output
+    var position = 0
+
+    for value_type in fields:
+        match value_type:
+            VoidType:
+                position = position + 1
+                continue
+            _:
+                void
+
+        field = "blorp_rf_${index}_${position}"
+        result = "${result}value->${field}=fields.${field};"
+        position = position + 1
+
+    result
+
+
+-- The drops of a counted cell's fields, as its release body runs them.
+private pure func append_counted_field_drops(
+    output: String,
     fields: List[TypeRef],
     index: Int,
     unions: List[ConcreteUnion],
-    joins: Bool,
-    retire: String
+    joins: Bool
 ) -> Result[String, Diagnostic]:
-    release = record_release_name(index)
-
-    body: String = if joins:
-        "void ${release}(blorp_r_${index} value,unsigned depth){${retire}"
-    else:
-        "void ${release}(blorp_r_${index} value){${retire}"
-
     action: OwnershipAction = if joins:
         DestroyNested
     else:
         DestroyValue
 
-    var result = "${prefix}(void)blorp_record_count_add(&value->references);}${body}"
+    var result = output
     var position = 0
     var invalid: Option[Diagnostic] = None
 
@@ -1327,21 +1342,80 @@ private pure func append_counted_release(
         position = position + 1
 
     match invalid:
-        Some(error):
-            Err(error)
-        None:
-            decrement = "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
-            drop = "void blorp_record_drop_${index}(blorp_r_${index} value)"
-            nested = "void blorp_record_drop_at_${index}(blorp_r_${index} value,unsigned depth){"
+        Some(error): Err(error)
+        None: Ok(result)
 
-            released = if joins:
-                "${nested}${decrement}${depth_checked_release(release)}".concat(
-                    top_level_drop(drop, "blorp_record_drop_at_${index}")
-                )
-            else:
-                "${drop}{${decrement}${release}(value);}${nested}(void)depth;blorp_record_drop_${index}(value);}"
 
-            Ok("${result}blorp_memory_release(value);}${released}")
+-- A reused record's two helpers. The reuse drops a unique cell's fields as its
+-- release does, at the depth a top-level drop releases at, and keeps the cell;
+-- a shared cell is dropped as DropOwner drops it, and no cell comes back. The
+-- make fills the kept cell, or a new one.
+private pure func append_record_reuse(
+    output: String,
+    fields: List[TypeRef],
+    index: Int,
+    unions: List[ConcreteUnion],
+    joins: Bool
+) -> Result[String, Diagnostic]:
+    depth = if joins:
+        "unsigned depth=1;"
+    else:
+        ""
+
+    opened = "${output}blorp_r_${index} blorp_record_reuse_${index}(blorp_r_${index} value){".concat(
+        "if(atomic_load_explicit(&value->references,memory_order_acquire)==UINT64_C(1)){${depth}"
+    )
+
+    dropped ?= opened.append_counted_field_drops(fields, index, unions, joins)
+
+    made = "${dropped}return value;}blorp_record_drop_${index}(value);return NULL;}".concat(
+        "blorp_r_${index} blorp_record_make_into_${index}(blorp_r_${index} value,struct blorp_r_${index} fields){"
+    )
+
+    allocated = "${made}if(!value){value=blorp_memory_allocate(sizeof *value);if(!value)abort();".concat(
+        "atomic_init(&value->references,UINT64_C(1));}"
+    )
+
+    Ok("${allocated.append_counted_stores(fields, index)}return value;}")
+
+
+-- The dup, the release body and the drops of a counted cell whose fields are
+-- `fields`. `retire` opens the release body: a kernel cell retires its lock
+-- there, before its value is dropped.
+private pure func append_counted_release(
+    prefix: String,
+    fields: List[TypeRef],
+    index: Int,
+    unions: List[ConcreteUnion],
+    joins: Bool,
+    retire: String
+) -> Result[String, Diagnostic]:
+    release = record_release_name(index)
+
+    body: String = if joins:
+        "void ${release}(blorp_r_${index} value,unsigned depth){${retire}"
+    else:
+        "void ${release}(blorp_r_${index} value){${retire}"
+
+    result ?= "${prefix}(void)blorp_record_count_add(&value->references);}${body}".append_counted_field_drops(
+        fields,
+        index,
+        unions,
+        joins
+    )
+
+    decrement = "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
+    drop = "void blorp_record_drop_${index}(blorp_r_${index} value)"
+    nested = "void blorp_record_drop_at_${index}(blorp_r_${index} value,unsigned depth){"
+
+    released = if joins:
+        "${nested}${decrement}${depth_checked_release(release)}".concat(
+            top_level_drop(drop, "blorp_record_drop_at_${index}")
+        )
+    else:
+        "${drop}{${decrement}${release}(value);}${nested}(void)depth;blorp_record_drop_${index}(value);}"
+
+    Ok("${result}blorp_memory_release(value);}${released}")
 
 
 -- A record's fields as a C compound literal, closing the call or cast that
@@ -1394,20 +1468,24 @@ private pure func append_operation(
     span: Span
 ) -> Result[String, Diagnostic]:
     match operation:
-        ConstructRecordDefinition(owner, fields):
+        ConstructRecordDefinition(owner, fields, cell):
             number = owner.record_number()
 
             match records.get(number):
                 Some(InlineFields(layout_fields) | ValueFields(layout_fields)):
-                    Ok("${output}((".append_record_literal(owner, layout_fields, fields))
+                    match cell:
+                        FreshCell:
+                            Ok("${output}((".append_record_literal(owner, layout_fields, fields))
+                        ReusedCell(reused):
+                            Err(render(span, MisusedReuseCell(reused)))
                 Some(CountedFields(layout_fields)):
-                    Ok(
-                        "${output}blorp_record_make_${number}((".append_record_literal(
-                            owner,
-                            layout_fields,
-                            fields
-                        )
-                    )
+                    make = match cell:
+                        FreshCell:
+                            "blorp_record_make_${number}(("
+                        ReusedCell(reused):
+                            "blorp_record_make_into_${number}(blorp_cell_${reused.reuse_cell_number()},("
+
+                    Ok("${output}${make}".append_record_literal(owner, layout_fields, fields))
                 -- guard's CellCall is the one way to make a cell.
                 Some(LockedValue(_)):
                     Err(render(span, MisusedKernelCell(owner)))
@@ -2883,6 +2961,22 @@ private pure func append_ownership_operation(
                     )
                 None:
                     Err(render(span, MissingOwnerType(owner)))
+        ReleaseForReuse(owner, cell, span):
+            match types.get(owner.owner_number()):
+                Some(RecordType(id)):
+                    number = id.record_number()
+
+                    match records.get(number):
+                        Some(CountedFields(_)):
+                            Ok(
+                                "${output}blorp_r_${number} blorp_cell_${cell.reuse_cell_number()}=blorp_record_reuse_${number}("
+                                    .append_owner_name(owner)
+                                    .concat(");")
+                            )
+                        _:
+                            Err(render(span, MisusedReuseCell(cell)))
+                _:
+                    Err(render(span, MisusedReuseCell(cell)))
 
 
 private pure func append_ownership_operations(
@@ -4036,7 +4130,9 @@ private record ProgramInventory {
     callable_entries: List[CallableEntry],
     -- Each job the pool runs, once, in the walk's order: one list, since the
     -- walk's loop dups and drops every list it carries once per operation.
-    pool_jobs: List[PoolJob]
+    pool_jobs: List[PoolJob],
+    -- Whether some release keeps each record's cell, by RecordInstanceId.
+    reused_records: List[Bool]
 }
 
 
@@ -4074,6 +4170,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var list_updates: List[ListUpdateHelper] = []
     var callable_entries: List[CallableEntry] = []
     var pool_jobs: List[PoolJob] = []
+    var reused_records: List[Bool] = repeat(False, program.records.length())
 
     for layout in program.records:
         for field in layout.record_fields():
@@ -4173,6 +4270,12 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                     ExecuteLoop(loop):
                         for output in [loop.result].concat(loop.carried):
                             types = types.append(output.join_parameter().value_type)
+                    ReleaseForReuse(owner, _, _):
+                        match function.owner_types.get(owner.owner_number()):
+                            Some(RecordType(id)):
+                                reused_records = reused_records.set(id.record_number(), True)
+                            _:
+                                void
                     AcquireOwner(_, _, _) | DropOwner(_, _):
                         void
 
@@ -4195,7 +4298,8 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         runtime_calls = runtime_calls,
         list_updates = list_updates,
         callable_entries = callable_entries,
-        pool_jobs = pool_jobs
+        pool_jobs = pool_jobs,
+        reused_records = reused_records
     }
 
 
@@ -4559,7 +4663,8 @@ private pure func aggregate_runtime_contents(
     program: VerifiedProgram,
     lists: List[ListLayout],
     helpers: List[ListUpdateHelper],
-    callables: List[TypeRef]
+    callables: List[TypeRef],
+    reused_records: List[Bool]
 ) -> Result[String, Diagnostic]:
     checked = program.verified_contents()
     ordered ?= program.append_aggregate_definitions()
@@ -4610,7 +4715,13 @@ private pure func aggregate_runtime_contents(
     var failure: Option[Diagnostic] = None
 
     for layout in checked.records:
-        match "".append_record_ownership(layout, index, checked.unions, checked.records):
+        match "".append_record_ownership(
+            layout,
+            index,
+            checked.unions,
+            checked.records,
+            reused_records.get(index) == Some(True)
+        ):
             Ok(ownership):
                 fragments = fragments.append("${ownership}\n")
             Err(error):
@@ -5087,7 +5198,8 @@ pure func aggregate_runtime(program: VerifiedProgram) -> Result[String, Diagnost
     program.aggregate_runtime_contents(
         inventory.list_layouts(),
         inventory.list_update_helpers(),
-        inventory.callable_types
+        inventory.callable_types,
+        inventory.reused_records
     )
 
 
@@ -5115,7 +5227,8 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
     aggregates ?= program.aggregate_runtime_contents(
         lists,
         inventory.list_update_helpers(),
-        inventory.callable_types
+        inventory.callable_types,
+        inventory.reused_records
     )
 
     -- C is collected as fragments and joined once; appending each one to the

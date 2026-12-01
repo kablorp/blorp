@@ -1,0 +1,196 @@
+---
+A counted record that some release names gets two helpers: its reuse keeps a
+unique cell, dropping its fields, and drops a shared one as a drop would; its
+make_into fills a kept cell, or a new one when none was kept. A C probe drives
+the helpers emitted for SOURCE under the strict leak check, which must
+balance, and prints what its allocator wrappers observed.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/emit/emit: aggregate_runtime
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify, verified_contents, VerifiedProgram
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting
+    ../../../support/list_update_inputs: lowered
+    ./strict_probes: probed
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/record_reuse_test.c"
+
+
+-- Each function updates a record it built, so its drop and construction pair
+-- and the record gets reuse helpers. Bag's Lists and Choice's union may own
+-- children, so both join the release scheduler; Pair and Marked hold only
+-- Strings.
+private SOURCE: String =
+    |union Maybe:
+    |    Present(String)
+    |    Absent
+    |record Pair { left: String, right: String }
+    |record Bag { items: List[String], extra: List[Int] }
+    |record Choice { text: String, picked: Maybe }
+    |record Marked { text: String, mark: Void, note: String }
+    |pure func repeat[T](element: T, count: Int) -> List[T]:
+    |    builtin("list.repeat")
+    |pure func pair(text: String) -> Pair:
+    |    first: Pair = { left = text, right = text }
+    |    { first | left = "new" }
+    |pure func bag(text: String) -> Bag:
+    |    first: Bag = { items = repeat(text, 2), extra = repeat(1, 2) }
+    |    { first | extra = repeat(2, 1) }
+    |pure func choice(text: String) -> Choice:
+    |    first: Choice = { text = text, picked = Present(text) }
+    |    { first | picked = Absent }
+    |pure func marked(text: String) -> Marked:
+    |    first: Marked = { text = text, mark = void, note = text }
+    |    { first | note = "new" }
+    |func main() -> Int:
+    |    paired = pair("a")
+    |    bagged = bag("b")
+    |    chosen = choice("c")
+    |    kept = marked("d")
+    |    0
+    |
+
+
+-- The probe's C names are admitted only after this typed catalogue.
+private pure func catalogue(program: VerifiedProgram) -> Bool:
+    contents = verified_contents(program)
+
+    match (contents.records, contents.unions):
+        ([specialized.CountedFields([specialized.StringType, specialized.StringType]), specialized.CountedFields([specialized.ListType(specialized.StringType), specialized.ListType(specialized.IntegerType(Int64Format))]), specialized.CountedFields([specialized.StringType, specialized.UnionType(_)]), specialized.CountedFields([specialized.StringType, specialized.VoidType, specialized.StringType])], [specialized.OwningCases(_)]):
+            True
+        _:
+            False
+
+
+private func ready(c_compiler: String, directory: String) -> Result[String, String]:
+    program ?= lowered(SOURCE)
+        .and_then(own)
+        .and_then(verify)
+        .map_err(pure func(error): error.message + "; " + error.help)
+
+    _: Void ?= if catalogue(program):
+        Ok(void)
+    else:
+        Err("record reuse concrete catalogue differs")
+
+    aggregates ?= aggregate_runtime(program).map_err(
+        pure func(error): error.message + "; " + error.help
+    )
+
+    _ ?= write_file(directory + "/reuse_memory.c", MEMORY_RUNTIME)
+    _ ?= write_file(directory + "/reuse_values.c", (STRING_RUNTIME + aggregates) + "\n")
+    executable = directory + "/record_reuse_probe"
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            PROBE_SOURCE,
+            "-o",
+            executable
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("record reuse native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("record reuse native build: " + built.stderr)
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    match ready(c_compiler, directory):
+        Err(error):
+            print_error(error)
+            { description = "Record reuse setup", tests = [("native probe builds", func(): False)] }
+        Ok(executable):
+            {
+                description = "Reused record cells",
+                tests = [
+                    (
+                        "a unique cell comes back with each field released once and is filled in place",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "unique",
+                            "kept 1 released 2 filled in place 1 cells made 0\n"
+                        )
+                    ),
+                    (
+                        "a shared cell is dropped once and its fields are untouched",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "shared",
+                            "cell null count 1 released 0\n"
+                        )
+                    ),
+                    (
+                        "a constant's cell is never unique",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "static",
+                            "cell null at base 1 released 0\n"
+                        )
+                    ),
+                    (
+                        "make_into allocates a cell only when none was kept",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "fresh",
+                            "cells made 1 count 1\n"
+                        )
+                    ),
+                    (
+                        "a record under deep release drops its Lists at depth one",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "deep",
+                            "kept 1 released 3 filled in place 1 cells made 0\n"
+                        )
+                    ),
+                    (
+                        "a record holding an inline union releases its payload",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "union",
+                            "kept 1 released 2 filled in place 1 cells made 0\n"
+                        )
+                    ),
+                    (
+                        "a record with a Void field stores and drops the others",
+                        func(): probed(
+                            "record reuse",
+                            executable,
+                            "void",
+                            "kept 1 released 2 filled in place 1 cells made 0\n"
+                        )
+                    )
+                ]
+            }

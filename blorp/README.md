@@ -580,12 +580,18 @@ records, tuples and inline unions it holds, and an inline union's widest
 case. Building, updating or returning such a record allocates nothing, and a
 copy acquires its one counted value. Any other record, and every record that
 contains itself (below), is a reference-counted heap object. Tuples follow
-the same rule. `fixed record` promises that a record holds only plain data and
-is checked: every field is `Int`, `Float`, a `fixed record` or a `fixed union`,
-and a fixed type takes no type parameters and never contains itself. Such a
-record is a struct by the same rule. An ordinary record is not accepted as a
-fixed field even when it happens to hold only plain data, so that editing it
-cannot break the promise.
+the same rule. An update of a record this function owns and nothing else
+holds reuses its storage: when the update is the base's last use, the new
+record fills the base's cell instead of allocating one, so a record updated
+in a loop, such as a `Dict` taking inserts, allocates nothing per update.
+When another value still holds the base, the update allocates and the other
+value keeps the old fields. `retitle` above only reads `entry`, so it
+borrows it, and its update allocates. `fixed record` promises that a record
+holds only plain data and is checked: every field is `Int`, `Float`, a
+`fixed record` or a `fixed union`, and a fixed type takes no type parameters
+and never contains itself. Such a record is a struct by the same rule. An
+ordinary record is not accepted as a fixed field even when it happens to
+hold only plain data, so that editing it cannot break the promise.
 
 A record may contain itself: through a union, as
 `record Node { value: Int, next: Option[Node] }` does through `Option[Node]`,
@@ -2135,12 +2141,17 @@ the output may already be new.
    owner still holds it; otherwise it copies. A record or tuple that is a
    heap object (one that holds more than one String, List, function or
    heap-stored value, or contains itself), and a lambda bound to a name,
-   allocate each time they are built. A constant read borrows the constant's
+   allocate each time they are built, with one exception. When an owner of
+   such a record ends and the same block later builds a record of the same
+   type, with no `break` or `continue` between, `own` pairs the two: at run
+   time the drop keeps the record's cell if nothing else holds it, and the
+   construction fills that cell. A constant read borrows the constant's
    static storage, which is never freed.
 9. **Verify** ([`verify`](src/common/codegen/verify/verify.brp)) checks the ownership IR
    independently and alone produces a `VerifiedProgram`. It rejects dead or
    wrong owners, invalid borrows, undischarged obligations, calls that disagree
-   with their callee's labels and malformed selection graphs, and checks the
+   with their callee's labels, malformed selection graphs and reused cells not
+   filled exactly once later in the block that released them, and checks the
    entrypoint conventions. It never repairs the IR. Its proof that no layouts
    form a by-value cycle also yields the aggregate order, every record and
    union after the layouts it stores by value, which the `VerifiedProgram`

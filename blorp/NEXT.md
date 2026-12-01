@@ -75,14 +75,14 @@ done.
     - Landing 3b: `values.parallel(pure func(items): items.map(f))`
       over an opaque `ParallelList` replaces `.parallel_map` (Keith,
       2026-11-30). `PARALLEL_LIST_PLAN.md` designs it, in four steps.
-    - Before landing 6's channels: in-place reuse of a uniquely owned
-      record, a compiler change of its own that must exclude kernel cells
-      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), approved 2026-11-30;
-      P0 landed, L1's spike S0 next),
-      and a decision on the buffered round trip's remaining gap. In the same
-      area, own: a field read out of a by-value record that dies at once is
-      dupped and the record dropped, 2 count operations per `update`
-      ("Landing 4g results").
+    - Before landing 6's channels: a decision on the buffered round trip's
+      remaining gap. In-place reuse of a uniquely owned record, which
+      excludes kernel cells, is done
+      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 and L1); a channel
+      step reuses its state only if it owns its base, which landing 6 tests.
+      In the same area, own: a field read out of a by-value record that dies
+      at once is dupped and the record dropped, 2 count operations per
+      `update` ("Landing 4g results").
     - Landing 5: `update` changes its value in place only through a named
       function step. A capturing closure step is called through its
       operations and only lent the value, so it copies: 1,000 such updates

@@ -1,0 +1,809 @@
+---
+Verification checks each reused cell on its own: one owner holding a counted
+record releases it, one construction of that record fills it later in the same
+operation list, and nothing between them may leave the list. The malformed
+programs are made from SOURCE, which ownership insertion and verification
+accept, by moving the cells insertion minted.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/syntax: DiagnosticKind(CompilerFault), Span
+    ../../../support/list_update_inputs: owned_source
+
+
+-- `twice` makes two pairings in one list, `paired` builds a Pair after a Bag
+-- pairing, and `chosen` pairs in its body and in one arm. `counted` updates a
+-- record stored by value, and `leaving` and `leaving_deep` break between a
+-- drop and a construction, directly or two ifs deep, so none of them pairs.
+-- `staying` holds a cell across a value join and a nested loop.
+private SOURCE: String =
+    |record Bag { items: List[Int], extra: List[Int] }
+    |record Pair { left: List[Int], right: List[Int] }
+    |record Single { items: List[Int], count: Int }
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |pure func twice(bag: Bag, item: Int) -> Bag:
+    |    first: Bag = { bag | items = append(bag.items, item) }
+    |    { first | extra = append(first.extra, item) }
+    |pure func paired(bag: Bag, item: Int) -> Pair:
+    |    next: Bag = { bag | items = append(bag.items, item) }
+    |    { left = next.items, right = next.extra }
+    |pure func chosen(bag: Bag, item: Int) -> Bag:
+    |    next: Bag = { bag | items = append(bag.items, item) }
+    |    if less_than(item, 3):
+    |        { items = [item], extra = [] }
+    |    else:
+    |        next
+    |pure func counted(single: Single, item: Int) -> Single:
+    |    { single | items = append(single.items, item) }
+    |pure func leaving(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        if less_than(limit, kept):
+    |            break
+    |        fresh: Bag = { items = [kept], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |pure func leaving_deep(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        if less_than(kept, limit):
+    |            if less_than(limit, kept):
+    |                break
+    |        fresh: Bag = { items = [kept], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |pure func staying(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |        bonus = if less_than(kept, 3):
+    |            1
+    |        else:
+    |            2
+    |        var inner = 0
+    |        while less_than(inner, kept):
+    |            if less_than(limit, inner):
+    |                break
+    |            inner = plus(inner, 1)
+    |        fresh: Bag = { items = [plus(bonus, inner)], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |func main() -> Int:
+    |    bag: Bag = { items = [], extra = [] }
+    |    single: Single = { items = [], count = 0 }
+    |    bags = plus(length(twice(bag, 1).items), length(paired(bag, 2).left))
+    |    loops = plus(plus(leaving(3), leaving_deep(3)), staying(3))
+    |    plus(plus(bags, loops), plus(length(chosen(bag, 3).items), length(counted(single, 4).items)))
+    |
+
+
+private record Release {
+    position: Int,
+    owner: own.OwnerId,
+    cell: own.ReuseCell,
+    span: Span
+}
+
+
+private record Dropped {
+    position: Int,
+    owner: own.OwnerId,
+    span: Span
+}
+
+
+private record Construction {
+    position: Int,
+    definition: own.OwnedDefinition
+}
+
+
+private pure func source_program() -> Option[own.OwnershipProgram]:
+    match owned_source(SOURCE):
+        Ok(program): Some(program)
+        Err(_): None
+
+
+private pure func body_of(
+    program: own.OwnershipProgram,
+    name: String
+) -> List[own.OwnershipOperation]:
+    match program.functions.find(
+        pure func(function): label_text(function.label) == "module_0." + name
+    ):
+        Some(function): function.operations
+        None: []
+
+
+-- `program` with `edit` applied to `name`'s body.
+private pure func edited(
+    program: own.OwnershipProgram,
+    name: String,
+    edit: pure (List[own.OwnershipOperation]) -> List[own.OwnershipOperation]
+) -> own.OwnershipProgram:
+    { program |
+        functions = program.functions.map(
+            pure func(function: own.OwnedFunction) -> own.OwnedFunction:
+                if label_text(function.label) == "module_0." + name:
+                    { function | operations = edit(function.operations) }
+                else:
+                    function
+        )
+    }
+
+
+-- Every operation list of `operations`, nested ones included, outer first.
+private pure func lists_of(
+    operations: List[own.OwnershipOperation]
+) -> List[List[own.OwnershipOperation]]:
+    var lists: List[List[own.OwnershipOperation]] = [operations]
+
+    for operation in operations:
+        match operation:
+            own.ExecuteJoin(join):
+                for arm in join.arms:
+                    lists = lists.concat(lists_of(arm.operations))
+            own.ExecuteLoop(loop):
+                lists = lists.concat(block_lists(loop.body))
+            _:
+                void
+
+    lists
+
+
+private pure func block_lists(block: own.OwnedLoopBlock) -> List[List[own.OwnershipOperation]]:
+    var lists = lists_of(block.operations)
+
+    match block.tail:
+        own.ExitLoop(_):
+            void
+        own.MatchLoop(matched):
+            for arm in matched.arms:
+                lists = lists.concat(block_lists(arm.body))
+
+    lists
+
+
+-- `operations` with `edit` applied to each list, nested ones included.
+private pure func every_list(
+    operations: List[own.OwnershipOperation],
+    edit: pure (List[own.OwnershipOperation]) -> List[own.OwnershipOperation]
+) -> List[own.OwnershipOperation]:
+    edit(operations).map(pure func(operation) -> own.OwnershipOperation:
+        match operation:
+            own.ExecuteJoin(join):
+                own.ExecuteJoin(
+                    { join |
+                        arms = join.arms.map(pure func(arm: own.OwnedJoinArm) -> own.OwnedJoinArm:
+                            { arm | operations = every_list(arm.operations, edit) }
+                        )
+                    }
+                )
+            own.ExecuteLoop(loop):
+                own.ExecuteLoop({ loop | body = every_block(loop.body, edit) })
+            _:
+                operation
+    )
+
+
+private pure func every_block(
+    block: own.OwnedLoopBlock,
+    edit: pure (List[own.OwnershipOperation]) -> List[own.OwnershipOperation]
+) -> own.OwnedLoopBlock:
+    tail: own.OwnedLoopTail = match block.tail:
+        own.ExitLoop(_):
+            block.tail
+        own.MatchLoop(matched):
+            own.MatchLoop(
+                { matched |
+                    arms = matched.arms.map(pure func(arm: own.OwnedLoopArm) -> own.OwnedLoopArm:
+                        { arm | body = every_block(arm.body, edit) }
+                    )
+                }
+            )
+
+    { operations = every_list(block.operations, edit), tail = tail }
+
+
+private pure func releases_in(operations: List[own.OwnershipOperation]) -> List[Release]:
+    var found: List[Release] = []
+    var position = 0
+
+    for operation in operations:
+        match operation:
+            own.ReleaseForReuse(owner, cell, span):
+                found = found.append({
+                    position = position,
+                    owner = owner,
+                    cell = cell,
+                    span = span
+                })
+            _:
+                void
+
+        position = position + 1
+
+    found
+
+
+-- Each record construction in `operations`, in order.
+private pure func constructions_in(operations: List[own.OwnershipOperation]) -> List[Construction]:
+    var found: List[Construction] = []
+    var position = 0
+
+    for operation in operations:
+        match operation:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.ConstructRecordDefinition(_, _, _):
+                        found = found.append({ position = position, definition = definition })
+                    _:
+                        void
+            _:
+                void
+
+        position = position + 1
+
+    found
+
+
+-- `construction` building into `cell` instead.
+private pure func filling(
+    construction: Construction,
+    cell: own.RecordCell
+) -> own.OwnershipOperation:
+    definition = construction.definition
+
+    match definition.operation:
+        own.ConstructRecordDefinition(instance, fields, _):
+            own.DefineValue(
+                { definition | operation = own.ConstructRecordDefinition(instance, fields, cell) }
+            )
+        _:
+            own.DefineValue(definition)
+
+
+-- `program` with `edit` applied to the list of `name`'s body, nested ones
+-- included, that defines `value`.
+private pure func edited_list(
+    program: own.OwnershipProgram,
+    name: String,
+    value: lower.ValueId,
+    edit: pure (List[own.OwnershipOperation]) -> List[own.OwnershipOperation]
+) -> own.OwnershipProgram:
+    program.edited(
+        name,
+        pure func(operations): every_list(operations, pure func(list):
+            if list.any(pure func(operation) -> Bool: defines(operation, value)):
+                edit(list)
+            else:
+                list
+        )
+    )
+
+
+private pure func defines(operation: own.OwnershipOperation, value: lower.ValueId) -> Bool:
+    match operation:
+        own.DefineValue(definition): definition.id == value
+        _: False
+
+
+private pure func position_where(
+    operations: List[own.OwnershipOperation],
+    predicate: pure (own.OwnershipOperation) -> Bool
+) -> Int:
+    var found = -1
+    var position = 0
+
+    for operation in operations:
+        if and(found < 0, predicate(operation)):
+            found = position
+
+        position = position + 1
+
+    found
+
+
+-- The drop in `operations` of the owner `construction` makes.
+private pure func drop_of(
+    operations: List[own.OwnershipOperation],
+    construction: Construction
+) -> Option[Dropped]:
+    match construction.definition.result:
+        own.OwnedResult(owner):
+            dropped = operations.position_where(pure func(operation) -> Bool:
+                match operation:
+                    own.DropOwner(id, _): id == owner
+                    _: False
+            )
+
+            match operations.get(dropped):
+                Some(own.DropOwner(_, span)):
+                    Some({ position = dropped, owner = owner, span = span })
+                _:
+                    None
+        _:
+            None
+
+
+-- The span of the first join between `first` and `last` in `operations`.
+private pure func exit_between(
+    operations: List[own.OwnershipOperation],
+    first: Construction,
+    last: Construction
+) -> Option[Span]:
+    var found: Option[Span] = None
+
+    for operation in operations.slice(first.position, last.position):
+        match operation:
+            own.ExecuteJoin(join):
+                if found.is_none():
+                    found = Some(own.join_parameter(join.result).span)
+            _:
+                void
+
+    found
+
+
+private pure func cell_text(cell: own.ReuseCell) -> String:
+    "cell ${own.reuse_cell_number(cell)}"
+
+
+private func rejects(program: own.OwnershipProgram, message: String, at: Span) -> Bool:
+    match verify(program):
+        Ok(_):
+            print_error("accepted; expected: ${message}")
+            False
+        Err(error):
+            matched = and(
+                error.message == "ownership verification failed: " + message,
+                and(
+                    error.help == "report this compiler error with the input program",
+                    and(error.kind == CompilerFault, and(error.span == at, error.note.is_none()))
+                )
+            )
+
+            if matched.not():
+                print_error(
+                    "reported: ${error.message} at ${error.span.start}; expected: ${message}"
+                )
+
+            matched
+
+
+-- `twice`'s two releases and two fills, in order, with its program.
+private func with_twice(
+    check: (own.OwnershipProgram, List[Release], List[Construction]) -> Bool
+) -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            body = program.body_of("twice")
+
+            match (releases_in(body), constructions_in(body)):
+                ([first, second], [built, rebuilt]):
+                    check(program, [first, second], [built, rebuilt])
+                _:
+                    False
+
+
+pure func test_the_source_verifies_with_cells_held_across_a_value_join_and_a_loop() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            counts = ["twice", "paired", "chosen", "counted", "leaving", "leaving_deep", "staying"].map(
+                pure func(name) -> Int:
+                    var count = 0
+
+                    for operations in lists_of(program.body_of(name)):
+                        count = count + releases_in(operations).length()
+
+                    count
+            )
+
+            and(counts == [2, 1, 2, 0, 0, 0, 1], verify(program).is_ok())
+
+
+func test_a_cell_filled_twice_is_rejected() -> Bool:
+    with_twice(func(program, releases, constructions) -> Bool:
+        match (releases, constructions):
+            ([first, _], [_, rebuilt]):
+                broken = program.edited(
+                    "twice",
+                    pure func(operations): operations.set(
+                        rebuilt.position,
+                        filling(rebuilt, own.ReusedCell(first.cell))
+                    )
+                )
+
+                rejects(
+                    broken,
+                    "${cell_text(first.cell)} is filled more than once",
+                    rebuilt.definition.span
+                )
+            _:
+                False
+    )
+
+
+func test_an_unfilled_cell_is_rejected() -> Bool:
+    with_twice(func(program, releases, constructions) -> Bool:
+        match (releases, constructions):
+            ([_, second], [_, rebuilt]):
+                broken = program.edited(
+                    "twice",
+                    pure func(operations): operations.set(
+                        rebuilt.position,
+                        filling(rebuilt, own.FreshCell)
+                    )
+                )
+
+                rejects(broken, "${cell_text(second.cell)} is unfilled in its list", second.span)
+            _:
+                False
+    )
+
+
+func test_a_cell_released_twice_is_rejected() -> Bool:
+    with_twice(func(program, releases, _) -> Bool:
+        match releases:
+            [first, second]:
+                broken = program.edited(
+                    "twice",
+                    pure func(operations): operations.set(
+                        second.position,
+                        own.ReleaseForReuse(second.owner, first.cell, second.span)
+                    )
+                )
+
+                rejects(broken, "${cell_text(first.cell)} is released more than once", second.span)
+            _:
+                False
+    )
+
+
+func test_a_cell_filled_before_its_release_is_rejected() -> Bool:
+    with_twice(func(program, releases, constructions) -> Bool:
+        match (releases, constructions):
+            ([_, second], [built, _]):
+                broken = program.edited(
+                    "twice",
+                    pure func(operations): operations.set(
+                        built.position,
+                        filling(built, own.ReusedCell(second.cell))
+                    )
+                )
+
+                rejects(
+                    broken,
+                    "${cell_text(second.cell)} is not released earlier in its list",
+                    built.definition.span
+                )
+            _:
+                False
+    )
+
+
+-- The released owner's projections are read after its cell is released.
+func test_a_borrow_of_a_released_owner_is_rejected() -> Bool:
+    with_twice(func(program, releases, _) -> Bool:
+        match releases:
+            [first, _]:
+                body = program.body_of("twice")
+                moved = own.ReleaseForReuse(first.owner, first.cell, first.span)
+
+                read_at = body.position_where(pure func(operation) -> Bool:
+                    match operation:
+                        own.DefineValue(definition):
+                            match definition.operation:
+                                own.ReadRecordFieldDefinition(_, _): True
+                                _: False
+                        _:
+                            False
+                )
+
+                match body.get(read_at):
+                    Some(own.DefineValue(definition)):
+                        broken = program.edited(
+                            "twice",
+                            pure func(operations): operations
+                                .slice(0, read_at)
+                                .append(moved)
+                                .concat(operations.slice(read_at, first.position))
+                                .concat(operations.slice(first.position + 1, operations.length()))
+                        )
+
+                        rejects(
+                            broken,
+                            "borrow refers to discharged owner ${own.owner_number(first.owner)}",
+                            definition.span
+                        )
+                    _:
+                        False
+            _:
+                False
+    )
+
+
+func test_an_owner_released_and_dropped_is_rejected() -> Bool:
+    with_twice(func(program, releases, _) -> Bool:
+        match releases:
+            [first, _]:
+                dropped = own.DropOwner(first.owner, first.span)
+
+                broken = program.edited(
+                    "twice",
+                    pure func(operations): operations
+                        .slice(0, first.position + 1)
+                        .append(dropped)
+                        .concat(operations.slice(first.position + 1, operations.length()))
+                )
+
+                rejects(
+                    broken,
+                    "owner ${own.owner_number(first.owner)} has already been discharged",
+                    first.span
+                )
+            _:
+                False
+    )
+
+
+-- `paired`'s Bag is built fresh and its cell filled by the Pair built later.
+func test_a_cell_filled_by_another_record_is_rejected() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            body = program.body_of("paired")
+
+            match (releases_in(body), constructions_in(body)):
+                ([release], [bag, pair]):
+                    broken = program.edited(
+                        "paired",
+                        pure func(operations): operations
+                            .set(bag.position, filling(bag, own.FreshCell))
+                            .set(pair.position, filling(pair, own.ReusedCell(release.cell)))
+                    )
+
+                    rejects(
+                        broken,
+                        "${cell_text(release.cell)} is filled by another record",
+                        pair.definition.span
+                    )
+                _:
+                    False
+
+
+-- `chosen`'s arm fills the cell its body released, which its body also fills.
+func test_a_cell_filled_in_a_nested_list_is_rejected() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            match lists_of(program.body_of("chosen")):
+                [body, arm, _]:
+                    match (releases_in(body), constructions_in(arm)):
+                        ([outer], [inner]):
+                            broken = program.edited_list(
+                                "chosen",
+                                inner.definition.id,
+                                pure func(list): list.set(
+                                    inner.position,
+                                    filling(inner, own.ReusedCell(outer.cell))
+                                )
+                            )
+
+                            rejects(
+                                broken,
+                                "${cell_text(outer.cell)} is not released earlier in its list",
+                                inner.definition.span
+                            )
+                        _:
+                            False
+                _:
+                    False
+
+
+-- `name`'s iteration drops `old`, may break, then builds `fresh`. It is given
+-- `twice`'s first cell as if insertion had paired the two, and verify rejects
+-- the first join between them.
+private func held_across_exit(name: String) -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            none: List[own.OwnershipOperation] = []
+
+            iteration = lists_of(program.body_of(name))
+                .find(pure func(list): constructions_in(list).length() == 2)
+                .get_or(none)
+
+            match (releases_in(program.body_of("twice")), constructions_in(iteration)):
+                ([minted, _], [old, fresh]):
+                    match (drop_of(iteration, old), exit_between(iteration, old, fresh)):
+                        (Some(dropped), Some(exit)):
+                            broken = program.edited_list(
+                                name,
+                                fresh.definition.id,
+                                pure func(list): list
+                                    .set(
+                                        dropped.position,
+                                        own.ReleaseForReuse(
+                                            dropped.owner,
+                                            minted.cell,
+                                            dropped.span
+                                        )
+                                    )
+                                    .set(
+                                        fresh.position,
+                                        filling(fresh, own.ReusedCell(minted.cell))
+                                    )
+                            )
+
+                            rejects(
+                                broken,
+                                "${cell_text(minted.cell)} is held across a loop exit",
+                                exit
+                            )
+                        _:
+                            False
+                _:
+                    False
+
+
+func test_a_cell_held_across_a_loop_exit_is_rejected() -> Bool:
+    held_across_exit("leaving")
+
+
+-- The join between them only yields; the join nested in its arm breaks.
+func test_a_cell_held_across_a_nested_loop_exit_is_rejected() -> Bool:
+    held_across_exit("leaving_deep")
+
+
+-- `counted` updates a record stored by value. Its base's drop is given
+-- `twice`'s first cell, and its construction fills it.
+func test_a_cell_of_an_uncounted_owner_is_rejected() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            body = program.body_of("counted")
+
+            match (releases_in(program.body_of("twice")), constructions_in(body)):
+                ([minted, _], [built]):
+                    match body.find(pure func(operation) -> Bool:
+                        match operation:
+                            own.DropOwner(_, _): True
+                            _: False
+                    ):
+                        Some(own.DropOwner(owner, span)):
+                            dropped_at = body.position_where(pure func(operation) -> Bool:
+                                match operation:
+                                    own.DropOwner(_, _): True
+                                    _: False
+                            )
+
+                            broken = program.edited(
+                                "counted",
+                                pure func(operations): operations
+                                    .set(dropped_at, own.ReleaseForReuse(owner, minted.cell, span))
+                                    .set(
+                                        built.position,
+                                        filling(built, own.ReusedCell(minted.cell))
+                                    )
+                            )
+
+                            rejects(
+                                broken,
+                                "${cell_text(minted.cell)}'s owner holds no counted record",
+                                span
+                            )
+                        _:
+                            False
+                _:
+                    False
+
+
+-- A release added to each selection edge of `chosen`'s join, at the span of
+-- its body's own release, not the scrutinee's.
+func test_a_release_in_a_selection_edge_is_rejected() -> Bool:
+    match source_program():
+        None:
+            False
+        Some(program):
+            match releases_in(program.body_of("chosen")):
+                [outer]:
+                    release = own.ReleaseForReuse(outer.owner, outer.cell, outer.span)
+
+                    broken = program.edited(
+                        "chosen",
+                        pure func(operations): operations.map(
+                            pure func(operation) -> own.OwnershipOperation:
+                                match operation:
+                                    own.ExecuteJoin(join):
+                                        own.ExecuteJoin(
+                                            { join |
+                                                selection = { join.selection |
+                                                    nodes = join.selection.nodes.map(
+                                                        pure func(node) -> own.OwnedDecisionNode:
+                                                            match node:
+                                                                own.EnterArm(edge):
+                                                                    own.EnterArm(
+                                                                        { edge |
+                                                                            operations = [release].concat(
+                                                                                edge.operations
+                                                                            )
+                                                                        }
+                                                                    )
+                                                                _:
+                                                                    node
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    _:
+                                        operation
+                        )
+                    )
+
+                    rejects(broken, "selection edge releases a cell", outer.span)
+                _:
+                    False
+
+
+TESTS: TestSuite = {
+    description = "Independent verification of reused record cells",
+    tests = [
+        (
+            "the source verifies, with cells held across a value join and a loop",
+            test_the_source_verifies_with_cells_held_across_a_value_join_and_a_loop
+        ),
+        ("a cell filled twice is rejected", test_a_cell_filled_twice_is_rejected),
+        ("an unfilled cell is rejected", test_an_unfilled_cell_is_rejected),
+        ("a cell released twice is rejected", test_a_cell_released_twice_is_rejected),
+        (
+            "a cell filled before its release is rejected",
+            test_a_cell_filled_before_its_release_is_rejected
+        ),
+        ("a borrow of a released owner is rejected", test_a_borrow_of_a_released_owner_is_rejected),
+        (
+            "an owner released and dropped is rejected",
+            test_an_owner_released_and_dropped_is_rejected
+        ),
+        (
+            "a cell filled by another record is rejected",
+            test_a_cell_filled_by_another_record_is_rejected
+        ),
+        (
+            "a cell filled in a nested list is rejected",
+            test_a_cell_filled_in_a_nested_list_is_rejected
+        ),
+        (
+            "a cell held across a loop exit is rejected",
+            test_a_cell_held_across_a_loop_exit_is_rejected
+        ),
+        (
+            "a cell held across a loop exit two ifs deep is rejected",
+            test_a_cell_held_across_a_nested_loop_exit_is_rejected
+        ),
+        ("a cell of an uncounted owner is rejected", test_a_cell_of_an_uncounted_owner_is_rejected),
+        (
+            "a release in a selection edge is rejected",
+            test_a_release_in_a_selection_edge_is_rejected
+        )
+    ]
+}

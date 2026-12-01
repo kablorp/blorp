@@ -11,7 +11,9 @@ checkout's ignored `build/record-reuse/`, starting with `RUN_RECORD.md`.
 the recommendations").
 - **P0 landed** as `82c9e024d` (`RECORD_REUSE_P0.md`).
 - **S0 ran** (below). Keith reset L1's ceilings from it ("Continue, reset
-  ceilings"), and L1 is being implemented.
+  ceilings").
+- **L1 is implemented** on `reuse/l1` and meets every binding ceiling
+  ("L1 results", below).
 
 No seed rotation is needed.
 
@@ -415,7 +417,9 @@ suite.
     `verify` rejects their IR.
 
 Then the full gate, `make -C blorp test INSTRUCTION_CHECK=on`, and Seed CI,
-whose fixpoint compares B and C.
+whose fixpoint compares B and C. L1's gate ran with `INSTRUCTION_CHECK=on` on
+its final commit and passed (`gate-4.log` in the evidence directory), so the
+plan's original gate stands.
 
 ## S0 results
 
@@ -457,6 +461,55 @@ everything in L1 except verify's real cell checks.
   publishes.
 - verify checks that a released owner is a `CountedFields` record, through
   its own `KnownValue`, since emit trusts it.
+
+## L1 results
+
+L1's evidence is in the main checkout's `build/record-reuse-l1/`, starting
+with `RUN_RECORD.md`. It was measured at `bc38ebc82` on `55982d615`, and again
+by the coordinator at `1255223f4` on `daba2d42b`. The review's fixes after that
+leave the emitted C unchanged. Lines are counted against the commit's parent.
+
+| Measure | Base | L1 | Change | Ceiling |
+| --- | ---: | ---: | ---: | --- |
+| Production lines: own, emit, evaluate, diagnostics | — | — | +371 | at most +380 |
+| Production lines: verify | — | — | +172 | at most +180 |
+| `self-compile-cost` fixed-input allocations | 13,576,116 | 13,590,381 | +0.105% | at most +0.2% |
+| `self-compile-cost` fixed-input instructions, median of 5 | 14,533,758,582 | 14,552,908,687 | +0.132% | at most +0.2% |
+| The same at `1255223f4`: allocations | 13,608,347 | 13,622,621 | +0.105% | at most +0.2% |
+| The same at `1255223f4`: instructions, median of 5 | 14,584,426,482 | 14,605,632,330 | +0.145% | at most +0.2% |
+| Stage-2 fixed-input allocations | 13,576,116 | 13,192,041 | -2.829% | down at least 2.5% |
+| Stage-2 fixed-input instructions, median of 5 | 14,547,140,083 | 14,394,435,158 | -1.050% | down at least 0.8% |
+| Stage-2 fixed-input peak heap, bytes | 201,523,239 | 201,523,249 | +10 | at most +0.1% |
+| Stage-2 hello world allocations | 44,333 | 39,799 | -10.2% | down at least 8% |
+| particle_sim_2, 10 frames, allocations | 98,450 | 111 | — | at most 200 |
+
+- **Tests** add 1,861 lines net: the own, verify and runtime suites, five
+  e2e fixtures, and the 29 e2e allocation figures, which fell to exactly
+  S0's values.
+- **Output.** L1 pairs at S0's 256 sites; its C for the fixed input is the
+  spike's once cell numbers are folded. No program's output changed, and
+  particle_sim_2 prints the same at 1, 4 and 10 threads.
+- **The first `self-compile-cost` run, with 3 rounds, measured +0.277%**
+  (minimum to minimum +0.20%). Instruction counts on this host vary by about
+  0.1% from run to run. A 21-round alternating harness with the same build
+  recipe measured +0.14% to +0.17% across six sessions, and the 5-round run
+  above +0.132%.
+  - Most of the cost is the pairing: a variant with detection switched off
+    measures +0.00%.
+  - An executed-block profile (`-fprofile-instr-generate`) found no single
+    hot spot. Two cheaper designs did not lower instructions, and were
+    dropped: testing the loop exit only at a pairing, and a walk that
+    carries only a flag, with verify's cells checked in a separate pass. The
+    second cut executed blocks from +0.258% to +0.185%, but cost 66 more
+    lines in own.
+- **Mutations.** Removing the reuse helper's uniqueness check fails only
+  programs where a record has another holder: the two new aliasing fixtures,
+  the Dict cases whose copies must stay unchanged, a List snapshot case and
+  the 64-module lookup program. With only the probe's helper text mutated,
+  exactly the runtime suite's shared and static modes fail. Removing own's
+  loop-exit test fails the two break tests, and verify rejects their IR:
+  "cell 0 is held across a loop exit". Removing verify's search of a yielding
+  arm for a nested join that leaves fails only its two-ifs-deep case.
 
 ## Ceilings
 

@@ -1,0 +1,470 @@
+---
+Ownership insertion pairs a drop of a counted record with a later construction
+of the same record in the same operation list, so the construction can fill
+the dropped cell. Each test reads which owners are released for reuse, and the
+construction each release's cell goes to, from the published ownership IR.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/codegen/lower/lower as lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../support/list_update_inputs: lowered, owned_source, UPDATE_DECLARATIONS
+
+
+-- Bag holds two Lists, so it is a counted record; Single holds one, so it is
+-- stored by value.
+private RECORDS: String =
+    |record Bag { items: List[Int], extra: List[Int] }
+    |record Single { items: List[Int], count: Int }
+    |record Entry { text: String, note: String }
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |
+
+
+-- Every operation list of a function: its body, each join arm and arm exit,
+-- and each loop block, outer lists first.
+private pure func operation_lists(
+    operations: List[own.OwnershipOperation]
+) -> List[List[own.OwnershipOperation]]:
+    var lists: List[List[own.OwnershipOperation]] = [operations]
+
+    for operation in operations:
+        match operation:
+            own.ExecuteJoin(join):
+                for arm in join.arms:
+                    lists = lists.concat(operation_lists(arm.operations))
+
+                    match arm.exit:
+                        own.TransferLoop(_, tail): lists = lists.concat(tail_lists(tail))
+                        own.Yield(_): void
+            own.ExecuteLoop(loop):
+                lists = lists.concat(block_lists(loop.body))
+            _:
+                void
+
+    lists
+
+
+private pure func block_lists(block: own.OwnedLoopBlock) -> List[List[own.OwnershipOperation]]:
+    operation_lists(block.operations).concat(tail_lists(block.tail))
+
+
+private pure func tail_lists(tail: own.OwnedLoopTail) -> List[List[own.OwnershipOperation]]:
+    match tail:
+        own.ExitLoop(_):
+            []
+        own.MatchLoop(matched):
+            var lists: List[List[own.OwnershipOperation]] = []
+
+            for arm in matched.arms:
+                lists = lists.concat(block_lists(arm.body))
+
+            lists
+
+
+-- The owner each release in `operations` releases, when exactly one
+-- construction in this list fills its cell and it follows the release, or -1.
+private pure func list_releases(operations: List[own.OwnershipOperation]) -> List[Int]:
+    var released: List[Int] = []
+    var position = 0
+
+    for operation in operations:
+        match operation:
+            own.ReleaseForReuse(owner, cell, _):
+                var fills = 0
+                var later_fills = 0
+                var at = 0
+
+                for candidate in operations:
+                    match candidate:
+                        own.DefineValue(definition):
+                            match definition.operation:
+                                own.ConstructRecordDefinition(_, _, own.ReusedCell(used)):
+                                    if used == cell:
+                                        fills = fills + 1
+
+                                        if at > position:
+                                            later_fills = later_fills + 1
+                                _:
+                                    void
+                        _:
+                            void
+
+                    at = at + 1
+
+                if and(fills == 1, later_fills == 1):
+                    released = released.append(own.owner_number(owner))
+                else:
+                    released = released.append(-1)
+            _:
+                void
+
+        position = position + 1
+
+    released
+
+
+-- The owners `function` releases for reuse, each filled later in its list.
+private pure func released_owners(function: own.OwnedFunction) -> List[Int]:
+    var released: List[Int] = []
+
+    for operations in operation_lists(function.operations):
+        released = released.concat(list_releases(operations))
+
+    released
+
+
+-- How many constructions of `function` fill a cell.
+private pure func reused_constructions(function: own.OwnedFunction) -> Int:
+    var count = 0
+
+    for operations in operation_lists(function.operations):
+        for operation in operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.ConstructRecordDefinition(_, _, own.ReusedCell(_)): count = count + 1
+                        _: void
+                _:
+                    void
+
+    count
+
+
+-- The owner of each construction of a record in `function`'s body, in order.
+private pure func constructed_owners(function: own.OwnedFunction) -> List[Int]:
+    var owners: List[Int] = []
+
+    for operation in function.operations:
+        match operation:
+            own.DefineValue(definition):
+                match (definition.operation, definition.result):
+                    (own.ConstructRecordDefinition(_, _, _), own.OwnedResult(owner)):
+                        owners = owners.append(own.owner_number(owner))
+                    _:
+                        void
+            _:
+                void
+
+    owners
+
+
+-- The owner of `function`'s first parameter, when it owns that parameter.
+private pure func parameter_owner(function: own.OwnedFunction) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for operation in function.operations:
+        match operation:
+            own.DefineValue(definition):
+                match (definition.operation, definition.result):
+                    (own.ParameterDefinition(0), own.OwnedResult(owner)):
+                        found = Some(own.owner_number(owner))
+                    _:
+                        void
+            _:
+                void
+
+    found
+
+
+private pure func function_named(
+    program: own.OwnershipProgram,
+    name: String
+) -> Option[own.OwnedFunction]:
+    program.functions.find(pure func(function): label_text(function.label) == "module_0." + name)
+
+
+-- `name`'s function in `body`'s program, once insertion and verification
+-- both accept the program.
+private pure func verified_function(body: String, name: String) -> Option[own.OwnedFunction]:
+    match owned_source(RECORDS + body):
+        Err(_):
+            None
+        Ok(program):
+            if verify(program).is_ok():
+                program.function_named(name)
+            else:
+                None
+
+
+-- `name` in `body` releases exactly `expected` (by owner number) for reuse,
+-- and fills one cell per release.
+private pure func releases_exactly(body: String, name: String, expected: Int) -> Bool:
+    match verified_function(body, name):
+        None:
+            False
+        Some(function):
+            released = released_owners(function)
+
+            and(released == [expected], reused_constructions(function) == 1)
+
+
+-- `name` in `body` neither releases a cell nor fills one.
+private pure func releases_nothing(body: String, name: String) -> Bool:
+    match verified_function(body, name):
+        None:
+            False
+        Some(function):
+            and(released_owners(function).is_empty(), reused_constructions(function) == 0)
+
+
+-- The update's projections end the owned base, so its drop precedes the
+-- construction, which takes its cell.
+private ADDED: String =
+    |pure func added(bag: Bag, item: Int) -> Bag:
+    |    { bag | items = append(bag.items, item) }
+    |func main() -> Int:
+    |    bag: Bag = { items = [], extra = [] }
+    |    length(added(bag, 1).items)
+    |
+
+
+pure func test_an_update_pairs_its_base_drop_with_its_construction() -> Bool:
+    match verified_function(ADDED, "added"):
+        None:
+            False
+        Some(function):
+            match parameter_owner(function):
+                None: False
+                Some(owner): releases_exactly(ADDED, "added", owner)
+
+
+pure func test_a_read_of_the_base_after_the_update_prevents_it() -> Bool:
+    body: String =
+        |pure func both(bag: Bag, item: Int) -> Int:
+        |    next: Bag = { bag | items = append(bag.items, item) }
+        |    plus(length(next.items), length(bag.extra))
+        |func main() -> Int:
+        |    bag: Bag = { items = [], extra = [] }
+        |    both(bag, 1)
+        |
+
+    releases_nothing(body, "both")
+
+
+-- README's `retitle` only reads its record, so it borrows it: no owner of
+-- the base ends before the construction.
+pure func test_a_borrowed_base_never_pairs() -> Bool:
+    body: String =
+        |pure func retitle(entry: Entry) -> Entry:
+        |    { entry | text = "seven" }
+        |func main() -> Int:
+        |    entry: Entry = { text = "one", note = "two" }
+        |    retitled = retitle(entry)
+        |    0
+        |
+
+    match verified_function(body, "retitle"):
+        None: False
+        Some(function): and(parameter_owner(function).is_none(), releases_nothing(body, "retitle"))
+
+
+-- The base is owned and dropped before the construction, as in `added`, but
+-- the record is stored by value and has no cell.
+pure func test_a_record_stored_by_value_never_pairs() -> Bool:
+    body: String =
+        |pure func added(single: Single, item: Int) -> Single:
+        |    { single | items = append(single.items, item) }
+        |func main() -> Int:
+        |    single: Single = { items = [], count = 0 }
+        |    length(added(single, 1).items)
+        |
+
+    match verified_function(body, "added"):
+        None: False
+        Some(function): and(parameter_owner(function).is_some(), releases_nothing(body, "added"))
+
+
+-- The same function, inserted alone over the program's catalogue, pairs while
+-- Bag is a counted record and not once Bag is a kernel cell: reusing a cell
+-- would skip its lock's init.
+pure func test_a_kernel_cell_never_pairs() -> Bool:
+    body: String =
+        |pure func rebuilt(items: List[Int]) -> Bag:
+        |    first: Bag = { items = items, extra = items }
+        |    { first | extra = [] }
+        |func main() -> Int:
+        |    length(rebuilt([]).items)
+        |
+
+    match lowered(UPDATE_DECLARATIONS + RECORDS + body):
+        Err(_):
+            False
+        Ok(program):
+            contents = lower.lowered_functions(program)
+
+            locked = contents.records.map(
+                pure func(layout: specialized.ConcreteRecord) -> specialized.ConcreteRecord:
+                    match layout:
+                        specialized.CountedFields(_):
+                            specialized.LockedValue(specialized.StringType)
+                        _:
+                            layout
+            )
+
+            match contents.functions.find(
+                pure func(function): label_text(function.label) == "module_0.rebuilt"
+            ):
+                None:
+                    False
+                Some(function):
+                    counted = own.insert_function(function, contents.unions, contents.records)
+                    cell = own.insert_function(function, contents.unions, locked)
+
+                    match (counted, cell):
+                        (Ok(as_counted), Ok(as_cell)):
+                            and(
+                                released_owners(as_counted).length() == 1,
+                                and(
+                                    released_owners(as_cell).is_empty(),
+                                    reused_constructions(as_cell) == 0
+                                )
+                            )
+                        _:
+                            False
+
+
+-- Both locals end before the last construction; it takes the nearer drop,
+-- `second`'s, and `first`'s stays an ordinary drop.
+pure func test_the_nearest_of_two_drops_is_chosen() -> Bool:
+    body: String =
+        |pure func nearest(count: Int) -> Bag:
+        |    first: Bag = { items = [count], extra = [] }
+        |    second: Bag = { items = [], extra = [count] }
+        |    total = plus(length(first.items), length(second.extra))
+        |    { items = [total], extra = [] }
+        |func main() -> Int:
+        |    length(nearest(1).items)
+        |
+
+    match verified_function(body, "nearest"):
+        None:
+            False
+        Some(function):
+            match constructed_owners(function):
+                [_, second, _]: releases_exactly(body, "nearest", second)
+                _: False
+
+
+-- A loop body that drops `old` and then builds `fresh`.
+private LOOP_HEAD: String =
+    |pure func pick(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Bag = { items = [count], extra = [] }
+    |        kept = length(old.items)
+    |
+
+
+private LOOP_TAIL: String =
+    |        fresh: Bag = { items = [kept], extra = [] }
+    |        count = plus(count, length(fresh.items))
+    |    count
+    |func main() -> Int:
+    |    pick(3)
+    |
+
+
+-- `pick`, with `between` run after `old` ends and before `fresh` is built.
+private pure func loop_body(between: String) -> String:
+    LOOP_HEAD + between + LOOP_TAIL
+
+
+-- `between` leaves `pick`'s loop body unpaired, while with nothing between,
+-- `fresh` takes `old`'s cell.
+private pure func prevents_pairing(between: String) -> Bool:
+    and(released_count(loop_body("")) == 1, releases_nothing(loop_body(between), "pick"))
+
+
+-- `between` leaves `fresh` taking `old`'s cell.
+private pure func keeps_pairing(between: String) -> Bool:
+    released_count(loop_body(between)) == 1
+
+
+private pure func released_count(body: String) -> Int:
+    match verified_function(body, "pick"):
+        None: -1
+        Some(function): released_owners(function).length()
+
+
+pure func test_a_statement_if_that_breaks_prevents_the_pairing() -> Bool:
+    between: String =
+        |        if less_than(limit, kept):
+        |            break
+        |
+
+    prevents_pairing(between)
+
+
+pure func test_a_break_two_ifs_deep_prevents_the_pairing() -> Bool:
+    between: String =
+        |        if less_than(kept, limit):
+        |            if less_than(limit, kept):
+        |                break
+        |
+
+    prevents_pairing(between)
+
+
+pure func test_a_value_if_keeps_the_pairing() -> Bool:
+    between: String =
+        |        bonus = if less_than(kept, 3):
+        |            1
+        |        else:
+        |            2
+        |        count = plus(count, bonus)
+        |
+
+    keeps_pairing(between)
+
+
+-- The nested loop leaves only through its own break, which continues the
+-- outer body.
+pure func test_a_nested_loop_with_its_own_break_keeps_the_pairing() -> Bool:
+    between: String =
+        |        var inner = 0
+        |        while less_than(inner, kept):
+        |            if less_than(limit, inner):
+        |                break
+        |            inner = plus(inner, 1)
+        |        count = plus(count, inner)
+        |
+
+    keeps_pairing(between)
+
+
+TESTS: TestSuite = {
+    description = "Ownership insertion pairs a counted record's drop with its construction",
+    tests = [
+        (
+            "an update pairs its base's drop with its construction",
+            test_an_update_pairs_its_base_drop_with_its_construction
+        ),
+        (
+            "a read of the base after the update prevents it",
+            test_a_read_of_the_base_after_the_update_prevents_it
+        ),
+        ("a borrowed base never pairs", test_a_borrowed_base_never_pairs),
+        ("a record stored by value never pairs", test_a_record_stored_by_value_never_pairs),
+        ("a kernel cell never pairs", test_a_kernel_cell_never_pairs),
+        ("the nearest of two drops is chosen", test_the_nearest_of_two_drops_is_chosen),
+        (
+            "a statement if that breaks prevents the pairing",
+            test_a_statement_if_that_breaks_prevents_the_pairing
+        ),
+        (
+            "a break two ifs deep prevents the pairing",
+            test_a_break_two_ifs_deep_prevents_the_pairing
+        ),
+        ("a value if keeps the pairing", test_a_value_if_keeps_the_pairing),
+        (
+            "a nested loop with its own break keeps the pairing",
+            test_a_nested_loop_with_its_own_break_keeps_the_pairing
+        )
+    ]
+}

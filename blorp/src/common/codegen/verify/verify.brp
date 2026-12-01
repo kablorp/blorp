@@ -63,11 +63,21 @@ import:
             ReadConstantDefinition
         ),
         OwnerId,
-        OwnershipOperation(DefineValue, ExecuteJoin, ExecuteLoop, AcquireOwner, DropOwner),
+        OwnershipOperation(
+            DefineValue,
+            ExecuteJoin,
+            ExecuteLoop,
+            AcquireOwner,
+            DropOwner,
+            ReleaseForReuse
+        ),
         OwnershipProgram,
+        RecordCell(ReusedCell),
         ResultOwnership(UnmanagedResult, BorrowedResult, OwnedResult),
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
-        StoredPayload(UnmanagedPayload, OwnedPayload)
+        ReuseCell,
+        StoredPayload(UnmanagedPayload, OwnedPayload),
+        reuse_cell_number
     ../specialize/specialize:
         CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, CellCall),
         cell_owned_operands,
@@ -1513,7 +1523,7 @@ private pure func operation_value(
     owners: List[OwnerState]
 ) -> Result[KnownValue, Diagnostic]:
     match definition.operation:
-        ConstructRecordDefinition(owner, fields):
+        ConstructRecordDefinition(owner, fields, _):
             match owner.record_layout(records, definition.span):
                 -- guard's CellCall is the one way to make a cell.
                 Ok(LockedValue(_)):
@@ -1893,7 +1903,7 @@ private pure func stored_payloads(operation: OwnedValueOperation) -> List[Stored
             payloads
         CapturedCallableDefinition(_, payload):
             [payload]
-        ConstructRecordDefinition(_, fields):
+        ConstructRecordDefinition(_, fields, _):
             var payloads: List[StoredPayload] = []
 
             for field in fields:
@@ -2152,7 +2162,7 @@ private pure func verify_definition_result(
                                     "managed constant read must borrow its static storage"
                                 )
                             )
-                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ConstructRecordDefinition(_, _) | ListSuffixDefinition(_, _):
+                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ConstructRecordDefinition(_, _, _) | ListSuffixDefinition(_, _):
                     match definition.result:
                         OwnedResult(owner):
                             Ok(Some(owner))
@@ -2568,6 +2578,121 @@ private pure func verified_drop(
             state.owner_slot(owners.length(), id, span)
 
 
+-- A cell released in the operation list being verified. No owner refers to it
+-- until the one construction that fills it, later in that list.
+private fixed record ReleasedCell {
+    cell: ReuseCell,
+    instance: RecordInstanceId,
+    span: Span,
+    filled: Bool
+}
+
+
+-- `cells` with `cell`, which owner `id` releases. Emission fills a cell as a
+-- counted record's, so the owner must hold one, by this verifier's own value.
+private pure func released_cell(
+    cells: List[ReleasedCell],
+    id: OwnerId,
+    cell: ReuseCell,
+    span: Span,
+    state: VerificationFacts,
+    discharged: List[Bool],
+    owners: List[OwnerState],
+    records: List[ConcreteRecord]
+) -> Result[List[ReleasedCell], Diagnostic]:
+    number = cell.reuse_cell_number()
+
+    once: Void ?= if cells.any(pure func(held): held.cell == cell):
+        Err(verification_error(span, "cell ${number} is released more than once"))
+    else:
+        Ok(void)
+
+    entry ?= state.known_owner(discharged, owners, id, span)
+
+    match entry:
+        -- The release's drop rejects a discharged owner.
+        DischargedOwner:
+            Ok(cells)
+        ActiveOwner(value):
+            match state.known_value(value, span):
+                Err(error):
+                    Err(error)
+                Ok(known):
+                    counted: Option[RecordInstanceId] = match known.value_type:
+                        RecordType(instance):
+                            match records.get(instance.record_number()):
+                                Some(CountedFields(_)): Some(instance)
+                                _: None
+                        _:
+                            None
+
+                    match counted:
+                        Some(instance):
+                            Ok(
+                                cells.append({
+                                    cell = cell,
+                                    instance = instance,
+                                    span = span,
+                                    filled = False
+                                })
+                            )
+                        _:
+                            Err(
+                                verification_error(
+                                    span,
+                                    "cell ${number}'s owner holds no counted record"
+                                )
+                            )
+
+
+-- `cells` with `cell` filled by a construction of `instance`: the one
+-- construction of the released record, later in the list that released it.
+private pure func filled_cell(
+    cells: List[ReleasedCell],
+    cell: ReuseCell,
+    instance: RecordInstanceId,
+    span: Span
+) -> Result[List[ReleasedCell], Diagnostic]:
+    number = cell.reuse_cell_number()
+    var found: Option[ReleasedCell] = None
+    var position = 0
+
+    for held in cells:
+        if held.cell == cell:
+            found = Some(held)
+            break
+
+        position = position + 1
+
+    match found:
+        None:
+            Err(verification_error(span, "cell ${number} is not released earlier in its list"))
+        Some(held):
+            if held.filled:
+                Err(verification_error(span, "cell ${number} is filled more than once"))
+            else if held.instance != instance:
+                Err(verification_error(span, "cell ${number} is filled by another record"))
+            else:
+                Ok(cells.set(position, { held | filled = True }))
+
+
+-- Whether running `join` may leave the list it is in: an arm, or a join
+-- nested in an arm outside a nested loop, transfers to a loop. A nested
+-- loop's transfers target that loop, so they continue the list.
+private pure func may_leave(join: OwnedJoin) -> Bool:
+    join.arms.any(pure func(arm) -> Bool:
+        match arm.exit:
+            TransferLoop(_, _):
+                True
+            Yield(_):
+                arm.operations.any(pure func(operation) -> Bool:
+                    match operation:
+                        ExecuteJoin(nested): nested.may_leave()
+                        _: False
+                )
+    )
+
+
 -- A header initial whose owner is not one of the loop's entry acquisitions
 -- takes that existing obligation. Membership, not origin, decides: a
 -- projection's owner is itself an acquisition made before the loop.
@@ -2669,7 +2794,8 @@ private pure func verify_join_header(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
     discharged: List[Bool],
-    owners: List[OwnerState]
+    owners: List[OwnerState],
+    cells: List[ReleasedCell]
 ) -> Result[Void, Diagnostic]:
     parameter = join.result.join_parameter()
     var yielding: Bool = False
@@ -2683,6 +2809,17 @@ private pure func verify_join_header(
         Ok(void)
     else:
         Err(verification_error(parameter.span, "join has no yielding arm"))
+
+    held: Void ?= match cells.find(pure func(released): released.filled.not()):
+        Some(released):
+            number = released.cell.reuse_cell_number()
+
+            if join.may_leave():
+                Err(verification_error(parameter.span, "cell ${number} is held across a loop exit"))
+            else:
+                Ok(void)
+        None:
+            Ok(void)
 
     ordinal: Void ?= if parameter.id.value_number() == state.first_value + state.values.length():
         Ok(void)
@@ -2822,9 +2959,22 @@ private pure func verify_operations(
     var owners = initial.owners
     var state = initial.facts
     var pending: List[PendingControl] = []
+    var cells: List[ReleasedCell] = []
     var invalid: Option[Diagnostic] = None
 
     for operation in operations:
+        -- A released owner's value is read before its drop below discharges it.
+        match operation:
+            ReleaseForReuse(id, cell, span):
+                match cells.released_cell(id, cell, span, state, discharged, owners, records):
+                    Ok(released):
+                        cells = released
+                    Err(error):
+                        invalid = Some(error)
+                        break
+            _:
+                void
+
         checked: Result[Void, Diagnostic] = match operation:
             DefineValue(definition):
 
@@ -2918,7 +3068,20 @@ private pure func verify_operations(
                                                     parameters = parameters
                                                 }
 
-                                                Ok(void)
+                                                match definition.operation:
+                                                    ConstructRecordDefinition(instance, _, ReusedCell(cell)):
+                                                        match cells.filled_cell(
+                                                            cell,
+                                                            instance,
+                                                            definition.span
+                                                        ):
+                                                            Err(error):
+                                                                Err(error)
+                                                            Ok(filled):
+                                                                cells = filled
+                                                                Ok(void)
+                                                    _:
+                                                        Ok(void)
             ExecuteJoin(join):
                 start: VerificationState = {
                     facts = state,
@@ -2926,7 +3089,7 @@ private pure func verify_operations(
                     owners = owners
                 }
 
-                match join.verify_join_header(state, unions, records, discharged, owners):
+                match join.verify_join_header(state, unions, records, discharged, owners, cells):
                     Err(error):
                         Err(error)
                     Ok(_):
@@ -2999,7 +3162,7 @@ private pure func verify_operations(
                                     Ok(_):
                                         owners = owners.append(ActiveOwner(borrow.value))
                                         Ok(void)
-            DropOwner(id, span):
+            DropOwner(id, span) | ReleaseForReuse(id, _, span):
                 match id.verified_drop(span, state, discharged, owners):
                     Err(error):
                         Err(error)
@@ -3021,10 +3184,15 @@ private pure func verify_operations(
         Some(error):
             Err(error)
         None:
-            Ok({
-                state = { facts = state, discharged = discharged, owners = owners },
-                pending = pending
-            })
+            match cells.find(pure func(released): released.filled.not()):
+                Some(released):
+                    number = released.cell.reuse_cell_number()
+                    Err(verification_error(released.span, "cell ${number} is unfilled in its list"))
+                None:
+                    Ok({
+                        state = { facts = state, discharged = discharged, owners = owners },
+                        pending = pending
+                    })
 
 
 -- The edge a block leaves by, which names an owner it leaves live.
@@ -4220,19 +4388,23 @@ private pure func verify_selection_edge(
                 borrow.value.edge_value_allowed(root, initial.facts.first_value)
             DropOwner(owner, _):
                 owner.owner_number() >= initial.facts.first_owner
-            ExecuteJoin(_) | ExecuteLoop(_):
+            ExecuteJoin(_) | ExecuteLoop(_) | ReleaseForReuse(_, _, _):
                 False
 
         match allowed:
             True:
                 void
             False:
-                failure = Some(
-                    verification_error(
-                        span,
-                        "selection edge contains an operation outside its local projections"
-                    )
-                )
+                failure = match operation:
+                    ReleaseForReuse(_, _, release):
+                        Some(verification_error(release, "selection edge releases a cell"))
+                    _:
+                        Some(
+                            verification_error(
+                                span,
+                                "selection edge contains an operation outside its local projections"
+                            )
+                        )
 
                 break
 
@@ -5097,7 +5269,7 @@ private pure func verify_entry(
                 ExecuteJoin(join): join.result.join_parameter().span
                 ExecuteLoop(loop): loop.result.join_parameter().span
                 AcquireOwner(_, _, occurrence): occurrence
-                DropOwner(_, occurrence): occurrence
+                DropOwner(_, occurrence) | ReleaseForReuse(_, _, occurrence): occurrence
         None:
             compiler_span()
 
