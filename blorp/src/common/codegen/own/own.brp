@@ -60,13 +60,15 @@ import:
         MapCallback(DirectCallback),
         ConcretePatternPlace,
         ConcreteConstant,
-        ConcreteRecord(CountedFields),
+        ConcreteRecord,
         ConcreteUnion,
         ConstantInstanceId,
+        CountedCell,
+        counted_cell,
         FieldInstanceId,
         FunctionInstanceId,
         RecordInstanceId,
-        TypeRef(RecordType),
+        TypeRef,
         VariantInstanceId,
         VariantFieldInstanceId,
         record_number
@@ -125,9 +127,9 @@ record OwnedRecordField {
 }
 
 
--- A dropped record's cell, held from its release until one later construction
--- of the same record in the same operation list fills it. Only the verifier
--- establishes that pairing.
+-- A dropped counted record's or boxed union's cell, held from its release
+-- until one later construction of that record or union, in the same operation
+-- list, fills it. Only the verifier establishes that pairing.
 fixed union ReuseCell:
     private Underlying(Int)
 
@@ -137,13 +139,14 @@ pure func reuse_cell_number(cell: ReuseCell) -> Int:
         ReuseCell.Underlying(number): number
 
 
-fixed union RecordCell:
+-- The cell a construction fills: a new one, or the one a release kept.
+fixed union ConstructionCell:
     FreshCell
     ReusedCell(ReuseCell)
 
 
 union OwnedValueOperation:
-    ConstructRecordDefinition(RecordInstanceId, List[OwnedRecordField], RecordCell)
+    ConstructRecordDefinition(RecordInstanceId, List[OwnedRecordField], ConstructionCell)
     ReadRecordFieldDefinition(FieldInstanceId, OwnedArgument)
     ParameterDefinition(Int)
     VoidDefinition
@@ -154,7 +157,7 @@ union OwnedValueOperation:
     InvokeCallableDefinition(OwnedArgument, List[OwnedArgument])
     FreeCallableDefinition(FunctionInstanceId)
     CapturedCallableDefinition(FunctionInstanceId, StoredPayload)
-    ConstructDefinition(VariantInstanceId, List[StoredPayload])
+    ConstructDefinition(VariantInstanceId, List[StoredPayload], ConstructionCell)
     ConstructListDefinition(List[StoredPayload])
     PayloadDefinition(VariantFieldInstanceId, ValueId)
     ListElementDefinition(Int, ValueId)
@@ -177,7 +180,7 @@ union OwnershipOperation:
     ExecuteLoop(OwnedLoop)
     AcquireOwner(OwnerId, BorrowedValue, Span)
     DropOwner(OwnerId, Span)
-    -- Discharges the owner as DropOwner does, keeping a unique record's cell.
+    -- Discharges the owner as DropOwner does, keeping a unique counted cell.
     ReleaseForReuse(OwnerId, ReuseCell, Span)
 
 
@@ -830,7 +833,7 @@ private pure func build_definition(
                     acquisitions = payloads.acquisitions
                     taken = payloads.taken
                     next = payloads.next
-                    Ok(ConstructDefinition(id, payloads.stored))
+                    Ok(ConstructDefinition(id, payloads.stored, FreshCell))
         ConstructListValue(values):
             match values.store_payloads(
                 sources,
@@ -944,7 +947,7 @@ private pure func build_definition(
                     Ok(BorrowedResult(PayloadBorrow(parent)))
                 ReadConstantDefinition(_):
                     Ok(BorrowedResult(StaticBorrow))
-                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ListSuffixDefinition(_, _) | ConstructRecordDefinition(_, _, _):
+                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _, _) | ConstructListDefinition(_) | ListSuffixDefinition(_, _) | ConstructRecordDefinition(_, _, _):
                     Ok(OwnedResult(owner_id(next)))
                 _:
                     Err(internal_error(definition.span, "unsupported managed value operation"))
@@ -3711,12 +3714,12 @@ private record FunctionBody {
 }
 
 
--- A drop of a counted record in the list being walked, which no later
--- construction in that list has paired yet.
+-- A drop of a value in a counted cell, in the list being walked, which no
+-- later construction in that list has paired yet.
 private fixed record PendingRelease {
     position: Int,
     owner: OwnerId,
-    instance: RecordInstanceId,
+    cell: CountedCell,
     span: Span
 }
 
@@ -3750,15 +3753,15 @@ private pure func may_leave(join: OwnedJoin) -> Bool:
     )
 
 
--- The nearest earlier drop in `pending` of a record of `instance`.
+-- The nearest earlier drop in `pending` of a value whose cell is `cell`.
 private pure func nearest_release(
     pending: List[PendingRelease],
-    instance: RecordInstanceId
+    cell: CountedCell
 ) -> Option[PendingRelease]:
     var nearest: Option[PendingRelease] = None
 
     for release in pending:
-        if release.instance == instance:
+        if release.cell == cell:
             nearest = Some(release)
 
     nearest
@@ -3766,13 +3769,16 @@ private pure func nearest_release(
 
 -- One walk of a finished function's operations, in dense owner and value
 -- order, projects its owner-type table and pairs, in each list, a construction
--- of a counted record with the nearest earlier unpaired drop of that record,
--- if nothing between them may leave the list. Kernel cells are LockedValue, so
--- never pair: a reused cell would skip its lock's init. Only a function with a
--- pairing is rebuilt.
+-- of a counted record or of any variant of a boxed union with the nearest
+-- earlier unpaired drop of a value in the same counted cell, if nothing between
+-- them may leave the list. A boxed union's one node fits every variant, so an
+-- End can refill a Link. Kernel cells and inline unions have no counted cell,
+-- so never pair: a reused kernel cell would skip its lock's init. Only a
+-- function with a pairing is rebuilt.
 private pure func publish_function(
     function: FunctionBody,
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion]
 ) -> Result[OwnedFunction, Diagnostic]:
     blocks = function.operations.ownership_blocks()
     var values: List[TypeRef] = []
@@ -3810,9 +3816,16 @@ private pure func publish_function(
                         _: void
 
                     if pending.length() > 0:
-                        match definition.operation:
-                            ConstructRecordDefinition(instance, _, FreshCell):
-                                match pending.nearest_release(instance):
+                        -- A record's cell, or its union's for a variant.
+                        filled: Option[CountedCell] = match definition.operation:
+                            ConstructRecordDefinition(_, _, FreshCell) | ConstructDefinition(_, _, FreshCell):
+                                definition.value_type.counted_cell(records, unions)
+                            _:
+                                None
+
+                        match filled:
+                            Some(cell):
+                                match pending.nearest_release(cell):
                                     Some(release):
                                         pairings = pairings.append({
                                             construction = definition.id,
@@ -3827,7 +3840,7 @@ private pure func publish_function(
                                         )
                                     None:
                                         void
-                            _:
+                            None:
                                 void
                 ExecuteJoin(join):
                     for output in [join.result].concat(join.carried):
@@ -3859,18 +3872,18 @@ private pure func publish_function(
                             break
                 DropOwner(owner, span):
                     match owners.get(owner.owner_number()):
-                        Some(RecordType(instance)):
-                            match records.get(instance.record_number()):
-                                Some(CountedFields(_)):
+                        Some(value_type):
+                            match value_type.counted_cell(records, unions):
+                                Some(cell):
                                     pending = pending.append({
                                         position = position,
                                         owner = owner,
-                                        instance = instance,
+                                        cell = cell,
                                         span = span
                                     })
-                                _:
+                                None:
                                     void
-                        _:
+                        None:
                             void
                 ReleaseForReuse(_, _, _):
                     void
@@ -3893,7 +3906,7 @@ private pure func publish_function(
         if applied == pairings.length():
             Ok(rebuilt)
         else:
-            Err(internal_error(compiler_span(), "a record reuse pairing was not applied"))
+            Err(internal_error(compiler_span(), "a cell reuse pairing was not applied"))
 
     Ok({
         label = function.label,
@@ -3903,6 +3916,21 @@ private pure func publish_function(
         operations = operations,
         result = function.result
     })
+
+
+-- A fresh construction filling `cell` instead, or None for any other
+-- operation.
+private pure func refilled(
+    operation: OwnedValueOperation,
+    cell: ReuseCell
+) -> Option[OwnedValueOperation]:
+    match operation:
+        ConstructRecordDefinition(instance, fields, FreshCell):
+            Some(ConstructRecordDefinition(instance, fields, ReusedCell(cell)))
+        ConstructDefinition(variant, payloads, FreshCell):
+            Some(ConstructDefinition(variant, payloads, ReusedCell(cell)))
+        _:
+            None
 
 
 -- `operations` with each pairing whose construction it holds applied, and
@@ -3920,16 +3948,13 @@ private pure func reused_operations(
     for operation in operations:
         match operation:
             DefineValue(definition):
-                match definition.operation:
-                    ConstructRecordDefinition(instance, fields, FreshCell):
-                        for pairing in pairings:
-                            if pairing.construction == definition.id:
-                                reused: OwnedValueOperation = ConstructRecordDefinition(
-                                    instance,
-                                    fields,
-                                    ReusedCell(pairing.cell)
-                                )
-
+                for pairing in pairings:
+                    if pairing.construction == definition.id:
+                        -- Publishing pairs only a fresh construction; any other
+                        -- operation leaves the pairing unapplied, which the
+                        -- count this returns reports.
+                        match definition.operation.refilled(pairing.cell):
+                            Some(reused):
                                 rebuilt = rebuilt
                                     .set(
                                         pairing.release_position,
@@ -3938,8 +3963,8 @@ private pure func reused_operations(
                                     .set(position, DefineValue({ definition | operation = reused }))
 
                                 applied = applied + 1
-                    _:
-                        void
+                            None:
+                                void
             ExecuteJoin(join):
                 var arms = join.arms
                 var arms_applied = 0
@@ -4117,7 +4142,7 @@ pure func insert_function(
         records
     )
 
-    inserted.function.publish_function(records)
+    inserted.function.publish_function(records, unions)
 
 
 -- The walk of one inserted function that finds which owned parameters reach
@@ -4319,7 +4344,7 @@ private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[
                                                         failure = Some(error)
                                             _:
                                                 void
-                                ConstructRecordDefinition(_, _, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | CapturedCallableDefinition(_, _):
+                                ConstructRecordDefinition(_, _, _) | ConstructDefinition(_, _, _) | ConstructListDefinition(_) | CapturedCallableDefinition(_, _):
                                     match carrier.stored_carried(definition.operation):
                                         Err(error):
                                             failure = Some(error)
@@ -4490,7 +4515,7 @@ private pure func stored_carried(
         ConstructRecordDefinition(_, fields, _):
             for field in fields:
                 stored = carrier.carried_with(stored, field.value)
-        ConstructDefinition(_, payloads) | ConstructListDefinition(payloads):
+        ConstructDefinition(_, payloads, _) | ConstructListDefinition(payloads):
             for payload in payloads:
                 stored = carrier.carried_with(stored, payload)
         CapturedCallableDefinition(_, payload):
@@ -5225,7 +5250,7 @@ pure func insert_ownership(
     inserted ?= contents.inserted_instances(labelling)
 
     functions ?= inserted.translated_list(
-        pure func(function): function.function.publish_function(contents.records)
+        pure func(function): function.function.publish_function(contents.records, contents.unions)
     )
 
     Ok({

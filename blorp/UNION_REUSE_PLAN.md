@@ -13,7 +13,7 @@ Yes, order sounds good." The order is a spike (S1), then U1, then U2. On
 the plan: "Accept all", so Q1 to Q3 are decided as recommended.
 - **S1 ran** (below). Keith reset the ceilings from it ("Accept
   recommendations"), and decided against drop sinking (Q3).
-- **U1 is next.**
+- **U1 landed** ("U1 results", below). U2 is next.
 
 ## Problem
 
@@ -621,6 +621,69 @@ They bind U1 and U2.
 
 U2's label-solving cost is a recorded follow-up for compiler work (NEXT.md),
 not a reason to narrow U2.
+
+## U1 results
+
+U1 is one commit, "Reuse a uniquely owned boxed union's node", on
+`d8a840e04`. A commit cannot name its own hash, so its record, the main
+checkout's `build/union-reuse-u1/RUN_RECORD.md`, names it. It started from
+S1's U1 diff and differs from it in three ways:
+- **Verify** keys a fill by its own checked value for the construction, as
+  it keys a release by its own `KnownValue`, and S1's untested key comparison
+  now has the tests below.
+- **Emit** writes a union's reuse helpers beside its release body, from the
+  same payload-drop text, and only for a union some release names.
+- **Own** recognises a fresh construction in one place, `refilled`; any other
+  operation leaves its pairing unapplied, which the rebuild's count reports.
+
+| Measure | Ceiling | U1 |
+| --- | --- | ---: |
+| Production lines: specialize, own, emit, evaluate, diagnostics | at most +180 | +142 |
+| Production lines: verify | at most +60 | +17 |
+| Fixed-input allocations | at most +0.1% | +0.0076% |
+| Fixed-input instructions, median of 5 | at most +0.1% | +0.0704% |
+| Stage-2 allocations | reported | −0.0228% |
+| Stage-2 instructions, median of 5 | reported | −0.1791% |
+| Stage-2 peak heap | reported | +0 |
+| The reproduction | 2,003 allocations | 2,003, 64,064 bytes |
+
+- **Lines.** specialize +29, own +25, emit +88, evaluate and diagnostics 0.
+- **Cost,** measured on the same U1 source before its last rebases,
+  `e021cde2d` against its parent `cce795b37`. Of main's commits since, only
+  `f573daaad` touches `blorp/src`: the evaluator, where U1 changes two
+  patterns. Each side's fixed-input instruction
+  samples spread about 0.3%, and a run against `2b0ddfeff` before the rebase
+  read −0.0186%, so +0.0704% is noise; allocations, which are exact, rise
+  0.0076%. Stage-2 base samples spread 0.75%. Stage-2 C is identical to the
+  base's. The compiler's own C has 10 union pairings in 3 unions, as S1
+  found, and 257 record pairings on both sides.
+- **Programs that own their union.** A loop reversing a 1,000-link chain it
+  builds falls from 2,004 to 1,004 allocations; `doubled_local`'s shape
+  (`recursive/reuse/owned_rebuild`, two calls) from 2,006 to 2,004; a chain
+  captured by `parallel` and by `concurrent:` from 667 to 662, at 1 and 4
+  threads. A caller that keeps its chain stays at 2,006, and every output is
+  unchanged.
+- **Existing e2e figures.** Four fall by one, output unchanged: in
+  `match/int_literals`, `recursive/mutual`, `recursive/binary_tree` and
+  `recursive/chain`, `main` drops a union value it built after its last read,
+  and the next value of that union `main` builds refills its node.
+- **Tests.** Own: an owned scrutinee pairs in each arm; a Link's node is
+  refilled as an End; inline and `fixed` unions never pair; a construction
+  under a nested `if` doesn't; a may-leave join blocks it; record and union
+  cells never cross. Verify: an inline owner, a union cell filled by another
+  union or by a record, and L1's cases for a union cell, which now share one
+  set of scenarios with the record suite. Runtime: unique, variant refill,
+  shared, static, `make_into` with `NULL`, and a 100,000-node chain released
+  through a reused node.
+- **Mutations.** Each fails its own tests: own pairing no union fails 4 of the
+  6 own tests (the two "never pair" tests hold by design), all 14 verify
+  tests, the runtime probe and three e2e figures; removing verify's key
+  comparison fails the three tests of a cell filled by another type; removing
+  the reuse helper's uniqueness check fails the shared and static probes and
+  every e2e program where a node has another holder, `kept_rebuild` printing
+  the kept chain's total as 999999.
+- **README.** Besides the reuse sentence and Phases item 8, the `retitle`
+  sentence was stale: `Entry` is a struct, so its update allocates nothing.
 
 ## Questions for Keith
 

@@ -1,0 +1,321 @@
+---
+Ownership insertion pairs a drop of a boxed union's value with a later
+construction of any variant of that union in the same operation list, so the
+construction can refill the dropped node. Each test reads which owners are
+released for reuse, and the construction each release's cell goes to, from
+the published ownership IR.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/list_update_inputs: owned_source
+    ./reuse_pairings: function_named, operation_lists, released_owners, reused_constructions
+
+
+-- Chain contains itself, so it is boxed and each value is a counted node.
+-- Shape holds a String but not itself, so it is stored inline; Mark holds
+-- only an Int. Bag holds two Lists, so it is a counted record.
+private DECLARATIONS: String =
+    |union Chain:
+    |    Link(Int, Chain)
+    |    End
+    |union Shape:
+    |    Named(String)
+    |    Blank
+    |fixed union Mark:
+    |    Plain(Int)
+    |    Unmarked
+    |record Bag { items: List[Int], extra: List[Int] }
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |pure func built(count: Int) -> Chain:
+    |    var chain: Chain = End
+    |    for value in 0..count:
+    |        chain = Link(value, chain)
+    |    chain
+    |pure func head(chain: Chain) -> Int:
+    |    match chain:
+    |        Link(value, _): value
+    |        End: 0
+    |
+
+
+-- `name`'s function in `body`'s program, once insertion and verification
+-- both accept the program.
+private pure func verified_function(body: String, name: String) -> Option[own.OwnedFunction]:
+    match owned_source(DECLARATIONS + body):
+        Err(_):
+            None
+        Ok(program):
+            if verify(program).is_ok():
+                program.function_named(name)
+            else:
+                None
+
+
+-- `name` in `body` neither releases a cell nor fills one.
+private pure func releases_nothing(body: String, name: String) -> Bool:
+    match verified_function(body, name):
+        None:
+            False
+        Some(function):
+            and(released_owners(function).is_empty(), reused_constructions(function) == 0)
+
+
+-- The owner of the result of `function`'s first call in its body: the chain
+-- `built` returns.
+private pure func built_owner(function: own.OwnedFunction) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for operation in function.operations:
+        match operation:
+            own.DefineValue(definition):
+                match (definition.operation, definition.result):
+                    (own.CallDefinition(_, _), own.OwnedResult(owner)):
+                        if found.is_none():
+                            found = Some(own.owner_number(owner))
+                    _:
+                        void
+            _:
+                void
+
+    found
+
+
+-- The variant number of each construction of `function` that fills a cell,
+-- list by list.
+private pure func filled_variants(function: own.OwnedFunction) -> List[Int]:
+    var variants: List[Int] = []
+
+    for operations in operation_lists(function.operations):
+        for operation in operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.ConstructDefinition(variant, _, own.ReusedCell(_)):
+                            variants = variants.append(specialized.variant_number(variant))
+                        _:
+                            void
+                _:
+                    void
+
+    variants
+
+
+-- How many drops of an owner `function` makes, across all its lists.
+private pure func drop_count(function: own.OwnedFunction) -> Int:
+    var count = 0
+
+    for operations in operation_lists(function.operations):
+        for operation in operations:
+            match operation:
+                own.DropOwner(_, _): count = count + 1
+                _: void
+
+    count
+
+
+-- The function owns the chain it matches and drops it at the start of each
+-- arm, before that arm's construction, which takes its node.
+pure func test_an_owned_scrutinee_pairs_in_each_arm() -> Bool:
+    body: String =
+        |pure func rebuilt(count: Int) -> Chain:
+        |    chain = built(count)
+        |    match chain:
+        |        Link(value, rest): Link(plus(value, value), rest)
+        |        End: End
+        |func main() -> Int:
+        |    head(rebuilt(3))
+        |
+
+    match verified_function(body, "rebuilt"):
+        None:
+            False
+        Some(function):
+            match built_owner(function):
+                None:
+                    False
+                Some(chain):
+                    and(
+                        released_owners(function) == [chain, chain],
+                        reused_constructions(function) == 2
+                    )
+
+
+-- One node fits every variant: the Link arm's End refills the Link it
+-- matched. Link is variant 0 and End variant 1.
+pure func test_a_variant_refills_another_variants_node() -> Bool:
+    body: String =
+        |pure func ended(count: Int) -> Chain:
+        |    chain = built(count)
+        |    match chain:
+        |        Link(_, _): End
+        |        End: End
+        |func main() -> Int:
+        |    head(ended(3))
+        |
+
+    match verified_function(body, "ended"):
+        None:
+            False
+        Some(function):
+            match built_owner(function):
+                None:
+                    False
+                Some(chain):
+                    and(
+                        released_owners(function) == [chain, chain],
+                        filled_variants(function) == [1, 1]
+                    )
+
+
+-- An owned inline union is dropped in each arm as the chain is, but has no
+-- node to keep; a fixed union owns nothing to drop.
+pure func test_an_inline_union_and_a_fixed_union_never_pair() -> Bool:
+    inline: String =
+        |pure func shape_of(text: String) -> Shape:
+        |    Named(text)
+        |pure func renamed(text: String) -> Shape:
+        |    shape = shape_of(text)
+        |    match shape:
+        |        Named(_): Named("new")
+        |        Blank: Blank
+        |func main() -> Int:
+        |    match renamed("a"):
+        |        Named(_): 1
+        |        Blank: 0
+        |
+
+    plain: String =
+        |pure func mark_of(value: Int) -> Mark:
+        |    Plain(value)
+        |pure func marked(value: Int) -> Mark:
+        |    mark = mark_of(value)
+        |    match mark:
+        |        Plain(number): Plain(plus(number, 1))
+        |        Unmarked: Unmarked
+        |func main() -> Int:
+        |    match marked(1):
+        |        Plain(number): number
+        |        Unmarked: 0
+        |
+
+    dropped = match verified_function(inline, "renamed"):
+        None: 0
+        Some(function): drop_count(function)
+
+    and(dropped == 2, and(releases_nothing(inline, "renamed"), releases_nothing(plain, "marked")))
+
+
+-- The arm drops the chain at its start, but builds only inside the nested
+-- `if`'s arms, other lists; the End arm still pairs.
+pure func test_a_construction_under_a_nested_if_does_not_pair() -> Bool:
+    body: String =
+        |pure func nested(count: Int) -> Chain:
+        |    chain = built(count)
+        |    match chain:
+        |        Link(value, _):
+        |            if less_than(value, 3):
+        |                Link(value, End)
+        |            else:
+        |                End
+        |        End: End
+        |func main() -> Int:
+        |    head(nested(3))
+        |
+
+    match verified_function(body, "nested"):
+        None:
+            False
+        Some(function):
+            match built_owner(function):
+                None:
+                    False
+                Some(chain):
+                    and(released_owners(function) == [chain], reused_constructions(function) == 1)
+
+
+-- A loop body that drops `old` and then builds `fresh`, whose End takes
+-- `old`'s node.
+private LOOP_HEAD: String =
+    |pure func pick(limit: Int) -> Int:
+    |    var count = 0
+    |    while less_than(count, limit):
+    |        old: Chain = Link(count, End)
+    |        kept = head(old)
+    |
+
+
+private LOOP_TAIL: String =
+    |        fresh: Chain = Link(kept, End)
+    |        count = plus(count, plus(head(fresh), 1))
+    |    count
+    |func main() -> Int:
+    |    pick(3)
+    |
+
+
+private pure func released_count(between: String) -> Int:
+    match verified_function(LOOP_HEAD + between + LOOP_TAIL, "pick"):
+        None: -1
+        Some(function): released_owners(function).length()
+
+
+pure func test_a_join_that_may_leave_between_drop_and_construction_prevents_the_pairing() -> Bool:
+    between: String =
+        |        if less_than(limit, kept):
+        |            break
+        |
+
+    and(released_count("") == 1, released_count(between) == 0)
+
+
+-- Neither key matches the other's: Bag's cell is not a Chain node.
+pure func test_a_record_drop_and_a_union_construction_never_pair() -> Bool:
+    to_chain: String =
+        |pure func chained(count: Int) -> Chain:
+        |    bag: Bag = { items = [count], extra = [] }
+        |    kept = length(bag.items)
+        |    Link(kept, End)
+        |func main() -> Int:
+        |    head(chained(3))
+        |
+
+    to_bag: String =
+        |pure func bagged(count: Int) -> Bag:
+        |    chain = built(count)
+        |    kept = head(chain)
+        |    { items = [kept], extra = [] }
+        |func main() -> Int:
+        |    length(bagged(3).items)
+        |
+
+    and(releases_nothing(to_chain, "chained"), releases_nothing(to_bag, "bagged"))
+
+
+TESTS: TestSuite = {
+    description = "Ownership insertion pairs a boxed union's drop with its construction",
+    tests = [
+        ("an owned scrutinee pairs in each arm", test_an_owned_scrutinee_pairs_in_each_arm),
+        ("a variant refills another variant's node", test_a_variant_refills_another_variants_node),
+        (
+            "an inline union and a fixed union never pair",
+            test_an_inline_union_and_a_fixed_union_never_pair
+        ),
+        (
+            "a construction under a nested if does not pair",
+            test_a_construction_under_a_nested_if_does_not_pair
+        ),
+        (
+            "a join that may leave between drop and construction prevents the pairing",
+            test_a_join_that_may_leave_between_drop_and_construction_prevents_the_pairing
+        ),
+        (
+            "a record drop and a union construction never pair",
+            test_a_record_drop_and_a_union_construction_never_pair
+        )
+    ]
+}

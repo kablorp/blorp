@@ -136,7 +136,7 @@ import:
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         StoredPayload(UnmanagedPayload, OwnedPayload),
         OwnedRecordField,
-        RecordCell(FreshCell, ReusedCell),
+        ConstructionCell(FreshCell, ReusedCell),
         parameter_type,
         reuse_cell_number
     ../runtime/fiber: KERNEL_LOCK_RUNTIME
@@ -1032,7 +1032,8 @@ private pure func append_union(
     output: String,
     declaration: ConcreteUnion,
     index: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    reused: Bool
 ) -> Result[String, Diagnostic]:
     variants = declaration.union_variants()
     payload = declaration.has_payload()
@@ -1093,7 +1094,7 @@ private pure func append_union(
 
         match failure:
             Some(error): Err(error)
-            None: "${result}}payload;};".append_union_ownership(declaration, index, unions)
+            None: "${result}}payload;};".append_union_ownership(declaration, index, unions, reused)
     else:
         Ok(result)
 
@@ -1102,9 +1103,11 @@ private pure func append_union(
 -- by-value child first, so each C definition follows the definitions it
 -- stores. Pointer edges need only the forward declarations emitted earlier.
 -- Verify read each index from this program's own catalogues, so a missing
--- layout means a broken seal and is reported as a compiler error.
+-- layout means a broken seal and is reported as a compiler error. A union
+-- whose node some release keeps, by `reused_unions`, gets its reuse helpers.
 private pure func append_aggregate_definitions(
-    program: VerifiedProgram
+    program: VerifiedProgram,
+    reused_unions: List[Bool]
 ) -> Result[String, Diagnostic]:
     checked = program.verified_contents()
     var fragments: List[String] = []
@@ -1121,7 +1124,12 @@ private pure func append_aggregate_definitions(
             UnionDefinition(index):
                 match checked.unions.get(index):
                     Some(layout):
-                        "".append_union(layout, index, checked.unions)
+                        "".append_union(
+                            layout,
+                            index,
+                            checked.unions,
+                            reused_unions.get(index) == Some(True)
+                        )
                     None:
                         Err(render(compiler_span(), MissingAggregateLayout(UnionAggregate, index)))
 
@@ -1667,13 +1675,32 @@ private pure func append_operation(
                         index = index + 1
 
                     Ok("${prefix})")
-        ConstructDefinition(variant_id, fields):
+        ConstructDefinition(variant_id, fields, cell):
             var operands: List[String] = []
 
             for field in fields:
                 operands = operands.append("".append_stored_name(field))
 
-            output.append_union_value(variant_id, operands, unions, span)
+            match cell:
+                FreshCell:
+                    output.append_union_value(variant_id, operands, unions, span)
+                -- Only a boxed union has a node to keep: an inline union and a
+                -- payload-less enum are stored by value.
+                ReusedCell(reused):
+                    owner = variant_id.variant_owner()
+                    number = owner.union_number()
+
+                    match unions.get(number):
+                        Some(BoxedCases(_)):
+                            Ok(
+                                "${output}blorp_union_make_into_${number}(blorp_cell_${reused.reuse_cell_number()},("
+                                    .append_boxed_union_struct(number)
+                                    .append_union_fields(variant_id, operands)
+                            )
+                        Some(PlainCases(_) | OwningCases(_)):
+                            Err(render(span, MisusedReuseCell(reused)))
+                        None:
+                            Err(render(span, MissingUnionLayout(owner)))
         ConstructListDefinition(_):
             -- List construction and joins are written as statements, by
             -- append_list_construction and append_join; never as expressions.
@@ -1764,21 +1791,29 @@ private pure func append_union_value(
                     .concat("((")
                     .append_union_type_name(variant.variant_owner(), declaration)
 
-        tagged = opening
-            .concat("){.tag=")
-            .append_variant_name(variant)
-
-        -- A variant without fields omits the payload initializer.
-        if operands.is_empty():
-            Ok(tagged.concat("})"))
-        else:
-            Ok(
-                tagged
-                    .append_payload_initializer(variant, operands)
-                    .concat("})")
-            )
+        Ok(opening.append_union_fields(variant, operands))
     else:
         Ok(output.append_variant_name(variant))
+
+
+-- A union value's tag and payload, closing the compound literal whose type
+-- `output` opened and the call or parenthesis around it.
+private pure func append_union_fields(
+    output: String,
+    variant: VariantInstanceId,
+    operands: List[String]
+) -> String:
+    tagged = output
+        .concat("){.tag=")
+        .append_variant_name(variant)
+
+    -- A variant without fields omits the payload initializer.
+    if operands.is_empty():
+        tagged.concat("})")
+    else:
+        tagged
+            .append_payload_initializer(variant, operands)
+            .concat("})")
 
 
 private pure func append_payload_initializer(
@@ -3025,23 +3060,19 @@ private pure func append_boxed_union_prototypes(
 
 -- A node owns a node of its own layout, so every boxed union joins the release
 -- scheduler: its release body drops each payload, self children included, at
--- the depth its nested drop passes.
+-- the depth its nested drop passes. A `reused` union, one whose node some
+-- release keeps, also gets its reuse helpers, which drop a unique node's
+-- payloads with the release body's own text.
 private pure func append_boxed_union_release(
     output: String,
     layout: ConcreteUnion,
     index: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    reused: Bool
 ) -> Result[String, Diagnostic]:
     node = "".append_boxed_union_struct(index)
     release = union_release_name(index)
-
-    body ?= "${output}void ${release}(${node}* value,unsigned depth){".append_variant_actions(
-        layout,
-        index,
-        unions,
-        DestroyNested,
-        "value->"
-    )
+    payload_drops ?= "".append_variant_actions(layout, index, unions, DestroyNested, "value->")
 
     nested = "void blorp_union_drop_at_${index}(${node}* value,unsigned depth){".concat(
         "if(blorp_record_count_subtract(&value->references)!=UINT64_C(1))return;"
@@ -3052,14 +3083,46 @@ private pure func append_boxed_union_release(
         "blorp_union_drop_at_${index}"
     )
 
-    Ok("${body}blorp_memory_release(value);}${nested}${depth_checked_release(release)}${drop}")
+    released = "${output}void ${release}(${node}* value,unsigned depth){${payload_drops}".concat(
+        "blorp_memory_release(value);}${nested}${depth_checked_release(release)}${drop}"
+    )
+
+    if reused:
+        Ok(released.append_union_reuse(node, index, payload_drops))
+    else:
+        Ok(released)
+
+
+-- A reused boxed union's two helpers, with the record pair's contract. A
+-- top-level drop runs its release body at depth 1, so the reuse runs a unique
+-- node's `payload_drops` there too, and keeps the node; a shared node is
+-- dropped as DropOwner drops it, and no node comes back. The make fills the
+-- kept node, or a new one, with any variant: one node fits them all.
+private pure func append_union_reuse(
+    output: String,
+    node: String,
+    index: Int,
+    payload_drops: String
+) -> String:
+    reuse = "${node}* blorp_union_reuse_${index}(${node}* value){".concat(
+        "if(atomic_load_explicit(&value->references,memory_order_acquire)==UINT64_C(1)){unsigned depth=1;"
+    )
+
+    made = "${payload_drops}return value;}blorp_union_drop_${index}(value);return NULL;}".concat(
+        "${node}* blorp_union_make_into_${index}(${node}* value,${node} fields){"
+    )
+
+    "${output}${reuse}${made}if(!value){value=blorp_memory_allocate(sizeof *value);if(!value)abort();".concat(
+        "atomic_init(&value->references,UINT64_C(1));}value->tag=fields.tag;value->payload=fields.payload;return value;}"
+    )
 
 
 private pure func append_union_ownership(
     output: String,
     layout: ConcreteUnion,
     index: Int,
-    unions: List[ConcreteUnion]
+    unions: List[ConcreteUnion],
+    reused: Bool
 ) -> Result[String, Diagnostic]:
     match layout:
         PlainCases(_):
@@ -3071,7 +3134,7 @@ private pure func append_union_ownership(
 
             constructed
                 .append_boxed_union_retain(index)
-                .append_boxed_union_release(layout, index, unions)
+                .append_boxed_union_release(layout, index, unions, reused)
 
 
 -- Exit destinations are prepared once; nested emission does not need the body.
@@ -3136,6 +3199,22 @@ private pure func append_ownership_operation(
                         Some(CountedFields(_)):
                             Ok(
                                 "${output}blorp_r_${number} blorp_cell_${cell.reuse_cell_number()}=blorp_record_reuse_${number}("
+                                    .append_owner_name(owner)
+                                    .concat(");")
+                            )
+                        _:
+                            Err(render(span, MisusedReuseCell(cell)))
+                Some(UnionType(id)):
+                    number = id.union_number()
+
+                    match unions.get(number):
+                        Some(BoxedCases(_)):
+                            Ok(
+                                output
+                                    .append_boxed_union_struct(number)
+                                    .concat(
+                                        "* blorp_cell_${cell.reuse_cell_number()}=blorp_union_reuse_${number}("
+                                    )
                                     .append_owner_name(owner)
                                     .concat(");")
                             )
@@ -4340,7 +4419,9 @@ private record ProgramInventory {
     -- walk's loop dups and drops every list it carries once per operation.
     pool_jobs: List[PoolJob],
     -- Whether some release keeps each record's cell, by RecordInstanceId.
-    reused_records: List[Bool]
+    reused_records: List[Bool],
+    -- Whether some release keeps each boxed union's node, by UnionInstanceId.
+    reused_unions: List[Bool]
 }
 
 
@@ -4381,6 +4462,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var callable_entries: List[CallableEntry] = []
     var pool_jobs: List[PoolJob] = []
     var reused_records: List[Bool] = repeat(False, program.records.length())
+    var reused_unions: List[Bool] = repeat(False, program.unions.length())
 
     for layout in program.records:
         for field in layout.record_fields():
@@ -4493,6 +4575,8 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                         match function.owner_types.get(owner.owner_number()):
                             Some(RecordType(id)):
                                 reused_records = reused_records.set(id.record_number(), True)
+                            Some(UnionType(id)):
+                                reused_unions = reused_unions.set(id.union_number(), True)
                             _:
                                 void
                     AcquireOwner(_, _, _) | DropOwner(_, _):
@@ -4518,7 +4602,8 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         list_updates = list_updates,
         callable_entries = callable_entries,
         pool_jobs = pool_jobs,
-        reused_records = reused_records
+        reused_records = reused_records,
+        reused_unions = reused_unions
     }
 
 
@@ -4883,10 +4968,11 @@ private pure func aggregate_runtime_contents(
     lists: List[ListLayout],
     helpers: List[ListUpdateHelper],
     callables: List[TypeRef],
-    reused_records: List[Bool]
+    reused_records: List[Bool],
+    reused_unions: List[Bool]
 ) -> Result[String, Diagnostic]:
     checked = program.verified_contents()
-    ordered ?= program.append_aggregate_definitions()
+    ordered ?= program.append_aggregate_definitions(reused_unions)
     completed ?= "".append_list_runtime(lists, checked.unions, checked.records)
     updates ?= "".append_list_updates(helpers, checked.unions, checked.records)
     ops ?= callables.callable_ops(checked.unions)
@@ -5420,7 +5506,8 @@ pure func aggregate_runtime(program: VerifiedProgram) -> Result[String, Diagnost
         inventory.list_layouts(),
         inventory.list_update_helpers(),
         inventory.callable_types,
-        inventory.reused_records
+        inventory.reused_records,
+        inventory.reused_unions
     )
 
 
@@ -5449,7 +5536,8 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
         lists,
         inventory.list_update_helpers(),
         inventory.callable_types,
-        inventory.reused_records
+        inventory.reused_records,
+        inventory.reused_unions
     )
 
     -- C is collected as fragments and joined once; appending each one to the

@@ -13,6 +13,7 @@ import:
     ../../../../src/common/codegen/verify/verify: verify
     ../../../../src/common/syntax/source: label_text
     ../../../support/list_update_inputs: lowered, owned_source, UPDATE_DECLARATIONS
+    ./reuse_pairings: function_named, released_owners, reused_constructions
 
 
 -- Bag holds two Lists, so it is a counted record; Single holds one, so it is
@@ -24,116 +25,6 @@ private RECORDS: String =
     |pure func plus(left: Int, right: Int) -> Int:
     |    builtin("int.add")
     |
-
-
--- Every operation list of a function: its body, each join arm and arm exit,
--- and each loop block, outer lists first.
-private pure func operation_lists(
-    operations: List[own.OwnershipOperation]
-) -> List[List[own.OwnershipOperation]]:
-    var lists: List[List[own.OwnershipOperation]] = [operations]
-
-    for operation in operations:
-        match operation:
-            own.ExecuteJoin(join):
-                for arm in join.arms:
-                    lists = lists.concat(operation_lists(arm.operations))
-
-                    match arm.exit:
-                        own.TransferLoop(_, tail): lists = lists.concat(tail_lists(tail))
-                        own.Yield(_): void
-            own.ExecuteLoop(loop):
-                lists = lists.concat(block_lists(loop.body))
-            _:
-                void
-
-    lists
-
-
-private pure func block_lists(block: own.OwnedLoopBlock) -> List[List[own.OwnershipOperation]]:
-    operation_lists(block.operations).concat(tail_lists(block.tail))
-
-
-private pure func tail_lists(tail: own.OwnedLoopTail) -> List[List[own.OwnershipOperation]]:
-    match tail:
-        own.ExitLoop(_):
-            []
-        own.MatchLoop(matched):
-            var lists: List[List[own.OwnershipOperation]] = []
-
-            for arm in matched.arms:
-                lists = lists.concat(block_lists(arm.body))
-
-            lists
-
-
--- The owner each release in `operations` releases, when exactly one
--- construction in this list fills its cell and it follows the release, or -1.
-private pure func list_releases(operations: List[own.OwnershipOperation]) -> List[Int]:
-    var released: List[Int] = []
-    var position = 0
-
-    for operation in operations:
-        match operation:
-            own.ReleaseForReuse(owner, cell, _):
-                var fills = 0
-                var later_fills = 0
-                var at = 0
-
-                for candidate in operations:
-                    match candidate:
-                        own.DefineValue(definition):
-                            match definition.operation:
-                                own.ConstructRecordDefinition(_, _, own.ReusedCell(used)):
-                                    if used == cell:
-                                        fills = fills + 1
-
-                                        if at > position:
-                                            later_fills = later_fills + 1
-                                _:
-                                    void
-                        _:
-                            void
-
-                    at = at + 1
-
-                if and(fills == 1, later_fills == 1):
-                    released = released.append(own.owner_number(owner))
-                else:
-                    released = released.append(-1)
-            _:
-                void
-
-        position = position + 1
-
-    released
-
-
--- The owners `function` releases for reuse, each filled later in its list.
-private pure func released_owners(function: own.OwnedFunction) -> List[Int]:
-    var released: List[Int] = []
-
-    for operations in operation_lists(function.operations):
-        released = released.concat(list_releases(operations))
-
-    released
-
-
--- How many constructions of `function` fill a cell.
-private pure func reused_constructions(function: own.OwnedFunction) -> Int:
-    var count = 0
-
-    for operations in operation_lists(function.operations):
-        for operation in operations:
-            match operation:
-                own.DefineValue(definition):
-                    match definition.operation:
-                        own.ConstructRecordDefinition(_, _, own.ReusedCell(_)): count = count + 1
-                        _: void
-                _:
-                    void
-
-    count
 
 
 -- The owner of each construction of a record in `function`'s body, in order.
@@ -170,13 +61,6 @@ private pure func parameter_owner(function: own.OwnedFunction) -> Option[Int]:
                 void
 
     found
-
-
-private pure func function_named(
-    program: own.OwnershipProgram,
-    name: String
-) -> Option[own.OwnedFunction]:
-    program.functions.find(pure func(function): label_text(function.label) == "module_0." + name)
 
 
 -- `name`'s function in `body`'s program, once insertion and verification

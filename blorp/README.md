@@ -599,8 +599,13 @@ record fills the base's cell instead of allocating one, so a record updated
 in a loop, such as a `Dict` taking inserts, allocates nothing per update.
 When another value still holds the base, the update allocates and the other
 value keeps the old fields. `retitle` above only reads `entry`, so it
-borrows it, and its update allocates. `fixed record` promises that a record
-holds only plain data and is checked: every field is `Int`, `Float`, a
+borrows it; `Entry` holds one String, so it is a struct and its update
+allocates nothing. A union that contains itself (below) reuses its nodes the
+same way: when a function drops a value of it that the function owns and
+nothing else holds, such as a chain it built and then matched, and the same
+block then builds a value of that union, the new value, of any variant,
+fills the dropped node. `fixed record` promises that a record holds only
+plain data and is checked: every field is `Int`, `Float`, a
 `fixed record` or a `fixed union`, and a fixed type takes no type parameters
 and never contains itself. Such a record is a struct by the same rule. An
 ordinary record is not accepted as a fixed field even when it happens to
@@ -2209,10 +2214,11 @@ the output may already be new.
    heap-stored value, or contains itself), and a lambda bound to a name,
    allocate each time they are built, with one exception. When an owner of
    such a record ends and the same block later builds a record of the same
-   type, with no `break` or `continue` between, `own` pairs the two: at run
-   time the drop keeps the record's cell if nothing else holds it, and the
-   construction fills that cell. A constant read borrows the constant's
-   static storage, which is never freed.
+   type, with no `break` or `continue` between, `own` pairs the two, as it
+   pairs an owner of a union that contains itself with a later value of that
+   union, of any variant: at run time the drop keeps the record's cell or the
+   union's node if nothing else holds it, and the construction fills it. A
+   constant read borrows the constant's static storage, which is never freed.
 9. **Verify** ([`verify`](src/common/codegen/verify/verify.brp)) checks the ownership IR
    independently and alone produces a `VerifiedProgram`. It rejects dead or
    wrong owners, invalid borrows, undischarged obligations, calls that disagree

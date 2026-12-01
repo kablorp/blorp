@@ -1,0 +1,168 @@
+---
+A boxed union whose node some release keeps gets two helpers: its reuse keeps
+a unique node, dropping the payloads of its live variant, and drops a shared
+one as a drop would; its make_into fills a kept node with any variant, or a
+new one when none was kept. A C probe drives the helpers emitted for SOURCE
+under the strict leak check, which must balance, and prints what its
+allocator wrappers observed.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/emit/emit: aggregate_runtime
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify, verified_contents, VerifiedProgram
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting
+    ../../../support/list_update_inputs: lowered
+    ./strict_probes: probed
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/union_reuse_test.c"
+
+
+-- `ended` owns the chain it builds and drops it at the start of each arm,
+-- before the arm's End, which takes its node: so Chain gets reuse helpers.
+private SOURCE: String =
+    |union Chain:
+    |    Link(String, Chain)
+    |    End
+    |pure func built(text: String) -> Chain:
+    |    Link(text, End)
+    |pure func ended(text: String) -> Chain:
+    |    chain = built(text)
+    |    match chain:
+    |        Link(_, _): End
+    |        End: End
+    |func main() -> Int:
+    |    chain = ended("a")
+    |    0
+    |
+
+
+-- The probe's C names are admitted only after this typed catalogue: one boxed
+-- union whose Link holds a String and a node of its own layout.
+private pure func catalogue(program: VerifiedProgram) -> Bool:
+    match verified_contents(program).unions:
+        [specialized.BoxedCases([[specialized.StringType, specialized.UnionType(_)], []])]: True
+        _: False
+
+
+private func ready(c_compiler: String, directory: String) -> Result[String, String]:
+    program ?= lowered(SOURCE)
+        .and_then(own)
+        .and_then(verify)
+        .map_err(pure func(error): error.message + "; " + error.help)
+
+    _: Void ?= if catalogue(program):
+        Ok(void)
+    else:
+        Err("union reuse concrete catalogue differs")
+
+    aggregates ?= aggregate_runtime(program).map_err(
+        pure func(error): error.message + "; " + error.help
+    )
+
+    _ ?= write_file(directory + "/union_reuse_memory.c", MEMORY_RUNTIME)
+    _ ?= write_file(directory + "/union_reuse_values.c", (STRING_RUNTIME + aggregates) + "\n")
+    executable = directory + "/union_reuse_probe"
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            "-I",
+            directory,
+            PROBE_SOURCE,
+            "-o",
+            executable
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("union reuse native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("union reuse native build: " + built.stderr)
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    match ready(c_compiler, directory):
+        Err(error):
+            print_error(error)
+            { description = "Union reuse setup", tests = [("native probe builds", func(): False)] }
+        Ok(executable):
+            {
+                description = "Reused union nodes",
+                tests = [
+                    (
+                        "a unique node comes back with its Link's payloads released once and is refilled in place",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "unique",
+                            "kept 1 released 2 filled in place 1 nodes made 0\n"
+                        )
+                    ),
+                    (
+                        "a unique Link node is refilled as an End",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "variant",
+                            "kept 1 released 2 filled in place 1 nodes made 0\n"
+                        )
+                    ),
+                    (
+                        "a shared node is dropped once and its payloads are untouched",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "shared",
+                            "node null count 1 released 0\n"
+                        )
+                    ),
+                    (
+                        "a constant's node is never unique",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "static",
+                            "node null at base 1 released 0\n"
+                        )
+                    ),
+                    (
+                        "make_into allocates a node only when none was kept",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "fresh",
+                            "nodes made 1 count 1\n"
+                        )
+                    ),
+                    (
+                        "a 100,000-node chain under a reused node is released past the depth limit",
+                        func(): probed(
+                            "union reuse",
+                            executable,
+                            "deep",
+                            "kept 1 released 100002 filled in place 1 nodes made 0\n"
+                        )
+                    )
+                ]
+            }

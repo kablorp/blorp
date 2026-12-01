@@ -73,7 +73,7 @@ import:
             ReleaseForReuse
         ),
         OwnershipProgram,
-        RecordCell(ReusedCell),
+        ConstructionCell(ReusedCell),
         ResultOwnership(UnmanagedResult, BorrowedResult, OwnedResult),
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         ReuseCell,
@@ -89,6 +89,7 @@ import:
         ConcreteConstant,
         ConcreteRecord(InlineFields, ValueFields, CountedFields, LockedValue),
         ConcreteUnion(PlainCases, OwningCases, BoxedCases),
+        CountedCell,
         FieldInstanceId,
         FunctionInstanceId,
         FunctionSignature,
@@ -107,6 +108,7 @@ import:
         VariantFieldInstanceId,
         VariantInstanceId,
         constant_instance_number,
+        counted_cell,
         runtime_signature,
         runtime_type_ref
 
@@ -1819,7 +1821,7 @@ private pure func operation_value(
                                     Err(error)
                 Err(error):
                     Err(error)
-        ConstructDefinition(id, payloads):
+        ConstructDefinition(id, payloads, _):
             var types: List[TypeRef] = []
             var found_error: Option[Diagnostic] = None
 
@@ -1927,7 +1929,7 @@ private pure func stored_payloads(operation: OwnedValueOperation) -> List[Stored
     match operation:
         ConstructListDefinition(payloads):
             payloads
-        ConstructDefinition(_, payloads):
+        ConstructDefinition(_, payloads, _):
             payloads
         CapturedCallableDefinition(_, payload):
             [payload]
@@ -2190,7 +2192,7 @@ private pure func verify_definition_result(
                                     "managed constant read must borrow its static storage"
                                 )
                             )
-                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _) | ConstructListDefinition(_) | ConstructRecordDefinition(_, _, _) | ListSuffixDefinition(_, _):
+                StringDefinition(_) | CallDefinition(_, _) | InvokeCallableDefinition(_, _) | FreeCallableDefinition(_) | CapturedCallableDefinition(_, _) | ConstructDefinition(_, _, _) | ConstructListDefinition(_) | ConstructRecordDefinition(_, _, _) | ListSuffixDefinition(_, _):
                     match definition.result:
                         OwnedResult(owner):
                             Ok(Some(owner))
@@ -2607,17 +2609,19 @@ private pure func verified_drop(
 
 
 -- A cell released in the operation list being verified. No owner refers to it
--- until the one construction that fills it, later in that list.
+-- until the one construction that fills it, later in that list. `counted` is
+-- the record or boxed union whose cell it is, by this verifier's own value.
 private fixed record ReleasedCell {
     cell: ReuseCell,
-    instance: RecordInstanceId,
+    counted: CountedCell,
     span: Span,
     filled: Bool
 }
 
 
--- `cells` with `cell`, which owner `id` releases. Emission fills a cell as a
--- counted record's, so the owner must hold one, by this verifier's own value.
+-- `cells` with `cell`, which owner `id` releases. Emission keeps and fills a
+-- cell as a counted record's or a boxed union's node, so the owner must hold
+-- one, by this verifier's own value, which specialize's counted_cell keys.
 private pure func released_cell(
     cells: List[ReleasedCell],
     id: OwnerId,
@@ -2626,7 +2630,8 @@ private pure func released_cell(
     state: VerificationFacts,
     discharged: List[Bool],
     owners: List[OwnerState],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion]
 ) -> Result[List[ReleasedCell], Diagnostic]:
     number = cell.reuse_cell_number()
 
@@ -2646,39 +2651,32 @@ private pure func released_cell(
                 Err(error):
                     Err(error)
                 Ok(known):
-                    counted: Option[RecordInstanceId] = match known.value_type:
-                        RecordType(instance):
-                            match records.get(instance.record_number()):
-                                Some(CountedFields(_)): Some(instance)
-                                _: None
-                        _:
-                            None
-
-                    match counted:
-                        Some(instance):
+                    match known.value_type.counted_cell(records, unions):
+                        Some(counted):
                             Ok(
                                 cells.append({
                                     cell = cell,
-                                    instance = instance,
+                                    counted = counted,
                                     span = span,
                                     filled = False
                                 })
                             )
-                        _:
+                        None:
                             Err(
                                 verification_error(
                                     span,
-                                    "cell ${number}'s owner holds no counted record"
+                                    "cell ${number}'s owner holds no counted cell"
                                 )
                             )
 
 
--- `cells` with `cell` filled by a construction of `instance`: the one
--- construction of the released record, later in the list that released it.
+-- `cells` with `cell` filled by a construction whose value lives in
+-- `filling`, None for a value stored by value: the one construction of the
+-- released record or union, later in the list that released it.
 private pure func filled_cell(
     cells: List[ReleasedCell],
     cell: ReuseCell,
-    instance: RecordInstanceId,
+    filling: Option[CountedCell],
     span: Span
 ) -> Result[List[ReleasedCell], Diagnostic]:
     number = cell.reuse_cell_number()
@@ -2698,8 +2696,13 @@ private pure func filled_cell(
         Some(held):
             if held.filled:
                 Err(verification_error(span, "cell ${number} is filled more than once"))
-            else if held.instance != instance:
-                Err(verification_error(span, "cell ${number} is filled by another record"))
+            else if filling != Some(held.counted):
+                Err(
+                    verification_error(
+                        span,
+                        "cell ${number} is filled by a different record or union than it released"
+                    )
+                )
             else:
                 Ok(cells.set(position, { held | filled = True }))
 
@@ -2994,7 +2997,16 @@ private pure func verify_operations(
         -- A released owner's value is read before its drop below discharges it.
         match operation:
             ReleaseForReuse(id, cell, span):
-                match cells.released_cell(id, cell, span, state, discharged, owners, records):
+                match cells.released_cell(
+                    id,
+                    cell,
+                    span,
+                    state,
+                    discharged,
+                    owners,
+                    records,
+                    unions
+                ):
                     Ok(released):
                         cells = released
                     Err(error):
@@ -3096,11 +3108,16 @@ private pure func verify_operations(
                                                     parameters = parameters
                                                 }
 
+                                                -- The cell a fill presents is its value's,
+                                                -- by the type checked above.
                                                 match definition.operation:
-                                                    ConstructRecordDefinition(instance, _, ReusedCell(cell)):
+                                                    ConstructRecordDefinition(_, _, ReusedCell(cell)) | ConstructDefinition(_, _, ReusedCell(cell)):
                                                         match cells.filled_cell(
                                                             cell,
-                                                            instance,
+                                                            candidate.value_type.counted_cell(
+                                                                records,
+                                                                unions
+                                                            ),
                                                             definition.span
                                                         ):
                                                             Err(error):

@@ -454,11 +454,14 @@ None of these is planned yet. Each wants its own short design or brief.
 - **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
   "Not in this plan"): union cells next, on the same cell identity (its Q1),
   planned in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) (approved; S1
-  ran, U1 next), whose U2 also owns a borrowed update base when its
+  ran; U1, a boxed union's node refilled in a function that owns it,
+  landed; U2 next), whose U2 also owns a borrowed update base when its
   function rebuilds it. U2 adds about 0.93% to a self-compile, two thirds of
   it the extra insertions label solving makes (S1): a candidate for making
-  label solving cheaper. `scripts/attribution/patch_emit_markers.py` still matches the
-  two-payload `ConstructRecordDefinition` and has no `ReleaseForReuse` case.
+  label solving cheaper.
+  `scripts/attribution/patch_emit_markers.py` still matches the two-payload
+  `ConstructRecordDefinition` and `ConstructDefinition`, and has no
+  `ReleaseForReuse` case.
 - **SIMD, measured 2026-12-01; no plan yet.** Clang vectorizes from `-O2`,
   which every build uses.
   - **`for x in xs` is not vectorized.** It ends when a checked `get` returns
