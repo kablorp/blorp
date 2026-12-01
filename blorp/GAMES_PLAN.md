@@ -455,6 +455,11 @@ need.
     - **Gates:** `make -C blorp test` and CI run 46495300775 green on
       `53cf4fa83`; review 0 blockers, 0 majors, its minors taken.
     - **Evidence:** `blorp/build/bitwise/` in `.claude/worktrees/library-layout`.
+    - **Ceilings, corrected in `97cdc616b`:** that landing's gate ran without
+      `INSTRUCTION_CHECK=on`. Bitwise adds about 30M compile instructions to
+      every program, which put the 64-module chain over its ceiling and left
+      three others about 5% headroom. The figures are in
+      `INT32_FLOAT32_PLAN.md`, "L0 results".
 - **Landing 3, randomness:** `d1048b452`, 2026-11-28.
   - **The change:** `random`, a pure SplitMix64 generator in Blorp that
     draws what `java.util.SplittableRandom` draws, call for call, with a

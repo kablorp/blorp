@@ -8,7 +8,8 @@ should-fixes and nits, all folded in.
 
 **Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
-blockers, and its four should-fixes are folded in. L0 is in progress.
+blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
+on 2026-11-30 (results below); L1a is next.
 
 ## Problem
 
@@ -718,6 +719,62 @@ pushed). Raw data is in the main checkout's ignored `build/games/w5/`:
   base, so each landing rebases onto main first and re-measures there
   before any ceiling binds.
 
+## L0 results
+
+L0 landed as `b686a1d5e` on 2026-11-30, on top of `97cdc616b`, which raised
+four e2e instruction ceilings that the `Bitwise` trait had used up (below).
+Brief, logs and samples are in the main checkout's ignored
+`build/games/w5-l0/`.
+
+- **Host:** Apple M4, macOS 26 (Darwin 25.6.0), Apple clang 21.0.0; seed
+  `blorp-seed-1fe75bbd0706`. Up to five other sessions' gates shared the
+  machine.
+- **The change:** the spike's `49d612f25`, ported unchanged and checked
+  against this plan, then rebased six times as main moved. Over the
+  concurrency kernel (`040f5d358`), five conflicts were resolved by hand;
+  `float_role` now returns the kernel's `FoundationTypeRole`.
+- **Lines:** production +246 −160 (406 gross, +86 net, against 450 and
+  +100); tests +218 −20.
+- **Cost,** `self-compile-cost 4a60de9e1 45a8fa346 --rounds 5`:
+  - fixed-input C identical (`eb2bfd73e948e44f`), allocations +0,
+    instructions +0.075% (ceiling +0.1%);
+  - each side's five samples spread about ±0.4% on the loaded machine; the
+    implementer's quieter run against `8a26f5b70` read −0.028%;
+  - own source: allocations +0.20%, instructions +0.38%;
+  - the final commit differs from `45a8fa346` only by making `float_c_type`
+    public, two comments and the tests.
+- **Hello world,** strict-leak-check compilers on both sides, equal output
+  path lengths: 44,345 allocations on both, identical C; instructions 465.2M
+  against 465.5M.
+- **Mutation:** `float_c_type` returning `"float"` for `Float64Format`
+  changes the fixed-input C (`23b32b87def33ddd` to `2c3344f6f368dca7`) and
+  fails six e2e tests and `test_float64_is_a_c_double`.
+- **Review:** 0 blockers, 1 should-fix (a direct test for `float_c_type`,
+  added), 5 nits (3 fixed; one is the `static_shape` note in L1b; one asked
+  for this record).
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the
+  stack `91be1432c` and `d5ff8f899`, and CI run 46552082823 was green on
+  every job. The landed commits differ only by main's `72371ed32`, a script
+  and docs change. Before the ceiling correction, the gate failed only the
+  four instruction ceilings below.
+- **The ceilings Bitwise used up.** `12fa4b870` adds about 30M compile
+  instructions to every program, measured serially at each main commit
+  since G1. The 64-module chain went from 1,078M to 1,208M, over its
+  1,197M ceiling, so main failed the instruction check. `ordering/operators`
+  (551M to 581M), `current_directory/basic` (621M to 653M) and
+  `join/carried_int` (441M to 470M) kept about 5% headroom, which a loaded
+  gate's readings exceed by about 6%. L0 moves none of them: the chain
+  1,212.6M to 1,217.0M, the others within ±0.2%. Keith approved raising the
+  chain's ceiling; the coordinator raised the other three under the standing
+  delegation. Each is its highest reading +15%:
+
+  | Test | Old ceiling | Highest reading | New ceiling |
+  | --- | --- | --- | --- |
+  | direct module chain | 1,197,088,571 | 1,224,099,779 (serial) | 1,407,714,746 |
+  | ordering operators | 611,302,050 | 619,231,162 (gate) | 712,115,837 |
+  | current directory | 685,578,666 | 692,759,831 (gate) | 796,673,806 |
+  | statement match carries its Int | 490,016,155 | 501,625,327 (gate) | 576,869,127 |
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -856,6 +913,9 @@ test fails. Each landing rebases onto main and re-measures its costs there.
     `DeclaredFloat(WrittenFloat)`;
   - `FLOAT32_RUNTIME`, `FLOAT32_STRING_RUNTIME` and `c_float32_literal`;
   - verify's own representability check, and `Float32Constant`;
+  - `static_shape`'s Float32 arm: it matches `(FloatType(Float64Format),
+    FloatConstant(number))` before a fallback, so a Float32 constant would
+    reach the mismatch error rather than a compile error (L0's review);
   - the grammar.
 
   **A preparatory commit** generalizes the integer literal variable to

@@ -316,12 +316,12 @@ done.
       (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32:
       [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), approved
-      2026-11-30; L0 is next;
+      2026-11-30; L0, the float format, landed as `b686a1d5e`; L1a is next;
     - G1, the math functions' move into `float.brp` and `int.brp`, with
       `sqrt` renamed `square_root`, landed as `5cb9f14a5`;
     - the `^` power operator, with an `Exponentiable` trait and `E ^ x` in
       place of `exp`: [`POWER_OPERATOR_PLAN.md`](POWER_OPERATOR_PLAN.md),
-      approved 2026-11-30; it lands after W5 L0;
+      approved 2026-11-30; it is next;
     - Spike W, a window in plain C.
 
     The plan's "Handing this plan to an implementer" lists which landings
