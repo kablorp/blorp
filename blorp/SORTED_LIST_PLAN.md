@@ -211,8 +211,9 @@ its List table gains `sort`.
 - **`from_ascending(values) -> Option[SortedList[T]]`,** which checks a List
   that is already in order in O(n) instead of sorting it. The LSP's starts
   arrive in order, and `sort_by` has no shortcut for sorted input, so
-  `line_index` pays the full sort. The landing measures that (Acceptance
-  criteria), and `from_ascending` is the follow-up if the cost shows.
+  `line_index` pays the full sort. The landing measured it, and Keith then
+  added `from_ascending` to the landing (Measurements, Landing); this entry
+  records why it was first left out.
 - **The name `between`.** SQL's `BETWEEN` and everyday English include both
   ends, so `between(70, 80)` would surprise a user who expected 80. `range`
   matches Blorp's own half-open `low..high` and Rust's `BTreeSet::range`.
@@ -371,8 +372,8 @@ Not in scope:
 - A `SortedSet` without duplicates, a `SortedDict`, or a heap for priority
   queues. A game's event queue wants a heap, and each would be its own
   plan, prompted by a user.
-- Hashable, Stringable or Orderable for `SortedList`, merging two sorted
-  lists, and `from_ascending`.
+- Hashable, Stringable or Orderable for `SortedList`, and merging two sorted
+  lists. (`from_ascending` was here until Keith added it to the landing.)
 - A diagnostic that suggests `to_sorted_list()` when a `SortedList`-only
   method, such as `count_below`, is called on a List. That needs a rule for
   when such a hint is safe to give, which is its own design. Today's help
@@ -430,8 +431,9 @@ None. No new natives, so no seed rotation: the pinned seed compiles
     another field, `discard` removes the first such record, and
     `SortedList` equality still compares every field;
   - equality.
-- **`test_list.brp`** (or the List suite that covers `sort_by`): `sort` on
-  Ints, on strings, and stability.
+- **`sort`:** on Ints, Floats, Lists and records, and stability. No
+  standard-library List suite covers `sort_by`, so these cases are in
+  `test_sorted_list.brp`. String is not `Orderable`, so it is not sorted.
 - **One e2e program,** `test/test_compile/fixtures/sorted_list/searches.brp`,
   for the native result and a compile ceiling.
 - **The LSP suites** under `test/test_lsp/` cover `line_of` through
@@ -456,11 +458,14 @@ HEAD --rounds 3`, and `gh workflow run blorp.yml --ref <branch>`.
 - [ ] `self-compile-cost`: fixed-input C identical, fixed-input allocations
       unchanged, instructions within 0.2%. The compiler's own source changes
       in the LSP, so its own-source row may move; report it.
-- [ ] Hello world's compile allocations: at most base + 20, since there is
-      no prelude row (Q1).
-- [ ] The LSP's cost: the allocations and instructions of `test_lsp`'s
-      position suite, before and after, are reported in the landing. A rise
-      above 1% in either makes `from_ascending` part of the landing.
+- [ ] Hello world's compile allocations: at most base + 120 (corrected from
+      base + 20; see Measurements, Landing), since there is no prelude row
+      (Q1).
+- [ ] The LSP's cost, measured on a program that indexes a 2,000-line text
+      once and looks up every line: a rise above 1% in its allocations or
+      instructions makes `from_ascending` part of the landing (coordinator,
+      2026-12-01: first written as the positions suite, whose every case
+      rebuilds the index and whose instructions are mostly process start).
 - [ ] Production lines: the library grows by at most 190. The spike's
       `sorted_list.brp` has 151 and `sort` 5; `get_or`, `index_of` and the
       NaN guard add an estimated 20, none of them compiled yet. Exceeding
@@ -492,3 +497,83 @@ equals, `discard` (as `remove`) of a present and an absent value,
 expected results.
 Lines: `sorted_list.brp` 151, `list.brp` +5. The spike has no `get_or`,
 about 5 lines more.
+
+### Landing
+
+Host: Apple M4, arm64, macOS. Base a4a4f7318, candidate 50b132d35 (code);
+raw samples and logs are under `blorp/build/sorted-list/` (ignored).
+
+- **Changes since the plan.** `from_ascending(values) -> Option[SortedList[T]]`
+  is part of the landing (Keith: add it, and do not check in
+  `to_sorted_list`). It is O(n) and keeps `Some` only when every adjacent pair
+  satisfies `previous <= next`, so a pair with a NaN gives `None`; a lone NaN
+  has no pair. `line_index` builds `starts` with it, with `to_sorted_list()` as
+  the fallback that keeps the function total.
+- **`sort` is tested on Int, Float, `List[Int]` and records, not strings:**
+  `String` is not `Orderable`, so `["pear"].sort()` is rejected.
+- **Tests.** `test_sorted_list.brp` (18 cases, including `sort`), the e2e case
+  "a SortedList is searched, grown and trimmed by its order" (compile ceiling
+  79,463 allocations and 153,736,281 instructions, set after main's `-O2`
+  test compiler and ceiling reset (`cce795b37`): measured 79,457
+  allocations plus 6, as its neighbours are set, and the largest of three
+  `-O2` instruction readings, 133,683,722, plus 15%, rounded up), and "an offset before the text is the start" in the LSP
+  positions suite. Mutations: `<` to `<=` in `count_below` fails "count_below
+  at each element and beyond both ends" and seven others; inserting before
+  equals fails "equal records keep arrival order under to_sorted_list and
+  insert"; dropping the guard fails "queries with NaN find nothing and change
+  nothing"; `from_ascending` with `not(value < before)` fails "from_ascending
+  refuses a pair with NaN".
+- **Gate.** `make -C blorp test`: exit 0 (51, 267 and 33 test groups
+  passed), log `make-test.log`. The instruction ceilings
+  (`INSTRUCTION_CHECK=on`) were not run.
+- **`self-compile-cost a4a4f7318 50b132d35 --rounds 3`:**
+
+  | | base | candidate | change |
+  | --- | ---: | ---: | ---: |
+  | fixed-input allocations | 13,458,237 | 13,458,237 | +0.0000% |
+  | fixed-input peak heap, bytes | 203,883,419 | 203,883,419 | +0.0000% |
+  | fixed-input instructions, median of 3 | 14,689,174,043 | 14,701,748,940 | +0.0856% |
+  | own-source allocations | 13,458,237 | 13,476,835 | +0.1382% |
+  | own-source peak heap, bytes | 203,883,418 | 204,098,068 | +0.1053% |
+  | own-source instructions, median of 3 | 14,693,731,332 | 14,725,251,973 | +0.2145% |
+
+  The fixed-input C is identical (`780723c2c21975fd`).
+- **Hello world compile allocations** (`BLORP_LEAK_CHECK=strict`,
+  `effects/hello.brp`): base 40,950; candidate 41,064 (+114), above the
+  plan's base + 20. The cause is `sort` in `list.brp`, which every program
+  loads through the prelude: with it removed the count is 40,949.
+  `sorted_list.brp` adds nothing to hello world. Writing `sort` with a named
+  private helper instead of the lambda is worse (41,102). The generated C
+  for hello world is byte-identical.
+- **LSP cost.**
+  - Positions suite (the same base test compiler builds both, strict leak
+    check): 106 allocations before, 109 after (one more case; with the sort
+    but without `from_ascending` it was 190). Each case builds its own index,
+    so this suite multiplies a per-index constant and is not the measure.
+  - Scratch program, one `line_index` over 2,000 lines and 2,000 `line_of`
+    calls, `-O2`: 6,004 allocations for base a4a4f7318 and for the
+    candidate; instructions retired 19.64M to 20.22M for the base and
+    19.73M to 20.13M for the candidate (3 runs each, noise about 3%). With `to_sorted_list` instead it was 6,006 allocations and
+    about +6% instructions, which `from_ascending` removes. The 1% rule is
+    judged on this program.
+- **Lines** (`.brp` under `blorp/standard_library` and `blorp/src`):
+  `sorted_list.brp` +213, `list.brp` +5, `positions.brp` +13 -16. The
+  library grows by 218 against the corrected ceiling of 210; the 8 over are
+  the required doc comments, the private `count_through` loop (15) and
+  `from_ascending` (24). `blorp/src` shrinks by 3.
+- **Ceiling corrections (coordinator, 2026-12-01, under Keith's standing
+  delegation for routine corrections).** Both estimates came from uncompiled
+  sketches, and the growth audit above finds only content the plan or Keith
+  required, with nothing padded or compressed:
+  - library `.brp` lines: 190 to 210 after the first audit (the required doc
+    comments and `count_through`), then to 220 after `from_ascending` (24
+    lines, Keith's decision). Measured +218 (`sorted_list.brp` +213,
+    `list.brp` +5). `blorp/src` shrinks by 3.
+  - hello world's compile allocations: base + 20 to base + 120. Measured
+    +114 (40,950 to 41,064, +0.28%). Every program loads `list.brp` through
+    the prelude, and every declaration of a loaded module is checked, so
+    `sort` costs every program. Against 40,945 without `sort`, a bare
+    generic declaration `sort[T](values) -> List[T]` costs +77, its
+    `Orderable` bound +8, and its lambda body +30 (`build/sorted-list`
+    measurements by the coordinator, library variants under a scratch
+    root). `sorted_list.brp` adds nothing to hello world.

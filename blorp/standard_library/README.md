@@ -17,6 +17,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
+| `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
 | `concurrency` | the kernel under the thread pool: the locked cell `Guarded[T]` and `update` | no public API |
@@ -326,6 +327,7 @@ The combined library also supplies these ordinary pure helpers:
 | `reverse[T](values) -> List[T]` | Reverse element order. |
 | `find[T](values, predicate: pure (T) -> Bool) -> Option[T]` | Return the first match in input order and skip later elements. |
 | `all[T](values, predicate: pure (T) -> Bool) -> Bool` | Stop at the first False; empty input returns True. |
+| `sort[T: Orderable](values) -> List[T]` | Stable ascending order, each element its own key; `sort_by` with the element as the key. |
 | `sort_by[T, Key: Orderable](values, key: pure (T) -> Key) -> List[T]` | Stable ascending key order; equal keys retain input order. A key order that is not total, such as Float NaN, still yields a permutation, in an unspecified order. |
 
 Inputs are borrowed; returned managed values retain independent ownership and
@@ -343,6 +345,30 @@ Integrated correctness, self-compilation and resource acceptance remain separate
 A List of `Orderable` elements is `Orderable`: lexicographic, the first differing
 position decides, and a prefix sorts before the longer List. `[1, 2] < [1, 3]`,
 `[1] < [1, 2]`.
+
+### sorted_list
+
+`import sorted_list: SortedList, to_sorted_list` brings in a List that is kept
+in ascending order, so a search halves it at each step. Only the module builds
+one (its variant is private), which is how "sorted" stays a fact of the type.
+`to_sorted_list` sorts once, in O(n log n); `from_ascending` instead checks, in
+O(n), a List that already arrives in order and gives None when it is not, and
+is imported by name too.
+
+| Function | Cost | Meaning |
+| --- | --- | --- |
+| `count_below(sorted, value) -> Int` | O(log n) | Elements less than `value`: Python's `bisect_left`, C++'s `lower_bound`. |
+| `count_at_most(sorted, value) -> Int` | O(log n) | Elements less than or equal to `value`: `bisect_right`, `upper_bound`. A NaN query counts as `count_below`. |
+| `contains`, `index_of(sorted, value)` | O(log n) | Whether, and where first, an element is neither less nor greater than `value`. |
+| `range(sorted, low, high)` | O(log n) + O(k) | The elements from `low` up to, not including, `high`. |
+| `insert(sorted, value)` | O(n) | Adds `value` after its equals. Build with `to_sorted_list`, not repeated `insert`. |
+| `discard(sorted, value)` | O(n) | Removes the first equal element; unchanged without one. |
+| `length`, `is_empty`, `get`, `get_or`, `first`, `last` | O(1) | As List's, with `first` and `last` the minimum and maximum. |
+| `to_list(sorted)` | O(1) | The elements in order, shared. |
+
+Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
+`==` compares its Lists. A Float NaN element leaves the order, and the answers
+near it, unspecified; a NaN query finds nothing.
 
 ### UInt8
 

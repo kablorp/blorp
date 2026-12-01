@@ -555,6 +555,73 @@ update reuses its storage, so an accumulator grows in place. `get` returns an
 `sort_by` and `contains`, are in the
 [standard library README](standard_library/README.md).
 
+### Sorted lists
+
+```blorp
+import:
+    sorted_list: SortedList, to_sorted_list
+
+
+func main() -> Int:
+    scores = [72, 95, 88, 61, 95].to_sorted_list()
+
+    -- 2 below 80
+    print("${scores.count_below(80)} below 80")
+
+    -- 72, 88: 95 is not included
+    in_range = scores.range(70, 95)
+
+    -- 61, 72, 80, 88, 95, 95: the new 95 goes after the others
+    grown = scores
+        .insert(80)
+        .insert(95)
+
+    print("${scores.contains(88)} ${in_range.length()} ${grown.length()}")
+    0
+```
+
+A `SortedList` is a List the type keeps in ascending order, so searching halves
+it at each step. It needs an explicit import: the prelude does not carry it.
+Only `sorted_list` builds one, so a search never trusts a caller's claim that
+the data is sorted.
+
+| Function | Cost | Meaning |
+| --- | --- | --- |
+| `values.to_sorted_list()` | O(n log n) | Sorts once. `values.sort()` returns a plain List. |
+| `values.from_ascending()` | O(n) | Checks instead of sorting: `Some` when already in order, `None` otherwise. For data that arrives in order; import it too, as `sorted_list: SortedList, from_ascending`. |
+| `count_below(value)`, `count_at_most(value)` | O(log n) | How many elements are less than, or at most, `value`: the insertion point before or after the equals, as Python's `bisect_left` and `bisect_right`. |
+| `contains(value)`, `index_of(value)` | O(log n) | Whether, and at which first index, `value` is present. |
+| `range(low, high)` | O(log n) + O(k) | The elements from `low` up to, not including, `high`, as `low..high` counts. |
+| `insert(value)`, `discard(value)` | O(n) | Add after the equals; remove the first equal, or change nothing. |
+| `length`, `is_empty`, `get`, `get_or`, `first`, `last` | O(1) | As List's. `first` and `last` are the minimum and maximum. |
+| `to_list()` | O(1) | The elements in order, shared. Use it for loops, `map` and `filter`. |
+
+Use a `SortedList` for data built once and searched many times. For one
+lookup, `sort()` plus `contains` costs more than List's linear `contains`.
+Each `insert` copies the elements after it, so building with n inserts is
+O(n^2); build with one call instead:
+
+```blorp
+var slow: SortedList[Int] = [].to_sorted_list()
+for value in values:
+    slow = slow.insert(value)    -- O(n) each, O(n^2) in all
+
+fast = values.to_sorted_list()   -- sorts once
+```
+
+Equality is the order's, not `==`: `contains`, `index_of` and `discard` treat
+elements as equal when neither is less than the other. For a record whose
+`Orderable` compares one field, records that agree on it match even if other
+fields differ. A `SortedList`'s own `==` compares its Lists.
+
+A value not ordered with itself, such as a Float NaN, is in no `SortedList`:
+`contains`, `index_of` and `discard` with a NaN find nothing and remove
+nothing. As a bound of `range` it counts as below everything, so
+`range(nan, x)` is every element below `x`. A NaN element, given to
+`to_sorted_list` or `insert`, or alone to `from_ascending`, leaves the order
+and the answers near it unspecified, though nothing fails; `from_ascending`
+gives `None` for any NaN beside another element.
+
 ### Records
 
 ```blorp
