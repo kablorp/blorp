@@ -347,6 +347,17 @@ done.
     The plan's "Handing this plan to an implementer" lists which landings
     are ready to brief.
 
+- **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-01, every decision as
+    recommended:
+    - T1, the test compiler and `make compiler` at `-O2`;
+    - T2, a binary cache that relinks an e2e program only when its C changed;
+    - T4, parallel cases through `concurrently`.
+
+    He declined T3 (one binary per program) and the Developer Tools
+    exemption.
+  - **Next:** T1. T2 follows it, and T4 waits for concurrency landing 5.
+
 ## Smaller follow-ups
 
 None of these is planned yet. Each wants its own short design or brief.

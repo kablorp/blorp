@@ -1,0 +1,678 @@
+# Make `make test` faster
+
+Status: approved on 2026-12-01. Keith asked whether the many e2e tests are the
+main bottleneck in the gates, then asked for this plan. It reports the spike
+S1, run while planning. A soundness review and its re-check found it ready.
+
+Keith took every decision as recommended:
+
+- **2026-11-30:** he declined D4, the Developer Tools exemption, and kept T2
+  ("No, keep T2").
+- **2026-12-01:** he chose D1(a), declined T3, and chose route (b) for T4.
+
+The landings:
+
+- **T1:** the test compiler at `-O2`. It needs no new mechanism and comes
+  next.
+- **T2:** the binary cache, a mechanism Keith approved under
+  [`AGENTS.md`](AGENTS.md)'s rule.
+- **T4:** parallel cases, approved the same way. It waits for concurrency
+  landing 5.
+
+T1b, the Seed diagnostic compiler at `-O2`, waits on T1's CI numbers. The
+investigation S2 can run at any time. Nothing has started.
+
+## Problem
+
+`make -C blorp test` took 954 s (about 16 minutes) on the M4, at 334d30d43,
+with other sessions holding the load average at 4 to 5. CI runs the same
+suites twice. The test jobs come first; the slowest takes 18.8 minutes.
+The Seed jobs follow, and the slowest takes 25.3. So a landing's CI run takes
+about 45 minutes. Every landing waits for the suites locally and then in CI,
+so the suites set how fast work lands.
+
+The e2e phase is the largest part, but neither the number of cases nor the
+time spent compiling them is the main cost. Most of the time goes to running
+binaries that were just linked. On macOS, the first run of each new binary
+costs about 0.2 s. And the driver does everything one case at a time, on one
+of the machine's 10 cores.
+
+To reproduce:
+
+```sh
+make -C blorp test-compiler
+make -C blorp format-check build-test-driver
+time make -C blorp test-target-components
+time make -C blorp test-e2e
+```
+
+## Measurements
+
+All of them were taken on 2026-11-30 in a scratch worktree, on an M4 with 10
+cores and a load average of 4 to 5 from other sessions. Each table gives its
+method so it can be repeated. The spike scripts were throwaway; the wrapper,
+which the acceptance criteria reuse, was:
+
+```zsh
+#!/bin/zsh
+# Stands in for clang (or, with the compiler's path, for blorp-test): logs each
+# call's wall time to calls.log, then passes the call's streams and status through.
+zmodload zsh/datetime
+start=$EPOCHREALTIME
+/usr/bin/clang "$@"
+status_code=$?
+print "cc $start $EPOCHREALTIME" >> calls.log
+exit $status_code
+```
+
+The driver is run directly, with the wrappers in place of the tools Make
+passes it:
+
+```sh
+BLORP_LEAK_CHECK=strict blorp/build/self-hosted-tests/driver/driver e2e \
+    wrap/blorp-test wrap/clang "$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+```
+
+**The gate's phases.** Local times come from timing each `make` target in
+turn. CI times come from the timestamps in the job logs of run 46570129697
+(daba2d42b). The driver's output is buffered, so the CI phase boundaries are
+approximate.
+
+| Phase | Local | CI Linux x64 Clang | CI macOS ARM64 Clang |
+| --- | ---: | ---: | ---: |
+| Test compiler, format check and driver | 39 s | ~1.0 min | ~1.6 min |
+| Components (26 grouped programs) | 252 s | ~4.0 min | ~5.0 min |
+| e2e (1,406 cases) | 663 s | ~5.8 min | ~8.5 min |
+| Whole step | 954 s | 10.7 min | 15.0 min |
+
+The Seed jobs run the same two phases with their own compiler B, which they
+build at `-O0` as part of qualifying the seed. Running the phases is their
+"Self-hosted components and first native e2e under B" step: 12.2 to 17.8 of
+their 18 to 25 minutes. The Linux Seed jobs use `ubuntu-24.04` runners, and
+the test jobs `ubuntu-latest`. That difference is the likely reason the same
+phases take longer there (17.7 against 10.7 minutes on x64), but it was not
+checked.
+
+**Inside the e2e phase.** The driver run with the wrappers took 602 s.
+
+| Part | Calls | Time | Share |
+| --- | ---: | ---: | ---: |
+| Compiling Blorp, `-O0` test compiler | 943 (895 `compile`) | 48.8 s | 8% |
+| Linking C, `-O0`, ASan and UBSan | 1,443 | 114.3 s | 19% |
+| Between calls: running the binaries | | 438.2 s | 73% |
+
+Of the 438 s between calls, 692 gaps of 0.1 to 1 s add up to 330 s. Seven
+gaps of over 3 s add up to 67 s; those cases are investigation S2.
+
+**The first run of a new binary.** A spike linked 16 binaries from one
+fixture's C, then ran each once at widths 1, 2 and 4, two trials each:
+
+| Width | Wall per binary | Each first run | Second run |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.194–0.208 s | 0.19–0.36 s | 0.011 s |
+| 2 | 0.183–0.194 s | 0.21–0.57 s | 0.011 s |
+| 4 | 0.181–0.190 s | 0.19–0.84 s | 0.012 s |
+
+Without sanitizers the first run costs the same (0.27–0.44 s), and the second
+costs 0.002 s. Two conclusions follow:
+
+- On this Mac the check is serial. Running four binaries at once takes as
+  long in all as running them one by one. Parallel cases cannot remove it.
+- The check is remembered per file. Two hours later, the same binary ran in
+  0.021 s. It stayed fast after a rename (0.013 s) and through a hard link
+  (0.012 s), but a byte-identical copy at a new path paid again (0.182 s).
+
+The pattern matches macOS assessing each new executable before its first run.
+That cause is not confirmed: confirming it needs the Developer Tools exemption
+(decision D4), which only Keith can grant.
+
+**The components phase.** The same wrappers, around the driver's
+`components` mode. The 26 programs are 300 MB of C, because each embeds the
+compiler phases it tests.
+
+| Test compiler | Compile | Link | Runs | Phase |
+| --- | ---: | ---: | ---: | ---: |
+| `-O0` (today) | 85.5 s (3.3 s each) | 45.2 s | 61.7 s | 193 s |
+| `-O2` | 15.2 s (0.6 s each) | 48.6 s | 64.0 s | 129 s |
+
+Both runs passed. Building the test compiler from `blorp.c` takes 4.6 s at
+`-O0` and 33.5 s at `-O2`. Two e2e fixtures compiled 4.5 to 5.8 times faster
+at `-O2` (0.063 to 0.014 s, and 0.075 to 0.013 s), which puts the e2e phase's
+48 s of compiling at about 10 s. That figure is an estimate, not a run.
+
+**S1: how often a fixture's C is unchanged.** For each commit below and its
+parent, the spike built that commit's test compiler and compared the SHA-256
+of the C it emitted for every fixture under `test/test_compile/fixtures` that
+compiles:
+
+| Commit | Subject | C unchanged from the parent's |
+| --- | --- | ---: |
+| 60308b415 | Record record reuse L1's landing | 674 of 674 |
+| 0bfa05852 | Reuse a uniquely owned record's cell in its update | 640 of 669 (96%) |
+| f80826996 | Fold the concurrency kernel into concurrency.brp | 668 of 669 |
+| 334d30d43 | Add the kernel's take, put and update | 668 of 669 |
+| de5c52c2a | Make four check diagnostics teach the right fix | 669 of 669 |
+| daba2d42b | Name the trait in the method-name clash error | 669 of 669 |
+| c3866538b | Reset the e2e instruction ceilings | 669 of 669 |
+| c59cefe96 | Record W5 L0's landing | 669 of 669 |
+| 3743b4c29 | Make String literals static objects (runtime) | 197 of 647 (30%) |
+
+Across the eight consecutive commits, 640 of 669 fixtures emit the same C. A
+change to the runtime fragments, which every program embeds, changes most of
+them.
+
+The C does not depend on how the compiler itself was built: 84 fixtures (every
+eighth) emit byte-identical C from the `-O0` and `-O2` test compilers.
+
+## Background
+
+- **The driver.** [`test/driver/driver.brp`](test/driver/driver.brp)
+  `run_native_suites` (line 372) runs 34 suites one after another. Each
+  accepted program goes through
+  [`test/driver/harness.brp`](test/driver/harness.brp) `build_program`
+  (line 379):
+  - one compile;
+  - two links in `link_fixture` (line 156), a normal binary with
+    `-DBLORP_MEMORY_DIAGNOSTICS=0` and a strict one with `=1`, both at `-O0`
+    with `-fsanitize=address,undefined`;
+  - for every run, `run_fixture` (line 296) runs the normal binary, then the
+    strict one.
+
+  The runtime suites under `test/test_common/test_codegen/test_runtime/` link
+  their own C programs with `c_compiler` too, and `console.brp` and
+  `streaming_files.brp` name binary paths themselves.
+- **The test compiler's flags.** `TEST_COMPILER_FLAGS := -O0`
+  ([`Makefile`](Makefile) line 20) has been the setting since 2026-10-08, and
+  no record gives a reason. The same variable sets the flags of `make
+  compiler`, which links `build/blorp`. `make test` relinks the test compiler
+  on every run (`test-compiler`, line 156).
+- **The instruction ceilings.** `INSTRUCTION_CHECK=on` holds each of 701 e2e
+  compiles to a retired-instruction ceiling, measured with the `-O0` test
+  compiler. The ceilings were last reset in c3866538b on 2026-11-30. No CI job
+  turns the check on (every Seed target has `instructions: disabled`), so it
+  runs only on request, on macOS.
+- **Concurrency.** The process library only runs a program and waits for it
+  (`capture` and `output`), and `concurrent:` blocks take pure tasks. Fanning
+  out impure work comes with landing 5's `concurrently`
+  ([`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md); Keith, 2026-11-30, in
+  `NEXT.md`).
+- **Keith's earlier decisions.**
+  - 2026-10-02: he chose Docker for parallel gates and rejected the macOS
+    Developer Tools exemption as the fix for `syspolicyd` hanging when 10 or
+    more new binaries start at once.
+  - 2026-11-16: he removed every cross-session concurrency control: "too
+    complex for the meager payoff".
+
+## Proposed solution
+
+There are four landings and one investigation, each with its own gate and
+its own decision. T1 needs no new mechanism. T2 and T4 each add one, and T3
+trades coverage for time.
+
+What each is expected to save, as estimates from the measurements above:
+
+| Landing | Local run (954 s) | CI test job | CI Seed job |
+| --- | --- | --- | --- |
+| T1 | about −80 s | about −1 min | none, unless D1(c) |
+| T2 | −390 to −445 s on most runs; little on a runtime change | none, the cache is cold | none |
+| T3 (not recommended) | about −190 s on a cold run | about −1 min | about −1 min |
+| T4 | about −180 s outside the checks | −5 to −10 min | −5 to −10 min |
+
+The local lever is the first-run check, through T2 or D4. The CI lever is T4.
+CI's critical path is the slowest test job followed by the slowest Seed job, so
+T4 counts twice there. Today that path is Linux ARM64 Clang (18.8 minutes),
+then a Linux Seed job (25.3). If the suites run 2 to 2.5 times faster at width
+4, the path drops from about 45 minutes to about 25 to 35. T2 does nothing on
+CI.
+
+### T1: build the test compiler at `-O2`
+
+Set `TEST_COMPILER_FLAGS := -O2`, and reset the 701 instruction ceilings at
+`-O2` in the same landing. Follow the rule in
+[`LIBRARY_METHODS_PROPOSAL.md`](LIBRARY_METHODS_PROPOSAL.md)'s "The e2e
+instruction ceiling reset", as c3866538b did: each ceiling is the largest of
+three serial readings plus 15%, rounded up.
+
+- **Saves:** about 70 s of component compiles and about 38 s of e2e compiles.
+- **Costs:** 29 s more for each relink of the test compiler.
+- **Net:** about −80 s per local run, and a similar share of each CI job.
+
+The emitted C does not depend on the flags the compiler itself was built
+with, so the gate checks the same outputs. Only the instruction ceilings
+measure the compiler binary, which is why they move with it.
+
+T1 does not change the Seed jobs. They build their own `-O0` compiler B and
+record its hash, so moving it is a separate question, D1(c).
+
+Rejected: keeping `-O0` and relinking only when `blorp.c` changes. That saves
+the relink, not the compiles, and the compiles are the larger part. It can
+still follow as its own small change.
+
+### T2: link an e2e program only when its C changed (decision D2)
+
+The driver keeps each program's binaries in a cache directory that Make
+names, `blorp/build/e2e-binaries/`. Each binary sits beside the C it was
+linked from. When a program's new C is byte-identical to the cached C, the
+driver runs the cached binary in place. Otherwise it links a new binary into
+the cache.
+
+- **Saves:** on a hit, both the link (0.079 s on average) and the macOS check
+  on the first run (about 0.2 s), because the cached file has run before.
+  - Today's 602 s e2e run spends 114 s on links and 289 to 330 s on checks.
+    The lower figure is 1,443 checks at 0.2 s. The higher is the short gaps
+    between calls, which also hold the runs themselves.
+  - At S1's 96 to 100% hit rate, T2 saves 390 to 445 s and leaves 160 to
+    215 s, 27 to 36% of the run.
+  - A runtime change, like 3743b4c29, still relinks about 70%.
+- **Depends on D4.** If Keith grants the Developer Tools exemption and it
+  removes the check, T2 saves only the links, about 110 s per local run. That
+  does not justify a cache, so D4 is decided first.
+- **Costs:** on a miss, it costs what it does today, plus writing one copy of
+  the C.
+
+The concrete need, which `AGENTS.md` asks for: a change to `check`'s
+diagnostics leaves every program's C identical. Yet today `make test` relinks
+all 1,443 binaries and macOS checks each one again.
+
+How T2 stays sound:
+
+- **Exact comparison.** A hit means the C is equal byte for byte, so there is
+  no hash and nothing to collide.
+- **A toolchain stamp.** The driver writes the C compiler's path, its
+  `--version` output and both modes' complete link flags to `toolchain` in
+  the cache. At start it compares them to the current toolchain, and if they
+  differ it removes the cache tree.
+  - The flags, an inline list in `link_fixture` today (harness.brp:167-182),
+    become one named constant that both the link and the stamp use.
+  - An SDK or system-library update that leaves `--version` unchanged is not
+    detected. That limitation is accepted and documented: the binaries link
+    the system libraries dynamically, and `make clean` empties the cache.
+    Adding `xcrun --show-sdk-version` was rejected, because it is
+    macOS-only.
+- **Safe ordering.** A miss first removes the cached C, then links to
+  `<binary>.next`, renames it over the binary, and writes the C last,
+  through a temporary file and a rename, so no partial C is ever read. A
+  binary without its C is always linked again. An interrupted update
+  therefore never leaves one program's C beside another's binary, even when
+  the next compile reverts to the old C. Without the first step, a revert
+  after an interruption would run the newer binary as the older program's.
+- **Bounded size.** The cache holds one entry per program name, about 160 KB
+  per binary, at most about 230 MB in all. Entries for programs that no longer exist
+  stay until `make clean`; pruning them is a non-goal.
+- **CI.** The cache starts cold on every CI run, so CI pays only the extra
+  write of each C file.
+
+Rejected:
+
+- **Hash-keyed entries.** They add a hash and eviction for nothing, because
+  program names are already unique within a run.
+- **Copying cached binaries into the work directory.** macOS checks every
+  copy again (0.182 s).
+- **Hard links into the work directory.** They are fast, but they cannot
+  cross volumes, and CI's temporary directory and its workspace may be on
+  different ones. Silently falling back to linking would be the implicit
+  behaviour `AGENTS.md` forbids.
+
+### T3: one binary per program (decision D3; not recommended)
+
+Drop the normal (`=0`) build of e2e programs. Keep it only for a named set of
+programs that cover the runtime's six `#if BLORP_MEMORY_DIAGNOSTICS` blocks:
+the allocator's accounting in `memory.brp`, four in `string.brp` and one in
+`list.brp`.
+
+- **Saves:** the normal build of every e2e program, up to half of the 1,443
+  links and as many first-run checks. That is roughly 190 s on a cold macOS
+  run, and on Linux about 57 s plus the runs.
+- **Costs:** the normal binary is what users run. The strict run checks the
+  same stdout and stderr, but with diagnostics compiled in, so a fault that
+  appears only without diagnostics would go unseen by every program outside
+  the named set.
+
+The language puts safety first, so the recommendation is to keep both builds,
+and to reconsider only if cold runs are still too slow after T1, T2 and T4.
+
+### T4: run cases in parallel (decision D5)
+
+On CI's 4-core Linux runners, everything parallelizes. Locally, the compiles,
+links and runs parallelize, but macOS's first-run checks do not.
+
+- **Estimate:** at width 4, perfect scaling would take CI's e2e phase from
+  about 5.8 to about 1.5 minutes. ASan binaries and a shared disk will not
+  scale perfectly, so the plan expects 2 to 3 minutes, and 1.5 to 2 for the
+  components phase, in the test jobs and the Seed jobs alike. Locally, the e2e
+  time outside the checks drops from about 270 s to about 90 to 130 s.
+
+There are two routes:
+
+- **(a) Make-level shards.** The driver takes `--shard <index>/<count>` and
+  runs only its share of suites and component groups. Make starts `<count>`
+  drivers, each with its own work directory and log, and prints the logs in
+  order when they finish. This is available now. It puts orchestration in
+  Make.
+- **(b) `concurrently` in the driver,** after concurrency landing 5. The
+  driver fans out cases itself, so its output and failure attribution stay in
+  one program. The driver also becomes the first real consumer of impure
+  fan-out through the blocking pool.
+
+With either route, the width is a named constant of at most 4 on macOS,
+because `syspolicyd` has hung on bursts of 10 or more new binaries. The spike
+ran width 4 with no hang.
+
+Recommendation: (b), unless Keith wants CI faster before landing 5, in which
+case (a), removed again when (b) lands.
+
+### S2: the seven slow cases
+
+Seven e2e cases take over 3 s each, 67 s in all, and three of them take over
+10 s. The investigation:
+
+- name them, using the wrappers from the measurements with each call's
+  arguments logged;
+- report what each waits on.
+
+Any fix is a separate change.
+
+## Code
+
+### T1
+
+The current code, at [`Makefile`](Makefile) line 20:
+
+```make
+TEST_COMPILER_FLAGS := -O0
+```
+
+After:
+
+```make
+# The test compiler compiles every e2e fixture and component program, so it is
+# built optimized: at -O0 compiling took 4.5 to 5.8 times as long (see
+# TEST_SPEED_PLAN.md). Debug with `make test TEST_COMPILER_FLAGS=-O0`; the
+# instruction ceilings are measured at -O2.
+TEST_COMPILER_FLAGS := -O2
+```
+
+The ceilings change in every e2e suite file that holds them, as c3866538b
+changed them.
+
+### T2
+
+The current code: `build_program`, at
+[`test/driver/harness.brp`](test/driver/harness.brp) line 379, links both
+binaries next to the program's C in the run's temporary work directory, and
+`run_normal` (line 259) and `run_strict` (line 266) run them from there.
+
+```blorp
+private func build_program(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    check_instructions: Bool,
+    program: Program
+) -> Result[String, String]:
+    prefix = work_directory + "/" + program.name
+
+    _ ?= compile_within(
+        compiler,
+        check_instructions,
+        program.library_root,
+        compiler_inputs(program.input),
+        prefix,
+        program.ceiling
+    )
+
+    _ ?= link_fixture(c_compiler, prefix, NormalNative)
+    _ ?= link_fixture(c_compiler, prefix, StrictNative)
+    Ok(prefix)
+```
+
+After: the program's binaries are found through one value, so that the
+harness, `console.brp` (line 93) and `streaming_files.brp` (line 100) all name
+them the same way.
+Make passes `binaries`, the cache directory, as an argument, like the work
+directory's parent, because the driver reads no environment.
+
+```blorp
+-- Where a program's two binaries are. They live in the binary cache, not the
+-- run's work directory, so a binary macOS has already checked runs again
+-- without a new check (TEST_SPEED_PLAN.md, T2).
+record ProgramBinaries {
+    normal: String,
+    strict: String
+}
+
+
+-- Links `mode`'s binary from `source`, the C at `prefix.c`, unless the cache
+-- holds a binary linked from the same bytes. A miss removes the cached C first
+-- and writes it last, so a binary is never beside C it was not linked from,
+-- whenever the run stops.
+private func cached_binary(
+    c_compiler: String,
+    prefix: String,
+    source: String,
+    binary: String,
+    mode: NativeMode
+) -> Result[String, String]:
+    kind ?= kind_of(binary + ".c")
+
+    unchanged: Bool ?= match kind:
+        None: Ok(False)
+        Some(_): read_file(binary + ".c").map(pure func(cached: String) -> Bool: cached == source)
+
+    if unchanged:
+        Ok(binary)
+    else:
+        _ ?= remove_file_if_present(binary + ".c")
+        _ ?= link_fixture_to(c_compiler, prefix + ".c", binary + ".next", mode)
+        _ ?= rename_file(binary + ".next", binary)
+        _ ?= write_file(binary + ".c.next", source)
+        _ ?= rename_file(binary + ".c.next", binary + ".c")
+        Ok(binary)
+```
+
+`link_fixture_to` is today's `link_fixture`, with its output path as a
+parameter. `build_program` returns `ProgramBinaries` in place of the prefix,
+and `run_normal` and `run_strict` take the binary they run. At start, the
+driver checks the toolchain stamp, before any suite runs:
+
+```blorp
+-- The toolchain that linked the cached binaries. A different C compiler,
+-- version or flag set empties the cache, so no binary outlives the toolchain
+-- that made it.
+private func prepare_binary_cache(c_compiler: String, binaries: String) -> Result[Void, String]:
+    version: String ?= c_compiler_version(c_compiler)
+    stamp = [c_compiler, version].concat(LINK_FLAGS).join("\n")
+    stamp_path = binaries + "/toolchain"
+    kind ?= kind_of(stamp_path)
+
+    current: Bool ?= match kind:
+        None: Ok(False)
+        Some(_): read_file(stamp_path).map(pure func(text: String) -> Bool: text == stamp)
+
+    if current:
+        Ok(void)
+    else:
+        _ ?= remove_tree_if_present(binaries)
+        _ ?= make_directories(binaries)
+        write_file(stamp_path, stamp)
+```
+
+These are sketches. The implementer reads the current files and process APIs
+(`files/rename.brp`, `files/remove_tree.brp`, `process.brp`) and follows the
+names in `file_access.brp`.
+
+### T4
+
+T4's code depends on D5, so it has none here. Under (b), `run_native_suites`
+becomes a `concurrently` over the suites' cases, with each case's work
+directory derived from its name, as it is today.
+
+## Decisions for Keith
+
+D4 comes first, because it decides what T2 is worth. Keith declined it on
+2026-11-30 and kept T2.
+
+- **D1. T1, the test compiler at `-O2`.**
+  - (a) `TEST_COMPILER_FLAGS := -O2` for both the test compiler and `make
+    compiler`.
+  - (b) A new `COMPILER_FLAGS` keeps `make compiler` at `-O0` and moves only
+    the test compiler.
+
+  Recommendation: (a). `-O2` is what you run the LSP with, and it costs 29 s
+  per build. **Keith, 2026-12-01: (a).**
+
+  (c) Whether to also build the Seed workflow's `compiler-b-diagnostic` at
+  `-O2`. It compiles both phases in the Seed jobs, which are on CI's critical
+  path, and would save about as much there as T1 saves in a test job. But it
+  is a qualification artifact whose hash is recorded.
+  Recommendation: a landing of its own after T1 (T1b), decided on T1's CI
+  numbers.
+- **D2. Approve T2's binary cache,** a cache under `AGENTS.md`'s rule.
+  - Scope: e2e programs linked through `build_program`, and the two suites
+    that name binaries.
+  - Not covered: the runtime suites' own C programs.
+  - Recommendation: yes if D4 is declined. S1 found 96 to 100% of programs
+    unchanged on every commit except one that changed the runtime. No if D4
+    is granted and removes the check, since T2 would then save only about
+    110 s.
+  - **Keith, 2026-11-30: "No, keep T2"**, his answer to D4, which keeps T2
+    and its cache.
+- **D3. T3, one binary per program.** Recommendation: no, as above.
+  **Keith, 2026-12-01: no; both builds stay.**
+- **D4. The Developer Tools exemption on your Mac.** System Settings →
+  Privacy & Security → Developer Tools, for the app that runs your gates.
+  - It is outside the repository, and only you can grant it.
+  - If the cause is the assessment it matches, it removes 289 to 330 s from
+    every local run, with no code. That includes the agents' runs, if they run
+    under the app that holds the exemption. It does nothing on CI.
+  - It also exempts every binary that app starts from the check.
+  - You rejected it on 2026-10-02 as the fix for hangs. This is a different
+    reason with a measured payoff, so it is worth reconsidering.
+  - To confirm the cause, grant it, rerun `first_exec.py`, and look for a
+    first run near 0.01 s.
+  - **Keith, 2026-11-30: declined** ("No, keep T2").
+- **D5. T4's route.** Recommendation: (b), with (a) only if CI time matters
+  before landing 5. **Keith, 2026-12-01: (b), `concurrently` after
+  landing 5.**
+
+## Scope and non-goals
+
+- **May touch:** `blorp/Makefile`, `blorp/test/driver/`, the e2e suites under
+  `blorp/test/test_compile/` (their binary paths and instruction ceilings),
+  and `blorp/README.md` and `blorp/AGENTS.md` where they describe the gate.
+- **Must not touch:**
+  - the compiler, the runtime or the emitted C;
+  - test coverage, which no case gives up, except under D3;
+  - the Seed workflow's qualification steps, beyond what T1's flag change
+    means for them.
+- **Non-goals:**
+  - pruning the cache;
+  - caching component programs, whose C changes with nearly every compiler
+    change;
+  - Docker gates.
+
+## Risks and unknowns
+
+- **T1 and the instruction ceilings.** A reset of 701 ceilings is
+  mechanical, but large to review. Before committing, run the check three
+  times serially, as c3866538b did.
+- **T1 and stack use.** `-O2` changes the compiler's stack frames. No fixture
+  is known to depend on `-O0` stack use, for example one that recurses deeply
+  at compile time, but none was checked. The gate is the check.
+- **T1 and `make compiler`.** Under D1(a), `build/blorp` also links at `-O2`.
+  `scripts/self-compile-cost` sets its own flags (line 102), so its
+  measurements do not change.
+- **T2's hit rate.** S1 sampled single-file fixtures only. Suite programs
+  and the trait and kernel inputs should behave the same way, but they were not
+  measured.
+- **T2 and in-place runs.** Running a binary from `build/e2e-binaries/`
+  instead of the temporary directory changes its `argv[0]`. A search found no
+  fixture that reads its program name, and no expectation that names a binary
+  path outside the harness, `console.brp` and `streaming_files.brp`.
+- **T4 and `syspolicyd`.** Width 4 ran clean in the spike, and widths of 10
+  or more have hung it. The width is a named constant, not a guess.
+- **T2 and T4 together.** Program names are unique within a run, so no two
+  tasks write one cache entry. Two `make test` runs in one worktree at once
+  were already unsupported, because a relink kills the running binary.
+- **Load.** Every time here was taken at a load average of 4 to 5, so
+  acceptance uses counts where it can.
+
+## Testing
+
+- **T1.**
+  - `make -C blorp test` passes.
+  - `make -C blorp test INSTRUCTION_CHECK=on` passes with the new ceilings.
+  - S1's identity check, extended to every fixture: the C is byte-identical
+    between the `-O0` and `-O2` compilers.
+- **T2.** A driver test, under `test/test_driver/`, checks the cache's
+  behaviour:
+  - two runs of one program with the same C link once;
+  - a changed C links again;
+  - a changed toolchain stamp empties the cache;
+  - a binary left without its C links again;
+  - an update interrupted after the rename (simulated by removing the C), then
+    a compile back to the old C, links again rather than running the newer
+    binary.
+
+  To catch a broken cache, make the comparison always say "unchanged" and
+  confirm the test that changes the C fails.
+- **T4.** The driver's own tests show:
+  - for widths 1 to 4, the shards, or tasks, partition the selection: each
+    suite and component group runs exactly once;
+  - a failing case is still named in the output, with its reason, and fails
+    the run;
+  - two shards, or tasks, never share a work directory.
+
+The loop: `make -C blorp test-target-components
+TARGET_COMPONENT_SOURCES=blorp/test/test_driver/<suite>.brp`, then `make -C
+blorp test-e2e`, then `make -C blorp test`.
+
+## Acceptance criteria
+
+- [ ] **T1:**
+  - the components phase's compiles total at most 25 s in the wrapper
+    measurement (85.5 s today);
+  - `make test` and `INSTRUCTION_CHECK=on` both pass.
+- [ ] **T2:**
+  - a second `make -C blorp test-e2e` with no source change runs clang 0 times
+    for e2e programs, counted by the clang wrapper;
+  - that run's e2e phase takes at most 45% of the first run's wall time
+    (S1 predicts 27 to 36%); the count above is the exact check, and the
+    time is a check on load.
+- [ ] **T4:**
+  - the slowest test job's test step, Linux ARM64 Clang, takes at most 11
+    minutes (18.3 today);
+  - the slowest Seed job's suites step, aarch64 Linux, takes at most 11
+    minutes (17.8 today);
+  - CI's critical path, from the first test job's start to the Seed publish,
+    takes at most 35 minutes (about 45 today);
+  - every case still runs and is reported once.
+- [ ] **S2:** the seven cases are named, each with what it waits on.
+
+## Release strategy
+
+Each landing is one squashed commit after its gate:
+
+- **T1** comes first and stands alone.
+- **T2** follows once D2 is approved.
+- **T4** follows D5. Under (b) it waits for concurrency landing 5.
+
+To back one out, revert its commit:
+
+- T1's revert brings back the `-O0` ceilings;
+- T2's revert leaves `build/e2e-binaries/`, which `make clean` removes.
+
+## Handback
+
+For each landing, return:
+
+- the commit;
+- the wrapper measurement before and after, with the counts;
+- the gate results.
+
+Stop and ask the coordinator if any of these happens:
+
+- a fixture's C differs between the `-O0` and `-O2` compilers (that would be a
+  compiler bug);
+- a test depends on a binary's location;
+- the cache needs more than an exact comparison and a stamp to stay sound.
