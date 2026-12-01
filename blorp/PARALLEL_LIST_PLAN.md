@@ -1,8 +1,8 @@
 # `parallel` over a `ParallelList`: concurrency landing 3b
 
-Status: landing 3b is done. Keith chose the API on 2026-11-30; step 0 and
-steps 1 to 3 landed as the results sections below record. Open: the parallel
-compaction for `filter`, its own landing (see "Step 1 results").
+Status: landing 3b is done. Keith chose the API on 2026-11-30; step 0,
+steps 1 to 3 and the parallel compaction for `filter` landed as the results
+sections below record.
 
 The name `parallel` is final: Keith chose it on 2026-11-30, over
 `in_parallel`. Its cost, stated in section 1, is that no program can use
@@ -110,24 +110,34 @@ kept elements in input order. The callback borrows each element; a kept element
 is acquired for the result, as `list.concat`'s per-type element copy does
 (`emit.brp:385`, `4283`).
 
-**C strategy: flags, then a serial compaction.** The run function:
+**C strategy: flags and block counts, a serial prefix, then a parallel
+copy.** Step 1 compacted serially; the compaction landing made the copy
+parallel ("Compaction results"). The run function:
 1. returns the empty root for an empty input;
-2. allocates a byte buffer of `count` flags and runs `blorp_join_range` with a
-   piece that stores 1 for a kept element and 0 otherwise, since Bool's `True`
-   is tag 0. Flags are bytes, not bits: neighbouring bits at a piece boundary
-   would be written by two threads, a race;
-3. counts the flags. None kept: free the buffer and return the empty root. All
-   kept: free the buffer and return the input with one retain, with no copies.
-   Otherwise allocate the result at the kept count, copy and acquire the kept
-   elements in order, and free the buffer.
+2. splits the input into blocks of ceil(count / 1,024) elements, so at most
+   1,024, and allocates one buffer: an offset per block, then a flag byte per
+   element;
+3. runs `blorp_join_range` over the blocks with a piece that stores, for each
+   element of its blocks, 1 for a kept element and 0 otherwise, and each
+   block's kept count. Flags are bytes, not bits: neighbouring bits at a piece
+   boundary would be written by two threads, a race. Pieces cover whole
+   blocks, so no two threads write one count;
+4. turns the counts into each block's first slot in the result, serially, and
+   sums them. None kept: free the buffer and return the empty root. All kept:
+   free the buffer and return the input with one retain, with no copies.
+   Otherwise allocate the result at the kept count, run `blorp_join_range`
+   over the blocks again, each piece copying and acquiring its blocks' kept
+   elements to their slots, and free the buffer.
 
 Allocations, at every thread count: 0 for empty input; 1 for all-kept (the
 buffer); 1 for none kept (the buffer); 2 otherwise. Output order is input
-order because flags are written by index and read in index order.
+order: within a block by index, and across blocks by the prefix's slots.
 
 **Rejected.** *A List per piece, then a concatenation:* pieces depend on which
 threads fall idle, so the allocation count would vary with threads, which
-landing 3 promised never to do. *A parallel compaction in v1:* see 10.
+landing 3 promised never to do. *A parallel compaction in v1:* see 10. *A
+fixed block size:* an input under one block runs on one thread, however
+costly its callback ("Compaction results").
 
 **Rotation.** The seed rejects an unknown label ("unknown builtin operation")
 and predates `1fe75bbd0`. The compiler learns the label first, a seed built
@@ -595,3 +605,130 @@ evidence are in the main checkout's ignored `build/parallel-list/`
   `parallel_map` in `parallel.brp`, whose callback is a pure parameter, so no
   user program reaches it. Landing 5 repurposes it for `concurrently` or
   deletes it, as section 6 planned.
+
+## Compaction results
+
+The parallel compaction for `filter` is one commit: emit's filter job, two e2e
+fixtures with their cases, and this record. Brief and evidence are in the main
+checkout's ignored `build/parallel-list/` (`COMPACTION_BRIEF.md`,
+`compaction-evidence/`).
+
+- **The design** is section 10's: pass 1 writes the flags and each block's
+  kept count, a serial prefix gives each block its first slot in the result
+  and the total, and pass 2 copies each block's kept elements to its slots,
+  acquiring each, on the pool. Section 5 records the C. The offsets share the
+  flags' allocation, so the allocations are step 1's at every thread count:
+  the twelve filter fixtures' strict counts equal step 1's compiler's, 0, 2,
+  2 and 3 with the input for the four small ones, and 85 and 106,180 for the
+  two new ones.
+- **Blocks of ceil(count / 1,024), not a fixed size.** The brief fixed the
+  block size. Measured, any fixed size gives up step 1's scaling on small
+  CPU-bound inputs: an input under one block runs on one thread, however
+  costly its callback, which section 10's 3.0x target covers. The implementer
+  stopped with the measurements, and the coordinator chose C on 2026-12-01: at
+  most 1,024 blocks, which bounds the serial prefix and the bookkeeping at
+  1,024 offsets, and a block per element for an input of up to 1,024, which
+  splits as finely as a map. C keeps every invariant the brief set: the
+  partition depends on the count alone, pieces cover whole blocks, there is
+  one bookkeeping allocation and the allocation counts do not change. From
+  the final run (below), 4-thread seconds; A and B have the local copy but
+  not the length-bounded loops:
+
+| Option | CPU-bound 100,000 | Cheap Int | Cheap String | CPU-bound 2,000 |
+| --- | ---: | ---: | ---: | ---: |
+| Step 1 | 0.1395 (3.73x) | 0.0267 | 0.0207 | 0.0744 (3.49x) |
+| A: blocks of 4,096 | 0.1461 (3.59x) | 0.0134 | 0.0204 | 0.2624 (1.01x) |
+| B: blocks of 256 | 0.1454 (3.56x) | 0.0139 | 0.0199 | 0.0891 (2.94x) |
+| C: at most 1,024 blocks | 0.1431 (3.65x) | 0.0135 | 0.0206 | 0.0793 (3.33x) |
+
+- **Two code-generation findings,** each at one thread, Apple clang 21,
+  `-O2`, on the cheap Int workload.
+  - With two `blorp_join_range` calls, clang no longer inlines it into the
+    run function, so each piece runs through a pointer, and a flag's byte
+    store may change the job, whose address escaped: every field was
+    reloaded per element, +29% instructions against step 1. Each piece now
+    reads a local copy of the job.
+  - With a block size known only at run time, a loop from a block's first
+    index to its last kept clang from unrolling the copy, +18% instructions
+    (407.1 M against 345.5 M). Clang's remarks show "unrolled loop by a
+    factor of 8 with run-time trip count" for a loop over offsets below the
+    block's length, and nothing for the index-bounded loop; the likely cause
+    is that LLVM's unrolling preferences for Apple's AArch64 cores allow
+    almost no instructions to compute a trip count, and `last - first` needs
+    more than the length does. Ruled out, each within 0.4% of 407 M: the
+    size hoisted into a `const` local, the bound written `size < count -
+    first`, unsigned bounds, a bound carried from block to block, and the
+    size rounded to a multiple of 64. Vectorization is not the cause either:
+    with it off, the index-bounded form still retired 86 M more than blocks of
+    1,024. The piece functions compile to the same loops in both forms; the
+    gap is in the one-thread path inlined into the run function.
+
+**Timing** (`compaction-evidence/timing/final/`): Apple M4, macOS 26.7.1,
+Apple clang 21.0.0, `-O2`, step 1's harness, seven interleaved runs after a
+warm-up, load average 8.8 to 6.7 from other sessions. Every configuration
+printed the same output as `List.filter`. The fourth workload is workload
+1's predicate over 2,000 Ints, twenty-five times, the evidence for C.
+
+| Workload | `List.filter` | 1 thread | 4 threads | Speed-up | Serial work at 4 threads | 1-thread instructions against step 1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU-bound Int, 100,000 | 0.5177 s | 0.5222 s | 0.1431 s | 3.65x | 0.007 ms, 0.0% | -0.03% |
+| Cheap Int, 1,000,000 x 21 | 0.0515 s | 0.0189 s | 0.0135 s | 1.40x | 0.032 ms, 0.2% | -4.90% |
+| Cheap String, 200,000 x 11 | 0.0287 s | 0.0211 s | 0.0206 s | 1.02x | 0.026 ms, 0.1% | -3.51% |
+| CPU-bound Int, 2,000 x 25 | 0.2663 s | 0.2641 s | 0.0793 s | 3.33x | 0.028 ms, 0.0% | +0.15% |
+
+The serial work is the run function's time outside its two pool passes (the
+bookkeeping's and the result's allocations, the prefix and the releases),
+timed in an instrumented copy of the emitted C (`timing/instrument.py`); in
+step 1 it was 48.9% and 8.2% of the cheap workloads' 4-thread time in the same
+run. The filter alone, 21 calls at 4 threads, fell from 20.4 ms to 6.4 ms on
+cheap Int, and from 3.7 ms to 3.2 ms on cheap String; the rest of those
+workloads builds their inputs on one thread. At one thread the filter retires
+0.13%, 55.5%, 23.7% and 0.03% fewer instructions than `List.filter`. A
+focused rerun at 4 threads, load average 5: CPU-bound 100,000, step 1 0.1424
+s and C 0.1423 s; 2,000, 0.0755 s and 0.0759 s.
+
+**Bites** (`compaction-evidence/bites/`), each in its own build:
+
+| Change | Result |
+| --- | --- |
+| Pass 1's pieces over elements, adding to their block's count | TSan 16 to 28 races a run (`filter_blocks`); once, wrong output and 4 leaked |
+| An inclusive prefix | wrong output (`512 False`); String fixtures crash; ASan heap-buffer-overflow |
+| A kept element not acquired in pass 2 | `filter_strings` output corrupt; ASan heap-use-after-free |
+| The bookkeeping not freed when some are kept | strict build: 1, 4 and 8 leaked |
+
+**Sanitizers,** the twelve filter fixtures' C (`compaction-evidence/sanitizers/`),
+with step 1's scripts:
+- **ASan and UBSan,** `-Werror`, at memory diagnostics 0 and 1, 1 and 4
+  threads: no report, and every diagnostics run balances under the strict
+  leak check. Apple clang 21 on macOS; clang 18.1.3 and GCC 13.3 on arm64;
+  GCC 13.3 on amd64.
+- **ThreadSanitizer** at 4 threads, `-O1` and `-O2`, three runs each, finds
+  nothing with Apple clang, clang 18 or GCC 13 (`-Wno-tsan`, as step 1).
+
+**Identity.** Base compiler `62af5b928` against this one, every e2e fixture
+with the candidate's library: 809 of 821 compile to the same status, stderr
+and C. The 12 others are the filter fixtures, every one that calls `filter` on
+a ParallelList.
+
+**Cost,** `self-compile-cost 62af5b928 7849fc1bc --rounds 5 --stage2`, load
+average 3.1 to 6.5 (`compaction-evidence/cost.log`):
+
+| Measure | Base | Compaction | Change | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed-input allocations | 13,450,938 | 13,450,938 | +0 | +0 |
+| Fixed-input peak heap, bytes | 203,793,156 | 203,793,156 | +0 | |
+| Fixed-input instructions, `--rounds 5` | 14,643,541,936 | 14,645,096,752 | +0.0106% | +0.15% |
+| Stage-2 instructions, `--rounds 5` | 14,736,180,507 | 14,732,529,300 | -0.0248% | reported |
+
+The fixed-input C is identical (`7586ae5550ed8ee4`), as is the stage-2
+compiler's; stage-2 allocations and peak heap are +0. Own source: +0.0197%
+allocations, +0.0112% peak heap, +0.1627% instructions.
+
+**Lines** (`compaction-evidence/lines.txt`), net from `62af5b928`: production
++50 (ceiling +80), all in emit; tests +123 (ceiling +200), the two fixtures
++95 and their cases +28.
+
+**Gate:** on `7849fc1bc`, `make -C blorp compiler && make -C blorp test
+INSTRUCTION_CHECK=on` exits 0 with 4,148 passed and none failed (`gate.log`).
+This record's cost, lines and gate paragraphs were added after it; nothing
+else changed.

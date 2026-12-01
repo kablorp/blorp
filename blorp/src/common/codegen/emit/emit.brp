@@ -2405,18 +2405,28 @@ private pure func append_map_job(
     )
 
 
--- A parallel filter's job, with flags then a serial compaction. Its pieces
--- store, for each index of their range, 1 when the callback returns `keep`
--- and 0 otherwise, in a byte per element: a bit per element would put two
--- pieces' flags in one byte, which two threads would write. blorp_join_range
--- makes every flag visible here, as a map's slots. The run function returns
--- the empty root for an empty input, with no allocation, frees the flags
--- before it returns, and keeps every flagged element in index order, so the
--- result is in input order: the empty root when none is flagged, the input
--- itself, with one count more, when all are, and otherwise a List allocated
--- once at the kept count, each kept element acquired as concat copies one.
--- The kept count is below the input's, so the result's size cannot overflow
--- where the input's did not.
+-- A parallel filter's job: two passes on the pool over the input's blocks,
+-- with a serial prefix between them. The pieces of both passes cover whole
+-- blocks, so no two threads write one location. Pass 1 stores, for each
+-- element, 1 when the callback returns `keep` and 0 otherwise, in a byte per
+-- element (a bit per element would put two pieces' flags in one byte), and
+-- each block's kept count in `offsets`. The prefix turns each count into the
+-- block's first slot in the result, and sums them. Pass 2 copies each block's
+-- flagged elements to its slots, by index, acquiring each as concat copies
+-- one, so the result is in input order. The result's length is written once,
+-- after pass 2, as a map's is.
+--
+-- The blocks partition the input by its count alone, and the offsets and
+-- flags share one allocation, freed before the run function returns, so the
+-- allocations never depend on the thread count: none for an empty input,
+-- which returns the empty root; that one when no element is kept, which
+-- returns the empty root, or all are, which returns the input with one count
+-- more; and otherwise also the result, allocated once at the kept count,
+-- between the passes. Each blorp_join_range makes its pieces' writes visible
+-- here, and what this thread wrote before it to its pieces. The offsets come
+-- first, since the allocation is aligned for them and the flags need no
+-- alignment. The kept count is below the input's, so the result's size
+-- cannot overflow where the input's did not.
 private pure func append_filter_job(
     output: String,
     callback: MapCallback,
@@ -2425,6 +2435,14 @@ private pure func append_filter_job(
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord]
 ) -> Result[String, Diagnostic]:
+    -- The most blocks an input has: each block holds ceil(count / max_blocks)
+    -- elements, which bounds the serial prefix and the bookkeeping at this
+    -- many offsets, whatever the count. An input of at most this many
+    -- elements has a block per element, so its pieces split as finely as a
+    -- map's: a fixed block size would run any input under one block on one
+    -- thread, however costly its callback.
+    max_blocks = 1024
+
     job = "".append_pool_job_name(FILTER_JOB, callback)
     piece ?= callback.piece_call(functions, unions)
     kept_value ?= "".append_union_value(keep, [], unions, compiler_span())
@@ -2434,33 +2452,65 @@ private pure func append_filter_job(
     copied ?= { element = piece.element, key = key }.element_fragments(unions, records)
     empty = key.list_empty_root()
     allocation = results.list_root_allocation("result", "kept")
-    store = list_slot_store("result", "result->length", "element")
+
+    -- Each pass's piece, after its name: a loop over its range of blocks, and
+    -- over each block's elements by their offset below its length. A piece
+    -- reads the job through a local copy, since a flag is a byte and a store
+    -- of a byte may change any object whose address escaped, as the job's
+    -- did: through the job, every field would be reloaded after each flag.
+    -- The loop is bounded by a length rather than a last index so that clang
+    -- can count its trips cheaply, which it requires before it unrolls the
+    -- copy: bounded by a last index, the plan's cheap Int workload retired
+    -- 18% more instructions at one thread.
+    over_blocks = "(void *job,int64_t low,int64_t high){const struct ${job} local=*(const struct ${job} *)job;"
+        .concat(
+            "const struct ${job} *const slots=&local;const int64_t count=slots->values->length;"
+        )
+        .concat(
+            "for(int64_t block=low;block<high;block++){const int64_t first=block*slots->block_size;"
+        )
+        .concat("const int64_t length=count-first<slots->block_size?count-first:slots->block_size;")
+
+    over_elements = "for(int64_t offset=0;offset<length;offset++){const int64_t index=first+offset;"
 
     Ok(
-        "${output}struct ${job}{${values} values;unsigned char *flags;${piece.member}};"
+        "${output}struct ${job}{${values} values;int64_t block_size;int64_t *offsets;unsigned char *flags;${results} result;${piece.member}};"
+            .concat("static void ${job}_keep${over_blocks}int64_t kept=0;${over_elements}")
             .concat(
-                "static void ${job}_piece(void *job,int64_t low,int64_t high){struct ${job} *const slots=job;"
+                "const unsigned char flag=${piece.call}==${kept_value};slots->flags[index]=flag;kept+=flag;}"
+            )
+            .concat("slots->offsets[block]=kept;}}")
+            .concat(
+                "static void ${job}_copy${over_blocks}int64_t slot=slots->offsets[block];${over_elements}"
             )
             .concat(
-                "for(int64_t index=low;index<high;index++)slots->flags[index]=${piece.call}==${kept_value};}"
+                "if(slots->flags[index]){${copied.type_name} element=slots->values->values[index];${copied.acquire}"
             )
+            .concat("slots->result->values[slot++]=element;}}}}")
             .concat(
                 "static ${results} ${job}_run(${values} values${piece.parameter}){const int64_t count=values->length;"
             )
-            .concat("if(count==0)return ${empty};")
             .concat(
-                "unsigned char *const flags=blorp_memory_allocate((size_t)count);if(!flags)abort();"
+                "if(count==0)return ${empty};const int64_t block_size=(count-1)/${max_blocks}+1;"
             )
-            .concat("struct ${job} job={.values=values,.flags=flags${piece.initializer}};")
-            .concat("blorp_join_range(${job}_piece,&job,count);")
-            .concat("int64_t kept=0;for(int64_t index=0;index<count;index++)kept+=flags[index];")
-            .concat("if(kept==0){blorp_memory_release(flags);return ${empty};}")
+            .concat("const int64_t blocks=(count-1)/block_size+1;")
+            .concat("if((uintmax_t)blocks>(SIZE_MAX-(size_t)count)/sizeof(int64_t))abort();")
             .concat(
-                "if(kept==count){blorp_memory_release(flags);blorp_list_dup_${key.list_suffix()}((${results})values);return (${results})values;}"
+                "int64_t *const offsets=blorp_memory_allocate((size_t)blocks*sizeof(int64_t)+(size_t)count);if(!offsets)abort();"
             )
-            .concat("${allocation}for(int64_t index=0;index<count;index++)if(flags[index]){")
-            .concat("${copied.type_name} element=values->values[index];${copied.acquire}${store}}")
-            .concat("blorp_memory_release(flags);return result;}")
+            .concat(
+                "struct ${job} job={.values=values,.block_size=block_size,.offsets=offsets,.flags=(unsigned char *)(offsets+blocks)${piece.initializer}};"
+            )
+            .concat("blorp_join_range(${job}_keep,&job,blocks);int64_t kept=0;")
+            .concat(
+                "for(int64_t block=0;block<blocks;block++){const int64_t block_kept=offsets[block];offsets[block]=kept;kept+=block_kept;}"
+            )
+            .concat("if(kept==0){blorp_memory_release(offsets);return ${empty};}")
+            .concat(
+                "if(kept==count){blorp_memory_release(offsets);blorp_list_dup_${key.list_suffix()}((${results})values);return (${results})values;}"
+            )
+            .concat("${allocation}job.result=result;blorp_join_range(${job}_copy,&job,blocks);")
+            .concat("result->length=kept;blorp_memory_release(offsets);return result;}")
     )
 
 
