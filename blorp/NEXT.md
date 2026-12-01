@@ -65,19 +65,30 @@ done.
     - landing 4f: the kernel module, `concurrency_kernel.brp`, which only the
       concurrency module may import, and its locked cell `Guarded[T]`, a
       counted record instance whose layout holds the kernel lock, made by
-      `kernel.guard`; nothing calls the kernel yet.
-  - **Next:** landing 4g, `kernel.take`, `kernel.put` and `update`, with no
-    seed rotation. Landing 5 generates every job from the table.
-    - 4g decides whether `put`'s and `guard`'s wrappers own their value
-      ("Landing 4f results").
-    - Then landing 3b: `values.parallel(pure func(items): items.map(f))`
+      `kernel.guard`;
+    - landing 4g: `kernel.take`, `kernel.put` and `update`, each a call that
+      names its cell, with guard's and put's values moved in; nothing calls
+      the kernel yet.
+  - **Next:** landing 3b, then landing 5, which generates every job from the
+    table and must keep every kernel step from parking ("Landing 4g
+    results").
+    - Landing 3b: `values.parallel(pure func(items): items.map(f))`
       over an opaque `ParallelList` replaces `.parallel_map` (Keith,
       2026-11-30). `PARALLEL_LIST_PLAN.md` designs it, in four steps.
     - Before landing 6's channels: in-place reuse of a uniquely owned
       record, a compiler change of its own that must exclude kernel cells
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), approved 2026-11-30;
       P0 landed, L1's spike S0 next),
-      and a decision on the buffered round trip's remaining gap.
+      and a decision on the buffered round trip's remaining gap. In the same
+      area, own: a field read out of a by-value record that dies at once is
+      dupped and the record dropped, 2 count operations per `update`
+      ("Landing 4g results").
+    - Landing 5: `update` changes its value in place only through a named
+      function step. A capturing closure step is called through its
+      operations and only lent the value, so it copies: 1,000 such updates
+      made 2,001 allocations ("Landing 4g results").
+    - Landing 6 reopens a scoped form for a taken cell, since its channel
+      operations take and put around an impure claim.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
       fan-out (Keith, 2026-11-30), and the impure-callback help becomes
       "use concurrently for impure work".

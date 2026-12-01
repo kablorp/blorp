@@ -101,7 +101,7 @@ import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
         FloatFormat(Float64Format),
-        KernelOperation(CellGuard),
+        KernelOperation(CellGuard, CellPut, CellTake),
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         DiagnosticNote(UnionPayloadDeclaration, NoteLines),
@@ -327,12 +327,25 @@ union CallTarget:
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
     JoinTasks(TaskJoin)
     MapElements(MapCallback)
+    -- A kernel operation on the cell that is this record instance, whose
+    -- LockedValue layout is the one source of its value's type.
+    CellCall(KernelOperation, RecordInstanceId)
 
 
 record ConcreteCall {
     target: CallTarget,
     span: Span
 }
+
+
+-- Which operands of a kernel operation receive their obligation: guard's
+-- value and put's, each moved into the cell's slot. Own passes them as an
+-- owned user parameter is passed, and verify requires them so.
+pure func cell_owned_operands(operation: KernelOperation) -> List[Bool]:
+    match operation:
+        CellGuard: [True]
+        CellTake: [False]
+        CellPut: [False, True]
 
 
 private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
@@ -5476,11 +5489,9 @@ private pure func translate_invocation(
                     })
         None:
             match call.target:
-                -- A cell is made as a record is, so it owns its value: own
-                -- moves the value's owner in, or acquires one, and verify
-                -- discharges it as a stored payload.
-                model.RuntimeFunction(builtins.KernelCall(CellGuard, _)):
-                    translate_cell(context, call, value_type, first, value.span)
+                -- A kernel operation becomes a call that names its cell.
+                model.RuntimeFunction(builtins.KernelCall(operation, _)):
+                    translate_cell(context, call, operation, value_type, first, value.span)
                 _:
                     match translate_call(context, call, value_type):
                         Err(error):
@@ -5497,31 +5508,37 @@ private pure func translate_invocation(
                                     })
 
 
--- kernel.guard's call, as the construction of its cell: field 0 holds the
--- operand. `first` is the operand when a chain loop has translated it.
+-- A kernel operation's call, as a CellCall naming the cell's record instance:
+-- guard's result, or take's and put's first operand. `first` is operand 0
+-- when a chain loop has translated it.
 private pure func translate_cell(
     context: TranslationContext,
     call: model.CheckedCall,
+    operation: KernelOperation,
     value_type: TypeRef,
     first: Option[ConcreteExpr],
     span: Span
 ) -> Result[ConcreteExpr, Diagnostic]:
     values ?= translate_call_arguments(context, call, first)
 
-    match (value_type, values):
-        (RecordType(owner), [stored]):
+    -- guard returns its cell; take and put take it first.
+    cell: Option[TypeRef] = match operation:
+        CellGuard:
+            Some(value_type)
+        CellTake | CellPut:
+            values
+                .get(0)
+                .map(pure func(operand): operand.value_type)
+
+    match cell:
+        Some(RecordType(owner)):
             Ok({
-                form = ConstructRecord(owner, [
-                    {
-                        field = FieldInstanceId.Underlying({ owner = owner, position = 0 }),
-                        value = stored
-                    }
-                ]),
+                form = InvokeFunction({ target = CellCall(operation, owner), span = span }, values),
                 value_type = value_type,
                 span = span
             })
         _:
-            Err(internal_error(span, "a cell's construction needs its cell type and one value"))
+            Err(internal_error(span, "a kernel operation needs its cell's record instance"))
 
 
 private pure func translate_tuple_element(
@@ -6933,7 +6950,7 @@ private pure func expression_steps(
                 MapElements(DirectCallback(id)):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | RuntimeFunction(_):
+                MapElements(ClosureCallback(_)) | RuntimeFunction(_) | CellCall(_, _):
                     []
 
             found

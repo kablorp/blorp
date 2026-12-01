@@ -72,6 +72,7 @@ import:
         Diagnostic,
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
+        KernelOperation(CellGuard, CellPut, CellTake),
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span,
@@ -177,7 +178,7 @@ import:
         system_symbol
     ../runtime/thread: THREAD_RUNTIME, THREAD_PAUSE_RUNTIME
     ../specialize/specialize as specialized:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements),
+        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, CellCall),
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
@@ -289,6 +290,13 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
     match target:
         JoinTasks(_):
             None
+        CellCall(operation, cell):
+            helper = match operation:
+                CellGuard: "make"
+                CellTake: "take"
+                CellPut: "put"
+
+            Some("blorp_record_${helper}_${cell.record_number()}")
         MapElements(callback):
             Some(
                 ""
@@ -1229,30 +1237,50 @@ private pure func append_record_ownership(
                 Err(error):
                     Err(error)
                 Ok(released):
-                    match value:
-                        -- C has no Void parameter, and no Void slot is stored.
+                    -- A Void value is passed as its unit byte, and no slot stores it.
+                    slot: CellSlot = match value:
                         VoidType:
-                            Ok("${released}${cell_make(index, "void", "")}")
+                            { store = "(void)value;", load = "0" }
                         _:
-                            ""
-                                .append_type_name(value, unions, compiler_span())
-                                .map(
-                                    pure func(held) -> String: released.concat(
-                                        cell_make(
-                                            index,
-                                            "${held} value",
-                                            "cell->blorp_rf_${index}_0=value;"
-                                        )
-                                    )
-                                )
+                            {
+                                store = "cell->blorp_rf_${index}_0=value;",
+                                load = "cell->blorp_rf_${index}_0"
+                            }
+
+                    ""
+                        .append_type_name(value, unions, compiler_span())
+                        .map(
+                            pure func(held) -> String: released.concat(
+                                index.cell_helpers(held, slot)
+                            )
+                        )
 
 
--- A kernel cell's make, which takes its value's ownership: it starts the lock
--- unlocked and stores the value. `parameters` is the C parameter list.
-private pure func cell_make(index: Int, parameters: String, store: String) -> String:
-    "blorp_r_${index} blorp_record_make_${index}(${parameters}){blorp_r_${index} cell=blorp_memory_allocate(sizeof *cell);if(!cell)abort();".concat(
-        "atomic_init(&cell->references,UINT64_C(1));blorp_kernel_lock_init(&cell->lock);${store}return cell;}"
-    )
+-- How a cell's helpers store and read its value's slot.
+private record CellSlot {
+    store: String,
+    load: String
+}
+
+
+-- A kernel cell's make, take and put, for a value whose C type is `held`.
+-- Each moves the value: make and put receive its ownership, and take hands it
+-- out, so none dups. Take locks before it reads, and put stores before it
+-- unlocks; put first refuses a cell no take locked.
+private pure func cell_helpers(index: Int, held: String, slot: CellSlot) -> String:
+    cell = "blorp_r_${index}"
+
+    "${cell} blorp_record_make_${index}(${held} value){${cell} cell=blorp_memory_allocate(sizeof *cell);if(!cell)abort();"
+        .concat(
+            "atomic_init(&cell->references,UINT64_C(1));blorp_kernel_lock_init(&cell->lock);${slot.store}return cell;}"
+        )
+        .concat(
+            "${held} blorp_record_take_${index}(${cell} cell){blorp_kernel_lock(&cell->lock);return ${slot.load};}"
+        )
+        .concat(
+            "uint8_t blorp_record_put_${index}(${cell} cell,${held} value){blorp_kernel_require_taken(&cell->lock);"
+        )
+        .concat("${slot.store}blorp_kernel_unlock(&cell->lock);return 0;}")
 
 
 -- The dup, the release body and the drops of a counted cell whose fields are
@@ -1380,19 +1408,9 @@ private pure func append_operation(
                             fields
                         )
                     )
-                -- A cell's make takes its one value, or nothing for Void.
-                Some(LockedValue(VoidType)):
-                    Ok("${output}blorp_record_make_${number}()")
+                -- guard's CellCall is the one way to make a cell.
                 Some(LockedValue(_)):
-                    match fields:
-                        [field]:
-                            Ok(
-                                "${output}blorp_record_make_${number}("
-                                    .append_local_name(field.value.stored_payload_value())
-                                    .concat(")")
-                            )
-                        _:
-                            Err(render(span, MisusedKernelCell(owner)))
+                    Err(render(span, MisusedKernelCell(owner)))
                 None:
                     Err(render(span, MissingRecordLayout(owner)))
         ReadRecordFieldDefinition(field, argument):
@@ -3919,8 +3937,8 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             IntegerToString(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | StringLength | StringByteLength | StringCodepointLength | StringByteAtUInt8(_) | StringCodepointAt(_) | StringFromCodepoint(_):
                 void
             -- Specialization turns join into a JoinTasks call, and a parallel
-            -- map into a MapElements one: see pool_jobs. It turns kernel.guard
-            -- into its cell's construction, whose layout selects the lock.
+            -- map into a MapElements one: see pool_jobs. It turns each kernel
+            -- operation into a CellCall, whose cell's layout selects the lock.
             FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | KernelCall(_, _):
                 void
             -- Each takes or returns a Float, which selects FLOAT_RUNTIME: math.h,
@@ -4131,7 +4149,8 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             pool_jobs = pool_jobs.append(MapJob(callback))
-                                    UserFunction(_):
+                                    -- A cell's layout selects its helpers and the lock.
+                                    UserFunction(_) | CellCall(_, _):
                                         void
                             ListSuffixDefinition(_, _):
                                 match definition.value_type:

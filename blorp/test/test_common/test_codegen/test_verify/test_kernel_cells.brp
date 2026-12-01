@@ -1,30 +1,60 @@
 ---
-A kernel cell's construction owns its value, and nothing else reads or holds a
-cell as a record: no field read, no pattern, no closure environment. Ownership
-insertion is checked on the cell's construction; verification is checked on
-malformed programs, made by marking an ordinary layout as a cell's.
+guard and put move a value into a cell, so each owns that operand, and take
+moves the value out; nothing else reads or holds a cell as a record: no
+construction, field read, pattern or closure environment. Ownership insertion
+is checked on the program's own cell calls; verification on malformed
+programs, made by altering a call or by marking an ordinary layout as a
+cell's.
 ---
 import:
     bool: and
     test: TestSuite
-    ../../../../src/common/codegen/lower/lower: ValueId, lower
+    ../../../../src/common/codegen/lower/lower: lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verify
-    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(Int64Format),
+        KernelOperation(CellGuard, CellPut, CellTake)
     ../../../support/kernel_cells: KERNEL_CELLS, specialized_kernel_program
 
 
--- Verification meets each read before the construction of its value: the
--- record read is in a function called with the result of the one that builds
--- it, and the tuple pattern is in main, which is verified first. The pattern
+-- guard twice: the first call's value is still live, so it is acquired, and
+-- the second is its last use, so it moves. A put moves its value in swapped,
+-- and in restored acquires it, since restored returns it.
+private KERNEL_TESTS: String =
+    |
+    |
+    |func paired[T](value: T) -> (Guarded[T], Guarded[T]):
+    |    (guard(value), guard(value))
+    |
+    |
+    |func swapped[T](cell: Guarded[T], value: T) -> T:
+    |    old = take(cell)
+    |    put(cell, value)
+    |    old
+    |
+    |
+    |func restored[T](cell: Guarded[T], value: T) -> T:
+    |    old = take(cell)
+    |    put(cell, value)
+    |    value
+    |
+
+
+-- Verification meets each read before the construction of its value: main,
+-- which is verified first, reads Holder's field and matches the tuple, and
+-- calls the functions that build them. The pattern
 -- tests a variant inside the tuple, so it reads the tuple through a pattern
--- place, not a field read.
+-- place, not a field read. Box is built and never read. The cell of Int is
+-- made and put back with values that carry no obligation.
 private ROOT: String =
     |import:
-    |    ./kernel: Guarded, cell_of
+    |    ./kernel: Guarded, cell_of, change, paired, restored, swapped
     |
     |record Holder { items: List[Int] }
+    |
+    |record Box { held: List[String] }
     |
     |pure func count(values: List[Int]) -> Int:
     |    builtin("list.length")
@@ -32,17 +62,26 @@ private ROOT: String =
     |pure func plus(left: Int, right: Int) -> Int:
     |    builtin("int.add")
     |
-    |pure func items_of(held: Holder) -> Int:
-    |    count(held.items)
-    |
     |pure func holder() -> Holder:
     |    { items = [1] }
     |
     |pure func pair() -> (Option[List[Int]], List[Int]):
     |    (Some([1]), [2])
     |
+    |pure func boxed() -> Int:
+    |    box: Box = { held = ["b"] }
+    |    0
+    |
+    |pure func kept(value: Int) -> (Int, Int):
+    |    (value, value)
+    |
     |func main() -> Int:
     |    shared = cell_of(["a"])
+    |    both_cells = paired([3])
+    |    old = swapped(shared, ["c"])
+    |    again = restored(shared, ["d"])
+    |    number = cell_of(1)
+    |    seen = change(number, kept)
     |    offset = 1
     |    callback: pure (Int) -> Int = pure func(extra: Int) -> Int: plus(extra, offset)
     |    both = pair()
@@ -51,13 +90,14 @@ private ROOT: String =
     |        (Some(first), _): count(first)
     |        (None, _): 0
     |
-    |    plus(plus(items_of(holder()), firsts), callback(1))
+    |    held = holder()
+    |    plus(plus(count(held.items), firsts), plus(callback(1), boxed()))
     |
 
 
 private pure func owned_program() -> Option[own.OwnershipProgram]:
     match (
-        specialized_kernel_program(ROOT, KERNEL_CELLS)
+        specialized_kernel_program(ROOT, KERNEL_CELLS + KERNEL_TESTS)
             .and_then(lower)
             .and_then(own.own)
     ):
@@ -100,18 +140,20 @@ private LIST_OF_INT: specialized.TypeRef = specialized.ListType(
 )
 
 
--- The cell of the program's List[String], which guard's instance constructs.
-private pure func string_cell(
-    program: own.OwnershipProgram
-) -> Option[specialized.RecordInstanceId]:
-    var found: Option[specialized.RecordInstanceId] = None
+-- The arguments of each call of `operation` among `function`'s operations.
+private pure func cell_calls(
+    function: own.OwnedFunction,
+    operation: KernelOperation
+) -> List[List[own.OwnedArgument]]:
+    var found: List[List[own.OwnedArgument]] = []
 
-    for definition in program.definitions():
-        match definition.operation:
-            own.ConstructRecordDefinition(owner, _):
-                match program.records.get(specialized.record_number(owner)):
-                    Some(specialized.LockedValue(specialized.ListType(specialized.StringType))):
-                        found = Some(owner)
+    for step in function.operations:
+        match step:
+            own.DefineValue(definition):
+                match definition.operation:
+                    own.CallDefinition(specialized.CellCall(called, _), arguments):
+                        if called == operation:
+                            found = found.append(arguments)
                     _:
                         void
             _:
@@ -120,18 +162,50 @@ private pure func string_cell(
     found
 
 
--- The definitions of every operation list of every function, nested blocks
--- left out: guard's instance has none.
-private pure func definitions(program: own.OwnershipProgram) -> List[own.OwnedDefinition]:
-    var found: List[own.OwnedDefinition] = []
+-- How an argument reaches a cell call: moved from its owner, acquired first,
+-- or not transferred at all.
+private fixed union Passing:
+    Moved
+    Acquired
+    NotTransferred
 
-    for function in program.functions:
-        for operation in function.operations:
-            match operation:
-                own.DefineValue(definition): found = found.append(definition)
-                _: void
 
-    found
+private pure func passing(function: own.OwnedFunction, argument: own.OwnedArgument) -> Passing:
+    match argument:
+        own.ConsumedArgument(_, owner):
+            acquired = function.operations.any(pure func(step) -> Bool:
+                match step:
+                    own.AcquireOwner(fresh, _, _): fresh == owner
+                    _: False
+            )
+
+            if acquired:
+                Acquired
+            else:
+                Moved
+        own.BorrowedArgument(_) | own.UnmanagedArgument(_):
+            NotTransferred
+
+
+-- Whether some function's calls of `operation` pass `position` as `passings`
+-- says, in order.
+private pure func passes(
+    program: own.OwnershipProgram,
+    operation: KernelOperation,
+    position: Int,
+    passings: List[Passing]
+) -> Bool:
+    program.functions.any(pure func(function) -> Bool:
+        found = function
+            .cell_calls(operation)
+            .map(pure func(arguments) -> Passing:
+                match arguments.get(position):
+                    Some(argument): function.passing(argument)
+                    None: NotTransferred
+            )
+
+        found == passings
+    )
 
 
 pure func test_the_program_verifies() -> Bool:
@@ -140,29 +214,201 @@ pure func test_the_program_verifies() -> Bool:
         None: False
 
 
--- guard's parameter is borrowed, so its instance acquires the value it stores:
--- the cell owns what it holds, and the caller keeps its own reference.
-pure func test_a_cells_construction_owns_its_value() -> Bool:
+pure func test_guard_acquires_a_live_value_and_moves_its_last_use() -> Bool:
+    match owned_program():
+        Some(program): program.passes(CellGuard, 0, [Acquired, Moved])
+        None: False
+
+
+-- put moves its value in, or acquires it, and take and put lend the cell.
+pure func test_put_moves_or_acquires_its_value_and_borrows_the_cell() -> Bool:
     match owned_program():
         Some(program):
-            match program.string_cell():
-                Some(cell):
-                    program
-                        .definitions()
-                        .any(pure func(definition) -> Bool:
-                            match definition.operation:
-                                own.ConstructRecordDefinition(owner, [field]):
-                                    if owner == cell:
-                                        match field.value:
-                                            own.OwnedPayload(_, _): True
-                                            own.UnmanagedPayload(_): False
+            and(
+                and(program.passes(CellPut, 1, [Moved]), program.passes(CellPut, 1, [Acquired])),
+                and(
+                    program.passes(CellPut, 0, [NotTransferred]),
+                    program.passes(CellTake, 0, [NotTransferred])
+                )
+            )
+        None:
+            False
+
+
+-- cell_of moves its parameter into the cell, so the parameter is owned and
+-- main's last use moves in.
+pure func test_a_parameter_moved_into_a_cell_is_owned() -> Bool:
+    match owned_program():
+        Some(program):
+            program.functions.any(pure func(function) -> Bool:
+                match (function.cell_calls(CellGuard), function.parameters):
+                    ([[own.ConsumedArgument(_, _)]], [parameter]): own.parameter_owned(parameter)
+                    _: False
+            )
+        None:
+            False
+
+
+-- `program` with each definition `change` rewrites rewritten.
+private pure func rewritten(
+    program: own.OwnershipProgram,
+    change: pure (own.OwnedDefinition) -> Option[own.OwnedDefinition]
+) -> own.OwnershipProgram:
+    { program |
+        functions = program.functions.map(pure func(function) -> own.OwnedFunction:
+            { function |
+                operations = function.operations.map(pure func(step) -> own.OwnershipOperation:
+                    match step:
+                        own.DefineValue(definition):
+                            match change(definition):
+                                Some(changed): own.DefineValue(changed)
+                                None: step
+                        _:
+                            step
+                )
+            }
+        )
+    }
+
+
+-- `program` with `position` of each call of `operation` that transfers it
+-- lent from its owner instead.
+private pure func lent(
+    program: own.OwnershipProgram,
+    operation: KernelOperation,
+    position: Int
+) -> own.OwnershipProgram:
+    program.rewritten(pure func(definition) -> Option[own.OwnedDefinition]:
+        match definition.operation:
+            own.CallDefinition(specialized.CellCall(called, cell), arguments):
+                match arguments.get(position):
+                    Some(own.ConsumedArgument(value, owner)):
+                        if called == operation:
+                            Some(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.CellCall(called, cell),
+                                        arguments.set(
+                                            position,
+                                            own.BorrowedArgument({
+                                                value = value,
+                                                source = own.OwnerBorrow(owner)
+                                            })
+                                        )
+                                    )
+                                }
+                            )
+                        else:
+                            None
+                    _:
+                        None
+            _:
+                None
+    )
+
+
+-- A cell must own the value moved into it, so a lent one is refused.
+func test_verify_refuses_a_lent_guard_and_a_lent_put() -> Bool:
+    message = "a kernel cell's value requires a transferred argument"
+
+    match owned_program():
+        Some(program):
+            and(
+                rejected_with(program.lent(CellGuard, 0), message),
+                rejected_with(program.lent(CellPut, 1), message)
+            )
+        None:
+            False
+
+
+-- take and put only borrow their cell, so a transfer of it is refused. The
+-- check comes before any owner's, so the transfer names owner 0.
+func test_verify_refuses_a_transferred_cell() -> Bool:
+    message = "consumed argument requires an owned parameter or an in-place operand"
+
+    match owned_program():
+        Some(program):
+            moved = pure func(operation: KernelOperation) -> own.OwnershipProgram: program.rewritten(
+                pure func(definition) -> Option[own.OwnedDefinition]:
+                    match definition.operation:
+                        own.CallDefinition(specialized.CellCall(called, cell), arguments):
+                            match arguments.get(0):
+                                Some(own.BorrowedArgument(borrowed)):
+                                    if called == operation:
+                                        Some(
+                                            { definition |
+                                                operation = own.CallDefinition(
+                                                    specialized.CellCall(called, cell),
+                                                    arguments.set(
+                                                        0,
+                                                        own.ConsumedArgument(
+                                                            borrowed.value,
+                                                            own.owner_id(0)
+                                                        )
+                                                    )
+                                                )
+                                            }
+                                        )
                                     else:
-                                        False
+                                        None
                                 _:
-                                    False
-                        )
-                None:
-                    False
+                                    None
+                        _:
+                            None
+            )
+
+            rejected_with(moved(CellTake), message).and(rejected_with(moved(CellPut), message))
+        None:
+            False
+
+
+private STRING_LIST: specialized.TypeRef = specialized.ListType(specialized.StringType)
+
+
+-- A cell call's signature comes from its cell's layout.
+func test_verify_refuses_a_cell_call_on_a_record_that_is_not_a_cell() -> Bool:
+    match owned_program():
+        Some(program):
+            unlocked = program.relabelled(
+                pure func(layout) -> Bool: layout == specialized.LockedValue(STRING_LIST),
+                specialized.CountedFields([STRING_LIST])
+            )
+
+            rejected_with(unlocked, "a kernel operation names a record that is not a cell")
+        None:
+            False
+
+
+-- guard is the one way to make a cell, so Box, marked a cell, is refused.
+func test_verify_refuses_a_cells_construction() -> Bool:
+    match owned_program():
+        Some(program):
+            marked = program.relabelled(
+                pure func(layout) -> Bool: layout == specialized.ValueFields([STRING_LIST]),
+                specialized.LockedValue(STRING_LIST)
+            )
+
+            rejected_with(marked, "a kernel cell is made only by guard")
+        None:
+            False
+
+
+-- The cell of Int is made and put back with values that carry no obligation.
+pure func test_an_int_cells_guard_and_put_verify() -> Bool:
+    match owned_program():
+        Some(program):
+            unmanaged = program.functions.any(pure func(function) -> Bool:
+                function
+                    .cell_calls(CellGuard)
+                    .concat(function.cell_calls(CellPut))
+                    .any(pure func(arguments) -> Bool:
+                        match arguments.get(arguments.length() - 1):
+                            Some(own.UnmanagedArgument(_)): True
+                            _: False
+                    )
+            )
+
+            and(unmanaged, verify(program).is_ok())
         None:
             False
 
@@ -212,91 +458,77 @@ func test_verify_refuses_a_pattern_on_a_cell() -> Bool:
             False
 
 
--- The runtime closure's environment holds `offset`.
+-- The runtime closure's environment holds `offset`. Marked a cell and made by
+-- guard, as a cell must be, it is still refused as an environment.
 func test_verify_refuses_a_cell_as_a_closure_environment() -> Bool:
+    counted = specialized.CountedFields([specialized.IntegerType(Int64Format)])
+
     match owned_program():
         Some(program):
-            marked = program.relabelled(
-                pure func(layout) -> Bool: (
-                    layout
-                    == specialized.CountedFields([specialized.IntegerType(Int64Format)])
-                ),
-                specialized.LockedValue(specialized.IntegerType(Int64Format))
-            )
+            marked = program
+                .relabelled(
+                    pure func(layout) -> Bool: layout == counted,
+                    specialized.LockedValue(specialized.IntegerType(Int64Format))
+                )
+                .rewritten(pure func(definition) -> Option[own.OwnedDefinition]:
+                    match definition.operation:
+                        own.ConstructRecordDefinition(owner, [stored]):
+                            match (
+                                program.records.get(specialized.record_number(owner)),
+                                stored.value
+                            ):
+                                (Some(layout), own.UnmanagedPayload(offset)):
+                                    if layout == counted:
+                                        Some(
+                                            { definition |
+                                                operation = own.CallDefinition(
+                                                    specialized.CellCall(CellGuard, owner),
+                                                    [own.UnmanagedArgument(offset)]
+                                                )
+                                            }
+                                        )
+                                    else:
+                                        None
+                                _:
+                                    None
+                        _:
+                            None
+                )
 
             rejected_with(marked, "callable environment must be a counted record")
         None:
             False
 
 
--- A cell must own the value it stores, so a lent one is refused.
-func test_verify_refuses_a_cell_built_from_a_lent_value() -> Bool:
-    match owned_program():
-        Some(program):
-            match program.string_cell():
-                Some(cell):
-                    lent = { program |
-                        functions = program.functions.map(pure func(function) -> own.OwnedFunction:
-                            { function |
-                                operations = function.operations.map(
-                                    pure func(operation) -> own.OwnershipOperation:
-                                        match operation:
-                                            own.DefineValue(definition):
-                                                match definition.operation:
-                                                    own.ConstructRecordDefinition(owner, [field]):
-                                                        if owner == cell:
-                                                            own.DefineValue(
-                                                                { definition |
-                                                                    operation = own.ConstructRecordDefinition(
-                                                                        owner,
-                                                                        [
-                                                                            { field |
-                                                                                value = own.UnmanagedPayload(
-                                                                                    field.value.stored_value()
-                                                                                )
-                                                                            }
-                                                                        ]
-                                                                    )
-                                                                }
-                                                            )
-                                                        else:
-                                                            operation
-                                                    _:
-                                                        operation
-                                            _:
-                                                operation
-                                )
-                            }
-                        )
-                    }
-
-                    rejected_with(lent, "managed payload requires an owner transfer")
-                None:
-                    False
-        None:
-            False
-
-
-private pure func stored_value(payload: own.StoredPayload) -> ValueId:
-    match payload:
-        own.UnmanagedPayload(value): value
-        own.OwnedPayload(value, _): value
-
-
 TESTS: TestSuite = {
     description = "Owning and verifying kernel cells",
     tests = [
         ("the program verifies", test_the_program_verifies),
-        ("a cell's construction owns its value", test_a_cells_construction_owns_its_value),
+        (
+            "guard acquires a live value and moves its last use",
+            test_guard_acquires_a_live_value_and_moves_its_last_use
+        ),
+        (
+            "put moves or acquires its value, and take and put borrow the cell",
+            test_put_moves_or_acquires_its_value_and_borrows_the_cell
+        ),
+        ("a parameter moved into a cell is owned", test_a_parameter_moved_into_a_cell_is_owned),
+        (
+            "verify refuses a lent guard and a lent put",
+            test_verify_refuses_a_lent_guard_and_a_lent_put
+        ),
+        ("verify refuses a transferred cell", test_verify_refuses_a_transferred_cell),
+        (
+            "verify refuses a cell call on a record that is not a cell",
+            test_verify_refuses_a_cell_call_on_a_record_that_is_not_a_cell
+        ),
+        ("verify refuses a cell's construction", test_verify_refuses_a_cells_construction),
+        ("an Int cell's guard and put verify", test_an_int_cells_guard_and_put_verify),
         ("verify refuses a read of a cell's value", test_verify_refuses_a_read_of_a_cells_value),
         ("verify refuses a pattern on a cell", test_verify_refuses_a_pattern_on_a_cell),
         (
             "verify refuses a cell as a closure environment",
             test_verify_refuses_a_cell_as_a_closure_environment
-        ),
-        (
-            "verify refuses a cell built from a lent value",
-            test_verify_refuses_a_cell_built_from_a_lent_value
         )
     ]
 }

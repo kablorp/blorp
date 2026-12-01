@@ -1,9 +1,9 @@
 ---
 A kernel cell, `Guarded[T]`, is a record instance that no declaration names,
 one per value type, as a tuple is one per element types. It is prepared as a
-counted record and locked when sealed, and kernel.guard's call becomes the
-cell's construction in guard's instance. No later phase reads a kernel
-operation's signature.
+counted record and locked when sealed. A call of guard, take or put is the
+operation itself at its caller, a CellCall that names the cell, so no later
+phase reads a kernel operation's signature.
 ---
 import:
     bool: and
@@ -12,7 +12,7 @@ import:
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/syntax/syntax:
         IntegerFormat(Int64Format),
-        KernelOperation(CellGuard),
+        KernelOperation(CellGuard, CellPut, CellTake),
         compiler_span
     ../../../support/kernel_cells: KERNEL_CELLS, specialized_kernel_program
 
@@ -30,6 +30,12 @@ private KERNEL_TESTS: String =
     |    value.same().guard()
     |
     |
+    |func swapped[T](cell: Guarded[T], value: T) -> T:
+    |    old = take(cell)
+    |    put(cell, value)
+    |    old
+    |
+    |
     |-- A union that reaches itself through a cell has finite storage. A test
     |-- library input sees no base type, so it holds none.
     |union Chain:
@@ -44,13 +50,16 @@ private KERNEL_TESTS: String =
 
 private ROOT: String =
     |import:
-    |    ./kernel: Guarded, Chain, cell_of, chained, linked
+    |    ./kernel: Guarded, Chain, cell_of, change, chained, linked, swapped
     |
     |-- A record that reaches itself through a cell, an Option and itself.
     |record Node { next: Guarded[Option[Node]] }
     |
     |func leaf() -> Node:
     |    { next = cell_of(None) }
+    |
+    |pure func kept(value: Int) -> (Int, Int):
+    |    (value, value)
     |
     |func main() -> Int:
     |    first = cell_of(1)
@@ -59,6 +68,8 @@ private ROOT: String =
     |    receiver = chained(3)
     |    chain = linked()
     |    node = leaf()
+    |    old = swapped(first, 4)
+    |    seen = change(second, kept)
     |    0
     |
 
@@ -108,67 +119,166 @@ pure func test_no_cell_is_sealed_without_its_lock() -> Bool:
             False
 
 
--- Whether `function` returns the construction of a cell, with field 0 holding
--- a value whose form `operand` accepts.
-private pure func constructs_cell(
-    contents: specialized.SpecializedContents,
-    function: specialized.ConcreteFunction,
-    operand: pure (specialized.ConcreteForm) -> Bool
-) -> Bool:
-    match (function.signature.return_type, function.body):
-        (specialized.RecordType(returned), specialized.ConcreteValueBody(specialized.ReturnExpression(value))):
-            match (value.form, contents.records.get(specialized.record_number(returned))):
-                (specialized.ConstructRecord(owner, [field]), Some(specialized.LockedValue(held))):
-                    and(
-                        and(owner == returned, specialized.field_number(field.field) == 0),
-                        and(field.value.value_type == held, operand(field.value.form))
-                    )
-                _:
-                    False
+-- Every expression of `function`'s statements and returned value, with the
+-- operands of the calls and variants among them.
+private pure func expressions(
+    function: specialized.ConcreteFunction
+) -> List[specialized.ConcreteExpr]:
+    var pending: List[specialized.ConcreteExpr] = []
+
+    for statement in function.statements:
+        match statement:
+            specialized.InitializeBinding(_, value) | specialized.DiscardExpression(value):
+                pending = pending.append(value)
+            _:
+                void
+
+    match function.body:
+        specialized.ConcreteValueBody(specialized.ReturnExpression(value)):
+            pending = pending.append(value)
         _:
-            False
+            void
+
+    var found: List[specialized.ConcreteExpr] = []
+
+    while found.length() < pending.length():
+        match pending.get(found.length()):
+            Some(value):
+                found = found.append(value)
+
+                match value.form:
+                    specialized.InvokeFunction(_, operands) | specialized.ConstructVariant(_, operands):
+                        pending = pending.concat(operands)
+                    _:
+                        void
+            None:
+                void
+
+    found
 
 
--- A builtin body calls its operation on its parameters, so each instance of
--- guard, one per value type, is its cell's construction from its parameter.
-pure func test_guard_becomes_its_cells_construction() -> Bool:
+-- Whether some expression of the program is a call of `operation` on the cell
+-- `operands` describe, by the operands' forms and the instance's layout.
+private pure func calls_cell(
+    contents: specialized.SpecializedContents,
+    operation: KernelOperation,
+    operands: pure (specialized.RecordInstanceId, List[specialized.ConcreteExpr]) -> Bool
+) -> Bool:
+    contents.functions.any(pure func(function) -> Bool:
+        function
+            .expressions()
+            .any(pure func(value) -> Bool:
+                match value.form:
+                    specialized.InvokeFunction(call, arguments):
+                        match call.target:
+                            specialized.CellCall(called, cell):
+                                match contents.records.get(specialized.record_number(cell)):
+                                    Some(specialized.LockedValue(_)):
+                                        and(called == operation, operands(cell, arguments))
+                                    _:
+                                        False
+                            _:
+                                False
+                    _:
+                        False
+            )
+    )
+
+
+-- A call of guard is the cell's make at its caller, and no cell is built as a
+-- record.
+pure func test_guard_makes_its_cell_at_its_caller() -> Bool:
     match specialized_program():
         Some(contents):
-            constructed = contents.functions.filter(pure func(function) -> Bool:
-                contents.constructs_cell(function, pure func(form) -> Bool:
-                    match form:
-                        specialized.ReadBinding(_): True
-                        _: False
-                )
+            made = contents.calls_cell(CellGuard, pure func(_, arguments) -> Bool:
+                match arguments:
+                    [operand]:
+                        match operand.form:
+                            specialized.ReadBinding(_): True
+                            _: False
+                    _:
+                        False
             )
 
-            -- At Int, List[String], Chain and Option[Node].
-            constructed.length() == 4
+            constructed = contents.functions.any(pure func(function) -> Bool:
+                function
+                    .expressions()
+                    .any(pure func(value) -> Bool:
+                        match value.form:
+                            specialized.ConstructRecord(owner, _):
+                                match contents.records.get(specialized.record_number(owner)):
+                                    Some(specialized.LockedValue(_)): True
+                                    _: False
+                            _:
+                                False
+                    )
+            )
+
+            and(made, constructed.not())
         None:
             False
 
 
--- A call of guard goes to guard's instance, so a chain's receiver is that
--- call's argument; translate_cell's `first` is not reached until 4g's take and
--- put have bodies that chain.
-pure func test_a_chained_guard_call_passes_its_receivers_call() -> Bool:
+-- The chain loop translates guard's receiver once and passes it on, so the
+-- cell's operand is the receiver's call.
+pure func test_a_chained_guard_takes_its_receivers_call() -> Bool:
     match specialized_program():
         Some(contents):
-            contents.functions.any(pure func(function) -> Bool:
-                match (function.signature.return_type, function.body):
-                    (specialized.RecordType(returned), specialized.ConcreteValueBody(specialized.ReturnExpression(value))):
-                        match (
-                            value.form,
-                            contents.records.get(specialized.record_number(returned))
-                        ):
-                            (specialized.InvokeFunction(_, [operand]), Some(specialized.LockedValue(_))):
-                                match operand.form:
-                                    specialized.InvokeFunction(_, [_]): True
+            contents.calls_cell(CellGuard, pure func(_, arguments) -> Bool:
+                match arguments:
+                    [operand]:
+                        match operand.form:
+                            specialized.InvokeFunction(call, _):
+                                match call.target:
+                                    specialized.UserFunction(_): True
                                     _: False
                             _:
                                 False
                     _:
                         False
+            )
+        None:
+            False
+
+
+-- take and put find their cell in their first operand.
+pure func test_take_and_put_name_the_cell_they_are_given() -> Bool:
+    match specialized_program():
+        Some(contents):
+            given = pure func(
+                cell: specialized.RecordInstanceId,
+                arguments: List[specialized.ConcreteExpr]
+            ) -> Bool:
+                match arguments.get(0):
+                    Some(operand): operand.value_type == specialized.RecordType(cell)
+                    None: False
+
+            and(contents.calls_cell(CellTake, given), contents.calls_cell(CellPut, given))
+        None:
+            False
+
+
+-- update's step is a direct call of its instance on take's value, with no
+-- closure.
+pure func test_update_calls_its_step_directly_on_the_taken_value() -> Bool:
+    match specialized_program():
+        Some(contents):
+            contents.functions.any(pure func(function) -> Bool:
+                function
+                    .expressions()
+                    .any(pure func(value) -> Bool:
+                        match value.form:
+                            specialized.InvokeFunction(call, [operand]):
+                                match (call.target, operand.form):
+                                    (specialized.UserFunction(_), specialized.InvokeFunction(taken, _)):
+                                        match taken.target:
+                                            specialized.CellCall(CellTake, _): True
+                                            _: False
+                                    _:
+                                        False
+                            _:
+                                False
+                    )
             )
         None:
             False
@@ -223,10 +333,18 @@ TESTS: TestSuite = {
     tests = [
         ("each value type has one locked cell", test_each_value_type_has_one_locked_cell),
         ("no cell is sealed without its lock", test_no_cell_is_sealed_without_its_lock),
-        ("guard becomes its cell's construction", test_guard_becomes_its_cells_construction),
+        ("guard makes its cell at its caller", test_guard_makes_its_cell_at_its_caller),
         (
-            "a chained guard call passes its receiver's call",
-            test_a_chained_guard_call_passes_its_receivers_call
+            "a chained guard takes its receiver's call",
+            test_a_chained_guard_takes_its_receivers_call
+        ),
+        (
+            "take and put name the cell they are given",
+            test_take_and_put_name_the_cell_they_are_given
+        ),
+        (
+            "update calls its step directly on the taken value",
+            test_update_calls_its_step_directly_on_the_taken_value
         ),
         (
             "a union reaching itself through a cell specializes",

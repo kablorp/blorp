@@ -1087,8 +1087,12 @@ import it, so a program never names a cell or a kernel builtin:
 | declares `type Guarded[T] = builtin` outside the kernel | `type Guarded[T] = builtin belongs in the concurrency kernel` |
 
 A copy of a cell shares it, and dropping its last reference drops the value
-it holds, on whichever thread drops it. Nothing in the library uses the kernel
-yet: the concurrency runtime will.
+it holds, on whichever thread drops it. The kernel changes a cell's value
+only through `update`, which takes the value out under the cell's lock, runs
+a pure step on it and puts the step's new value back. A named function step
+receives the value, so a List the cell alone holds grows in place; a
+capturing closure step is only lent it, so it copies. Nothing in the
+library uses the kernel yet: the concurrency runtime will.
 
 `parallel_map`, imported from `concurrency`, applies a pure function to each
 element of a List, possibly at once on the same pool, and returns the results

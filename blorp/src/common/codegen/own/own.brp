@@ -54,7 +54,8 @@ import:
         step_reads,
         value_span
     ../specialize/specialize:
-        CallTarget(RuntimeFunction, UserFunction, JoinTasks, MapElements),
+        CallTarget(RuntimeFunction, UserFunction, JoinTasks, MapElements, CellCall),
+        cell_owned_operands,
         MapCallback(DirectCallback),
         ConcretePatternPlace,
         ConcreteConstant,
@@ -1496,6 +1497,21 @@ private pure func pass_call(
                 )
             else:
                 Ok(unchanged)
+        -- A kernel operation's owned operands are fixed by its operation.
+        CallDefinition(CellCall(operation, cell), arguments):
+            definition.pass_arguments(
+                CellCall(operation, cell),
+                arguments,
+                OwnedPositions(operation.cell_owned_operands()),
+                first_owner,
+                pre_step_drops,
+                loop_uses,
+                consumed,
+                position,
+                sources,
+                enclosing,
+                first_value
+            )
         CallDefinition(UserFunction(callee), arguments):
             match callees:
                 EveryCallBorrows:
@@ -3895,13 +3911,14 @@ private pure func row_at[T](rows: List[T], index: Int) -> Result[T, Diagnostic]:
 
 
 -- Parameter p reaches reuse when its owner, or an owner carrying its
--- obligation, is consumed at a reusing runtime operand or an owned user
--- position. An owner carries p's obligation when a loop header, join input
--- or join or loop output takes it, when a construction stores a carrier
--- of it, or when it was acquired from a carrier that is then dropped before
--- the acquisition is consumed: the acquisition may then hold the only
--- reference. An acquisition consumed while its carrier is still live, or a
--- carrier that is only dropped or returned, reaches nothing.
+-- obligation, is consumed at a reusing runtime operand, an owned user
+-- position or a kernel cell's owned operand, whose value a later take moves
+-- out to update in place. An owner carries p's obligation when a loop
+-- header, join input or join or loop output takes it, when a construction
+-- stores a carrier of it, or when it was acquired from a carrier that is then
+-- dropped before the acquisition is consumed: the acquisition may then hold
+-- the only reference. An acquisition consumed while its carrier is still
+-- live, or a carrier that is only dropped or returned, reaches nothing.
 private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[Bool], Diagnostic]:
     unset: Option[Int] = None
     var carrier = repeat(unset, inserted.owner_count)
@@ -4296,9 +4313,9 @@ private record CallEdge {
 
 
 -- One function's calls as the inference reads them: the parameters that may
--- reach a reusing runtime operand, its user calls, and the instances it takes
--- as callables or a join or parallel map calls, which keep the borrowed
--- callable ABI.
+-- reach a reusing runtime operand or a kernel cell's owned operand, its user
+-- calls, and the instances it takes as callables or a join or parallel map
+-- calls, which keep the borrowed callable ABI.
 private record CallFacts {
     reusing: List[Bool],
     calls: List[CallEdge],
@@ -4318,6 +4335,24 @@ private record ScannedBlock {
     steps: List[LoweredStep],
     tail: Option[lower.LoopTail]
 }
+
+
+-- What each of `values` carries, in order.
+private pure func carried_each(
+    table: List[Carried],
+    values: List[ValueId]
+) -> Result[List[Carried], Diagnostic]:
+    var carried: List[Carried] = []
+    var failure: Option[Diagnostic] = None
+
+    for value in values:
+        match table.row_at(value.value_number()):
+            Ok(found): carried = carried.append(found)
+            Err(error): failure = Some(error)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(carried)
 
 
 private pure func carried_by(
@@ -4385,24 +4420,34 @@ private pure func call_facts(
                                                 Ok(CarriesNothing)
                                     else:
                                         Ok(CarriesNothing)
+                                -- A parameter moved into a cell is consumed there, as at an
+                                -- in-place operand: owning it spares its caller a copy.
+                                CallValue(CellCall(operation, _), arguments):
+                                    match table.carried_each(arguments):
+                                        Ok(carried):
+                                            match reusing.mark_owned_positions(
+                                                carried,
+                                                operation.cell_owned_operands()
+                                            ):
+                                                Ok(marked):
+                                                    reusing = marked
+                                                    Ok(CarriesNothing)
+                                                Err(error):
+                                                    Err(error)
+                                        Err(error):
+                                            Err(error)
                                 CallValue(UserFunction(callee), arguments):
-                                    var carried: List[Carried] = []
-                                    var missing: Option[Diagnostic] = None
+                                    match table.carried_each(arguments):
+                                        Ok(carried):
+                                            calls = calls.append({
+                                                caller = caller,
+                                                callee = callee.function_number(),
+                                                arguments = carried
+                                            })
 
-                                    for argument in arguments:
-                                        match table.row_at(argument.value_number()):
-                                            Ok(found): carried = carried.append(found)
-                                            Err(error): missing = Some(error)
-
-                                    calls = calls.append({
-                                        caller = caller,
-                                        callee = callee.function_number(),
-                                        arguments = carried
-                                    })
-
-                                    match missing:
-                                        Some(error): Err(error)
-                                        None: Ok(CarriesNothing)
+                                            Ok(CarriesNothing)
+                                        Err(error):
+                                            Err(error)
                                 ConstructRecordValue(_, fields):
                                     table.carried_by(
                                         fields.map(pure func(field) -> ValueId: field.value)
@@ -4655,11 +4700,12 @@ private record Instance {
 
 -- The labels of every instance, solved. Each instance is analysed with its
 -- labels plus every managed parameter of an unpinned instance that the scan
--- says may reach an in-place operand provisionally owned, and keeps those
--- whose owners the reach walk finds consumed. Labels only flip from borrowed
--- to owned, so each parameter flips at most once. A flip re-analyses only the
--- callers that pass a parameter into the flipped position, and every caller
--- drops its kept insertion, whose calls to the flipped instance changed.
+-- says may reach an in-place operand or a cell's owned operand provisionally
+-- owned, and keeps those whose owners the reach walk finds consumed. Labels
+-- only flip from borrowed to owned, so each parameter flips at most once. A
+-- flip re-analyses only the callers that pass a parameter into the flipped
+-- position, and every caller drops its kept insertion, whose calls to the
+-- flipped instance changed.
 private record SolvedLabels {
     labels: List[List[OwnedParameter]],
     -- An analysis insertion whose rows equal the final labels, by instance.

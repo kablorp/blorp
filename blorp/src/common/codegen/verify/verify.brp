@@ -13,6 +13,7 @@ import:
         DiagnosticKind(CompilerFault),
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
+        KernelOperation(CellGuard, CellPut, CellTake),
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span
@@ -68,7 +69,8 @@ import:
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         StoredPayload(UnmanagedPayload, OwnedPayload)
     ../specialize/specialize:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements),
+        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, CellCall),
+        cell_owned_operands,
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
         ConcretePatternPlace,
@@ -525,6 +527,8 @@ private pure func call_signature(
             tasks.join_signature(value_type, span, functions, records)
         MapElements(callback):
             callback.map_signature(span, functions)
+        CellCall(operation, cell):
+            cell.cell_signature(operation, span, records)
         UserFunction(id):
             match functions.get(id.function_number()):
                 Some(function):
@@ -534,6 +538,24 @@ private pure func call_signature(
                     })
                 None:
                     Err(verification_error(span, "unknown called function"))
+
+
+-- A kernel operation's signature, read from its cell's LockedValue(T), the one
+-- source of T.
+private pure func cell_signature(
+    cell: RecordInstanceId,
+    operation: KernelOperation,
+    span: Span,
+    records: List[ConcreteRecord]
+) -> Result[FunctionSignature, Diagnostic]:
+    match records.get(cell.record_number()):
+        Some(LockedValue(value)):
+            match operation:
+                CellGuard: Ok({ parameters = [value], return_type = RecordType(cell) })
+                CellTake: Ok({ parameters = [RecordType(cell)], return_type = value })
+                CellPut: Ok({ parameters = [RecordType(cell), value], return_type = VoidType })
+        _:
+            Err(verification_error(span, "a kernel operation names a record that is not a cell"))
 
 
 -- A task's slot in a join: its trampoline lends it the job's environment, if
@@ -805,6 +827,35 @@ private pure func transferred_borrows(
         -- List and its callback's environment or closure to its pieces.
         JoinTasks(_) | MapElements(_):
             Ok(arguments)
+        -- A managed value moved into a cell must arrive with its obligation:
+        -- a lent one would leave the cell holding a value its lender drops.
+        CellCall(operation, _):
+            var borrows = arguments
+            var failure: Option[Diagnostic] = None
+            var index = 0
+
+            for owned in operation.cell_owned_operands():
+                match (owned, arguments.get(index)):
+                    (True, Some(ConsumedArgument(value, owner))):
+                        borrows = borrows.set(
+                            index,
+                            BorrowedArgument({ value = value, source = OwnerBorrow(owner) })
+                        )
+                    (True, Some(BorrowedArgument(_))):
+                        failure = Some(
+                            verification_error(
+                                span,
+                                "a kernel cell's value requires a transferred argument"
+                            )
+                        )
+                    _:
+                        void
+
+                index = index + 1
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok(borrows)
         UserFunction(id):
             match functions.get(id.function_number()):
                 None:
@@ -1402,9 +1453,8 @@ private pure func record_layout(
 
 
 -- The type a field read takes from `owner`'s field. A kernel cell's value is
--- read only under its lock, by 4g's take, so no field read reaches it; a
--- construction still fills it, through record_field_type. A pattern place
--- needs no check of its own: only a field read publishes one.
+-- read only under its lock, by take, so no field read reaches it. A pattern
+-- place needs no check of its own: only a field read publishes one.
 private pure func projected_field_type(
     field: FieldInstanceId,
     owner: RecordInstanceId,
@@ -1465,6 +1515,9 @@ private pure func operation_value(
     match definition.operation:
         ConstructRecordDefinition(owner, fields):
             match owner.record_layout(records, definition.span):
+                -- guard's CellCall is the one way to make a cell.
+                Ok(LockedValue(_)):
+                    Err(verification_error(definition.span, "a kernel cell is made only by guard"))
                 Ok(layout):
 
                     if (

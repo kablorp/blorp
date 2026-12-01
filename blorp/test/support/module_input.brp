@@ -21,6 +21,7 @@ import:
             FoundationTypesModule,
             FoundationPreludeModule,
             FoundationMethodsModule,
+            KernelModule,
             LibraryModule,
             UserModule
         ),
@@ -167,27 +168,22 @@ pure func sealed(assembly: ParsedAssembly) -> Result[ParsedProgram, Diagnostic]:
             )
 
 
--- An input and the role the loader would give it.
-record RoledInput {
-    input: ModuleInput,
-    role: ModuleKind
-}
-
-
 -- Already resolved edges preserve user declaration ordinals. The test prelude
 -- adds no operation functions; production defaults have separate e2e tests.
--- Only user modules receive the prelude. An input's target is another input's
--- position; only the prelude may also name the base, which follows the
--- inputs, so a missing target never binds to the foundation.
+-- Inputs from position `first_library` on are library modules, which do not
+-- receive the prelude. An input's target is another input's position; only the
+-- prelude may also name the base, which follows the inputs, so a missing
+-- target never binds to the foundation.
 private pure func parse_in_roles(
-    inputs: List[RoledInput],
+    inputs: List[ModuleInput],
     types: String,
-    prelude: ModuleInput
+    prelude: ModuleInput,
+    first_library: Int
 ) -> Result[ParsedProgram, Diagnostic]:
     var valid_targets: Bool = True
 
-    for roled in inputs:
-        for ordinal in roled.input.targets:
+    for input in inputs:
+        for ordinal in input.targets:
             if valid_targets:
                 valid_targets = and(ordinal >= 0, ordinal < inputs.length())
 
@@ -203,11 +199,16 @@ private pure func parse_in_roles(
     var assembly: Result[ParsedAssembly, Diagnostic] = Ok(EMPTY_ASSEMBLY)
     var position: Int = 0
 
-    for roled in inputs:
+    for input in inputs:
         ordinal = position
 
+        role: ModuleKind = if position < first_library:
+            UserModule
+        else:
+            LibraryModule
+
         assembly = assembly.and_then(
-            pure func(builder): append_input(builder, roled.input, ordinal, roled.role)
+            pure func(builder): append_input(builder, input, ordinal, role)
         )
 
         position = position + 1
@@ -216,28 +217,12 @@ private pure func parse_in_roles(
     append_foundation(complete, position, types, prelude)
 
 
--- The prelude of `foundation`: one import of the base, which follows the
--- `count` inputs.
-private pure func foundation_prelude(count: Int, foundation: TestFoundation) -> ModuleInput:
-    { source = prelude_source(foundation), targets = [count] }
-
-
--- User modules before position `first_library`, and library modules from it.
-private pure func in_library_roles(
+-- The prelude of `foundation`: one import of the base, which follows the inputs.
+private pure func foundation_prelude(
     inputs: List[ModuleInput],
-    first_library: Int
-) -> List[RoledInput]:
-    var roled: List[RoledInput] = []
-
-    for input in inputs:
-        role: ModuleKind = if roled.length() < first_library:
-            UserModule
-        else:
-            LibraryModule
-
-        roled = roled.append({ input = input, role = role })
-
-    roled
+    foundation: TestFoundation
+) -> ModuleInput:
+    { source = prelude_source(foundation), targets = [inputs.length()] }
 
 
 pure func parse_modules_with_base(
@@ -245,18 +230,23 @@ pure func parse_modules_with_base(
     foundation: TestFoundation
 ) -> Result[ParsedProgram, Diagnostic]:
     parse_in_roles(
-        inputs.in_library_roles(inputs.length()),
+        inputs,
         foundation.types,
-        foundation_prelude(inputs.length(), foundation)
+        foundation_prelude(inputs, foundation),
+        inputs.length()
     )
 
 
--- Each input in the role the loader would give it, such as the concurrency
--- kernel's, which it designates by path. Assembly enforces no import rule, so
--- a user module here may name a kernel input directly.
-pure func parse_modules_in_roles(inputs: List[RoledInput]) -> Result[ParsedProgram, Diagnostic]:
+-- `root` at 0, which imports `kernel` at 1, a concurrency kernel in the role
+-- the loader designates by path. The kernel imports the base at 2, as the
+-- library kernel imports `_base`. Assembly enforces no import rule, so the
+-- root may name the kernel directly.
+pure func parse_kernel_modules(root: String, kernel: String) -> Result[ParsedProgram, Diagnostic]:
     foundation = test_base()
-    parse_in_roles(inputs, foundation.types, foundation_prelude(inputs.length(), foundation))
+    with_root ?= append_input(EMPTY_ASSEMBLY, { source = root, targets = [1] }, 0, UserModule)
+    with_kernel ?= append_input(with_root, { source = kernel, targets = [2] }, 1, KernelModule)
+    prelude: ModuleInput = { source = prelude_source(foundation), targets = [2] }
+    append_foundation(with_kernel, 2, foundation.types, prelude)
 
 
 pure func parse_modules(inputs: List[ModuleInput]) -> Result[ParsedProgram, Diagnostic]:
@@ -268,12 +258,7 @@ pure func parse_modules_with_libraries(
     first_library: Int
 ) -> Result[ParsedProgram, Diagnostic]:
     foundation = test_base()
-
-    parse_in_roles(
-        inputs.in_library_roles(first_library),
-        foundation.types,
-        foundation_prelude(inputs.length(), foundation)
-    )
+    parse_in_roles(inputs, foundation.types, foundation_prelude(inputs, foundation), first_library)
 
 
 -- The same, with a prelude of the test's own over the test base.
@@ -282,7 +267,7 @@ pure func parse_modules_with_prelude(
     first_library: Int,
     prelude: ModuleInput
 ) -> Result[ParsedProgram, Diagnostic]:
-    parse_in_roles(inputs.in_library_roles(first_library), test_base().types, prelude)
+    parse_in_roles(inputs, test_base().types, prelude, first_library)
 
 
 -- A test suite root as the loader prepares one: `root` at 0 imports `library`

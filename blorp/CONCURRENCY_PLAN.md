@@ -4851,7 +4851,8 @@ a chained call, `first`, as every builtin call's translation does. No 4f
 program reaches it: a call of `guard` goes to guard's instance, whose body
 calls the operation on its parameter, so a chain's receiver is that call's
 argument (the specialize case "a chained guard call passes its receiver's
-call"). 4g's `take` and `put` are where a chain first reaches it.
+call"). 4g found that no wrapper's body could reach it either, and made it
+reachable by calling kernel operations directly ("Landing 4g results").
 
 **Line ceilings, corrected by the coordinator** (standing delegation,
 2026-11-30), from the growth audit:
@@ -4979,6 +4980,193 @@ at 4 threads, with no report. GCC builds the pool program with
   the programs, main drops a cell last.
 - **A cell stored in a module constant** is refused by emit, not by check:
   check rejects the impure `guard` in a constant, so none can reach emit.
+
+### Landing 4g results
+
+**What landed:** `kernel.take`, `kernel.put` and `update`, with no seed
+rotation, since `src` imports no kernel. Nothing calls `update` yet. The
+design is the "Landing 4g design" addendum to
+`build/concurrency/landing4f/DESIGN.md`, after a soundness review. The
+evidence is in the main checkout's `build/concurrency/landing4g-evidence/`.
+- **One call target.** A call of `guard`, `take` or `put` is the operation
+  itself at its caller: check gives kernel operations a direct runtime
+  contract, as it gives `append` (`declared_call_target`), keyed on the
+  operation. Specialization makes each a
+  `CellCall(KernelOperation, RecordInstanceId)` naming the cell's record
+  instance, whose `LockedValue(T)` is T's one source. `guard` left 4f's
+  record construction. Verify and emit refuse a cell's construction, and
+  4f's two Void cases are gone: Void passes its unit byte, as calls do.
+- **Owned operands.** `cell_owned_operands` gives one row per operation:
+  guard `[True]`, take `[False]`, put `[False, True]`.
+  - **Own** passes a `CellCall` with `OwnedPositions` from that row. Its
+    label scan counts a cell's owned operand as it counts an in-place one,
+    so a parameter moved into a cell is owned, and a caller's last use moves
+    in.
+  - **Verify** turns an owned row's transfer into its borrow and refuses a
+    lent value there. `verify_argument` refuses an unmanaged value where T is
+    managed, and a transfer of the cell.
+- **The C,** per cell instance:
+  - **`blorp_record_take_N`** locks, then moves the slot out.
+  - **`blorp_record_put_N`** refuses a cell no take locked
+    (`blorp_kernel_require_taken`, "a value was put into a cell that was not
+    taken"), stores, then unlocks.
+  - **Neither dups.**
+- **The library kernel** has private `take`, `put` and `update`.
+  `Guarded`'s comment states the cycle rule: no value put into a cell may
+  reach that cell, directly or through other cells.
+
+**4f's obligation is met:** no wrapper is called. These are count
+operations, the atomic adds and subtracts of a normal build. They were
+counted by the Stage 1 probe's `count_ops.py`, because
+`scripts/attribution/instrument_rc.py` no longer parses today's C.
+
+| Program | 4f | 4g |
+| --- | ---: | ---: |
+| 1,000 cells made through `share` | 6,003 | 4,003 |
+| 1,000 updates appending to a List | (no take or put) | 2,002 |
+
+- **Each `guard`** drops from 2 count operations to 0.
+- **The 2 left per update** are own's dup of `next`, read out of the step's
+  tuple, and the tuple's drop. Own does that for any field of a by-value
+  record that dies at once. `NEXT.md` records it beside landing 6's record
+  reuse.
+
+**`first`, corrected.** 4f's results said 4g's `take` and `put` would reach
+`translate_cell`'s `first`. They could not: check builds a kernel
+operation's call only as its builtin's body, over the parameters. Direct
+calls make it reachable, and `value.same().guard()` passes its receiver's
+call as the cell's operand. Dropping `first` would not change the tree,
+since it only spares a re-translation. So the case checks the shape, and the
+direct-target bite fails it.
+
+**`update`:**
+- **A named function step is a direct call,** with no closure; the design
+  shows the C. 1,000 appends make 2 allocations, the cell and its List, which
+  grows in place, against 1,001 when the step keeps the old List.
+- **A capturing closure step is not.** It is called through its operations
+  and only lent the taken value, so each append copies: the review's probe
+  of 1,000 such updates made 2,001 allocations. Landing 5's steps must be
+  named functions, or each operation copies its state; `NEXT.md` records it.
+
+**Limits, recorded in landings 5 and 6:**
+- **No kernel step may park.**
+- **A kernel step that captures copies its state** (above).
+- **Landing 6 reopens a scoped form** for a taken cell.
+
+**Lines,** net, against `c3866538b` (`lines.txt`), with the coordinator's
+ceilings from the design:
+
+| Phase | Net | Estimate |
+| --- | ---: | --- |
+| Syntax and namespace | +22 | 25 to 30 |
+| Check | +13 | 5 to 10 |
+| Specialize | +17 | 15 to 25 |
+| Own and evaluate | +49 | 38 to 48 |
+| Verify | +53 | 50 to 65 |
+| Emit and runtime C | +27 | 15 to 35 |
+| Library | +26 | 15 to 20 |
+| **Production** | **+207** | ceiling +240 |
+| **Tests** | **+589** | ceiling +990 |
+
+**Tests:**
+- **Check,** 16, 3 of them new: a user module declaring `kernel.take` or
+  `kernel.put`, take's and put's contracts, and a pure function that calls
+  `take`.
+- **Specialize,** 9: guard makes its cell at its caller, a chained guard's
+  operand is its receiver's call, take and put name the cell they are given,
+  and `update` calls its step directly on the taken value.
+- **Own and verify,** 12:
+  - own: guard acquires a live value and moves its last use; put moves or
+    acquires its value, and take and put borrow the cell; a parameter moved
+    into a cell is owned;
+  - verify, on altered owned IR: a lent guard, a lent put, a transfer of
+    take's or put's cell, a cell call on a record that is not a cell, and a
+    cell's construction are each refused; an Int cell's guard and put
+    verify.
+  - 4f's read and environment cases were reshaped, since a marked cell's
+    construction is now refused first. The read is in main, and the
+    environment is made by guard.
+- **Runtime,** 9 in `guarded_cell_suite`. The new ones are take and put
+  round trip, two threads adding 1,000 each through take and put, and an
+  untaken put that aborts; the Void cell is now taken and put too.
+- **End to end,** 2 new programs: `updates` at 2 allocations, and
+  `updates_copying` at 1,001.
+- **Test support.** `parse_kernel_modules` lets the test kernel import the
+  base, as the library kernel imports `_base: Void`, and replaces 4f's
+  `parse_modules_in_roles`; `parse_in_roles` takes `first_library` again.
+
+**Bites,** each in its own build (`bites/`):
+
+| Change | Result |
+| --- | --- |
+| guard's row `[False]` | guard's own case and the label case fail |
+| put's row `[False, False]` | put's own case fails |
+| take's row `[True]` | the transferred-cell case fails |
+| The kernel group's restriction narrowed to guard | the take-or-put declaration case fails |
+| The label scan's cell arm dropped | the label case fails |
+| Kernel operations not called directly | the chained-guard and direct-step cases fail |
+| take and put find their cell in their result | their specialize case fails |
+| A lent value accepted at an owned row | the lent guard and put case fails |
+| An unmanaged value refused at an owned row | the Int cell case fails |
+| A counted record accepted as a cell | the non-cell case fails |
+| A cell's construction accepted | the construction case fails |
+| take's contract returns the cell | the contract case fails |
+| take made pure | the pure-caller case fails |
+| put's held check dropped | the untaken-put abort case fails |
+| take's lock dropped | the round-trip and two-thread cases fail |
+| put's unlock dropped | the round-trip case fails |
+
+**Fixture C** (`fixture-diff/`): every e2e fixture, compiled by the base
+`040f5d358` and by 4g against the same library. All 804 give the same status,
+stdout and stderr, and the 669 that compile give byte-identical C. 4f's two
+kernel programs change C by design: their calls of `guard` are now the make
+itself.
+
+**Cost,** `self-compile-cost c3866538b HEAD --rounds 3`, on `612ed832c`
+(`cost/`), fixed-input row:
+
+| Measure | Base | 4g | Change | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Allocations | 13,602,013 | 13,602,013 | +0.0000% | +0.01% |
+| Peak heap, bytes | 201,778,346 | 201,778,346 | +0.0000% | +0.01% |
+| Instructions, median of 3 | 14,539,185,118 | 14,550,014,554 | +0.0745% | ±0.5% |
+
+The fixed-input C is identical. The instruction samples overlap: base
+14.533G to 14.544G, 4g 14.540G to 14.551G. The own-source row grows with the
+source: allocations +0.1757%, peak heap +0.1245%, instructions +0.2169%. The
+run before the review, on `8a2c1b8a4` against `040f5d358`, gave +0.0177%
+(`cost-8a2c1b8a4/`).
+
+**Linux,** in the cached test images (`linux/run.sh`), on the final C:
+- **Sanitizers:** the probe and the four kernel programs built with
+  `-Werror`, ASan and UBSan, by clang 18.1.3 and GCC 13.3 on arm64 and by
+  GCC 13.3 on amd64. Every probe mode balances under the strict leak check.
+  The taken drop and the untaken put each abort with exit 134. Each program
+  runs at memory diagnostics 0 and 1 and at 1 and 4 threads.
+- **ThreadSanitizer,** clang and GCC on arm64 at `-O1` and `-O2`, three
+  runs each, with no report: the probe's last drop on a thread, its racing
+  drops, and two threads' takes and puts.
+
+**Gate,** on `612ed832c`, rebased onto `c3866538b` and its reset e2e
+instruction ceilings: `make -C blorp compiler && make -C blorp test
+INSTRUCTION_CHECK=on` exits 0, with 4,061 cases passed and none failed
+(`gate.log`; load average 8.0 before and 3.7 after, in `gate-commit.txt`).
+On the old base, `82c9e024d`, two runs had failed only on three ceilings
+outside the kernel, which `82c9e024d`'s own compiler also exceeded under
+load (`chain-probe/`, `gate-run1.log`, `gate-82c9e024d-run2.log`).
+4g landed stacked on ParallelList step 0 (`de5c52c2a`), which also changes
+check's `callables.brp` and `inference.brp`, on main's `daba2d42b`. The
+stack's gate there passed 4,082 cases with none failed (`land-gate2.log`),
+and CI run 46570981635 covers it.
+
+Fixture C was measured on `8a2c1b8a4`, before the review's fixes, which
+renamed `blorp_kernel_require_taken`, shared own's per-argument scan in
+`carried_each`, and changed only comments in other production code.
+
+**Not covered:**
+- **Nothing calls `update` in the library.** Landing 5 is its first user.
+- **Take and put across threads** are proved only by the direct-C probe.
+- **The scoped form** is recorded for landing 6.
 
 ## Landings
 
@@ -5129,20 +5317,23 @@ compiled code.
      - the `Guarded[T]` type, and its constructor, `kernel.guard`.
 
      See "Landing 4f results".
-   - **4g. `kernel.take`, `kernel.put` and `update`.**
-     - specialization makes `take` and `put` call targets that name the
-       cell's record instance, `TakeCell` and `PutCell`, as `join` becomes
-       `JoinTasks`;
-     - own passes `PutCell` with `OwnedPositions([False, True])`, the rule
-       owned user parameters have, and verify's owned-row rule requires a
-       transferred value at position 1 when T is managed. In-place reuse
-       lends operand 0 when it cannot move it, so it cannot express this;
-     - neither dups: `take` moves the slot out to its owned result, and
-       `put` moves its value in. They are paired by structure, not checked
-       at run time beyond `put` refusing an unlocked cell, and nothing may
-       park between them;
-     - decide whether `put`'s and `guard`'s wrappers own their value, so
-       a caller's last use moves in (see "Landing 4f results").
+   - **4g. `kernel.take`, `kernel.put` and `update`:**
+     - a call of `guard`, `take` or `put` is the operation itself at its
+       caller, as a call of `append` is, and specialization makes it one
+       call target that names the cell's record instance,
+       `CellCall(KernelOperation, RecordInstanceId)`, as `join` becomes
+       `JoinTasks`. `guard` leaves 4f's record construction;
+     - own passes it with `OwnedPositions`, from one row per operation:
+       guard `[True]`, take `[False]`, put `[False, True]`. Its label scan
+       counts a cell's owned operand as it counts an in-place one, so a
+       parameter moved into a cell is owned. Verify requires a transferred
+       value at each owned row where T is managed. In-place reuse lends
+       operand 0 when it cannot move it, so it cannot express this;
+     - none dups: `take` moves the slot out to its owned result, and `guard`
+       and `put` move their value in. Take and put are paired by structure,
+       not checked at run time beyond `put` refusing a cell no take locked.
+
+     See "Landing 4g results".
 
    **No seed rotation.** Every native keeps its label and contract, so the
    modules that `src` imports do not change.
@@ -5203,7 +5394,18 @@ compiled code.
      impure work" since landing 3, names the impure counterpart instead
      (`PARALLEL_CALLBACK_HELP` in `check/render.brp`);
    - Spike K's design changes 1, 2, 3, 5 and 6, so a cancel never claims a
-     join's wait.
+     join's wait;
+   - no kernel step may park: a pure step may run `parallel_map` or a
+     `concurrent:` block, which park its fiber from this landing, and a
+     fiber that parks holding a cell's lock deadlocks its carrier, since
+     another fiber's `update` sleeps it and fibers never leave their carrier.
+     Enforce it by a check rule, or by a count of held cells per carrier
+     that `park` aborts on, as Go's "schedule: holding locks" does ("Landing
+     4g results");
+   - each kernel step a named function: `update` calls a capturing closure
+     step through its operations and only lends it the value, so the step
+     copies the state it changes, 2,001 allocations for 1,000 appends
+     ("Landing 4g results").
 
    The first user is the e2e test driver, which runs its cases as processes
    with timeouts: exactly the MVP's shape, outside compiler source.
@@ -5216,6 +5418,11 @@ compiled code.
    It waits for in-place reuse of a uniquely owned record, a compiler change
    of its own, which must exclude kernel cells. Without it, Spike K's channel
    messages allocated twice each.
+
+   It reopens a scoped form for a taken cell, which 4g recorded for later.
+   Its channel operations take, run an impure claim and put back, and a
+   selection holds several cells at once, so `update`'s argument, a pure
+   step with no early exit, no longer covers every take.
 
 **Only for a named workload that needs them:**
 
