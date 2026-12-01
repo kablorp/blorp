@@ -13,6 +13,8 @@ superlinear algorithms (see "Option (a) results"). Keith approved option (b),
 elaborating library bodies only when they are reached, on 2026-11-16 with
 all four recommendations (see "Decisions"); its landing is in review (see
 "Option (b) results"). Options (c), (d) and (e) are not recommended.
+Method-family admission stopped probing every trait method in every module
+on 2026-12-01 (`2c5c39450`; see "Method-family admission").
 
 ## Findings
 
@@ -331,6 +333,81 @@ to 12,785,726,615 (-0.027%), peak heap unchanged, C identical; hello -O0
 336.6 M to 240.1 M (-28.7%), -O2 106.3 M to 73.7 M (-30.7%), allocations
 109,983 to 69,549 (-36.8%).
 
+## Method-family admission
+
+Landed as `2c5c39450` on 2026-12-01. The diagnosis, brief, logs and raw samples
+are in the main checkout's ignored `build/prelude-trait-cost/` (`REPORT.md`,
+`BRIEF.md`, `landing/`).
+
+**Finding.** Every trait method declared in `_base` cost every module of every
+compile, whether or not anything imported or implemented it. Selecting a type
+also makes a method import of its module (`bind`), so each user module has
+nine method imports into `_base`, which declares every prelude trait. For
+each module, `admit_module_families` listed every import target's method
+names, once per import, and `admit_method_family` probed every import for
+each name. `_base` provides no implementation, so every probe into it failed.
+Admission was 9.8% of hello world's compile and 34% of a 64-module chain's.
+It carried 78% of the chain's growth from `Bitwise` (`12fa4b870`): +129 M
+instructions, against +28 M on hello. Each trait method declared in `_base`
+cost about 2.5 M on hello and 15 M on the chain.
+
+**Change.** Admission builds a `FamilyIndex` once per program: each module's
+method names, and whether it provides an implementation. Each module lists a
+target's names once, in the old order. It probes only imports whose target
+provides an implementation, with the old predicate. Each name keeps its
+offers as a `FamilyOffers`: none, one, or the first and the first that
+differs from it. The old fold stops at the first differing method, so those
+two decide it.
+
+**Measurements.**
+
+- **Setup:** Apple M4, macOS 26 (Darwin 25.6.0), Apple clang, seed
+  `blorp-seed-1fe75bbd0706`. Base `ef89a0b4a`, candidate `2c5c39450`'s tree;
+  other sessions shared the machine.
+- **Self-compile,** `self-compile-cost ef89a0b4a <candidate> --rounds 3`:
+  - fixed-input C identical (`8a492c6f47ccead6`);
+  - allocations 13,828,144 to 13,828,386 (+0.0018%; ceiling +0.01%);
+  - instructions 14,805.0 M to 14,767.4 M (−0.25%; ceiling +0.1%);
+  - own source +0.047% allocations, −0.17% instructions.
+- **Hello world and the chain:** `-O0` strict-leak test compilers, the
+  embedded library, output paths of equal length, minimum of three
+  alternating runs. The C is identical for both.
+
+  | Program | Instructions | Allocations |
+  | --- | --- | --- |
+  | hello world | 464.4 M to 430.7 M (−7.3%) | 44,474 to 44,517 (+0.10%) |
+  | 64-module chain | 1,206.1 M to 934.6 M (−22.5%) | 98,040 to 98,211 (+0.17%) |
+
+  The ceilings were at least −5% and −18% for instructions, and at most
+  +0.2% and +0.4% for allocations.
+- **Bitwise,** measured on the spike at `334d30d43`: hello +28.3 M becomes
+  +19.1 M, and the chain +129.2 M becomes +57.6 M.
+- **Lines:** production +211 −63 (+148 net; the ceiling, set from the spike,
+  was +172), tests +172.
+- **Tests:** four characterization tests in `test_receiver_scopes.brp`, which
+  passed before the change. Each is proved by a mutation that fails it:
+  - keeping the second offer;
+  - dropping the module's own binding;
+  - ignoring `provider_owns_method`'s receiver;
+  - visiting names in reverse;
+  - never recording a differing offer.
+- **Review:** 0 blockers.
+  - The two should-fixes are fixed. A `held_here` field replaces a
+    positional own-name count, which also made the reversed-visit mutation
+    buildable. An explicit invariant replaces a fabricated default row.
+  - Of the four nits, three are fixed. `FamilyIndex` keeps two lists: one
+    dictionary of rows measured +0.046% fixed-input allocations.
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 (296 suites,
+  4,138 tests), and Seed CI run 46610027981 was green.
+
+**Follow-ups.**
+- **Inherited families.** The families a module receives through the prelude
+  or `_methods` are the same in every receiving module. Folding them once per
+  implicit source would remove admission's remaining 10.9 M on hello and
+  137.7 M on the chain (spike figures).
+- **`callables.receiver_functions`** has the same shape: it walks every
+  import's whole target scope, nine times through `_base` per user module.
+
 ## Options not recommended
 
 - **(c) Treat the embedded library as checked, check `--library-root` fully.**
@@ -355,7 +432,8 @@ to 12,785,726,615 (-0.027%), peak heap unchanged, C identical; hello -O0
   growth term.
 - Lexing costs about 250 instructions per byte and parsing about 370 at
   -O2 (2,300 and 1,200 at -O0).
-- `admit_receivers` is 3.7% of hello at -O0, and
+- `admit_receivers` was 3.7% of hello at -O0 (its admission is now cut; see
+  "Method-family admission"), and
   `prepare_equality_availability` 177 M of the self-compile.
 - The shared busy check is a race: sessions waiting on it start in the same
   gap, so several e2e runs often overlap. `self-compile-cost` checks only

@@ -277,8 +277,13 @@ done.
     time quadratic in their number. Keith approved option (b) on 2026-11-16:
     checking elaborates a library body only when the program reaches it, and
     `make test` checks the whole library. Its landing is in review.
+  - **Landed:** method-family admission probes only the imports that can
+    offer a family (`2c5c39450`, 2026-12-01): hello −7.3% and a 64-module chain
+    −22.5% instructions, C identical.
   - **Next:** a faster lexer and parser, which then carry most of a small
-    compile's cost (the plan's "Adjacent problems").
+    compile's cost (the plan's "Adjacent problems"). Two candidates follow
+    admission, in the plan's "Method-family admission": inheriting the
+    prelude's families once, and the same fix for `receiver_functions`.
 - **Cost quirks:** [`COST_QUIRKS_PLAN.md`](COST_QUIRKS_PLAN.md).
   - **Status:** Keith approved four stacked landings on 2026-11-12: L1,
     interpolation as one left-nested chain; L2, loop iterations ending the
