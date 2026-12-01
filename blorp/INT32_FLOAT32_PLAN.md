@@ -9,7 +9,11 @@ should-fixes and nits, all folded in.
 **Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
 blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
-on 2026-11-30 (results below); L1a is next.
+on 2026-11-30 (results below); L1a is next. On 2026-12-01 Keith settled
+the open conversion question: Float to Int32 or UInt8 composes a named
+rounding with Int's `clamped_to_int32` or `clamped_to_uint8`, so L1a has no
+Float primitives ("Conversions"). He also folded UInt8's native bit
+operations into W5: L1a adds them and L3 uses them.
 
 ## Problem
 
@@ -219,8 +223,9 @@ that owns it, as UInt8's L0 set up. L1 adds one arm to each.
     to_string, to_int}` and `int.wrap_to_int32`;
   - `float32.{add, subtract, multiply, divide, remainder, to_string, equals,
     less_than, to_float}` and `float.to_float32`;
-  - `float.to_int32` and `float.to_uint8`, primitives because `float.brp`
-    cannot import `int32` or `uint8` without a cycle ("Conversions");
+  - `uint8.{bit_and, bit_or, bit_xor, shift_left, shift_right}`, with
+    `IntegerBitwiseBuiltin` carrying the `IntegerFormat` its other integer
+    operations carry (Keith, 2026-12-01);
   - `int.to_float32`, if Q4 agrees.
 - **Float conversions name their direction.** A conversion between Float
   formats is `FloatConvertBuiltin(FloatConversion)`, never a pair of
@@ -398,9 +403,10 @@ if(value<-(double)FLT_MAX){return -FLT_MAX;}
 return (float)value;
 }
 
-/* Not spiked; written as blorp_float_to_int is. */
-int32_t blorp_float_to_int32(double value){if(isnan(value)){return 0;}if(value>=0x1p31){return INT32_MAX;}if(value<=-0x1p31){return INT32_MIN;}return (int32_t)value;}
-uint8_t blorp_float_to_uint8(double value){if(isnan(value)||value<=-1.0){return 0;}if(value>=256.0){return UINT8_MAX;}return (uint8_t)value;}
+/* 2026-12-01, not spiked: UInt8's shifts, as Int's are. A count outside 0
+   to 7 gives 0; and, or and xor are the plain operators. */
+uint8_t blorp_uint8_shift_left(uint8_t value,int64_t count){return count<0||count>=8?0:(uint8_t)(value<<count);}
+uint8_t blorp_uint8_shift_right(uint8_t value,int64_t count){return count<0||count>=8?0:(uint8_t)(value>>count);}
 float blorp_int_to_float32(int64_t value){return (float)value;}
 ```
 
@@ -423,17 +429,21 @@ module it cannot import, it declares the builtin privately, as
 | **Int** | — | `to_int32` (Option), `wrapped_to_int32`, `clamped_to_int32`: `int32` | `to_uint8` (Option, exists), `wrapped_to_uint8`, `clamped_to_uint8`: `uint8` | `to_float` (nearest; `int` after G1) | `to_float32` (one rounding, `int.to_float32`, Q4): `float32` |
 | **Int32** | `to_int`: `int32` | — | `to_uint8` (Option), `wrapped_to_uint8`, `clamped_to_uint8`, through `to_int()`: `int32` | `to_float` (exact): `int32` | `to_float32` (one rounding: exact to Float, then narrowed): `int32` |
 | **UInt8** | `to_int` (exists): `uint8` | `to_int32` (total): `uint8` | — | `to_float` (exact): W6, or L3 if W6 has not landed it | `to_float32` (exact, for colours): `uint8` |
-| **Float** | `truncate`, `floor`, `ceiling` and `round` (`float`, 2026-11-30; `to_int` before) | `to_int32` (truncates, saturates, NaN gives 0; `float.to_int32`): `float` | `to_uint8` (the same; `float.to_uint8`): `float` | — | `to_float32` (nearest, infinity beyond): `float` |
-| **Float32** | `to_int` (through Float): `float32` | `to_int32`: `float32` | `to_uint8`: `float32` | `to_float` (exact): `float32` | — |
+| **Float** | `truncate`, `floor`, `ceiling` and `round` (`float`, 2026-11-30; `to_int` before) | a rounding, then Int's `clamped_to_int32`: `x.round().clamped_to_int32()` (2026-12-01) | a rounding, then `clamped_to_uint8` | — | `to_float32` (nearest, infinity beyond): `float` |
+| **Float32** | `truncate`, `floor`, `ceiling` and `round` (through Float): `float32` | a rounding, then `clamped_to_int32` | a rounding, then `clamped_to_uint8` | `to_float` (exact): `float32` | — |
 
-**Open since 2026-11-30 (Keith decides):** Float's conversion to Int now names
-its rounding (`floor`, `ceiling`, `round`, `truncate`). The Float and Float32
-rows' `to_int32`, `to_uint8` and `to_int` truncate without saying so, as
-`to_int` did; they should follow the same naming before L1 lands them.
+**Decided, Keith, 2026-12-01: compose.** Float's conversion to Int names its
+rounding (`floor`, `ceiling`, `round`, `truncate`, all returning Int). Float
+and Float32 get no `to_int32`, `to_uint8` or `to_int` of their own, which
+would truncate without saying so. A rounding composes with Int's narrowing:
+`x.round().clamped_to_int32()`. Rounding to Int saturates and gives 0 for
+NaN, and clamping then saturates at the narrower ends, so the result is the
+one a direct saturating conversion would give. The `float.to_int32` and
+`float.to_uint8` primitives, and their C helpers, are gone from L1a.
 
-The README says that `to_int32()` returns an Option only on Int, where a
-value can be out of range without a rounding question, and is total on
-Float, Float32 and UInt8. `UInt8.to_int32` and `UInt8.to_float32` are
+The README says that `to_int32()` returns an Option on Int, where a value
+can be out of range without a rounding question, and is total on UInt8.
+Float and Float32 compose a named rounding with `clamped_to_int32()`. `UInt8.to_int32` and `UInt8.to_float32` are
 widenings, every UInt8 fitting exactly, so they are total under G12's
 widening row; G12's table names only `to_int()` and `to_float()` there, and
 this extends the row to the new widths (coordinator, 2026-11-30, round-2
@@ -830,7 +840,10 @@ test fails. Each landing rebases onto main and re-measures its costs there.
 - **Problem:** `type Int32 = builtin` is "unknown builtin type".
 - **Change:**
   - `Int32Format` and its arms, as in the spike, and the `Int32` word;
-  - the twelve labels, `float.to_int32` and `float.to_uint8` among them;
+  - the ten Int32 labels;
+  - UInt8's five bit labels, with `IntegerBitwiseBuiltin` carrying an
+    `IntegerFormat`, its contract, `evaluate`'s arm and emit's C per format
+    (Keith, 2026-12-01);
   - `INT32_ARITHMETIC_RUNTIME`, and `blorp_int32_wrap` for conversions into
     Int32;
   - `Int32Constant`, with its operations unhosted;
@@ -874,7 +887,8 @@ test fails. Each landing rebases onto main and re-measures its costs there.
     - division and remainder by zero, and `-INT32_MIN`;
     - `-2147483648` accepted as an Int32 literal;
     - a `List[Int32]`, a literal pattern, and literals typed by context;
-    - Float to Int32 and to UInt8 at NaN and both ends;
+    - UInt8's bit operations on fixtures with their own `uint8.bit_*`
+      declarations, with shift counts -1, 0, 7, 8 and 64;
   - rejections, with exact text:
     - `2147483648` and `-2147483649`;
     - mixing, with the Q5 help and the declaration hint;
@@ -891,11 +905,12 @@ test fails. Each landing rebases onto main and re-measures its costs there.
     `test_codegen/test_emit` case that reads the definition's C;
   - `blorp_int32_wrap` replaced by a cast fails the same suite's conversion
     case;
-  - `blorp_float_to_int32` without its NaN guard, and `blorp_float_to_uint8`
-    without its `<= -1.0` guard, each fail the C runtime test, which runs
-    under `-fsanitize=address,undefined` as its siblings do. On arm64 a bare cast of NaN
-    saturates or gives 0, so only the sanitizer catches a missing guard; the
-    edge table holds -0.5, -1.0, 255.9, 256, ±2^31 and their neighbours.
+  - `blorp_uint8_shift_left` or `blorp_uint8_shift_right` without its
+    count guard fails the C runtime test, which runs under
+    `-fsanitize=address,undefined` as its siblings do: a count of 64 or -1
+    is undefined behaviour once promoted to `int`;
+  - `uint8.bit_and` emitted as Int's helper fails a `test_emit` case that
+    reads its C.
 - **Acceptance:** tests above; fixtures and fixed-input C identical; within
   the L1a ceilings.
 
@@ -1011,6 +1026,9 @@ with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`.
     `float32.brp`, each computing in Float and rounding once;
   - `uint8.brp`'s `wrapped_to_uint8`, `clamped_to_uint8`, and UInt8's Q5
     help;
+  - `uint8.brp`'s `implements Bitwise for UInt8` on the `uint8.bit_*`
+    natives instead of a round trip through Int, with `bit_not` as `bit_xor`
+    with 255 (Keith, 2026-12-01);
   - the prelude (Q1);
   - the README's numeric types section, saying:
     - a literal bound to a name is a Float; annotate it to use another
@@ -1064,7 +1082,7 @@ re-measured on main at landing time before it binds.
 | Landing | Production lines | Fixed input | Own source | Hello world |
 | --- | --- | --- | --- | --- |
 | L0 | at most 450 gross, +100 net | C identical; allocations +0; instructions at most +0.1% | reported | +0 |
-| L1a | at most +180 net | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
+| L1a | at most +210 net (was +180; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
 | L1b | at most +840 net | C identical; allocations at most +100; instructions at most +0.15% | reported | at most +15 |
 | L2 | `bootstrap.env` only | — | — | — |
 | L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
@@ -1074,8 +1092,12 @@ re-measured on main at landing time before it binds.
   grows with the source and is reported. L0's instruction ceiling and the
   spike's +0.065% are within 0.05%, so L0 measures with `--rounds 5`.
 - **The allowances,** not compiled:
-  - L1a, over the spike's +134: the two Float primitives, Q5 and the range
-    helps, and the grammar and help names;
+  - L1a, over the spike's +134: Q5 and the range helps, and the grammar
+    and help names. On 2026-12-01 the coordinator moved L1a's ceiling from
+    +180 to +210 under the standing delegation, after Keith's two decisions
+    that day. The two Float primitives (about 15 lines) are gone, and UInt8's
+    bit operations (about 45, an estimate, so a growth-audit trigger) are
+    in;
   - L1b, over +741: `int.to_float32`, `WrittenFloat`, `DeferredLiteral`,
     `FloatConversion`, the reworked hint and verify's own check;
   - L3, over the spike's 324 library lines: the table's added pairs.
