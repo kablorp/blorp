@@ -237,7 +237,7 @@ These ordinary source helpers are loops. `map` and `filter` append to a local
 accumulator that each append consumes, so they visit every element once, grow
 the result in place and use constant C stack.
 
-`parallel.brp` declares `parallel(values: List[A], pipeline: pure
+`parallel_list.brp` declares `parallel(values: List[A], pipeline: pure
 (ParallelList[A]) -> ParallelList[B]) -> List[B]` and the `ParallelList`
 operations `map` and `filter`, which the prelude selects. Each is a thin
 wrapper over a private native, `concurrency.parallel_map` or

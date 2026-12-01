@@ -1141,7 +1141,7 @@ evens = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]
 
 A `ParallelList` offers `map` and `filter` and nothing else, and only
 `parallel` makes or opens one, so a program that builds one or matches on one
-is told "ParallelList.Underlying is private to module parallel". Each other
+is told "ParallelList.Underlying is private to module parallel_list". Each other
 use gets the general diagnostic for its construct:
 
 | In a pipeline | Rejection |

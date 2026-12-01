@@ -322,6 +322,21 @@ bound caps how many fibers run at once, and the call returns once every
 one has finished. A plain `for` is always sequential, even inside
 `concurrent:`, so a line still shows on its face whether it fans out.
 
+**Where it lives** (Keith, 2026-12-01: "the modules should be called
+parallel_list.brp and concurrent_list.brp. Generally, we want to orient
+modules around types where possible."):
+- `ConcurrentList` and `concurrently` live in
+  `standard_library/concurrent_list.brp`, with their own prelude row, because
+  modules are named for their types. `parallel.brp` became `parallel_list.brp`
+  for the same reason.
+- They are separate modules rather than `list.brp` because one module cannot
+  declare two functions of the same name ("duplicate function name"), so
+  `List.map` and `ConcurrentList.map` cannot share one. The entry point sits
+  with its type, because only the type's module can build its private variant.
+- `concurrent_list.brp` must reach the scheduler in `concurrency.brp` without
+  importing it, because every program reads the prelude. Landing 5's design
+  settles the boundary, as `parallel_map` reaches the pool through a native.
+
 Landing 5 settles two details:
 - **The bound.** `concurrent_map` required a limit, and `concurrently`
   keeps one, in a form landing 5 decides. The examples below leave it out.
@@ -5359,6 +5374,9 @@ compiled code.
        name and the bound. All fan-out goes through it (Keith, 2026-11-30;
        decision 10), so landing 5 also decides an effect-only operation on
        `ConcurrentList`, such as `each`, for fan-out with no results.
+       `ConcurrentList` and `concurrently` live in
+       `standard_library/concurrent_list.brp`, not in `concurrency.brp`
+       (Keith, 2026-12-01; see "Bounded fan-out with `concurrently`").
      - **`Duration`** is on main already, in `time`, in this plan's shape
        (`GAMES_PLAN.md` W0, landing 4): landing 5 reuses it. `elapsed`,
        `sleep` and `sleep_until` are in `time` too, in their pre-fiber

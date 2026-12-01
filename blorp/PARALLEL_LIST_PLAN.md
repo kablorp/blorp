@@ -1,6 +1,7 @@
 # `parallel` over a `ParallelList`: concurrency landing 3b
 
-Status: landing 3b is done. Keith chose the API on 2026-11-30; step 0,
+Status: landing 3b is done; the module is now `parallel_list.brp` (see
+"Module rename" at the end). Keith chose the API on 2026-11-30; step 0,
 steps 1 to 3 and the parallel compaction for `filter` landed as the results
 sections below record.
 
@@ -41,6 +42,8 @@ with `map` and `filter`; no `to_list`; input order; fusion deferred;
 
 One module, `standard_library/parallel.brp`, holding `ParallelList`,
 `parallel`, `map`, `filter` and two private natives.
+
+(Renamed `parallel_list.brp` on 2026-12-01; see "Module rename" at the end.)
 
 - **Free names.** `lex.brp:810-839` reserves neither `parallel` nor
   `ParallelList`. No `parallel/` folder exists, and none may: the loader
@@ -732,3 +735,12 @@ allocations, +0.0112% peak heap, +0.1627% instructions.
 INSTRUCTION_CHECK=on` exits 0 with 4,148 passed and none failed (`gate.log`).
 This record's cost, lines and gate paragraphs were added after it; nothing
 else changed.
+
+## Module rename
+
+Keith, 2026-12-01: "the modules should be called parallel_list.brp and
+concurrent_list.brp. Generally, we want to orient modules around types where
+possible." `standard_library/parallel.brp` became `parallel_list.brp`, and the
+prelude row `parallel_list: parallel, ParallelList`. Messages now say "module
+parallel_list". Landing 5's `ConcurrentList` follows in `concurrent_list.brp`
+(`CONCURRENCY_PLAN.md`). The sections above keep the old name as history.

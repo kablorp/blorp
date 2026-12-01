@@ -25,7 +25,7 @@ Blorp can sort a List but cannot keep one sorted or search one by halving it.
 ## Background
 
 - **Precedent for the representation.** `ParallelList[T]`
-  (`standard_library/parallel.brp`) and `Random` wrap their data in a
+  (`standard_library/parallel_list.brp`) and `Random` wrap their data in a
   private variant, so only their module builds or reads one. Root
   `AGENTS.md` asks for "types that cannot disagree with themselves". A
   private variant makes "sorted" a fact the type keeps.
