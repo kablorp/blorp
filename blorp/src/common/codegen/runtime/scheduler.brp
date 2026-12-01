@@ -1,0 +1,200 @@
+-- The fiber scheduler's core (FIBERS_PLAN.md, "The C runtime"): block
+-- scopes that start tasks as fibers and wait for them, the ready queue, the
+-- inbox of wakes from helpers, and the carrier, which is the thread waiting on
+-- an outermost scope. A fiber waits on a scope's children or on a blocking
+-- job, through FIBER_RUNTIME's wait word and permit, so no wake is lost. It
+-- comes after FIBER_RUNTIME and BLOCKING_RUNTIME, and supplies the
+-- blorp_kernel_queue that BLOCKING_RUNTIME declares. Nothing emits it yet:
+-- step 5b is its first user.
+SCHEDULER_RUNTIME: String =
+    raw
+        |
+        |#include <stdatomic.h>
+        |#include <stddef.h>
+        |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |/* Lock order. A task's leave lock, which cancellation brings, comes before the blocking pool's lock and before a run
+        |   call's kill lock, and those two are never held together. The fork lock is innermost: nothing is taken under it,
+        |   and only the fs readers' ended-pipe mutex may be held when it is taken, so a helper's cancel pipe, made under it,
+        |   is made after the pool's lock is released. The inbox lock, the console line lock and the fiber cache lock are
+        |   leaves. No fiber switches away holding a kernel lock, which FIBER_RUNTIME refuses. */
+        |struct blorp_scope;
+        |/* One fiber of a block, in the frame of the task that opened its scope, as the job struct emit writes. Its scope owns
+        |   it until the scope's wait returns (Spike K's design change 2). */
+        |struct blorp_task {
+        |    struct blorp_fiber *fiber;     /* from its start until its carrier destroys it, after the fiber's last switch */
+        |    struct blorp_scope *scope;     /* the scope that started it, which outlives it */
+        |    void (*entry)(void *argument); /* its work, which runs on the fiber */
+        |    void *argument;
+        |    struct blorp_task *next;       /* while it is queued: ready, or in the inbox */
+        |    size_t open;                   /* scopes it opened whose wait has not returned, whose records are in its frame */
+        |};
+        |/* A block's tasks, in the frame that opened it. */
+        |struct blorp_scope {
+        |    struct blorp_task *parent;     /* the task that opened it and waits for it; NULL off a fiber, where the carrier waits */
+        |    size_t children;               /* started and not yet finished */
+        |    uint64_t join;                 /* the parent's join wait, once it waits: only the last child's finish ends it */
+        |};
+        |/* Tasks linked through `next`, oldest first. */
+        |struct blorp_task_queue {
+        |    struct blorp_task *head;
+        |    struct blorp_task *tail;
+        |};
+        |/* The carrier's alone: only its thread, and the fibers it runs, touch it. */
+        |struct blorp_scheduler {
+        |    struct blorp_task_queue ready;
+        |    size_t jobs;                   /* blocking jobs submitted whose waits have not returned */
+        |    atomic_size_t live;            /* tasks started and not yet finished, which choice 1's check reads on any thread */
+        |};
+        |static struct blorp_scheduler blorp_scheduler;
+        |/* Wakes from helpers. A helper's completion queues its parked waiter here, never on a scheduler, and the carrier routes
+        |   it. Static, so a program pays nothing for it before its first scope. */
+        |static struct {
+        |    struct blorp_kernel_lock lock; /* guards `queued` */
+        |    struct blorp_task_queue queued;
+        |    struct blorp_idle idle;        /* where the carrier waits when nothing is ready */
+        |} blorp_inbox={BLORP_KERNEL_LOCK_INITIALIZER,{NULL,NULL},BLORP_IDLE_INITIALIZER};
+        |/* The task whose fiber the carrier is running on this thread; NULL on a thread's own context. */
+        |static _Thread_local struct blorp_task *blorp_task_running;
+        |static void blorp_scheduler_broken(const char *rule){
+        |fprintf(stderr,"error: scheduler invariant broken: %s\n",rule);
+        |abort();
+        |}
+        |static void blorp_task_queue_push(struct blorp_task_queue *queue,struct blorp_task *task){
+        |task->next=NULL;
+        |if(queue->tail==NULL)queue->head=task;
+        |else queue->tail->next=task;
+        |queue->tail=task;
+        |}
+        |/* For the blocking pool, whose won claim found `fiber` parked; on any thread. The fiber stays parked until the carrier
+        |   routes its task, so the task's scope, which waits for it, keeps its record alive, and the push is the caller's last
+        |   touch of it: the notify touches only the inbox. */
+        |void blorp_kernel_queue(struct blorp_fiber *fiber){
+        |struct blorp_task *const task=fiber->argument;
+        |blorp_kernel_lock(&blorp_inbox.lock);
+        |blorp_task_queue_push(&blorp_inbox.queued,task);
+        |blorp_kernel_unlock(&blorp_inbox.lock);
+        |blorp_idle_notify(&blorp_inbox.idle);
+        |}
+        |/* Choice 1: off a fiber, impure code runs only while no fiber is live. Pool threads run only pure code, and the thread
+        |   that waits on a scope runs only the carrier until it returns, so an in-place native never races the carrier. */
+        |static void blorp_scheduler_require_idle(void){
+        |if(atomic_load_explicit(&blorp_scheduler.live,memory_order_relaxed)!=0)blorp_scheduler_broken("impure code ran off a fiber while fibers are live");
+        |}
+        |/* At a native's call site: the running task, whose fiber runs the native as a blocking job, or NULL off a fiber, where
+        |   it runs in place, which choice 1 allows only while no fiber is live. */
+        |struct blorp_task *blorp_task_current(void){
+        |struct blorp_task *const task=blorp_task_running;
+        |if(task==NULL)blorp_scheduler_require_idle();
+        |return task;
+        |}
+        |/* Counts a finished task out of its scope. Only its carrier does, on its own context after the fiber's last switch, so a
+        |   scope that counts no children has none still running (Spike K's design change 1). One carrier would hide a
+        |   count-down moved onto the child's stack, since it finishes a fiber before it runs anything else, so the rule is
+        |   checked first: with several carriers, the parent could resume during the child's last switch. The last child's
+        |   count-down ends its parent's join. Nothing else ends a join (change 5), so the claim is lost only when the parent
+        |   has not armed it yet, and its wait will find no children. */
+        |static void blorp_scope_count_down(struct blorp_task *task){
+        |if(blorp_task_running!=NULL)blorp_scheduler_broken("a task was counted out of its scope before its fiber's last switch");
+        |atomic_fetch_sub_explicit(&blorp_scheduler.live,1,memory_order_relaxed);
+        |struct blorp_scope *const scope=task->scope;
+        |if(--scope->children!=0||scope->parent==NULL)return;
+        |if(blorp_wait_end(scope->parent->fiber,scope->join,0)==BLORP_WAIT_QUEUE)blorp_task_queue_push(&blorp_scheduler.ready,scope->parent);
+        |}
+        |/* A fiber's first frame. When the task's work returns, the fiber finishes and its carrier counts it out of its scope. */
+        |static void blorp_task_enter(void *argument){
+        |struct blorp_task *const task=argument;
+        |task->entry(task->argument);
+        |}
+        |/* Opens a block's scope. Off a fiber it is an outermost scope, whose wait makes the calling thread the carrier. */
+        |void blorp_scope_open(struct blorp_scope *scope){
+        |struct blorp_task *const parent=blorp_task_running;
+        |if(parent==NULL)blorp_scheduler_require_idle();
+        |else parent->open++;
+        |*scope=(struct blorp_scope){parent,0,0};
+        |}
+        |/* On the scope's opener: starts entry(argument) as a fiber of `scope`, which runs once the opener waits or parks. */
+        |void blorp_scope_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument){
+        |*task=(struct blorp_task){.fiber=blorp_fiber_create(blorp_task_enter,task),.scope=scope,.entry=entry,.argument=argument};
+        |scope->children++;
+        |atomic_fetch_add_explicit(&blorp_scheduler.live,1,memory_order_relaxed);
+        |blorp_task_queue_push(&blorp_scheduler.ready,task);
+        |}
+        |/* On the carrier, after the fiber's last switch. The records of the scopes the task opened died with its frame, so one
+        |   it did not wait for would leave its children running on them. Its stack goes back to the cache before the task is
+        |   counted out. */
+        |static void blorp_task_finish(struct blorp_task *task){
+        |if(task->open!=0)blorp_scheduler_broken("a task finished without waiting for a scope it opened");
+        |blorp_fiber_destroy(task->fiber);
+        |task->fiber=NULL;
+        |blorp_scope_count_down(task);
+        |}
+        |/* The carrier (choice 1): the thread that waits on an outermost scope runs every fiber until the scope's children have
+        |   finished. Each pass routes the inbox, then runs the tasks ready when it began. With none ready it idles until a
+        |   helper queues one; with no job in flight either, every fiber waits and nothing can wake one. */
+        |static void blorp_carrier_run(const struct blorp_scope *scope){
+        |while(scope->children!=0){
+        |/* Read before looking for work, so a helper's notify after the look is not lost. */
+        |const uint64_t observed=blorp_idle_epoch(&blorp_inbox.idle);
+        |blorp_kernel_lock(&blorp_inbox.lock);
+        |const struct blorp_task_queue routed=blorp_inbox.queued;
+        |blorp_inbox.queued=(struct blorp_task_queue){NULL,NULL};
+        |blorp_kernel_unlock(&blorp_inbox.lock);
+        |struct blorp_task_queue *const ready=&blorp_scheduler.ready;
+        |if(routed.head!=NULL){
+        |if(ready->tail==NULL)ready->head=routed.head;
+        |else ready->tail->next=routed.head;
+        |ready->tail=routed.tail;
+        |}
+        |struct blorp_task *task=ready->head;
+        |if(task==NULL){
+        |if(blorp_scheduler.jobs==0)blorp_scheduler_broken("every fiber waits and nothing can wake one");
+        |blorp_idle_wait(&blorp_inbox.idle,observed);
+        |continue;
+        |}
+        |*ready=(struct blorp_task_queue){NULL,NULL};
+        |/* A task in the pass is not parked, so no party queues it elsewhere, and its link is read before it runs. */
+        |do{
+        |struct blorp_task *const next=task->next;
+        |blorp_task_running=task;
+        |const enum blorp_fiber_stop stop=blorp_fiber_run(task->fiber);
+        |blorp_task_running=NULL;
+        |if(stop==BLORP_FIBER_STOP_YIELDED)blorp_task_queue_push(ready,task);
+        |else if(stop==BLORP_FIBER_STOP_FINISHED)blorp_task_finish(task);
+        |task=next;
+        |}while(task!=NULL);
+        |}
+        |/* Every live fiber descends from the outermost scope it runs under, so none is live now, and none is ready, since a
+        |   ready task is live. Two outermost scopes opened before either started a task both pass choice 1's check, and the
+        |   first one's wait would leave the other's fibers with no carrier. */
+        |if(atomic_load_explicit(&blorp_scheduler.live,memory_order_relaxed)!=0)blorp_scheduler_broken("an outermost scope's wait returned with other fibers live");
+        |}
+        |/* On the scope's opener: waits until every task it started has finished, when their records may go with the frame that
+        |   holds them. On a fiber the opener parks on its join; off a fiber the calling thread is the carrier until then. */
+        |void blorp_scope_wait(struct blorp_scope *scope){
+        |struct blorp_task *const self=scope->parent;
+        |if(self==NULL){
+        |blorp_carrier_run(scope);
+        |return;
+        |}
+        |if(scope->children!=0){
+        |scope->join=blorp_wait_arm(self->fiber);
+        |blorp_fiber_park(self->fiber);
+        |(void)blorp_wait_outcome(self->fiber,scope->join);
+        |}
+        |self->open--;
+        |}
+        |/* On `self`'s fiber: runs `job`, whose run and kind the caller set, on a helper, and parks until its completion ends the
+        |   wait. The job, and what it borrows, live until this returns. It is in flight until then, so the carrier idles rather
+        |   than stop while a helper holds it. */
+        |void blorp_task_run_job(struct blorp_task *self,struct blorp_blocking_job *job){
+        |job->waiter=self->fiber;
+        |job->generation=blorp_wait_arm(self->fiber);
+        |blorp_scheduler.jobs++;
+        |blorp_blocking_submit(job);
+        |blorp_fiber_park(self->fiber);
+        |(void)blorp_wait_outcome(self->fiber,job->generation);
+        |blorp_scheduler.jobs--;
+        |}
+        |

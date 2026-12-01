@@ -524,14 +524,14 @@ landings, never across one.
 `BLOCKING_RUNTIME`.
 - **The carrier's static state, one per process in the MVP:** the inbox of
   wakes from helpers, under its lock, and its `blorp_idle`.
-- **`struct blorp_scheduler`,** the carrier's alone: the ready ring, a timer
-  heap, counts of live fibers and of jobs in flight, the clock, and a PRNG.
+- **`struct blorp_scheduler`,** the carrier's alone: the ready queue,
+  linked through the task records, a timer heap, counts of live fibers and of jobs in flight, the clock, and a PRNG.
   The real one is static; a simulated one lives in `simulate`'s frame.
 - **`struct blorp_scope`,** in its opener's frame: its kind, parent task,
   children and count, a cancelled flag, and for a race the winner and the
   deadline's timer node.
 - **`struct blorp_task`,** per fiber: its `blorp_fiber`, scheduler, scope,
-  innermost open scope, cancelled flag, its wait's kind (join, timer, job or
+  innermost open scope and count of open scopes, cancelled flag, its wait's kind (join, timer, job or
   admission), its job, and its timer node.
 
 **The carrier (choice 1).** On a fiber, `blorp_scope_wait` arms a join wait
@@ -544,8 +544,10 @@ scope's count is zero. Each pass:
 5. idles until the next deadline when nothing is ready.
 
 If every fiber waits with no timer, job or pool work pending, it stops the
-program: `runtime invariant broken: every fiber waits and nothing can wake
-one`.
+program: `scheduler invariant broken: every fiber waits and nothing can
+wake one`. The scheduler's other refusals: a task counted out of its scope
+on a fiber, a task that finishes without waiting for a scope it opened, and
+an outermost scope's wait that returns with other fibers live.
 
 **Lifetimes.**
 - **Spike K's changes 1 to 3.** A child is counted down on the carrier after
@@ -570,10 +572,11 @@ held together.
   readers' ended-pipe mutex is held when it is taken. A helper's cancel pipe
   is made after the pool's lock is released.
 - **Leaves:** the inbox lock, the console line lock and the fiber cache
-  lock. The ready ring, timers and admission queue are the
-carrier's alone and take no lock. A per-thread count of held locks makes
-`blorp_fiber_park` abort when it is not zero, as Go's "schedule: holding
-locks" does: constraint 6's C analogue.
+  lock. The ready queue, timers and admission queue are the carrier's
+  alone and take no lock. A per-thread count of held kernel locks makes a
+  fiber's switch away abort when it is not zero, whether it parks or
+  finishes, as Go's "schedule: holding locks" does: constraint 6's C
+  analogue.
 
 **Cancellation.** A decided race, or a cancelled parent, calls
 `blorp_scope_cancel` on the carrier. It:
@@ -959,3 +962,255 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
 | A fiber parks during pool work | the plan, "Pure tasks" | 5j |
 | The kernel's first caller | 4f, 4g | decision 1 |
 | The stale `ConcurrencyModule` comment | Block targets | 5a, or 5r if first |
+
+## 5a results
+
+**What landed:** `SCHEDULER_RUNTIME`, in `runtime/scheduler.brp`, proven by
+a direct-C suite, `test_runtime/scheduler_suite.brp` with
+`fixtures/scheduler_test.c`. Nothing emits it yet; 5b is its first user.
+- **The interface:**
+  - `struct blorp_task`, one fiber of a block, and `struct blorp_scope`, a
+    block's tasks, both in the opener's frame, where emit's job struct will
+    hold them;
+  - `blorp_scope_open(scope)`, `blorp_scope_start(scope, task, entry,
+    argument)` and `blorp_scope_wait(scope)`;
+  - `blorp_task_current()`, a native's call site's question: the running
+    task, or NULL off a fiber;
+  - `blorp_task_run_job(self, job)`, a fiber's wait on a blocking job;
+  - `blorp_kernel_queue(fiber)`, which `BLOCKING_RUNTIME` declared for the
+    scheduler to supply.
+- **In `fiber.brp`:**
+  - a per-thread count of held kernel locks, kept by `blorp_kernel_lock`
+    and `blorp_kernel_unlock`. A fiber's switch away refuses it when it is
+    not zero, whether the fiber parks or finishes: "a fiber switched away
+    holding a kernel lock";
+  - `BLORP_IDLE_INITIALIZER`, for the static inbox;
+  - on Linux, the map-limit help after `mprotect`'s ENOMEM, through
+    `blorp_fiber_fail`, which now takes an optional help.
+- **The two comments:** `source.brp`'s `ConcurrencyModule`, now the module
+  read only when imported, which will declare `First`; and `blocking.brp`'s
+  claim that the run queues are Blorp.
+
+**How it works.**
+- **The carrier (choice 1).** `blorp_scope_wait` off a fiber runs the loop
+  on the calling thread until its scope's children have finished. Each
+  pass routes the inbox, then runs the tasks that were ready when it began.
+  A parked task leaves the carrier's hands until its wait's winner queues
+  it, a yielded one is queued again, and a finished one is finished. A task
+  in a pass is not parked, so no other party queues it meanwhile, and its
+  link is read before it runs.
+- **Finishing (Spike K's changes 1 and 3).** After a fiber's last switch,
+  the carrier destroys it, and only then counts its task out of its scope.
+  The last child's finish ends the parent's join through the wait word's
+  claim, and queues the parent when the claim finds it parked. A lost claim
+  means the parent has not armed its join yet, and its wait will find no
+  children.
+- **Change 1 is checked.** The count-down is its own function,
+  `blorp_scope_count_down`, whose first statement refuses to run on a
+  fiber: "error: scheduler invariant broken: a task was counted out of its
+  scope before its fiber's last switch". So any call of it from a fiber
+  trips the check. One carrier finishes a fiber before it runs anything
+  else, so a count-down moved onto the child's stack would change no order
+  any party could observe until several carriers (landing 7) let the parent
+  resume during the child's last switch; the check gives the rule an oracle
+  now. It costs one thread-local load per finished task.
+- **Scopes a task opened.** Each task counts the scopes it opened whose
+  wait has not returned, and its finish refuses a count above zero: "a task
+  finished without waiting for a scope it opened". Their records died with
+  its frame, so their children would otherwise run on a cached, reused
+  stack.
+- **Outermost scopes.** Every live fiber descends from the outermost scope
+  it runs under, so once that scope's wait is done no fiber is live, and
+  none is ready, since a ready task is live. The carrier checks it: "an
+  outermost scope's wait returned with other fibers live". Two outermost
+  scopes opened before either started a task both pass choice 1's check at
+  their opens, and this check refuses the first wait.
+- **Records (change 2).** A task's record lives in its opener's frame,
+  which the scope's wait keeps alive until every child has finished.
+- **Wakes from helpers.** `blorp_kernel_queue` pushes the waiter's task into
+  the static inbox under its kernel lock, then notifies the inbox's idle
+  wait. The push is its last touch of the task. The carrier reads the
+  epoch before it routes, so a notify that comes after its look is not
+  lost.
+- **The stuck check.** With nothing ready after routing and no job in
+  flight, every live fiber waits on a join, or on a wait nothing can end:
+  "error: scheduler invariant broken: every fiber waits and nothing can
+  wake one". In 5a only jobs can be pending; 5d adds timers and 5j pool
+  work.
+- **Choice 1's check.** Off a fiber, `blorp_task_current` and
+  `blorp_scope_open` stop the program while any fiber is live: "error:
+  scheduler invariant broken: impure code ran off a fiber while fibers are
+  live". The live count is atomic, so the check is defined on any thread.
+- **A program pays nothing before its first scope.** The scheduler's state
+  is static and statically initialized, and it starts no thread.
+
+**Differences from the plan:**
+- **A queue, not a ring.** The ready queue and the inbox link tasks
+  through their records, oldest first, so queueing never allocates and
+  never fills. 5d's shuffled batches (choice 6) can shuffle a pass's
+  batch.
+- **Only what 5a's waits use.** No scope kind, scheduler pointer, cancelled
+  flags, wait kind, job pointer, timer node, clock or PRNG: 5d and 5e add
+  each with its first consumer. So `blorp_scope_open` takes no kind until
+  5e brings races.
+- **The stuck message says "scheduler invariant broken",** as each fragment
+  names its own invariants, where the plan wrote "runtime invariant
+  broken".
+- **The map-limit help follows the old first line,** for ENOMEM only, so
+  the message still names the failed call, and on Linux only, since no
+  other platform limits mappings that way: the probe says which platform it
+  was built for, and the suite expects the help only on Linux. The fiber
+  suite's `protect_fails` now injects EACCES, so it still tests the generic
+  path, and `map_limit_message` tests ENOMEM.
+- **The held-lock count is in `KERNEL_LOCK_RUNTIME`,** which kernel cells
+  also emit, so a kernel-cell program's C changes. No user module can make
+  a cell, since `guard` is private, no e2e fixture has one, and 5r removes
+  cells.
+- **Choice 1's check also guards a scope's open off a fiber,** which keeps
+  the carrier's invariant that every live fiber descends from the scope it
+  waits on.
+
+**Tests,** in the plan's names. The sanitized probe runs every case under
+the strict leak check, which must balance: 2,000 allocations in
+`spawn_join`, 17 in `nested_scopes` and none elsewhere. The optimized probe,
+built as a program is, runs every case that does not stop the program.
+
+| Case | What it checks |
+| --- | --- |
+| `spawn_join` | 1,000 tasks in one scope, joined by the carrier and then by a fiber, each running to its end once with its own result; every other one yields once first |
+| `nested_scopes` | a spine of 8 nested blocks, each of a leaf and the next block, each freeing its records once its wait returns; an empty scope's wait returns at once, on and off a fiber |
+| `finish_on_carrier` | a child's work ends while its scope still counts it, and its parent's join returns only once every child's fiber is destroyed, its stack cached in finishing order |
+| `helper_wake` | 8 fibers each wait on 2,000 jobs, jittered on their helpers and on the carrier: every completion wakes its fiber, through the inbox or a permit, under a watchdog |
+| `lazy_carrier` | nothing is mapped before the first scope; the main thread, then another thread, each carries its own outermost scope, the second on the first's cached stacks; each is off a fiber again after its wait |
+| `stuck_invariant` | a task whose wait nothing can end, under a fiber that joins it, stops the program with the stuck message |
+| `map_limit_message` | the fourth start's guard fails with ENOMEM: the message, and on Linux its help |
+| `park_holding_lock` | a fiber that waits on its scope holding a kernel lock, and in a second run one that finishes holding it, stops the program |
+| `unwaited_scope` | a task that starts a task in a scope and finishes without waiting for it stops the program |
+| `two_outermost` | two outermost scopes opened before either starts a task: the first one's wait, returning while the other's fibers live, stops the program |
+| `impure_off_fiber` | in place with no fiber live, and its own task on a fiber; then a native's call site, and in a second run a scope's open, off a fiber while one is live, stop the program |
+
+**The bites.** Each is one change to a fragment, run against every case
+(`bites-macos-r3/`, `linux/r3-arm64-clang.log`), on macOS and in the arm64
+image with Clang, with the same outcome but where a row says otherwise.
+
+| Bite | Fails |
+| --- | --- |
+| A count-down on the child's stack: `blorp_scope_count_down` called after the task's work, before its last switch | every case that finishes a task, on both probes: "a task was counted out of its scope before its fiber's last switch" |
+| A premature retire: every child's finish ends its parent's join | `nested_scopes`: ASan's heap-use-after-free in `blorp_task_finish`, reading the freed record of a block that still waits on its child (the optimized probe: SIGSEGV); `spawn_join`: its check that the join counts no children |
+| A push without its notify | `helper_wake`, by the watchdog, on both probes |
+| No stuck check | `stuck_invariant`, by its alarm: SIGALRM after 10 s |
+| The old mprotect text | `map_limit_message` on Linux; on macOS the message has no help line, so nothing |
+| Beyond the plan's five: each refusal's check removed | its case; without the open-scope count, `unwaited_scope` meets the outermost check instead |
+| The held-lock check at the park only, as in the first round | `finish_holding_lock` |
+| Both scope checks removed | `unwaited_scope` and `two_outermost`, each exiting 7: the orphaned task never runs, silently |
+| A yielded fiber not queued again | `spawn_join`, with the stuck message, on both probes; `helper_wake`, by the watchdog, only in runs where a completion came before its fiber parked |
+| The carrier never routes the inbox | `helper_wake`, by the watchdog |
+| The epoch read after the look for work | nothing, in one run of each: its window is a few instructions, and 4c's idle race covers the protocol |
+
+**The count-down bite before its check.** Without the check, the bite
+failed nothing under the strict leak check or ASan: Spike K's leak needed
+the parent to resume on another carrier during the child's last switch, so
+the coordinator had the check added (above), and the review had it made the
+first statement of its own function. The first round's bites, before the
+check, are in `bites-macos/` and `linux/r1-arm64-bites.log`.
+
+**Which paths `helper_wake` took,** counted by an evidence-only copy of the
+fragments (`paths/`), on macOS:
+
+| Probe | Woken before the park | Queued through the inbox | Carrier idles | Idle sleeps, helpers' included |
+| --- | ---: | ---: | ---: | ---: |
+| sanitized | 0 | 16,000 | 421 | 16,086 |
+| optimized | 1 | 15,999 | 882 | 10,475 |
+
+A permit before the park is rare here, so `spawn_join`'s yields cover the
+carrier's queueing of a yielded fiber deterministically: 500 a join.
+
+**Sanitizers.** Every case on macOS, and in the cached images, by
+`5a-evidence/tools/sanitizers.sh`: the suite's two builds, ASan and UBSan at
+memory diagnostics 0 (`-O0`, idle waits that never spin), and TSan at `-O1`
+(diagnostics 1) and `-O2` (diagnostics 0), three rounds each, on the cases
+that do not stop the program.
+
+| Platform, compiler | Suite's builds | ASan and UBSan, diagnostics 0 | TSan, `-O1` and `-O2`, 3 rounds |
+| --- | --- | --- | --- |
+| macOS arm64, Apple Clang 21 | pass | pass | pass |
+| Linux arm64, Clang 18.1 | pass | pass | pass |
+| Linux arm64, GCC 13.3 | pass | pass | pass |
+| Linux x86-64 (emulated), GCC 13.3 | pass | pass | cannot start: "unexpected memory mapping" |
+| Linux x86-64 (emulated), Clang 18.1 | pass | pass | cannot start: its `personality` check fails |
+
+TSan cannot start under the x86-64 image's emulation, as for 4b and 4c, so
+its runs are arm64's. ASan and UBSan at diagnostics 1 are the suite's own
+sanitized probe. CI's Linux x64 jobs are the native x86-64 run.
+
+**GCC 15, CI's compiler.** CI's Linux x64 GCC job failed on the landing
+branch: `ubuntu-latest` now installs GCC 15.2, where the cached images have
+13.3. GCC 15 refused the `unwaited_scope` case at `-O2` with
+`-Werror=dangling-pointer=`: the case's fiber put a local task on the ready
+queue and returned, which is the misuse it tests, and GCC 13 warns only at
+`-O3`. The case's abandoned task and scope are now static, since the case
+leaves the scope open on purpose and the scheduler stops the program before
+the record is used again; no other case's task outlives its function. The
+Ubuntu 26.04 image (`blorp-test-linux26-amd64`, GCC 15.2) reproduced the
+error with the suite's flags (`linux/r4-amd64-gcc15-before.log`), and after
+the fix builds both probes, at `-O3` too, and passes every case
+(`linux/r4-amd64-gcc15-after.log`). The scheduler and fiber probes then
+pass with Clang 18 and GCC 13 on arm64, GCC 13 and 15 on x86-64, and the
+suites on macOS (`linux/r4-*.log`).
+
+**Obligations discharged,** from "Obligations, mapped":
+- **4b's:** the map-count message; and carriers outlive their fibers, since
+  a carrier's wait returns only once every fiber under its scope has
+  finished.
+- **4c's:** `blorp_kernel_queue` is supplied; each wait is armed once and
+  parked on once; and no party touches a fiber after its destroy, since the
+  carrier clears the task's fiber when it destroys it.
+- **4d's:** no in-place read while readers are admitted, by choice 1's
+  check.
+- **The stale `ConcurrencyModule` comment.**
+
+**Evidence** (in the main checkout's ignored
+`build/concurrency/landing5/5a-evidence/`, with the scripts in `tools/`):
+- **The gate,** `make -C blorp compiler && make -C blorp test
+  INSTRUCTION_CHECK=on` on `bfca8a40b`, the landing's code after the
+  review's fixes: exit 0, 4,178 passed and none failed (`logs/gate-r3.log`).
+  The landing commit adds only this section's evidence to it. `git diff
+  --check` is clean, and the changed `.brp` files are formatted.
+- **Fixture C,** every e2e fixture compiled by the base's compiler and by
+  `bfca8a40b`'s: all 822 give identical C, stdout, stderr and status; 687
+  compile and 135 are rejected (`fixture-c/`).
+- **The other runtime suites** that include the changed fiber fragment pass
+  with it: fiber 31, blocking 17, system job 1, console 50, fs 143 and
+  kernel cells 9.
+
+**Cost,** `self-compile-cost f917b2709 ac3ac75a4 --rounds 3 --stage2`:
+
+| Row | Allocations | Peak heap | Instructions, median of 3 |
+| --- | ---: | ---: | ---: |
+| Fixed input | 13,462,076, +0.0000% | 202,230,523, +0.0000% | 14,744,245,228 to 14,746,102,185, +0.0126% |
+| Stage 2 | 13,462,076, +0.0000% | 202,230,526, +0.0000% | 14,700,369,854 to 14,705,680,851, +0.0361% |
+| Own source | +16, +0.0001% | +0.0091% | −0.1383% |
+
+The fixed-input and stage-2 C are identical (`3c64cec15b251e3b`). The own
+source grew by `fiber.brp`'s longer kernel lock text, which emit imports.
+Raw samples are in `5a-evidence/cost/`. The review's fixes came after this
+measurement and change only runtime text that no compiled program's C
+contains, so they were not measured again: `bfca8a40b`'s compiler gives the
+base's source the same C, `3c64cec15b251e3b` (`fixed-input-*.c`). The
+checks they add cost a thread-local load per finished task and per switch
+away from a fiber, and a counter per scope opened on a fiber.
+
+**Lines,** from `f917b2709`, against ceilings of +500 and +1,000:
+- **production:** +229 and −8, so +221 net: `scheduler.brp` +200;
+  `fiber.brp` +24 and −3; `blocking.brp` and `source.brp`, the comments;
+- **test:** +659 and −4, so +655 net: `fixtures/scheduler_test.c` 400,
+  `scheduler_suite.brp` 252, `driver.brp` +3, and the fiber suite's
+  EACCES, +4 and −4.
+- **Against the estimate** of +450 and +900: the plan's records carried 5d's
+  and 5e's fields, which come with their consumers.
+
+**Not covered:**
+- cancellation, timers, `simulate` and admission, which 5c to 5e bring;
+- several carriers, where the count-down's placement becomes observable;
+- native x86-64 hardware, and TSan on x86-64;
+- a repeatable TSan gate: its runs here were by hand.

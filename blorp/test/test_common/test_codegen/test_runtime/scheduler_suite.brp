@@ -1,0 +1,252 @@
+import:
+    process: CaptureError, Exit(Exited, Signaled), capture
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
+    ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/scheduler: SCHEDULER_RUNTIME
+    ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: ending, isolated, run_expecting
+    ../../../driver/reports: without_peak_heap
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CHILD_TIMEOUT_MS: Int = 60000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/scheduler_test.c"
+
+
+-- As the fiber suite's probes: the sanitized one runs under ASan and UBSan,
+-- with memory diagnostics for the strict leak check, and its idle waits never
+-- spin, so the carrier sleeps whenever nothing is ready and only a helper's
+-- notify wakes it. The optimized one is built as a program is.
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=0"]
+-- ASan's fake stacks, which every switch must save and restore.
+private FAKE_STACKS: String = "detect_stack_use_after_return=1"
+-- SIGABRT, which a refusal ends the program with.
+private ABORT_SIGNAL: Int = 6
+-- The values the cases' tasks allocate, which their openers release.
+private SPAWNED_ALLOCATIONS: Int = 2000
+private NESTED_ALLOCATIONS: Int = 17
+
+
+private STUCK_MESSAGE: String = "error: scheduler invariant broken: every fiber waits and nothing can wake one\n"
+
+
+-- The probe's mprotect fails with ENOMEM, as Linux's limit on mappings makes
+-- it; only on Linux does the help follow.
+private MAP_LIMIT_ERROR: String = "error: cannot start a fiber: mprotect failed: Cannot allocate memory\n"
+
+
+private MAP_LIMIT_HELP: String = "help: each live fiber holds two memory mappings, which Linux limits with vm.max_map_count; its default, 65530, allows about 32,700 live fibers. Raise it with sysctl, or keep fewer fibers live at once\n"
+
+
+private HOLDING_LOCK_MESSAGE: String = "error: fiber runtime invariant broken: a fiber switched away holding a kernel lock\n"
+
+
+private UNWAITED_MESSAGE: String = "error: scheduler invariant broken: a task finished without waiting for a scope it opened\n"
+
+
+private OUTERMOST_MESSAGE: String = "error: scheduler invariant broken: an outermost scope's wait returned with other fibers live\n"
+
+
+private OFF_FIBER_MESSAGE: String = "error: scheduler invariant broken: impure code ran off a fiber while fibers are live\n"
+
+
+private record Probes {
+    sanitized: String,
+    optimized: String,
+    linux: Bool -- whether they were built for Linux
+}
+
+
+private func build_probe(
+    c_compiler: String,
+    directory: String,
+    name: String,
+    flags: List[String]
+) -> Result[String, String]:
+    executable = directory + "/" + name
+
+    command ?= isolated(
+        c_compiler,
+        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread"]
+            .concat(flags)
+            .concat(["-I", directory, PROBE_SOURCE, "-o", executable]),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("scheduler native build", command, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("scheduler native build: " + built.stderr)
+
+
+private func ready(c_compiler: String, directory: String) -> Result[Probes, String]:
+    _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
+    _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
+    _ ?= write_file(directory + "/fiber_runtime.c", KERNEL_LOCK_RUNTIME + FIBER_RUNTIME)
+    _ ?= write_file(directory + "/process_helpers_runtime.c", PROCESS_HELPERS_RUNTIME)
+    _ ?= write_file(directory + "/blocking_runtime.c", BLOCKING_RUNTIME)
+    _ ?= write_file(directory + "/scheduler_runtime.c", SCHEDULER_RUNTIME)
+    sanitized ?= build_probe(c_compiler, directory, "scheduler_probe", SANITIZED)
+    optimized ?= build_probe(c_compiler, directory, "scheduler_probe_optimized", OPTIMIZED)
+    command ?= isolated(sanitized, ["linux"], CHILD_TIMEOUT_MS)
+
+    asked ?= capture(command).map_err(
+        pure func(error: CaptureError) -> String: "scheduler probe platform: ${error}"
+    )
+
+    linux: Bool ?= match asked.exit:
+        Exited(0): Ok(True)
+        Exited(1): Ok(False)
+        _: Err("scheduler probe platform: ${asked.exit.ending(command.timeout_ms)}")
+
+    Ok({ sanitized = sanitized, optimized = optimized, linux = linux })
+
+
+-- A run of `mode` under the strict leak check that must end as `exit`, print
+-- `stderr` and print nothing to stdout. With `reported`, the run's last line
+-- is its peak heap, which is left out.
+private func matches(
+    executable: String,
+    mode: String,
+    reported: Bool,
+    exit: Exit,
+    stderr: String
+) -> Result[Void, String]:
+    command ?= isolated(executable, [mode], CHILD_TIMEOUT_MS)
+
+    environment = command.environment
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("ASAN_OPTIONS", Some(FAKE_STACKS))
+
+    captured ?= capture({ command | environment = environment }).map_err(
+        pure func(error: CaptureError) -> String: "${mode}: ${error}"
+    )
+
+    printed = match (reported, without_peak_heap(captured.stderr)):
+        (True, Ok(balanced)): balanced
+        _: captured.stderr
+
+    if (
+        (captured.exit == exit)
+            .and(captured.stdout == "")
+            .and(printed == stderr)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${mode}: expected ${exit.ending(None)} and stderr [${stderr}]; got ${captured.exit.ending(command.timeout_ms)}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+private func report(checked: Result[Void, String]) -> Bool:
+    match checked:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+-- `mode` passes on both probes: the sanitized one's strict leak check counts
+-- `allocations`, each released, and the optimized one, without memory
+-- diagnostics, prints nothing.
+private func passes(probes: Probes, mode: String, allocations: Int) -> Bool:
+    balanced = "blorp: leak check: ${allocations} allocs, ${allocations} releases, 0 leaked, 0 bytes\n"
+
+    report(matches(probes.sanitized, mode, True, Exited(0), balanced)).and(
+        report(matches(probes.optimized, mode, False, Exited(0), ""))
+    )
+
+
+-- `mode` stops the program with `message`.
+private func stops(executable: String, mode: String, message: String) -> Bool:
+    report(matches(executable, mode, False, Signaled(ABORT_SIGNAL), message))
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    match ready(c_compiler, directory):
+        Err(error):
+            print_error(error)
+
+            {
+                description = "Fiber scheduler setup",
+                tests = [("native probes build", func(): False)]
+            }
+        Ok(probes):
+            sanitized = probes.sanitized
+
+            map_limit_message = if probes.linux:
+                MAP_LIMIT_ERROR + MAP_LIMIT_HELP
+            else:
+                MAP_LIMIT_ERROR
+
+            {
+                description = "Fiber scheduler: scopes, the carrier and the inbox",
+                tests = [
+                    (
+                        "1,000 tasks started in one scope each run once, joined by the carrier and by a fiber",
+                        func(): passes(probes, "spawn_join", SPAWNED_ALLOCATIONS)
+                    ),
+                    (
+                        "a scope's wait returns only after its last child, through nested scopes, and at once with none",
+                        func(): passes(probes, "nested_scopes", NESTED_ALLOCATIONS)
+                    ),
+                    (
+                        "a child is counted out of its scope on the carrier, after its fiber is destroyed",
+                        func(): passes(probes, "finish_on_carrier", 0)
+                    ),
+                    (
+                        "helpers' completions wake their fibers through the inbox, and none is lost",
+                        func(): passes(probes, "helper_wake", 0)
+                    ),
+                    (
+                        "the thread waiting on an outermost scope carries its fibers, and nothing is mapped before",
+                        func(): passes(probes, "lazy_carrier", 0)
+                    ),
+                    (
+                        "a carrier whose every fiber waits with nothing to wake one stops the program",
+                        func(): stops(sanitized, "stuck_invariant", STUCK_MESSAGE)
+                    ),
+                    (
+                        "a fiber whose guard fails at the limit on mappings stops the program, naming vm.max_map_count on Linux",
+                        func(): stops(sanitized, "map_limit_message", map_limit_message)
+                    ),
+                    (
+                        "a fiber that parks, or finishes, holding a kernel lock stops the program",
+                        func(): stops(sanitized, "park_holding_lock", HOLDING_LOCK_MESSAGE).and(
+                            stops(sanitized, "finish_holding_lock", HOLDING_LOCK_MESSAGE)
+                        )
+                    ),
+                    (
+                        "a task that finishes without waiting for a scope it opened stops the program",
+                        func(): stops(sanitized, "unwaited_scope", UNWAITED_MESSAGE)
+                    ),
+                    (
+                        "an outermost scope's wait that returns with another outermost scope's fibers live stops the program",
+                        func(): stops(sanitized, "two_outermost", OUTERMOST_MESSAGE)
+                    ),
+                    (
+                        "impure code off a fiber while fibers are live stops the program, at a native and at a scope",
+                        func(): stops(sanitized, "impure_off_fiber", OFF_FIBER_MESSAGE).and(
+                            stops(sanitized, "open_off_fiber", OFF_FIBER_MESSAGE)
+                        )
+                    )
+                ]
+            }

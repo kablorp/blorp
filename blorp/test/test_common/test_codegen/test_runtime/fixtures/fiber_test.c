@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 /* Every mapping call the runtime makes goes through these, which count them, keep the latest mapping, and fail on
- * request. */
+ * request: mprotect with EACCES, since its ENOMEM is the scheduler suite's map_limit_message. */
 static atomic_int maps, unmaps;
 static char *latest_mapping;
 static int fail_map, fail_protect;
@@ -46,7 +46,7 @@ static int probe_munmap(void *address, size_t length) {
 }
 static int probe_mprotect(void *address, size_t length, int protection) {
     if (fail_protect) {
-        errno = ENOMEM;
+        errno = EACCES;
         return -1;
     }
     return mprotect(address, length, protection);

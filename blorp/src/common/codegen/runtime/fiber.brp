@@ -30,7 +30,11 @@ KERNEL_LOCK_RUNTIME: String =
         |    atomic_int state;
         |};
         |#define BLORP_KERNEL_LOCK_INITIALIZER {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,BLORP_KERNEL_LOCK_FREE}
+        |/* The kernel locks this thread holds. FIBER_RUNTIME refuses a fiber's switch away while it holds one, as Go's scheduler
+        |   refuses to switch while its thread holds runtime locks ("schedule: holding locks"). */
+        |static _Thread_local int blorp_kernel_locks_held;
         |void blorp_kernel_lock(struct blorp_kernel_lock *lock){
+        |blorp_kernel_locks_held++;
         |for(int round=0;round<BLORP_KERNEL_LOCK_SPINS+BLORP_KERNEL_LOCK_YIELDS;round++){
         |int expected=BLORP_KERNEL_LOCK_FREE;
         |if(atomic_load_explicit(&lock->state,memory_order_relaxed)==BLORP_KERNEL_LOCK_FREE&&
@@ -48,6 +52,7 @@ KERNEL_LOCK_RUNTIME: String =
         |}
         |}
         |void blorp_kernel_unlock(struct blorp_kernel_lock *lock){
+        |blorp_kernel_locks_held--;
         |if(atomic_exchange_explicit(&lock->state,BLORP_KERNEL_LOCK_FREE,memory_order_release)!=BLORP_KERNEL_LOCK_SLEEPERS)return;
         |pthread_mutex_lock(&lock->sleep);
         |pthread_cond_signal(&lock->wake);
@@ -136,8 +141,10 @@ FIBER_RUNTIME: String =
         |#ifdef BLORP_FIBER_TSAN
         |#include <sanitizer/tsan_interface.h>
         |#endif
-        |static void blorp_fiber_fail(const char *step,int code){
+        |/* `step` failed with `code`; `help`, when there is one, says what to do. */
+        |static void blorp_fiber_fail(const char *step,int code,const char *help){
         |fprintf(stderr,"error: cannot start a fiber: %s failed: %s\n",step,strerror(code));
+        |if(help!=NULL)fprintf(stderr,"help: %s\n",help);
         |abort();
         |}
         |/* A broken rule of the switch or of a fiber's life is a defect in the kernel that calls this runtime. */
@@ -160,6 +167,8 @@ FIBER_RUNTIME: String =
         |    atomic_int sleepers;
         |    _Atomic uint64_t epoch;
         |};
+        |/* For static storage only, as BLORP_KERNEL_LOCK_INITIALIZER is; blorp_idle_init starts any other. */
+        |#define BLORP_IDLE_INITIALIZER {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0}
         |static void blorp_idle_fail(const char *step,int code){
         |fprintf(stderr,"error: cannot make an idle wait: %s failed: %s\n",step,strerror(code));
         |abort();
@@ -386,13 +395,22 @@ FIBER_RUNTIME: String =
         |flags|=MAP_NORESERVE;
         |#endif
         |char *const mapping=mmap(NULL,blorp_fiber_mapping_bytes,PROT_READ|PROT_WRITE,flags,-1,0);
-        |if(mapping==MAP_FAILED)blorp_fiber_fail("mmap",errno);
+        |if(mapping==MAP_FAILED)blorp_fiber_fail("mmap",errno,NULL);
         |#ifdef MADV_NOHUGEPAGE
         |/* Under Linux's transparent huge pages set to always, a first touch commits a whole 2 MiB page wherever one fits: one
         |   fiber in 32 got one for its top page, 656 MB at 10,000 parked fibers. Advice only, so a refusal changes nothing. */
         |(void)madvise(mapping,blorp_fiber_mapping_bytes,MADV_NOHUGEPAGE);
         |#endif
-        |if(mprotect(mapping,BLORP_THREAD_GUARD_BYTES,PROT_NONE)!=0)blorp_fiber_fail("mprotect",errno);
+        |if(mprotect(mapping,BLORP_THREAD_GUARD_BYTES,PROT_NONE)!=0){
+        |const int code=errno;
+        |const char *help=NULL;
+        |#if defined(__linux__)
+        |/* The guard splits the mapping in two, and at Linux's limit on a process's mappings, vm.max_map_count, the split
+        |   fails with ENOMEM: about 32,700 live fibers at its default (CONCURRENCY_PLAN.md, "Landing 4b results"). */
+        |if(code==ENOMEM)help="each live fiber holds two memory mappings, which Linux limits with vm.max_map_count; its default, 65530, allows about 32,700 live fibers. Raise it with sysctl, or keep fewer fibers live at once";
+        |#endif
+        |blorp_fiber_fail("mprotect",code,help);
+        |}
         |return (struct blorp_fiber *)(mapping+blorp_fiber_mapping_bytes-BLORP_FIBER_RECORD_BYTES);
         |}
         |/* ---- fibers ---- */
@@ -417,6 +435,9 @@ FIBER_RUNTIME: String =
         |static void blorp_fiber_transfer(struct blorp_fiber_context *from,struct blorp_fiber_context *to,enum blorp_fiber_state left){
         |if(from->state!=BLORP_FIBER_RUNNING)blorp_fiber_broken("a switch must leave the running context");
         |if(from->thread!=&blorp_fiber_thread)blorp_fiber_broken("a switch must leave the context running on this thread");
+        |/* A fiber that switched away holding a kernel lock could stop its carrier: the next fiber to take the lock would sleep
+        |   the carrier, where only the holder can release it. */
+        |if(from!=&blorp_fiber_thread&&blorp_kernel_locks_held!=0)blorp_fiber_broken("a fiber switched away holding a kernel lock");
         |if(to->state!=BLORP_FIBER_NEW&&to->state!=BLORP_FIBER_SUSPENDED)blorp_fiber_broken("a switch must resume a new or suspended fiber");
         |if(to->thread==NULL)to->thread=from->thread;
         |else if(to->thread!=from->thread)blorp_fiber_broken("a fiber must stay on the thread it first ran on");
