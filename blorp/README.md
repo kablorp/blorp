@@ -1789,17 +1789,22 @@ only once, and a `private tests` constant is accepted only in the first file.
 The component gate compiles each phase directory's suites into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
 leak checking. The full run first fails on any `test_*.brp` under `blorp/test/`
-that `COMPONENT_SOURCES` does not list. Each native e2e
-case is a `Program` built with the constructors in
-[`harness.brp`](test/driver/harness.brp): one compile,
-against its `library_root` (the standard library unless the program names
-another), within its allocation ceiling, then each run with its exact status, stdout,
-stderr and strict allocation count. `INSTRUCTION_CHECK=on` also holds the
-compile to its retired-instruction ceiling, read from macOS `/usr/bin/time -l`.
-That count includes the kernel's work. A compile that must page the test
-compiler back in can retire about 25% more instructions, more than a
-ceiling's 15% margin, so run the check on a machine without memory pressure,
-and rerun a case that fails before suspecting a cost regression.
+that `COMPONENT_SOURCES` does not list. Each native e2e case is a `Program`
+built with the constructors in [`harness.brp`](test/driver/harness.brp): one
+compile, against its `library_root` (the standard library unless the program
+names another), within its allocation ceiling, then each run with its exact
+status, stdout, stderr and strict allocation count. The program's binaries are
+linked into `blorp/build/e2e-binaries/`, each beside the C it was linked from,
+and linked again only when a compile emits different C or the C compiler, its
+version or the link flags change (macOS checks every newly linked file on its
+first run, so an unchanged binary runs in place). `make clean` empties that
+cache; an SDK update that leaves the compiler's `--version` unchanged is not
+noticed. `INSTRUCTION_CHECK=on` also holds the compile to its
+retired-instruction ceiling, read from macOS `/usr/bin/time -l`. That count
+includes the kernel's work. A compile that must page the test compiler back in
+can retire about 25% more instructions, more than a ceiling's 15% margin, so run
+the check on a machine without memory pressure, and rerun a case that fails
+before suspecting a cost regression.
 
 ## The standard library
 

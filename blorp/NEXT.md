@@ -374,7 +374,8 @@ done.
     from 85.5 to 14.8 s, and a local `make test` from 954 to 811 s. Under
     memory pressure, a cold compile can now exceed its ceiling; Keith kept
     the rule and recorded the limit (the plan's "T1 results").
-  - **Next:** T2. T4 waits for concurrency landing 5, and T1b, the Seed
+  - **Landed:** T2, the e2e binary cache (the plan's "T2 results").
+  - **Next:** T4 waits for concurrency landing 5, and T1b, the Seed
     workflow's diagnostic compiler at `-O2`, waits for T1's CI numbers.
 
 ## Smaller follow-ups

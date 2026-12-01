@@ -372,6 +372,46 @@ Rejected:
   different ones. Silently falling back to linking would be the implicit
   behaviour `AGENTS.md` forbids.
 
+#### T2 results
+
+Landed with two departures from the sketch under "Code":
+
+- **(a)** The cache root is `BINARY_CACHE_ROOT`, a named path
+  (`blorp/build/e2e-binaries`) that `test/driver/binary_cache.brp` owns and
+  resolves against the current directory, not a Make argument.
+  - This follows the driver's precedent for paths it owns, `BUILD_ROOT` and
+    `LIBRARY_ROOT`, and spares 14 suites and 22 `verify_program` calls a
+    fifth String parameter.
+  - The path is resolved to an absolute one, because some runs start the
+    program in another directory.
+- **(b)** `build_program` is public and returns `ProgramBinaries`, and
+  `console.brp` uses it. `verify_program` still returns `Result[Void, String]`,
+  because 20 suites end in it. `streaming_files.brp` finds its binary with
+  `program_binaries(name)`, the one place that names them.
+
+Measured at cce795b37 plus T2, on the M4 at load average 9 to 10, with the
+clang wrapper, from the driver directly:
+
+| Run | Wall time | e2e links |
+|---|---|---|
+| cold (empty cache) | 1248 s | 1442 |
+| warm (no change) | 216 s | 0 |
+
+The warm run took 17% of the cold run. Logs: `build/t2/`.
+
+- **Lines.** The driver grew by 195 lines against a ceiling of 130 that the
+  coordinator had estimated from the sketch. The coordinator's growth audit
+  accepted them:
+  - the cache's safety (the write order and the toolchain stamp) and its doc
+    comments, in `binary_cache.brp`, 91;
+  - three file helpers it needs, in `file_access.brp`, 41;
+  - the named link flags, the stamp and `ProgramBinaries`, in `harness.brp`,
+    49;
+  - `driver.brp` and the two suites, 14.
+
+  No simpler design keeps every soundness property. All of it is test code;
+  the compiler is unchanged. The new test is 148 lines, within its 160.
+
 ### T3: one binary per program (decision D3; not recommended)
 
 Drop the normal (`=0`) build of e2e programs. Keep it only for a named set of

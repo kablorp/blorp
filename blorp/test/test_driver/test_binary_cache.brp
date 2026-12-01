@@ -1,0 +1,179 @@
+import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    path: Path, to_path
+    test: TestSuite
+    ../driver/binary_cache: cached_binary, prepare_binary_cache
+    ../driver/file_access:
+        make_directories,
+        read_file,
+        remove_file_if_present,
+        remove_tree_if_present,
+        write_file
+    ../driver/harness: reported
+
+
+private SCRATCH_PARENT: String = "blorp/build"
+
+
+-- Runs `check` with a fresh directory that holds a link log, and reports a failure.
+private func in_scratch_directory(check: (String) -> Result[Void, String]) -> Bool:
+    outcome: Result[Void, String] = match SCRATCH_PARENT.to_path():
+        Err(error):
+            Err("${SCRATCH_PARENT}: ${error}")
+        Ok(parent):
+            with_temporary_directory(
+                parent,
+                "binary-cache-test.",
+                func(scratch: Path): check("${scratch}"),
+                pure func(error: TemporaryDirectoryError) -> String: "${error}"
+            )
+
+    reported(outcome)
+
+
+-- The stand-in for the C compiler: it counts itself in the log, and the
+-- "binary" it makes is the text of the C it was linked from.
+private func link_from(source: String, log: String, output: String) -> Result[Void, String]:
+    before ?= read_file(log)
+    _ ?= write_file(log, before + "x")
+    write_file(output, source)
+
+
+private func build(directory: String, source: String) -> Result[String, String]:
+    log = directory + "/links"
+
+    cached_binary(
+        directory + "/program.normal",
+        source,
+        func(output: String): link_from(source, log, output)
+    )
+
+
+private func links(directory: String) -> Result[Int, String]:
+    read_file(directory + "/links").map(pure func(log: String) -> Int: log.length())
+
+
+private func agree(what: String, actual: String, expected: String) -> Result[Void, String]:
+    if actual == expected:
+        Ok(void)
+    else:
+        Err("${what}: expected [${expected}], got [${actual}]")
+
+
+private func started(directory: String) -> Result[Void, String]:
+    write_file(directory + "/links", "")
+
+
+private func unchanged_c_is_linked_once(directory: String) -> Result[Void, String]:
+    _ ?= started(directory)
+    first ?= build(directory, "one")
+    second ?= build(directory, "one")
+    count ?= links(directory)
+    _ ?= agree("links", count.to_string(), "1")
+    agree("path", second, first)
+
+
+func test_unchanged_c_is_linked_once() -> Bool:
+    in_scratch_directory(unchanged_c_is_linked_once)
+
+
+private func changed_c_is_linked_again(directory: String) -> Result[Void, String]:
+    _ ?= started(directory)
+    _ ?= build(directory, "one")
+    binary ?= build(directory, "two")
+    count ?= links(directory)
+    _ ?= agree("links", count.to_string(), "2")
+    text ?= read_file(binary)
+    agree("binary", text, "two")
+
+
+func test_changed_c_is_linked_again() -> Bool:
+    in_scratch_directory(changed_c_is_linked_again)
+
+
+private func a_binary_without_its_c_is_linked_again(directory: String) -> Result[Void, String]:
+    _ ?= started(directory)
+    binary ?= build(directory, "one")
+    _ ?= remove_file_if_present(binary + ".c")
+    _ ?= build(directory, "one")
+    count ?= links(directory)
+    agree("links", count.to_string(), "2")
+
+
+func test_a_binary_without_its_c_is_linked_again() -> Bool:
+    in_scratch_directory(a_binary_without_its_c_is_linked_again)
+
+
+private func a_c_without_its_binary_is_linked_again(directory: String) -> Result[Void, String]:
+    _ ?= started(directory)
+    binary ?= build(directory, "one")
+    _ ?= remove_file_if_present(binary)
+    rebuilt ?= build(directory, "one")
+    count ?= links(directory)
+    _ ?= agree("links", count.to_string(), "2")
+    text ?= read_file(rebuilt)
+    agree("binary", text, "one")
+
+
+func test_a_c_without_its_binary_is_linked_again() -> Bool:
+    in_scratch_directory(a_c_without_its_binary_is_linked_again)
+
+
+private func stopped(outcome: Result[String, String]) -> Result[Void, String]:
+    match outcome:
+        Ok(_): Err("the update was not interrupted")
+        Err(_): Ok(void)
+
+
+-- The update to "new" stops after its binary is renamed into place, before its
+-- C is written: a directory holds the C's temporary name. Building "old" again
+-- must link again rather than run the newer binary, which holds only because a
+-- miss removes the cached C before it links.
+private func interrupted_update_is_relinked(directory: String) -> Result[Void, String]:
+    _ ?= started(directory)
+    binary ?= build(directory, "old")
+    _ ?= make_directories(binary + ".c.next")
+    _ ?= stopped(build(directory, "new"))
+    _ ?= remove_tree_if_present(binary + ".c.next")
+    reverted ?= build(directory, "old")
+    count ?= links(directory)
+    _ ?= agree("links", count.to_string(), "3")
+    text ?= read_file(reverted)
+    agree("binary", text, "old")
+
+
+func test_interrupted_update_is_relinked() -> Bool:
+    in_scratch_directory(interrupted_update_is_relinked)
+
+
+private func toolchain_change_empties_the_cache(directory: String) -> Result[Void, String]:
+    _ ?= prepare_binary_cache(directory, "compiler one")
+    _ ?= write_file(directory + "/program.normal", "kept")
+    _ ?= prepare_binary_cache(directory, "compiler one")
+    kept ?= read_file(directory + "/program.normal")
+    _ ?= agree("same toolchain", kept, "kept")
+    _ ?= prepare_binary_cache(directory, "compiler two")
+
+    match read_file(directory + "/program.normal"):
+        Ok(_): Err("changed toolchain: the cache kept its binary")
+        Err(_): Ok(void)
+
+
+func test_toolchain_change_empties_the_cache() -> Bool:
+    in_scratch_directory(toolchain_change_empties_the_cache)
+
+
+TESTS: TestSuite = {
+    description = "The end-to-end binary cache",
+    tests = [
+        ("unchanged C is linked once and the binary reused", test_unchanged_c_is_linked_once),
+        ("changed C is linked again", test_changed_c_is_linked_again),
+        ("a binary without its C is linked again", test_a_binary_without_its_c_is_linked_again),
+        ("a C without its binary is linked again", test_a_c_without_its_binary_is_linked_again),
+        ("an interrupted update never runs the newer binary", test_interrupted_update_is_relinked),
+        (
+            "a changed toolchain empties the cache and the same one keeps it",
+            test_toolchain_change_empties_the_cache
+        )
+    ]
+}

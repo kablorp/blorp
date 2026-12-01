@@ -1,0 +1,96 @@
+---
+The end-to-end driver's binary cache (TEST_SPEED_PLAN.md, T2). macOS checks
+every newly linked executable on its first run, about 0.2 s, and remembers it
+per file, so a program whose C did not change runs its cached binary in place
+instead of being linked and checked again. An entry is `<name>.<mode>`, the
+binary, beside `<name>.<mode>.c`, the exact C it was linked from. The cache
+is derived data: `make clean` empties it, and a different toolchain does too.
+---
+import:
+    environment: CurrentDirectoryError, get_current_directory
+    ./file_access:
+        make_directories,
+        kind_of,
+        read_file,
+        remove_file_if_present,
+        remove_tree_if_present,
+        rename_file,
+        write_file
+
+
+-- Relative to the repository root, where Make runs the driver, like the other
+-- driver-owned paths.
+private BINARY_CACHE_ROOT: String = "blorp/build/e2e-binaries"
+private STAMP_FILE: String = "toolchain"
+
+
+-- Absolute, because a program may be started in another directory.
+func binary_cache_root() -> Result[String, String]:
+    current ?= get_current_directory().map_err(
+        pure func(error: CurrentDirectoryError) -> String: "the current directory: ${error}"
+    )
+
+    Ok("${current}/${BINARY_CACHE_ROOT}")
+
+
+private func read_if_present(path: String) -> Result[Option[String], String]:
+    kind ?= kind_of(path)
+
+    match kind:
+        None: Ok(None)
+        Some(_): read_file(path).map(pure func(text: String) -> Option[String]: Some(text))
+
+
+-- A miss removes the cached C first and writes it last, through a rename, so a
+-- binary never counts as current beside C it was not linked from, wherever a
+-- run stops: a binary without its C, or an update that stopped midway followed
+-- by a revert to the old C, links again.
+private func relinked(
+    binary: String,
+    source: String,
+    link: (String) -> Result[Void, String]
+) -> Result[String, String]:
+    source_path = binary + ".c"
+    _ ?= remove_file_if_present(source_path)
+    _ ?= link(binary + ".next")
+    _ ?= rename_file(binary + ".next", binary)
+    _ ?= write_file(source_path + ".next", source)
+    _ ?= rename_file(source_path + ".next", source_path)
+    Ok(binary)
+
+
+-- `binary`, linked from `source` by `link(output)` unless the cache already
+-- holds a binary linked from these exact bytes, and the binary itself.
+func cached_binary(
+    binary: String,
+    source: String,
+    link: (String) -> Result[Void, String]
+) -> Result[String, String]:
+    cached ?= read_if_present(binary + ".c")
+    present ?= kind_of(binary)
+
+    if (
+        cached
+            .equals(Some(source))
+            .and(present.is_some())
+    ):
+        Ok(binary)
+    else:
+        relinked(binary, source, link)
+
+
+private func emptied(root: String, stamp: String) -> Result[Void, String]:
+    _ ?= remove_tree_if_present(root)
+    _ ?= make_directories(root)
+    write_file(root + "/" + STAMP_FILE, stamp)
+
+
+-- Leaves `root` holding only binaries made under `stamp`, the description of
+-- the toolchain that links them: any other stamp empties it.
+func prepare_binary_cache(root: String, stamp: String) -> Result[Void, String]:
+    recorded ?= read_if_present(root + "/" + STAMP_FILE)
+
+    if recorded == Some(stamp):
+        Ok(void)
+    else:
+        emptied(root, stamp)

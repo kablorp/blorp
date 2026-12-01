@@ -5,6 +5,7 @@ import:
     path: Path
     process: Captured, CaptureError, Command, Exit(Exited, Signaled, TimedOut), capture, command
     ../../src/common/cli/usage: EXIT_REJECTED
+    ./binary_cache: binary_cache_root, cached_binary, prepare_binary_cache
     ./file_access: read_file, write_file, kind_of, path_of
     ./reports: parse_instructions, positive_allocations, within_ceiling, without_peak_heap
 
@@ -148,44 +149,72 @@ func compile_timed(
         Ok(allocations)
 
 
--- The strict native artifact shared by linking, execution and memory probes.
-pure func strict_native_binary(prefix: String) -> String:
-    prefix + ".strict"
+-- The flags both modes link with, around the one that sets the mode.
+private COMPILE_FLAGS: List[String] = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
 
 
+private LIBRARY_FLAGS: List[String] = ["-lm", "-lpthread"]
+
+
+private pure func mode_definition(mode: NativeMode) -> String:
+    match mode:
+        NormalNative: "-DBLORP_MEMORY_DIAGNOSTICS=0"
+        StrictNative: "-DBLORP_MEMORY_DIAGNOSTICS=1"
+
+
+-- The C file at `source` linked to `output` as `mode`'s binary.
 private func link_fixture(
     c_compiler: String,
-    prefix: String,
+    source: String,
+    output: String,
     mode: NativeMode
 ) -> Result[Void, String]:
-    (binary, definition) = match mode:
-        NormalNative: (prefix + ".normal", "-DBLORP_MEMORY_DIAGNOSTICS=0")
-        StrictNative: (strict_native_binary(prefix), "-DBLORP_MEMORY_DIAGNOSTICS=1")
-
     link ?= isolated(
         c_compiler,
-        [
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pedantic",
-            "-O0",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all",
-            definition,
-            prefix + ".c",
-            "-o",
-            binary,
-            "-lm",
-            "-lpthread"
-        ],
+        COMPILE_FLAGS
+            .append(mode_definition(mode))
+            .concat([source, "-o", output])
+            .concat(LIBRARY_FLAGS),
         COMPILATION_TIMEOUT_MS
     )
 
-    linked ?= run_expecting(binary + ".link", link, 0)
+    linked ?= run_expecting(output + ".link", link, 0)
     _ ?= expect(linked.stdout, "", "C compiler stdout")
     expect(linked.stderr, "", "C compiler stderr")
+
+
+-- Everything that decides what a link produces besides the C: the compiler
+-- and its version, and both modes' flags. An SDK change that leaves the
+-- version as it was goes unseen, and `make clean` is the remedy.
+private func toolchain_stamp(c_compiler: String) -> Result[String, String]:
+    invocation ?= isolated(c_compiler, ["--version"], COMPILATION_TIMEOUT_MS)
+    version ?= run_expecting(c_compiler + " --version", invocation, 0)
+
+    Ok(
+        [c_compiler, version.stdout]
+            .concat(COMPILE_FLAGS)
+            .append(mode_definition(NormalNative))
+            .append(mode_definition(StrictNative))
+            .concat(LIBRARY_FLAGS)
+            .join("\n")
+    )
+
+
+-- Run before any suite: empties the binary cache unless the same toolchain
+-- made it.
+func prepare_binaries(c_compiler: String) -> Result[Void, String]:
+    stamp ?= toolchain_stamp(c_compiler)
+    root ?= binary_cache_root()
+    prepare_binary_cache(root, stamp)
 
 
 -- What a strict run's leak check writes as the program's last act.
@@ -256,16 +285,16 @@ private pure func label_suffix(run: NativeRun) -> String:
         Some(label): "." + label
 
 
-private func run_normal(prefix: String, run: NativeRun) -> Result[Void, String]:
-    launched ?= launch(prefix + ".normal", run, without_diagnostics())
-    ran ?= run_expecting(prefix + label_suffix(run) + ".normal.run", launched, run.status)
+private func run_normal(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    launched ?= launch(binaries.normal, run, without_diagnostics())
+    ran ?= run_expecting(binaries.normal + label_suffix(run) + ".run", launched, run.status)
     _ ?= expect(ran.stdout, run.stdout, "native stdout" + label_suffix(run))
     expect(ran.stderr, run.stderr, "native stderr" + label_suffix(run))
 
 
-private func run_strict(prefix: String, run: NativeRun) -> Result[Void, String]:
-    launched ?= launch(strict_native_binary(prefix), run, strict_leak_check())
-    ran ?= run_expecting(prefix + label_suffix(run) + ".strict.run", launched, run.status)
+private func run_strict(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    launched ?= launch(binaries.strict, run, strict_leak_check())
+    ran ?= run_expecting(binaries.strict + label_suffix(run) + ".run", launched, run.status)
     _ ?= expect(ran.stdout, run.stdout, "strict native stdout" + label_suffix(run))
 
     match run.report:
@@ -293,22 +322,22 @@ private func run_strict(prefix: String, run: NativeRun) -> Result[Void, String]:
                     )
 
 
-private func run_fixture(prefix: String, run: NativeRun) -> Result[Void, String]:
-    _ ?= run_normal(prefix, run)
-    run_strict(prefix, run)
+private func run_fixture(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
+    _ ?= run_normal(binaries, run)
+    run_strict(binaries, run)
 
 
 -- Runs the binaries as every entry of `runs`, in order, until one fails.
 private func run_all(
-    prefix: String,
+    binaries: ProgramBinaries,
     runs: List[NativeRun],
-    run_one: (String, NativeRun) -> Result[Void, String]
+    run_one: (ProgramBinaries, NativeRun) -> Result[Void, String]
 ) -> Result[Void, String]:
     var outcome: Result[Void, String] = Ok(void)
 
     for run in runs:
         match outcome:
-            Ok(_): outcome = run_one(prefix, run)
+            Ok(_): outcome = run_one(binaries, run)
             Err(_): void
 
     outcome
@@ -374,15 +403,30 @@ private func compile_within(
         Ok(void)
 
 
--- Compiles the program within its ceiling and links it without and with
--- diagnostics, returning the prefix of its files.
-private func build_program(
+-- Where a program's two binaries are. They live in the binary cache, not the
+-- run's work directory, so one that macOS has already checked runs again
+-- without a new check (TEST_SPEED_PLAN.md, T2).
+record ProgramBinaries {
+    normal: String,
+    strict: String
+}
+
+
+-- The one place that names a program's binaries.
+func program_binaries(name: String) -> Result[ProgramBinaries, String]:
+    root ?= binary_cache_root()
+    Ok({ normal = "${root}/${name}.normal", strict = "${root}/${name}.strict" })
+
+
+-- Compiles the program within its ceiling and returns its binaries without
+-- and with diagnostics, linked again only when the C changed.
+func build_program(
     compiler: String,
     c_compiler: String,
     work_directory: String,
     check_instructions: Bool,
     program: Program
-) -> Result[String, String]:
+) -> Result[ProgramBinaries, String]:
     prefix = work_directory + "/" + program.name
 
     _ ?= compile_within(
@@ -394,9 +438,22 @@ private func build_program(
         program.ceiling
     )
 
-    _ ?= link_fixture(c_compiler, prefix, NormalNative)
-    _ ?= link_fixture(c_compiler, prefix, StrictNative)
-    Ok(prefix)
+    source ?= read_file(prefix + ".c")
+    binaries ?= program_binaries(program.name)
+
+    _ ?= cached_binary(
+        binaries.normal,
+        source,
+        func(output: String): link_fixture(c_compiler, prefix + ".c", output, NormalNative)
+    )
+
+    _ ?= cached_binary(
+        binaries.strict,
+        source,
+        func(output: String): link_fixture(c_compiler, prefix + ".c", output, StrictNative)
+    )
+
+    Ok(binaries)
 
 
 func verify_program(
@@ -406,15 +463,8 @@ func verify_program(
     check_instructions: Bool,
     program: Program
 ) -> Result[Void, String]:
-    prefix: String ?= build_program(
-        compiler,
-        c_compiler,
-        work_directory,
-        check_instructions,
-        program
-    )
-
-    run_all(prefix, program.runs, run_fixture)
+    binaries ?= build_program(compiler, c_compiler, work_directory, check_instructions, program)
+    run_all(binaries, program.runs, run_fixture)
 
 
 -- The ways to declare a program's runs. `once` is a program with one run and
@@ -700,28 +750,27 @@ func verify_on_rebuilt_tree(
     directory: String,
     script: String
 ) -> Result[Void, String]:
-    prefix: String ?= build_program(
-        compiler,
-        c_compiler,
-        work_directory,
-        check_instructions,
-        program
-    )
+    binaries ?= build_program(compiler, c_compiler, work_directory, check_instructions, program)
 
     run_all(
-        prefix,
+        binaries,
         program.runs,
-        func(files: String, run: NativeRun): run_on_rebuilt_tree(files, run, directory, script)
+        func(files: ProgramBinaries, run: NativeRun): run_on_rebuilt_tree(
+            files,
+            run,
+            directory,
+            script
+        )
     )
 
 
 private func run_on_rebuilt_tree(
-    prefix: String,
+    binaries: ProgramBinaries,
     run: NativeRun,
     directory: String,
     script: String
 ) -> Result[Void, String]:
     _ ?= rebuilt_tree(script, directory)
-    _ ?= run_normal(prefix, run)
+    _ ?= run_normal(binaries, run)
     _ ?= rebuilt_tree(script, directory)
-    run_strict(prefix, run)
+    run_strict(binaries, run)
