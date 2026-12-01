@@ -43,7 +43,7 @@ import:
     ../../syntax/syntax as syntax:
         Diagnostic,
         DiagnosticKind(ProgramProblem, CompilerFault),
-        IntegerFormat(Int64Format, UInt8Format),
+        IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format),
         LiteralPattern(ExactBytes, ExactInt),
         PRIMITIVE_BUILTINS,
@@ -74,6 +74,9 @@ union ConstantValue:
     VoidConstant
     Int64Constant(Int)
     UInt8Constant(UInt8)
+    -- In Int32's range: compiler source holds no Int32 until the seed hosts the
+    -- type, so a constant can hold an Int32 literal but no operation runs on one.
+    Int32Constant(Int)
     FloatConstant(Float)
     StringConstant(String)
     -- Fields in layout order.
@@ -692,7 +695,17 @@ private pure func in_format(
         mismatched(span)
 
 
+-- An operation on a format the seed does not host, which compiler source cannot
+-- call (CTFE_PLAN.md, "Changing a primitive", step 1).
+private pure func not_hosted(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
+    span: Span
+) -> Applied:
+    AppliedProblem(OperationNotHostedYet(operation, span))
+
+
 private pure func integer_arithmetic(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
     operands: List[ConstantValue],
     format: IntegerFormat,
     kind: Arithmetic,
@@ -703,11 +716,14 @@ private pure func integer_arithmetic(
             Int64Constant(left.arithmetic(right, kind)).in_format(format, Int64Format, span)
         [UInt8Constant(left), UInt8Constant(right)]:
             UInt8Constant(left.arithmetic(right, kind)).in_format(format, UInt8Format, span)
+        [Int32Constant(_), Int32Constant(_)]:
+            operation.not_hosted(span)
         _:
             mismatched(span)
 
 
 private pure func integer_comparison(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
     operands: List[ConstantValue],
     format: IntegerFormat,
     comparison: Comparison,
@@ -723,6 +739,8 @@ private pure func integer_comparison(
             boolean
                 .boolean_value(left.compared(right, comparison))
                 .in_format(format, UInt8Format, span)
+        [Int32Constant(_), Int32Constant(_)]:
+            operation.not_hosted(span)
         _:
             mismatched(span)
 
@@ -753,8 +771,9 @@ private pure func float_comparison(
 
 
 -- An integer in `target`'s format: wrapped into UInt8, widened into Int, and
--- unchanged into its own.
+-- unchanged into its own. Int32 is not hosted, as its other operations are not.
 private pure func converted(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef],
     operands: List[ConstantValue],
     source: IntegerFormat,
     target: IntegerFormat,
@@ -767,10 +786,15 @@ private pure func converted(
                     UInt8Constant(host_wrap_to_uint8(value)).in_format(source, Int64Format, span)
                 Int64Format:
                     Int64Constant(value).in_format(source, Int64Format, span)
+                Int32Format:
+                    operation.not_hosted(span)
         [UInt8Constant(value)]:
             match target:
                 Int64Format: Int64Constant(value.to_int()).in_format(source, UInt8Format, span)
                 UInt8Format: UInt8Constant(value).in_format(source, UInt8Format, span)
+                Int32Format: operation.not_hosted(span)
+        [Int32Constant(_)]:
+            operation.not_hosted(span)
         _:
             mismatched(span)
 
@@ -812,26 +836,27 @@ private pure func apply_operation(
 ) -> Applied:
     match operation:
         builtins.IntegerAdd(format):
-            operands.integer_arithmetic(format, Add, span)
+            operation.integer_arithmetic(operands, format, Add, span)
         builtins.IntegerSubtract(format):
-            operands.integer_arithmetic(format, Subtract, span)
+            operation.integer_arithmetic(operands, format, Subtract, span)
         builtins.IntegerMultiply(format):
-            operands.integer_arithmetic(format, Multiply, span)
+            operation.integer_arithmetic(operands, format, Multiply, span)
         builtins.IntegerDivide(format):
-            operands.integer_arithmetic(format, Divide, span)
+            operation.integer_arithmetic(operands, format, Divide, span)
         builtins.IntegerRemainder(format):
-            operands.integer_arithmetic(format, Remainder, span)
+            operation.integer_arithmetic(operands, format, Remainder, span)
         builtins.IntegerEquals(format, boolean):
-            operands.integer_comparison(format, Equal, boolean, span)
+            operation.integer_comparison(operands, format, Equal, boolean, span)
         builtins.IntegerLessThan(format, boolean):
-            operands.integer_comparison(format, Less, boolean, span)
+            operation.integer_comparison(operands, format, Less, boolean, span)
         builtins.IntegerToString(_):
             match operands:
                 [Int64Constant(value)]: AppliedValue(StringConstant(value.to_string()))
                 [UInt8Constant(value)]: AppliedValue(StringConstant(value.to_string()))
+                [Int32Constant(_)]: operation.not_hosted(span)
                 _: mismatched(span)
         builtins.IntegerConvert(source, target):
-            operands.converted(source, target, span)
+            operation.converted(operands, source, target, span)
         builtins.FloatAdd(Float64Format):
             operands.float_arithmetic(Add, span)
         builtins.FloatSubtract(Float64Format):
@@ -858,8 +883,8 @@ private pure func apply_operation(
                 _: mismatched(span)
         -- The seed predates these, so the compiler cannot call them yet
         -- (CTFE_PLAN.md, "Changing a primitive", step 1).
-        builtins.IntegerBitwise(_) | builtins.FloatUnary(_) | builtins.FloatBinary(_) | builtins.FloatToInt | builtins.IntToFloat:
-            AppliedProblem(OperationNotHostedYet(operation, span))
+        builtins.IntegerBitwise(_, _) | builtins.FloatUnary(_) | builtins.FloatBinary(_) | builtins.FloatToInt | builtins.IntToFloat:
+            operation.not_hosted(span)
         builtins.StringLength:
             operands.string_length(pure func(text) -> Int: text.length(), span)
         builtins.StringByteLength:
@@ -1221,6 +1246,9 @@ private pure func definition_read(
             match value.to_uint8():
                 Some(byte): Ok(Defining(definition, UInt8Constant(byte), None))
                 None: Err(evaluation_error(span, "a UInt8 literal that does not fit"))
+        -- Verification proved that the literal fits.
+        own.IntegerDefinition(Int32Format, value):
+            Ok(Defining(definition, Int32Constant(value), None))
         own.FloatDefinition(Float64Format, value):
             Ok(Defining(definition, FloatConstant(value), None))
         own.StringDefinition(text):
@@ -1358,6 +1386,10 @@ private pure func literal_holds(
         UInt8Constant(number):
             match literal:
                 ExactInt(expected): Ok(number.to_int() == expected)
+                ExactBytes(_): Err(evaluation_error(span, "a String test of an integer"))
+        Int32Constant(number):
+            match literal:
+                ExactInt(expected): Ok(number == expected)
                 ExactBytes(_): Err(evaluation_error(span, "a String test of an integer"))
         _:
             Err(evaluation_error(span, "a literal test of a value of another kind"))
@@ -2041,12 +2073,36 @@ private pure func unhosted_label(
     operation: RuntimeOperation[VariantInstanceId, TypeRef]
 ) -> Option[String]:
     parsed: Option[syntax.ParsedRuntimeOperation] = match operation:
-        builtins.IntegerBitwise(bitwise): Some(syntax.IntegerBitwiseBuiltin(bitwise))
-        builtins.FloatUnary(function): Some(syntax.FloatUnaryBuiltin(function))
-        builtins.FloatBinary(function): Some(syntax.FloatBinaryBuiltin(function))
-        builtins.FloatToInt: Some(syntax.FloatToIntBuiltin)
-        builtins.IntToFloat: Some(syntax.IntToFloatBuiltin)
-        _: None
+        builtins.IntegerBitwise(format, bitwise):
+            Some(syntax.IntegerBitwiseBuiltin(format, bitwise))
+        builtins.IntegerAdd(format):
+            Some(syntax.IntegerAddBuiltin(format))
+        builtins.IntegerSubtract(format):
+            Some(syntax.IntegerSubtractBuiltin(format))
+        builtins.IntegerMultiply(format):
+            Some(syntax.IntegerMultiplyBuiltin(format))
+        builtins.IntegerDivide(format):
+            Some(syntax.IntegerDivideBuiltin(format))
+        builtins.IntegerRemainder(format):
+            Some(syntax.IntegerRemainderBuiltin(format))
+        builtins.IntegerEquals(format, _):
+            Some(syntax.IntegerEqualsBuiltin(format))
+        builtins.IntegerLessThan(format, _):
+            Some(syntax.IntegerLessThanBuiltin(format))
+        builtins.IntegerToString(format):
+            Some(syntax.IntegerToStringBuiltin(format))
+        builtins.IntegerConvert(source, target):
+            Some(syntax.IntegerConvertBuiltin(source, target))
+        builtins.FloatUnary(function):
+            Some(syntax.FloatUnaryBuiltin(function))
+        builtins.FloatBinary(function):
+            Some(syntax.FloatBinaryBuiltin(function))
+        builtins.FloatToInt:
+            Some(syntax.FloatToIntBuiltin)
+        builtins.IntToFloat:
+            Some(syntax.IntToFloatBuiltin)
+        _:
+            None
 
     match parsed:
         Some(labelled):

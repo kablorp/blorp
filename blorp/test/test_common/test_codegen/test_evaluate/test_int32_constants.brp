@@ -1,0 +1,262 @@
+---
+A constant can hold an Int32 literal and read another constant, but no
+operation runs on one until the seed hosts the type: each Int32 operation, and
+the conversion into Int32, stops with the "not yet available" message that names
+its label, and never with the mismatch a wrong operand would give. The programs
+run over the Int32 fixture library, since the standard library does not declare
+Int32 yet.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/assemble: ParsedProgram
+    ../../../../src/common/analysis/check/check: check, checked_names
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        load_program_with_sources
+    ../../../../src/common/codegen/evaluate/evaluate:
+        ConstantValue(Int32Constant, Int64Constant),
+        LANGUAGE_LIMITS,
+        constant_values,
+        evaluate,
+        render_evaluation_failure
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own: own
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem)
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/test/test_compile/int32_inputs/library"
+
+
+private ROOT: String = "build/int32-constants/main.brp"
+
+
+private UNHOSTED_HELP: String = "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed"
+
+
+-- One constant that uses an Int32 operation: its source, the text where the
+-- failure is reported, and the label the message names.
+private record UnhostedCase {
+    name: String,
+    source: String,
+    at: String,
+    label: String
+}
+
+
+-- Each case declares `ONE: Int32 = 1`, which is a hosted literal.
+private pure func unhosted_cases() -> List[UnhostedCase]:
+    [
+        {
+            name = "equality",
+            source = "ONE: Int32 = 1\nSAME: Bool = ONE == ONE\nfunc main() -> Int:\n    0\n",
+            at = "==",
+            label = "int32.equals"
+        },
+        {
+            name = "ordering",
+            source = "ONE: Int32 = 1\nLESS: Bool = ONE < ONE\nfunc main() -> Int:\n    0\n",
+            at = "<",
+            label = "int32.less_than"
+        },
+        {
+            name = "addition",
+            source = "ONE: Int32 = 1\nTWO: Int32 = ONE + ONE\nfunc main() -> Int:\n    0\n",
+            at = "+",
+            label = "int32.add"
+        },
+        {
+            name = "printing",
+            source = "ONE: Int32 = 1\nTEXT: String = ONE.to_string()\nfunc main() -> Int:\n    0\n",
+            at = "to_string",
+            label = "int32.to_string"
+        },
+        {
+            name = "widening",
+            source = "ONE: Int32 = 1\nWIDE: Int = ONE.to_int()\nfunc main() -> Int:\n    0\n",
+            at = "to_int",
+            label = "int32.to_int"
+        },
+        {
+            name = "narrowing",
+            source = "WIDE: Int = 7\nONE: Int32 = WIDE.wrapped_to_int32()\nfunc main() -> Int:\n    0\n",
+            at = "wrapped_to_int32",
+            label = "int.wrap_to_int32"
+        }
+    ]
+
+
+private func loaded_program(source: String) -> Result[ParsedProgram, String]:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_): Err("the program does not load")
+        Ok(loaded): Ok(loaded.program)
+
+
+-- `source`'s first evaluation failure, rendered as the pipeline renders it, or
+-- why there is none.
+private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
+    program ?= loaded_program(source)
+
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match specialize(checked):
+                Err(error):
+                    Err("specialize: ${error.message}")
+                Ok(specialized):
+                    match (
+                        lower(specialized)
+                            .and_then(own)
+                            .and_then(verify)
+                    ):
+                        Err(error):
+                            Err("lower to verify: ${error.message}")
+                        Ok(verified):
+                            match verified.evaluate(LANGUAGE_LIMITS):
+                                Ok(_):
+                                    Err("no failure")
+                                Err(failure):
+                                    Ok(
+                                        failure.render_evaluation_failure(
+                                            LANGUAGE_LIMITS,
+                                            checked.checked_names(),
+                                            specialized
+                                        )
+                                    )
+
+
+-- The values of every constant of `source`, or why there are none.
+private func computed_values(source: String) -> Result[List[ConstantValue], String]:
+    program ?= loaded_program(source)
+
+    match check(program):
+        Err(failure):
+            Err("check: ${render_failure(failure).first.message}")
+        Ok(checked):
+            match (
+                specialize(checked)
+                    .and_then(lower)
+                    .and_then(own)
+                    .and_then(verify)
+            ):
+                Err(error):
+                    Err("lower to verify: ${error.message}")
+                Ok(verified):
+                    match verified.evaluate(LANGUAGE_LIMITS):
+                        Ok(table): Ok(table.constant_values())
+                        Err(_): Err("evaluation failed")
+
+
+private func is_unhosted(found: UnhostedCase) -> Bool:
+    match evaluation_failure(found.source):
+        Err(reason):
+            print_error("${found.name}: no expected failure: ${reason}")
+            False
+        Ok(failure):
+            matched = (failure.message == "`${found.label}` is not yet available while compiling a constant")
+                .and(failure.help == UNHOSTED_HELP)
+                .and(Some(failure.span.start) == found.source.find_text(found.at, 0))
+                .and(failure.kind == ProgramProblem)
+
+            if matched.not():
+                print_error(
+                    "${found.name}: got ${failure.span.start} ${failure.message} / ${failure.help}"
+                )
+
+            matched
+
+
+func test_each_int32_operation_in_a_constant_is_not_yet_available() -> Bool:
+    var all_unhosted: Bool = True
+
+    for found in unhosted_cases():
+        if is_unhosted(found).not():
+            all_unhosted = False
+
+    all_unhosted
+
+
+-- A literal and a read of another constant host no operation, so they work.
+func test_an_int32_literal_and_a_read_of_it_are_hosted() -> Bool:
+    source: String =
+        |ONE: Int32 = 1
+        |LOW: Int32 = -2147483648
+        |SAME: Int32 = LOW
+        |func main() -> Int:
+        |    0
+        |
+
+    match computed_values(source):
+        Ok([Int32Constant(1), Int32Constant(-2147483648), Int32Constant(-2147483648)]):
+            True
+        Ok(_):
+            print_error("wrong constants")
+            False
+        Err(reason):
+            print_error(reason)
+            False
+
+
+private pure func holds(values: List[ConstantValue], number: Int) -> Bool:
+    values.any(pure func(value) -> Bool:
+        match value:
+            Int64Constant(held): held == number
+            _: False
+    )
+
+
+-- The literal pattern tests the Int32 constant without an operation.
+func test_a_literal_pattern_tests_an_int32_constant() -> Bool:
+    source: String =
+        |pure func describe(value: Int32) -> Int:
+        |    match value:
+        |        -2147483648: 1
+        |        0: 2
+        |        _: 3
+        |LOW: Int32 = -2147483648
+        |ZERO: Int32 = 0
+        |OTHER: Int32 = 5
+        |FIRST: Int = describe(LOW)
+        |SECOND: Int = describe(ZERO)
+        |THIRD: Int = describe(OTHER)
+        |func main() -> Int:
+        |    0
+        |
+
+    match computed_values(source):
+        Ok(values):
+            values
+                .holds(1)
+                .and(values.holds(2))
+                .and(values.holds(3))
+        Err(reason):
+            print_error(reason)
+            False
+
+
+TESTS: TestSuite = {
+    description = "Int32 constants",
+    tests = [
+        (
+            "each Int32 operation in a constant is not yet available",
+            test_each_int32_operation_in_a_constant_is_not_yet_available
+        ),
+        (
+            "an Int32 literal and a read of it are hosted",
+            test_an_int32_literal_and_a_read_of_it_are_hosted
+        ),
+        (
+            "a literal pattern tests an Int32 constant",
+            test_a_literal_pattern_tests_an_int32_constant
+        )
+    ]
+}

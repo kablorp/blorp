@@ -1,6 +1,6 @@
 ---
-An integer literal takes its format from its context: an expected UInt8, or an
-unsolved variable that another operand or argument fixes later. One that nothing
+An integer literal takes its format from its context: an expected UInt8 or
+Int32, or an unsolved variable that another operand or argument fixes later. One that nothing
 constrains is Int, as every literal was before UInt8. Its range is checked once
 its format is fixed. Rejections compare the rendered message, help and span.
 ---
@@ -9,9 +9,9 @@ import:
     ../../../../src/common/analysis/check/check: checked_functions
     ../../../../src/common/analysis/check/model as model
     ../../../../src/common/syntax/source: label_text, module_source, root_module_id
-    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format, UInt8Format)
+    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format, UInt8Format, Int32Format)
+    ../../../support/integer_inputs: checked_integers, integer_rejection
     ../../../support/text_search: find_text
-    ../../../support/uint8_inputs: checked_uint8, uint8_rejection
 
 
 private GENERICS: String =
@@ -24,11 +24,21 @@ private GENERICS: String =
     |
 
 
-private RANGE_HELP: String = "UInt8 holds 0 to 255"
+private RANGE_HELP: String = "UInt8 holds 0 to 255; use an Int for values outside it"
+
+
+private INT32_RANGE_HELP: String = "Int32 holds -2147483648 to 2147483647; use an Int for values outside it"
+
+
+private INT_NARROWING: String = "to_int32() (an Option), clamped_to_int32() or wrapped_to_int32()"
 
 
 private pure func uint8() -> model.TypeRef:
     model.IntegerType(UInt8Format)
+
+
+private pure func int32() -> model.TypeRef:
+    model.IntegerType(Int32Format)
 
 
 private pure func int() -> model.TypeRef:
@@ -51,7 +61,7 @@ private pure func literals_in(values: List[model.CheckedExpr]) -> List[(Int, mod
 
 -- The literals of the root module's function `name`; a rejection prints why.
 private func literal_types(source: String, name: String) -> List[(Int, model.TypeRef)]:
-    match checked_uint8(GENERICS + source):
+    match checked_integers(GENERICS + source):
         Err(diagnostic):
             print_error("rejected: ${diagnostic.message} / ${diagnostic.help}")
             []
@@ -117,7 +127,7 @@ private func rejects_after(
     whole = GENERICS + source
     anchored = find_text(whole, anchor, GENERICS.length()).get_or(whole.length())
 
-    match (uint8_rejection(whole), find_text(whole, fragment, anchored)):
+    match (integer_rejection(whole), find_text(whole, fragment, anchored)):
         (Some(diagnostics), Some(start)):
             first = diagnostics.first
 
@@ -204,7 +214,7 @@ func test_a_literal_that_stalls_lambda_resolution_becomes_int() -> Bool:
         |    piped
         |
 
-    match checked_uint8(GENERICS + source):
+    match checked_integers(GENERICS + source):
         Ok(_):
             True
         Err(diagnostic):
@@ -250,7 +260,7 @@ func test_a_literal_pattern_takes_the_scrutinee_format() -> Bool:
         |        _: 3
         |
 
-    match checked_uint8(GENERICS + source):
+    match checked_integers(GENERICS + source):
         Ok(_):
             True
         Err(diagnostic):
@@ -410,6 +420,141 @@ func test_a_local_whose_literal_does_not_fit_gets_no_annotation() -> Bool:
     )
 
 
+func test_an_annotation_gives_a_literal_the_int32_format() -> Bool:
+    source: String =
+        |pure func values() -> Int32:
+        |    low: Int32 = -2147483648
+        |    high: Int32 = 2147483647
+        |    high
+        |
+
+    expect_literals(source, "values", [(-2147483648, int32()), (2147483647, int32())])
+
+
+func test_an_operand_or_list_gives_a_literal_the_int32_format() -> Bool:
+    source: String =
+        |pure func values(count: Int32) -> List[Int32]:
+        |    next = count + 1
+        |    maybe: Option[Int32] = Some(7)
+        |    [-5, larger(count, 3)]
+        |
+
+    expect_literals(source, "values", [(1, int32()), (7, int32()), (-5, int32()), (3, int32())])
+
+
+func test_an_annotated_literal_above_int32_is_rejected_at_the_literal() -> Bool:
+    source: String =
+        |pure func values() -> Int32:
+        |    count: Int32 = 2147483648
+        |    count
+        |
+
+    rejects_at(source, "2147483648", "2147483648 does not fit in Int32", INT32_RANGE_HELP)
+
+
+func test_an_annotated_literal_below_int32_is_rejected_at_the_literal() -> Bool:
+    source: String =
+        |pure func values() -> Int32:
+        |    count: Int32 = -2147483649
+        |    count
+        |
+
+    rejects_at(source, "-2147483649", "-2147483649 does not fit in Int32", INT32_RANGE_HELP)
+
+
+func test_a_deferred_literal_is_checked_against_int32_once_fixed() -> Bool:
+    source: String =
+        |pure func values(count: Int32) -> Int32:
+        |    larger(4294967296, count)
+        |
+
+    rejects_at(source, "4294967296", "4294967296 does not fit in Int32", INT32_RANGE_HELP)
+
+
+func test_an_int32_literal_pattern_takes_the_scrutinee_format() -> Bool:
+    source: String =
+        |pure func describe(count: Int32) -> Int:
+        |    match count:
+        |        -2147483648: 1
+        |        2147483647: 2
+        |        _: 3
+        |
+
+    match checked_integers(GENERICS + source):
+        Ok(_):
+            True
+        Err(diagnostic):
+            print_error("rejected: ${diagnostic.message} / ${diagnostic.help}")
+            False
+
+
+func test_an_int32_literal_pattern_outside_the_format_is_rejected() -> Bool:
+    source: String =
+        |pure func describe(count: Int32) -> Int:
+        |    match count:
+        |        2147483648: 1
+        |        _: 3
+        |
+
+    rejects_at(source, "2147483648", "2147483648 does not fit in Int32", INT32_RANGE_HELP)
+
+
+func test_an_int32_constant_outside_the_format_is_rejected_at_its_literal() -> Bool:
+    rejects_at(
+        "LIMIT: Int32 = 2147483648\n",
+        "2147483648",
+        "2147483648 does not fit in Int32",
+        INT32_RANGE_HELP
+    )
+
+
+func test_int32_and_int_mixing_names_every_narrowing() -> Bool:
+    source: String =
+        |pure func values(count: Int32, whole: Int) -> Int32:
+        |    count + whole
+        |
+
+    rejects_after(
+        source,
+        "+ whole",
+        "whole",
+        "argument type does not match the parameter type",
+        "Int32 and Int do not mix: convert the Int with ${INT_NARROWING}, or the Int32 with to_int()"
+    )
+
+
+func test_int_and_int32_mixing_suggests_the_declaration() -> Bool:
+    source: String =
+        |pure func values(count: Int32) -> Int:
+        |    var total = 0
+        |    total = total + count
+        |    total
+        |
+
+    rejects_after(
+        source,
+        "+ count",
+        "count",
+        "argument type does not match the parameter type",
+        "Int and Int32 do not mix: convert the Int32 with to_int(), or the Int with ${INT_NARROWING}; or declare var total: Int32 = 0"
+    )
+
+
+func test_int32_and_uint8_mixing_names_the_total_widening() -> Bool:
+    source: String =
+        |pure func values(count: Int32, byte: UInt8) -> Int32:
+        |    count + byte
+        |
+
+    rejects_after(
+        source,
+        "+ byte",
+        "byte",
+        "argument type does not match the parameter type",
+        "Int32 and UInt8 do not mix: convert the UInt8 with to_int32(), or the Int32 with to_uint8()"
+    )
+
+
 TESTS: TestSuite = {
     description = "Blorp integer literal formats",
     tests = [
@@ -474,6 +619,50 @@ TESTS: TestSuite = {
             test_negating_a_uint8_points_to_wrapping_subtraction
         ),
         ("mixing formats names both conversions", test_mixing_formats_names_both_conversions),
+        (
+            "an annotation gives a literal the Int32 format",
+            test_an_annotation_gives_a_literal_the_int32_format
+        ),
+        (
+            "an operand or List gives a literal the Int32 format",
+            test_an_operand_or_list_gives_a_literal_the_int32_format
+        ),
+        (
+            "an annotated literal above Int32 is rejected at the literal",
+            test_an_annotated_literal_above_int32_is_rejected_at_the_literal
+        ),
+        (
+            "an annotated literal below Int32 is rejected at the literal",
+            test_an_annotated_literal_below_int32_is_rejected_at_the_literal
+        ),
+        (
+            "a deferred literal is checked against Int32 once fixed",
+            test_a_deferred_literal_is_checked_against_int32_once_fixed
+        ),
+        (
+            "an Int32 literal pattern takes the scrutinee format",
+            test_an_int32_literal_pattern_takes_the_scrutinee_format
+        ),
+        (
+            "an Int32 literal pattern outside the format is rejected",
+            test_an_int32_literal_pattern_outside_the_format_is_rejected
+        ),
+        (
+            "an Int32 constant outside the format is rejected at its literal",
+            test_an_int32_constant_outside_the_format_is_rejected_at_its_literal
+        ),
+        (
+            "Int32 and Int mixing names every narrowing",
+            test_int32_and_int_mixing_names_every_narrowing
+        ),
+        (
+            "Int and Int32 mixing suggests the declaration",
+            test_int_and_int32_mixing_suggests_the_declaration
+        ),
+        (
+            "Int32 and UInt8 mixing names the total widening",
+            test_int32_and_uint8_mixing_names_the_total_widening
+        ),
         (
             "mixing with a literal-declared local suggests its annotation",
             test_mixing_with_a_literal_declared_local_suggests_its_annotation
