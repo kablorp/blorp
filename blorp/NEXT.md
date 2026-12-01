@@ -316,6 +316,11 @@ done.
   - **Next:** raising the bound, after field moves in own, borrowed records
     by address and `static` functions each measure (the plan's last
     section).
+- **Sorted lists:** [`SORTED_LIST_PLAN.md`](SORTED_LIST_PLAN.md).
+  - **Status:** Keith approved it on 2026-12-01: `SortedList` in
+    `sorted_list.brp` and `List.sort`, with no prelude row (Q1), NaN
+    elements documented as unspecified (Q2), and `discard` (Q3).
+  - **Next:** the one landing.
 - **Ready for games:** [`GAMES_PLAN.md`](GAMES_PLAN.md).
   - **Status:** planned on 2026-11-27, and reframed in revision 7 to be
     game-agnostic.
@@ -371,8 +376,6 @@ None of these is planned yet. Each wants its own short design or brief.
 - **`Char`.** The grammar already reserves Char literals and patterns. A
   `Char` type with ASCII predicates (`is_ascii_digit()` and the like) covers
   most ASCII-only text code without a second string type.
-- **Integer bit operations** (UInt8 plan, U7). One change for every integer
-  format, with names that do not collide with Bool's `and`, `or` and `not`.
 - **Binary patterns.** Erlang-style matching and construction on `Bytes`, with
   sized, endian segments and storage-sharing slices. It waits for a
   binary-format consumer.
