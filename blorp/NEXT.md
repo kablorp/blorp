@@ -433,11 +433,11 @@ None of these is planned yet. Each wants its own short design or brief.
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.
 - **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
-  "Not in this plan"): union cells next, on the same cell identity (its Q1);
-  then owned parameters for update bases, so an update of a borrowed
-  parameter can reuse too. `scripts/attribution/patch_emit_markers.py` still
-  matches the two-payload `ConstructRecordDefinition` and has no
-  `ReleaseForReuse` case.
+  "Not in this plan"): union cells next, on the same cell identity (its Q1),
+  planned in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) (approved; S1 next), whose
+  U2 also owns a borrowed update base when its function rebuilds it.
+  `scripts/attribution/patch_emit_markers.py` still matches the two-payload
+  `ConstructRecordDefinition` and has no `ReleaseForReuse` case.
 - **Peak heap is in the pinned seed** (`blorp-seed-d62b0aacb2f1`, rotated
   2026-11-13 with the process plan's L4). A diagnostic build's strict run
   ends with `blorp: peak heap: N bytes`, and `scripts/self-compile-cost` now
