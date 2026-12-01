@@ -15,7 +15,7 @@ import:
         IntegerFormat(Int64Format),
         Diagnostic,
         DiagnosticKind(ProgramProblem),
-        DiagnosticNote(PreviousDeclaration, NoteLines, CompetingDeclarations),
+        DiagnosticNote(PreviousDeclaration, NoteLines, CompetingDeclarations, Declaration),
         Span,
         diagnostic,
         compiler_span
@@ -72,6 +72,9 @@ private ZERO_HELP: String = "call zero() directly, or choose a function with one
 
 
 private FAMILY_HELP: String = "rename the free function, or import one declaration through a module alias"
+
+
+private OBSERVE_FAMILY_MESSAGE: String = "`observe` is a method of the trait `Observe`, so no free function can share its name"
 
 
 private OVERLAP_HELP: String = "rename one of them, or change a first parameter so that no value fits both receivers, Int and Int"
@@ -306,7 +309,7 @@ private pure func family_before_overlap() -> Bool:
         ]),
         {
             span = site(0, prefix, "observe"),
-            message = "trait method family conflicts with a free function",
+            message = OBSERVE_FAMILY_MESSAGE,
             help = FAMILY_HELP,
             kind = ProgramProblem,
             note = Some(
@@ -320,6 +323,96 @@ private pure func family_before_overlap() -> Bool:
             )
         }
     )
+
+
+-- Observe on Foo in a library module, so the test's prelude can select its Foo
+-- methods: only the prelude may name the base.
+private OBSERVE_FOO: String =
+    |import:
+    |    ./types: Foo
+    |trait Observe:
+    |    pure func observe(value: Self) -> Foo
+    |implements Observe for Foo:
+    |    pure func observe(value: Self) -> Foo:
+    |        value
+    |
+
+
+-- A family the prelude brings was never written in the user's module, so the
+-- note shows the trait's method rather than the prelude's import, and the help
+-- offers the trait rather than a module alias.
+private pure func inherited_family_conflict_names_the_trait() -> Bool:
+    root: String =
+        |pure func observe(value: Foo) -> Foo:
+        |    value
+        |func main() -> Int:
+        |    0
+        |
+
+    inherited = parse_modules_with_prelude(
+        [
+            { source = root, targets = [] },
+            { source = FOO, targets = [] },
+            { source = OBSERVE_FOO, targets = [1] }
+        ],
+        1,
+        {
+            source = "import:\n    _base: Int\n    ./types: Foo(Only)\n    ./family: Foo methods\n",
+            targets = [3, 1, 2]
+        }
+    )
+
+    rejects(inherited, {
+        span = site(0, "pure func ", "observe"),
+        message = OBSERVE_FAMILY_MESSAGE,
+        help = "rename this function, or define observe inside implements Observe for its type",
+        kind = ProgramProblem,
+        note = Some(
+            Declaration(
+                site(2, "import:\n    ./types: Foo\ntrait Observe:\n    pure func ", "observe")
+            )
+        )
+    })
+
+
+-- The reverse: a trait in the user's module meets a free function the prelude
+-- brings. The user can rename only the trait method, so the help says so and
+-- the note shows the function's declaration.
+private pure func inherited_function_conflict_names_the_function() -> Bool:
+    root: String =
+        |trait Observe:
+        |    pure func observe(value: Self) -> Foo
+        |func main() -> Int:
+        |    0
+        |
+
+    helpers: String =
+        |import:
+        |    ./types: Foo
+        |pure func observe(value: Foo) -> Foo:
+        |    value
+        |
+
+    inherited = parse_modules_with_prelude(
+        [
+            { source = root, targets = [] },
+            { source = FOO, targets = [] },
+            { source = helpers, targets = [1] }
+        ],
+        1,
+        {
+            source = "import:\n    _base: Int\n    ./types: Foo(Only)\n    ./helpers: Foo methods\n",
+            targets = [3, 1, 2]
+        }
+    )
+
+    rejects(inherited, {
+        span = site(0, "trait Observe:\n    pure func ", "observe"),
+        message = OBSERVE_FAMILY_MESSAGE,
+        help = "`observe` is also a function in the prelude; rename the trait method",
+        kind = ProgramProblem,
+        note = Some(Declaration(site(2, "import:\n    ./types: Foo\npure func ", "observe")))
+    })
 
 
 private pure func earliest_dependency_error() -> Bool:
@@ -1309,6 +1402,14 @@ TESTS: TestSuite = {
             local_overlap_precedes_import_only_group
         ),
         ("unused family conflict precedes overlap within its module", family_before_overlap),
+        (
+            "an inherited family conflict names the trait and its method",
+            inherited_family_conflict_names_the_trait
+        ),
+        (
+            "an inherited function conflict asks to rename the trait method",
+            inherited_function_conflict_names_the_function
+        ),
         ("earliest dependency module precedes a later family conflict", earliest_dependency_error),
         (
             "a receiver still being inferred selects its one fitting function",

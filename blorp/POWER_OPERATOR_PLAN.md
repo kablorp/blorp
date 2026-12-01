@@ -117,8 +117,9 @@ and a generic bound (`standard_library/_base.brp:90-112`).
   named `E` coexists with it (probed).
 - **`power` becomes a reserved free-function name (Q3).** A prelude trait
   member can't share a name with a free function in scope, so a user's
-  `func add` already fails with "trait method family conflicts with a free
-  function" (probed), and `func power` will too. Nothing in the repository
+  `func add` already fails with "`add` is a method of the trait `Addable`,
+  so no free function can share its name" (probed), and `func power` will
+  too. Nothing in the repository
   declares one; `test_name_uses.brp:251` uses `power` as a module alias,
   which stays legal.
 - **What goes:** `float.exp` with its builtin, and the free function `pow`.

@@ -1228,8 +1228,11 @@ A method name names a family across receivers: importing `int: equals` makes
 traits that declare the same method name are different families and need an
 alias to be used together. A user module cannot also declare a free function
 named after a method of a prelude trait, such as `add`, `negate`, `equals` or
-`shift_left`: rename the function, or implement the trait for its type. A method can be a function value when the expected
-callable type determines `Self`: with `int: hash` imported,
+`shift_left`: rename the function, or implement the trait for its type. Nor
+can its own trait declare a method named after a prelude function, such as
+Float's `log`; the error names the trait and points at what the prelude
+declares. A method can be a function value when the expected callable type
+determines `Self`: with `int: hash` imported,
 `callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int: to_string`
 imported, `ratios.map(to_string)` converts a List of Float.
 

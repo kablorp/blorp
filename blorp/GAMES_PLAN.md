@@ -635,8 +635,9 @@ need.
     function"). `effects/trait_methods.brp`'s `Logger.log` became `write`
     (Keith: "Land G1, rename fixture"). Follow-up, not planned: let a trait
     method family and a free function share a name when they cannot accept
-    the same receiver, as two free functions may, and give the clash a
-    help that names the prelude.
+    the same receiver, as two free functions may. The clash's help names
+    the prelude since 2026-11-30: "`log` is also a function in the prelude;
+    rename the trait method".
   - **Cost:** self-compile against `7618bcbaa`, fixed input, allocations
     +0.0000% and instructions +0.08%, with the C identical. Hello world
     compiles with 59,444 to 60,877 allocations (+2.41%) and about +2.5%

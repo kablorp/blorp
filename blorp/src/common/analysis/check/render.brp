@@ -259,7 +259,8 @@ private record MethodSpelling {
     trait_name: String,
     method_name: String,
     purity: Purity,
-    library: Bool
+    library: Bool,
+    declared_at: Span
 }
 
 
@@ -296,7 +297,8 @@ private pure func method_spelling(
         trait_name = trait_name,
         method_name = method_name,
         purity = header.purity,
-        library = module.role != UserModule
+        library = module.role != UserModule,
+        declared_at = header.function_name.span
     })
 
 
@@ -2966,6 +2968,42 @@ private pure func render_receiver_overlap(
     )
 
 
+-- A free function and a trait method family share a name. The user never
+-- wrote what the implicit import brought, so for an inherited side the note
+-- shows its declaration and the help names the side the user can change. A
+-- library module receives `_methods` rather than the prelude, and gets the same
+-- wording; only library authors meet it there.
+private pure func family_function_conflict(
+    span: Span,
+    method: TraitMethodId,
+    earlier: errors.EarlierConflict,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    spelling ?= method.method_spelling(context, span)
+    name = spelling.method_name
+    message = "`${name}` is a method of the trait `${spelling.trait_name}`, so no free function can share its name"
+
+    help_and_note: (String, DiagnosticNote) = match earlier:
+        errors.WrittenEarlier(previous):
+            (
+                "rename the free function, or import one declaration through a module alias",
+                PreviousDeclaration(previous)
+            )
+        errors.InheritedFamily:
+            (
+                "rename this function, or define ${name} inside implements ${spelling.trait_name} for its type",
+                Declaration(spelling.declared_at)
+            )
+        errors.InheritedFunction(declared_at):
+            (
+                "`${name}` is also a function in the prelude; rename the trait method",
+                Declaration(declared_at)
+            )
+
+    (help, note) = help_and_note
+    Ok(noted(span, message, help, note))
+
+
 private pure func render_trait_error(
     span: Span,
     rejection: errors.TraitError,
@@ -2981,13 +3019,10 @@ private pure func render_trait_error(
                 "select one family, or reach the other through a module alias",
                 PreviousDeclaration(previous)
             )
-        errors.FamilyFunctionConflict(_, _, previous):
-            noted(
-                span,
-                "trait method family conflicts with a free function",
-                "rename the free function, or import one declaration through a module alias",
-                PreviousDeclaration(previous)
-            )
+        errors.FamilyFunctionConflict(method, earlier):
+            match span.family_function_conflict(method, earlier, context):
+                Ok(conflict): conflict
+                Err(fault): fault
         errors.GenericRequirement(_):
             rendered(
                 span,

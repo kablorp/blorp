@@ -198,7 +198,8 @@ Settled; not reopened here.
 
   When the free function arrives through the prelude, the help should read
   "`log` is also a function in the prelude; rename the trait method" (L3's
-  acceptance, unless G1 lands it first).
+  acceptance, unless G1 lands it first). Done on 2026-11-30, before L3: the
+  error names the trait, gives that help, and notes Float's `log` itself.
 
 ## The design, phase by phase
 
