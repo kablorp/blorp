@@ -419,6 +419,32 @@ None of these is planned yet. Each wants its own short design or brief.
   ceiling".
 - **`test/test_common/test_codegen/test_runtime/fixtures/argv_test.c` is run by no
   suite,** like the two String probes that L1 brought back under `string_suite.brp`.
+- **The e2e instruction ceilings were reset on 2026-11-30,** by the rule of
+  `blorp/LIBRARY_METHODS_PROPOSAL.md`'s "The e2e instruction ceiling reset":
+  each of the 701 ceilings is the largest of three serial readings plus 15%,
+  rounded up. The readings are three `make -C blorp test-e2e
+  INSTRUCTION_CHECK=on` runs on `55982d615` under a temporary harness patch,
+  at load 5 to 10. They differed by 0.23% at the median and 5.70% at most
+  (`current_directory_basic`, 659M to 696M; every other case within 2.20%).
+  - **Result:** all 701 ceilings moved: by +10.9% at the median, between
+    -16.2% and +16.8%, and the sum rose 9.6%. Eight fell, because they were
+    set well above their readings (`random_draws`, `clock_frames`,
+    `concurrency_kernel_shared_tasks` and five others). Before the reset the
+    headroom over the largest reading was -1.6% at the least (two ceilings
+    exceeded) and +3.7% at the median. Allocation ceilings are unchanged.
+  - **On main:** the reset replaces the four ceilings `97cdc616b` raised for
+    `Bitwise` with this rule's figures. Its base is `c59cefe96`, which adds
+    `6af2e08ef` and `b686a1d5e` to the measured commit; the gate on that base
+    passed every ceiling.
+  - **Cause:** the largest single rise was `12fa4b870`, the `Bitwise` trait on
+    `Int` and `UInt8` in the prelude, at +12.0% on the 64-module chain and
+    +5% on an ordinary program. `a8282eef5` (the library's unions read with
+    `match`) added about 2% to the two smaller fixtures, and `040f5d358` (the
+    kernel module) 2.9% to the chain only. The compile cost of three fixtures
+    at twelve boundaries is in `build/ceilings-2026-11-30/attribution/table.md`,
+    and the bisection that finds `a8282eef5` in `results_bisect.txt` beside it.
+  - The readings, the rewrite script and its table (old and new figures for
+    each ceiling) are in `build/ceilings-2026-11-30/`.
 
 ## Working notes for agents
 
