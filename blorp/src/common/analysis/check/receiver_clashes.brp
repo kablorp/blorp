@@ -15,8 +15,21 @@ import:
         ModuleImport,
         ParsedModuleRow
     ../ids: FunctionId
-    ../namespace/namespace: Namespace, MethodImport, Entry, Entity(Method)
-    ./callables: accepted_function, Namespace methods, ReceiverFunction methods
+    ../namespace/namespace:
+        Namespace,
+        MethodImport,
+        Entry,
+        Entity(Method),
+        OfferedValue(OfferedMethod)
+    ./callables:
+        FamilyOffers(Unoffered, Offered),
+        MethodBinding,
+        accepted_function,
+        provider_owns_method,
+        is_offered,
+        with_offer,
+        Namespace methods,
+        ReceiverFunction methods
     ./errors:
         CheckError,
         CheckerInvariant(InvalidResolvedFunction, InvalidReceiverScope),
@@ -26,6 +39,7 @@ import:
     ./inference: TypeRef methods
     ./model:
         AcceptedTraits,
+        implementation_rows,
         ReceiverFunction,
         ReceiverLookup(VisibleMethod, VisibleFunctions),
         AdmittedReceiverScope,
@@ -364,6 +378,7 @@ pure func admit_receivers(
     var methods_supplied = nothing_supplied
     var pending: List[Option[AdmittedReceiverScope]] = repeat(None, module_count)
     var failure: Option[CheckError] = None
+    families = namespace.family_index(traits, module_count, modules)
 
     for row in modules:
         position = row.module.module_number()
@@ -390,7 +405,7 @@ pure func admit_receivers(
                 .is_empty()
                 .not()
         ):
-            match namespace.admit_module_families(traits, signatures, row, admitted):
+            match namespace.admit_module_families(traits, signatures, row, admitted, families):
                 Err(error): failure = Some(error)
                 Ok(names): admitted = names
 
@@ -487,45 +502,149 @@ pure func admit_receivers(
         None: Ok(scopes)
 
 
--- `names` with `name`, unless it holds the name already: the first
--- occurrence keeps its place and span.
-private pure func with_receiver_name(
-    names: Dict[NameId, WrittenName],
-    name: WrittenName
-) -> Dict[NameId, WrittenName]:
-    match names.get(name.id):
-        Some(_): names
-        None: names.set(name.id, name)
+-- What admission reads once per program, by module number: each module's
+-- method names in scope order, and whether it provides any named
+-- implementation. A module that provides none can offer no family, whichever
+-- type an import selects from it. Derived from the namespace's entries and the
+-- accepted implementations, and read-only once built. `modules` is the
+-- dependency order, which lists every module, so every module number has a
+-- row and the `get_or` defaults below are never read.
+private record FamilyIndex {
+    method_names: List[List[WrittenName]],
+    provides: List[Bool]
+}
 
 
--- Family clashes do not depend on a future receiver type or an actual call.
--- Query receiver visibility at admission, including type imports,
--- once per name: the answer depends only on the module and the name, and each
--- method edge to one target lists that target's names again.
+-- `provides` comes from the rows `provider_owns_method` reads through
+-- `family_for`, so the filter it gives cannot disagree with the offers.
+private pure func family_index(
+    namespace: Namespace,
+    traits: AcceptedTraits,
+    module_count: Int,
+    modules: List[ParsedModuleRow]
+) -> FamilyIndex:
+    none: List[WrittenName] = []
+    var method_names = repeat(none, module_count)
+    var provides: List[Bool] = repeat(False, module_count)
+
+    for row in modules:
+        var names: List[WrittenName] = []
+
+        for entry in namespace.module_entries(row.module):
+            match entry.entity:
+                Method(_): names = names.append(entry.name)
+                _: void
+
+        method_names = method_names.set(row.module.module_number(), names)
+
+    for implementation in traits.implementations.implementation_rows():
+        match implementation.method_provider:
+            Some(provider): provides = provides.set(provider.module_number(), True)
+            None: void
+
+    { method_names = method_names, provides = provides }
+
+
+-- One name a module lists, with the family its imports offer under it.
+-- `held_here` is whether the module's own scope holds the name as a method,
+-- which `admit_method_family` reads as the module's own binding.
+private fixed record ListedName {
+    name: WrittenName,
+    held_here: Bool,
+    offers: FamilyOffers
+}
+
+
+-- Admits the trait method families a module's own names and imports define,
+-- before any receiver call exists: a clash does not depend on a future
+-- receiver type. The module lists its own method names first, then each
+-- distinct import target's, so a first occurrence keeps its place; the first
+-- clash in that order is the error. A name is admitted only if the module
+-- declares it or an import offers it; every other name stays a set of free
+-- functions. An import offers a name only when its target provides the method
+-- for the type the import selects. Offers are kept as `FamilyOffers`: a
+-- target offers one entity per name, and the fold over offers stops at the
+-- first method that differs from the one held.
 private pure func admit_module_families(
     namespace: Namespace,
     traits: AcceptedTraits,
     signatures: List[AcceptedFunction],
     row: ParsedModuleRow,
-    functions: Dict[NameId, ReceiverLookup]
+    functions: Dict[NameId, ReceiverLookup],
+    index: FamilyIndex
 ) -> Result[Dict[NameId, ReceiverLookup], CheckError]:
-    var names: Dict[NameId, WrittenName] = {}
+    nothing: List[WrittenName] = []
+    var positions: Dict[NameId, Int] = {}
+    var rows: List[ListedName] = []
 
-    for entry in namespace.module_entries(row.module):
-        match entry.entity:
-            Method(_): names = names.with_receiver_name(entry.name)
-            _: void
+    for name in index.method_names.get_or(row.module.module_number(), nothing):
+        if (
+            positions
+                .get(name.id)
+                .is_none()
+        ):
+            positions = positions.set(name.id, rows.length())
+            rows = rows.append({ name = name, held_here = True, offers = Unoffered })
 
-    for imported in namespace.method_imports(row.module):
-        for entry in namespace.module_entries(imported.target):
-            match entry.entity:
-                Method(_): names = names.with_receiver_name(entry.name)
-                _: void
-
-    var admitted = functions
+    var seen_targets: List[Int] = []
     var failure: Option[CheckError] = None
 
-    for name in names.values():
+    for imported in namespace.method_imports(row.module):
+        target = imported.target.module_number()
+        target_names = index.method_names.get_or(target, nothing)
+
+        if (
+            seen_targets
+                .contains(target)
+                .not()
+        ):
+            seen_targets = seen_targets.append(target)
+
+            for name in target_names:
+                if (
+                    positions
+                        .get(name.id)
+                        .is_none()
+                ):
+                    positions = positions.set(name.id, rows.length())
+                    rows = rows.append({ name = name, held_here = False, offers = Unoffered })
+
+        if index.provides.get_or(target, False):
+            for name in target_names:
+                match namespace.offered_value(imported.target, name.id):
+                    Ok(OfferedMethod(method)):
+                        if traits.provider_owns_method(imported, method):
+                            offer: MethodBinding = { method = method, span = imported.name.span }
+
+                            -- Every name of the target was listed above, so its
+                            -- position and row exist.
+                            match positions.get(name.id):
+                                Some(position):
+                                    match rows.get(position):
+                                        Some(held):
+                                            rows = rows.set(
+                                                position,
+                                                { held | offers = held.offers.with_offer(offer) }
+                                            )
+                                        None:
+                                            failure = Some(
+                                                checker_invariant(name.span, InvalidReceiverScope)
+                                            )
+                                None:
+                                    failure = Some(
+                                        checker_invariant(name.span, InvalidReceiverScope)
+                                    )
+                    _:
+                        void
+
+    var admitted = functions
+
+    for entry in rows:
+        if failure.is_some():
+            break
+
+        name = entry.name
+
         ordinary: Result[List[ReceiverFunction], CheckError] = match admitted.get(name.id):
             Some(VisibleFunctions(candidates)): Ok(candidates)
             None: Ok([])
@@ -535,19 +654,17 @@ private pure func admit_module_families(
             Err(error):
                 failure = Some(error)
             Ok(candidates):
-                match namespace.admit_method_family(
-                    traits,
-                    signatures,
-                    row.module,
-                    name,
-                    candidates
-                ):
-                    Err(error): failure = Some(error)
-                    Ok(VisibleFunctions(_)): void
-                    Ok(lookup): admitted = admitted.set(name.id, lookup)
-
-        if failure.is_some():
-            break
+                if entry.held_here.or(entry.offers.is_offered()):
+                    match namespace.admit_method_family(
+                        signatures,
+                        row.module,
+                        name,
+                        candidates,
+                        entry.offers
+                    ):
+                        Err(error): failure = Some(error)
+                        Ok(VisibleFunctions(_)): void
+                        Ok(lookup): admitted = admitted.set(name.id, lookup)
 
     match failure:
         Some(error): Err(error)

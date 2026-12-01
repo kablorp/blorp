@@ -636,7 +636,7 @@ pure func accept_method_call(
     Ok(accepted)
 
 
-private fixed record MethodBinding {
+fixed record MethodBinding {
     method: TraitMethodId,
     span: Span
 }
@@ -681,15 +681,63 @@ private pure func add_family(
                     Err(trait_error(held.span, DifferentMethodFamilies(held.method, method, span)))
 
 
+-- What the method imports of one module offer a trait method family under one
+-- name: the first offer, and the first later offer whose method differs from
+-- it. `add_family` keeps the held family while methods match and fails at the
+-- first method that differs from it, so these two decide the same fold that
+-- every offer would.
+fixed union FamilyOffers:
+    Unoffered
+    Offered(MethodBinding)
+    Contested(MethodBinding, MethodBinding)
+
+
+-- `offers` with one more offer, in import order.
+pure func with_offer(offers: FamilyOffers, offer: MethodBinding) -> FamilyOffers:
+    match offers:
+        Unoffered:
+            Offered(offer)
+        Offered(first):
+            if first.method == offer.method:
+                offers
+            else:
+                Contested(first, offer)
+        Contested(_, _):
+            offers
+
+
+-- Whether any import offers a family.
+pure func is_offered(offers: FamilyOffers) -> Bool:
+    match offers:
+        Unoffered: False
+        Offered(_) | Contested(_, _): True
+
+
+private pure func add_offers(
+    previous: Option[MethodBinding],
+    offers: FamilyOffers,
+    module: ModuleId
+) -> Result[Option[MethodBinding], CheckError]:
+    match offers:
+        Unoffered:
+            Ok(previous)
+        Offered(first):
+            previous.add_family(first.method, first.span, module)
+        Contested(first, different):
+            match previous.add_family(first.method, first.span, module):
+                Ok(held): held.add_family(different.method, different.span, module)
+                Err(error): Err(error)
+
+
 pure func admit_method_family(
     namespace: Namespace,
-    traits: AcceptedTraits,
     signatures: List[AcceptedFunction],
     module: ModuleId,
     name: WrittenName,
-    functions: List[ReceiverFunction]
+    functions: List[ReceiverFunction],
+    offers: FamilyOffers
 ) -> Result[ReceiverLookup, CheckError]:
-    var found: Option[MethodBinding] = match namespace.named_value(module, name.id):
+    own: Option[MethodBinding] = match namespace.named_value(module, name.id):
         Some(NamedMethod(id)):
             match namespace.value_binding(module, name.id):
                 Some(held):
@@ -701,24 +749,7 @@ pure func admit_method_family(
         _:
             None
 
-    var failure: Option[CheckError] = None
-
-    for imported in namespace.method_imports(module):
-        match namespace.offered_value(imported.target, name.id):
-            Ok(OfferedMethod(method)):
-                if traits.provider_owns_method(imported, method):
-                    match found.add_family(method, imported.name.span, module):
-                        Ok(accepted): found = accepted
-                        Err(error): failure = Some(error)
-            _:
-                void
-
-        if failure.is_some():
-            break
-
-    _: Void ?= match failure:
-        Some(error): Err(error)
-        None: Ok(void)
+    found ?= own.add_offers(offers, module)
 
     match found:
         None:
