@@ -11,6 +11,9 @@ and 1 nit. Evidence, commands and raw reports are in the main checkout's ignored
 **Status:** approved, 2026-12-01. Keith, on the outline: "Yes, include U2.
 Yes, order sounds good." The order is a spike (S1), then U1, then U2. On
 the plan: "Accept all", so Q1 to Q3 are decided as recommended.
+- **S1 ran** (below). Keith reset the ceilings from it ("Accept
+  recommendations"), and decided against drop sinking (Q3).
+- **U1 is next.**
 
 ## Problem
 
@@ -563,17 +566,61 @@ commit after review, gate and Seed CI. U2 changes labels and adds a
 pairing walk to label solving; backing it out restores today's labels
 without touching U1.
 
+## S1 results
+
+S1 is branch `spike/union-reuse`, local and never landed: U1 `6c68f7ce2`,
+U2 with the block rule `ce5baf6c1`, and U2 with the broad rule `7d96f2c3a`,
+from `bbb1e1657`. Its record is the main checkout's
+`build/union-reuse-s1/RUN_RECORD.md`. Self-compile figures are 3 rounds
+unless noted.
+
+| Measure | U1 | U2, block rule, against U1 | U2, broad rule, against base |
+| --- | ---: | ---: | ---: |
+| The reproduction's allocations | 2,003 | 1,002 | 1,002 |
+| The reproduction's peak heap, bytes | 64,064 | 32,032 | 32,032 |
+| Fixed-input allocations | +0.011% | +0.925% | +5.261% |
+| Fixed-input instructions | +0.023% (5 rounds) | +0.932% | +5.447% |
+| Stage-2 allocations | −0.023% | −0.861% | −1.043% |
+| Stage-2 instructions | −0.077% | −0.191% | −0.332% |
+| Production lines | +147, verify +31 | +132 | +70 more |
+
+- **Output.** A caller that keeps its chain prints the same, and in every
+  run each stage-2 compiler emits the same C as the base's.
+- **U2's labels.** The block rule owns 141 more parameters in the fixed
+  input. 68 of them never pair, and 67 of those are callers passing their
+  parameter into a newly owned position. No owned label is lost.
+- **U2's pairings.** Record pairings rise from 260 to 331 and union
+  pairings from 10 to 23. So U2 mostly serves records, which is L1's
+  owned-update-base follow-up.
+- **U2's cost.** About two thirds of its added allocations are the extra
+  insertions label solving makes, a quarter is its bookkeeping, and 7% is
+  the pairing walk. Twelve e2e allocation figures fall, for example the
+  generic search tree from 101 to 54; no output changed.
+- **Q3.** Of 1,679 arms that start with an unpaired counted drop, 2 at most
+  could pair by sinking the drop.
+- **S1 simplified verify,** which gained no new checks, so U1's verify
+  lines will grow. Two tests pin a borrowed record update base, which U2
+  owns on purpose: `test_record_reuse`'s "a borrowed base never pairs" and
+  `test_borrowed_projections`' "a record update stores borrowed fields". U2
+  updates them.
+
 ## Ceilings
 
-Provisional until S1; Keith set L1's from S0 the same way.
+**Keith reset these from S1 on 2026-12-01** ("Accept recommendations").
+They bind U1 and U2.
 
 | Measure | U1 | U2 |
 | --- | --- | --- |
 | Production lines: specialize, own, emit, evaluate, diagnostics | at most +180 | at most +200 |
 | Production lines: verify | at most +60 (audit trigger) | none |
-| `self-compile-cost` fixed-input allocations and instructions | at most +0.1% | at most +0.5% |
-| Stage-2 allocations, instructions, peak heap | reported | reported |
-| The reproduction's allocations | 2,003, unchanged | at most 1,010 |
+| `self-compile-cost` fixed-input allocations and instructions | at most +0.1%, at 5 rounds | at most +1.0% |
+| Stage-2 allocations | reported | down at least 0.8% |
+| Stage-2 instructions | reported | not rising |
+| Stage-2 peak heap | reported | reported |
+| The reproduction | 2,003 allocations, unchanged | at most 1,010 allocations and 33,000 bytes |
+
+U2's label-solving cost is a recorded follow-up for compiler work (NEXT.md),
+not a reason to narrow U2.
 
 ## Questions for Keith
 
@@ -591,5 +638,5 @@ All three decided on 2026-12-01, as recommended ("Accept all").
 - **Q3. Drop sinking.** Should own move a scrutinee's drop from the start of
   an arm into each arm of a join that follows it at once, so that
   constructions under an `if` or a `match` pair too, as in tree insert?
-  Decided: S1 counts how many pairings it would add; if it's worth doing,
-  it's its own landing after U2.
+  Decided after S1: no. It would add at most 2 pairings in the compiler.
+  Tree insert in user code stays a known limit.
