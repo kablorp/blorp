@@ -356,21 +356,23 @@ first precision from 6 to 17 significant digits that round-trips:
 `(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2` prints as
 `0.30000000000000004`.
 
-The `float` module has the Float functions and `to_int`, and `int` has
-`to_float`, all from C's math library. The prelude makes them methods, so
-`x.square_root()` and `count.to_float()` need no import. `PI`, and a function
-called with call syntax such as `atan2(dy, dx)`, are imported from `float`, as
-in `float: PI, atan2`:
+The `float` module has the Float functions and the conversions to Int, and
+`int` has `to_float`, all from C's math library. The prelude makes them
+methods, so `x.square_root()`, `x.floor()` and `count.to_float()` need no
+import. `PI`, and a function called with call syntax such as
+`atan2(dy, dx)`, are imported from `float`, as in `float: PI, atan2`:
 
-- `square_root` (NaN below zero), `floor`, `ceil`, `round` (halves away from zero, so
-  `2.5` is `3` and `-2.5` is `-3`) and `trunc`;
+- `square_root` (NaN below zero);
+- the conversions to Int, each named by its direction: `floor` toward negative
+  infinity, `ceiling` toward positive infinity, `round` to the nearest with
+  halves away from zero (so `2.5` is `3` and `-2.5` is `-3`), and `truncate`
+  toward zero. Each saturates at `INT_MIN` and `INT_MAX`, an infinity giving
+  the nearer limit, and NaN gives 0;
 - `sin`, `cos` and `tan` in radians, `atan2(y, x)`, `exp`, `log` (natural:
   `-inf` at 0, NaN below it), `pow(base, exponent)` and the constant `PI`;
-- `to_int(Float) -> Int` truncates toward zero and saturates at `INT_MIN` and
-  `INT_MAX`; an infinity is the nearer limit and NaN is 0;
 - `to_float(Int) -> Float` is the nearest Float, exact up to 2^53 in magnitude.
 
-`square_root`, `floor`, `ceil`, `round`, `trunc` and both conversions are exact or
+`square_root`, `floor`, `ceiling`, `round`, `truncate` and `to_float` are exact or
 correctly rounded, so every platform gives the same bits. The other functions
 are the platform's libm, which may differ in the last bit between macOS and
 glibc, so a result that must replay bit for bit on every platform should not

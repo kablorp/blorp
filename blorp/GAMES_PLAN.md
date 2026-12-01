@@ -234,6 +234,9 @@ label it does not know. So:
   zero), `trunc`, `sin`, `cos`, `tan`, `atan2`, `exp`, `log` and `pow`.
 - **`to_int(Float) -> Int`:** truncates, saturates at Int's limits, and
   gives 0 for NaN.
+- **2026-11-30 (Keith):** `floor`, `ceiling`, `round` and `truncate` return
+  Int with that saturation; `to_int`, `ceil`, `trunc` and the Float-valued
+  roundings are gone.
 - **`to_float(Int) -> Float`.**
 - **Docs:** they state which functions are exact on every platform (`square_root`,
   the rounding functions, the conversions), and which come from libm and may

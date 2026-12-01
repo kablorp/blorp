@@ -421,8 +421,13 @@ module it cannot import, it declares the builtin privately, as
 | **Int** | — | `to_int32` (Option), `wrapped_to_int32`, `clamped_to_int32`: `int32` | `to_uint8` (Option, exists), `wrapped_to_uint8`, `clamped_to_uint8`: `uint8` | `to_float` (nearest; `int` after G1) | `to_float32` (one rounding, `int.to_float32`, Q4): `float32` |
 | **Int32** | `to_int`: `int32` | — | `to_uint8` (Option), `wrapped_to_uint8`, `clamped_to_uint8`, through `to_int()`: `int32` | `to_float` (exact): `int32` | `to_float32` (one rounding: exact to Float, then narrowed): `int32` |
 | **UInt8** | `to_int` (exists): `uint8` | `to_int32` (total): `uint8` | — | `to_float` (exact): W6, or L3 if W6 has not landed it | `to_float32` (exact, for colours): `uint8` |
-| **Float** | `to_int` (G1, `float`) | `to_int32` (truncates, saturates, NaN gives 0; `float.to_int32`): `float` | `to_uint8` (the same; `float.to_uint8`): `float` | — | `to_float32` (nearest, infinity beyond): `float` |
+| **Float** | `truncate`, `floor`, `ceiling` and `round` (`float`, 2026-11-30; `to_int` before) | `to_int32` (truncates, saturates, NaN gives 0; `float.to_int32`): `float` | `to_uint8` (the same; `float.to_uint8`): `float` | — | `to_float32` (nearest, infinity beyond): `float` |
 | **Float32** | `to_int` (through Float): `float32` | `to_int32`: `float32` | `to_uint8`: `float32` | `to_float` (exact): `float32` | — |
+
+**Open since 2026-11-30 (Keith decides):** Float's conversion to Int now names
+its rounding (`floor`, `ceiling`, `round`, `truncate`). The Float and Float32
+rows' `to_int32`, `to_uint8` and `to_int` truncate without saying so, as
+`to_int` did; they should follow the same naming before L1 lands them.
 
 The README says that `to_int32()` returns an Option only on Int, where a
 value can be out of range without a rounding question, and is total on

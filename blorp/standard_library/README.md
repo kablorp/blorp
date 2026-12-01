@@ -166,9 +166,9 @@ The original modules are preserved in the legacy
 Pass `blorp/standard_library` explicitly as the argument to `blorp compile --library-root`. Bare `int: add` imports resolve here; relative
 imports still resolve beside their importer. There is no host-library fallback.
 
-`float.brp` has the Float functions `square_root`, `floor`, `ceil`, `round`, `trunc`,
-`sin`, `cos`, `tan`, `atan2`, `exp`, `log`, `pow` and `PI`, and the saturating
-`to_int(Float)`; `int.brp` has the nearest `to_float(Int)`; see
+`float.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
+`exp`, `log`, `pow` and `PI`, and the saturating conversions to Int `floor`,
+`ceiling`, `round` and `truncate`; `int.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../README.md#numbers-and-operators).
 
 `_base.brp` declares the `Bitwise` trait, which `int.brp` implements on an
