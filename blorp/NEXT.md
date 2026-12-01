@@ -28,7 +28,8 @@ done.
     - landing 1b (2026-11-25): a normal build never writes a literal's
       count, and the diagnostics allocator has a test-and-test-and-set lock;
     - landing 2 (2026-11-25): `concurrent:` blocks of pure tasks, checked
-      and rewritten into calls of the concurrency module's `join` and `run`;
+      and rewritten into calls of the concurrency module's `join` and `run`
+      (since replaced by check-IR targets: the plan's "Block targets");
     - landing 2a, with landing 2b's work-stealing pool: `join` is a native
       whose trampolines call each task directly, so a block's tasks run at
       once (3.2× on 4 threads for four CPU-bound tasks);

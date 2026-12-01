@@ -1121,11 +1121,16 @@ the reference it is checked against under `simulate`.
    - the channel-operation branch, a branch kind recognized the same way;
    - the `Message` bound: built in, and derived like automatic equality;
    - then a rewrite of each block, and of `for item in channel:`, into calls
-     of designated kernel functions, with one lambda per task. A pure task
-     becomes a `join`, and an impure one a fiber.
+     with one lambda per task. A pure task is called in place or joined
+     (`RunTask` and `JoinTasks`, "Block targets"), and an impure one becomes
+     a fiber. Landing 5 reaches the kernel functions for impure tasks by a
+     check-IR call target or an explicit designation, never by looking a
+     function up by name, or that lookup and the loader's reading of
+     `concurrency.brp` for a block, which "Block targets" removed, come
+     back.
 
-   This is how Dict literals become calls today. Later phases see ordinary
-   calls and loops, so specialize, lower, own and verify need no new forms.
+   Later phases see ordinary calls and loops, so lower, own and verify need
+   no new forms.
 3. **Builtins:**
    - the concurrency module as the one declarer of kernel builtins and `Guarded[T]`;
    - `Guarded[T]`, a builtin type outside `_base`;
@@ -5186,6 +5191,70 @@ renamed `blorp_kernel_require_taken`, shared own's per-argument scan in
 - **Take and put across threads** are proved only by the direct-C probe.
 - **The scoped form** is recorded for landing 6.
 
+### Block targets
+
+Keith, 2026-12-01: "remove compiler only code; that's not helpful to have in
+blorp's standard library." `concurrency.brp` declared a private `join` and
+`run` that no Blorp source called. Check found them by spelling in the
+`ConcurrencyModule`, the loader read the module for any program with a block,
+and every phase after specialization refused the `ConcurrencyJoin` operation
+and its `PairResult`.
+
+**What changed.** Check's `CallTarget` gains `RunTask(BlockTask)` and
+`JoinTasks(BlockTask, BlockTask)`, where a `BlockTask` is a task's lambda,
+the values it captures and its span. Only the block's rewrite makes them.
+Specialization turns `RunTask` into a call of the lambda's instance and
+`JoinTasks` into the `JoinTasks` call it already made inside `join`'s
+instance, so lower, own, verify, emit and evaluate are unchanged. A runtime
+operation could not take the tasks: a callable operand names its formal by a
+`CallableParameterId`, which a declared function owns, and no form called a
+lambda in place. This is landing 2a's follow-up "A checked call target for
+join". Deleted: `join` and `run`, the lookup and its record, the
+`join`/`run` words, `ConcurrentBlockRequiresLibrary`, the loader's
+block-triggered read and the parser's flag for it, and `ConcurrencyJoin`,
+`TaskTypes`, `PairResult`, the `concurrency.join` label and `JoinNative`
+with their refusal arms. Tasks are still checked as unscoped pure `() -> T`
+lambdas, and `admit_closure` still applies the task capture rules.
+
+**Generated C.** A block's join is emitted in the function that holds the
+block, and a one-task block calls its lambda directly. The `concurrency.join`
+and `concurrency.run` wrapper functions are gone, and runtime allocation
+counts are unchanged in every block fixture.
+
+**Lines,** against `d76ba922a`: production +209 and −399, so −190 net
+(ceiling −100); tests +229 and −297, so −68 (ceiling +0).
+
+**Cost.** `self-compile-cost d76ba922a HEAD --rounds 3 --stage2`, on macOS,
+raw samples in `build/concurrency/block-targets/self-compile-cost/`:
+
+| Row | Allocations | Instructions | Peak heap |
+| --- | --- | --- | --- |
+| fixed input (ceilings +0.05% and +0.15%) | +0.0000% | +0.0950% | +0.0001% |
+| own source | −0.1890% | −0.1771% | −1.0026% |
+| stage 2 | +0.0000% | −0.0300% | +0.0000% |
+
+The fixed-input C is identical, and so is the stage-2 C, since the
+compiler's source uses no block. Four block programs, each compiled by the
+production compiler of `d76ba922a` and of this change with its own library,
+median of three (`probes/measure.sh`, `probes/final-measure.txt`):
+
+| Program | Allocations | Instructions | Peak heap |
+| --- | --- | --- | --- |
+| `one_and_two` (probe) | −3.16% | −2.91% | −1.89% |
+| `summary` | −1.95% | −2.77% | −1.75% |
+| `four_tasks` | −2.77% | −2.65% | −1.72% |
+| `void_tasks` | −2.58% | −2.88% | −1.81% |
+
+The loader no longer reads `concurrency.brp` for a block, and specialization
+makes no `join` or `run` instance.
+
+**Tests.** Check's call shape, specialization's direct calls (whose task
+environment stays a value record), a library with no `concurrency.brp`, and
+blocks in a generic function (e2e). Two mutations were each caught: a one-task
+block that made a closure and called it failed both shape tests and emitted an
+`ops->invoke` call; skipping `admit_closure` for `RunTask` failed the one-task
+scoped-callable case, and for `JoinTasks` three rejection tests.
+
 ## Landings
 
 Each is a vertical slice that can be tested on its own. Every one runs
@@ -5426,7 +5495,10 @@ compiled code.
    - each kernel step a named function: `update` calls a capturing closure
      step through its operations and only lends it the value, so the step
      copies the state it changes, 2,001 allocations for 1,000 appends
-     ("Landing 4g results").
+     ("Landing 4g results");
+   - impure tasks reach the kernel functions by a check-IR call target or an
+     explicit designation, never by name lookup, or the lookup and loader
+     path that "Block targets" removed come back.
 
    The first user is the e2e test driver, which runs its cases as processes
    with timeouts: exactly the MVP's shape, outside compiler source.

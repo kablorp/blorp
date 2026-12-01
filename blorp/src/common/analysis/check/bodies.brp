@@ -75,7 +75,7 @@ import:
         CheckError,
         CheckErrorKind(CallRejection, ValueRejection),
         CallError(UnknownFunction),
-        ConcurrencyError(TaskRejection, UnboundTaskValue, ConcurrentBlockRequiresLibrary),
+        ConcurrencyError(TaskRejection, UnboundTaskValue),
         TaskRule(TaskSiblingBinding, TaskAssignment),
         concurrency_error,
         RecursionError(
@@ -178,7 +178,6 @@ import:
         CheckedLambda,
         LambdaOrigin(BlockTask, BlockRest),
         ScopedBindingId,
-        ConcurrentFunctions,
         LambdaId,
         LambdaRow(CollectingLambda, CheckedLambdaRow),
         lambda_id,
@@ -187,7 +186,16 @@ import:
         BindingDefinition,
         BindingId,
         BindingOrigin(BodyLocal, MatchCapture, ParameterBinding, CallableParameterBinding),
-        CallTarget(RuntimeFunction, TraitMethod, UserFunction, CallableParameter, ValueCall),
+        BlockTask,
+        CallTarget(
+            RuntimeFunction,
+            TraitMethod,
+            UserFunction,
+            CallableParameter,
+            ValueCall,
+            RunTask,
+            JoinTasks
+        ),
         CheckedArm,
         CheckedBody(CheckedMatchBody, CheckedValueBody),
         CheckedExit(RecurWith, ReturnExpression),
@@ -1788,11 +1796,10 @@ private pure func finished_lambda(
 
 -- What every task of one block is checked with: the block's word, whose
 -- source its tasks share, and its end, which a rest's lambda spans to; the
--- functions it calls; the scope before it; and the names its tasks bind.
+-- scope before it; and the names its tasks bind.
 private record TaskSite {
     keyword: Span,
     end: Int,
-    functions: ConcurrentFunctions,
     scope: List[ScopedValue],
     siblings: List[NameId],
     context: ResolutionContext
@@ -1937,30 +1944,17 @@ private pure func task_lambda(
     Ok({ lambda = lambda, results = [result] })
 
 
--- A call of `function`, a block's `run` or `join`, with one task lambda per
--- callable parameter, each created where the call is.
-private pure func task_call(
-    function: FunctionId,
-    lambdas: List[TaskLambda],
-    value_type: TypeRef,
-    span: Span
-) -> CheckedExpr:
-    var operands: List[CheckedCallOperand] = []
-    var types: List[TypeRef] = []
-
-    for lambda in lambdas:
-        parameter = callable_parameter(function, types.length())
-        choice: CallableChoice = LambdaCallable(lambda.id, lambda.environment)
-        operands = operands.append(CallableOperand(parameter, choice, lambda.span))
-        types = types.append(lambda.result)
-
-    target: CallTarget = UserFunction(function, types)
-
+-- A block's call of its task lambdas, each created where the call is.
+private pure func task_call(target: CallTarget, value_type: TypeRef, span: Span) -> CheckedExpr:
     {
-        form = InvokeFunction({ target = target, operands = operands, span = span }),
+        form = InvokeFunction({ target = target, operands = [], span = span }),
         value_type = value_type,
         span = span
     }
+
+
+private pure func block_task(lambda: TaskLambda) -> BlockTask:
+    { lambda = lambda.id, captures = lambda.environment, span = lambda.span }
 
 
 -- What a task's bindings take after the block: its lambda's result, read
@@ -1982,8 +1976,7 @@ private record TaskChain {
 }
 
 
--- One task has nothing to run beside it, so the library's `run` calls it in
--- place.
+-- One task has nothing to run beside it, so the block calls it in place.
 private pure func run_task(
     task: ParsedStatement,
     parent: BodyOwner,
@@ -1994,15 +1987,15 @@ private pure func run_task(
     lambda = checked.lambda
 
     Ok({
-        call = task_call(site.functions.run, [lambda], lambda.result, site.keyword),
+        call = task_call(RunTask(lambda.block_task()), lambda.result, site.keyword),
         results = checked.results,
         lambdas = lambda.lambdas,
         uses = lambda.uses
     })
 
 
--- What `join` or `run` calls: a task's lambda, or a rest's, and what the
--- tasks it runs bind, which the block binds again after it.
+-- What a block's call runs: a task's lambda, or a rest's, and what the tasks
+-- it runs bind, which the block binds again after it.
 private record JoinOperand {
     lambda: TaskLambda,
     results: List[TaskResult]
@@ -2032,7 +2025,11 @@ private pure func task_chain(
     held = left.results.map(pure func(result) -> TaskResult: { result | holds = pair })
 
     Ok({
-        call = task_call(site.functions.join, [left.lambda, right.lambda], pair, site.keyword),
+        call = task_call(
+            JoinTasks(left.lambda.block_task(), right.lambda.block_task()),
+            pair,
+            site.keyword
+        ),
         results = held.concat(right.results),
         lambdas = right.lambda.lambdas,
         uses = left.lambda.uses.concat(right.lambda.uses)
@@ -2155,23 +2152,18 @@ private pure func rebind_results(
 
 
 -- A `concurrent:` block. Each task's statement is checked as the body of an
--- unscoped pure `() -> T` lambda, and the tasks become calls of the
--- concurrency module's `join`, or of its `run` for one task, as a Dict literal
--- becomes calls, so later phases see only calls and lambdas. An unnamed
--- binding holds the results until each name a task bound is bound again.
+-- unscoped pure `() -> T` lambda. One task is called in place, and two or
+-- more become a chain of join calls, so later phases see only calls and
+-- lambdas. An unnamed binding holds the results until each name a task bound
+-- is bound again.
 private pure func resolve_concurrent_block(
     written: ParsedConcurrentBlock,
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    functions ?= context.traits
-        .accepted_traits().canonical.concurrent_functions
-        .to_result(concurrency_error(written.keyword, ConcurrentBlockRequiresLibrary))
-
     site: TaskSite = {
         keyword = written.keyword,
         end = ConcurrentBlock(written).statement_end(),
-        functions = functions,
         scope = block.scope,
         siblings = written.tasks.task_names(),
         context = context
@@ -3031,9 +3023,12 @@ private pure func reach_calls(
 
     for call in body.calls:
         match call.target:
-            UserFunction(id, _): reached = reached.append(id.function_number())
-            TraitMethod(method): reached = reached.reach_method(method, traits, members)
-            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_): void
+            UserFunction(id, _):
+                reached = reached.append(id.function_number())
+            TraitMethod(method):
+                reached = reached.reach_method(method, traits, members)
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _):
+                void
 
         for operand in call.operands:
             match operand:

@@ -1086,12 +1086,11 @@ task:
 | leave with `?=` | `` `?=` cannot leave a concurrent task `` |
 | leave with `break` or `continue` | `` `break` cannot leave a concurrent task `` |
 
-A loop inside a task keeps its own `break` and `continue`. Check turns a block
-into calls of the library's private `join`, or `run` for one task, in
-`concurrency.brp`, which the compiler loads for a program that uses a block.
-`join` is the native `concurrency.join`, which only
-that module may declare ("concurrency.join is private to the concurrency
-library").
+A loop inside a task keeps its own `break` and `continue`. Check makes each
+task a lambda. A block with one task calls it in place; a block with more
+runs them through the runtime's join, two at a time, a task and a lambda that
+runs the rest. No library function stands behind a block, so a block needs no
+module, and no declaration can name the join.
 
 The concurrency kernel is a private section of `concurrency.brp`: the state
 that several threads share lives there, behind locks, in its one builtin type,

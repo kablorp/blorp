@@ -104,8 +104,8 @@ of them in the Dict workload.
     arithmetic, equality, ordering, and String `+` and `==`. Their operations
     take no type arguments, so the call's substitution is the one they use.
     The designated `Bool` of `equals` and `less_than` is resolved as for a
-    written call. `ConcurrencyJoin` and `ConcurrencyParallelMap` are not
-    trait methods, and the predicate answers no for them by variant.
+    written call. `ConcurrencyParallelMap` is not a trait method, and the
+    predicate answers no for it by variant.
 - **Callable values.** A trait method used as a value keeps its wrapper.
   Callable operands request the body through `operand_requests`, which E1
   leaves alone.

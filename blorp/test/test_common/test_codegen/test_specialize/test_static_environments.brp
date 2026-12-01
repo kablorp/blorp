@@ -1,47 +1,51 @@
 ---
 A capture environment that no instance turns into a runtime closure is sealed
-by value. A created lambda value, a callee returning its callable parameter,
-and a nested lambda capturing that parameter each turn it into a runtime
-closure, which keeps the counted cell.
+by value, as a block's task's is. A created lambda value, a callee returning
+its callable parameter, and a nested lambda capturing that parameter each turn
+it into a runtime closure, which keeps the counted cell.
 ---
 import:
     test: TestSuite
     ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/model as checked
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
     ../../../support/module_input: parse_modules
 
 
+private pure func specialized_source(source: String) -> Option[specialized.SpecializedContents]:
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(accepted)):
+            match specialized.specialize(accepted):
+                Ok(program): Some(specialized.specialized_contents(program))
+                Err(_): None
+        _:
+            None
+
+
 -- The layout of the one record whose only field is an Int, the environment
 -- in every source here; None when no record, or more than one, has it.
 private pure func int_environment(source: String) -> Option[specialized.ConcreteRecord]:
-    match parse_modules([{ source = source, targets = [] }]):
-        Err(_):
-            None
-        Ok(parsed):
-            match check(parsed):
-                Err(_):
-                    None
-                Ok(accepted):
-                    match specialized.specialize(accepted):
-                        Err(_):
-                            None
-                        Ok(program):
-                            var found: Option[specialized.ConcreteRecord] = None
-                            var matches = 0
+    var found: Option[specialized.ConcreteRecord] = None
+    var matches = 0
+    none: List[specialized.ConcreteRecord] = []
 
-                            for layout in specialized.specialized_contents(program).records:
-                                match specialized.record_fields(layout):
-                                    [specialized.IntegerType(Int64Format)]:
-                                        matches = matches + 1
-                                        found = Some(layout)
-                                    _:
-                                        void
+    for layout in (
+        specialized_source(source)
+            .map(pure func(contents): contents.records)
+            .get_or(none)
+    ):
+        match specialized.record_fields(layout):
+            [specialized.IntegerType(Int64Format)]:
+                matches = matches + 1
+                found = Some(layout)
+            _:
+                void
 
-                            if matches == 1:
-                                found
-                            else:
-                                None
+    if matches == 1:
+        found
+    else:
+        None
 
 
 pure func test_environment_passed_only_to_a_static_callee_is_stored_by_value() -> Bool:
@@ -140,6 +144,56 @@ pure func test_parameter_passed_to_a_called_callable_keeps_a_counted_environment
         _: False
 
 
+-- A block's tasks are static: one task is called in place, its lambda's
+-- instance, and a join names its two lambdas' instances. No closure is made,
+-- so the task's environment is stored by value.
+pure func test_a_blocks_tasks_are_called_directly() -> Bool:
+    source: String =
+        |func main() -> Int:
+        |    amount = 2
+        |    concurrent:
+        |        only = amount
+        |    concurrent:
+        |        left = 1
+        |        right = 2
+        |    only
+        |
+
+    none: List[specialized.ConcreteFunction] = []
+
+    functions = specialized_source(source)
+        .map(pure func(contents): contents.functions)
+        .get_or(none)
+
+    lambda = pure func(id: specialized.FunctionInstanceId) -> Bool:
+        match (
+            functions
+                .get(specialized.function_number(id))
+                .map(pure func(called): called.origin)
+        ):
+            Some(checked.LambdaBody(_)): True
+            _: False
+
+    -- The calls main, the one declared body, makes, in order.
+    var targets: List[specialized.CallTarget] = []
+
+    for function in functions:
+        for statement in function.statements:
+            match (function.origin, statement):
+                (checked.DeclaredBody(_), specialized.InitializeBinding(_, value)):
+                    match value.form:
+                        specialized.InvokeFunction(call, _): targets = targets.append(call.target)
+                        _: void
+                _:
+                    void
+
+    match (int_environment(source), targets):
+        (Some(specialized.ValueFields(_)), [specialized.UserFunction(task), specialized.JoinTasks(tasks)]):
+            [task, tasks.left, tasks.right].all(lambda)
+        _:
+            False
+
+
 TESTS: TestSuite = {
     description = "Capture environments sealed by value or counted",
     tests = [
@@ -166,6 +220,7 @@ TESTS: TestSuite = {
         (
             "a parameter passed to a called callable keeps a counted environment",
             test_parameter_passed_to_a_called_callable_keeps_a_counted_environment
-        )
+        ),
+        ("a block's tasks are called directly", test_a_blocks_tasks_are_called_directly)
     ]
 }

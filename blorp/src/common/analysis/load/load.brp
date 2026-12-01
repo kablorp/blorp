@@ -14,7 +14,6 @@ import:
         ParsedModule,
         ParsedImport,
         ImportOrigin(RelativeImport, LibraryImport),
-        module_uses_concurrent_blocks,
         parse_module
     ../../syntax/source:
         ModuleId,
@@ -550,8 +549,6 @@ private func read_module(
 
 -- Everything loading threads through the queue. Each queued file yields exactly
 -- one row, so the row count is the next file's queue position.
--- `concurrent_blocks` says whether a module loaded so far holds a
--- `concurrent:` block, which needs the concurrency module.
 private record LoadState {
     layout: LibraryLayout,
     overrides: SourceOverrides,
@@ -560,8 +557,7 @@ private record LoadState {
     root_path: String,
     requests: List[RequestedModule],
     assembly: ParsedAssembly,
-    modules: List[ModuleSource],
-    concurrent_blocks: Bool
+    modules: List[ModuleSource]
 }
 
 
@@ -707,13 +703,7 @@ private func link_module(
         current.path.to_string()
     )
 
-    Ok(
-        { state |
-            requests = resolved.requests,
-            assembly = assembly,
-            concurrent_blocks = state.concurrent_blocks.or(parsed.module_uses_concurrent_blocks())
-        }
-    )
+    Ok({ state | requests = resolved.requests, assembly = assembly })
 
 
 -- Readable bytes stay in the failure's sources even when parsing fails, so the
@@ -749,43 +739,11 @@ private func load_module(
 private func load_queue(state: LoadState) -> Result[LoadState, LoadFailure]:
     match state.requests.get(state.modules.length()):
         None:
-            match state.concurrency_request():
-                Ok(Some(request)):
-                    { state | requests = state.requests.append(request) }.load_queue()
-                Ok(None):
-                    Ok(state)
-                Err(error):
-                    Err(error)
+            Ok(state)
         Some(current):
             match state.load_module(current):
                 Ok(next): next.load_queue()
                 Err(error): Err(error)
-
-
--- Once the queue drains, a program whose modules hold a `concurrent:` block
--- queues the exact configured-library path of the concurrency module, unless
--- an import queued it already. Queuing it last means no other source ID moves,
--- and a program with no block loads what it would without the module.
-private pure func concurrency_request(
-    state: LoadState
-) -> Result[Option[RequestedModule], LoadFailure]:
-    if state.concurrent_blocks:
-        path = layout_contents(state.layout).concurrency_path
-
-        match (state.requests.known_module(path), module_id(state.requests.length())):
-            (Some(_), _):
-                Ok(None)
-            (None, Some(id)):
-                Ok(Some(designated(id, path, ConcurrencyModule)))
-            (None, None):
-                Err(
-                    failure(
-                        state.modules,
-                        internal_error(compiler_span(), "module inventory is too large")
-                    )
-                )
-    else:
-        Ok(None)
 
 
 private union LoadMode:
@@ -1117,8 +1075,7 @@ private func load_input(
         root_path = root_path,
         requests = designated_inputs.concat(later),
         assembly = EMPTY_ASSEMBLY,
-        modules = [],
-        concurrent_blocks = False
+        modules = []
     })
 
     loaded: LoadState ?= match mode:

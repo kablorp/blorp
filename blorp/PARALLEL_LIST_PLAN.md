@@ -52,7 +52,8 @@ One module, `standard_library/parallel.brp`, holding `ParallelList`,
 - **Why not `concurrency.brp`.** The reason is the surface: the pure region
   lives here, and landing 5's impure `concurrently` and
   `ConcurrentList` live with the fibers, so each import says which kind of
-  work it runs. `concurrency.brp` stays loaded only for blocks.
+  work it runs. `concurrency.brp` stays loaded only for blocks (no longer:
+  a block needs no module, `CONCURRENCY_PLAN.md`, "Block targets").
 - **Prelude.** One row, `parallel: parallel, ParallelList`; a selected type
   brings its functions as UFCS methods, and `ParallelList methods` beside it is
   rejected ("name selected more than once"). The prelude is read for every

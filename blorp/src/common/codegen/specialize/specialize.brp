@@ -82,7 +82,6 @@ import:
             FloatDivide,
             FloatRemainder,
             FloatToString,
-            ConcurrencyJoin,
             ConcurrencyParallelMap,
             ConcurrencyParallelFilter,
             KernelCall
@@ -98,7 +97,7 @@ import:
             PurePredicateRuntimeType,
             GuardedRuntimeType
         ),
-        RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult, PairResult)
+        RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
     ../../syntax/source: FunctionLabel
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
@@ -303,7 +302,7 @@ record FunctionSignature {
 }
 
 
--- A join of two tasks, each its lambda's instance, which the native's
+-- A block's join of two tasks, each its lambda's instance, which the native's
 -- trampolines call directly with the environment borrowed. The call's
 -- arguments are the environment of each task whose instance takes one, left
 -- first; its value is the pair of the tasks' results.
@@ -364,7 +363,7 @@ private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
 
 -- A kernel cell's concrete type is its record instance, which this projection
 -- cannot name: specialization replaces every kernel operation before a phase
--- reads its signature, as it replaces join.
+-- reads its signature.
 pure func runtime_type_ref(
     value_type: builtins.RuntimeType[VariantInstanceId, TypeRef],
     span: Span
@@ -388,8 +387,6 @@ pure func runtime_type_ref(
             Err(internal_error(span, "a kernel cell reached a runtime signature"))
 
 
--- A pair result has no concrete type here: specialization turns the one
--- operation with one, join, into a JoinTasks call.
 pure func runtime_signature(
     operation: RuntimeOperation[VariantInstanceId, TypeRef],
     span: Span
@@ -401,7 +398,6 @@ pure func runtime_signature(
         OptionalResult(_, option): Ok(UnionType(option.some.variant_owner()))
         ResultResult(_, _, constructors): Ok(UnionType(constructors.ok.variant_owner()))
         BooleanResult(boolean): Ok(UnionType(boolean.true_variant.variant_owner()))
-        PairResult(_, _): Err(internal_error(span, "a join reached the runtime operations"))
 
     parameters ?= contract.parameters.translated_list(
         pure func(
@@ -3365,7 +3361,7 @@ private record CallLink {
 -- called value's types precede the operands', so a value call ends a chain.
 private pure func chained_operand(call: model.CheckedCall) -> Option[CallLink]:
     match call.target:
-        model.ValueCall(_):
+        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _):
             None
         model.TraitMethod(_) | model.UserFunction(_, _) | model.CallableParameter(_) | model.RuntimeFunction(_):
             match call.operands:
@@ -3491,8 +3487,16 @@ private pure func append_node_types(
                 types = types.append_value_types(arm.value)
         model.InvokeFunction(call):
             match call.target:
-                model.ValueCall(callee): types = types.append_value_types(callee)
-                _: void
+                model.ValueCall(callee):
+                    types = types.append_value_types(callee)
+                model.RunTask(task):
+                    for capture in task.captures:
+                        types = types.append_value_types(capture)
+                model.JoinTasks(left, right):
+                    for capture in left.captures.concat(right.captures):
+                        types = types.append_value_types(capture)
+                _:
+                    void
 
             types = types.append_operand_types(call.operands)
         model.MakeCallable(choice):
@@ -3908,8 +3912,8 @@ private record BuiltinMethod {
 
 -- What a call of the selected body runs in place of its instance, when its
 -- body is a builtin. A native keeps its instance: its call names the
--- instances of its own callable parameters, a join's tasks or a parallel map's
--- or filter's callback. So does a kernel operation, which names its cell and
+-- instance of its own callable parameter, a parallel map's or filter's
+-- callback. So does a kernel operation, which names its cell and
 -- which specialization replaces.
 private pure func builtin_method(
     functions: List[model.CheckedFunction],
@@ -3922,7 +3926,7 @@ private pure func builtin_method(
                     .get(id.function_number())
                     .map(pure func(function): function.elaboration)
             ):
-                Some(model.ElaboratedBuiltin(ConcurrencyJoin(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(KernelCall(_, _), _)):
+                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(KernelCall(_, _), _)):
                     None
                 Some(model.ElaboratedBuiltin(operation, _)):
                     Some({
@@ -4278,17 +4282,14 @@ private pure func prepare_call(
                                 prepared,
                                 call.span
                             )
-        model.RuntimeFunction(builtins.ConcurrencyJoin(_)):
-            var tasks: Result[PreparedInstances, Diagnostic] = Ok(prepared)
-
-            for operand in call.operands:
-                match operand:
-                    model.ValueOperand(_):
-                        void
-                    model.CallableOperand(_, choice, span):
-                        tasks = tasks.prepare_task(choice, request, checked, span)
-
-            tasks
+        model.RunTask(task):
+            prepared.prepare_task(task, request, storage_arguments, checked)
+        model.JoinTasks(left, right):
+            prepared
+                .prepare_task(left, request, storage_arguments, checked)
+                .and_then(pure func(first) -> Result[PreparedInstances, Diagnostic]:
+                    first.prepare_task(right, request, storage_arguments, checked)
+                )
         -- Unlike a join's task, a parallel map's or filter's callback may be a
         -- stored closure: the native calls it as a body calls a callable
         -- parameter.
@@ -4343,30 +4344,25 @@ private pure func prepare_parameter_call(
                 Err(error): Err(error)
 
 
--- `outcome` with the instance of the join task `choice` requested: a task is
--- a callable parameter the join's declaration forwards, and always a lambda,
--- so the key chose a static callable for it.
+-- `prepared` with a block task's environment layout and its lambda's
+-- instance, which the block calls directly.
 private pure func prepare_task(
-    outcome: Result[PreparedInstances, Diagnostic],
-    choice: model.CallableChoice,
+    prepared: PreparedInstances,
+    task: model.BlockTask,
     request: FunctionRequest,
-    checked: model.CheckedFunctions,
-    span: Span
+    storage_arguments: List[TypeRef],
+    checked: model.CheckedFunctions
 ) -> Result[PreparedInstances, Diagnostic]:
-    prepared ?= outcome
+    storage ?= task.lambda.prepare_callable_storage(
+        task.captures,
+        storage_arguments,
+        checked,
+        prepared,
+        task.span
+    )
 
-    parameter: model.CallableParameterId ?= match choice:
-        model.ForwardedCallable(forwarded): Ok(forwarded)
-        _: Err(internal_error(span, "a native's task is not its declaration's parameter"))
-
-    mode ?= request.key.callables.callable_mode(parameter, span)
-
-    task: KnownCallable ?= match mode:
-        StaticCallable(known): Ok(known)
-        RuntimeCallable(_): Err(internal_error(span, "a native's task is a runtime callable"))
-
-    key ?= task.body.runtime_key(task.arguments, checked, span)
-    prepared.request_instance(key, request.source, span)
+    key ?= runtime_key(model.LambdaBody(task.lambda), request.key.arguments, checked, task.span)
+    storage.prepared.request_instance(key, request.source, task.span)
 
 
 -- A static callable operand's instance request, made concrete at `span`.
@@ -4921,8 +4917,18 @@ private pure func translate_call(
                             context.keys
                                 .runtime_instance(selected.body, selected.arguments, call.span)
                                 .map(pure func(id): UserFunction(id))
-        model.RuntimeFunction(builtins.ConcurrencyJoin(_)):
-            context.joined_tasks(call)
+        model.RunTask(task):
+            context
+                .task_instance(task)
+                .map(pure func(id): UserFunction(id))
+        model.JoinTasks(left, right):
+            context
+                .task_instance(left)
+                .and_then(pure func(first) -> Result[CallTarget, Diagnostic]:
+                    context
+                        .task_instance(right)
+                        .map(pure func(second): JoinTasks({ left = first, right = second }))
+                )
         model.RuntimeFunction(builtins.ConcurrencyParallelMap(types)):
             context
                 .pooled_callback(call, types)
@@ -5209,38 +5215,44 @@ private pure func concrete_operation(
             match boolean.translate_boolean(result_type, unions, span):
                 Ok(translated): Ok(builtins.StringEquals(translated))
                 Err(error): Err(error)
-        ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
             Err(internal_error(span, "a native's call names its callables"))
         KernelCall(_, _):
             Err(internal_error(span, "a kernel operation names its cell"))
 
 
--- A join call names the instances of its two tasks, as a call of a static
--- callable parameter names its one.
-private pure func joined_tasks(
+-- The instance of a block task's lambda, which the block calls directly. The
+-- substitution's values are the enclosing instance's key arguments
+-- (`function_substitution`), the list `prepare_task` requested it with.
+private pure func task_instance(
     context: TranslationContext,
-    call: model.CheckedCall
-) -> Result[CallTarget, Diagnostic]:
-    tasks ?= call.operands.translated_list(
-        pure func(operand: model.CheckedCallOperand) -> Result[FunctionInstanceId, Diagnostic]:
-            match operand:
-                model.CallableOperand(_, model.ForwardedCallable(parameter), span):
-                    match context.callables.translated_callable(parameter, span):
-                        Ok(ErasedCallableBinding(known, _)) | Ok(CapturedCallableBinding(known, _, _)):
-                            context.keys.runtime_instance(known.body, known.arguments, span)
-                        Ok(_):
-                            Err(internal_error(span, "a native's task is a runtime callable"))
-                        Err(error):
-                            Err(error)
-                model.CallableOperand(_, _, span):
-                    Err(internal_error(span, "a native's task is not its declaration's parameter"))
-                model.ValueOperand(value):
-                    Err(internal_error(value.span, "a join takes only tasks"))
+    task: model.BlockTask
+) -> Result[FunctionInstanceId, Diagnostic]:
+    context.keys.runtime_instance(
+        model.LambdaBody(task.lambda),
+        context.substitution.values,
+        task.span
     )
 
-    match tasks:
-        [left, right]: Ok(JoinTasks({ left = left, right = right }))
-        _: Err(internal_error(call.span, "a join takes two tasks"))
+
+-- A block's call passes the environment of each task that captures, in order.
+private pure func task_environments(
+    context: TranslationContext,
+    tasks: List[model.BlockTask]
+) -> Result[List[ConcreteExpr], Diagnostic]:
+    environments ?= tasks.translated_list(
+        pure func(task: model.BlockTask) -> Result[Option[ConcreteExpr], Diagnostic]:
+            translate_capture_environment(context, task.lambda, task.captures, task.span)
+    )
+
+    var values: List[ConcreteExpr] = []
+
+    for environment in environments:
+        match environment:
+            Some(value): values = values.append(value)
+            None: void
+
+    Ok(values)
 
 
 -- A parallel map's or filter's call names its callback as a call of its
@@ -5937,6 +5949,10 @@ private pure func translate_call_arguments(
                                     "runtime callable reached direct argument context.callables"
                                 )
                             )
+        model.RunTask(task):
+            context.task_environments([task])
+        model.JoinTasks(left, right):
+            context.task_environments([left, right])
         model.TraitMethod(_) | model.RuntimeFunction(_) | model.UserFunction(_, _) | model.ValueCall(_):
             Ok(values)
 
