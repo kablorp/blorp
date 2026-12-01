@@ -348,7 +348,7 @@ done.
       `sqrt` renamed `square_root`, landed as `5cb9f14a5`;
     - the `^` power operator, with an `Exponentiable` trait and `E ^ x` in
       place of `exp`: [`POWER_OPERATOR_PLAN.md`](POWER_OPERATOR_PLAN.md),
-      approved 2026-11-30; it is next;
+      landed as `72f7edbe6` on 2026-12-01;
     - Spike W, a window in plain C.
 
     The plan's "Handing this plan to an implementer" lists which landings

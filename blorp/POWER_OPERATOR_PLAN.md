@@ -6,7 +6,8 @@ nits), an ergonomics review (4 should-fixes, 6 nits), and a round-2
 soundness check (one should-fix).
 
 **Status:** approved, 2026-11-30: Keith accepted Q1 to Q3 ("Accept all").
-One landing after W5 L0; no seed rotation.
+One landing after W5 L0; no seed rotation. Landed as `72f7edbe6` on 2026-12-01
+(see "Results").
 
 ## Problem
 
@@ -513,6 +514,65 @@ added the line split, the spelling helper and the fold's look-ahead.
 
 The seed run above left the compiler's C unchanged, so any fixed-input
 difference stops the change until it's explained.
+
+## Results
+
+Landed as `72f7edbe6` on 2026-12-01, on `c7758c1f8`. The brief, logs and samples
+are in the main checkout's ignored `build/games/power/`.
+
+- **Setup:**
+  - Apple M4, macOS 26 (Darwin 25.6.0), Apple clang;
+  - seed `blorp-seed-ef89a0b4a403`;
+  - other sessions' gates shared the machine.
+- **Self-compile,** `self-compile-cost <base> <candidate> --rounds 5
+  --fixed-input candidate`. The fixed input is the candidate's source,
+  because the candidate drops `float.exp`, which the base's library declares.
+  - The fixed-input C is identical, and allocations are +0.0088%.
+  - Fixed-input instructions, against the +0.1% ceiling, from three
+    five-round readings:
+    - +0.074%, against `073485e66`;
+    - +0.163%, against `35288b5a2`, taken while a gate ran;
+    - +0.045%, also against `35288b5a2`.
+
+    Each side's samples spread about 0.2%.
+  - Before `consume_power_rest` tested the caret first, the reading was
+    +0.109%: `and` is eager, so it called `inline()` on every operand.
+  - Own source: allocations +0.25%, instructions +0.23% to +0.36%.
+- **Hello world,** with strict-leak `-O0` test compilers, minimum of three:
+  - allocations 40,950 to 41,648 (+1.70%; the ceiling is +2.5%);
+  - instructions 444.5 M to 455.3 M (+2.4%). Swapping in only the new
+    library gives +1.9%, so the parser's new level is about +0.5%.
+- **Lines:**
+  - production +248 −60 (+188 net), and library +52 net, both over the
+    estimates;
+  - tests +445 −59.
+
+  The coordinator corrected the ceilings under the standing delegation on
+  2026-12-01: production from +160 to +188, and the library from +45 to
+  +52. The precedence level is about 35 of `parse.brp`'s lines. About 100
+  are Q1's diagnostic, which spells the operands; the uncompiled sketch
+  underestimated it.
+- **e2e:** no ceiling moved, because method-family admission (`2c5c39450`)
+  made a trait cheap to declare. Two runtime allocation counts moved:
+  - the arithmetic-operators fixture, 64 to 72, for two added prints;
+  - the integer oracle, 19 to 23, for four added strings.
+- **Tests:**
+  - eleven mutations, each failing its owning suite
+    (`mut/results.txt`);
+  - the accuracy probe gives 1, 5, 48 and 334 ulps.
+- **Review:**
+  - Two blockers, with one root cause. The implementer's squash onto a
+    newer main had reverted `dfca0de70`, the private-variant construction
+    help and its tests, and had deleted a ParallelList test. The
+    coordinator restored both. A blame check of every removed line against
+    main's recent commits then found nothing else reverted.
+  - Two should-fixes. The long pattern line is one the formatter keeps, so
+    it stays. The README's Float sentence, which had been folded into Int's
+    overflow paragraph, now has its own place.
+  - Four nits. The precedence row's wording and a test that `E ^` of minus
+    infinity is 0 are fixed; two are kept.
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the final
+  commit (299 suites, 4170 tests), and Seed CI run 46735479509 was green.
 
 ## Questions for Keith
 

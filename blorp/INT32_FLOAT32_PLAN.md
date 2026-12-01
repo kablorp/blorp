@@ -1029,6 +1029,10 @@ with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`.
   - `uint8.brp`'s `implements Bitwise for UInt8` on the `uint8.bit_*`
     natives instead of a round trip through Int, with `bit_not` as `bit_xor`
     with 255 (Keith, 2026-12-01);
+  - `Exponentiable` for Int32 and Float32 (`^`, `72f7edbe6`). Int32's goes
+    through Int and `wrapped_to_int32`, as UInt8's goes through Int, and
+    Float32's computes in Float and rounds once. There is no `exp` or
+    `pow`;
   - the prelude (Q1);
   - the README's numeric types section, saying:
     - a literal bound to a name is a Float; annotate it to use another
