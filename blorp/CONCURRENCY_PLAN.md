@@ -22,6 +22,8 @@ revised after two rounds of review.
 - the fiber implementation written in Blorp, with no OS thread primitive
   reachable by users;
 - the core capabilities only, erring on the side of simplicity.
+- 2026-12-01: landing 5's scheduler is runtime C, emitted only when a program
+  needs it, and Blorp keeps the user-facing API ([`FIBERS_PLAN.md`](FIBERS_PLAN.md)).
 
 ## Problem
 
@@ -5428,7 +5430,7 @@ compiled code.
    **Moved to landing 5:** `first:` and impure tasks in `concurrent:`.
    `first:` is typed `First[A]`, and an impure task runs as a fiber, so
    neither can work before landing 5.
-5. **The MVP:**
+5. **The MVP** (design, decisions and sub-landings: [`FIBERS_PLAN.md`](FIBERS_PLAN.md)):
    - `first:` syntax, and impure tasks in `concurrent:`, moved from landing
      4;
    - fibers, block scopes and the cancellation tree;

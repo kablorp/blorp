@@ -77,6 +77,9 @@ done.
   - **Next:** landing 5, which generates every job from the
     table and must keep every kernel step from parking ("Landing 4g
     results").
+    - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
+      2026-12-01: the scheduler is runtime C (Keith), ten decisions await
+      Keith, then sub-landings 5r and 5a to 5j.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record, which
       excludes kernel cells, is done
