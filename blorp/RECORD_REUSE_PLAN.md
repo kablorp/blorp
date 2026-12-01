@@ -7,13 +7,14 @@ raised 2 should-fixes, both about how P0 builds and checks the owner
 table. Evidence, commands and raw reports are in the main
 checkout's ignored `build/record-reuse/`, starting with `RUN_RECORD.md`.
 
-**Status:** approved, 2026-11-30: Keith accepted Q1 to Q3 ("Agree with
-the recommendations").
+**Status:** done, 2026-11-30. Keith accepted Q1 to Q3 ("Agree with the
+recommendations").
 - **P0 landed** as `82c9e024d` (`RECORD_REUSE_P0.md`).
 - **S0 ran** (below). Keith reset L1's ceilings from it ("Continue, reset
   ceilings").
-- **L1 is implemented** on `reuse/l1` and meets every binding ceiling
-  ("L1 results", below).
+- **L1 landed** as `0bfa05852` and meets every binding ceiling ("L1
+  results", below).
+- What the plan left out is under "Not in this plan"; union cells are next.
 
 No seed rotation is needed.
 
@@ -417,9 +418,10 @@ suite.
     `verify` rejects their IR.
 
 Then the full gate, `make -C blorp test INSTRUCTION_CHECK=on`, and Seed CI,
-whose fixpoint compares B and C. L1's gate ran with `INSTRUCTION_CHECK=on` on
-its final commit and passed (`gate-4.log` in the evidence directory), so the
-plan's original gate stands.
+whose fixpoint compares B and C. L1's gate ran with `INSTRUCTION_CHECK=on`
+and passed, on the reviewed commit (`gate-4.log` in the evidence directory)
+and again on the landed commit after a rebase (`gate-5.log`), so the plan's
+original gate stands.
 
 ## S0 results
 

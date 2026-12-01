@@ -78,8 +78,9 @@ done.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record, which
       excludes kernel cells, is done
-      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 and L1); a channel
-      step reuses its state only if it owns its base, which landing 6 tests.
+      ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
+      L1 `0bfa05852`); a channel step reuses its state only if it owns its
+      base, which landing 6 tests.
       In the same area, own: a field read out of a by-value record that dies
       at once is dupped and the record dropped, 2 count operations per
       `update` ("Landing 4g results").
@@ -409,6 +410,12 @@ None of these is planned yet. Each wants its own short design or brief.
   - **Namespace `ResolvedName` rows are heap records,** about 8.6k allocations
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.
+- **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
+  "Not in this plan"): union cells next, on the same cell identity (its Q1);
+  then owned parameters for update bases, so an update of a borrowed
+  parameter can reuse too. `scripts/attribution/patch_emit_markers.py` still
+  matches the two-payload `ConstructRecordDefinition` and has no
+  `ReleaseForReuse` case.
 - **Peak heap is in the pinned seed** (`blorp-seed-d62b0aacb2f1`, rotated
   2026-11-13 with the process plan's L4). A diagnostic build's strict run
   ends with `blorp: peak heap: N bytes`, and `scripts/self-compile-cost` now
