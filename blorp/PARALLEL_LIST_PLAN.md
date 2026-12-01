@@ -519,3 +519,15 @@ CI run 46600525838 covers the landing branch.
 in user code is refused with the help "build the ParallelList with a function
 parallel exports, such as map", which is false, since only `parallel` makes
 one.
+
+## Step 2 results
+
+`blorp/bootstrap.env` pins `blorp-seed-ef89a0b4a403`, the seed main's CI built
+and published from step 1's commit (run 46607226543), so the seed knows
+`concurrency.parallel_filter` and step 3's prelude row may read
+`parallel.brp`. The three gates `blorp/AGENTS.md` names for a rotation ran on
+this commit, on `a4d657b2b`: the test gate passed 4,138 cases with none failed,
+the fixpoint proof found 819 of 819 fixtures identical, and the bootstrap
+tests passed 38. Their logs are in the main checkout's ignored
+`build/parallel-list/step2-evidence/replay/`, beside a first run on
+`ef89a0b4a`.
