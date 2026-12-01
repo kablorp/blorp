@@ -185,21 +185,23 @@ private union BlockEnding:
     FinishLoopBlock(own.OwnedLoopTail)
 
 
--- One entry of the machine's block stack.
+-- A block as it runs: its operations, the position of the next to run, and
+-- its ending, once they have all run.
+private record RunningBlock {
+    operations: List[own.OwnershipOperation],
+    next: Int,
+    ending: BlockEnding
+}
+
+
+-- One entry of the machine's block stack, which holds the blocks below the
+-- running one.
 private union Control:
-    -- A block's operations from the next to run, then its ending.
-    RunBlock(List[own.OwnershipOperation], Int, BlockEnding)
+    -- A block that resumes once the blocks above it end.
+    RunBlock(RunningBlock)
     -- A loop whose body runs above it: its headers' parameters, mapped once
     -- as it starts, and its runs so far.
     RunLoop(own.OwnedLoop, List[own.OwnedJoinParameter], Int)
-
-
--- What the innermost block does next.
-private union Step:
-    -- Its next operation, and the block's control once that has run.
-    Operate(own.OwnershipOperation, Control)
-    -- Its ending, once its operations have run.
-    Finish(BlockEnding)
 
 
 -- A function to call and the arguments before the call's own: a closure's
@@ -239,11 +241,13 @@ private union PassOutcome:
     KeptElements(VariantInstanceId)
 
 
--- A call suspended while the call it made runs.
+-- A call suspended while the call it made runs: its running block resumes
+-- once that call returns.
 private record Suspended {
     instance: FunctionInstanceId,
     call: Span,
     window: Window,
+    block: RunningBlock,
     awaiting: Awaiting
 }
 
@@ -1432,24 +1436,19 @@ private pure func selected_edge(
         None: entered.or_evaluation_error(span, "a selection enters no arm")
 
 
--- The blocks a selection runs: the arm it enters below, and above it the
--- edge's projections, whose ending moves the arm's inputs.
-private pure func entered_blocks(
-    controls: List[Control],
-    top: Int,
+-- The block of a selection edge's projections, whose ending moves their
+-- values into the inputs of the arm it enters.
+private pure func edge_block(
     edge: own.OwnedSelectionEdge,
-    inputs: List[own.OwnedJoinParameter],
-    arm: Control
-) -> List[Control]:
-    controls
-        .push_at(top, arm)
-        .push_at(top + 1, RunBlock(edge.operations, 0, EnterArm(edge.transfers, inputs)))
+    inputs: List[own.OwnedJoinParameter]
+) -> RunningBlock:
+    { operations = edge.operations, next = 0, ending = EnterArm(edge.transfers, inputs) }
 
 
 -- How a call of `function` starts: its body's block, and the slots its window
 -- needs, a value and an owner slot for each number its extent covers.
 private record CallEntry {
-    block: Control,
+    block: RunningBlock,
     slots: Int
 }
 
@@ -1462,7 +1461,12 @@ private pure func call_entry(
         Some(body):
             match evaluation.extents.get(function.function_number()):
                 Some(extent):
-                    block: Control = RunBlock(body.operations, 0, ReturnFunction(body.result))
+                    block: RunningBlock = {
+                        operations = body.operations,
+                        next = 0,
+                        ending = ReturnFunction(body.result)
+                    }
+
                     Ok({ block = block, slots = 2 * extent.next_value.max(extent.next_owner) })
                 None:
                     Err(evaluation_error(compiler_span(), "a function with no verified extent"))
@@ -1470,25 +1474,21 @@ private pure func call_entry(
             Err(evaluation_error(compiler_span(), "a call of a missing instance"))
 
 
-private pure func loop_block(block: own.OwnedLoopBlock) -> Control:
-    RunBlock(block.operations, 0, FinishLoopBlock(block.tail))
+private pure func loop_block(block: own.OwnedLoopBlock) -> RunningBlock:
+    { operations = block.operations, next = 0, ending = FinishLoopBlock(block.tail) }
 
 
--- What the innermost of the `top` blocks running does next.
-private pure func next_step(
+-- The innermost of the first `top` entries of the stack, a block that
+-- resumes once the blocks above it are done.
+private pure func resumed_block(
     controls: List[Control],
     top: Int,
     call: Span
-) -> Result[Step, Diagnostic]:
+) -> Result[RunningBlock, Diagnostic]:
     match controls.get(top - 1):
-        Some(RunBlock(operations, next, ending)):
-            match operations.get(next):
-                Some(operation): Ok(Operate(operation, RunBlock(operations, next + 1, ending)))
-                None: Ok(Finish(ending))
-        Some(RunLoop(_, _, _)):
-            Err(evaluation_error(call, "a loop with no block running"))
-        None:
-            Err(evaluation_error(call, "a call with nothing to run"))
+        Some(RunBlock(block)): Ok(block)
+        Some(RunLoop(_, _, _)): Err(evaluation_error(call, "a loop with no block running"))
+        None: Err(evaluation_error(call, "a call with nothing to run"))
 
 
 -- The position of the innermost loop running below `top`.
@@ -1602,35 +1602,33 @@ private pure func stopped(
 
 
 -- Constant `constant`'s value, computed by running its initializer. One loop
--- runs every call, and its variables are the machine: the slots and blocks,
--- the suspended calls, the running call's instance, span and window, and the
--- counts. Each step updates a stack through the variable that alone holds it,
--- so the update is in place. A fault reads before it updates, so it leaves
--- the rest of its step with nothing to do, and the loop ends.
+-- runs every call, and its variables are the machine: the slots, the running
+-- block and the `top` blocks below it, the suspended calls, the running call's
+-- instance, span and window, and the counts. Each step updates a stack through
+-- the variable that alone holds it, so the update is in place, and a step
+-- within a block only moves its position. A fault reads before it updates, so
+-- it leaves the rest of its step with nothing to do, and the loop ends.
 private pure func run_initializer(
     evaluation: Evaluation,
     constant: ConstantId,
     initializer: FunctionInstanceId
 ) -> Result[ConstantValue, EvaluationFailure]:
     limits = evaluation.limits
+
+    initial ?= evaluation
+        .call_entry(initializer)
+        .map_err(pure func(error) -> EvaluationFailure: EvaluationFault(error))
+
     var slots: List[Slot] = []
     var callers: List[Option[Suspended]] = []
-
+    var block = initial.block
     var controls: List[Control] = []
-    var window: Window = { first = 0, arguments = 0, end = 0 }
+    var window: Window = { first = 0, arguments = 0, end = initial.slots }
     var outcome: Option[Result[ConstantValue, EvaluationFailure]] = None
-
-    match evaluation.call_entry(initializer):
-        Ok(entry):
-            controls = [entry.block]
-            window = { window | end = entry.slots }
-        Err(error):
-            outcome = faulted(error)
-
     var instance = initializer
     var call = compiler_span()
     var depth = 1
-    var top = 1
+    var top = 0
     var steps = 0
 
     while outcome.is_none():
@@ -1649,11 +1647,9 @@ private pure func run_initializer(
         var leaving: List[own.ReturnTransfer] = []
         var entering: List[own.OwnedJoinParameter] = []
 
-        match controls.next_step(top, call):
-            Err(error):
-                outcome = faulted(error)
-            Ok(Operate(operation, advanced)):
-                controls = controls.set(top - 1, advanced)
+        match block.operations.get(block.next):
+            Some(operation):
+                block = { block | next = block.next + 1 }
 
                 match operation:
                     own.DefineValue(definition):
@@ -1668,17 +1664,20 @@ private pure func run_initializer(
                             Ok(edge):
                                 match join.arms.get(edge.arm.match_arm_number()):
                                     Some(arm):
-                                        exit: BlockEnding = LeaveJoinArm(join, arm.exit)
-                                        arm_block: Control = RunBlock(arm.operations, 0, exit)
+                                        -- The joining block waits below the
+                                        -- arm, and the arm below the edge.
+                                        arm_block: RunningBlock = {
+                                            operations = arm.operations,
+                                            next = 0,
+                                            ending = LeaveJoinArm(join, arm.exit)
+                                        }
 
-                                        controls = controls.entered_blocks(
-                                            top,
-                                            edge,
-                                            arm.inputs,
-                                            arm_block
-                                        )
+                                        controls = controls
+                                            .push_at(top, RunBlock(block))
+                                            .push_at(top + 1, RunBlock(arm_block))
 
                                         top = top + 2
+                                        block = edge.edge_block(arm.inputs)
                                     None:
                                         outcome = faulted(
                                             evaluation_error(call, "an edge to a missing arm")
@@ -1716,10 +1715,11 @@ private pure func run_initializer(
                                 entering = parameters
 
                                 controls = controls
-                                    .push_at(top, RunLoop(loop, parameters, 0))
-                                    .push_at(top + 1, loop.body.loop_block())
+                                    .push_at(top, RunBlock(block))
+                                    .push_at(top + 1, RunLoop(loop, parameters, 0))
 
                                 top = top + 2
+                                block = loop.body.loop_block()
                             Err(error):
                                 outcome = faulted(error)
                     own.AcquireOwner(owner, borrowed, span):
@@ -1733,10 +1733,8 @@ private pure func run_initializer(
                         match slots.source_value(window, MovingOwner(owner), span):
                             Ok(_): slots = slots.discharged(window, MovingOwner(owner))
                             Err(error): outcome = faulted(error)
-            Ok(Finish(ending)):
-                top = top - 1
-
-                match ending:
+            None:
+                match block.ending:
                     -- The call's window is cleared before its caller resumes,
                     -- so the result is the only reference the call leaves.
                     ReturnFunction(result):
@@ -1750,6 +1748,7 @@ private pure func run_initializer(
                                         instance = suspended.instance
                                         call = suspended.call
                                         window = suspended.window
+                                        block = suspended.block
                                         depth = depth - 1
 
                                         match suspended.awaiting.resumed(value):
@@ -1766,11 +1765,23 @@ private pure func run_initializer(
                             Err(error):
                                 outcome = faulted(error)
                     EnterArm(transfers, inputs):
-                        leaving = transfers
-                        entering = inputs
+                        match controls.resumed_block(top, call):
+                            Ok(arm):
+                                block = arm
+                                top = top - 1
+                                leaving = transfers
+                                entering = inputs
+                            Err(error):
+                                outcome = faulted(error)
                     LeaveJoinArm(join, own.Yield(outputs)):
-                        leaving = [outputs.transfer].concat(outputs.carried)
-                        entering = [join.result].concat(join.carried)
+                        match controls.resumed_block(top, call):
+                            Ok(joining):
+                                block = joining
+                                top = top - 1
+                                leaving = [outputs.transfer].concat(outputs.carried)
+                                entering = [join.result].concat(join.carried)
+                            Err(error):
+                                outcome = faulted(error)
                     LeaveJoinArm(_, own.TransferLoop(_, exit)) | FinishLoopBlock(exit):
                         tail = Some(exit)
 
@@ -1782,14 +1793,9 @@ private pure func run_initializer(
                     Ok(edge):
                         match matched.arms.get(edge.arm.match_arm_number()):
                             Some(arm):
-                                controls = controls.entered_blocks(
-                                    top,
-                                    edge,
-                                    arm.inputs,
-                                    arm.body.loop_block()
-                                )
-
-                                top = top + 2
+                                controls = controls.push_at(top, RunBlock(arm.body.loop_block()))
+                                top = top + 1
+                                block = edge.edge_block(arm.inputs)
                             None:
                                 outcome = faulted(
                                     evaluation_error(call, "an edge to a missing arm")
@@ -1803,15 +1809,22 @@ private pure func run_initializer(
                             Some(RunLoop(loop, parameters, runs)):
                                 match exit:
                                     own.Break(outputs):
-                                        top = position
-                                        leaving = [outputs.value].concat(outputs.carried)
-                                        entering = [loop.result].concat(loop.carried)
+                                        match controls.resumed_block(position, call):
+                                            Ok(enclosing):
+                                                block = enclosing
+                                                top = position - 1
+                                                leaving = [outputs.value].concat(outputs.carried)
+                                                entering = [loop.result].concat(loop.carried)
+                                            Err(error):
+                                                outcome = faulted(error)
                                     own.Recur(transfers, _):
-                                        controls = controls
-                                            .set(position, RunLoop(loop, parameters, runs + 1))
-                                            .push_at(position + 1, loop.body.loop_block())
+                                        controls = controls.set(
+                                            position,
+                                            RunLoop(loop, parameters, runs + 1)
+                                        )
 
-                                        top = position + 2
+                                        top = position + 1
+                                        block = loop.body.loop_block()
                                         leaving = transfers
                                         entering = parameters
                             _:
@@ -1862,6 +1875,7 @@ private pure func run_initializer(
                                 instance = instance,
                                 call = call,
                                 window = window,
+                                block = block,
                                 awaiting = awaiting
                             }
 
@@ -1880,9 +1894,8 @@ private pure func run_initializer(
 
                             instance = callee.function
                             call = span
+                            block = entry.block
                             depth = depth + 1
-                            controls = controls.push_at(top, entry.block)
-                            top = top + 1
                     Err(error):
                         outcome = faulted(error)
             Some(Stopping(problem)):

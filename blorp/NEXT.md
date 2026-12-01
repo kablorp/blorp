@@ -132,8 +132,10 @@ done.
     [`EVALUATOR_SPEED_PLAN.md`](EVALUATOR_SPEED_PLAN.md), approved on
     2026-11-29: E1 makes a primitive trait-method call its operation, and E2
     keeps the running block in the run loop's variables. E1 landed on
-    2026-11-30 (evaluator steps -23% to -31%, fixed-input instructions
-    -0.33%); E2 is next.
+    2026-12-01 (evaluator steps -23% to -31%, fixed-input instructions
+    -0.33%), and E2 after it (instructions per step -16% to -18%). Next,
+    by the plan: measure, then choose among E1b, the per-step temporaries
+    and a compiled form.
     Then delegating the five operations L3 left unhosted, once Keith decides
     whether constants may use the libm functions, whose results depend on the
     host. The sizes

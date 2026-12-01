@@ -26,11 +26,7 @@ import:
     ../../../../src/common/codegen/own/own: own
     ../../../../src/common/codegen/specialize/specialize: specialize
     ../../../../src/common/codegen/verify/verify: verify
-    ../../../../src/common/syntax/syntax:
-        Diagnostic,
-        DiagnosticKind(ProgramProblem, CompilerFault),
-        compiler_span,
-        internal_error
+    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem, CompilerFault)
     ../../../support/text_search: find_text
 
 
@@ -119,6 +115,44 @@ private func rejects(
             matched
 
 
+-- Whether `source` computes, under the language's limits, a constant whose
+-- value is `expected`.
+private func computes(source: String, expected: Int) -> Bool:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        [{ path = ROOT, contents = source }],
+        None
+    ):
+        Err(_):
+            False
+        Ok(loaded):
+            match check(loaded.program):
+                Err(_):
+                    False
+                Ok(checked):
+                    match (
+                        specialize(checked)
+                            .and_then(lower)
+                            .and_then(own)
+                            .and_then(verify)
+                    ):
+                        Err(_):
+                            False
+                        Ok(verified):
+                            match verified.evaluate(LANGUAGE_LIMITS):
+                                Ok(table):
+                                    table
+                                        .constant_values()
+                                        .any(pure func(value) -> Bool:
+                                            match value:
+                                                Int64Constant(found): found == expected
+                                                _: False
+                                        )
+                                Err(_):
+                                    False
+
+
 private TOO_LONG_HELP: String = "a constant must finish while compiling, with the same limit on every machine. If the loop never ends, check its exit; if it is just large, build the table in `main` with `table = build_table()` and pass it where it is needed"
 
 
@@ -161,6 +195,53 @@ func test_a_library_loop_that_runs_too_long_points_at_the_user_call() -> Bool:
         { operations = 1000, elements = 1000, depth = 50 },
         "hash()",
         "computing `HASHED` took too long: this loop ran 41 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
+
+
+-- A callee that runs too long and has no loop of its own.
+private FIB: String =
+    |pure func fib(n: Int) -> Int:
+    |    if n < 2:
+    |        n
+    |    else:
+    |        fib(n - 1) + fib(n - 2)
+    |
+
+
+-- The loop running in a caller, below the call that runs too long, is the
+-- loop the failure names.
+func test_a_callee_that_runs_too_long_names_the_caller_loop() -> Bool:
+    source: String =
+        |pure func fibs(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        total = total + fib(index)
+        |    total
+        |FIBS: Int = fibs(30)
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        FIB + source,
+        SMALL,
+        "for index",
+        "computing `FIBS` took too long: this loop ran 7 times before the limit of 1,000 operations",
+        TOO_LONG_HELP,
+        ProgramProblem
+    )
+
+
+-- The caller's loop is the library's `map`: the failure names it and points
+-- at the user's innermost call.
+func test_a_callee_of_a_library_loop_points_at_the_user_call() -> Bool:
+    rejects(
+        FIB + "FIBS: List[Int] = [2, 3, 20].map(fib)\nfunc main() -> Int:\n    0\n",
+        SMALL,
+        "fib(n - 2)",
+        "computing `FIBS` took too long: this loop ran 2 times before the limit of 1,000 operations",
         TOO_LONG_HELP,
         ProgramProblem
     )
@@ -378,46 +459,49 @@ private NESTED_VALUES: String =
 
 
 func test_a_call_from_a_nested_block_keeps_the_block_values() -> Bool:
-    match load_program_with_sources(
-        ROOT,
-        LibraryDirectory(LIBRARY_ROOT),
-        [{ path = ROOT, contents = NESTED_VALUES }],
-        None
-    ):
-        Err(_):
-            False
-        Ok(loaded):
-            match check(loaded.program):
-                Err(_):
-                    False
-                Ok(checked):
-                    match (
-                        specialize(checked)
-                            .and_then(lower)
-                            .and_then(own)
-                            .and_then(verify)
-                            .and_then(
-                                pure func(verified) -> Result[Bool, Diagnostic]: verified
-                                    .evaluate(LANGUAGE_LIMITS)
-                                    .map(
-                                        pure func(table) -> Bool: table
-                                            .constant_values()
-                                            .any(pure func(value) -> Bool:
-                                                match value:
-                                                    Int64Constant(9): True
-                                                    _: False
-                                            )
-                                    )
-                                    .map_err(
-                                        pure func(_) -> Diagnostic: internal_error(
-                                            compiler_span(),
-                                            "evaluation failed"
-                                        )
-                                    )
-                            )
-                    ):
-                        Ok(found): found
-                        Err(_): False
+    NESTED_VALUES.computes(9)
+
+
+-- Each run of the outer loop starts the inner loop afresh.
+func test_a_nested_loop_computes_its_constant() -> Bool:
+    source: String =
+        |pure func grid_sum(size: Int) -> Int:
+        |    var total = 0
+        |    for row in 0..size:
+        |        for column in 0..size:
+        |            total = total + row * size + column
+        |    total
+        |GRID_SUM: Int = grid_sum(12)
+        |func main() -> Int:
+        |    0
+        |
+
+    source.computes(10296)
+
+
+-- Calls from an `if` arm and from a `match` arm within it, inside a loop
+-- whose body goes on once the arm yields.
+func test_a_call_in_a_join_arm_inside_a_loop_computes_its_constant() -> Bool:
+    source: String =
+        |pure func doubled(n: Int) -> Int:
+        |    n * 2
+        |pure func mixed(count: Int) -> Int:
+        |    var total = 0
+        |    for index in 0..count:
+        |        step = if index % 2 == 0:
+        |            doubled(index)
+        |        else:
+        |            match index % 3:
+        |                0: doubled(doubled(index))
+        |                _: 1
+        |        total = total + step
+        |    total
+        |MIXED: Int = mixed(12)
+        |func main() -> Int:
+        |    0
+        |
+
+    source.computes(112)
 
 
 TESTS: TestSuite = {
@@ -430,6 +514,14 @@ TESTS: TestSuite = {
         (
             "a library loop that runs too long points at the user's call",
             test_a_library_loop_that_runs_too_long_points_at_the_user_call
+        ),
+        (
+            "a callee that runs too long names the caller's loop",
+            test_a_callee_that_runs_too_long_names_the_caller_loop
+        ),
+        (
+            "a callee of a library loop points at the user's call",
+            test_a_callee_of_a_library_loop_points_at_the_user_call
         ),
         (
             "a call that runs too long reports the call",
@@ -452,6 +544,11 @@ TESTS: TestSuite = {
         (
             "a call from a nested block keeps the block's values",
             test_a_call_from_a_nested_block_keeps_the_block_values
+        ),
+        ("a nested loop computes its constant", test_a_nested_loop_computes_its_constant),
+        (
+            "a call in a join arm inside a loop computes its constant",
+            test_a_call_in_a_join_arm_inside_a_loop_computes_its_constant
         ),
         (
             "a Float power is not yet available in a constant",

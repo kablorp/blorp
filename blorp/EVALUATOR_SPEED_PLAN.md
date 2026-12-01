@@ -5,7 +5,8 @@ Status: approved on 2026-11-29. It follows Keith's decision 10 in
 the evaluator faster comes next. Two soundness review rounds shaped it, and
 the spike they asked for is under [Measurements](#measurements). Keith
 accepted D1 to D3 as recommended ("Accept all"). There are two landings, E1
-and E2, and one candidate after them, E1b. Neither landing has started.
+and E2, and one candidate after them, E1b. E1 landed on 2026-12-01 as
+c7758c1f8, and E2 lands with its record below.
 
 ## Problem
 
@@ -186,6 +187,63 @@ Int, with no `Step`, no new `RunBlock` and no `controls.set`.
   floor that justifies the landing is −15%. The step count is unchanged.
 - **Unchanged.** The semantics, the limits and every failure text, including
   which loop a too-long failure names.
+
+**E2, measured 2026-12-01,** at +13 production and +97 test lines, net of
+removals. Steps and instructions per step were measured on 2b0ddfeff; E2 then
+rebased onto cce795b37, which adds 3eda5f031's library change and the `-O2`
+test compiler between them. The running block is one variable of a new record, `RunningBlock`: its
+operations, the position of the next and its ending. The same record is a
+stack entry's payload (`RunBlock`), a suspended call's block and a call's
+entry. So a swap moves a whole block, and no site can replace a block's
+operations while keeping a stale position or ending. A step is
+`block = { block | next = block.next + 1 }`, which reuses the record's cell.
+
+- A join pushes the running block and its arm, and the edge runs. A loop
+  pushes the running block and the loop, and its body runs.
+- A call saves the running block in `Suspended` and pushes nothing.
+- An edge's ending, an arm's yield and a break resume the block below.
+- A match tail pushes the arm and runs the edge; a recur runs the body.
+- `Step`, `next_step` and `entered_blocks` are gone.
+
+Steps, by the counter adapted to E2's loop, are identical to the parent's on
+all three workloads, as is every other count, and so is each workload's C.
+Instructions per step at `-O2`, the median of three interleaved rounds, less
+`baseline.brp`'s:
+
+| Workload | Steps | Parent | E2 | Change |
+| --- | --- | --- | --- | --- |
+| `table.brp` | 1,800,025 | 3,198 | 2,653 | −17.0% |
+| `dict.brp` | 3,031,565 | 3,196 | 2,618 | −18.1% |
+| `sieve.brp` | 4,320,991 | 3,010 | 2,519 | −16.3% |
+
+Both sides were built with `cc -std=c11 -O2` from each revision's
+`blorp/build/blorp.c`, on an Apple M4 with macOS 26.7.1 and Apple clang
+21.0.0, and run as `blorp compile <workload> -o <file> --library-root
+blorp/standard_library` under `/usr/bin/time -l`. The raw rounds are in the
+worktree's `build/evalspeed/e2-instructions.txt`.
+
+The step's record update still costs four reference-count operations: the
+reused cell releases the operation list and the ending, and the new record
+acquires them again. A scratch variant that kept the position in a variable of
+its own, and so held it twice, ran 3.2% fewer instructions per step on
+`table.brp`, 0.8% on `dict.brp` and 2.0% on `sieve.brp`. That is the cost of
+record-cell reuse in `own` and `emit`, which could move the fields an update
+keeps, so it is recorded here and the representation stays one record.
+
+**E2's allocation cost, and Keith's decision.** `RunningBlock` holds a List
+and a union, so it is a heap record, where the old `Control` union carried the
+same fields inline. Each call, join and loop entry therefore allocates one:
+the Dict workload's test-compiler allocations rose from 2,261,881 to 3,099,545
+net of its baseline, about 279 more per insertion (+36%). The fixed-input
+self-compile against cce795b37, 5 rounds: allocations +0.10% (13,877 more,
+from computing the compiler's own constants), peak heap unchanged,
+instructions -0.23%, and the C identical. That exceeds E2's allocation ceiling
+of +0.05%. Keith decided on 2026-12-01 to keep the record ("Keep the record")
+rather than hold the block as three loop variables, which would avoid the
+allocations but let the three disagree; the ceiling is +0.11% by that
+decision. Storing a record of several counted fields inline, as a union's
+payload already is, would remove the cost, and is recorded as a compiler
+follow-up.
 
 ### E1b, after E1: plain builtin functions
 
@@ -416,7 +474,7 @@ exceeding one stops the landing for a growth audit.
 | Landing | Instructions | Allocations | Peak heap | Production lines | Test lines |
 | --- | --- | --- | --- | --- | --- |
 | E1 | +0% | +0.05% | +0.1% | +70 | +260 (was +150) |
-| E2 | +0.1% | +0.05% | +0.1% | +70 | +100 |
+| E2 | +0.1% | +0.11% (was +0.05%, Keith 2026-12-01) | +0.1% | +70 | +100 |
 
 **E1's test ceiling was corrected on 2026-11-30** by the coordinator, under
 the standing delegation for routine budget corrections (`../AGENTS.md`), from
