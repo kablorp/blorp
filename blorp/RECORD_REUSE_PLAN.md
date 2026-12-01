@@ -8,10 +8,12 @@ table. Evidence, commands and raw reports are in the main
 checkout's ignored `build/record-reuse/`, starting with `RUN_RECORD.md`.
 
 **Status:** approved, 2026-11-30: Keith accepted Q1 to Q3 ("Agree with
-the recommendations"). P0 was implemented directly, as a refactor that
-preserves behaviour and is measured on its own (`RECORD_REUSE_P0.md` on
-branch `codex/record-reuse-p0`). S0 applies to L1. No seed rotation is
-needed.
+the recommendations").
+- **P0 landed** as `82c9e024d` (`RECORD_REUSE_P0.md`).
+- **S0 ran** (below). Keith reset L1's ceilings from it ("Continue, reset
+  ceilings"), and L1 is being implemented.
+
+No seed rotation is needed.
 
 ## Problem
 
@@ -415,22 +417,63 @@ suite.
 Then the full gate, `make -C blorp test INSTRUCTION_CHECK=on`, and Seed CI,
 whose fixpoint compares B and C.
 
+## S0 results
+
+S0 was spiked on `spike/record-reuse-l1` (`d9c1dd65c`, from `82c9e024d`),
+which never lands. Its evidence is in the main checkout's
+`build/record-reuse-s0/`, starting with `RUN_RECORD.md`. It implemented
+everything in L1 except verify's real cell checks.
+
+| Measure | Base | Spike | Change |
+| --- | ---: | ---: | ---: |
+| Stage-2 fixed-input allocations | 13,576,116 | 13,192,041 | -2.83% |
+| Stage-2 fixed-input instructions, median of 5 (two runs) | — | — | -1.055%, -1.091% |
+| Stage-2 fixed-input peak heap, bytes | 201,523,239 | 201,523,241 | +2 |
+| Stage-2 hello world allocations | 44,333 | 39,799 | -10.2% |
+| particle_sim_2, 10 frames, allocations | 98,450 | 111 | — |
+| `self-compile-cost` fixed-input allocations | 13,576,116 | 13,588,650 | +0.092% |
+| `self-compile-cost` fixed-input instructions, median of 5 | 14,601,084,960 | 14,648,100,914 | +0.322% |
+| Production lines, net | — | — | +369, verify stubs included (+8) |
+
+- **No program's output changed.** The 29 e2e failures are all allocation
+  figures that fell. One component test failed: the predicted
+  `test_ownership_transfer.brp:1583`.
+- **The compiler pairs in 256 places, in 195 functions,** for 94 records.
+  None holds a cell across a loop or a join, and 63 hold one across a call.
+- **Three ceilings were missed:**
+  - Lines, at +369 against +260, with verify's checks still to come.
+  - The allocation floor, at -2.83% against -3%. Of the pairings that
+    find their cell shared at run time, 192,527 are in
+    `specialize.prepare_written_type`, whose base is a payload of a
+    borrowed parameter.
+  - The pass's cost, at +0.32% against +0.2%. It is a separate walk over
+    every operation, and a variant with pairing switched off measures
+    -0.02%.
+
+**Changes L1 makes from the spike:**
+- The pairing is folded into P0's existing owner-type walk, rebuilding
+  only the functions that pair.
+- It runs in `publish_function`, so own's tests see what production
+  publishes.
+- verify checks that a released owner is a `CountedFields` record, through
+  its own `KnownValue`, since emit trusts it.
+
 ## Ceilings
 
-S0 replaces the line ceilings with ones from compiled code. Until then they
-are estimates, and growth-audit triggers.
+**Keith reset L1's ceilings from S0 on 2026-11-30** ("Continue, reset
+ceilings"). The old figures were estimates from uncompiled sketches. Both
+are kept here:
 
-| Measure | P0 | L1 |
-| --- | --- | --- |
-| Production (`blorp/src`) | at most +40 net | at most +260 net |
-| `self-compile-cost` fixed input | C identical; allocations and instructions each at most +0.1% (the walk moves) | allocations and instructions each at most +0.2% (the pairing's cost); C changes, as expected |
-| Stage-2 fixed input | — | allocations down at least 3%; instructions not up; peak heap at most +0.1% |
-| Stage-2 hello world | — | allocations down |
-| particle_sim_2, 10 frames | — | at most 1,000 allocations (98,450 today; the spike reached 493) |
-| Tests | reported | reported |
+| Measure | P0 | L1, estimated (old) | L1, from S0 (binding) |
+| --- | --- | --- | --- |
+| Production (`blorp/src`) | at most +40 net (corrected to +80) | at most +260 net | own, emit, evaluate and diagnostics at most +380 net; verify at most +180 net, a growth-audit trigger, since its checks were not spiked |
+| `self-compile-cost` fixed input | C identical; allocations and instructions each at most +0.1% | each at most +0.2% | allocations at most +0.2%; instructions at most +0.2%, with the folded walk |
+| Stage-2 fixed input | — | allocations down at least 3%; instructions not up; peak heap at most +0.1% | allocations down at least 2.5%; instructions down at least 0.8%; peak heap at most +0.1% |
+| Stage-2 hello world | — | allocations down | allocations down at least 8% |
+| particle_sim_2, 10 frames | — | at most 1,000 allocations | at most 200 allocations |
+| Tests | reported | reported | reported |
 
-The stage-2 floor is below the 6.5% bound, for the reasons under "Risks".
-The peak-heap tolerance allows for cells held at the peak, which are small
+The peak-heap tolerance allows for cells held at the peak, which are small,
 and number at most one per open pairing or stack frame.
 
 ## Questions for Keith
