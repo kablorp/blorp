@@ -1,8 +1,8 @@
 # `parallel` over a `ParallelList`: concurrency landing 3b
 
-Status: design note, revised after the ergonomics and data reviews. Keith
-chose the API on 2026-11-30. Implementation starts after concurrency landing
-4f lands, because 4f edits check's restriction arm, which step 1 also edits.
+Status: landing 3b is done. Keith chose the API on 2026-11-30; step 0 and
+steps 1 to 3 landed as the results sections below record. Open: the parallel
+compaction for `filter`, its own landing (see "Step 1 results").
 
 The name `parallel` is final: Keith chose it on 2026-11-30, over
 `in_parallel`. Its cost, stated in section 1, is that no program can use
@@ -531,3 +531,67 @@ the fixpoint proof found 819 of 819 fixtures identical, and the bootstrap
 tests passed 38. Their logs are in the main checkout's ignored
 `build/parallel-list/step2-evidence/replay/`, beside a first run on
 `ef89a0b4a`.
+
+## Step 3 results
+
+Step 3 is one commit: the prelude row `parallel: parallel, ParallelList`;
+`parallel_map` gone from `concurrency.brp` with no shim; the native's
+restriction message made true; every caller and the docs migrated. Brief and
+evidence are in the main checkout's ignored `build/parallel-list/`
+(`STEP3_BRIEF.md`, `step3-evidence/`).
+
+- **Resolution.** After `2c5c39450`, `items.map(f)` on a ParallelList and
+  `values.map(f)` on a List both resolve by receiver through the prelude
+  (`test_parallel_list_surface.brp`, `src` itself compiled with the row).
+- **The message.** "concurrency.parallel_map is private to the standard
+  library", help "call map on the ParallelList inside parallel(values,
+  pipeline)". Admission is unchanged: library and concurrency modules.
+- **Migration.** The nine `map_*` fixtures, `captured_record_updates` and
+  the oracle fixture call `parallel`; step 1's ten `filter_*` fixtures lost
+  their import; the check, verify and driver suites were rewritten. A
+  one-line pipeline wraps `map`; fixtures whose callback is a block lambda
+  use the annotated block form. `grep -rn parallel_map blorp docs` now finds
+  only the native's label, its restriction text, its tests and plan history.
+- **Refusals** (`test_parallel_list_surface.brp`, exact message, help and
+  span): `items[0]` (the index), `length` and `append` (the method name),
+  `for` (the iterable), a block pipeline with no annotation (the lambda),
+  and both lambda forms accepted beside List's own `map` and `filter`. The
+  reservation, `parallel = 3` and a parameter `parallel`, gets 0c's message
+  naming `parallel` (`test_binding_diagnostics.brp`).
+- **Identity.** With the base compiler and base library against the
+  candidate's: 798 of 819 fixtures compile to the same status, stderr and C.
+  The 21 others are the 20 migrated fixtures (the base has no prelude
+  `parallel`) and `test_entry/missing_library_import`, whose message names
+  the library path. The same fixtures through the base compiler with the
+  candidate's library: 819 of 819.
+- **Map-only gate** (light workload, `-O2`, `BLORP_THREADS=1`, five runs
+  each): `parallel_map` 76.0 M median, `parallel(... map)` 76.0 M, within
+  0.05% (limit +1%). Allocations are 20,002 with 0 leaked and peak heap
+  1,648 bytes at 1, 4 and unset threads, for both.
+- **Self-compile cost** (`self-compile-cost 94feeb4d1 f2b13c8b9 --rounds 3`).
+  The fixed-input row compiles the base's own source and library, so it
+  does not read the new prelude: C identical, allocations and peak heap +0,
+  instructions -0.09%. The own-source row reads it: allocations +0.0455%
+  (ceiling +0.1%), peak heap +0.0094% (+0.05%), instructions +0.031%
+  (+0.3%), and its C is 747 bytes smaller (34,030,347 to 34,029,600).
+- **Small programs** (strict leak check, test compilers, median of three
+  after a warm-up): hello world 429.48 M to 441.52 M instructions (+2.8%),
+  39,955 to 40,947 allocations (+2.5%); `orderable/int_float` 486.2 M to
+  498.1 M (+2.5%), 51,984 to 52,996 allocations (+1.9%). Each e2e compile
+  ceiling held.
+- **Lines.** Production -6 net (ceiling +10); tests +148 net: the new
+  refusals suite is +149 and the reservation cases +38, against rewrites
+  that shrank by 39. **The coordinator corrected the test ceiling from +140
+  to +150** under the standing delegation: the reservation cases, which the
+  brief added after section 10's sketch, are the overage, and the review
+  found no case to cut.
+- **Gate:** `make -C blorp compiler && make -C blorp test
+  INSTRUCTION_CHECK=on` exits 0, 4,146 passed and none failed. After review,
+  two test names in `test_concurrent_blocks.brp` were renamed to say
+  `ParallelList.map`, and that suite passed again (29 of 29).
+- **Left for landing 5.** Check's pooled-callback marking (`pools_callbacks`,
+  `PooledCallee` and the `ImpureParallelCallback` message, which still says
+  "parallel_map needs a pure function") now marks only the private
+  `parallel_map` in `parallel.brp`, whose callback is a pure parameter, so no
+  user program reaches it. Landing 5 repurposes it for `concurrently` or
+  deletes it, as section 6 planned.

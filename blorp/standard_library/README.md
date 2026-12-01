@@ -19,8 +19,8 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
-| `concurrency` | `parallel_map` on the thread pool, and the private kernel under it: the locked cell `Guarded[T]` and `update` | pure API |
-| `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool | pure |
+| `concurrency` | the private `join` and `run` that `concurrent:` blocks become, and the kernel under the thread pool: the locked cell `Guarded[T]` and `update` | no public API |
+| `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |
@@ -60,8 +60,9 @@ The library root contains three designated foundation modules:
   `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable` and
   `Negatable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
-- `prelude.brp` imports the base types, the operation modules' methods and
-  `console/output`'s `print` and `print_error`. It
+- `prelude.brp` imports the base types, the operation modules' methods,
+  `parallel` with `ParallelList`, and `console/output`'s `print` and
+  `print_error`. It
   is the implicit import of user modules: application roots and ordinary user
   helper modules receive its selections, and it cannot be imported explicitly.
 - `_methods.brp` imports the methods of Option, Result and Bool. It is the
@@ -236,12 +237,15 @@ These ordinary source helpers are loops. `map` and `filter` append to a local
 accumulator that each append consumes, so they visit every element once, grow
 the result in place and use constant C stack.
 
-`concurrency.brp` declares `parallel_map(values: List[A], transform: pure (A)
--> B) -> List[B]`, the native `concurrency.parallel_map`. It applies
-`transform` to each element, possibly at once on the thread pool, and returns
-the results in the order of `values`, allocating the result once, sized to
-the input. The module's private `join` and `run` are what check rewrites a
-`concurrent:` block into.
+`parallel.brp` declares `parallel(values: List[A], pipeline: pure
+(ParallelList[A]) -> ParallelList[B]) -> List[B]` and the `ParallelList`
+operations `map` and `filter`, which the prelude selects. Each is a thin
+wrapper over a private native, `concurrency.parallel_map` or
+`concurrency.parallel_filter`, that applies its callback to each element,
+possibly at once on the thread pool, in the order of the input. `map`
+allocates its result once, sized to the input. `concurrency.brp` holds only
+the private `join` and `run` that check rewrites a `concurrent:` block into,
+and the kernel.
 
 List literals are supported. `set_index(values, index, value)` returns
 `Option[List[T]]`: `Some(updated)` for a valid index, or `None` for a negative

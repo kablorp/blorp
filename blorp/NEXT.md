@@ -35,6 +35,9 @@ done.
     - landing 3: `parallel_map`, a native specialized per callback that
       splits its List adaptively on the pool (3.48× on 4 threads for
       CPU-bound elements, and one allocation for the result);
+    - landing 3b: `values.parallel(pure func(items): items.map(f))` over an
+      opaque `ParallelList`, in the prelude, with a native `filter` and
+      `.parallel_map` removed (`PARALLEL_LIST_PLAN.md`);
     - landing 4a: the process and print natives are safe on several
       threads, with a fork lock, a counted SIGINT and SIGQUIT swap and
       whole lines;
@@ -69,12 +72,12 @@ done.
     - landing 4g: `kernel.take`, `kernel.put` and `update`, each a call that
       names its cell, with guard's and put's values moved in; nothing calls
       the kernel yet.
-  - **Next:** landing 3b, then landing 5, which generates every job from the
+  - **Next:** landing 5, which generates every job from the
     table and must keep every kernel step from parking ("Landing 4g
     results").
-    - Landing 3b: `values.parallel(pure func(items): items.map(f))`
-      over an opaque `ParallelList` replaces `.parallel_map` (Keith,
-      2026-11-30). `PARALLEL_LIST_PLAN.md` designs it, in four steps.
+    - The parallel compaction for `filter`, its own landing: the serial pass
+      is over 5% of two workloads' 4-thread time
+      (`PARALLEL_LIST_PLAN.md`, "Step 1 results").
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record, which
       excludes kernel cells, is done

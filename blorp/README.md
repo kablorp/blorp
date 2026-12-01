@@ -1075,8 +1075,8 @@ task:
 
 A loop inside a task keeps its own `break` and `continue`. Check turns a block
 into calls of the library's private `join`, or `run` for one task, in
-`concurrency.brp`, which the compiler loads for a program that uses a block
-or imports the module. `join` is the native `concurrency.join`, which only
+`concurrency.brp`, which the compiler loads for a program that uses a block.
+`join` is the native `concurrency.join`, which only
 that module may declare ("concurrency.join is private to the concurrency
 library").
 
@@ -1099,47 +1099,18 @@ receives the value, so a List the cell alone holds grows in place; a
 capturing closure step is only lent it, so it copies. Nothing in the
 library uses the kernel yet: the concurrency runtime will.
 
-`parallel_map`, imported from `concurrency`, applies a pure function to each
-element of a List, possibly at once on the same pool, and returns the results
-in the order of the input:
-
-```blorp
-import:
-    concurrency: parallel_map
-    console/output: print
-
-
-pure func square(value: Int) -> Int:
-    value * value
-
-
-func main() -> Int:
-    squares = [3, 1, 4, 1, 5].parallel_map(square)
-    print("${squares.length()}")
-    0
-```
-
-This prints `5`. The callback may be anything `map` takes: a named function,
-a method, a lambda or a stored closure. The pool runs it, so it must be pure
-whatever calls the map: `paths.parallel_map(read_text)` is rejected with
-"parallel_map needs a pure function: read_text is impure" and the help "use a
-for loop for impure work". The map splits its List into pieces as threads
-fall idle, down to one element, so a nested `parallel_map`, or one in a
-block's task, spreads over the pool too; with one thread the List is one
-piece. It allocates its result once, sized to the input, and nothing for an
-empty input, so its allocation counts are the same at every thread count.
-Only a library module may declare the native `concurrency.parallel_map`
-("concurrency.parallel_map is private to the concurrency library").
-
-`parallel`, imported with its `ParallelList` from the `parallel` module, runs
-a pure pipeline over a List on the same pool and returns the pipeline's List,
-in the order of the input. The pipeline receives the List as a
-`ParallelList`, whose `map` and `filter` each run on the pool:
+`parallel` runs a pure pipeline over a List on the same pool and returns the
+pipeline's List, in the order of the input. The prelude provides `parallel` and
+its `ParallelList`, so a program imports nothing. The pipeline receives the
+List as a `ParallelList`, whose `map` and `filter` each run on the pool, and
+which a List's own `map` and `filter` do not hide: each resolves by its
+receiver. Because the prelude provides it, `parallel` cannot be the name of a
+program's function, binding or parameter ("`parallel` is provided by the
+prelude, so a binding cannot use it").
 
 ```blorp
 import:
     console/output: print
-    parallel: parallel, ParallelList
 
 
 pure func square(value: Int) -> Int:
@@ -1168,19 +1139,36 @@ evens = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]
 )
 ```
 
-Only `parallel` makes or opens a `ParallelList`: a program that builds one
-or matches on one is told "ParallelList.Underlying is private to module
-parallel". Every callback must be pure: `items.filter(shout)` is rejected
-with "filter needs a pure function: shout is impure" and the help "use a for
-loop for impure work". `filter` tests its elements on the pool, then keeps
-the ones it returned True for, in order, in one pass on the calling thread.
-It allocates nothing for an empty input, a byte per element while it runs,
-and its result once, unless it keeps every element: its result is then the
-input itself. Its allocation counts are the same at every thread count, as a
-map's are. Only a library module may declare the native
-`concurrency.parallel_filter` ("concurrency.parallel_filter is private to the
-standard library"). The prelude does not import `parallel` yet, so a program
-imports it as above.
+A `ParallelList` offers `map` and `filter` and nothing else, and only
+`parallel` makes or opens one, so a program that builds one or matches on one
+is told "ParallelList.Underlying is private to module parallel". Each other
+use gets the general diagnostic for its construct:
+
+| In a pipeline | Rejection |
+| --- | --- |
+| `items[0]` | `indexed field access requires a tuple` |
+| `items.length()` | `no method length for ParallelList[Int] is in scope` |
+| `items.append(2)` | `no method append for ParallelList[Int] is in scope` |
+| `for item in items` | `for iterable must be a List or an Int range` |
+
+Call a List's methods on the result of `parallel`. Every callback must be
+pure whatever calls it: `items.map(read_text)` is rejected with "map needs a
+pure function: read_text is impure" and the help "use a for loop for impure
+work", and `items.filter(shout)` likewise names `filter`. A callback may be
+anything `map` takes: a named function, a method, a lambda or a stored
+closure.
+
+`map` and `filter` split their List into pieces as threads fall idle, down to
+one element, so a `parallel` inside a callback, or in a block's task, spreads
+over the pool too; with one thread the List is one piece. `map` allocates its
+result once, sized to the input, and nothing for an empty input. `filter`
+tests its elements on the pool, then keeps the ones it returned True for, in
+order, in one pass on the calling thread. It allocates nothing for an empty
+input, a byte per element while it runs, and its result once, unless it keeps
+every element: its result is then the input itself. Their allocation counts
+are the same at every thread count. Only a library module may declare the
+natives `concurrency.parallel_map` and `concurrency.parallel_filter`
+("concurrency.parallel_map is private to the standard library").
 
 The pool starts at a program's first block of two or more tasks, or its first
 non-empty parallel map or filter, and `BLORP_THREADS` sets how many threads it

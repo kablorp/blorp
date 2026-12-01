@@ -111,22 +111,20 @@ Six rules:
 
 ## Usage
 
-**Data parallelism is being redesigned** (Keith, 2026-11-30). `parallel_map`
-and `concurrent_map` give way to `parallel` and its impure counterpart,
-`concurrently`, which take a pipeline over an opaque list: see landing 3b
-and landing 5 under "Landings". Fan-out goes through `concurrently` too,
-and a plain `for` stays sequential (decision 10). The examples below keep
-`parallel_map` until landing 3b replaces it.
+**Data parallelism takes a pipeline over an opaque list** (Keith,
+2026-11-30). `parallel` is the pure form, landed in 3b, and `concurrently`
+its impure counterpart, landing 5: see "Landings". Fan-out goes through
+`concurrently` too, and a plain `for` stays sequential (decision 10).
 
 ### Pure tasks, which come first
 
 A pure task runs on every core and gives exactly what the serial code gives.
 A `concurrent:` block whose tasks are all pure may be used in a pure
-function, and so may `parallel_map`.
+function, and so may `parallel`.
 
 ```blorp
 pure func scores(lines: List[String]) -> List[Int]:
-    lines.parallel_map(score)                    -- List[Int]; score must be pure; the order is kept
+    lines.parallel(pure func(items): items.map(score))   -- List[Int]; score must be pure; the order is kept
 
 
 pure func summary(samples: List[Float]) -> Summary:
@@ -137,9 +135,9 @@ pure func summary(samples: List[Float]) -> Summary:
 
 
 -- Nesting is allowed: a thread waiting on a join runs other work meanwhile,
--- so an inner parallel_map cannot starve the outer one.
+-- so an inner parallel cannot starve the outer one.
 pure func score_files(files: List[List[String]]) -> List[List[Int]]:
-    files.parallel_map(scores)
+    files.parallel(pure func(items): items.map(scores))
 ```
 
 A block may mix the two kinds of task, each running where it fits:
@@ -148,7 +146,7 @@ A block may mix the two kinds of task, each running where it fits:
 func check_and_score(target: Path, lines: List[String]) -> Report:
     concurrent:
         tests: Result[Captured, CaptureError] = capture(test_command(target))   -- impure: a fiber
-        scores: List[Int] = lines.parallel_map(score)                           -- pure: the pool
+        scores: List[Int] = lines.parallel(pure func(items): items.map(score))  -- pure: the pool
     report(tests, scores)
 ```
 
