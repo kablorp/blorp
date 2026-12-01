@@ -434,10 +434,30 @@ None of these is planned yet. Each wants its own short design or brief.
     path, so they cannot be `fixed`.
 - **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
   "Not in this plan"): union cells next, on the same cell identity (its Q1),
-  planned in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) (approved; S1 next), whose
-  U2 also owns a borrowed update base when its function rebuilds it.
-  `scripts/attribution/patch_emit_markers.py` still matches the two-payload
-  `ConstructRecordDefinition` and has no `ReleaseForReuse` case.
+  planned in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) (approved; S1
+  next), whose U2 also owns a borrowed update base when its function
+  rebuilds it. `scripts/attribution/patch_emit_markers.py` still matches the
+  two-payload `ConstructRecordDefinition` and has no `ReleaseForReuse` case.
+- **SIMD, measured 2026-12-01; no plan yet.** Clang vectorizes from `-O2`,
+  which every build uses.
+  - **`for x in xs` is not vectorized.** It ends when a checked `get` returns
+    `None`, so clang can't count it. Counting to the length and then reading
+    through `get` vectorizes an Int sum (2 lanes, interleaved 4) with today's
+    operations: a lowering change only.
+  - **It gained nothing measurable** on this Mac: 1 million Ints, 192–231 µs
+    against 226–382 µs; 10,000 in cache, 1.5–2.0 µs either way. 64-bit Int
+    loops are bandwidth- or load-bound, and the scalar loop already runs at
+    about half a cycle per element.
+  - **The wins need larger changes:**
+    - element-wise writes, where each `set` checks for sharing atomically, so
+      the check must leave the loop;
+    - Float32 ([`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md)), for twice
+      the lanes;
+    - a Float `sum` and `dot` with a defined lane order, the opt-in for
+      vectorized Float reductions. That is an API decision for Keith: a
+      hand-written loop keeps left-to-right order.
+  - Probes and timings are in the main checkout's ignored
+    `build/simd-2026-12-01/`.
 - **Peak heap is in the pinned seed** (`blorp-seed-d62b0aacb2f1`, rotated
   2026-11-13 with the process plan's L4). A diagnostic build's strict run
   ends with `blorp: peak heap: N bytes`, and `scripts/self-compile-cost` now
