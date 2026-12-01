@@ -62,10 +62,10 @@ done.
       cancelled file read that ends at the cut, dropping an incomplete
       UTF-8 character instead of reporting `InvalidUtf8` (Keith,
       2026-11-29); nothing emits the table or the bodies yet;
-    - landing 4f: the kernel module, `concurrency_kernel.brp`, which only the
-      concurrency module may import, and its locked cell `Guarded[T]`, a
-      counted record instance whose layout holds the kernel lock, made by
-      `kernel.guard`;
+    - landing 4f: the kernel, a private section of `concurrency.brp` (first a
+      module of its own, folded in after 4g), and its locked cell
+      `Guarded[T]`, a counted record instance whose layout holds the kernel
+      lock, made by `kernel.guard`;
     - landing 4g: `kernel.take`, `kernel.put` and `update`, each a call that
       names its cell, with guard's and put's values moved in; nothing calls
       the kernel yet.
@@ -440,7 +440,7 @@ None of these is planned yet. Each wants its own short design or brief.
   - **Result:** all 701 ceilings moved: by +10.9% at the median, between
     -16.2% and +16.8%, and the sum rose 9.6%. Eight fell, because they were
     set well above their readings (`random_draws`, `clock_frames`,
-    `concurrency_kernel_shared_tasks` and five others). Before the reset the
+    `kernel_shared_tasks` and five others). Before the reset the
     headroom over the largest reading was -1.6% at the least (two ceilings
     exceeded) and +3.7% at the median. Allocation ceilings are unchanged.
   - **On main:** the reset replaces the four ceilings `97cdc616b` raised for

@@ -46,9 +46,8 @@ One module, `standard_library/parallel.brp`, holding `ParallelList`,
   `ParallelList`. No `parallel/` folder exists, and none may: the loader
   refuses `a.brp` beside `a/`. A module and a function that share a spelling
   compile.
-- **Why not `concurrency.brp`.** 4f's kernel is `concurrency_kernel.brp` at the
-  root, so there is no folder to collide with. The reason is the surface:
-  the pure region lives here, and landing 5's impure `concurrently` and
+- **Why not `concurrency.brp`.** The reason is the surface: the pure region
+  lives here, and landing 5's impure `concurrently` and
   `ConcurrentList` live with the fibers, so each import says which kind of
   work it runs. `concurrency.brp` stays loaded only for blocks.
 - **Prelude.** One row, `parallel: parallel, ParallelList`; a selected type

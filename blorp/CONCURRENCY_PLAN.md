@@ -781,7 +781,7 @@ see it, with an exact message, help and span:
 | A channel's element type is a `Message` | `Channel[T] requires T: Message` / `add Message to T's bounds` |
 | `channel(...)` with no annotation | `cannot infer the element type of channel` / `give the binding a type: lines: Channel[String] = channel(64)` |
 | A first work branch that is a generic constructor, with no annotation | `cannot infer A for this first: block` / `annotate the result, as in reply: First[Reply] = first:` |
-| Kernel builtins are declared only by the kernel module | `kernel.park is private to the concurrency library` / `use the concurrency library's functions` |
+| Kernel builtins are declared only by the concurrency module | `kernel.park is private to the concurrency library` / `use the concurrency library's functions` |
 
 `concurrent:` is a `Void` statement with no final expression. Its direct
 bindings join the enclosing scope, which is new: an `if` block's do not.
@@ -997,8 +997,8 @@ by design. So the kernel gets one private builtin type, a locked cell, and
 two natives around it:
 
 ```blorp
--- Kernel-private, since only the concurrency module may import the kernel.
--- A builtin type cannot be private, so the import rule guards it.
+-- Only the concurrency module may declare it. A builtin type cannot be
+-- private, so the placement rule guards it.
 -- A value several carriers share, behind a lock.
 type Guarded[T] = builtin
 
@@ -1114,7 +1114,7 @@ the reference it is checked against under `simulate`.
    This is how Dict literals become calls today. Later phases see ordinary
    calls and loops, so specialize, lower, own and verify need no new forms.
 3. **Builtins:**
-   - the designated kernel module kind;
+   - the concurrency module as the one declarer of kernel builtins and `Guarded[T]`;
    - `Guarded[T]`, a builtin type outside `_base`;
    - natives whose parameters are callables, for `join`, which `RuntimeType`
      has no form for today;
@@ -4783,6 +4783,11 @@ fragment, and the owning suites (fs, fs_lines, blocking, console, fiber and
 
 ### Landing 4f results
 
+**Folded afterwards:** Keith, 2026-11-30: a module only one module may
+import should live in it. The kernel moved into `concurrency.brp`, and the
+`KernelModule` kind, `KERNEL_MODULE` and the import rule went (the "kernel
+fold" commit); the text below is history.
+
 **What landed:** the concurrency kernel module and its locked cell, with no
 seed rotation: `src` imports neither module, and the embed generator only
 copies text. Nothing calls the kernel yet. The design is
@@ -5310,10 +5315,10 @@ compiled code.
      file reads' bodies.
 
      See "Landing 4h results".
-   - **4f. The kernel module and its cell:**
-     - a `KernelModule` role, designated by its path,
-       `concurrency_kernel.brp`, which only the concurrency module may
-       import;
+   - **4f. The kernel and its cell:**
+     - the concurrency module as the one declarer of kernel builtins and
+       `Guarded[T]` (4f first made the kernel a module of its own; see
+       "Landing 4f results");
      - the `Guarded[T]` type, and its constructor, `kernel.guard`.
 
      See "Landing 4f results".

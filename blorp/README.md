@@ -1074,17 +1074,16 @@ or imports the module. `join` is the native `concurrency.join`, which only
 that module may declare ("concurrency.join is private to the concurrency
 library").
 
-The concurrency kernel, `concurrency_kernel.brp`, is the concurrency module's
-own: the state that several threads share lives there, behind locks, in its
-one builtin type, the locked cell `Guarded[T]`. Only the concurrency module may
-import it, so a program never names a cell or a kernel builtin:
+The concurrency kernel is a private section of `concurrency.brp`: the state
+that several threads share lives there, behind locks, in its one builtin type,
+the locked cell `Guarded[T]`. Its functions are `private`, and only
+`concurrency.brp` may declare the kernel's builtins or `Guarded`, so a program
+never names a cell or a kernel builtin:
 
 | A module that | Rejection |
 | --- | --- |
-| imports the kernel, from a user module | `concurrency_kernel is private to the concurrency library`, help `use a concurrent: block, or import from concurrency instead` |
-| imports the kernel, from another library module | the same, help `import from concurrency instead; only concurrency.brp may import the kernel` |
-| declares a `kernel.*` builtin outside the kernel | `kernel builtins are private to the concurrency kernel` |
-| declares `type Guarded[T] = builtin` outside the kernel | `type Guarded[T] = builtin belongs in the concurrency kernel` |
+| declares a `kernel.*` builtin, other than `concurrency.brp` | `kernel builtins are private to the concurrency library`, help `remove this builtin body; only concurrency.brp declares kernel builtins` |
+| declares `type Guarded[T] = builtin`, other than `concurrency.brp` | `type Guarded[T] = builtin belongs in the concurrency library`, help `remove this declaration; only concurrency.brp declares Guarded` |
 
 A copy of a cell shares it, and dropping its last reference drops the value
 it holds, on whichever thread drops it. The kernel changes a cell's value
