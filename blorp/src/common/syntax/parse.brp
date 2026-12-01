@@ -65,7 +65,8 @@ import:
             SubtractOperator,
             MultiplyOperator,
             DivideOperator,
-            RemainderOperator
+            RemainderOperator,
+            PowerOperator
         ),
         ElseBranch(ElseIf, ElseBlock),
         ParsedIf,
@@ -206,6 +207,7 @@ import:
             Plus,
             Minus,
             Percent,
+            Caret,
             DotDot,
             Ellipsis
         ),
@@ -610,6 +612,12 @@ private pure func at_loop_control(state: ParserState) -> Option[LoopControl]:
         Some(BreakKeyword): Some(BreakControl)
         Some(ContinueKeyword): Some(ContinueControl)
         _: None
+
+
+private pure func at_caret(state: ParserState) -> Bool:
+    match state.current_symbol():
+        Some(Caret): True
+        _: False
 
 
 private pure func at_dot_dot(state: ParserState) -> Bool:
@@ -2113,8 +2121,8 @@ private pure func close_chain_level(
         state.consume_chain(applications, end, remaining)
 
 
--- Precedence, lowest first: comparison, `..`, `+ -`, `* / %`, prefix `-`, then
--- postfix operations. The binary arithmetic levels associate left.
+-- Precedence, lowest first: comparison, `..`, `+ -`, `* / %`, prefix `-`, `^`,
+-- then postfix operations. The binary levels associate left, but `^` right.
 private pure func consume_value(start: ParserState) -> Result[ParsedValue, Diagnostic]:
     start.consume_comparison()
 
@@ -2304,38 +2312,66 @@ private pure func consume_arithmetic_rest(
                 break
             Some(operator):
                 match parse_operand(current.next.shifted(1)):
-                    Err(error):
-                        failure = Some(error)
-                    Ok(right):
-                        span = { current.body.span | end = right.body.span.end }
-
-                        base: ExpressionBase = ArithmeticExpression(
-                            operator,
-                            current.next.parser_span(),
-                            current.body,
-                            right.body
-                        )
-
-                        current = {
-                            body = {
-                                base = base,
-                                base_span = span,
-                                applications = [],
-                                parentheses = [],
-                                span = span
-                            },
-                            next = right.next,
-                            ending = right.ending,
-                            owed = current.owed + right.owed
-                        }
+                    Err(error): failure = Some(error)
+                    Ok(right): current = current.joined_arithmetic(operator, right)
 
     match failure:
         Some(error): Err(error)
         None: Ok(current)
 
 
--- Prefix `-` binds below postfix operations, so `-x.abs()` negates the call.
--- Blorp has no prefix `+`.
+-- One `left operator right` node, with `left.next` at the operator.
+private pure func joined_arithmetic(
+    left: ParsedValue,
+    operator: ArithmeticOperator,
+    right: ParsedValue
+) -> ParsedValue:
+    span = { left.body.span | end = right.body.span.end }
+
+    {
+        body = {
+            base = ArithmeticExpression(operator, left.next.parser_span(), left.body, right.body),
+            base_span = span,
+            applications = [],
+            parentheses = [],
+            span = span
+        },
+        next = right.next,
+        ending = right.ending,
+        owed = left.owed + right.owed
+    }
+
+
+-- `^` binds tighter than prefix `-` and groups to the right: its exponent is a
+-- whole prefix expression, so `2 ^ 3 ^ 2` is `2 ^ (3 ^ 2)` and `2 ^ -1` needs
+-- no parentheses. Recursion, not a loop: a chain of powers is short.
+private pure func consume_power(start: ParserState) -> Result[ParsedValue, Diagnostic]:
+    base ?= start.consume_operand()
+    base.consume_power_rest()
+
+
+-- Split from `consume_power` because a statement line that begins with `(`
+-- skips `consume_prefix` and must still see a `^`.
+private pure func consume_power_rest(base: ParsedValue) -> Result[ParsedValue, Diagnostic]:
+    -- `and` evaluates both sides, so the caret is tested first and `inline()`
+    -- runs only when a `^` follows, not for every operand.
+    if base.next.at_caret():
+        if base.inline():
+            match (
+                base.next
+                    .shifted(1)
+                    .consume_prefix()
+            ):
+                Ok(exponent): Ok(base.joined_arithmetic(PowerOperator, exponent))
+                Err(error): Err(error)
+        else:
+            Ok(base)
+    else:
+        Ok(base)
+
+
+-- Prefix `-` binds below `^` and postfix operations, so `-x.abs()` negates the
+-- call. Blorp has no prefix `+`.
 private pure func consume_prefix(start: ParserState) -> Result[ParsedValue, Diagnostic]:
     match start.current_symbol():
         Some(Minus):
@@ -2349,7 +2385,7 @@ private pure func consume_prefix(start: ParserState) -> Result[ParsedValue, Diag
                 )
             )
         _:
-            start.consume_operand()
+            start.consume_power()
 
 
 -- `start` is at `-`. Applied directly to a numeric literal token, whatever the
@@ -2400,7 +2436,23 @@ private pure func fold_negative_literal(
         .shifted(2)
         .consume_postfixes([], literal.end)
 
-    if postfixes.applications.is_empty():
+    if (
+        postfixes.applications
+            .is_empty()
+            .and(postfixes.next.at_caret())
+    ):
+        -- The exponent is parsed only to spell it; if it fails, the minus is
+        -- still the earliest error.
+        exponent = match (
+            postfixes.next
+                .shifted(1)
+                .consume_prefix()
+        ):
+            Ok(parsed): start.operand_spelling(parsed.body)
+            Err(_): None
+
+        Err(start.sign_before_power(Some(digits), exponent))
+    else if postfixes.applications.is_empty():
         span = { minus | end = literal.end }
 
         Ok({
@@ -2436,26 +2488,103 @@ private pure func first_postfix_spelling(
     names: NameTable
 ) -> Option[String]:
     match applications:
-        [ReceiverInvocation(application), ..._]:
+        [first, ..._]: first.postfix_spelling(names)
+        []: None
+
+
+private pure func postfix_spelling(
+    application: PostfixOperation,
+    names: NameTable
+) -> Option[String]:
+    match application:
+        ReceiverInvocation(invocation):
             names
-                .name_spelling(application.callee.id)
+                .name_spelling(invocation.callee.id)
                 .map(pure func(name):
-                    if application.arguments.is_empty():
+                    if invocation.arguments.is_empty():
                         ".${name}()"
                     else:
                         ".${name}(...)"
                 )
-        [FieldAccess(field), ..._]:
+        FieldAccess(field):
             names
                 .name_spelling(field.id)
                 .map(pure func(name): ".${name}")
-        [TupleIndex(_, _), ..._]:
+        TupleIndex(_, _):
             Some("[...]")
         -- A probe's `-2.`, whose member is not yet written.
-        [CompletionMemberHole(_), ..._]:
+        CompletionMemberHole(_):
             Some(".")
-        []:
+
+
+-- A name or literal as written, followed by its postfix operations with their
+-- arguments elided, for a message that repeats the operand. Anything else,
+-- including a parenthesized operand, has no short spelling. Only error paths
+-- come here, so a literal's text is found by scanning the tokens.
+private pure func operand_spelling(state: ParserState, value: ValueExpression) -> Option[String]:
+    names = state.input.lexed.names
+
+    head: Option[String] = match value.base:
+        NameExpression(name): names.name_spelling(name.id)
+        IntegerExpression(_) | FloatExpression(_): state.literal_spelling(value.base_span)
+        _: None
+
+    var spelled = head
+
+    for application in value.applications:
+        match (spelled, application.postfix_spelling(names)):
+            (Some(text), Some(suffix)): spelled = Some(text + suffix)
+            _: spelled = None
+
+    if value.parentheses.is_empty():
+        spelled
+    else:
+        None
+
+
+-- The literal token that ends where `span` does, and a minus when `span` also
+-- covers the sign that was folded into it.
+private pure func literal_spelling(state: ParserState, span: Span) -> Option[String]:
+    match state.input.lexed.tokens.find(pure func(token): token.span.end == span.end):
+        Some(token):
+            match token.kind:
+                IntegerLiteral(digits) | FloatLiteral(digits):
+                    if token.span.start == span.start:
+                        Some(digits)
+                    else:
+                        Some("-" + digits)
+                _:
+                    None
+        None:
             None
+
+
+-- A sign directly before `a ^ b`, spelled with the operands when both could be
+-- written out, and `a` and `b` otherwise.
+private pure func sign_before_power(
+    state: ParserState,
+    left: Option[String],
+    right: Option[String]
+) -> Diagnostic:
+    (first, second) = match (left, right):
+        (Some(left_text), Some(right_text)): (left_text, right_text)
+        _: ("a", "b")
+
+    diagnostic(
+        state.parser_span(),
+        "write -(${first} ^ ${second}) or (-${first}) ^ ${second} to say which is meant",
+        "'^' binds tighter than prefix '-', so a sign before a power is ambiguous"
+    )
+
+
+-- The operands of a power written without parentheses, which `-` would take
+-- as its operand.
+private pure func bare_power_operands(
+    value: ValueExpression
+) -> Option[(ValueExpression, ValueExpression)]:
+    match (value.base, value.parentheses.is_empty()):
+        (ArithmeticExpression(PowerOperator, _, left, right), True): Some((left, right))
+        _: None
 
 
 private pure func consume_arithmetic_negation(
@@ -2466,6 +2595,17 @@ private pure func consume_arithmetic_negation(
     operand ?= start
         .shifted(1)
         .consume_prefix()
+
+    _: Void ?= match operand.body.bare_power_operands():
+        Some(operands):
+            Err(
+                start.sign_before_power(
+                    start.operand_spelling(operands[0]),
+                    start.operand_spelling(operands[1])
+                )
+            )
+        None:
+            Ok(void)
 
     span = { minus | end = operand.body.span.end }
 
@@ -4378,7 +4518,8 @@ private pure func consume_parenthesized_line_value(
     enclosed: ParsedEnclosed
 ) -> Result[LineForm, Diagnostic]:
     operand ?= enclosed.finish_enclosed_value()
-    multiplicative ?= operand.consume_multiplicative_rest()
+    power ?= operand.consume_power_rest()
+    multiplicative ?= power.consume_multiplicative_rest()
     additive ?= multiplicative.consume_additive_rest()
     range ?= additive.consume_range_rest()
     value ?= range.consume_comparison_rest()

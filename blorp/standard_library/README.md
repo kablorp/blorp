@@ -57,8 +57,8 @@ The library root contains three designated foundation modules:
 
 - `_base.brp` owns Int, UInt8, Float, String, Void, List, Bool, Option, Result, the
   `Equatable`, `Orderable`, `Hashable` and `Stringable` traits and the arithmetic traits
-  `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable` and
-  `Negatable`, plus the checked-arithmetic error `MathError`. It is the only
+  `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable`,
+  `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
 - `prelude.brp` imports the base types, the operation modules' methods,
   `parallel` with `ParallelList`, and `console/output`'s `print` and
@@ -87,15 +87,16 @@ so aliases and contextual callable references dispatch by the actual receiver.
 and `greater_than_or_equal` from it; the defaults assume a total order. A library
 module may implement a trait declared in `_base`, or the canonical Equatable, for
 a type declared in `_base`: `int.brp`
-and `float.brp` implement Equatable, Orderable and the six arithmetic traits,
+and `float.brp` implement Equatable, Orderable and the seven arithmetic traits,
 `string.brp` implements Equatable and Addable, and `list.brp` implements Equatable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
 interpolation hole that is not already a String calls. Int, Float, String
 (as the identity) and Bool (`True` and `False`) implement it.
 Each arithmetic trait has one member: `add`, `subtract`, `multiply`, `divide` and
-`remainder` take `(left: Self, right: Self)`, `negate` takes `(value: Self)`, and
-each returns `Self`. The prelude's selection makes them the canonical traits of
-`+`, `-`, `*`, `/`, `%` and prefix `-`, so user code writes `a + b` or
+`remainder` take `(left: Self, right: Self)`, `power` takes `(base: Self,
+exponent: Self)`, `negate` takes `(value: Self)`, and each returns `Self`. The
+prelude's selection makes them the canonical traits of `+`, `-`, `*`, `/`, `%`,
+`^` and prefix `-`, so user code writes `a + b` or
 `a.add(b)` alike. Library implementation code uses operators for ordinary
 arithmetic and ordering; trait definitions and direct member delegation call
 members through UFCS, as in `left.equals(right)`.
@@ -137,7 +138,8 @@ detects a wrapped product by dividing it back; `divide_checked`,
 prelude selects neither MathError nor its cases, so `Overflow` and
 `DivisionByZero` stay free for user declarations; naming the type or a case
 requires `_base: MathError(DivisionByZero, Overflow)`.
-The Float adapter implements the same six traits for Float64, with `negate` as
+The Float adapter implements the same six traits for Float64, plus `Exponentiable`
+as C's `pow`, with `negate` as
 `multiply(value, -1.0)` so that the sign of zero flips, `Stringable` with a
 builtin `to_string`, plus concrete `copysign`, `equals`, `is_nan`, `is_finite`
 and `abs`. `copysign` counts a NaN sign as positive, so a NaN's sign bit, which
@@ -167,7 +169,7 @@ Pass `blorp/standard_library` explicitly as the argument to `blorp compile --lib
 imports still resolve beside their importer. There is no host-library fallback.
 
 `float.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
-`exp`, `log`, `pow` and `PI`, and the saturating conversions to Int `floor`,
+`log` and the constants `PI` and `E`, and the saturating conversions to Int `floor`,
 `ceiling`, `round` and `truncate`; `int.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../README.md#numbers-and-operators).
 
@@ -356,8 +358,8 @@ everywhere:
   `to_uint8`, written in Blorp, with `parse_int`'s strictness.
 - `Equatable`, `Orderable`, `Hashable` (the value as an `Int`), `Stringable`
   (decimal digits), `Addable`, `Subtractable`, `Multipliable`, `Divisible` and
-  `Modulable`. Arithmetic wraps modulo 256 and division or remainder by zero
-  gives 0. There is no `Negatable`: write `0 - value` for the wrapping result.
+  `Modulable` and `Exponentiable`. Arithmetic wraps modulo 256 and division or
+  remainder by zero gives 0. There is no `Negatable`: write `0 - value` for the wrapping result.
   `Stringable` is here because interpolating a byte needs it, as Int's does.
 
 There are no bit operations or shifts yet; a big-endian 16-bit value is

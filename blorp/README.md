@@ -327,27 +327,36 @@ Operators, from lowest to highest precedence:
 | Additive | `+` `-` | Left-associative. |
 | Multiplicative | `*` `/` `%` | Left-associative. |
 | Prefix | `-` | Below postfix: `-x.abs()` is `-(x.abs())`. |
+| Power | `^` | Right-associative: `2 ^ 3 ^ 2` is `2 ^ 9`. Binds tighter than prefix `-`, so `-x ^ 2` is rejected. |
 | Postfix | `.f()`, `.field`, `[index]` | |
 
 Every operator calls a trait member (see [operators](#operators)). Spacing
 never matters: `a-1` and `a - 1` are one subtraction. `-2.abs()` is rejected
-with help to write `(-2).abs()` or `-(2.abs())`. `+=` and the other compound
+with help to write `(-2).abs()` or `-(2.abs())`, and `-x ^ 2` with help to
+write `-(x ^ 2)` or `(-x) ^ 2`, because `-2` folds into a literal and `-x`
+does not, so the same shape would otherwise read two ways. `a - b ^ 2` is
+fine: that minus is binary, and `2 ^ -1` is fine too. `^` is a power, not
+exclusive or, which is `bit_xor`. `+=`, `^=` and the other compound
 assignments, `**` and `//` are rejected with a teaching message, as are `=<`,
 `<>` and `=>` outside a Dict.
 
 Arithmetic never fails at run time. Int `+`, `-`, `*` and negation wrap at the
 64-bit limits; `/` truncates toward zero and `%` takes the dividend's sign;
 division or remainder by zero gives 0. `INT_MIN / -1` is `INT_MIN` and
-`INT_MIN % -1` is 0. When a wrapped result would be wrong, call `int`'s
-`add_checked`, `subtract_checked`, `multiply_checked`, `divide_checked`,
-`remainder_checked` or `negate_checked`, which return `Result[Int, MathError]`
-(see the [checked fixture](test/test_compile/fixtures/arithmetic/checked.brp)). Naming
+`INT_MIN % -1` is 0. Int `^` wraps at 64 bits like `*`, and `0 ^ 0` is 1. A
+negative exponent truncates toward zero like `/`, so `3 ^ -1` is 0 and only
+bases 1 and -1 give a nonzero result. There is no `power_checked`. When a
+wrapped result would be wrong, call `int`'s `add_checked`, `subtract_checked`,
+`multiply_checked`, `divide_checked`, `remainder_checked` or `negate_checked`,
+which return `Result[Int, MathError]` (see the
+[checked fixture](test/test_compile/fixtures/arithmetic/checked.brp)). Naming
 `MathError` or its cases `Overflow` and `DivisionByZero` needs
 `_base: MathError(DivisionByZero, Overflow)`; `int: INT_MIN, INT_MAX` imports
 the limits.
 
-Float division and remainder by zero give `0.0`; other arithmetic follows
-IEEE, including infinities and NaN. Every ordering comparison with NaN is
+Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
+including infinities and NaN. Both sides of a Float `^` are Floats, as they are
+for `*`: write `x ^ 2.0`, not `x ^ 2`. Every ordering comparison with NaN is
 false, and NaN is unequal to itself. `float` also has `abs`, `copysign`,
 `is_nan` and `is_finite`. `copysign` counts a NaN sign as positive, so no
 program can read a NaN's sign, which differs between machines. `to_string`
@@ -359,8 +368,8 @@ first precision from 6 to 17 significant digits that round-trips:
 The `float` module has the Float functions and the conversions to Int, and
 `int` has `to_float`, all from C's math library. The prelude makes them
 methods, so `x.square_root()`, `x.floor()` and `count.to_float()` need no
-import. `PI`, and a function called with call syntax such as
-`atan2(dy, dx)`, are imported from `float`, as in `float: PI, atan2`:
+import. The constants `PI` and `E`, and a function called with call syntax such
+as `atan2(dy, dx)`, are imported from `float`, as in `float: E, PI, atan2`:
 
 - `square_root` (NaN below zero);
 - the conversions to Int, each named by its direction: `floor` toward negative
@@ -368,15 +377,19 @@ import. `PI`, and a function called with call syntax such as
   halves away from zero (so `2.5` is `3` and `-2.5` is `-3`), and `truncate`
   toward zero. Each saturates at `INT_MIN` and `INT_MAX`, an infinity giving
   the nearer limit, and NaN gives 0;
-- `sin`, `cos` and `tan` in radians, `atan2(y, x)`, `exp`, `log` (natural:
-  `-inf` at 0, NaN below it), `pow(base, exponent)` and the constant `PI`;
+- `sin`, `cos` and `tan` in radians, `atan2(y, x)`, `log` (natural: `-inf` at
+  0, NaN below it) and the constants `PI` and `E`. A power is `x ^ y`, C's
+  `pow` with its IEEE special cases, and `E ^ x` is e raised to `x`. It is
+  `pow` applied to `E`, which is e rounded to a double, so it drifts from e^x
+  as |x| grows: up to 5 ulps for |x| of at most 10 and 48 for |x| of at most
+  100;
 - `to_float(Int) -> Float` is the nearest Float, exact up to 2^53 in magnitude.
 
 `square_root`, `floor`, `ceiling`, `round`, `truncate` and `to_float` are exact or
 correctly rounded, so every platform gives the same bits. The other functions
-are the platform's libm, which may differ in the last bit between macOS and
-glibc, so a result that must replay bit for bit on every platform should not
-depend on them.
+and a Float `^` are the platform's libm, which may differ in the last bit between
+macOS and glibc, so a result that must replay bit for bit on every platform
+should not depend on them. A constant cannot yet compute a Float `^`.
 
 `Int` and `UInt8` implement the prelude's `Bitwise` trait: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,
@@ -1327,13 +1340,16 @@ trait or function with the same spelling cannot redirect it.
 | `a <= b`, `a >= b` | `Orderable.less_than_or_equal`, `Orderable.greater_than_or_equal` |
 | `a + b`, `a - b` | `Addable.add`, `Subtractable.subtract` |
 | `a * b`, `a / b`, `a % b` | `Multipliable.multiply`, `Divisible.divide`, `Modulable.remainder` |
+| `a ^ b` | `Exponentiable.power` |
 | `-a` | `Negatable.negate` |
 | `"${a}"` | `Stringable.to_string`, except for a String |
 
 Both operands have the same type `Self` and are evaluated once, left then
 right; an arithmetic result is `Self`. No operator is rewritten into another:
 `!=` calls `not_equals`, `>=` is never a negated `<`, and `a - b` is never
-`a + -b`. Int and Float implement all of these traits, String implements
+`a + -b`. Int and Float implement all of these traits, and UInt8 all but
+`Negatable`. `power` is reserved like `add`, so a free function cannot be named
+`power`. String implements
 `Equatable` and `Addable`, and List implements `Equatable`. A type without an
 implementation reports, for example, "receiver does not implement Orderable".
 `Stringable` means only that a value can be converted to a String, with no
