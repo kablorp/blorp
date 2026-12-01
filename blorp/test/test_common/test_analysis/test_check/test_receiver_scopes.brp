@@ -553,6 +553,162 @@ private pure func unused_families_conflict() -> Bool:
     )
 
 
+-- One module that implements one trait for two receivers, Int and Float, so
+-- selecting both receivers' methods from it offers the same family twice. Two
+-- modules cannot offer one trait's family: an implementation must be in the
+-- trait's module or the receiver's, and Int and Float are declared in `_base`.
+private SHARED_OBSERVE: String =
+    |trait Observe:
+    |    pure func observe(value: Self) -> Int
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |implements Observe for Float:
+    |    pure func observe(value: Self) -> Int:
+    |        0
+    |
+
+
+-- The same family offered for two receivers is one family, so only the third
+-- selection, which brings a different trait's `observe`, conflicts. The note
+-- names the first selection, the one that first held the family.
+private pure func repeated_family_then_a_different_one_conflicts_at_the_third_selection() -> Bool:
+    imports =
+        |import:
+        |    ./shared: Int methods, Float methods
+        |    ./other: Int methods
+        |
+
+    rejects(
+        parse_modules([
+            { source = imports + EMPTY_MAIN, targets = [1, 2] },
+            { source = SHARED_OBSERVE, targets = [] },
+            { source = OBSERVE, targets = [] }
+        ]),
+        {
+            span = site(
+                0,
+                "import:\n    ./shared: Int methods, Float methods\n    ./other: ",
+                "Int"
+            ),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(PreviousDeclaration(site(0, "import:\n    ./shared: ", "Int")))
+        }
+    )
+
+
+private OBSERVE_IMPLEMENTATION: String =
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |
+
+
+-- A trait the module declares holds the name before any import is folded, so
+-- an imported family of the same name conflicts with it.
+private pure func own_family_conflicts_with_an_imported_family() -> Bool:
+    prefix = "import:\n    ./family: Int methods\ntrait Observe:\n    pure func "
+
+    root = prefix + ("observe(value: Self) -> Int\n" + OBSERVE_IMPLEMENTATION + EMPTY_MAIN)
+
+    rejects(parse_modules([{ source = root, targets = [1] }, { source = OBSERVE, targets = [] }]), {
+        span = site(0, prefix, "observe"),
+        message = "different trait method families share this name",
+        help = "select one family, or reach the other through a module alias",
+        kind = ProgramProblem,
+        note = Some(PreviousDeclaration(site(0, "import:\n    ./family: ", "Int")))
+    })
+
+
+private OBSERVE_LEFT_FOO: String =
+    |import:
+    |    ./types: Foo
+    |trait Observe:
+    |    pure func observe(value: Self) -> Int
+    |implements Observe for Int:
+    |    pure func observe(value: Self) -> Int:
+    |        value
+    |
+
+
+-- `./left` implements Observe for Int only, so selecting its Foo methods
+-- offers no family and the free `observe` stays a free function.
+private pure func provider_of_another_receiver_offers_no_family() -> Bool:
+    root: String =
+        |import:
+        |    ./types: Foo(Only)
+        |    ./left: Foo methods
+        |pure func observe(value: Foo) -> Int:
+        |    1
+        |func main() -> Int:
+        |    Only.observe()
+        |
+
+    calls_are(
+        parse_modules([
+            { source = root, targets = [1, 2] },
+            { source = FOO, targets = [] },
+            { source = OBSERVE_LEFT_FOO, targets = [1] }
+        ]),
+        1,
+        [0]
+    )
+
+
+private pure func family_trait(name: String, methods: List[String]) -> String:
+    var declared = "trait ${name}:\n"
+    var implemented = "implements ${name} for Int:\n"
+
+    for method in methods:
+        declared = declared + "    pure func ${method}(value: Self) -> Int\n"
+        implemented = implemented + "    pure func ${method}(value: Self) -> Int:\n        value\n"
+
+    declared + implemented
+
+
+-- `alpha` is listed first (`./decl` names it) but is offered last; `beta` is
+-- offered first. Both names conflict, and the error is the first name's.
+private pure func two_conflicts_report_the_first_listed_name() -> Bool:
+    imports =
+        |import:
+        |    ./decl: Int methods
+        |    ./quiet: Int methods
+        |    ./wide: Int methods
+        |    ./extra: Int methods
+        |
+
+    rejects(
+        parse_modules([
+            { source = imports + EMPTY_MAIN, targets = [1, 2, 3, 4] },
+            { source = "trait Decl:\n    pure func alpha(value: Self) -> Int\n", targets = [] },
+            { source = family_trait("Quiet", ["beta"]), targets = [] },
+            { source = family_trait("Wide", ["alpha", "beta"]), targets = [] },
+            { source = family_trait("Extra", ["alpha"]), targets = [] }
+        ]),
+        {
+            span = site(
+                0,
+                "import:\n    ./decl: Int methods\n    ./quiet: Int methods\n    ./wide: Int methods\n    ./extra: ",
+                "Int"
+            ),
+            message = "different trait method families share this name",
+            help = "select one family, or reach the other through a module alias",
+            kind = ProgramProblem,
+            note = Some(
+                PreviousDeclaration(
+                    site(
+                        0,
+                        "import:\n    ./decl: Int methods\n    ./quiet: Int methods\n    ./wide: ",
+                        "Int"
+                    )
+                )
+            )
+        }
+    )
+
+
 -- Real predecessor products; only the dependency-row inventory handed to the
 -- admission boundary is malformed. Each test names its own invariant case.
 private pure func malformed_modules(duplicate: Bool) -> Result[Bool, Diagnostic]:
@@ -1397,6 +1553,22 @@ TESTS: TestSuite = {
         ),
         ("new receiver checks the inherited prelude subset", inherited_overlap_is_rejected),
         ("unused different method families conflict", unused_families_conflict),
+        (
+            "a repeated family then a different one conflicts at the third selection",
+            repeated_family_then_a_different_one_conflicts_at_the_third_selection
+        ),
+        (
+            "an own family conflicts with an imported family",
+            own_family_conflicts_with_an_imported_family
+        ),
+        (
+            "a provider of another receiver offers no family",
+            provider_of_another_receiver_offers_no_family
+        ),
+        (
+            "two conflicts in one module report the first listed name",
+            two_conflicts_report_the_first_listed_name
+        ),
         (
             "local overlap precedes an import-only overlapping name",
             local_overlap_precedes_import_only_group
