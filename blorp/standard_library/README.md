@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
 | `concurrency` | `parallel_map` on the thread pool, and the private kernel under it: the locked cell `Guarded[T]` and `update` | pure API |
+| `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool | pure |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |

@@ -1,7 +1,8 @@
 -- Programs for the suites that verify the callables a native calls, a join's
--- tasks and a parallel map's callback: a source checked, specialized, lowered
--- and given ownership with the library on disk, as `make test` loads it, and
--- the instances it calls.
+-- tasks and a parallel map's or filter's callback: a source checked,
+-- specialized, lowered and given ownership with the library on disk, as
+-- `make test` loads it, the instances it calls, and its one map or filter
+-- call made to name another callback.
 import:
     ../../../../src/common/analysis/assemble: ParsedProgram
     ../../../../src/common/analysis/check/check: check
@@ -12,7 +13,8 @@ import:
     ../../../../src/common/codegen/lower/lower: LoweredProgram, lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
-    ../../../../src/common/syntax/syntax: Diagnostic
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: Diagnostic, Span
 
 
 -- `source`, the program's root at `root`, with ownership inserted as
@@ -77,3 +79,133 @@ pure func borrows(function: own.OwnedFunction) -> Bool:
     function.parameters
         .any(own.parameter_owned)
         .not()
+
+
+pure func takes(count: Int) -> pure (own.OwnedFunction) -> Bool:
+    pure func(function: own.OwnedFunction) -> Bool: function.parameters.length() == count
+
+
+-- The program's one parallel map or filter, by its callback, and the span of
+-- its call.
+record PooledCall {
+    callback: specialized.MapCallback,
+    span: Span
+}
+
+
+pure func found_pooled_call(program: own.OwnershipProgram) -> Option[PooledCall]:
+    var found: Option[PooledCall] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.MapElements(callback), _) | own.CallDefinition(specialized.FilterElements(callback, _), _):
+                            found = Some({ callback = callback, span = definition.span })
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+-- The program with its one parallel map or filter calling `callback` instead.
+pure func with_callback(
+    program: own.OwnershipProgram,
+    callback: specialized.MapCallback
+) -> own.OwnershipProgram:
+    var functions: List[own.OwnedFunction] = []
+
+    for function in program.functions:
+        var operations: List[own.OwnershipOperation] = []
+
+        for operation in function.operations:
+            next: own.OwnershipOperation = match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.MapElements(_), arguments):
+                            own.DefineValue(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.MapElements(callback),
+                                        arguments
+                                    )
+                                }
+                            )
+                        own.CallDefinition(specialized.FilterElements(_, boolean), arguments):
+                            own.DefineValue(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.FilterElements(callback, boolean),
+                                        arguments
+                                    )
+                                }
+                            )
+                        _:
+                            operation
+                _:
+                    operation
+
+            operations = operations.append(next)
+
+        functions = functions.append({ function | operations = operations })
+
+    { program | functions = functions }
+
+
+-- Whether verifying `program` with its map or filter calling the instance
+-- that `matches` fails at that call with `message`.
+pure func rejected_callback(
+    program: own.OwnershipProgram,
+    matches: pure (own.OwnedFunction) -> Bool,
+    message: String
+) -> Bool:
+    match (program.found_pooled_call(), program.called_instance(matches)):
+        (Some(call), Some(callback)):
+            match verify(program.with_callback(specialized.DirectCallback(callback))):
+                Ok(_):
+                    False
+                Err(error):
+                    (error.message == "ownership verification failed: " + message).and(
+                        error.span == call.span
+                    )
+        _:
+            False
+
+
+-- Whether `program` verifies, and fails at its map or filter with `message`
+-- once that calls `closure` instead.
+pure func rejected_closure(
+    program: own.OwnershipProgram,
+    closure: specialized.MapCallback,
+    message: String
+) -> Bool:
+    match (program.found_pooled_call(), verify(program), verify(program.with_callback(closure))):
+        (Some(call), Ok(_), Err(error)):
+            (error.message == "ownership verification failed: " + message).and(
+                error.span == call.span
+            )
+        _:
+            False
+
+
+-- Whether the program's map or filter names a direct callback that borrows
+-- its one parameter, and the program verifies.
+pure func lends_its_element(program: own.OwnershipProgram) -> Bool:
+    match (
+        program
+            .found_pooled_call()
+            .map(pure func(call): call.callback)
+    ):
+        Some(specialized.DirectCallback(id)):
+            match program.functions.get(specialized.function_number(id)):
+                Some(callback):
+                    (callback.parameters.length() == 1)
+                        .and(borrows(callback))
+                        .and(verify(program).is_ok())
+                None:
+                    False
+        _:
+            False

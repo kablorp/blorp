@@ -218,9 +218,25 @@ private union Awaiting:
     LeftTaskResult(own.OwnedDefinition, Callee)
     -- A join's right task returned: the pair holds both.
     RightTaskResult(own.OwnedDefinition, ConstantValue)
-    -- A map's callback returned for the element before `.3`'s end: the
-    -- elements, and the results so far.
-    MappedElement(own.OwnedDefinition, Callee, List[ConstantValue], List[ConstantValue])
+    -- A map's or filter's callback returned for the element at the end of
+    -- `.2`, the results so far.
+    PassedElement(own.OwnedDefinition, ElementPass, List[ConstantValue])
+
+
+-- A map's or filter's pass over a List: its callback, the List's elements,
+-- and what its value makes of the callback's results.
+private record ElementPass {
+    callee: Callee,
+    elements: List[ConstantValue],
+    outcome: PassOutcome
+}
+
+
+private union PassOutcome:
+    -- A map's value is its callback's results.
+    MappedResults
+    -- A filter's value is the elements its callback returns this True for.
+    KeptElements(VariantInstanceId)
 
 
 -- A call suspended while the call it made runs.
@@ -986,8 +1002,9 @@ private pure func apply_operation(
         -- Checking proved every initializer pure, so reaching one is a compiler fault.
         builtins.StringPrint | builtins.StringPrintError | builtins.SystemCall(_, _):
             AppliedFault(evaluation_error(span, "an impure operation in a constant"))
-        -- Specialization replaces these with JoinTasks and MapElements calls.
-        builtins.ConcurrencyJoin(_) | builtins.ConcurrencyParallelMap(_):
+        -- Specialization replaces these with JoinTasks, MapElements and
+        -- FilterElements calls.
+        builtins.ConcurrencyJoin(_) | builtins.ConcurrencyParallelMap(_) | builtins.ConcurrencyParallelFilter(_, _):
             AppliedFault(evaluation_error(span, "a concurrency native reached evaluation"))
         -- Kernel operations are impure, and specialization replaces each.
         builtins.KernelCall(_, _):
@@ -1062,7 +1079,7 @@ private pure func read_projection(
 
 
 -- A call of `target` with the arguments read: a function call, a runtime
--- operation, a join's left task, or a map's first element.
+-- operation, a join's left task, or a map's or filter's first element.
 private pure func read_call(
     definition: own.OwnedDefinition,
     target: specialize.CallTarget,
@@ -1093,17 +1110,20 @@ private pure func read_call(
                     Ok(Calling(first, [], LeftTaskResult(definition, right), definition.span))
                 None:
                     Err(evaluation_error(definition.span, "a join's task has no instance"))
-        -- A map calls its callback on each element in order.
+        -- A map and a filter call their callback on each element in order.
         specialize.MapElements(callback):
-            definition.read_map(callback, read)
+            definition.read_pass(callback, MappedResults, read)
+        specialize.FilterElements(callback, boolean):
+            definition.read_pass(callback, KeptElements(boolean.true_variant), read)
         -- Kernel operations are impure, and checking proved every initializer pure.
         specialize.CellCall(_, _):
             Err(evaluation_error(definition.span, "a kernel operation reached evaluation"))
 
 
-private pure func read_map(
+private pure func read_pass(
     definition: own.OwnedDefinition,
     callback: specialize.MapCallback,
+    outcome: PassOutcome,
     read: List[ConstantValue]
 ) -> Result[Production, Diagnostic]:
     span = definition.span
@@ -1120,14 +1140,8 @@ private pure func read_map(
         Some(ListConstant(elements)):
             match elements.get(0):
                 Some(first):
-                    Ok(
-                        Calling(
-                            callee,
-                            [first],
-                            MappedElement(definition, callee, elements, []),
-                            span
-                        )
-                    )
+                    pass: ElementPass = { callee = callee, elements = elements, outcome = outcome }
+                    Ok(Calling(callee, [first], PassedElement(definition, pass, []), span))
                 None:
                     Ok(Defining(definition, ListConstant([]), None))
         _:
@@ -1238,24 +1252,62 @@ private pure func definition_read(
 
 
 -- What a suspended call does with its callee's result: define its value, or
--- call the next task or element of a join or a map.
-private pure func resumed(awaiting: Awaiting, result: ConstantValue) -> Production:
+-- call the next task or element of a join, a map or a filter.
+private pure func resumed(
+    awaiting: Awaiting,
+    result: ConstantValue
+) -> Result[Production, Diagnostic]:
     match awaiting:
         CallResult(definition):
-            Defining(definition, result, None)
+            Ok(Defining(definition, result, None))
         LeftTaskResult(definition, right):
-            Calling(right, [], RightTaskResult(definition, result), definition.span)
+            Ok(Calling(right, [], RightTaskResult(definition, result), definition.span))
         RightTaskResult(definition, left):
-            Defining(definition, RecordConstant([left, result]), None)
-        MappedElement(definition, callee, elements, results):
-            mapped = results.append(result)
+            Ok(Defining(definition, RecordConstant([left, result]), None))
+        PassedElement(definition, pass, results):
+            passed = results.append(result)
 
-            match elements.get(mapped.length()):
+            match pass.elements.get(passed.length()):
                 Some(element):
-                    next: Awaiting = MappedElement(definition, callee, elements, mapped)
-                    Calling(callee, [element], next, definition.span)
+                    next: Awaiting = PassedElement(definition, pass, passed)
+                    Ok(Calling(pass.callee, [element], next, definition.span))
                 None:
-                    Defining(definition, ListConstant(mapped), None)
+                    pass
+                        .pass_value(passed, definition.span)
+                        .map(pure func(value): Defining(definition, ListConstant(value), None))
+
+
+-- A finished pass's List: a map's results, or the elements a filter keeps.
+private pure func pass_value(
+    pass: ElementPass,
+    results: List[ConstantValue],
+    span: Span
+) -> Result[List[ConstantValue], Diagnostic]:
+    match pass.outcome:
+        MappedResults:
+            Ok(results)
+        KeptElements(keep):
+            var kept: List[ConstantValue] = []
+            var failure: Option[Diagnostic] = None
+            var index = 0
+
+            for element in pass.elements:
+                match results.get(index):
+                    Some(VariantConstant(variant, [])):
+                        if variant == keep:
+                            kept = kept.append(element)
+                    _:
+                        failure = Some(
+                            evaluation_error(span, "a filter's callback returned no Bool")
+                        )
+
+                        break
+
+                index = index + 1
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok(kept)
 
 
 -- The value a pattern's place reads in the scrutinee.
@@ -1699,7 +1751,10 @@ private pure func run_initializer(
                                         call = suspended.call
                                         window = suspended.window
                                         depth = depth - 1
-                                        production = Some(suspended.awaiting.resumed(value))
+
+                                        match suspended.awaiting.resumed(value):
+                                            Ok(next): production = Some(next)
+                                            Err(error): outcome = faulted(error)
                                     _:
                                         -- The initializer's own call returns the value.
                                         outcome = if depth == 1:

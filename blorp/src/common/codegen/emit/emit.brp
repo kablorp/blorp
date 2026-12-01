@@ -60,6 +60,7 @@ import:
             FloatToString,
             ConcurrencyJoin,
             ConcurrencyParallelMap,
+            ConcurrencyParallelFilter,
             KernelCall
         ),
         SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
@@ -187,7 +188,7 @@ import:
         system_symbol
     ../runtime/thread: THREAD_RUNTIME, THREAD_PAUSE_RUNTIME
     ../specialize/specialize as specialized:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, CellCall),
+        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements, CellCall),
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
@@ -310,7 +311,13 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
         MapElements(callback):
             Some(
                 ""
-                    .append_map_job_name(callback)
+                    .append_pool_job_name(MAP_JOB, callback)
+                    .concat("_run")
+            )
+        FilterElements(callback, _):
+            Some(
+                ""
+                    .append_pool_job_name(FILTER_JOB, callback)
                     .concat("_run")
             )
         UserFunction(id):
@@ -408,7 +415,7 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some(ConcatUpdate.list_update_name(element.list_element_key()))
                 -- append_operation writes a conversion as a C cast, and refuses a
                 -- kernel operation, which specialization replaces.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | KernelCall(_, _):
+                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | KernelCall(_, _):
                     None
 
 
@@ -2235,44 +2242,68 @@ private pure func append_task_join(
     )
 
 
--- A parallel map's job and its functions: `blorp_map_7` for a direct call of
--- the instance blorp_f_7, and `blorp_map_p1_s_r_i_e` for a closure of
--- `(String) -> Int`, by its callable type's suffix. The two never meet, since
--- an instance number starts with a digit and a callable suffix with `p`.
-private pure func append_map_job_name(output: String, callback: MapCallback) -> String:
+-- The prefixes of a parallel map's and a parallel filter's job names.
+private MAP_JOB: String = "blorp_map_"
+
+
+private FILTER_JOB: String = "blorp_filter_"
+
+
+-- A parallel map's or filter's job and its functions, after the native's
+-- prefix: `blorp_map_7` for a direct call of the instance blorp_f_7, and
+-- `blorp_map_p1_s_r_i_e` for a closure of `(String) -> Int`, by its callable
+-- type's suffix. The two never meet, since an instance number starts with a
+-- digit and a callable suffix with `p`.
+private pure func append_pool_job_name(
+    output: String,
+    prefix: String,
+    callback: MapCallback
+) -> String:
     match callback:
         DirectCallback(id):
             output
-                .concat("blorp_map_")
+                .concat(prefix)
                 .append_int(id.function_number())
         ClosureCallback(types):
             output
-                .concat("blorp_map_")
+                .concat(prefix)
                 .append_callable_suffix([types.element], types.result)
 
 
--- A parallel map's job: the job's struct, its piece and its run function,
--- which the map's call calls. A direct callback's job lends it the
--- environment, if its instance takes one, and a closure's job holds the
--- closure, which the piece invokes as InvokeCallable does.
-private pure func append_map_job(
-    output: String,
+-- How a map's or filter's pieces call its callback on the element at
+-- `index`: its element and result types, the job's member, the run
+-- function's parameter and the job's initializer for the value the callback
+-- borrows besides each element (empty when it borrows none), and the call. A
+-- direct callback's job lends it the environment, if its instance takes one,
+-- and a closure's job holds the closure, which the piece invokes as
+-- InvokeCallable does.
+private record PieceCall {
+    element: TypeRef,
+    result: TypeRef,
+    member: String,
+    parameter: String,
+    initializer: String,
+    call: String
+}
+
+
+private pure func piece_call(
     callback: MapCallback,
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion]
-) -> Result[String, Diagnostic]:
-    job = "".append_map_job_name(callback)
+) -> Result[PieceCall, Diagnostic]:
     element = "slots->values->values[index]"
 
-    match callback:
+    -- The element and result types, the borrowed value's slot, and the call.
+    called: (TypeRef, TypeRef, Option[(String, TypeRef)], String) ?= match callback:
         ClosureCallback(types):
-            output.append_map_functions(
-                job,
-                types.element,
-                types.result,
-                Some(("closure", CallableType([types.element], types.result))),
-                "slots->closure.ops->invoke(slots->closure.environment,${element})",
-                unions
+            Ok(
+                (
+                    types.element,
+                    types.result,
+                    Some(("closure", CallableType([types.element], types.result))),
+                    "slots->closure.ops->invoke(slots->closure.environment,${element})"
+                )
             )
         DirectCallback(id):
             callee = id
@@ -2287,48 +2318,20 @@ private pure func append_map_job(
                 Some(function):
                     match function.parameters.map(parameter_type):
                         [taken]:
-                            output.append_map_functions(
-                                job,
-                                taken,
-                                function.return_type,
-                                None,
-                                "${callee}(${element})",
-                                unions
-                            )
+                            Ok((taken, function.return_type, None, "${callee}(${element})"))
                         [environment, taken]:
-                            output.append_map_functions(
-                                job,
-                                taken,
-                                function.return_type,
-                                Some(("environment", environment)),
-                                "${callee}(slots->environment,${element})",
-                                unions
+                            Ok(
+                                (
+                                    taken,
+                                    function.return_type,
+                                    Some(("environment", environment)),
+                                    "${callee}(slots->environment,${element})"
+                                )
                             )
                         _:
                             Err(invalid)
 
-
--- A job of `call`, the callback's call on the element at `index`, mapping
--- `element`s to `result`s, with the value the callback borrows besides each
--- element, if any, as its slot's name and type. The run function returns the
--- layout's empty root for an empty input, with no allocation, as `map` does,
--- and otherwise allocates the result once, with a slot per element, and runs
--- the pieces on the pool. A piece writes only the slots of its range, never
--- the length, so no two threads write one location. blorp_join_range returns
--- once every piece has, and each join's `done` is released after its half's
--- last write and acquired before the join returns, so every slot is visible
--- here before the length, written once, counts it and the result is returned.
-private pure func append_map_functions(
-    output: String,
-    job: String,
-    element: TypeRef,
-    result: TypeRef,
-    borrowed: Option[(String, TypeRef)],
-    call: String,
-    unions: List[ConcreteUnion]
-) -> Result[String, Diagnostic]:
-    values ?= "const ".append_type_name(ListType(element), unions, compiler_span())
-    results ?= "".append_type_name(ListType(result), unions, compiler_span())
+    (taken, result, borrowed, call) = called
 
     lent: Option[(String, String)] ?= match borrowed:
         None:
@@ -2342,31 +2345,122 @@ private pure func append_map_functions(
         None: ("", "", "")
         Some((declared, name)): ("${declared};", ",${declared}", ",.${name}=${name}")
 
-    empty = result
+    Ok({
+        element = taken,
+        result = result,
+        member = member,
+        parameter = parameter,
+        initializer = initializer,
+        call = call
+    })
+
+
+-- A parallel map's job: the job's struct, its piece and its run function,
+-- which the map's call calls. The run function returns the layout's empty
+-- root for an empty input, with no allocation, as `map` does, and otherwise
+-- allocates the result once, with a slot per element, and runs the pieces on
+-- the pool. A piece writes only the slots of its range, never the length, so
+-- no two threads write one location. blorp_join_range returns once every
+-- piece has, and each join's `done` is released after its half's last write
+-- and acquired before the join returns, so every slot is visible here before
+-- the length, written once, counts it and the result is returned.
+private pure func append_map_job(
+    output: String,
+    callback: MapCallback,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    job = "".append_pool_job_name(MAP_JOB, callback)
+    piece ?= callback.piece_call(functions, unions)
+    values ?= "const ".append_type_name(ListType(piece.element), unions, compiler_span())
+    results ?= "".append_type_name(ListType(piece.result), unions, compiler_span())
+
+    empty = piece.result
         .list_element_key()
         .list_empty_root()
 
     allocation = results.list_root_allocation("result", "count")
 
     Ok(
-        "${output}struct ${job}{${values} values;${results} result;${member}};"
+        "${output}struct ${job}{${values} values;${results} result;${piece.member}};"
             .concat(
                 "static void ${job}_piece(void *job,int64_t low,int64_t high){struct ${job} *const slots=job;"
             )
             .concat(
-                "for(int64_t index=low;index<high;index++)slots->result->values[index]=${call};}"
+                "for(int64_t index=low;index<high;index++)slots->result->values[index]=${piece.call};}"
             )
             .concat(
-                "static ${results} ${job}_run(${values} values${parameter}){const int64_t count=values->length;"
+                "static ${results} ${job}_run(${values} values${piece.parameter}){const int64_t count=values->length;"
             )
             .concat("if(count==0)return ${empty};")
             .concat(
                 "if((uintmax_t)count>(SIZE_MAX-sizeof *((${results})0))/sizeof ((${results})0)->values[0])abort();"
             )
-            .concat("${allocation}struct ${job} job={.values=values,.result=result${initializer}};")
+            .concat(
+                "${allocation}struct ${job} job={.values=values,.result=result${piece.initializer}};"
+            )
             .concat(
                 "blorp_join_range(${job}_piece,&job,count);result->length=count;return result;}"
             )
+    )
+
+
+-- A parallel filter's job, with flags then a serial compaction. Its pieces
+-- store, for each index of their range, 1 when the callback returns `keep`
+-- and 0 otherwise, in a byte per element: a bit per element would put two
+-- pieces' flags in one byte, which two threads would write. blorp_join_range
+-- makes every flag visible here, as a map's slots. The run function returns
+-- the empty root for an empty input, with no allocation, frees the flags
+-- before it returns, and keeps every flagged element in index order, so the
+-- result is in input order: the empty root when none is flagged, the input
+-- itself, with one count more, when all are, and otherwise a List allocated
+-- once at the kept count, each kept element acquired as concat copies one.
+-- The kept count is below the input's, so the result's size cannot overflow
+-- where the input's did not.
+private pure func append_filter_job(
+    output: String,
+    callback: MapCallback,
+    keep: VariantInstanceId,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord]
+) -> Result[String, Diagnostic]:
+    job = "".append_pool_job_name(FILTER_JOB, callback)
+    piece ?= callback.piece_call(functions, unions)
+    kept_value ?= "".append_union_value(keep, [], unions, compiler_span())
+    key = piece.element.list_element_key()
+    values ?= "const ".append_type_name(ListType(piece.element), unions, compiler_span())
+    results ?= "".append_type_name(ListType(piece.element), unions, compiler_span())
+    copied ?= { element = piece.element, key = key }.element_fragments(unions, records)
+    empty = key.list_empty_root()
+    allocation = results.list_root_allocation("result", "kept")
+    store = list_slot_store("result", "result->length", "element")
+
+    Ok(
+        "${output}struct ${job}{${values} values;unsigned char *flags;${piece.member}};"
+            .concat(
+                "static void ${job}_piece(void *job,int64_t low,int64_t high){struct ${job} *const slots=job;"
+            )
+            .concat(
+                "for(int64_t index=low;index<high;index++)slots->flags[index]=${piece.call}==${kept_value};}"
+            )
+            .concat(
+                "static ${results} ${job}_run(${values} values${piece.parameter}){const int64_t count=values->length;"
+            )
+            .concat("if(count==0)return ${empty};")
+            .concat(
+                "unsigned char *const flags=blorp_memory_allocate((size_t)count);if(!flags)abort();"
+            )
+            .concat("struct ${job} job={.values=values,.flags=flags${piece.initializer}};")
+            .concat("blorp_join_range(${job}_piece,&job,count);")
+            .concat("int64_t kept=0;for(int64_t index=0;index<count;index++)kept+=flags[index];")
+            .concat("if(kept==0){blorp_memory_release(flags);return ${empty};}")
+            .concat(
+                "if(kept==count){blorp_memory_release(flags);blorp_list_dup_${key.list_suffix()}((${results})values);return (${results})values;}"
+            )
+            .concat("${allocation}for(int64_t index=0;index<count;index++)if(flags[index]){")
+            .concat("${copied.type_name} element=values->values[index];${copied.acquire}${store}}")
+            .concat("blorp_memory_release(flags);return result;}")
     )
 
 
@@ -3983,7 +4077,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         clock_origin = False,
         range_splitter = inventory.pool_jobs.any(pure func(job: PoolJob) -> Bool:
             match job:
-                MapJob(_): True
+                MapJob(_) | FilterJob(_, _): True
                 JoinJob(_): False
         )
     }
@@ -4031,9 +4125,10 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             IntegerToString(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | StringLength | StringByteLength | StringCodepointLength | StringByteAtUInt8(_) | StringCodepointAt(_) | StringFromCodepoint(_):
                 void
             -- Specialization turns join into a JoinTasks call, and a parallel
-            -- map into a MapElements one: see pool_jobs. It turns each kernel
-            -- operation into a CellCall, whose cell's layout selects the lock.
-            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | KernelCall(_, _):
+            -- map or filter into a MapElements or FilterElements one: see
+            -- pool_jobs. It turns each kernel operation into a CellCall, whose
+            -- cell's layout selects the lock.
+            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | KernelCall(_, _):
                 void
             -- Each takes or returns a Float, which selects FLOAT_RUNTIME: math.h,
             -- the sign copy and the two conversions.
@@ -4137,10 +4232,12 @@ private record ProgramInventory {
 
 
 -- A job the thread pool runs: a join's tasks, with two trampolines, or a
--- parallel map's callback, with a piece and a run function.
+-- parallel map's or filter's callback, with a piece and a run function. A
+-- filter's job keeps the elements its callback returns this True for.
 private union PoolJob:
     JoinJob(TaskJoin)
     MapJob(MapCallback)
+    FilterJob(MapCallback, VariantInstanceId)
 
 
 -- `entries` with `entry`, unless one already runs its instance at its type.
@@ -4246,6 +4343,15 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             pool_jobs = pool_jobs.append(MapJob(callback))
+                                    FilterElements(callback, boolean):
+                                        job: PoolJob = FilterJob(callback, boolean.true_variant)
+
+                                        if (
+                                            pool_jobs
+                                                .contains(job)
+                                                .not()
+                                        ):
+                                            pool_jobs = pool_jobs.append(job)
                                     -- A cell's layout selects its helpers and the lock.
                                     UserFunction(_) | CellCall(_, _):
                                         void
@@ -5397,8 +5503,18 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
     ):
         for job in inventory.pool_jobs:
             emitted = match job:
-                JoinJob(tasks): "".append_job(tasks, checked.functions, checked.unions)
-                MapJob(callback): "".append_map_job(callback, checked.functions, checked.unions)
+                JoinJob(tasks):
+                    "".append_job(tasks, checked.functions, checked.unions)
+                MapJob(callback):
+                    "".append_map_job(callback, checked.functions, checked.unions)
+                FilterJob(callback, keep):
+                    "".append_filter_job(
+                        callback,
+                        keep,
+                        checked.functions,
+                        checked.unions,
+                        checked.records
+                    )
 
             match emitted:
                 Ok(code):

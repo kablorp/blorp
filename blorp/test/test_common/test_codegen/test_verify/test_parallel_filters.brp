@@ -1,0 +1,182 @@
+---
+A parallel filter's pieces call its direct callback's instance with an
+element of the List, lending it both, and keep the elements it returns the
+designated True for, so own pins the callback to the borrowed ABI and
+verification checks it against the call, as a parallel map's. A filter that
+names the wrong instance is rejected at the call. The program loads the
+library on disk, as `make test` does, for its import.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ./native_call_inputs:
+        borrows,
+        found_pooled_call,
+        lends_its_element,
+        owned_program,
+        rejected_callback,
+        rejected_closure,
+        takes
+
+
+private ROOT: String = "build/parallel-filters/root.brp"
+
+
+-- `long` is the filter's callback. It takes a String, so labels that own
+-- every unpinned parameter would own its element. The other calls give the
+-- instances a rejected filter names instead: `size` returns an Int, `+`
+-- takes two Ints and `clamped` three.
+private SOURCE: String =
+    |import:
+    |    parallel: parallel, ParallelList
+    |
+    |pure func long(word: String) -> Bool:
+    |    word.length() > 1
+    |
+    |pure func size(word: String) -> Int:
+    |    word.length()
+    |
+    |pure func clamped(value: Int, low: Int, high: Int) -> Int:
+    |    if value < low:
+    |        low
+    |    else if value > high:
+    |        high
+    |    else:
+    |        value
+    |
+    |func main() -> Int:
+    |    kept = ["a", "bb"].parallel(pure func(items): items.filter(long))
+    |    kept.length() + size("x") + clamped(5, 0, 3)
+    |
+
+
+-- The filter's callback is a stored closure of `(String) -> Bool`.
+private CLOSURE_SOURCE: String =
+    |import:
+    |    parallel: parallel, ParallelList
+    |
+    |record Holder {
+    |    keep: pure (String) -> Bool
+    |}
+    |
+    |pure func long(word: String) -> Bool:
+    |    word.length() > 1
+    |
+    |func main() -> Int:
+    |    holder: Holder = { keep = long }
+    |    ["a", "bb"].parallel(pure func(items): items.filter(holder.keep)).length()
+    |
+
+
+func test_a_filter_naming_its_callback_verifies() -> Bool:
+    match owned_program(ROOT, SOURCE, own.InferredLabels):
+        None: False
+        Some(program): verify(program).is_ok()
+
+
+-- Labels that own every other parameter still lend the callback its element.
+func test_the_callback_borrows_its_element_when_every_other_parameter_owns() -> Bool:
+    match owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned):
+        None: False
+        Some(program): program.lends_its_element()
+
+
+private pure func counts_a_string(callee: own.OwnedFunction) -> Bool:
+    match (callee.parameters.map(own.parameter_type), callee.return_type):
+        ([specialized.StringType], specialized.IntegerType(_)): True
+        _: False
+
+
+-- `size` takes the List's String elements but returns an Int.
+func test_a_callback_that_returns_no_bool_is_rejected() -> Bool:
+    match owned_program(ROOT, SOURCE, own.InferredLabels):
+        None:
+            False
+        Some(program):
+            program.rejected_callback(
+                counts_a_string,
+                "a filtered callback does not return the filter's Bool"
+            )
+
+
+func test_a_callback_that_owns_a_parameter_is_rejected() -> Bool:
+    match owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned):
+        None:
+            False
+        Some(program):
+            program.rejected_callback(
+                pure func(callee) -> Bool: borrows(callee).not(),
+                "pinned instance has an owned parameter"
+            )
+
+
+func test_a_callback_with_a_second_parameter_is_rejected() -> Bool:
+    match owned_program(ROOT, SOURCE, own.InferredLabels):
+        None: False
+        Some(program): program.rejected_callback(takes(2), "call is missing its argument")
+
+
+func test_a_callback_with_three_parameters_is_rejected() -> Bool:
+    match owned_program(ROOT, SOURCE, own.InferredLabels):
+        None:
+            False
+        Some(program):
+            program.rejected_callback(
+                takes(3),
+                "a parallel callback takes an element and at most its environment"
+            )
+
+
+-- The closure tests Strings, so a filter that names its Bool as its elements
+-- does not match it.
+func test_a_closure_of_another_element_type_is_rejected() -> Bool:
+    match owned_program(ROOT, CLOSURE_SOURCE, own.InferredLabels):
+        None:
+            False
+        Some(program):
+            match (
+                program
+                    .found_pooled_call()
+                    .map(pure func(call): call.callback)
+            ):
+                Some(specialized.ClosureCallback(types)):
+                    program.rejected_closure(
+                        specialized.ClosureCallback({ types | element = types.result }),
+                        "call argument type does not match its contract"
+                    )
+                _:
+                    False
+
+
+TESTS: TestSuite = {
+    description = "Verified parallel filters",
+    tests = [
+        ("a filter naming its callback verifies", test_a_filter_naming_its_callback_verifies),
+        (
+            "the callback borrows its element when every other parameter owns",
+            test_the_callback_borrows_its_element_when_every_other_parameter_owns
+        ),
+        (
+            "a callback that returns no Bool is rejected",
+            test_a_callback_that_returns_no_bool_is_rejected
+        ),
+        (
+            "a callback that owns a parameter is rejected",
+            test_a_callback_that_owns_a_parameter_is_rejected
+        ),
+        (
+            "a callback with a second parameter is rejected",
+            test_a_callback_with_a_second_parameter_is_rejected
+        ),
+        (
+            "a callback with three parameters is rejected",
+            test_a_callback_with_three_parameters_is_rejected
+        ),
+        (
+            "a closure of another element type is rejected",
+            test_a_closure_of_another_element_type_is_rejected
+        )
+    ]
+}

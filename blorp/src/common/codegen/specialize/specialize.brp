@@ -84,6 +84,7 @@ import:
             FloatToString,
             ConcurrencyJoin,
             ConcurrencyParallelMap,
+            ConcurrencyParallelFilter,
             KernelCall
         ),
         MapTypes,
@@ -94,6 +95,7 @@ import:
             StringListRuntimeType,
             UInt8ListRuntimeType,
             PureCallableRuntimeType,
+            PurePredicateRuntimeType,
             GuardedRuntimeType
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult, PairResult)
@@ -311,12 +313,11 @@ record TaskJoin {
 }
 
 
--- A parallel map's callback: its own instance, called directly with its
--- environment borrowed, or a stored closure the call lends, called through
--- its operations, with the map's element and result types, which a direct
+-- A parallel map's or filter's callback: its own instance, called directly
+-- with its environment borrowed, or a stored closure the call lends, called
+-- through its operations, with its element and result types, which a direct
 -- callback's instance gives. The call's arguments are the List, then the
--- instance's environment, if it takes one, or the closure; its value is the
--- List of the callback's results.
+-- instance's environment, if it takes one, or the closure.
 union MapCallback:
     DirectCallback(FunctionInstanceId)
     ClosureCallback(MapTypes[TypeRef])
@@ -326,7 +327,11 @@ union CallTarget:
     UserFunction(FunctionInstanceId)
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
     JoinTasks(TaskJoin)
+    -- Its value is the List of the callback's results.
     MapElements(MapCallback)
+    -- Its value is the List of the elements the callback returns this
+    -- designated Bool's True for, in order.
+    FilterElements(MapCallback, DesignatedBoolean[VariantInstanceId])
     -- A kernel operation on the cell that is this record instance, whose
     -- LockedValue layout is the one source of its value's type.
     CellCall(KernelOperation, RecordInstanceId)
@@ -361,7 +366,7 @@ private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
 -- cannot name: specialization replaces every kernel operation before a phase
 -- reads its signature, as it replaces join.
 pure func runtime_type_ref(
-    value_type: builtins.RuntimeType[TypeRef],
+    value_type: builtins.RuntimeType[VariantInstanceId, TypeRef],
     span: Span
 ) -> Result[TypeRef, Diagnostic]:
     match value_type:
@@ -377,6 +382,8 @@ pure func runtime_type_ref(
             Ok(ListType(IntegerType(UInt8Format)))
         PureCallableRuntimeType(callable):
             Ok(CallableType(callable.parameters, callable.result))
+        PurePredicateRuntimeType(element, boolean):
+            Ok(CallableType([element], UnionType(boolean.true_variant.variant_owner())))
         GuardedRuntimeType(_):
             Err(internal_error(span, "a kernel cell reached a runtime signature"))
 
@@ -397,9 +404,9 @@ pure func runtime_signature(
         PairResult(_, _): Err(internal_error(span, "a join reached the runtime operations"))
 
     parameters ?= contract.parameters.translated_list(
-        pure func(parameter: builtins.RuntimeType[TypeRef]) -> Result[TypeRef, Diagnostic]: parameter.runtime_type_ref(
-            span
-        )
+        pure func(
+            parameter: builtins.RuntimeType[VariantInstanceId, TypeRef]
+        ) -> Result[TypeRef, Diagnostic]: parameter.runtime_type_ref(span)
     )
 
     Ok({ parameters = parameters, return_type = result })
@@ -4235,14 +4242,20 @@ private pure func prepare_call(
                         tasks = tasks.prepare_task(choice, request, checked, span)
 
             tasks
-        -- Unlike a join's task, a parallel map's callback may be a stored
-        -- closure: the map calls it as a body calls a callable parameter.
-        model.RuntimeFunction(builtins.ConcurrencyParallelMap(_)):
+        -- Unlike a join's task, a parallel map's or filter's callback may be a
+        -- stored closure: the native calls it as a body calls a callable
+        -- parameter.
+        model.RuntimeFunction(builtins.ConcurrencyParallelMap(_)) | model.RuntimeFunction(builtins.ConcurrencyParallelFilter(_, _)):
             match call.operands:
                 [model.ValueOperand(_), model.CallableOperand(_, model.ForwardedCallable(parameter), span)]:
                     prepared.prepare_parameter_call(parameter, request, checked, span)
                 _:
-                    Err(internal_error(call.span, "a parallel map takes a List and its callback"))
+                    Err(
+                        internal_error(
+                            call.span,
+                            "a parallel map or filter takes a List and its callback"
+                        )
+                    )
         model.RuntimeFunction(_):
             Ok(prepared)
         model.ValueCall(_):
@@ -4850,7 +4863,11 @@ private pure func translate_call(
         model.RuntimeFunction(builtins.ConcurrencyJoin(_)):
             context.joined_tasks(call)
         model.RuntimeFunction(builtins.ConcurrencyParallelMap(types)):
-            context.mapped_callback(call, types)
+            context
+                .pooled_callback(call, types)
+                .map(pure func(callback): MapElements(callback))
+        model.RuntimeFunction(builtins.ConcurrencyParallelFilter(element, boolean)):
+            context.filtered_callback(call, element, boolean)
         model.RuntimeFunction(operation):
             concrete_result: Result[RuntimeOperation[VariantInstanceId, TypeRef], Diagnostic] = match operation:
                 IntegerAdd(format):
@@ -5070,7 +5087,7 @@ private pure func translate_call(
                     match boolean.translate_boolean(result_type, context.unions, call.span):
                         Ok(translated): Ok(builtins.StringEquals(translated))
                         Err(error): Err(error)
-                ConcurrencyJoin(_) | ConcurrencyParallelMap(_):
+                ConcurrencyJoin(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
                     Err(internal_error(call.span, "a native's call names its callables"))
                 KernelCall(_, _):
                     Err(internal_error(call.span, "a kernel operation names its cell"))
@@ -5224,13 +5241,14 @@ private pure func joined_tasks(
         _: Err(internal_error(call.span, "a join takes two tasks"))
 
 
--- A parallel map's call names its callback as a call of its callable
--- parameter does: the instance of a static one, or a stored closure.
-private pure func mapped_callback(
+-- A parallel map's or filter's call names its callback as a call of its
+-- callable parameter does: the instance of a static one, or a stored closure
+-- of `types`.
+private pure func pooled_callback(
     context: TranslationContext,
     call: model.CheckedCall,
     types: MapTypes[model.TypeRef]
-) -> Result[CallTarget, Diagnostic]:
+) -> Result[MapCallback, Diagnostic]:
     element ?= context.translated_type(types.element, call.span)
     result ?= context.translated_type(types.result, call.span)
 
@@ -5240,15 +5258,30 @@ private pure func mapped_callback(
                 Ok(ErasedCallableBinding(known, _)) | Ok(CapturedCallableBinding(known, _, _)):
                     context.keys
                         .runtime_instance(known.body, known.arguments, span)
-                        .map(pure func(id): MapElements(DirectCallback(id)))
+                        .map(pure func(id): DirectCallback(id))
                 Ok(RuntimeCallableBinding(_, _, _)):
-                    Ok(MapElements(ClosureCallback({ element = element, result = result })))
+                    Ok(ClosureCallback({ element = element, result = result }))
                 Ok(RuntimeValueBinding(_, _)):
                     Err(internal_error(span, "ordinary binding used as a callable formal"))
                 Err(error):
                     Err(error)
         _:
-            Err(internal_error(call.span, "a parallel map takes a List and its callback"))
+            Err(internal_error(call.span, "a parallel map or filter takes a List and its callback"))
+
+
+-- A parallel filter's callback returns the designated Bool, whose constructors
+-- the call names in the Bool's instance.
+private pure func filtered_callback(
+    context: TranslationContext,
+    call: model.CheckedCall,
+    element: model.TypeRef,
+    boolean: DesignatedBoolean[VariantId]
+) -> Result[CallTarget, Diagnostic]:
+    checked_bool = model.NominalType(model.UnionAggregate(boolean.true_variant.variant_owner()), [])
+    callback ?= context.pooled_callback(call, { element = element, result = checked_bool })
+    bool_type ?= context.translated_type(checked_bool, call.span)
+    translated ?= boolean.translate_boolean(bool_type, context.unions, call.span)
+    Ok(FilterElements(callback, translated))
 
 
 private pure func concrete_union_owner(
@@ -6947,10 +6980,10 @@ private pure func expression_steps(
                     [CallsInstance(id, call.span)]
                 JoinTasks(tasks):
                     [CallsInstance(tasks.left, call.span), CallsInstance(tasks.right, call.span)]
-                MapElements(DirectCallback(id)):
+                MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | RuntimeFunction(_) | CellCall(_, _):
+                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | RuntimeFunction(_) | CellCall(_, _):
                     []
 
             found

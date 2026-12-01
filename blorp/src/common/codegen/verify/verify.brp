@@ -4,6 +4,7 @@ import:
         decision_node_number,
         ListLengthTest(ExactLength, MinimumLength)
     ../../analysis/namespace/builtins as builtins:
+        DesignatedBoolean,
         integer_fits,
         RuntimeOperation,
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult, PairResult)
@@ -79,7 +80,7 @@ import:
         StoredPayload(UnmanagedPayload, OwnedPayload),
         reuse_cell_number
     ../specialize/specialize:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, CellCall),
+        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements, CellCall),
         cell_owned_operands,
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
@@ -537,6 +538,8 @@ private pure func call_signature(
             tasks.join_signature(value_type, span, functions, records)
         MapElements(callback):
             callback.map_signature(span, functions)
+        FilterElements(callback, boolean):
+            callback.filter_signature(boolean, span, functions, unions)
         CellCall(operation, cell):
             cell.cell_signature(operation, span, records)
         UserFunction(id):
@@ -632,6 +635,33 @@ private pure func map_signature(
             })
 
 
+-- A parallel filter's arguments are a map's, and its callback's result is the
+-- designated Bool; its value is the List of the elements it keeps.
+private pure func filter_signature(
+    callback: MapCallback,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    span: Span,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[FunctionSignature, Diagnostic]:
+    mapped ?= callback.map_signature(span, functions)
+
+    _ ?= boolean.true_variant.verify_two_variant_union(
+        [],
+        boolean.false_variant,
+        [],
+        unions,
+        span,
+        "a filter's Bool constructors do not cover one union"
+    )
+
+    bools: TypeRef = ListType(UnionType(boolean.true_variant.variant_owner()))
+
+    match (mapped.parameters, mapped.return_type == bools):
+        ([values, ..._], True): Ok({ parameters = mapped.parameters, return_type = values })
+        _: Err(verification_error(span, "a filtered callback does not return the filter's Bool"))
+
+
 -- A direct callback's pieces lend it the environment, if it takes one, and an
 -- element, so it is pinned borrowed as an instance taken as a callable is.
 private pure func direct_callback_signature(
@@ -650,7 +680,7 @@ private pure func direct_callback_signature(
             Err(
                 verification_error(
                     span,
-                    "a mapped callback takes an element and at most its environment"
+                    "a parallel callback takes an element and at most its environment"
                 )
             )
 
@@ -833,9 +863,10 @@ private pure func transferred_borrows(
                         Ok(arguments)
                 _:
                     Ok(arguments)
-        -- A join lends each environment to its task, and a parallel map its
-        -- List and its callback's environment or closure to its pieces.
-        JoinTasks(_) | MapElements(_):
+        -- A join lends each environment to its task, and a parallel map or
+        -- filter its List and its callback's environment or closure to its
+        -- pieces.
+        JoinTasks(_) | MapElements(_) | FilterElements(_, _):
             Ok(arguments)
         -- A managed value moved into a cell must arrive with its obligation:
         -- a lent one would leave the cell holding a value its lender drops.

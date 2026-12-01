@@ -1128,18 +1128,70 @@ fall idle, down to one element, so a nested `parallel_map`, or one in a
 block's task, spreads over the pool too; with one thread the List is one
 piece. It allocates its result once, sized to the input, and nothing for an
 empty input, so its allocation counts are the same at every thread count.
-Only the concurrency module may declare the native `concurrency.parallel_map`
+Only a library module may declare the native `concurrency.parallel_map`
 ("concurrency.parallel_map is private to the concurrency library").
 
+`parallel`, imported with its `ParallelList` from the `parallel` module, runs
+a pure pipeline over a List on the same pool and returns the pipeline's List,
+in the order of the input. The pipeline receives the List as a
+`ParallelList`, whose `map` and `filter` each run on the pool:
+
+```blorp
+import:
+    console/output: print
+    parallel: parallel, ParallelList
+
+
+pure func square(value: Int) -> Int:
+    value * value
+
+
+pure func is_even(value: Int) -> Bool:
+    value % 2 == 0
+
+
+func main() -> Int:
+    values = [3, 1, 4, 1, 5, 6, 2]
+    evens = values.parallel(pure func(items): items.map(square).filter(is_even))
+    print("${evens.length()}")
+    0
+```
+
+This prints `3`. A one-line pipeline's types are inferred. A pipeline with a
+block body states them, or is rejected with "block lambda needs a complete
+result type":
+
+```blorp
+evens = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]:
+    squares = items.map(square)
+    squares.filter(is_even)
+)
+```
+
+Only `parallel` makes or opens a `ParallelList`: a program that builds one
+or matches on one is told "ParallelList.Underlying is private to module
+parallel". Every callback must be pure: `items.filter(shout)` is rejected
+with "filter needs a pure function: shout is impure" and the help "use a for
+loop for impure work". `filter` tests its elements on the pool, then keeps
+the ones it returned True for, in order, in one pass on the calling thread.
+It allocates nothing for an empty input, a byte per element while it runs,
+and its result once, unless it keeps every element: its result is then the
+input itself. Its allocation counts are the same at every thread count, as a
+map's are. Only a library module may declare the native
+`concurrency.parallel_filter` ("concurrency.parallel_filter is private to the
+standard library"). The prelude does not import `parallel` yet, so a program
+imports it as above.
+
 The pool starts at a program's first block of two or more tasks, or its first
-non-empty parallel map, and `BLORP_THREADS` sets how many threads it runs, the
-calling thread included: one per online processor when it is unset or empty,
-none beside the caller for `1`, and at most 64. Any other value stops the
-program before it runs any of its code, with
+non-empty parallel map or filter, and `BLORP_THREADS` sets how many threads it
+runs, the calling thread included: one per online processor when it is unset
+or empty, none beside the caller for `1`, and at most 64. Any other value
+stops the program before it runs any of its code, with
 `error: BLORP_THREADS must be a positive integer or unset` and status 1. A
 pool thread's stack is the main thread's size, so pure recursion that fits on
-the main thread fits in a task. A parallel map also nests three runtime frames
-per halving of its List, about log2 of its length deep, which `map` does not.
+the main thread fits in a task. A parallel map or filter also nests three
+runtime frames per halving of its List, about log2 of its length deep, which
+`map` and `filter` do not.
 A program's output and allocation counts are the same at every thread count: a
 task borrows what it captures from the code around the block, which holds it
 until every task has finished, so a task that updates a captured value always

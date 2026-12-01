@@ -10,8 +10,14 @@ import:
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verify
-    ../../../../src/common/syntax/syntax: Span
-    ./native_call_inputs: borrows, called_instance, owned_program
+    ./native_call_inputs:
+        borrows,
+        found_pooled_call,
+        lends_its_element,
+        owned_program,
+        rejected_callback,
+        rejected_closure,
+        takes
 
 
 private ROOT: String = "build/parallel-maps/root.brp"
@@ -63,90 +69,6 @@ private CLOSURE_SOURCE: String =
     |
 
 
--- The program's one parallel map, by its callback, and the span of its call.
-private record FoundMap {
-    callback: specialized.MapCallback,
-    span: Span
-}
-
-
-private pure func found_map(program: own.OwnershipProgram) -> Option[FoundMap]:
-    var found: Option[FoundMap] = None
-
-    for function in program.functions:
-        for operation in function.operations:
-            match operation:
-                own.DefineValue(definition):
-                    match definition.operation:
-                        own.CallDefinition(specialized.MapElements(callback), _):
-                            found = Some({ callback = callback, span = definition.span })
-                        _:
-                            void
-                _:
-                    void
-
-    found
-
-
--- The program with its one parallel map calling `callback` instead.
-private pure func remapped(
-    program: own.OwnershipProgram,
-    callback: specialized.MapCallback
-) -> own.OwnershipProgram:
-    var functions: List[own.OwnedFunction] = []
-
-    for function in program.functions:
-        var operations: List[own.OwnershipOperation] = []
-
-        for operation in function.operations:
-            next: own.OwnershipOperation = match operation:
-                own.DefineValue(definition):
-                    match definition.operation:
-                        own.CallDefinition(specialized.MapElements(_), arguments):
-                            own.DefineValue(
-                                { definition |
-                                    operation = own.CallDefinition(
-                                        specialized.MapElements(callback),
-                                        arguments
-                                    )
-                                }
-                            )
-                        _:
-                            operation
-                _:
-                    operation
-
-            operations = operations.append(next)
-
-        functions = functions.append({ function | operations = operations })
-
-    { program | functions = functions }
-
-
--- Whether verifying `program` with its map calling the instance that
--- `matches` fails at the map's call with `message`.
-private pure func rejected(
-    program: own.OwnershipProgram,
-    matches: pure (own.OwnedFunction) -> Bool,
-    message: String
-) -> Bool:
-    match (program.found_map(), program.called_instance(matches)):
-        (Some(map), Some(callback)):
-            match verify(program.remapped(specialized.DirectCallback(callback))):
-                Ok(_):
-                    False
-                Err(error):
-                    (error.message == "ownership verification failed: " + message).and(
-                        error.span == map.span
-                    )
-        _:
-            False
-
-
-private pure func takes(count: Int) -> pure (own.OwnedFunction) -> Bool:
-    pure func(function: own.OwnedFunction) -> Bool: function.parameters.length() == count
-
-
 func test_a_map_naming_its_callback_verifies() -> Bool:
     match owned_program(ROOT, SOURCE, own.InferredLabels):
         None: False
@@ -156,24 +78,8 @@ func test_a_map_naming_its_callback_verifies() -> Bool:
 -- Labels that own every other parameter still lend the callback its element.
 func test_the_callback_borrows_its_element_when_every_other_parameter_owns() -> Bool:
     match owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned):
-        None:
-            False
-        Some(program):
-            match program.found_map():
-                None:
-                    False
-                Some(map):
-                    match map.callback:
-                        specialized.DirectCallback(id):
-                            match program.functions.get(specialized.function_number(id)):
-                                Some(callback):
-                                    (callback.parameters.length() == 1)
-                                        .and(borrows(callback))
-                                        .and(verify(program).is_ok())
-                                None:
-                                    False
-                        specialized.ClosureCallback(_):
-                            False
+        None: False
+        Some(program): program.lends_its_element()
 
 
 -- `described` takes the List's String elements but returns a String.
@@ -182,7 +88,7 @@ func test_a_callback_with_the_wrong_result_is_rejected() -> Bool:
         None:
             False
         Some(program):
-            program.rejected(
+            program.rejected_callback(
                 pure func(callee) -> Bool: (callee.parameters.map(own.parameter_type) == [
                     specialized.StringType
                 ]).and(callee.return_type == specialized.StringType),
@@ -196,7 +102,7 @@ func test_a_callback_that_owns_a_parameter_is_rejected() -> Bool:
         None:
             False
         Some(program):
-            program.rejected(
+            program.rejected_callback(
                 pure func(callee) -> Bool: borrows(callee).not(),
                 "pinned instance has an owned parameter"
             )
@@ -207,7 +113,7 @@ func test_a_callback_that_owns_a_parameter_is_rejected() -> Bool:
 func test_a_callback_with_a_second_parameter_is_rejected() -> Bool:
     match owned_program(ROOT, SOURCE, own.InferredLabels):
         None: False
-        Some(program): program.rejected(takes(2), "call is missing its argument")
+        Some(program): program.rejected_callback(takes(2), "call is missing its argument")
 
 
 func test_a_callback_with_three_parameters_is_rejected() -> Bool:
@@ -215,9 +121,9 @@ func test_a_callback_with_three_parameters_is_rejected() -> Bool:
         None:
             False
         Some(program):
-            program.rejected(
+            program.rejected_callback(
                 takes(3),
-                "a mapped callback takes an element and at most its environment"
+                "a parallel callback takes an element and at most its environment"
             )
 
 
@@ -228,25 +134,18 @@ func test_a_closure_of_another_element_type_is_rejected() -> Bool:
         None:
             False
         Some(program):
-            match program.found_map():
-                None:
+            match (
+                program
+                    .found_pooled_call()
+                    .map(pure func(call): call.callback)
+            ):
+                Some(specialized.ClosureCallback(types)):
+                    program.rejected_closure(
+                        specialized.ClosureCallback({ types | element = types.result }),
+                        "call argument type does not match its contract"
+                    )
+                _:
                     False
-                Some(map):
-                    match map.callback:
-                        specialized.DirectCallback(_):
-                            False
-                        specialized.ClosureCallback(types):
-                            mismatched = specialized.ClosureCallback(
-                                { types | element = types.result }
-                            )
-
-                            match (verify(program), verify(program.remapped(mismatched))):
-                                (Ok(_), Err(error)):
-                                    (error.message == "ownership verification failed: call argument type does not match its contract").and(
-                                        error.span == map.span
-                                    )
-                                _:
-                                    False
 
 
 TESTS: TestSuite = {

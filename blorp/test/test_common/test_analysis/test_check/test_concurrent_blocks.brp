@@ -2,9 +2,9 @@
 A `concurrent:` block checks each task as the body of a pure lambda and
 binds each task's result after the block, in the enclosing scope. Every rule
 a task breaks is worded for the task, never the lambda. A `parallel_map`
-callback must be pure, and its rejection names the map. Programs load the
-library on disk, as `make test` does; each rejection marks the span of its one
-diagnostic with `[[` and `]]`.
+callback must be pure, and its rejection names the map, as a ParallelList
+`filter`'s names the filter. Programs load the library on disk, as `make test`
+does; each rejection marks the span of its one diagnostic with `[[` and `]]`.
 ---
 import:
     test: TestSuite
@@ -575,6 +575,96 @@ func test_a_library_module_declares_parallel_map() -> Bool:
     diagnose(root, [{ path = "blorp/standard_library/pooled.brp", contents = library }]).is_ok()
 
 
+func test_an_impure_function_given_to_a_parallel_filter_names_the_filter() -> Bool:
+    marked: String =
+        |import:
+        |    parallel: parallel, ParallelList
+        |
+        |func shout(word: String) -> Bool:
+        |    print(word)
+        |    True
+        |
+        |func main() -> Int:
+        |    ["a"]
+        |        .parallel(pure func(items): items.filter([[shout]]))
+        |        .length()
+        |
+
+    rejects(marked, "filter needs a pure function: shout is impure", PARALLEL_CALLBACK_HELP)
+
+
+private PARALLEL_FILTER_DECLARATION: String =
+    |pure func kept[A](values: List[A], keep: pure (A) -> Bool) -> List[A]:
+    |    builtin("concurrency.parallel_filter")
+    |
+
+
+func test_a_user_module_cannot_declare_parallel_filter() -> Bool:
+    marked: String =
+        |pure func kept[A](values: List[A], keep: pure (A) -> Bool) -> List[A]:
+        |    builtin([["concurrency.parallel_filter"]])
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects(
+        marked,
+        "concurrency.parallel_filter is private to the standard library",
+        "call filter on the ParallelList inside parallel(values, pipeline)"
+    )
+
+
+-- Any library module may declare the native, as `parallel` does, and so may
+-- the concurrency module.
+func test_library_modules_declare_parallel_filter() -> Bool:
+    root =
+        |import:
+        |    pooled: kept
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    library = "import:\n    _base: List, Bool\n\n" + PARALLEL_FILTER_DECLARATION
+
+    in_library = diagnose(root, [
+        { path = "blorp/standard_library/pooled.brp", contents = library }
+    ])
+
+    in_concurrency = diagnose("func main() -> Int:\n    0\n", [
+        {
+            path = CONCURRENCY,
+            contents = "import:\n    _base: List, Bool\n\nprivate " + PARALLEL_FILTER_DECLARATION
+        }
+    ])
+
+    in_library
+        .is_ok()
+        .and(in_concurrency.is_ok())
+
+
+-- The callback returns Bool and the result holds the input's elements.
+func test_a_parallel_filter_native_of_another_shape_is_rejected() -> Bool:
+    header = "import:\n    _base: List, Int\n\npure func kept[A](values: List[A], keep: pure (A) -> Int) -> List[A]:\n    builtin("
+    library = header + "\"concurrency.parallel_filter\")\n"
+
+    root = "import:\n    pooled: kept\n\nfunc main() -> Int:\n    0\n"
+
+    match diagnose(root, [{ path = "blorp/standard_library/pooled.brp", contents = library }]):
+        Err(found):
+            (found.first.message == "builtin declaration does not match its runtime contract")
+                .and(
+                    (
+                        found.first.help
+                        == "declare parallel_filter[A] as a pure function with List[A] and pure (A) -> Bool parameters returning List[A]"
+                    )
+                )
+                .and(found.first.span.start == header.length())
+        Ok(_):
+            False
+
+
 TESTS: TestSuite = {
     description = "Concurrent block and parallel map checks",
     tests = [
@@ -635,6 +725,19 @@ TESTS: TestSuite = {
             "only the concurrency library declares parallel_map",
             test_only_the_concurrency_library_declares_parallel_map
         ),
-        ("a library module declares parallel_map", test_a_library_module_declares_parallel_map)
+        ("a library module declares parallel_map", test_a_library_module_declares_parallel_map),
+        (
+            "an impure function given to a parallel filter names the filter",
+            test_an_impure_function_given_to_a_parallel_filter_names_the_filter
+        ),
+        (
+            "a user module cannot declare parallel_filter",
+            test_a_user_module_cannot_declare_parallel_filter
+        ),
+        ("library modules declare parallel_filter", test_library_modules_declare_parallel_filter),
+        (
+            "a parallel_filter native of another shape is rejected",
+            test_a_parallel_filter_native_of_another_shape_is_rejected
+        )
     ]
 }
