@@ -66,8 +66,9 @@ import:
         system_signature
     ../../syntax/source: label_text
     ../../syntax/syntax:
+        BitwiseFormat(Int64Bits, UInt8Bits),
         BitwiseOperation(BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight),
-        IntegerFormat(Int64Format, UInt8Format),
+        IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format),
         Diagnostic,
         EntryResult(IntegerExitStatus, SuccessfulExit),
@@ -86,6 +87,7 @@ import:
             VoidConstant,
             Int64Constant,
             UInt8Constant,
+            Int32Constant,
             FloatConstant,
             StringConstant,
             RecordConstant,
@@ -351,8 +353,18 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some("blorp_uint8_divide")
                 IntegerRemainder(UInt8Format):
                     Some("blorp_uint8_remainder")
+                IntegerAdd(Int32Format):
+                    Some("blorp_int32_add")
+                IntegerSubtract(Int32Format):
+                    Some("blorp_int32_subtract")
+                IntegerMultiply(Int32Format):
+                    Some("blorp_int32_multiply")
+                IntegerDivide(Int32Format):
+                    Some("blorp_int32_divide")
+                IntegerRemainder(Int32Format):
+                    Some("blorp_int32_remainder")
                 -- C converts a narrower argument to int64_t exactly.
-                IntegerToString(Int64Format) | IntegerToString(UInt8Format):
+                IntegerToString(Int64Format) | IntegerToString(UInt8Format) | IntegerToString(Int32Format):
                     Some("blorp_int_to_string")
                 FloatAdd(Float64Format):
                     Some("blorp_float_add")
@@ -376,8 +388,8 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some("blorp_float_to_int")
                 IntToFloat:
                     Some("blorp_int_to_float")
-                IntegerBitwise(bitwise):
-                    Some(bitwise.bitwise_c_function())
+                IntegerBitwise(bits, bitwise):
+                    Some(bitwise.bitwise_c_function(bits))
                 StringLength | StringByteLength:
                     Some("blorp_string_byte_length")
                 StringCodepointLength:
@@ -908,6 +920,7 @@ private pure func integer_c_type(format: IntegerFormat) -> String:
     match format:
         Int64Format: "int64_t"
         UInt8Format: "uint8_t"
+        Int32Format: "int32_t"
 
 
 pure func float_c_type(format: FloatFormat) -> String:
@@ -1543,6 +1556,8 @@ private pure func append_operation(
         -- Verification proved that the value fits, so the cast never changes it.
         IntegerDefinition(UInt8Format, value):
             Ok("${output}((uint8_t)${value})")
+        IntegerDefinition(Int32Format, value):
+            Ok("${output}((int32_t)${value})")
         FloatDefinition(Float64Format, value):
             Ok(output.concat(value.c_float_literal()))
         StringDefinition(_):
@@ -1600,9 +1615,10 @@ private pure func append_operation(
                     .append_local_name(argument.argument_value())
 
             Ok(invocation.concat(")"))
-        -- C defines the conversion into each format named here: into Int64, which
+        -- C defines the conversion into each format cast here: into Int64, which
         -- holds every source value, exactly, and into the unsigned UInt8, modulo 256.
-        -- A signed format narrower than Int64 would need a helper instead.
+        -- A signed format narrower than Int64 needs a helper instead, since C
+        -- leaves a conversion into it implementation-defined for a value outside it.
         CallDefinition(RuntimeFunction(IntegerConvert(_, target)), [argument]):
             match target:
                 Int64Format | UInt8Format:
@@ -1610,6 +1626,13 @@ private pure func append_operation(
                         output
                             .concat("(${integer_c_type(target)})")
                             .append_local_name(argument.argument_value())
+                    )
+                Int32Format:
+                    Ok(
+                        output
+                            .concat("blorp_int32_wrap(")
+                            .append_local_name(argument.argument_value())
+                            .concat(")")
                     )
         CallDefinition(target, arguments):
             -- A runtime operand 0 that receives its obligation calls the
@@ -4042,13 +4065,47 @@ INTEGER_BITS_RUNTIME: String =
     |
 
 
-private pure func bitwise_c_function(operation: BitwiseOperation) -> String:
-    match operation:
-        BitAnd: "blorp_int_bit_and"
-        BitOr: "blorp_int_bit_or"
-        BitXor: "blorp_int_bit_xor"
-        ShiftLeft: "blorp_int_shift_left"
-        ShiftRight: "blorp_int_shift_right"
+-- The C function of a bit operation in each format that has them.
+private pure func bitwise_c_function(operation: BitwiseOperation, bits: BitwiseFormat) -> String:
+    name = match operation:
+        BitAnd: "bit_and"
+        BitOr: "bit_or"
+        BitXor: "bit_xor"
+        ShiftLeft: "shift_left"
+        ShiftRight: "shift_right"
+
+    match bits:
+        Int64Bits: "blorp_int_${name}"
+        UInt8Bits: "blorp_uint8_${name}"
+
+
+-- UInt8's bit operations, on uint8_t operands. A uint8_t is promoted to int
+-- before it shifts, so a count outside 0 to 7 is undefined in C: it gives 0, as
+-- Int's does. The value is at most 255 and the count at most 7, so nothing
+-- overflows. A program may call only some, so they have external linkage.
+UINT8_BITS_RUNTIME: String =
+    |enum {BLORP_UINT8_BITS=8};
+    |uint8_t blorp_uint8_bit_and(uint8_t first,uint8_t second){return (uint8_t)(first&second);}
+    |uint8_t blorp_uint8_bit_or(uint8_t first,uint8_t second){return (uint8_t)(first|second);}
+    |uint8_t blorp_uint8_bit_xor(uint8_t first,uint8_t second){return (uint8_t)(first^second);}
+    |uint8_t blorp_uint8_shift_left(uint8_t value,int64_t count){return count<0||count>=BLORP_UINT8_BITS?0:(uint8_t)(value<<count);}
+    |uint8_t blorp_uint8_shift_right(uint8_t value,int64_t count){return count<0||count>=BLORP_UINT8_BITS?0:(uint8_t)(value>>count);}
+    |
+
+
+-- A sum, difference or product is exact in int64_t and then wrapped, so no
+-- signed type overflows; the wrap converts only representable values, as
+-- blorp_int_signed does. Division and remainder stay in 32 bits and guard zero
+-- and the sole overflowing quotient, as Int's do. A program may call only some,
+-- so they have external linkage.
+INT32_ARITHMETIC_RUNTIME: String =
+    |int32_t blorp_int32_wrap(int64_t value){uint32_t bits=(uint32_t)value;return bits<=INT32_MAX?(int32_t)bits:-INT32_C(1)-(int32_t)(UINT32_MAX-bits);}
+    |int32_t blorp_int32_add(int32_t first,int32_t second){return blorp_int32_wrap((int64_t)first+second);}
+    |int32_t blorp_int32_subtract(int32_t first,int32_t second){return blorp_int32_wrap((int64_t)first-second);}
+    |int32_t blorp_int32_multiply(int32_t first,int32_t second){return blorp_int32_wrap((int64_t)first*second);}
+    |int32_t blorp_int32_divide(int32_t first,int32_t second){if(second==0)return 0;if(first==INT32_MIN&&second==-1)return INT32_MIN;return first/second;}
+    |int32_t blorp_int32_remainder(int32_t first,int32_t second){if(second==0||(first==INT32_MIN&&second==-1))return 0;return first%second;}
+    |
 
 
 -- Unsigned int holds every intermediate result, so nothing overflows, and the
@@ -4084,6 +4141,8 @@ private fixed record RuntimeRequirements {
     integer_arithmetic: Bool,
     integer_bits: Bool,
     uint8_arithmetic: Bool,
+    uint8_bits: Bool,
+    int32_arithmetic: Bool,
     string_output: Bool,
     string_error_output: Bool,
     integer_parsing: Bool,
@@ -4109,6 +4168,8 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         integer_arithmetic = False,
         integer_bits = False,
         uint8_arithmetic = False,
+        uint8_bits = False,
+        int32_arithmetic = False,
         string_output = False,
         string_error_output = False,
         integer_parsing = False,
@@ -4143,10 +4204,14 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | integer_addition = True }
             IntegerSubtract(Int64Format) | IntegerMultiply(Int64Format) | IntegerDivide(Int64Format) | IntegerRemainder(Int64Format):
                 requirements = { requirements | integer_arithmetic = True }
-            IntegerBitwise(_):
+            IntegerBitwise(Int64Bits, _):
                 requirements = { requirements | integer_arithmetic = True, integer_bits = True }
+            IntegerBitwise(UInt8Bits, _):
+                requirements = { requirements | uint8_bits = True }
             IntegerAdd(UInt8Format) | IntegerSubtract(UInt8Format) | IntegerMultiply(UInt8Format) | IntegerDivide(UInt8Format) | IntegerRemainder(UInt8Format):
                 requirements = { requirements | uint8_arithmetic = True }
+            IntegerAdd(Int32Format) | IntegerSubtract(Int32Format) | IntegerMultiply(Int32Format) | IntegerDivide(Int32Format) | IntegerRemainder(Int32Format) | IntegerConvert(_, Int32Format):
+                requirements = { requirements | int32_arithmetic = True }
             StringPrint:
                 requirements = { requirements | string_output = True }
             StringPrintError:
@@ -5004,6 +5069,8 @@ private pure func static_shape(
             Ok(StaticLeaf("".append_integer(number)))
         (IntegerType(UInt8Format), UInt8Constant(byte)):
             Ok(StaticLeaf("((uint8_t)${byte})"))
+        (IntegerType(Int32Format), Int32Constant(number)):
+            Ok(StaticLeaf("((int32_t)${number})"))
         (FloatType(Float64Format), FloatConstant(number)):
             Ok(StaticLeaf(number.c_float_literal()))
         (StringType, StringConstant(text)):
@@ -5490,6 +5557,12 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
 
     if requirements.uint8_arithmetic:
         fragments = fragments.append(UINT8_ARITHMETIC_RUNTIME)
+
+    if requirements.uint8_bits:
+        fragments = fragments.append(UINT8_BITS_RUNTIME)
+
+    if requirements.int32_arithmetic:
+        fragments = fragments.append(INT32_ARITHMETIC_RUNTIME)
 
     if requirements.string_output:
         fragments = fragments.append(STRING_PRINT_RUNTIME)

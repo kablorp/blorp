@@ -6,7 +6,7 @@ import:
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         internal_error,
-        IntegerFormat(Int64Format, UInt8Format),
+        IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format),
         UnionKind(FixedUnion),
         ParsedBuiltinType(
@@ -17,7 +17,9 @@ import:
             ListBuiltin,
             GuardedBuiltin
         ),
-        BitwiseOperation,
+        BitwiseFormat(Int64Bits, UInt8Bits),
+        bitwise_integer_format,
+        BitwiseOperation(BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight),
         FloatBinaryFunction,
         FloatUnaryFunction,
         ParsedRuntimeOperation(
@@ -162,6 +164,7 @@ pure func integer_primitive(format: IntegerFormat) -> PrimitiveType:
     match format:
         Int64Format: BuiltinInt
         UInt8Format: BuiltinUInt8
+        Int32Format: BuiltinInt32
 
 
 pure func float_primitive(format: FloatFormat) -> PrimitiveType:
@@ -174,6 +177,7 @@ pure func integer_fixed_storage(format: IntegerFormat) -> Bool:
     match format:
         Int64Format: True
         UInt8Format: True
+        Int32Format: True
 
 
 pure func float_fixed_storage(format: FloatFormat) -> Bool:
@@ -182,6 +186,8 @@ pure func float_fixed_storage(format: FloatFormat) -> Bool:
 
 
 private UINT8_MAXIMUM: Int = 255
+private INT32_MINIMUM: Int = -2147483648
+private INT32_MAXIMUM: Int = 2147483647
 
 
 -- The least and greatest value of a format. Int is the parser's literal
@@ -198,6 +204,7 @@ pure func integer_limits(format: IntegerFormat) -> IntegerLimits:
     match format:
         Int64Format: { minimum = INT_MIN, maximum = INT_MAX }
         UInt8Format: { minimum = 0, maximum = UINT8_MAXIMUM }
+        Int32Format: { minimum = INT32_MINIMUM, maximum = INT32_MAXIMUM }
 
 
 pure func integer_fits(format: IntegerFormat, value: Int) -> Bool:
@@ -217,8 +224,9 @@ union RuntimeOperation[Variant, Element]:
     -- From the first format to the second, modulo the second's range: exact
     -- when the second holds every value of the first.
     IntegerConvert(IntegerFormat, IntegerFormat)
-    -- Defined for every operand: a shift count outside 0 to 63 gives 0.
-    IntegerBitwise(BitwiseOperation)
+    -- Defined for every operand: a shift count outside 0 to the format's width
+    -- less one gives 0.
+    IntegerBitwise(BitwiseFormat, BitwiseOperation)
     FloatAdd(FloatFormat)
     FloatSubtract(FloatFormat)
     FloatMultiply(FloatFormat)
@@ -292,6 +300,7 @@ record MapTypes[Element] {
 fixed union PrimitiveType:
     BuiltinInt
     BuiltinUInt8
+    BuiltinInt32
     BuiltinFloat
     BuiltinString
     BuiltinVoid
@@ -340,6 +349,17 @@ record RuntimeContract[Variant, Element] {
 }
 
 
+-- A shift's count is an Int in every format; the other operations take a second
+-- value of the format.
+private pure func bitwise_second_primitive(
+    operation: BitwiseOperation,
+    format: BitwiseFormat
+) -> PrimitiveType:
+    match operation:
+        BitAnd | BitOr | BitXor: integer_primitive(format.bitwise_integer_format())
+        ShiftLeft | ShiftRight: BuiltinInt
+
+
 -- The sole authority for runtime signatures. Element and designated
 -- constructor identities are accepted before constructing an operation; no
 -- phase supplies a missing E.
@@ -356,11 +376,16 @@ pure func runtime_contract[Variant, Element](
                 ],
                 return_type = ValueResult(PrimitiveRuntimeType(integer_primitive(format)))
             }
-        IntegerBitwise(_):
+        IntegerBitwise(bits, bitwise):
+            format = bits.bitwise_integer_format()
+
             {
                 purity = Pure,
-                parameters = [PrimitiveRuntimeType(BuiltinInt), PrimitiveRuntimeType(BuiltinInt)],
-                return_type = ValueResult(PrimitiveRuntimeType(BuiltinInt))
+                parameters = [
+                    PrimitiveRuntimeType(integer_primitive(format)),
+                    PrimitiveRuntimeType(bitwise.bitwise_second_primitive(bits))
+                ],
+                return_type = ValueResult(PrimitiveRuntimeType(integer_primitive(format)))
             }
         FloatAdd(format) | FloatSubtract(format) | FloatMultiply(format) | FloatDivide(format) | FloatRemainder(format):
             {
@@ -813,6 +838,27 @@ pure func reuses_first_operand[Variant, Element](
         _: False
 
 
+-- Two operands of the format, except that a shift's count is an Int. An Int
+-- shift reads "two Int parameters", as its and, or and xor do.
+private pure func bitwise_declaration_help(
+    bits: BitwiseFormat,
+    operation: BitwiseOperation
+) -> String:
+    spelling = bits
+        .bitwise_integer_format()
+        .integer_spelling()
+
+    match operation:
+        BitAnd | BitOr | BitXor:
+            "declare a pure nongeneric function with two ${spelling} parameters returning ${spelling}"
+        ShiftLeft | ShiftRight:
+            match bits:
+                Int64Bits:
+                    "declare a pure nongeneric function with two Int parameters returning Int"
+                UInt8Bits:
+                    "declare a pure nongeneric function with ${spelling} and Int parameters returning ${spelling}"
+
+
 pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
     match operation:
         StringPrintBuiltin | StringPrintErrorBuiltin:
@@ -831,8 +877,8 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             "declare a pure nongeneric function with one Float parameter returning Int"
         IntToFloatBuiltin:
             "declare a pure nongeneric function with one Int parameter returning Float"
-        IntegerBitwiseBuiltin(_):
-            "declare a pure nongeneric function with two Int parameters returning Int"
+        IntegerBitwiseBuiltin(bits, bitwise):
+            bitwise_declaration_help(bits, bitwise)
         FloatToStringBuiltin(format):
             "declare a pure function with one ${format.float_spelling()} parameter returning String"
         IntegerToStringBuiltin(format):
@@ -938,6 +984,7 @@ private pure func system_declaration_help(operation: SystemOperation) -> String:
 fixed union FoundationTypeRole:
     IntRole
     UInt8Role
+    Int32Role
     FloatRole
     StringRole
     VoidRole
@@ -1301,6 +1348,7 @@ private pure func integer_role(format: IntegerFormat) -> FoundationTypeRole:
     match format:
         Int64Format: IntRole
         UInt8Format: UInt8Role
+        Int32Format: Int32Role
 
 
 pure func integer_spelling(format: IntegerFormat) -> String:
@@ -1324,6 +1372,7 @@ private pure func foundation_type_spelling(role: FoundationTypeRole) -> String:
     match role:
         IntRole: "Int"
         UInt8Role: "UInt8"
+        Int32Role: "Int32"
         FloatRole: "Float"
         StringRole: "String"
         VoidRole: "Void"

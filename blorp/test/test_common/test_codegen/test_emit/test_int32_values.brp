@@ -1,0 +1,184 @@
+---
+Int32 values in C: a literal is an int32_t value, a conversion into Int32 calls
+the wrapping helper, a List stores int32_t elements, and arithmetic calls the
+wrapping helpers only when a program uses them. UInt8's bit operations call
+their own uint8_t helpers, never Int's.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../support/integer_inputs: integer_program
+    ../../../support/text_search: has_text, occurrences
+
+
+private pure func emitted(source: String) -> String:
+    match integer_program(source):
+        Ok(parsed):
+            match generate_c(parsed):
+                Ok(c): c
+                Err(_): ""
+        Err(_):
+            ""
+
+
+private LITERAL: String =
+    |pure func to_int(value: Int32) -> Int:
+    |    builtin("int32.to_int")
+    |pure func lowest() -> Int32:
+    |    -2147483648
+    |func main() -> Int:
+    |    lowest().to_int()
+    |
+
+
+private ARITHMETIC: String =
+    |pure func to_int(value: Int32) -> Int:
+    |    builtin("int32.to_int")
+    |pure func next(count: Int32) -> Int32:
+    |    count + 1
+    |func main() -> Int:
+    |    next(2147483647).to_int()
+    |
+
+
+private CONVERSION: String =
+    |pure func to_int(value: Int32) -> Int:
+    |    builtin("int32.to_int")
+    |pure func wrap_to_int32(value: Int) -> Int32:
+    |    builtin("int.wrap_to_int32")
+    |func main() -> Int:
+    |    wrap_to_int32(4294967297).to_int()
+    |
+
+
+-- The helper's head: its wrapping is the e2e fixture's and the C test's to
+-- prove, not its source text.
+private ADD_HELPER: String = "int32_t blorp_int32_add(int32_t first,int32_t second){"
+
+
+pure func test_an_int32_literal_is_an_int32_t_value() -> Bool:
+    c = emitted(LITERAL)
+
+    c
+        .has_text("=((int32_t)-2147483648);")
+        .and(
+            c
+                .has_text("INT64_C(-2147483648)")
+                .not()
+        )
+
+
+-- C leaves a conversion into a signed type implementation-defined for an
+-- out-of-range value, so a conversion into Int32 calls the wrapping helper and
+-- one out of Int32 is a cast.
+pure func test_a_conversion_into_int32_wraps_and_out_of_it_casts() -> Bool:
+    c = emitted(CONVERSION)
+
+    c
+        .has_text("=blorp_int32_wrap(")
+        .and(c.has_text("=(int64_t)blorp_vl_"))
+        .and(
+            c
+                .has_text("=(int32_t)")
+                .not()
+        )
+
+
+pure func test_int32_arithmetic_selects_its_wrapping_helpers_once() -> Bool:
+    (emitted(ARITHMETIC).occurrences(ADD_HELPER) == 1)
+        .and(emitted(LITERAL).occurrences(ADD_HELPER) == 0)
+        .and(emitted(LITERAL).occurrences("blorp_int32_wrap(int64_t value)") == 0)
+
+
+pure func test_an_int32_list_stores_int32_t_elements() -> Bool:
+    source: String =
+        |pure func first(values: List[Int32]) -> Int:
+        |    0
+        |func main() -> Int:
+        |    values: List[Int32] = [1, -2]
+        |    first(values)
+        |
+
+    c = emitted(source)
+
+    c
+        .has_text("struct blorp_l_0_i32{")
+        .and(c.has_text("int32_t values[];}"))
+
+
+private UINT8_BITS: String =
+    |pure func to_int(value: UInt8) -> Int:
+    |    builtin("uint8.to_int")
+    |pure func bit_and(left: UInt8, right: UInt8) -> UInt8:
+    |    builtin("uint8.bit_and")
+    |pure func shift_left(value: UInt8, count: Int) -> UInt8:
+    |    builtin("uint8.shift_left")
+    |func main() -> Int:
+    |    first: UInt8 = 12
+    |    first.bit_and(10).shift_left(1).to_int()
+    |
+
+
+private INT_BITS: String =
+    |pure func bit_and(left: Int, right: Int) -> Int:
+    |    builtin("int.bit_and")
+    |func main() -> Int:
+    |    bit_and(12, 10)
+    |
+
+
+-- A UInt8 bit operation is its own helper over uint8_t operands. Emitting Int's
+-- helper instead would read the byte as an int64_t and return one.
+pure func test_uint8_bit_operations_call_the_uint8_helpers() -> Bool:
+    c = emitted(UINT8_BITS)
+
+    (c.occurrences("uint8_t blorp_uint8_bit_and(uint8_t first,uint8_t second){") == 1)
+        .and(c.has_text("=blorp_uint8_bit_and("))
+        .and(c.has_text("=blorp_uint8_shift_left("))
+        .and(
+            c
+                .has_text("blorp_int_bit_and")
+                .not()
+        )
+        .and(
+            c
+                .has_text("blorp_int_shift_left")
+                .not()
+        )
+
+
+pure func test_int_bit_operations_still_call_the_int_helpers() -> Bool:
+    c = emitted(INT_BITS)
+
+    c
+        .has_text("=blorp_int_bit_and(")
+        .and(
+            c
+                .has_text("blorp_uint8_bit_and")
+                .not()
+        )
+
+
+TESTS: TestSuite = {
+    description = "Blorp Int32 and UInt8 bit operation emission",
+    tests = [
+        ("an Int32 literal is an int32_t value", test_an_int32_literal_is_an_int32_t_value),
+        (
+            "a conversion into Int32 wraps and out of it casts",
+            test_a_conversion_into_int32_wraps_and_out_of_it_casts
+        ),
+        (
+            "Int32 arithmetic selects its wrapping helpers once",
+            test_int32_arithmetic_selects_its_wrapping_helpers_once
+        ),
+        ("an Int32 List stores int32_t elements", test_an_int32_list_stores_int32_t_elements),
+        (
+            "UInt8 bit operations call the UInt8 helpers",
+            test_uint8_bit_operations_call_the_uint8_helpers
+        ),
+        (
+            "Int bit operations still call the Int helpers",
+            test_int_bit_operations_still_call_the_int_helpers
+        )
+    ]
+}

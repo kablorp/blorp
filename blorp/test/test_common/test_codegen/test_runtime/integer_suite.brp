@@ -1,0 +1,102 @@
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/emit/emit: INT32_ARITHMETIC_RUNTIME, UINT8_BITS_RUNTIME
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/integer_test.c, which includes the fragments as
+-- integer_runtime.c and calls their C functions directly, under ASan and UBSan
+-- with no recovery: an undefined shift or overflow aborts the case.
+private func ready(c_compiler: String, directory: String) -> Result[String, String]:
+    _ ?= write_file(
+        directory + "/integer_runtime.c",
+        "#include <stdint.h>\n" + INT32_ARITHMETIC_RUNTIME + UINT8_BITS_RUNTIME
+    )
+
+    executable = directory + "/integer_test"
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/integer_test.c",
+            "-o",
+            executable
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("integer native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("integer native build: " + built.stderr)
+
+
+-- A case passes with exit 0 and nothing on either stream.
+private func native_case(executable: String, name: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, case, 0)
+
+    if (ran.stdout == "").and(ran.stderr == ""):
+        Ok(void)
+    else:
+        Err(name + ": wrote output: " + ran.stdout + ran.stderr)
+
+
+private func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+private func integer_tests(executable: String) -> List[(String, () -> Bool)]:
+    [
+        (
+            "Int32 wrap keeps the low 32 bits at every edge",
+            func(): reported(native_case(executable, "int32_wrap"))
+        ),
+        (
+            "Int32 add, subtract and multiply wrap at both ends",
+            func(): reported(native_case(executable, "int32_add_subtract_multiply"))
+        ),
+        (
+            "Int32 division and remainder are defined for zero and INT32_MIN / -1",
+            func(): reported(native_case(executable, "int32_division"))
+        ),
+        (
+            "UInt8 shifts give zero for a count outside 0 to 7",
+            func(): reported(native_case(executable, "uint8_shifts"))
+        ),
+        (
+            "UInt8 and, or and xor keep the byte",
+            func(): reported(native_case(executable, "uint8_bits"))
+        )
+    ]
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    -- A probe that does not build is one failing test.
+    tests: List[(String, () -> Bool)] = match ready(c_compiler, directory):
+        Err(error): [("the integer probe builds", func(): reported(Err(error)))]
+        Ok(executable): integer_tests(executable)
+
+    { description = "Int32 and UInt8 bit runtime", tests = tests }

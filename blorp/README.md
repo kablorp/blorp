@@ -436,8 +436,8 @@ everywhere. Its operations wrap and never fail, like Int's:
   `byte + 1`, `byte == 0`, `[137, 80]` as a `List[UInt8]` and `Some(200)` where
   an `Option[UInt8]` is expected all compile. A literal that nothing constrains
   is `Int`. A literal outside the type is an error at the literal: `x: UInt8 =
-  300` says "300 does not fit in UInt8" and helps with "UInt8 holds 0 to 255",
-  and so does `-1`.
+  300` says "300 does not fit in UInt8" and helps with "UInt8 holds 0 to 255; use
+  an Int for values outside it", and so does `-1`.
 - `+`, `-`, `*`, `/` and `%` wrap modulo 256, so `0 - 1` is `255` and
   `200 + 100` is `44`. Division or remainder by zero gives 0.
 - There is no negation: `-byte` is an error that says to write `0 - byte`.
@@ -1819,7 +1819,9 @@ The library is ordinary Blorp under [`standard_library/`](standard_library/).
 it may declare builtin types. `prelude.brp` is the implicit import of user modules,
 `_methods.brp` that of library modules, and the operation modules
 implement the traits and provide functions, some with `builtin("label")` bodies
-that name a compiler-known operation. The
+that name a compiler-known operation. The compiler also accepts
+`type Int32 = builtin`, the `int32.*` labels and UInt8's `uint8.bit_*` labels,
+which the library does not declare yet. The
 [standard library README](standard_library/README.md) owns every contract.
 
 Raw filesystem handle builtins are private library mechanisms: `fs.open_read`,
