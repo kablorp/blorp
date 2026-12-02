@@ -14,6 +14,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_methods` | the implicit import of library modules | pure | none |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
+| `_display_width_tables` | the generated code point ranges that `display_width` bisects; Unicode 18.0.0 | internal, pure | none |
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure | none |
 | `bool`, `float`, `float32`, `int`, `int32`, `uint8` | number, bit and Boolean operations | pure | none |
 | `bytes`, `string` | byte sequences and text | pure | none |
@@ -25,6 +26,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `validate` | `ValidationResult`, `Predicate`, and `Validator` for pure, error-agnostic data validation with `private_create` outcomes; an explicit import, not in the prelude | pure | none |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
 | `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
+| `display_width` | terminal columns of text: `display_width`, `truncate_to_width`, `pad_to_width`, `codepoint_width` | pure | none |
 | `json` | RFC 8259 JSON | pure | none |
 | `toml` | TOML v1.0.0 with RFC 3339 date/time types | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
@@ -46,7 +48,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 Three things the table does not say:
 
 - `_base` is importable: any module may import it. `_launch`,
-  `_native_errors` and `_sha_blocks` (and any library module with a
+  `_native_errors`, `_sha_blocks` and `_display_width_tables` (and any library module with a
   `_`-prefixed path segment) are internal: the loader rejects imports of them
   from user modules (`internal standard library modules cannot be imported`).
 - `console/` is the standard streams of the program, piped or not.
@@ -510,6 +512,41 @@ Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
 such as Float NaN are placed at the end by `to_sorted_list` and `insert`, so
 ordered queries stay valid; a NaN query finds nothing.
 
+### display_width
+
+`import display_width: display_width, truncate_to_width, pad_to_width` measures
+text in terminal columns, so a program can align and cut it. A code point takes
+
+- 0 columns when its general category is Mn, Me, Cf or Cc: combining marks,
+  format characters such as the zero width joiner and the variation selectors,
+  and control characters. A width is never negative, so a control character is
+  0, not an error as `wcwidth` has it;
+- 2 columns when its East Asian Width is W or F, or it has Emoji_Presentation;
+- 1 column otherwise.
+
+| Function | Meaning |
+| --- | --- |
+| `display_width(text) -> Int` | The sum over the code points: `"日本"` is 4, `"e"` and U+0301 together are 1. |
+| `truncate_to_width(text, columns) -> String` | The longest prefix of whole code points that fits. A wide character that would cross the limit is dropped, not halved, and the marks after a kept character stay. Fewer than 0 columns count as 0. |
+| `pad_to_width(text, columns) -> String` | `text` and spaces on the right up to `columns`; never truncates. |
+| `codepoint_width(code_point) -> Int` | One code point's 0, 1 or 2; a value that is no code point is 1. |
+
+The ranges are generated from the Unicode Character Database 18.0.0 by
+`blorp/scripts/generate_display_width_tables.brp`, from inputs pinned by
+SHA-256, into `_display_width_tables.brp`, which carries Unicode's licence in full. The
+rule differs from common `wcwidth` tables in a few places: U+00AD (soft
+hyphen) is 0, being Cf, and Hangul Jungseong and Jongseong U+1160 to U+11FF
+are 1, being neither Mn, Me, Cf, Cc, W nor F. Grapheme clusters are not
+handled: a ZWJ emoji sequence measures as its parts, and a terminal may draw
+it narrower. Terminals also differ on ambiguous-width characters, which count
+as 1 here.
+
+Importing the module adds about 24 million retired instructions, 28%, to the
+compile of a small program that calls it once. The tables are two String
+constants of hex digits that each lookup bisects, which costs about 25
+nanoseconds per code point; a List constant would measure four times faster
+but cost 81% to compile.
+
 ### validate
 
 An explicit-import module for pure, error-agnostic data validation over any
@@ -766,8 +803,8 @@ and their explicit wire encoding, and `fault`, which stops the program on a
 reply a native never sends. Its encoder is exhaustive; its decoder's
 inventory order and compiler variant tags do not determine wire values.
 Operation decoders preserve unsupported and unknown codes as `OtherOs` with the
-original code negated. `_native_errors`, `_launch` and `_sha_blocks` are internal
-by convention only: Blorp has neither re-exports nor module-private imports, so
+original code negated. `_native_errors`, `_launch`, `_sha_blocks` and
+`_display_width_tables` are internal by convention only: Blorp has neither re-exports nor module-private imports, so
 their types and helpers are public by necessity, but they are not part of the
 library's API. Programs should not import them, and they may change without
 notice. (`_base` and `_methods` are the other two underscore modules: `_base` is

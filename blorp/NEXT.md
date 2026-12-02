@@ -403,12 +403,16 @@ done.
     - a 25 ms lone-ESC wait;
     - `with_screen_modes`;
     - `Resized` as a read outcome.
-  - **Landed:** TU-A, `style.brp`: styles as data, with `styled` and
-    `colored`; TU-C, `keys.brp`: the key decoder and `read_events`; TU-E,
-    screen modes (`with_screen_modes`), auto-wrap and `Resized`
-    (`TUI_PLAN.md`, "Results").
+  - **Landed:**
+    - TU-A, `style.brp`: styles as data, with `styled` and `colored`;
+    - TU-B, `display_width.brp`: display width from UCD 18.0.0 tables
+      packed as Strings, +28% compile cost for an importing program, and
+      7.3 ns a byte;
+    - TU-C, `keys.brp`: the key decoder and `read_events`;
+    - TU-E, screen modes (`with_screen_modes`), auto-wrap and `Resized`.
+
+    Details are in `TUI_PLAN.md`, "Results".
   - **Next:**
-    - TU-B (width), library-only, with its packed tables;
     - TU-D (the screen) after the cell measurement;
     - TU-F (the README's loop examples) once 5k and landing 6 land.
 
@@ -456,6 +460,26 @@ done.
     (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
     the concurrency plan's to decide.
+
+- **Third-party dependencies:** no plan yet; discussed with Keith on
+  2026-12-02 and not decided. What a package may do is now the permissions
+  model's: the Permissions entry's "Later" item names manifests with
+  deny-by-default dependency ceilings. Where the discussion ended:
+  - one layer of third-party packages, each pinned exactly by version and
+    content hash in the application's manifest, with no resolver;
+  - layer zero below them: the standard library, the first-party packages
+    in `blorp/packages/`, and shared vocabulary types such as `Request`,
+    `Response`, `Json` and `Frame`;
+  - source-only, content-addressed packages with no build scripts;
+  - API compatibility within a major version enforced at publish,
+    permissions included;
+  - whole-package replacement for urgent fixes; aliased major versions to
+    coexist; a promotion path into layer zero;
+  - components over frameworks: the application owns `main` and the glue.
+
+  The legacy package system (`git show 01af568c7:docs/PACKAGES.md`) is a
+  starting point. Next: a dependencies plan, when Keith asks for one, which
+  also takes the manifests item.
 
 ## Smaller follow-ups
 

@@ -1,0 +1,521 @@
+---
+Writes standard_library/_display_width_tables.brp: the code points that take no
+terminal columns and the ones that take two, read from three files of the
+Unicode Character Database and licensed by a fourth. `display_width.brp` imports the tables.
+
+usage: generate_display_width_tables UNICODE_DIRECTORY CHECKSUMS OUTPUT
+
+UNICODE_DIRECTORY holds license.txt, Unicode's licence, and a folder named for
+UNICODE_VERSION with EastAsianWidth.txt, DerivedGeneralCategory.txt and
+emoji-data.txt; the checksum file pins all four by those relative names. The
+generator runs on the pinned seed, as embed_library does. From the repository
+root, with the files in build/unicode:
+
+    (cd build/unicode \
+        && shasum -a 256 -c ../../blorp/scripts/display_width_inputs.sha256)
+    scripts/blorp-compiler-bootstrap compile \
+        blorp/scripts/generate_display_width_tables.brp \
+        --library-root blorp/standard_library -o build/generate_display_width_tables.c
+    cc -O1 build/generate_display_width_tables.c -o build/generate_display_width_tables
+    build/generate_display_width_tables build/unicode \
+        blorp/scripts/display_width_inputs.sha256 \
+        blorp/standard_library/_display_width_tables.brp
+
+Blorp has no SHA-256 yet, so `shasum` checks the inputs; when the library gains
+one this program can check them itself. The output is the formatter's own, so
+`blorp format` leaves it unchanged. It is checked in, never built by make: the
+inputs are not in the repository.
+---
+import:
+    bool: and, or
+    files/read: ReadError, read_text
+    files/write: WriteError, write_text
+    order: max
+    path: Path, PathError, join, to_path
+
+
+-- The Unicode version of the three input files. The checksum file names the
+-- files' bytes; this names them in the output's header.
+private UNICODE_VERSION: String = "18.0.0"
+
+private EAST_ASIAN_WIDTH_FILE: String = "${UNICODE_VERSION}/EastAsianWidth.txt"
+
+private GENERAL_CATEGORY_FILE: String = "${UNICODE_VERSION}/DerivedGeneralCategory.txt"
+
+private EMOJI_DATA_FILE: String = "${UNICODE_VERSION}/emoji-data.txt"
+
+-- Unicode's licence, which the output repeats in full. It is not versioned.
+private LICENSE_FILE: String = "license.txt"
+
+-- The properties that take two columns: East_Asian_Width Wide and Fullwidth,
+-- from EastAsianWidth.txt, and Emoji_Presentation from emoji-data.txt. The two
+-- files share no property name.
+private DOUBLE_WIDTH_PROPERTIES: List[String] = ["W", "F", "Emoji_Presentation"]
+
+-- General categories that take none: nonspacing and enclosing marks, format
+-- characters such as the zero width joiner, and control characters.
+private ZERO_WIDTH_CATEGORIES: List[String] = ["Mn", "Me", "Cf", "Cc"]
+
+private ASCII_TAB: Int = 9
+
+private ASCII_SPACE: Int = 32
+
+private ASCII_HASH: Int = 35
+
+private ASCII_DOT: Int = 46
+
+private ASCII_ZERO: Int = 48
+
+private ASCII_NINE: Int = 57
+
+private ASCII_SEMICOLON: Int = 59
+
+private ASCII_UPPER_A: Int = 65
+
+private ASCII_UPPER_F: Int = 70
+
+-- The value of the hex digit "A" is ten, so its byte less this is its value.
+private UPPER_A_OFFSET: Int = 55
+
+private HEX_RADIX: Int = 16
+
+-- U+10FFFF has six hex digits; a longer field cannot be a code point.
+private CODE_POINT_DIGITS: Int = 6
+
+private MAX_CODE_POINT: Int = 1114111
+
+private SHA256_HEX_DIGITS: Int = 64
+
+private INDENT: String = "    "
+
+private EXIT_FAILED: Int = 1
+
+private EXIT_USAGE: Int = 2
+
+
+-- One data line of a UCD file: the code points first to last, inclusive, have
+-- `property`.
+record PropertyRange {
+    first: Int,
+    last: Int,
+    property: String
+}
+
+
+private pure func cut(text: String, start: Int, end: Int) -> Result[String, String]:
+    text
+        .slice(start, end)
+        .to_result("bytes ${start} to ${end} of \"${text}\" split a character")
+
+
+private pure func byte_at_int(text: String, position: Int) -> Option[Int]:
+    text
+        .byte_at(position)
+        .map(pure func(byte: UInt8): byte.to_int())
+
+
+-- The first position at or after `start` whose byte is `target`.
+private pure func find_byte(text: String, target: Int, start: Int) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for position in start..text.length():
+        if text.byte_at_int(position) == Some(target):
+            found = Some(position)
+            break
+
+    found
+
+
+private pure func is_blank_at(text: String, position: Int) -> Bool:
+    match text.byte_at_int(position):
+        Some(byte): or(byte == ASCII_SPACE, byte == ASCII_TAB)
+        None: False
+
+
+private pure func trimmed(text: String) -> Result[String, String]:
+    var start = 0
+    var end = text.length()
+
+    while and(start < end, text.is_blank_at(start)):
+        start = start + 1
+
+    while and(start < end, text.is_blank_at(end - 1)):
+        end = end - 1
+
+    text.cut(start, end)
+
+
+private pure func hex_digit_at(text: String, position: Int) -> Option[Int]:
+    match text.byte_at_int(position):
+        None:
+            None
+        Some(byte):
+            if and(byte >= ASCII_ZERO, byte <= ASCII_NINE):
+                Some(byte - ASCII_ZERO)
+            else if and(byte >= ASCII_UPPER_A, byte <= ASCII_UPPER_F):
+                Some(byte - UPPER_A_OFFSET)
+            else:
+                None
+
+
+-- A code point written as one to six upper case hex digits, as the UCD does.
+private pure func parse_code_point(text: String) -> Result[Int, String]:
+    var value = 0
+    var failure: Option[String] = None
+
+    if or(text.length() == 0, text.length() > CODE_POINT_DIGITS):
+        failure = Some("\"${text}\" is not one to six hex digits")
+    else:
+        for position in 0..text.length():
+            match text.hex_digit_at(position):
+                Some(digit):
+                    value = value * HEX_RADIX + digit
+                None:
+                    failure = Some("\"${text}\" is not an upper case hex number")
+                    break
+
+    match failure:
+        Some(message):
+            Err(message)
+        None:
+            if value > MAX_CODE_POINT:
+                Err("\"${text}\" is above U+10FFFF")
+            else:
+                Ok(value)
+
+
+-- The code points of `first..last`, the two halves of a field split at its
+-- `..` at `dots`.
+private pure func parse_dotted_range(field: String, dots: Int) -> Result[(Int, Int), String]:
+    first ?= field
+        .cut(0, dots)
+        .and_then(parse_code_point)
+
+    last ?= field
+        .cut(dots + 2, field.length())
+        .and_then(parse_code_point)
+
+    if first > last:
+        Err("\"${field}\" ends before it starts")
+    else:
+        Ok((first, last))
+
+
+-- `0041` is the one code point U+0041 and `0041..005A` the range U+0041 to
+-- U+005A inclusive: the two forms of a UCD code point field.
+private pure func parse_range(field: String) -> Result[(Int, Int), String]:
+    match field.find_byte(ASCII_DOT, 0):
+        None:
+            parse_code_point(field).map(pure func(single: Int): (single, single))
+        Some(dots):
+            if field.byte_at_int(dots + 1) != Some(ASCII_DOT):
+                Err("\"${field}\" has a single dot where `..` belongs")
+            else:
+                parse_dotted_range(field, dots)
+
+
+-- The range and property of a data line's content, `FIRST[..LAST] ; PROPERTY`,
+-- split at its `;` at `semicolon`.
+private pure func property_range_split(
+    content: String,
+    semicolon: Int
+) -> Result[PropertyRange, String]:
+    field ?= content
+        .cut(0, semicolon)
+        .and_then(trimmed)
+
+    property ?= content
+        .cut(semicolon + 1, content.length())
+        .and_then(trimmed)
+
+    code_points ?= parse_range(field)
+    (first, last) = code_points
+    Ok({ first = first, last = last, property = property })
+
+
+-- The range and property of a data line, or None for a blank line or one that
+-- holds only a comment. A data line is `FIRST[..LAST] ; PROPERTY # comment`.
+private pure func property_range(line: String) -> Result[Option[PropertyRange], String]:
+    content_end = line
+        .find_byte(ASCII_HASH, 0)
+        .get_or(line.length())
+
+    content ?= line
+        .cut(0, content_end)
+        .and_then(trimmed)
+
+    if content.length() == 0:
+        Ok(None)
+    else:
+        match content.find_byte(ASCII_SEMICOLON, 0):
+            None:
+                Err("\"${content}\" has no `;` between its code points and property")
+            Some(semicolon):
+                property_range_split(content, semicolon).map(
+                    pure func(range: PropertyRange): Some(range)
+                )
+
+
+-- Every data line of a UCD file, in file order, or the first line that is not
+-- one, numbered from 1.
+private pure func property_ranges(text: String) -> Result[List[PropertyRange], String]:
+    var ranges: List[PropertyRange] = []
+    var failure: Option[String] = None
+    var line_number = 0
+
+    for line in text.lines():
+        line_number = line_number + 1
+
+        match property_range(line):
+            Ok(Some(range)):
+                ranges = ranges.append(range)
+            Ok(None):
+                void
+            Err(message):
+                failure = Some("line ${line_number}: ${message}")
+                break
+
+    match failure:
+        Some(message): Err(message)
+        None: Ok(ranges)
+
+
+-- The code points whose property is one of `properties`, as the sorted,
+-- non-overlapping `[first, end)` pairs that bound them, flattened: a code
+-- point is in the set exactly when an odd number of the boundaries are at or
+-- below it. Ranges that overlap or touch merge, so no boundary repeats.
+private pure func boundaries(ranges: List[PropertyRange], properties: List[String]) -> List[Int]:
+    var bounds: List[Int] = []
+
+    selected = ranges
+        .filter(pure func(range: PropertyRange): properties.contains(range.property))
+        .sort_by(pure func(range: PropertyRange) -> Int: range.first)
+
+    for range in selected:
+        last_end = bounds.get_or(bounds.length() - 1, -1)
+        end = range.last + 1
+
+        if range.first <= last_end:
+            bounds = bounds.set(bounds.length() - 1, max(last_end, end))
+        else:
+            bounds = bounds
+                .append(range.first)
+                .append(end)
+
+    bounds
+
+
+-- The code points with no columns, from DerivedGeneralCategory.txt.
+pure func zero_width_boundaries(general_category: String) -> Result[List[Int], String]:
+    ranges ?= property_ranges(general_category)
+    Ok(boundaries(ranges, ZERO_WIDTH_CATEGORIES))
+
+
+-- The code points with two columns, from EastAsianWidth.txt and emoji-data.txt.
+pure func double_width_boundaries(
+    east_asian_width: String,
+    emoji_data: String
+) -> Result[List[Int], String]:
+    widths ?= property_ranges(east_asian_width)
+    emoji ?= property_ranges(emoji_data)
+    Ok(boundaries(widths.concat(emoji), DOUBLE_WIDTH_PROPERTIES))
+
+
+-- The hash a checksum file ("HASH  NAME" lines, as `shasum` writes them) gives
+-- for the file `name`.
+pure func checksum_of(checksums: String, name: String) -> Result[String, String]:
+    var found: Option[String] = None
+
+    for line in checksums.lines():
+        match line.find_byte(ASCII_SPACE, 0):
+            Some(space):
+                match (
+                    line.cut(0, space),
+                    line
+                        .cut(space + 1, line.length())
+                        .and_then(trimmed)
+                ):
+                    (Ok(hash), Ok(file)):
+                        if and(file == name, space == SHA256_HEX_DIGITS):
+                            found = Some(hash)
+                    _:
+                        void
+            None:
+                void
+
+    found.to_result("the checksum file has no SHA-256 line for ${name}")
+
+
+-- The hex digit characters, by value.
+private HEX_DIGITS: String = "0123456789ABCDEF"
+
+-- The place value of a boundary's first digit: 16 to the power one less than
+-- CODE_POINT_DIGITS.
+private FIRST_DIGIT_PLACE: Int = 1048576
+
+
+private pure func hex_digits(value: Int) -> String:
+    var digits = ""
+    var place = FIRST_DIGIT_PLACE
+
+    for _ in 0..CODE_POINT_DIGITS:
+        digit = value / place % HEX_RADIX
+
+        digits = (
+            digits
+            + HEX_DIGITS
+                .slice(digit, digit + 1)
+                .get_or("")
+        )
+
+        place = place / HEX_RADIX
+
+    digits
+
+
+-- The boundaries as one String of CODE_POINT_DIGITS hex digits each, in order,
+-- the width the library reads back through the exported BOUNDARY_DIGITS. U+110000,
+-- the end of the last range, still fits.
+-- A String literal costs the compiler one constant where a List of a thousand
+-- Ints costs a thousand evaluations (TUI_PLAN.md, TU-B).
+private pure func packed(bounds: List[Int]) -> String:
+    bounds
+        .map(hex_digits)
+        .join("")
+
+
+-- `text` as `--` comment lines, an empty line as a bare `--`, so Unicode's
+-- licence stays verbatim inside the generated module's header.
+private pure func commented(text: String) -> String:
+    text
+        .lines()
+        .map(pure func(line: String) -> String:
+            if line == "":
+                "--\n"
+            else:
+                "-- ${line}\n"
+        )
+        .join("")
+
+
+-- The generated module. `checksums` is the pinned-inputs file, whose hashes the
+-- header repeats so a reader sees which data these tables came from.
+pure func render_tables(
+    zero_width: List[Int],
+    double_width: List[Int],
+    checksums: String,
+    license: String
+) -> Result[String, String]:
+    east_asian_width_hash ?= checksum_of(checksums, EAST_ASIAN_WIDTH_FILE)
+    general_category_hash ?= checksum_of(checksums, GENERAL_CATEGORY_FILE)
+    emoji_data_hash ?= checksum_of(checksums, EMOJI_DATA_FILE)
+    license_hash ?= checksum_of(checksums, LICENSE_FILE)
+
+    Ok(
+        [
+            commented(
+                [
+                    "Generated by blorp/scripts/generate_display_width_tables.brp. Do not edit.",
+                    "",
+                    "Terminal widths from the Unicode Character Database ${UNICODE_VERSION}:",
+                    "",
+                    "    ${EAST_ASIAN_WIDTH_FILE}  sha256 ${east_asian_width_hash}",
+                    "    ${GENERAL_CATEGORY_FILE}  sha256 ${general_category_hash}",
+                    "    ${EMOJI_DATA_FILE}  sha256 ${emoji_data_hash}",
+                    "    ${LICENSE_FILE}  sha256 ${license_hash}",
+                    "",
+                    "To regenerate, follow that script's description. Its last step is:",
+                    "",
+                    "    build/generate_display_width_tables build/unicode \\",
+                    "        blorp/scripts/display_width_inputs.sha256 \\",
+                    "        blorp/standard_library/_display_width_tables.brp",
+                    "",
+                    "The Unicode licence that covers the data, as ${LICENSE_FILE}:",
+                    ""
+                ].join("\n")
+            ),
+            commented(license),
+            "import:\n",
+            "    _base: Int, String\n",
+            "\n",
+            "\n",
+            "-- How many hex digits write one boundary in the two tables below.\n",
+            "BOUNDARY_DIGITS: Int = ${CODE_POINT_DIGITS}\n",
+            "\n",
+            "\n",
+            "-- The code points with no columns: general categories Mn, Me, Cf and Cc. The\n",
+            "-- tables are sorted [first, end) pairs, flattened and written as BOUNDARY_DIGITS\n",
+            "-- upper case hex digits each: a code point is inside when an odd number of the\n",
+            "-- boundaries are at or below it.\n",
+            "ZERO_WIDTH_BOUNDARIES: String = \"${packed(zero_width)}\"\n",
+            "\n",
+            "\n",
+            "-- The code points with two columns: East_Asian_Width W or F, or\n",
+            "-- Emoji_Presentation. Written as ZERO_WIDTH_BOUNDARIES is.\n",
+            "DOUBLE_WIDTH_BOUNDARIES: String = \"${packed(double_width)}\"\n"
+        ].join("")
+    )
+
+
+private func read_input(directory: Path, name: String) -> Result[String, String]:
+    file ?= name
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    path = directory.join(file)
+
+    read_text(path).map_err(pure func(error: ReadError) -> String: "${path}: ${error}")
+
+
+private func write_module(
+    unicode_directory: String,
+    checksums_path: String,
+    output: String
+) -> Result[Void, String]:
+    directory ?= unicode_directory
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    east_asian_width ?= read_input(directory, EAST_ASIAN_WIDTH_FILE)
+    general_category ?= read_input(directory, GENERAL_CATEGORY_FILE)
+    emoji_data ?= read_input(directory, EMOJI_DATA_FILE)
+
+    checksums_file ?= checksums_path
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    checksums ?= read_text(checksums_file).map_err(
+        pure func(error: ReadError) -> String: "${checksums_file}: ${error}"
+    )
+
+    license ?= read_input(directory, LICENSE_FILE)
+    zero_width ?= zero_width_boundaries(general_category)
+    double_width ?= double_width_boundaries(east_asian_width, emoji_data)
+    text ?= render_tables(zero_width, double_width, checksums, license)
+
+    destination ?= output
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    write_text(destination, text).map_err(
+        pure func(error: WriteError) -> String: "${destination}: ${error}"
+    )
+
+
+func main(args: List[String]) -> Int:
+    match args.drop(1):
+        [unicode_directory, checksums, output]:
+            allow Console, FileRead, FileWrite:
+                match write_module(unicode_directory, checksums, output):
+                    Ok(_):
+                        0
+                    Err(message):
+                        print_error("generate_display_width_tables: error: ${message}")
+                        EXIT_FAILED
+        _:
+            allow Console:
+                print_error(
+                    "usage: generate_display_width_tables UNICODE_DIRECTORY CHECKSUMS OUTPUT"
+                )
+
+            EXIT_USAGE

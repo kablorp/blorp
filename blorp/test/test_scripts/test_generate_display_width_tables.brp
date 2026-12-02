@@ -1,0 +1,143 @@
+---
+Tests for the display width generator's pure steps: reading UCD data lines,
+merging them into the boundary lists the library module holds, and rejecting a
+line that is not data. The files themselves are not in the repository, so these
+tests use small UCD-shaped text; the checked-in module is proved by running the
+generator on the pinned files.
+---
+import:
+    test: TestSuite
+    ../../scripts/generate_display_width_tables:
+        checksum_of,
+        double_width_boundaries,
+        render_tables,
+        zero_width_boundaries
+
+
+-- Groups of one property come one after another, so the ranges are not in code
+-- point order. U+0020 is Zs and U+0041 is Lu: neither takes no columns.
+private GENERAL_CATEGORY: String = "# DerivedGeneralCategory\n\n0300..036F    ; Mn # [112] COMBINING GRAVE ACCENT..COMBINING LATIN SMALL LETTER X\n0020          ; Zs #       SPACE\n0000..001E    ; Cc #  [31] <control-0000>..<control-001E>\n001F          ; Cf #       made up, touching the Cc range\n0041          ; Lu #       LATIN CAPITAL LETTER A\n0301..0302    ; Me #   [2] inside the Mn range\n"
+
+
+private pure func test_zero_width_boundaries_merge_sorted_touching_and_nested_ranges() -> Bool:
+    -- 0..0x1F, then 0x300..0x36F.
+    zero_width_boundaries(GENERAL_CATEGORY) == Ok([0, 32, 768, 880])
+
+
+-- U+1100..115F is W, U+FF01 is F, U+0041 is Na. In emoji-data, U+231A..231B has
+-- Emoji_Presentation and U+00A9 has only Emoji. EastAsianWidth gives U+231C..231D
+-- as W, which touches the emoji range, so the two merge.
+private pure func test_double_width_boundaries_join_both_files() -> Bool:
+    east_asian_width = "1100..115F     ; W  # Lo [96] HANGUL CHOSEONG KIYEOK..HANGUL CHOSEONG FILLER\n0041 ; Na # LATIN CAPITAL LETTER A\nFF01..FF03 ; F # [3] FULLWIDTH EXCLAMATION MARK..FULLWIDTH NUMBER SIGN\n231C..231D ; W # made up\n"
+    emoji_data = "00A9          ; Emoji                # E0.6   [1] (c)       copyright\n231A..231B    ; Emoji_Presentation   # E0.6   [2] (watch..hourglass)\n"
+
+    result = double_width_boundaries(east_asian_width, emoji_data)
+    result == Ok([4352, 4448, 8986, 8990, 65281, 65284])
+
+
+private pure func test_a_property_written_before_its_comment_marker_is_read() -> Bool:
+    -- emoji-data.txt writes `Extended_Pictographic# E0.6` with no space.
+    result = double_width_boundaries("", "0041..0042 ; Emoji_Presentation# E0.6\n")
+    result == Ok([65, 67])
+
+
+private pure func test_a_line_without_a_semicolon_is_rejected_with_its_number() -> Bool:
+    result = zero_width_boundaries("0000 ; Cc\n0041 Lu\n")
+    result == Err("line 2: \"0041 Lu\" has no `;` between its code points and property")
+
+
+private pure func test_lower_case_hex_is_rejected() -> Bool:
+    zero_width_boundaries("00ab ; Mn\n") == Err("line 1: \"00ab\" is not an upper case hex number")
+
+
+private pure func test_a_code_point_above_the_last_is_rejected() -> Bool:
+    zero_width_boundaries("110000 ; Mn\n") == Err("line 1: \"110000\" is above U+10FFFF")
+
+
+private pure func test_a_range_that_ends_before_it_starts_is_rejected() -> Bool:
+    result = zero_width_boundaries("0050..0041 ; Mn\n")
+    result == Err("line 1: \"0050..0041\" ends before it starts")
+
+
+private pure func test_a_single_dot_in_a_range_is_rejected() -> Bool:
+    result = zero_width_boundaries("0041.0050 ; Mn\n")
+    result == Err("line 1: \"0041.0050\" has a single dot where `..` belongs")
+
+
+private HASH: String = "1234567890123456789012345678901234567890123456789012345678901234"
+
+private LICENSE: String = "UNICODE LICENSE V3\n\nCopyright \u{A9} 1991-2026 Unicode, Inc.\n"
+
+
+private ALL_CHECKSUMS: String = "${HASH}  18.0.0/EastAsianWidth.txt\n${HASH}  18.0.0/DerivedGeneralCategory.txt\n${HASH}  18.0.0/emoji-data.txt\n${HASH}  license.txt\n"
+
+
+private pure func test_checksum_of_reads_the_hash_for_a_name() -> Bool:
+    checksum_of("${HASH}  emoji-data.txt\n", "emoji-data.txt") == Ok(HASH)
+
+
+private pure func test_render_tables_names_a_missing_checksum() -> Bool:
+    result = render_tables([0, 32], [4352, 4448], "aaaa  18.0.0/EastAsianWidth.txt\n", LICENSE)
+    result == Err("the checksum file has no SHA-256 line for 18.0.0/EastAsianWidth.txt")
+
+
+-- U+0000..001F is [0, 32) and U+1100..115F is [4352, 4448): 000000 000020 and
+-- 001100 001160, six hex digits each.
+private pure func test_render_tables_packs_each_boundary_as_six_hex_digits() -> Bool:
+    lines = match render_tables([0, 32], [4352, 4448], ALL_CHECKSUMS, LICENSE):
+        Ok(text): text.lines()
+        Err(_): []
+
+    lines
+        .contains("ZERO_WIDTH_BOUNDARIES: String = \"000000000020\"")
+        .and(lines.contains("DOUBLE_WIDTH_BOUNDARIES: String = \"001100001160\""))
+        .and(lines.contains("BOUNDARY_DIGITS: Int = 6"))
+
+
+-- The licence is in the header as it is, one `--` comment line after another;
+-- its empty line becomes a bare `--`.
+private pure func test_render_tables_repeats_the_licence_verbatim() -> Bool:
+    match render_tables([0, 32], [4352, 4448], ALL_CHECKSUMS, LICENSE):
+        Ok(text):
+            text.contains(
+                "-- UNICODE LICENSE V3\n--\n-- Copyright \u{A9} 1991-2026 Unicode, Inc.\n"
+            )
+        Err(_):
+            False
+
+
+TESTS: TestSuite = {
+    description = "The display width table generator",
+    tests = [
+        (
+            "zero width boundaries merge sorted, touching and nested ranges",
+            test_zero_width_boundaries_merge_sorted_touching_and_nested_ranges
+        ),
+        ("double width boundaries join both files", test_double_width_boundaries_join_both_files),
+        (
+            "a property written before its comment marker is read",
+            test_a_property_written_before_its_comment_marker_is_read
+        ),
+        (
+            "a line without a semicolon is rejected with its number",
+            test_a_line_without_a_semicolon_is_rejected_with_its_number
+        ),
+        ("lower case hex is rejected", test_lower_case_hex_is_rejected),
+        ("a code point above the last is rejected", test_a_code_point_above_the_last_is_rejected),
+        (
+            "a range that ends before it starts is rejected",
+            test_a_range_that_ends_before_it_starts_is_rejected
+        ),
+        ("a single dot in a range is rejected", test_a_single_dot_in_a_range_is_rejected),
+        ("checksum_of reads the hash for a name", test_checksum_of_reads_the_hash_for_a_name),
+        ("render_tables names a missing checksum", test_render_tables_names_a_missing_checksum),
+        (
+            "render_tables packs each boundary as six hex digits",
+            test_render_tables_packs_each_boundary_as_six_hex_digits
+        ),
+        (
+            "render_tables repeats the licence verbatim",
+            test_render_tables_repeats_the_licence_verbatim
+        )
+    ]
+}

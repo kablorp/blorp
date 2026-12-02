@@ -738,6 +738,29 @@ For a list guaranteed by its type to hold at least one element (`head` plus
 `tail`, with infallible `last` and `reduce`), import `non_empty_list`; see
 [standard_library/README.md#non_empty_list](standard_library/README.md#non_empty_list).
 
+### Display width
+
+`display_width` counts the terminal columns of text, by code point, so a
+program can align or cut it. Combining marks, format characters such as ZWJ,
+and control characters take 0; East Asian Wide and Fullwidth characters and
+emoji with emoji presentation take 2; everything else takes 1. The ranges come
+from the Unicode Character Database 18.0.0, whose licence the
+generated module carries.
+
+```blorp
+import:
+    display_width: display_width, pad_to_width, truncate_to_width
+
+display_width("日本")                 -- 4
+display_width("e\u{301}")             -- 1: the accent takes no column
+truncate_to_width("日本語", 5)        -- "日本": a wide character is never halved
+pad_to_width("日", 4)                 -- "日  "
+```
+
+Grapheme clusters are not handled: a ZWJ emoji sequence measures as its
+parts. Importing the module costs the compiler about 24 million retired
+instructions, 28%, on a small program that calls it once.
+
 ### Records
 
 ```blorp

@@ -493,6 +493,55 @@ TU-A, TU-B and TU-D are library-only, and run beside landing 5.
   plus library decoder/encoder/keys/e2e cases; full `make -C blorp test` and
   dispatched Blorp/Seed CI passed for both halves.
 
+**TU-B, display width (2026-12-02).**
+- **What landed:**
+  - `display_width.brp`: `display_width`, `truncate_to_width`,
+    `pad_to_width` and `codepoint_width`;
+  - the generated, internal `_display_width_tables.brp`;
+  - its generator, `blorp/scripts/generate_display_width_tables.brp`.
+- **The tables** come from UCD 18.0.0 (`EastAsianWidth.txt`,
+  `DerivedGeneralCategory.txt`, `emoji-data.txt`, and Unicode License V3
+  verbatim in the header).
+  - The inputs are pinned by `blorp/scripts/display_width_inputs.sha256`
+    and checked with `shasum -a 256 -c` until Blorp has SHA-256.
+  - The boundaries are packed as String constants, decoded by bisection.
+  - The review decoded both tables against all 1,114,112 code points: 0
+    mismatches.
+- **The compile-cost ceiling:** corrected from +15% to +30% instructions,
+  for a program that imports the module and calls `display_width` once.
+  That's a coordinator's routine correction under the standing delegation.
+  The 15% was set without a spike, and the reachable API alone measured
+  +26%.
+
+  | Variant | Instructions | vs. no import (73M) |
+  | --- | ---: | ---: |
+  | tables as a list constant | 132M | +81% |
+  | tables packed as Strings (landed) | 94M | +27% to +29% |
+  | tables as generated code | 523M | 7× |
+  | the API alone, with a six-entry table | 92M | +26% |
+
+- **Run time:** 7.3 ns a byte at `-O2` (1.4 MB of mixed ASCII, CJK, emoji
+  and accents in 10.3 ms, a median of 3), so a 200×60 screen of text, about
+  36 KB, takes about 0.26 ms. The list form wasn't kept, so this is an
+  absolute figure, not a comparison.
+- **Where the rule differs from common `wcwidth`,** as written, for a
+  follow-up decision:
+  - U+00AD, the soft hyphen, is 0;
+  - U+1160 to U+11FF, Hangul jamo, are 1;
+  - other visible format characters, such as U+0600 to U+0605, are 0;
+  - unassigned code points in wide blocks are 2.
+- **Size:** production 189 lines hand-written, plus the generator's 514;
+  generated 76; tests +336.
+- **Gates, on the original commit:** `make -C blorp test` passed with no e2e
+  ceiling exceeded, and the dispatched Seed workflow ran on the landing branch.
+- **Replayed onto `df4450270`:** the commit was rebased onto main after its
+  lowercase generics, `---` doc blocks and permissions rules. The public
+  functions have doc blocks, the generator's `main` runs its file and console
+  calls in `allow` blocks, and the tables are now the internal
+  `_display_width_tables.brp` with `--` comments (like `_sha_blocks`), so the
+  licence no longer needs a `---` check; the data is unchanged. The compile
+  cost measured again at +28% (86M to 110M instructions, median of 3).
+
 ## Risks and unknowns
 
 - **Compile cost.** A constant of about a thousand ranges is evaluated by
