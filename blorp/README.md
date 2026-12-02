@@ -1671,7 +1671,10 @@ in `time`; the [concurrency plan](CONCURRENCY_PLAN.md)'s landing 5 changes how
 `terminal` takes the terminal for a program that reacts to each key as it
 is typed, such as a game. `with_raw_mode(body, on_error)` lends a `Terminal` to
 `body`, as `with_reader` lends a `Reader`: keys arrive as they are typed,
-unseen, and Ctrl-C, Ctrl-\ and Ctrl-Z still work. `read_input(terminal,
+unseen, and Ctrl-C, Ctrl-\ and Ctrl-Z still work.
+`with_alternate_screen(body, on_error)` is raw mode on the alternate screen with
+the cursor hidden, as full-screen programs such as `vim` and `less` draw: the
+shell's screen and the cursor come back with the terminal. `read_input(terminal,
 timeout)` waits up to a `Duration` for input. A frame loop:
 
 ```blorp
@@ -1681,7 +1684,7 @@ import:
         Terminal,
         TerminalError,
         TerminalInput(Typed, NothingYet, Resumed, EndOfInput),
-        with_raw_mode,
+        with_alternate_screen,
         read_input
     time: milliseconds
 
@@ -1702,7 +1705,7 @@ func play(terminal: Terminal) -> Int:
     frames
 
 func main() -> Int:
-    played = with_raw_mode(
+    played = with_alternate_screen(
         func(terminal: Terminal) -> Result[Int, String]: Ok(play(terminal)),
         pure func(error: TerminalError) -> String: "${error}"
     )
@@ -1716,12 +1719,15 @@ func main() -> Int:
             1
 ```
 
-- `with_raw_mode` returns the body's result, or `Err(on_error(error))` when it
-  cannot take the terminal: `InputNotATerminal` when standard input is a pipe
-  or a file, `InUse` inside another terminal scope, and `OtherOs(errno)`
-  otherwise. Each `TerminalError` reads as text. Raw mode is the settings the
-  scope found with line buffering, echo, IEXTEN, IXON and ICRNL off; signals
-  and output processing stay, so `print`'s LF still starts a line.
+- Both scopes return the body's result, Ok or Err, once the terminal is back,
+  or `Err(on_error(error))` when they cannot take it: `InputNotATerminal` when
+  standard input is a pipe or a file, `OutputNotATerminal` when
+  `with_alternate_screen`'s standard output is not a terminal, `InUse` inside
+  another terminal scope, and `OtherOs(errno)` otherwise. Each `TerminalError`
+  reads as text. Raw mode is the settings the scope found with line buffering,
+  echo, IEXTEN, IXON and ICRNL off; signals and output processing stay, so
+  `print`'s LF still starts a line. What the program printed before the scope
+  stays on the shell's screen.
 - `read_input` returns `Typed(bytes)`, `NothingYet` when the timeout passed,
   `Resumed`, or `EndOfInput` when the terminal has gone, as when its window
   closed. A zero timeout only looks. It flushes standard output first, so a
@@ -1739,20 +1745,29 @@ Terminal gotchas:
   one large result.
 - Enter arrives as 13, not 10.
 - `Resumed` comes first after Ctrl-Z and `fg`. The screen may be blank, so
-  redraw everything; it carries no bytes.
+  redraw everything; it carries no bytes. On the alternate screen it is blank
+  after Ctrl-Z, since entering it again clears it; after SIGSTOP the screen
+  was never left, and the redraw lands on whatever the terminal shows.
 - Started with `./game &`, the program waits, stopped, until `fg`; continued
   with `bg`, it stops again until `fg`. Neither changes the terminal while the
   shell has it.
 - The terminal comes back when the body returns, at `exit`, on SIGINT, SIGQUIT,
   SIGTERM and SIGHUP, on a fault or a failed allocation, and around Ctrl-Z,
-  `fg` and `bg`. After SIGKILL, SIGSTOP or SIGSEGV, such as a stack overflow, it
-  stays raw: type `reset`.
+  `fg` and `bg`, the shell's screen and the cursor included. After SIGKILL,
+  SIGSTOP or SIGSEGV, such as a stack overflow, it stays raw, on the alternate
+  screen if it was: type `reset`. A second Ctrl-C or Ctrl-Z typed in the
+  instant the screen is left can discard the escapes that leave it, with the
+  same remedy.
+- What the program writes to standard error on the alternate screen leaves
+  with it, a fault's message included. Redirect standard error to keep it:
+  `./game 2> errors.log`.
 - Leave the scope before `process.run`, which refuses inside it with
   `TerminalHeld`, since the child would get the raw terminal.
   `exit_interrupted` gives the terminal back itself.
 - Leaving discards keys typed and not yet read, so they never reach the shell.
 - The timeout has no cap: a long one sleeps a day at a time.
-- One terminal scope at a time: a scope cannot start inside another (`InUse`).
+- One terminal scope at a time: a scope cannot start inside another (`InUse`),
+  so a game wants `with_alternate_screen` alone, not inside `with_raw_mode`.
 
 #### Terminal styles
 

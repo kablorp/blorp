@@ -344,8 +344,9 @@ need.
 
 **Terminal input (`terminal`).**
 - **The design:** `TERMINAL_INPUT_PLAN.md`, approved 2026-11-28 (G25 to
-  G33). It is the specification for this area, and its two landings, A and
-  B, are ready to brief.
+  G33). It is the specification for this area. Landing A landed as
+  `468cff47d`, and landing B, the alternate screen, followed on Keith's go
+  of 2026-12-02.
 - **Where it departs from the requirements below:**
   - `read_input` takes the lent `Terminal`, and returns no `Result` (G25,
     G32);
@@ -664,7 +665,10 @@ need.
     every target on the same change before those rebases; code review: 0
     blockers, 1 should-fix (the commit message's numbers, taken).
   - **Evidence:** `build/games/g1/` in the main checkout.
-- **Terminal input, landing B, the alternate screen:** next, on Keith's go.
+- **Terminal input, landing B, the alternate screen:** on Keith's go of
+  2026-12-02. `with_alternate_screen`, `OutputNotATerminal`, and the
+  escapes in every give-back and take, with a pty case for each restore
+  path; its evidence is `build/games/terminal-b/` in the main checkout.
 
 ## W1: Spike W, a window in plain C
 
@@ -2045,9 +2049,9 @@ module waits for W0.
 | `UInt8.to_float` | `channel.to_int().to_float()` | add it |
 | Float bits | a state hash spells every Float as text, about 40 KB per hash | `to_bits(Float) -> Int` and `float_from_bits(Int) -> Float`, natives. A name of its own avoids a clash with a later `float32_from_bits`, since both take an Int. A negative Float gives a negative Int. NaN's sign differs between x86-64 and arm64 (`CTFE_PLAN.md`), so the bits are exact but not the same everywhere for NaN. |
 | Text to stdout without a newline | a frame goes through `write(to_bytes(text))`, a copy | `print_inline(text)` and `print_error_inline(text)` in `console/output`, which pair with `print` and `print_error` and do not read like `files`' `write_text(path, text)` |
-| An alternate-screen scope's restore | Ctrl-C leaves a full-screen program's alternate screen and hidden cursor behind, and the prototype needed a shell wrapper | Designed in `TERMINAL_INPUT_PLAN.md`, landing B: the handler that restores raw mode also leaves the alternate screen, and a pty test proves each path. |
+| An alternate-screen scope's restore | Ctrl-C leaves a full-screen program's alternate screen and hidden cursor behind, and the prototype needed a shell wrapper | Done in `TERMINAL_INPUT_PLAN.md`'s landing B: the handler that restores raw mode also leaves the alternate screen, and a pty test proves each path. |
 | Key decoding | an arrow key is an escape sequence, which can arrive split across two `read_input` results | a decoder that returns the keys it finds and carries an unfinished sequence to the next result. It follows `TERMINAL_INPUT_PLAN.md`'s landing A; until then, its README gives the rule: keep leftover bytes and put them before the next result. |
-| `fault` | lives in `_native_errors` and prints "process runtime defect" | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take |
+| `fault` | lives in `_native_errors` and prints "process runtime defect"; on the alternate screen its message is written there and leaves with it (terminal landing B, `TERMINAL_INPUT_PLAN.md`'s adjacent problems) | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take. Give the terminal back before a fault's message is written: a hook that `blorp_process_defect` and `blorp_memory_fail` call first, set by the terminal's setup, about 10 lines in three fragments. It is a new registration mechanism, so it needs Keith's approval (`blorp/AGENTS.md`) |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
 **W6 status: `print_inline` and `print_error_inline` landed.**

@@ -272,8 +272,8 @@ done.
     - W0's core library landings: landing 1, `math`, landed as `db6f29133`,
       landing 2, `bits`, as `30d898f1a`, landing 3, randomness, as
       `d1048b452`, and landing 4, time, as `23ffd8030`. Terminal input's
-      landing A, raw mode with every restore, landed as `468cff47d`.
-      Landing B, the alternate screen, is next on Keith's go
+      landing A, raw mode with every restore, landed as `468cff47d`, and
+      landing B, the alternate screen, followed on Keith's go of 2026-12-02
       (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32:
       [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), approved

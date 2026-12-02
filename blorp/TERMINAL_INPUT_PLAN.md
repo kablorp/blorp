@@ -2,14 +2,13 @@
 
 Status: approved, 2026-11-28. Keith accepted every recommendation, G25 to
 G33. Landing A landed as `468cff47d` on 2026-11-29, after five soundness
-review rounds that produced §6's stop-path invariant; its results are in
-`GAMES_PLAN.md`'s W0 "Landed". Keith gave landing B its go on 2026-12-02.
-Since `blorp run` (`67dd91df9`) made the compiler import `terminal`, the
-pinned seed compiles the library's terminal module and must host landing B's
-new `terminal.enter_alternate_screen` label, so B lands in two parts around a
-seed rotation: B0, the compiler and runtime (the label, the screen state and
-escapes, the shared entry, and the pty suite), then, after the seed is
-pinned, B1, the library's `with_alternate_screen` and its docs.
+review rounds that produced §6's stop-path invariant. Landing B, the
+alternate screen, followed on Keith's go of 2026-12-02, keeping S1 to S7:
+since `blorp run` (`67dd91df9`) made the compiler import `terminal`, it
+landed in two parts around the seed rotation to `blorp-seed-bb7bd08f1649`
+— B0 (`6eb2acaf8`, the compiler, runtime and pty suite), then B1 (the
+library's `with_alternate_screen` and its docs). The results of both are
+in `GAMES_PLAN.md`'s W0 "Landed".
 - **What it is:** the design for `GAMES_PLAN.md` W0, "Terminal input". It
   settles the nine questions of its brief,
   `build/games/w0-terminal/DESIGN_BRIEF.md` in the main checkout.
@@ -501,6 +500,17 @@ again.
        the stop still under way and joins it;
      - after it counts, but with its claim after the stop's post-stop take,
        which counts too, it finds a stop ended since it arrived.
+  4. **A second signalling key as the screen is left (landing B).** Raw mode
+     leaves NOFLSH off, so the line discipline flushes output the terminal
+     has not read on VINTR, VQUIT or VSUSP. A second Ctrl-C or Ctrl-Z typed
+     after a handler writes `?1049l ?25h`, and before the terminal reads
+     them, discards them: the shell stays on the alternate screen with the
+     cursor hidden. The window is the terminal's read latency, and the
+     review reproduced it on a macOS pty. NOFLSH would cover only the
+     instant before the restore. `tcdrain` after the escapes would reverse
+     "a handler never waits for output to drain", a plan decision, and as
+     recalled would not close it on a Linux pty. The README's `reset`
+     gotcha names it.
 - **Rejected:** every runtime thread blocking SIGTSTP and SIGCONT. A child
   inherits the mask of the thread that forks it, and helpers fork, so its
   Ctrl-Z would stop nothing. The invariant keeps this in the terminal's
@@ -846,8 +856,8 @@ fixed record TerminalSize {
 -- it. Leaving discards keys typed and not yet read. Started in the
 -- background (`./game &`), it waits stopped until `fg`; continued in the
 -- background (`bg`), the program stops again until `fg`. process.run refuses
--- to start inside it. A game usually wants with_alternate_screen instead,
--- since one scope cannot start inside another.
+-- to start inside it. A game usually wants with_alternate_screen instead.
+-- One scope cannot start inside another.
 func with_raw_mode[T, E](
     body: scoped (Terminal) -> Result[T, E],
     on_error: pure (TerminalError) -> E
@@ -1108,3 +1118,13 @@ escape sequence to the next result.
 
 - SIGSEGV from a fiber stack overflow leaves the terminal raw. Restoring it
   needs `sigaltstack`.
+- A fault on the alternate screen writes its message to standard error
+  there, and the SIGABRT handler then leaves the screen, so the user never
+  sees the message (landing B's pty evidence). Showing it needs the fault
+  path to give the terminal back before it writes, which ties
+  `process.fault` to the terminal's state; it belongs with W6's `fault`
+  row. Until then the README suggests redirecting standard error.
+- A handler's escapes can interleave with a frame another thread is
+  writing at that moment, so a few of the frame's bytes can land on the
+  main screen. A handler runs on its own thread only between system calls,
+  so only a write on another thread meets it.
