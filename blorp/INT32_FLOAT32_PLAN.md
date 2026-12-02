@@ -9,7 +9,8 @@ should-fixes and nits, all folded in.
 **Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
 blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
-on 2026-11-30 (results below); L1a is next. On 2026-12-01 Keith settled
+on 2026-11-30, and L1a as `3d2fb0d41` on 2026-12-01 (results below); L1b is
+next. On 2026-12-01 Keith settled
 the open conversion question: Float to Int32 or UInt8 composes a named
 rounding with Int's `clamped_to_int32` or `clamped_to_uint8`, so L1a has no
 Float primitives ("Conversions"). He also folded UInt8's native bit
@@ -786,6 +787,66 @@ Brief, logs and samples are in the main checkout's ignored
   | current directory | 685,578,666 | 692,759,831 (gate) | 796,673,806 |
   | statement match carries its Int | 490,016,155 | 501,625,327 (gate) | 576,869,127 |
 
+## L1a results
+
+L1a landed as `3d2fb0d41` on 2026-12-01, on `c9e0e28e9`, with UInt8's native bit
+operations folded in as Keith decided that day. The brief, logs and samples
+are in the main checkout's ignored `build/games/w5-l1a/`.
+
+- **Setup:** Apple M4, macOS 26 (Darwin 25.6.0), Apple clang; the test
+  compiler at `-O2` since `cce795b37`. Other sessions' gates shared the
+  machine.
+- **What changed:**
+  - `Int32Format`, the seeded `Int32` word, and the ten Int32 labels;
+  - `INT32_ARITHMETIC_RUNTIME`, with conversions into Int32 through
+    `blorp_int32_wrap`;
+  - `Int32Constant`, whose operations are unhosted;
+  - `BitwiseFormat` (`Int64Bits | UInt8Bits`) on the bit builtins, and the
+    five `uint8.bit_*` labels with `UINT8_BITS_RUNTIME`. A shift by a count
+    outside 0 to 7 gives 0;
+  - UInt8's range help now ends "use an Int for values outside it".
+- **Cost,** `self-compile-cost <base> <candidate> --rounds 3`, measured on
+  the commit before the last rebase. The rebase touched only `evaluate`'s
+  constant runner on main's side.
+  - The fixed-input C is identical, allocations are +0, and instructions
+    are +0.0066%.
+  - Own source: allocations +0.30%, instructions +0.27%.
+  - Hello world: 41,648 allocations on both sides, with identical C.
+- **Lines:**
+  - production +342 −79 (+263 net);
+  - tests +2,362 −66, including the `integer_inputs` rename of
+    `uint8_inputs`, a C runtime suite and an Int32 `evaluate` suite.
+
+  The coordinator corrected the ceiling under the standing delegation,
+  from +210 through +250 and +259 to +263. The audit found:
+  - about 24 lines of formatter-forced import wraps;
+  - about 80 lines of UInt8 bit operations, against an estimate of 45;
+  - `evaluate`'s exhaustive arms, in place of the spike's unreachable ones;
+  - then the review's `BitwiseFormat` and a rebase.
+- **e2e:** two new programs, `int32/values` and `int32/bits`, run under the
+  sanitizers and the strict leak check. Their compile ceilings, re-derived
+  at `-O2`, are 24,675 and 11,481 allocations. No existing ceiling moved.
+- **Mutations,** each failing its test, then restored:
+  - the `INT32_MIN / -1` guard;
+  - an `INT_MAX` limit;
+  - an `INT64_C` Int32 definition;
+  - a cast in place of `blorp_int32_wrap`;
+  - each UInt8 shift's count guard;
+  - `uint8.bit_and` emitted as Int's helper;
+  - an Int32 `evaluate` arm returning the mismatch.
+- **Review:** 0 blockers.
+  - Two should-fixes, both fixed. Int32's `evaluate` arms gained a direct
+    suite. The impossible Int32 bit operation became unrepresentable through
+    `BitwiseFormat`, which replaced an explicit invariant.
+  - Four nits: the UInt8 help change is now in the commit body. The
+    hand-copied label-help strings in four test files predate L1a, so they
+    are left for a follow-up.
+- **Rebases:** four, as main moved. A blame of every removed line against
+  main's recent commits found only deliberate edits: the four label-help
+  strings and two `specialize` lines.
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the final
+  commit (307 suites, 4233 tests), and Seed CI run 46777345595 was green.
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -1086,7 +1147,7 @@ re-measured on main at landing time before it binds.
 | Landing | Production lines | Fixed input | Own source | Hello world |
 | --- | --- | --- | --- | --- |
 | L0 | at most 450 gross, +100 net | C identical; allocations +0; instructions at most +0.1% | reported | +0 |
-| L1a | at most +210 net (was +180; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
+| L1a | +263 net, landed (estimated +180, then +210; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
 | L1b | at most +840 net | C identical; allocations at most +100; instructions at most +0.15% | reported | at most +15 |
 | L2 | `bootstrap.env` only | — | — | — |
 | L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
@@ -1101,7 +1162,7 @@ re-measured on main at landing time before it binds.
     +180 to +210 under the standing delegation, after Keith's two decisions
     that day. The two Float primitives (about 15 lines) are gone, and UInt8's
     bit operations (about 45, an estimate, so a growth-audit trigger) are
-    in;
+    in. It landed at +263 ("L1a results");
   - L1b, over +741: `int.to_float32`, `WrittenFloat`, `DeferredLiteral`,
     `FloatConversion`, the reworked hint and verify's own check;
   - L3, over the spike's 324 library lines: the table's added pairs.
