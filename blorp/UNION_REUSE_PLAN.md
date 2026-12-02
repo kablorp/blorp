@@ -13,7 +13,7 @@ Yes, order sounds good." The order is a spike (S1), then U1, then U2. On
 the plan: "Accept all", so Q1 to Q3 are decided as recommended.
 - **S1 ran** (below). Keith reset the ceilings from it ("Accept
   recommendations"), and decided against drop sinking (Q3).
-- **U1 landed** ("U1 results", below). U2 is next.
+- **U1 landed** as `e02126bf9` ("U1 results", below). U2 is next.
 
 ## Problem
 
@@ -624,9 +624,11 @@ not a reason to narrow U2.
 
 ## U1 results
 
-U1 is one commit, "Reuse a uniquely owned boxed union's node", on
-`d8a840e04`. A commit cannot name its own hash, so its record, the main
-checkout's `build/union-reuse-u1/RUN_RECORD.md`, names it. It started from
+U1 landed as `e02126bf9`, "Reuse a uniquely owned boxed union's node", on
+`075def614`. Its record is the main checkout's
+`build/union-reuse-u1/RUN_RECORD.md`. Its last gate, on the same code before
+a rebase over two planning-doc commits, passed 4,263 checks, and Seed CI run
+46808859154 was green. It started from
 S1's U1 diff and differs from it in three ways:
 - **Verify** keys a fill by its own checked value for the construction, as
   it keys a release by its own `KnownValue`, and S1's untested key comparison
