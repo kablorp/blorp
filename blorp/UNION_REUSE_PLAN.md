@@ -14,7 +14,7 @@ the plan: "Accept all", so Q1 to Q3 are decided as recommended.
 - **S1 ran** (below). Keith reset the ceilings from it ("Accept
   recommendations"), and decided against drop sinking (Q3).
 - **U1 landed** as `e02126bf9` ("U1 results", below).
-- **U2 landed** ("U2 results", below).
+- **U2 landed** as `27edbbf2b` ("U2 results", below).
 
 ## Problem
 
@@ -690,9 +690,10 @@ S1's U1 diff and differs from it in three ways:
 
 ## U2 results
 
-U2 is one commit, "Own a parameter whose node or cell its function
-rebuilds", on `77263ec88`. A commit cannot name its own hash, so its record,
-the main checkout's `build/union-reuse-u2/RUN_RECORD.md`, names it. It ports
+U2 landed as `27edbbf2b`, "Own a parameter whose node or cell its function
+rebuilds", on `0f7c79c9c`. Its record is the main checkout's
+`build/union-reuse-u2/RUN_RECORD.md`. Its last gate, on that commit, passed
+4,293 checks, and Seed CI run 46829849390 was green. It ports
 S1's block rule (`ce5baf6c1`) to the landed U1 and differs from it in three
 ways:
 - **`reached_parameters` takes the pairings** and checks a carrier's drop
