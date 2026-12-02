@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 12, 2026-11-30.
+Status: revision 14, 2026-12-02.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -22,6 +22,13 @@ Status: revision 12, 2026-11-30.
   Blorp API over our own small C adapter per platform and no third-party
   library (G34). The plan recommends that Spike W and W3 cover macOS and
   Linux's X11 together.
+- **Revision 13,** at Keith's word (2026-12-02, `LIBRARY_DOMAINS_PLAN.md`
+  LD8): W3's window library is a first-party reference adapter outside the
+  standard library, kept in this repository as modules a program copies
+  in. W9's frame type, drawing and image formats stay in the library.
+- **Revision 14,** at Keith's word (2026-12-02, `LIBRARY_DOMAINS_PLAN.md`
+  LD9): the FFI is the only way out of Blorp that a program controls, and
+  `builtin(...)` bodies are allowed only in the standard library (G35).
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -699,6 +706,16 @@ section sets that plan's direction and decisions. Its syntax takes parser and
 ergonomics input before implementation (root `AGENTS.md`).
 
 ### The design
+
+**The guarantee** (Keith, 2026-12-02, G35): the runtime's natives are the
+standard library's way out of Blorp, and `foreign func` is the only way out
+a program or its dependencies control. Blorp values change only through
+Blorp code, data crosses only as validated copies of the types below, and
+Blorp code stays memory-safe while foreign code keeps within its own
+memory. `check` enforces the first half by rejecting a `builtin(...)` body
+outside the standard library (`LIBRARY_DOMAINS_PLAN.md`, LD9). The
+compiler's own builtin bodies move to public library functions first
+(Keith, 2026-12-02: "Use library functions").
 
 **Keith, 2026-11-27: minimize complexity and maximize safety.** Revision 5
 cut every mechanism that existed only to make copies optional or results
@@ -1609,6 +1626,14 @@ usually callbacks, so it is its own later decision.
 
 ## W3: the window library
 
+**Where it lives** (LD8 of `LIBRARY_DOMAINS_PLAN.md`, Keith, 2026-12-02):
+outside `standard_library/`, as a reference adapter a program copies in,
+until Blorp has packages. Its `present` keeps taking raw pixels, as below,
+so W3 still does not depend on W9; W9's frame-level wrapper presents the
+library's frame type. Its modules declare foreign functions as user modules
+do (G9), so nothing below changes but their home; W3's brief names the
+folder.
+
 **Its foreign surface** comes from Spike W: open, present, poll, close and
 size. Two adapters implement it, `window_macos.c` and `window_x11.c`, and
 each calls only the platform's own system libraries: AppKit and
@@ -2206,6 +2231,16 @@ possible". Asked whether to write our own small adapter per OS or build on
 one portable C library such as SDL3: "Ok, the current approach sounds good.
 I don't want third party dependencies" (revision 12, G34).
 
+**Keith, 2026-12-02, on where device libraries live**
+(`LIBRARY_DOMAINS_PLAN.md`, LD8): "Yes, adopt it". The window library is
+a first-party reference adapter outside the standard library (revision
+13).
+
+**Keith, 2026-12-02, on the way out of Blorp** (`LIBRARY_DOMAINS_PLAN.md`,
+LD9): "FFI is the way out that users can control. Yes, builtin can only be
+used in the standard library. That needs to be checked" (G35, revision
+14). On the compiler's own builtin bodies: "Use library functions".
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |
@@ -2243,3 +2278,4 @@ I don't want third party dependencies" (revision 12, G34).
 | G32 | `read_input` returns `TerminalInput` directly: EIO is `EndOfInput`, and any other errno faults | yes |
 | G33 | A direct-C test wrapper may stall a call, or flush the input queue, once before passing it through; landing A amends `blorp/AGENTS.md`'s wording | approved |
 | G34 | The window library is generic: one Blorp API over our own small C adapter per platform, with no third-party library | yes (Keith, 2026-11-30) |
+| G35 | The FFI is the only way out of Blorp a program controls; `builtin(...)` bodies only in the standard library, checked | yes (Keith, 2026-12-02) |

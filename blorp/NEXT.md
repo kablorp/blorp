@@ -357,6 +357,42 @@ done.
     The plan's "Handing this plan to an implementer" lists which landings
     are ready to brief.
 
+- **Library domains: web services, games, TUIs and audio:**
+  [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-02: LD1 to LD7 as
+    recommended, LD8 adopted, and LD9 in his own words:
+    - TUIs first, then networking, with audio after the FFI on the games
+      track (LD1);
+    - blocking and cancellable operations, such as sockets, are runtime
+      natives, and prompt platform interfaces, such as the audio device,
+      are `foreign func` adapters (LD2);
+    - no TLS for now (LD3);
+    - a `first:` branch may be one call on a lent resource, and accepted
+      connections fan out through a library function (LD4);
+    - audio is pushed into a ring buffer that a C-owned device thread
+      drains (LD5);
+    - the legacy library's modules for these domains are ported to
+      today's rules, from `01af568c7` (LD6, LD7);
+    - devices (windows, audio, gamepads, the GPU) come through first-party
+      FFI adapters outside the standard library, which keeps algorithms,
+      shared types and the portable OS services, the terminal and sockets
+      among them (LD8). `GAMES_PLAN.md`'s W3 follows;
+    - `foreign func` is the only way out of Blorp a program controls, and
+      `builtin(...)` bodies are allowed only in the standard library, which
+      `check` must enforce (LD9, G35).
+
+    Keith added two rules: no third-party code, as `pkg/` once linked, and
+    no dimensions (sizes in types) in this effort.
+  - **Next:**
+    - LD9's check, as its own landing, after the compiler's nine builtin
+      bodies move to public library functions (Keith, 2026-12-02): `bytes`'
+      `to_bytes` and `to_text`, W5 L3's `wrapped_to_uint8`, and
+      `STRING_PLAN.md` L3's String functions. It also moves about 120 test
+      files' builtins into test library roots;
+    - the pure ports and foundations of the plan's step 2, each a small
+      landing with its own brief;
+    - the TUI plan, before TUIs' first landing.
+
 - **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
   - **Status:** approved by Keith on 2026-12-01, every decision as
     recommended:
