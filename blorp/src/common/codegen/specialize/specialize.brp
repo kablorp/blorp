@@ -90,8 +90,7 @@ import:
             FloatRemainder,
             FloatToString,
             ConcurrencyParallelMap,
-            ConcurrencyParallelFilter,
-            KernelCall
+            ConcurrencyParallelFilter
         ),
         MapTypes,
         RuntimeType(
@@ -101,15 +100,13 @@ import:
             StringListRuntimeType,
             UInt8ListRuntimeType,
             PureCallableRuntimeType,
-            PurePredicateRuntimeType,
-            GuardedRuntimeType
+            PurePredicateRuntimeType
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
     ../../syntax/source: FunctionLabel
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format),
-        KernelOperation(CellGuard, CellPut, CellTake),
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         DiagnosticNote(UnionPayloadDeclaration, NoteLines),
@@ -174,14 +171,11 @@ private fixed union RecordRepresentation:
 -- capture environment no runtime closure holds is, whatever it holds
 -- (sealed_record_layout). CountedFields: a counted heap cell, which a record
 -- that contains itself, a record whose copy would acquire more than one
--- counted pointer and a runtime closure's `void*` need. LockedValue: a
--- counted heap cell holding one value behind the kernel lock, `Guarded[T]`,
--- which only kernel.guard constructs and no field read reaches.
+-- counted pointer and a runtime closure's `void*` need.
 union ConcreteRecord:
     InlineFields(List[TypeRef])
     ValueFields(List[TypeRef])
     CountedFields(List[TypeRef])
-    LockedValue(TypeRef)
 
 
 pure func record_fields(layout: ConcreteRecord) -> List[TypeRef]:
@@ -189,15 +183,12 @@ pure func record_fields(layout: ConcreteRecord) -> List[TypeRef]:
         InlineFields(fields): fields
         ValueFields(fields): fields
         CountedFields(fields): fields
-        LockedValue(value): [value]
 
 
 private fixed union RecordOrigin:
     DeclaredRecord(RecordId)
     CaptureEnvironment(LambdaId)
     StructuralTuple
-    -- `Guarded[T]`: one instance per T, its one argument.
-    GuardedCell
 
 
 private record RecordKey {
@@ -313,7 +304,7 @@ fixed union CountedCell:
 
 
 -- The cell a value of `value_type` lives in, or None for a value stored by
--- value and for a kernel cell, whose make also starts its lock.
+-- value.
 pure func counted_cell(
     value_type: TypeRef,
     records: List[ConcreteRecord],
@@ -367,25 +358,12 @@ union CallTarget:
     -- Its value is the List of the elements the callback returns this
     -- designated Bool's True for, in order.
     FilterElements(MapCallback, DesignatedBoolean[VariantInstanceId])
-    -- A kernel operation on the cell that is this record instance, whose
-    -- LockedValue layout is the one source of its value's type.
-    CellCall(KernelOperation, RecordInstanceId)
 
 
 record ConcreteCall {
     target: CallTarget,
     span: Span
 }
-
-
--- Which operands of a kernel operation receive their obligation: guard's
--- value and put's, each moved into the cell's slot. Own passes them as an
--- owned user parameter is passed, and verify requires them so.
-pure func cell_owned_operands(operation: KernelOperation) -> List[Bool]:
-    match operation:
-        CellGuard: [True]
-        CellTake: [False]
-        CellPut: [False, True]
 
 
 private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
@@ -398,9 +376,6 @@ private pure func primitive_ref(value_type: PrimitiveType) -> TypeRef:
         BuiltinString: StringType
 
 
--- A kernel cell's concrete type is its record instance, which this projection
--- cannot name: specialization replaces every kernel operation before a phase
--- reads its signature.
 pure func runtime_type_ref(
     value_type: builtins.RuntimeType[VariantInstanceId, TypeRef],
     span: Span
@@ -420,8 +395,6 @@ pure func runtime_type_ref(
             Ok(CallableType(callable.parameters, callable.result))
         PurePredicateRuntimeType(element, boolean):
             Ok(CallableType([element], UnionType(boolean.true_variant.variant_owner())))
-        GuardedRuntimeType(_):
-            Err(internal_error(span, "a kernel cell reached a runtime signature"))
 
 
 pure func runtime_signature(
@@ -760,7 +733,7 @@ pure func value_needs_ownership(
                 Some(declaration):
                     match declaration:
                         InlineFields(_): Ok(False)
-                        ValueFields(_) | CountedFields(_) | LockedValue(_): Ok(True)
+                        ValueFields(_) | CountedFields(_): Ok(True)
         UnionType(id):
             match unions.get(id.union_number()):
                 None:
@@ -842,13 +815,6 @@ private pure func find_position[T](
 private TUPLE_DIGEST_BASE: Int = -1
 
 
--- A cell instantiates no declaration and has one argument, so every cell
--- shares this digest, which equality then tells apart by its argument. It is
--- the base itself, which no tuple's digest (the base less a positive arity)
--- and no declaration's (non-negative) can equal.
-private GUARDED_CELL_DIGEST: Int = TUPLE_DIGEST_BASE
-
-
 -- Indexes a record by the number of what it instantiates, which origin equality
 -- compares, or by arity for a tuple. Numbers of different kinds may coincide:
 -- the full key then decides. Equality also compares the argument count.
@@ -857,7 +823,6 @@ private pure func record_digest(origin: RecordOrigin, argument_count: Int) -> In
         DeclaredRecord(id): id.record_number()
         CaptureEnvironment(id): id.lambda_number()
         StructuralTuple: TUPLE_DIGEST_BASE - argument_count
-        GuardedCell: GUARDED_CELL_DIGEST
 
 
 -- What starts the hash of each TypeRef case and integer format. Distinct, so that equal numbers
@@ -890,8 +855,6 @@ private DECLARED_RECORD_HASH: Int = 1
 private CAPTURE_ENVIRONMENT_HASH: Int = 2
 
 private STRUCTURAL_TUPLE_HASH: Int = 3
-
-private GUARDED_CELL_HASH: Int = 4
 
 
 -- `tag` then `payload` combined in order from 0, as every written hash here is.
@@ -944,7 +907,6 @@ implements Hashable for RecordOrigin:
             DeclaredRecord(id): tagged_hash(DECLARED_RECORD_HASH, id.record_number())
             CaptureEnvironment(id): tagged_hash(CAPTURE_ENVIRONMENT_HASH, id.lambda_number())
             StructuralTuple: STRUCTURAL_TUPLE_HASH
-            GuardedCell: GUARDED_CELL_HASH
 
 
 implements Hashable for UnionKey:
@@ -1170,8 +1132,6 @@ private pure func concrete_type(
             Ok(StringType)
         model.TupleType(elements):
             concrete_tuple_type(elements, substitution, unions, span, records)
-        model.GuardedType(value):
-            concrete_cell_type(value, substitution, unions, span, records)
         model.ListType(element):
             match concrete_type(element, substitution, unions, span, records):
                 Ok(concrete): Ok(ListType(concrete))
@@ -1302,24 +1262,6 @@ private pure func concrete_tuple_type(
     owner ?= records.ids
         .get(key)
         .or_internal_error(span, "unprepared structural tuple instance")
-
-    Ok(RecordType(owner))
-
-
--- A kernel cell is the record instance of its value type.
-private pure func concrete_cell_type(
-    value: model.TypeRef,
-    substitution: declarations.Substitution,
-    unions: SealedUnions,
-    span: Span,
-    records: SealedRecords
-) -> Result[TypeRef, Diagnostic]:
-    held ?= concrete_type(value, substitution, unions, span, records)
-    key: RecordKey = { origin = GuardedCell, arguments = [held] }
-
-    owner ?= records.ids
-        .get(key)
-        .or_internal_error(span, "unprepared kernel cell instance")
 
     Ok(RecordType(owner))
 
@@ -1723,9 +1665,7 @@ private pure func slot_record_representation(slot: RecordSlot) -> RecordRepresen
             match instance.layout:
                 InlineFields(_): InlineRecord
                 ValueFields(_): ValueRecord
-                -- A cell is locked only at sealing, so preparation does not
-                -- meet one; it costs what a counted cell costs either way.
-                CountedFields(_) | LockedValue(_): CountedRecord
+                CountedFields(_): CountedRecord
         PendingRecord(instance):
             instance.representation
 
@@ -2699,7 +2639,7 @@ private pure func rederived_record_slot(
 -- fields cost: a declared record that contains itself, as Check classified
 -- it, and a capture environment, which sealed_record_layout stores by value
 -- unless a runtime closure holds it. A tuple names no declaration, so it
--- cannot contain itself. A kernel cell is always one; sealing adds its lock.
+-- cannot contain itself.
 private pure func record_needs_cell(
     origin: RecordOrigin,
     record_declarations: List[model.CheckedRecord],
@@ -2708,8 +2648,6 @@ private pure func record_needs_cell(
     match origin:
         StructuralTuple:
             Ok(False)
-        GuardedCell:
-            Ok(True)
         DeclaredRecord(id):
             record_declarations
                 .get(id.record_number())
@@ -2792,8 +2730,8 @@ private pure func prepare_record(
     in_progress: List[InProgressLayout]
 ) -> Result[PreparedType, Diagnostic]:
     match key.origin:
-        -- A tuple's and a cell's arguments are their fields.
-        StructuralTuple | GuardedCell:
+        -- A tuple's arguments are its fields.
+        StructuralTuple:
             key.publish_record(
                 key.arguments,
                 checked.records,
@@ -3156,26 +3094,6 @@ private pure func prepare_type(
                     Err(internal_error(span, "unresolved or foreign type parameter"))
         model.TupleType(elements):
             elements.prepare_tuple_type(substitution, checked, unions, span, records, in_progress)
-        model.GuardedType(held):
-            match [held].prepare_arguments(
-                substitution,
-                checked,
-                unions,
-                span,
-                records,
-                in_progress
-            ):
-                Ok(prepared):
-                    ensure_record(
-                        { origin = GuardedCell, arguments = prepared.arguments },
-                        checked,
-                        prepared.unions,
-                        span,
-                        prepared.records,
-                        prepared.in_progress
-                    )
-                Err(error):
-                    Err(error)
         model.ListType(element):
             match element.prepare_type(substitution, checked, unions, span, records, in_progress):
                 Ok(prepared): Ok({ prepared | value_type = partial_list(prepared.value_type) })
@@ -3317,23 +3235,11 @@ private pure func sealed_record_layout(
                         Ok(instance.layout)
                     else:
                         Ok(ValueFields(fields))
-                InlineFields(_) | ValueFields(_) | LockedValue(_):
+                InlineFields(_) | ValueFields(_):
                     Err(
                         internal_error(
                             compiler_span(),
                             "capture environment sealed without a counted layout"
-                        )
-                    )
-        -- record_needs_cell asks for a counted cell; sealing adds the lock.
-        GuardedCell:
-            match instance.layout:
-                CountedFields([value]):
-                    Ok(LockedValue(value))
-                CountedFields(_) | InlineFields(_) | ValueFields(_) | LockedValue(_):
-                    Err(
-                        internal_error(
-                            compiler_span(),
-                            "a kernel cell sealed without one counted value"
                         )
                     )
 
@@ -3953,8 +3859,7 @@ private record BuiltinMethod {
 -- What a call of the selected body runs in place of its instance, when its
 -- body is a builtin. A native keeps its instance: its call names the
 -- instance of its own callable parameter, a parallel map's or filter's
--- callback. So does a kernel operation, which names its cell and
--- which specialization replaces.
+-- callback.
 private pure func builtin_method(
     functions: List[model.CheckedFunction],
     selected: model.SelectedMethodBody
@@ -3966,7 +3871,7 @@ private pure func builtin_method(
                     .get(id.function_number())
                     .map(pure func(function): function.elaboration)
             ):
-                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(KernelCall(_, _), _)):
+                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)):
                     None
                 Some(model.ElaboratedBuiltin(operation, _)):
                     Some({
@@ -5257,8 +5162,6 @@ private pure func concrete_operation(
                 Err(error): Err(error)
         ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
             Err(internal_error(span, "a native's call names its callables"))
-        KernelCall(_, _):
-            Err(internal_error(span, "a kernel operation names its cell"))
 
 
 -- The instance of a block task's lambda, which the block calls directly. The
@@ -5575,57 +5478,19 @@ private pure func translate_invocation(
                         span = value.span
                     })
         None:
-            match call.target:
-                -- A kernel operation becomes a call that names its cell.
-                model.RuntimeFunction(builtins.KernelCall(operation, _)):
-                    translate_cell(context, call, operation, value_type, first, value.span)
-                _:
-                    match translate_call(context, call, value_type):
+            match translate_call(context, call, value_type):
+                Err(error):
+                    Err(error)
+                Ok(concrete):
+                    match translate_call_arguments(context, call, first):
                         Err(error):
                             Err(error)
-                        Ok(concrete):
-                            match translate_call_arguments(context, call, first):
-                                Err(error):
-                                    Err(error)
-                                Ok(values):
-                                    Ok({
-                                        form = InvokeFunction(concrete, values),
-                                        value_type = value_type,
-                                        span = value.span
-                                    })
-
-
--- A kernel operation's call, as a CellCall naming the cell's record instance:
--- guard's result, or take's and put's first operand. `first` is operand 0
--- when a chain loop has translated it.
-private pure func translate_cell(
-    context: TranslationContext,
-    call: model.CheckedCall,
-    operation: KernelOperation,
-    value_type: TypeRef,
-    first: Option[ConcreteExpr],
-    span: Span
-) -> Result[ConcreteExpr, Diagnostic]:
-    values ?= translate_call_arguments(context, call, first)
-
-    -- guard returns its cell; take and put take it first.
-    cell: Option[TypeRef] = match operation:
-        CellGuard:
-            Some(value_type)
-        CellTake | CellPut:
-            values
-                .get(0)
-                .map(pure func(operand): operand.value_type)
-
-    match cell:
-        Some(RecordType(owner)):
-            Ok({
-                form = InvokeFunction({ target = CellCall(operation, owner), span = span }, values),
-                value_type = value_type,
-                span = span
-            })
-        _:
-            Err(internal_error(span, "a kernel operation needs its cell's record instance"))
+                        Ok(values):
+                            Ok({
+                                form = InvokeFunction(concrete, values),
+                                value_type = value_type,
+                                span = value.span
+                            })
 
 
 private pure func translate_tuple_element(
@@ -7043,7 +6908,7 @@ private pure func expression_steps(
                 MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | RuntimeFunction(_) | CellCall(_, _):
+                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | RuntimeFunction(_):
                     []
 
             found

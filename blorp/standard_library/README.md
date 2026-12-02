@@ -21,7 +21,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
-| `concurrency` | the kernel under the thread pool: the locked cell `Guarded[T]` and `update` | no public API |
+| `concurrency` | empty until `First` is declared in it (`FIBERS_PLAN.md`) | no public API |
 | `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
@@ -258,8 +258,8 @@ operations `map` and `filter`, which the prelude selects. Each is a thin
 wrapper over a private native, `concurrency.parallel_map` or
 `concurrency.parallel_filter`, that applies its callback to each element,
 possibly at once on the thread pool, in the order of the input. `map`
-allocates its result once, sized to the input. `concurrency.brp` holds only
-the kernel: a `concurrent:` block calls no library function.
+allocates its result once, sized to the input. `concurrency.brp` is empty:
+a `concurrent:` block calls no library function.
 
 List literals are supported. `set_index(values, index, value)` returns
 `Option[List[T]]`: `Some(updated)` for a valid index, or `None` for a negative

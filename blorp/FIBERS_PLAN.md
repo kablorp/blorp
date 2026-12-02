@@ -1214,3 +1214,101 @@ away from a fiber, and a counter per scope opened on a fiber.
 - several carriers, where the count-down's placement becomes observable;
 - native x86-64 hardware, and TSan on x86-64;
 - a repeatable TSan gate: its runs here were by hand.
+
+## 5r results
+
+**What landed:** the Blorp concurrency kernel is gone, as "The kernel"
+listed: `Guarded[T]`, `guard`, `take`, `put` and `update`; `KernelBuiltin`,
+`KernelOperation`, `KernelCall`, `KernelNative` and `guarded_word`;
+`GuardedRole`, `GuardedOutsideConcurrency` and check's `Guarded*` cases;
+`GuardedCell`, `LockedValue`, `CellCall` and `cell_owned_operands`; own's and
+verify's cell rules, evaluate's two refusals and emit's make, take and put
+helpers; `blorp_kernel_lock_init`, `blorp_kernel_require_taken` and
+`blorp_kernel_cell_retire`; and the tests the plan named. `kernel.*` labels
+are now ordinary unknown labels.
+
+**What the deletions left unreachable, and went with them:**
+- `BuiltinTypeRole` had one variant once `GuardedRole` went, so builtin types
+  use `FoundationTypeRole` directly; `UnknownDeclaringModule` and the module
+  lookup it served went with it;
+- the builtin label help now ends "concurrency.parallel_map or
+  concurrency.parallel_filter";
+- `THREAD_PAUSE_RUNTIME` was a separate fragment only so a program with a
+  cell and no pool could take it alone, so it is private to `thread.brp`;
+- `projected_field_type` existed to refuse a cell's field, so its caller
+  uses `record_field_type`;
+- `append_counted_release`'s `retire` parameter was `""` for every counted
+  record, and `translate_call` lost its kernel arm;
+- the hash of `Int32`'s head, `-8`, is now `-7`, and `Int32`'s seeded word
+  follows `concurrent`.
+
+**The two decisions:**
+- **`concurrency.brp` stays, empty, and the loader keeps designating it.** It
+  holds a comment only. 5e declares `First` in it, `ConcurrencyModule` is a
+  kept item, and two load tests exercise the designation: an import gives the
+  module its role once, and a library without the file still loads. Removing
+  the designation now would delete a `ModuleKind` variant that a dozen files match
+  on, only for 5e to add it back. The cost is a designated path with nothing
+  to designate until 5e, which the module's comment says.
+- **5a's held-lock check still guards.** The lock outlives the cells: the
+  blocking pool's lock, the scheduler's inbox lock and the fiber stack
+  cache's lock are all static `struct blorp_kernel_lock`s taken through
+  `blorp_kernel_lock` and `blorp_kernel_unlock`, and 5a's count of held locks
+  is what refuses a fiber that switches away while one is held. Only the cells'
+  locks, started by `blorp_kernel_lock_init`, are gone, so the initializer is
+  now the lock's one start.
+
+**The rejection:** `test_the_kernel_labels_are_unknown`
+(`test_concurrent_blocks.brp`) declares `kernel.take` in a user module and in
+a library module. Each gets "unknown builtin operation" with the help and the
+span an unknown `kernel.never` label gets, at the label.
+
+**Cost,** `self-compile-cost ae5657892 HEAD --rounds 3 --stage2`:
+
+| Measure | Base | 5r | Change |
+| --- | --- | --- | --- |
+| Fixed-input allocations | 13,704,550 | 13,704,550 | +0.0000% |
+| Fixed-input instructions | 14,955,363,506 | 14,944,337,468 | −0.0737% |
+| Own-source allocations | 13,704,550 | 13,589,092 | −0.8425% |
+| Own-source peak heap | 203,243,437 | 201,980,756 | −0.6213% |
+| Own-source instructions | 14,897,780,212 | 14,734,780,025 | −1.0941% |
+| Stage-2 instructions | 14,882,912,800 | 14,867,553,744 | −0.1032% |
+
+The fixed-input and stage-2 C are identical (`c8d23a68f137444f`). Raw samples
+are in `5r-evidence/cost/`.
+
+**Fixture C:** 693 of the 694 fixtures give the same C, and all 694 the same
+status, stdout and stderr once the worktree path is normalized
+(`5r-evidence/fixture-diff/`). The one that differs,
+`lookup_errors/append_modules`, compiles the compiler's own modules, which
+this change edited: a union lost a variant, `seeded_program_names` changed and
+union numbers shifted. Its status, stdout and stderr are identical and its
+1,091-allocation pin passes.
+
+**Lines,** from `ae5657892`, against ceilings of −600 and −1,800:
+- **production:** +156 and −896, so −740 net (`src` and `standard_library`);
+- **test:** +48 and −2,256, so −2,208 net;
+- **against the estimate** of −800 and −2,200: production fell less because
+  `concurrency.brp` keeps a comment and the formatter rewrapped some lines.
+
+## Before 5b: fiber safety, and a 5c addition (2026-12-02)
+
+An external review of the runtime, which Keith accepted ("Yes, fix it. And
+make sure you get comprehensive review."), adds three changes that land
+before 5b, since user code runs on fibers from 5b on:
+- **A. Stack probing** in every C build of a program that may run fibers or
+  threads. Make's `STACK_PROBE_FLAG` is `-fstack-check` on Darwin, where
+  Apple clang skips its default probes under ASan, and
+  `-fstack-clash-protection` elsewhere. It comes with a fiber case whose
+  oversized frame must fault in the guard.
+- **B. The race tests reject a stale outcome:** an outcome encodes its
+  generation and party.
+- **C. A ThreadSanitizer gate in CI:** `make -C blorp test-runtime-tsan`.
+
+They are on origin's `land/fiber-safety` (A `8c877f395`, B `cac4e7fb5`, C
+`4afb6754c`). Both reviews' findings, and the steps to land them, are in the
+main checkout's ignored `build/concurrency/HANDOFF-2026-12-02.md`.
+
+**5c gains idle helper retirement.** Blocking helpers never exit and each
+keeps two descriptors, so a burst raises the footprint for good, and macOS's
+default limit of 256 descriptors caps them near 127.

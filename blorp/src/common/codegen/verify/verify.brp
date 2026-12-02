@@ -14,7 +14,6 @@ import:
         DiagnosticKind(CompilerFault),
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
-        KernelOperation(CellGuard, CellPut, CellTake),
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span
@@ -80,14 +79,13 @@ import:
         StoredPayload(UnmanagedPayload, OwnedPayload),
         reuse_cell_number
     ../specialize/specialize:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements, CellCall),
-        cell_owned_operands,
+        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements),
         MapCallback(DirectCallback, ClosureCallback),
         TaskJoin,
         ConcretePatternPlace,
         ConcretePatternRoute(MatchRoot, UnionField, RecordField, ListElement),
         ConcreteConstant,
-        ConcreteRecord(InlineFields, ValueFields, CountedFields, LockedValue),
+        ConcreteRecord(InlineFields, ValueFields, CountedFields),
         ConcreteUnion(PlainCases, OwningCases, BoxedCases),
         CountedCell,
         FieldInstanceId,
@@ -542,8 +540,6 @@ private pure func call_signature(
             callback.map_signature(span, functions)
         FilterElements(callback, boolean):
             callback.filter_signature(boolean, span, functions, unions)
-        CellCall(operation, cell):
-            cell.cell_signature(operation, span, records)
         UserFunction(id):
             match functions.get(id.function_number()):
                 Some(function):
@@ -553,24 +549,6 @@ private pure func call_signature(
                     })
                 None:
                     Err(verification_error(span, "unknown called function"))
-
-
--- A kernel operation's signature, read from its cell's LockedValue(T), the one
--- source of T.
-private pure func cell_signature(
-    cell: RecordInstanceId,
-    operation: KernelOperation,
-    span: Span,
-    records: List[ConcreteRecord]
-) -> Result[FunctionSignature, Diagnostic]:
-    match records.get(cell.record_number()):
-        Some(LockedValue(value)):
-            match operation:
-                CellGuard: Ok({ parameters = [value], return_type = RecordType(cell) })
-                CellTake: Ok({ parameters = [RecordType(cell)], return_type = value })
-                CellPut: Ok({ parameters = [RecordType(cell), value], return_type = VoidType })
-        _:
-            Err(verification_error(span, "a kernel operation names a record that is not a cell"))
 
 
 -- A task's slot in a join: its trampoline lends it the job's environment, if
@@ -867,35 +845,6 @@ private pure func transferred_borrows(
         -- pieces.
         JoinTasks(_) | MapElements(_) | FilterElements(_, _):
             Ok(arguments)
-        -- A managed value moved into a cell must arrive with its obligation:
-        -- a lent one would leave the cell holding a value its lender drops.
-        CellCall(operation, _):
-            var borrows = arguments
-            var failure: Option[Diagnostic] = None
-            var index = 0
-
-            for owned in operation.cell_owned_operands():
-                match (owned, arguments.get(index)):
-                    (True, Some(ConsumedArgument(value, owner))):
-                        borrows = borrows.set(
-                            index,
-                            BorrowedArgument({ value = value, source = OwnerBorrow(owner) })
-                        )
-                    (True, Some(BorrowedArgument(_))):
-                        failure = Some(
-                            verification_error(
-                                span,
-                                "a kernel cell's value requires a transferred argument"
-                            )
-                        )
-                    _:
-                        void
-
-                index = index + 1
-
-            match failure:
-                Some(error): Err(error)
-                None: Ok(borrows)
         UserFunction(id):
             match functions.get(id.function_number()):
                 None:
@@ -1054,10 +1003,8 @@ private pure func valid_union_layout(
                         match records.get(id.record_number()):
                             Some(child):
                                 match child:
-                                    ValueFields(_) | CountedFields(_) | LockedValue(_):
-                                        owning = True
-                                    InlineFields(_):
-                                        void
+                                    ValueFields(_) | CountedFields(_): owning = True
+                                    InlineFields(_): void
 
                                 True
                             None:
@@ -1247,8 +1194,8 @@ private pure func verify_layout_graph(
                                                 )
 
                                                 pending_count = pending_count + 1
-                                            -- A cell is a pointer edge, as a counted record is.
-                                            CountedFields(_) | LockedValue(_):
+                                            -- A counted record is a pointer edge.
+                                            CountedFields(_):
                                                 void
                             UnionType(id):
                                 match unions.get(id.union_number()):
@@ -1438,7 +1385,7 @@ private pure func verify_layout_graph(
                                                     match child_layout:
                                                         InlineFields(_):
                                                             void
-                                                        ValueFields(_) | CountedFields(_) | LockedValue(_):
+                                                        ValueFields(_) | CountedFields(_):
                                                             inline = False
                                                 None:
                                                     invalid = Some(
@@ -1457,7 +1404,7 @@ private pure func verify_layout_graph(
                                     -- By-value and counted storage permit any field; Spec owns
                                     -- the storage choice, and the layout walk above keeps
                                     -- by-value nesting finite. Only inline storage constrains fields.
-                                    ValueFields(_) | CountedFields(_) | LockedValue(_): True
+                                    ValueFields(_) | CountedFields(_): True
 
                                 if (
                                     invalid
@@ -1490,22 +1437,6 @@ private pure func record_layout(
         .or_verification_error(span, "unknown record layout")
 
     layout.valid_record_layout(span)
-
-
--- The type a field read takes from `owner`'s field. A kernel cell's value is
--- read only under its lock, by take, so no field read reaches it. A pattern
--- place needs no check of its own: only a field read publishes one.
-private pure func projected_field_type(
-    field: FieldInstanceId,
-    owner: RecordInstanceId,
-    layout: ConcreteRecord,
-    span: Span
-) -> Result[TypeRef, Diagnostic]:
-    match layout:
-        LockedValue(_):
-            Err(verification_error(span, "a kernel cell's value is read only under its lock"))
-        InlineFields(_) | ValueFields(_) | CountedFields(_):
-            field.record_field_type(owner, layout, span)
 
 
 private pure func record_field_type(
@@ -1555,9 +1486,6 @@ private pure func operation_value(
     match definition.operation:
         ConstructRecordDefinition(owner, fields, _):
             match owner.record_layout(records, definition.span):
-                -- guard's CellCall is the one way to make a cell.
-                Ok(LockedValue(_)):
-                    Err(verification_error(definition.span, "a kernel cell is made only by guard"))
                 Ok(layout):
 
                     if (
@@ -1712,8 +1640,7 @@ private pure func operation_value(
                                                     Err(error)
                                                 Ok(layout):
                                                     match layout:
-                                                        -- A kernel cell holds a value, never an environment.
-                                                        InlineFields(_) | ValueFields(_) | LockedValue(_):
+                                                        InlineFields(_) | ValueFields(_):
                                                             Err(
                                                                 verification_error(
                                                                     definition.span,
@@ -2382,7 +2309,7 @@ private pure func record_projection_value(
         owners
     )
 
-    expected ?= field.projected_field_type(owner, layout, definition.span)
+    expected ?= field.record_field_type(owner, layout, definition.span)
 
     match projection:
         NoProjection:
@@ -3895,9 +3822,6 @@ private pure func verify_record_place(
 
     owner ?= owner_result
     layout ?= owner.record_layout(records, span)
-    -- No place reaches a kernel cell's value: a RecordField place is published
-    -- only by record_projection_value, whose projected_field_type refuses one
-    -- before it publishes the place.
     expected ?= field.record_field_type(owner, layout, span)
 
     if expected == place.value_type:

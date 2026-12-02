@@ -72,30 +72,21 @@ done.
       `Guarded[T]`, a counted record instance whose layout holds the kernel
       lock, made by `kernel.guard`;
     - landing 4g: `kernel.take`, `kernel.put` and `update`, each a call that
-      names its cell, with guard's and put's values moved in; nothing calls
-      the kernel yet.
+      names its cell, with guard's and put's values moved in; nothing called
+      the kernel, and step 5r removed it (`FIBERS_PLAN.md`, "5r results"),
+      keeping the lock the pool, the scheduler and the fiber cache use.
   - **Next:** landing 5, which generates every job from the
-    table and must keep every kernel step from parking ("Landing 4g
-    results").
+    table.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
-      2026-12-01: the scheduler is runtime C (Keith), ten decisions await
-      Keith, then sub-landings 5r and 5a to 5j.
+      2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
+      ten decisions. Sub-landings 5a (the scheduler core) and 5r (the kernel's
+      removal) have landed; 5b to 5j follow.
     - Before landing 6's channels: a decision on the buffered round trip's
-      remaining gap. In-place reuse of a uniquely owned record, which
-      excludes kernel cells, is done
+      remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
       L1 `0bfa05852`); a channel step reuses its state only if it owns its
       base, which union reuse's U2 now infers when the step rebuilds a
       parameter, and which landing 6 tests.
-      In the same area, own: a field read out of a by-value record that dies
-      at once is dupped and the record dropped, 2 count operations per
-      `update` ("Landing 4g results").
-    - Landing 5: `update` changes its value in place only through a named
-      function step. A capturing closure step is called through its
-      operations and only lent the value, so it copies: 1,000 such updates
-      made 2,001 allocations ("Landing 4g results").
-    - Landing 6 reopens a scoped form for a taken cell, since its channel
-      operations take and put around an impure claim.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
       fan-out (Keith, 2026-11-30), and the impure-callback help becomes
       "use concurrently for impure work".

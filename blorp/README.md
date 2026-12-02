@@ -1174,25 +1174,6 @@ runs them through the runtime's join, two at a time, a task and a lambda that
 runs the rest. No library function stands behind a block, so a block needs no
 module, and no declaration can name the join.
 
-The concurrency kernel is a private section of `concurrency.brp`: the state
-that several threads share lives there, behind locks, in its one builtin type,
-the locked cell `Guarded[T]`. Its functions are `private`, and only
-`concurrency.brp` may declare the kernel's builtins or `Guarded`, so a program
-never names a cell or a kernel builtin:
-
-| A module that | Rejection |
-| --- | --- |
-| declares a `kernel.*` builtin, other than `concurrency.brp` | `kernel builtins are private to the concurrency library`, help `remove this builtin body; only concurrency.brp declares kernel builtins` |
-| declares `type Guarded[T] = builtin`, other than `concurrency.brp` | `type Guarded[T] = builtin belongs in the concurrency library`, help `remove this declaration; only concurrency.brp declares Guarded` |
-
-A copy of a cell shares it, and dropping its last reference drops the value
-it holds, on whichever thread drops it. The kernel changes a cell's value
-only through `update`, which takes the value out under the cell's lock, runs
-a pure step on it and puts the step's new value back. A named function step
-receives the value, so a List the cell alone holds grows in place; a
-capturing closure step is only lent it, so it copies. Nothing in the
-library uses the kernel yet: the concurrency runtime will.
-
 `parallel` runs a pure pipeline over a List on the same pool and returns the
 pipeline's List, in the order of the input. The prelude provides `parallel` and
 its `ParallelList`, so a program imports nothing. The pipeline receives the

@@ -24,6 +24,12 @@ revised after two rounds of review.
 - the core capabilities only, erring on the side of simplicity.
 - 2026-12-01: landing 5's scheduler is runtime C, emitted only when a program
   needs it, and Blorp keeps the user-facing API ([`FIBERS_PLAN.md`](FIBERS_PLAN.md)).
+- 2026-12-02: step 5r removed the Blorp kernel, the locked cell `Guarded[T]`
+  with `guard`, `take`, `put` and `update`, since the scheduler in C has no
+  caller for it. The sections below that describe the kernel, and the
+  results of landings 4f and 4g, are history; `kernel.*` labels are now
+  unknown labels, and `concurrency.brp` is empty
+  ([`FIBERS_PLAN.md`](FIBERS_PLAN.md), "5r results").
 
 ## Problem
 
@@ -960,6 +966,9 @@ nothing here waits for the concurrency kernel. These are the prerequisites:
   detection.
 
 ### Concurrency: a kernel written in Blorp
+
+*History: step 5r removed the Blorp kernel (`Guarded`, `guard`, `take`, `put`
+and `update`) and its compiler support; the C below stays, the lock included.*
 
 **C, in `src/common/codegen/runtime/`:**
 - **The context switch,** a file-scope `__asm__` per target, since each
@@ -4803,6 +4812,9 @@ fragment, and the owning suites (fs, fs_lines, blocking, console, fiber and
 
 ### Landing 4f results
 
+*Step 5r removed this landing's kernel and its fixtures (`FIBERS_PLAN.md`,
+"5r results").*
+
 **Folded afterwards:** Keith, 2026-11-30: a module only one module may
 import should live in it. The kernel moved into `concurrency.brp`, and the
 `KernelModule` kind, `KERNEL_MODULE` and the import rule went (the "kernel
@@ -5007,6 +5019,9 @@ at 4 threads, with no report. GCC builds the pool program with
   check rejects the impure `guard` in a constant, so none can reach emit.
 
 ### Landing 4g results
+
+*Step 5r removed this landing's `take`, `put` and `update` with the rest of the
+kernel (`FIBERS_PLAN.md`, "5r results").*
 
 **What landed:** `kernel.take`, `kernel.put` and `update`, with no seed
 rotation, since `src` imports no kernel. Nothing calls `update` yet. The
