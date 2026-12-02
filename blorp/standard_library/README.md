@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
+| `display_width` | terminal columns of text: `display_width`, `truncate_to_width`, `pad_to_width`, `codepoint_width`; its tables are the generated `display_width_tables` | pure |
 | `json` | RFC 8259 JSON | pure |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure |
@@ -384,6 +385,41 @@ is imported by name too.
 Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
 `==` compares its Lists. A Float NaN element leaves the order, and the answers
 near it, unspecified; a NaN query finds nothing.
+
+### display_width
+
+`import display_width: display_width, truncate_to_width, pad_to_width` measures
+text in terminal columns, so a program can align and cut it. A code point takes
+
+- 0 columns when its general category is Mn, Me, Cf or Cc: combining marks,
+  format characters such as the zero width joiner and the variation selectors,
+  and control characters. A width is never negative, so a control character is
+  0, not an error as `wcwidth` has it;
+- 2 columns when its East Asian Width is W or F, or it has Emoji_Presentation;
+- 1 column otherwise.
+
+| Function | Meaning |
+| --- | --- |
+| `display_width(text) -> Int` | The sum over the code points: `"日本"` is 4, `"e"` and U+0301 together are 1. |
+| `truncate_to_width(text, columns) -> String` | The longest prefix of whole code points that fits. A wide character that would cross the limit is dropped, not halved, and the marks after a kept character stay. Fewer than 0 columns count as 0. |
+| `pad_to_width(text, columns) -> String` | `text` and spaces on the right up to `columns`; never truncates. |
+| `codepoint_width(code_point) -> Int` | One code point's 0, 1 or 2; a value that is no code point is 1. |
+
+The ranges are generated from the Unicode Character Database 18.0.0 by
+`blorp/scripts/generate_display_width_tables.brp`, from inputs pinned by
+SHA-256, into `display_width_tables.brp`, which carries Unicode's licence in full. The
+rule differs from common `wcwidth` tables in a few places: U+00AD (soft
+hyphen) is 0, being Cf, and Hangul Jungseong and Jongseong U+1160 to U+11FF
+are 1, being neither Mn, Me, Cf, Cc, W nor F. Grapheme clusters are not
+handled: a ZWJ emoji sequence measures as its parts, and a terminal may draw
+it narrower. Terminals also differ on ambiguous-width characters, which count
+as 1 here.
+
+Importing the module adds about 20 million retired instructions, 27%, to the
+compile of a small program that calls it once. The tables are two String
+constants of hex digits that each lookup bisects, which costs about 25
+nanoseconds per code point; a List constant would measure four times faster
+but cost 81% to compile.
 
 ### UInt8
 

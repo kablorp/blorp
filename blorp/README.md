@@ -632,6 +632,29 @@ nothing. As a bound of `range` it counts as below everything, so
 and the answers near it unspecified, though nothing fails; `from_ascending`
 gives `None` for any NaN beside another element.
 
+### Display width
+
+`display_width` counts the terminal columns of text, by code point, so a
+program can align or cut it. Combining marks, format characters such as ZWJ,
+and control characters take 0; East Asian Wide and Fullwidth characters and
+emoji with emoji presentation take 2; everything else takes 1. The ranges come
+from the Unicode Character Database 18.0.0, whose licence the
+generated module carries.
+
+```blorp
+import:
+    display_width: display_width, pad_to_width, truncate_to_width
+
+display_width("日本")                 -- 4
+display_width("e\u{301}")             -- 1: the accent takes no column
+truncate_to_width("日本語", 5)        -- "日本": a wide character is never halved
+pad_to_width("日", 4)                 -- "日  "
+```
+
+Grapheme clusters are not handled: a ZWJ emoji sequence measures as its
+parts. Importing the module costs the compiler about 20 million retired
+instructions, 27%, on a small program that calls it once.
+
 ### Records
 
 ```blorp

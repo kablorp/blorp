@@ -345,10 +345,14 @@ done.
     - a 25 ms lone-ESC wait;
     - `with_screen_modes`;
     - `Resized` as a read outcome.
-  - **Landed:** TU-A, `style.brp`: styles as data, with `styled` and
-    `colored` (`TUI_PLAN.md`, "Results").
+  - **Landed:**
+    - TU-A, `style.brp`: styles as data, with `styled` and `colored`;
+    - TU-B, `display_width.brp`: display width from UCD 18.0.0 tables
+      packed as Strings, +27% compile cost for an importing program, and
+      7.3 ns a byte.
+
+    Details are in `TUI_PLAN.md`, "Results".
   - **Next:**
-    - TU-B (width), library-only, with its packed tables;
     - TU-C, the key decoder, by the games session with W6;
     - TU-D (the screen) after the cell measurement;
     - TU-E (modes and `Resized`) right after `TERMINAL_INPUT_PLAN.md`'s
@@ -397,6 +401,25 @@ done.
     (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
     the concurrency plan's to decide.
+
+- **Dependencies and packages:** no plan yet; discussed with Keith on
+  2026-12-02 and not decided. Where the discussion ended:
+  - one layer of third-party packages, each pinned exactly by version and
+    content hash in the application's manifest, with no resolver;
+  - layer zero below them: the standard library, first-party packages such
+    as the window and audio adapters (LD8), and shared vocabulary types such
+    as `Request`, `Response`, `Json` and `Frame`;
+  - capabilities per package, declared by its author, granted by the
+    application, and checked by `load` against its effectful imports, with
+    pure as the default. LD9 makes the check sound;
+  - source-only, content-addressed packages with no build scripts;
+  - API compatibility within a major version enforced at publish;
+  - whole-package replacement for urgent fixes; aliased major versions to
+    coexist; a promotion path into layer zero;
+  - components over frameworks: the application owns `main` and the glue.
+
+  The legacy package system (`git show 01af568c7:docs/PACKAGES.md`) is a
+  starting point. Next: a packages plan, when Keith asks for one.
 
 ## Smaller follow-ups
 

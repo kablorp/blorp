@@ -1,0 +1,189 @@
+---
+How many terminal columns text takes, by code point: 0 for combining marks,
+format characters such as the zero width joiner and control characters, 2 for
+East Asian Wide and Fullwidth characters and emoji with emoji presentation, and
+1 for everything else. The tables are Unicode's, in display_width_tables.brp.
+Grapheme clusters are not handled: a ZWJ emoji sequence measures as its parts.
+---
+import:
+    _base: Bool(True, False), Int, List, Option(Some, None), String, UInt8
+    display_width_tables: BOUNDARY_DIGITS, DOUBLE_WIDTH_BOUNDARIES, ZERO_WIDTH_BOUNDARIES
+    int: Int methods, INT_MAX
+    list: List methods, repeat
+    order: max
+    string: String methods
+    uint8: UInt8 methods
+
+
+-- A UTF-8 lead byte below this starts a one byte sequence; the next two limits
+-- start a two and a three byte sequence, and any other lead starts four.
+private ONE_BYTE_LEAD_LIMIT: Int = 128
+
+private TWO_BYTE_LEAD_LIMIT: Int = 224
+
+private THREE_BYTE_LEAD_LIMIT: Int = 240
+
+-- A lead byte's low 5, 4 or 3 bits, and a continuation byte's low 6, are the
+-- code point's bits; each is that many bits' worth, so `%` keeps them.
+private TWO_BYTE_LEAD_RADIX: Int = 32
+
+private THREE_BYTE_LEAD_RADIX: Int = 16
+
+private FOUR_BYTE_LEAD_RADIX: Int = 8
+
+private CONTINUATION_RADIX: Int = 64
+
+
+-- Hex digit bytes: "0" to "9" are 48 to 57, and "A" is 65, ten above "0"'s 55.
+private LAST_DECIMAL_DIGIT_BYTE: Int = 57
+
+private ZERO_DIGIT_BYTE: Int = 48
+
+private UPPER_A_VALUE_OFFSET: Int = 55
+
+private HEX_RADIX: Int = 16
+
+
+-- The value of the upper case hex digit at `position`. The tables hold only
+-- those, so the None default never shows.
+private pure func hex_digit_at(text: String, position: Int) -> Int:
+    match text.byte_at(position):
+        Some(byte):
+            value = byte.to_int()
+
+            if value > LAST_DECIMAL_DIGIT_BYTE:
+                value - UPPER_A_VALUE_OFFSET
+            else:
+                value - ZERO_DIGIT_BYTE
+        None:
+            0
+
+
+-- The boundary at `index` of a packed table: BOUNDARY_DIGITS hex digits each.
+private pure func boundary_at(boundaries: String, index: Int) -> Int:
+    var value = 0
+
+    for offset in 0..BOUNDARY_DIGITS:
+        value = value * HEX_RADIX + boundaries.hex_digit_at(index * BOUNDARY_DIGITS + offset)
+
+    value
+
+
+-- Whether `code_point` is inside the set that `boundaries` bounds: sorted
+-- `[first, end)` pairs, flattened and packed by display_width_tables.brp, so
+-- it is inside when an odd number of them are at or below it. Bisects for that
+-- count.
+private pure func is_inside(boundaries: String, code_point: Int) -> Bool:
+    var low = 0
+    var high = boundaries.length() / BOUNDARY_DIGITS
+
+    while low < high:
+        middle = (low + high) / 2
+
+        if boundaries.boundary_at(middle) <= code_point:
+            low = middle + 1
+        else:
+            high = middle
+
+    low % 2 == 1
+
+
+-- The columns one code point takes in a terminal: 0, 1 or 2. A control
+-- character takes none, never a negative count, and a value that is no code
+-- point takes one.
+pure func codepoint_width(code_point: Int) -> Int:
+    if ZERO_WIDTH_BOUNDARIES.is_inside(code_point):
+        0
+    else if DOUBLE_WIDTH_BOUNDARIES.is_inside(code_point):
+        2
+    else:
+        1
+
+
+-- The UTF-8 sequence that a lead byte starts is this many bytes long.
+private pure func sequence_length(lead: Int) -> Int:
+    if lead < ONE_BYTE_LEAD_LIMIT:
+        1
+    else if lead < TWO_BYTE_LEAD_LIMIT:
+        2
+    else if lead < THREE_BYTE_LEAD_LIMIT:
+        3
+    else:
+        4
+
+
+-- A String is valid UTF-8, so every sequence is whole and every position read
+-- is below its length; the default only satisfies the Option.
+private pure func byte_value(text: String, position: Int) -> Int:
+    text
+        .byte_at(position)
+        .map(pure func(byte: UInt8): byte.to_int())
+        .get_or(0)
+
+
+-- The code point of the `length` byte sequence that starts at `position`.
+private pure func code_point_at(text: String, position: Int, length: Int) -> Int:
+    lead = text.byte_value(position)
+
+    var code_point = match length:
+        1: lead
+        2: lead % TWO_BYTE_LEAD_RADIX
+        3: lead % THREE_BYTE_LEAD_RADIX
+        _: lead % FOUR_BYTE_LEAD_RADIX
+
+    for offset in 1..length:
+        code_point = (
+            code_point * CONTINUATION_RADIX
+            + text.byte_value(position + offset) % CONTINUATION_RADIX
+        )
+
+    code_point
+
+
+-- The columns and byte length of the longest prefix of `text` that takes at
+-- most `columns`. It stops before the first code point that would pass the
+-- limit, so a wide character that does not fit is dropped whole and the
+-- marks behind it go with it; a code point of no columns never stops it.
+private pure func longest_prefix(text: String, columns: Int) -> (Int, Int):
+    var used = 0
+    var end = 0
+
+    while end < text.length():
+        length = sequence_length(text.byte_value(end))
+        width = codepoint_width(text.code_point_at(end, length))
+
+        if used + width > columns:
+            break
+
+        used = used + width
+        end = end + length
+
+    (used, end)
+
+
+-- The columns `text` takes: the sum over its code points.
+pure func display_width(text: String) -> Int:
+    (used, _) = text.longest_prefix(INT_MAX)
+    used
+
+
+-- The longest prefix of `text` that takes at most `columns`, whole code
+-- points only: a wide character that would cross the limit is dropped, and
+-- the marks after a kept character stay. Fewer than 0 columns count as 0.
+pure func truncate_to_width(text: String, columns: Int) -> String:
+    (_, end) = text.longest_prefix(max(columns, 0))
+
+    text
+        .slice(0, end)
+        .get_or("")
+
+
+-- `text` followed by the spaces that bring it to `columns`, or `text` itself
+-- when it already takes that many or more.
+pure func pad_to_width(text: String, columns: Int) -> String:
+    missing = columns - text.display_width()
+
+    if missing > 0:
+        text + repeat(" ", missing).join("")
+    else:
+        text
