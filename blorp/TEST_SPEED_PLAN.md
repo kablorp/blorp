@@ -527,6 +527,40 @@ warm, at a load average of 10 to 14.
   - The other four cases wait on deliberate depth, delays or children, and
     each costs under 4 s.
 
+- **Race rounds, decided 2026-12-01.** The coordinator for concurrency took
+  the trade-off. The fixture's `RACE_ROUNDS` is now a `-D` define that
+  `blocking_suite.brp` passes per probe: 30,000 on the ASan probe and 10,000
+  on the `-O2` probe, named `SANITIZED_RACE_ROUNDS` and
+  `OPTIMIZED_RACE_ROUNDS`, so the two races run a third and a tenth of what
+  they did.
+  - **Method.** The two bites that built the races (CONCURRENCY_PLAN.md 4c),
+    "a cancel outside the pool's lock" and "no drain", were rebuilt against
+    the current fragment in evidence-only builds that print the round a run
+    died at. Each ran 20 times at 3,000, 10,000, 30,000 and 100,000 rounds,
+    for each mode, on 1 and 4 carriers, on each probe. The "wait ended before
+    the job is retired" bite is not caught by either probe, only by TSan,
+    which no suite runs, so it is not part of this decision.
+  - **Result.** Every bite and mode is caught 20 of 20 at 10,000 rounds and
+    above, on both probes. At 3,000 the only miss was 1 run of 20, a cancel
+    outside the lock, withdraw race, 4 carriers, ASan probe. The latest
+    detection in about 650 runs was at round 4,098 (no median was over 433);
+    "no drain" is caught by round 16. "No drain" on the withdraw race is a
+    cascade the plan recorded as only sometimes caught, and was caught in 13
+    of 20 at 100,000 on 1 carrier, `-O2`, and never otherwise: it is the
+    stale-cancel race's bite, not the withdraw race's.
+  - **Counts.** The ASan probe needs 10,000, so 30,000. The `-O2` probe was
+    caught 20 of 20 at 3,000, so 9,000, rounded up to 10,000.
+  - **Times** (the median of 3 runs of a probe's passing run, alone on the
+    machine, load average 5 to 8): ASan 7.8 s before and 2.4 s after for the
+    four runs, `-O2` 7.2 s before and 1.1 s after. Under the e2e phase's load
+    the two cases took 44 s.
+  - **`fiber_test.c`'s own `RACE_ROUNDS`** stays: its two races took 2.3 s and
+    2.1 s in S2's timed log (`build/s2-2026-12-01/timed-1.log`).
+  - Evidence: the main checkout's `build/concurrency/race-rounds/`
+    (`results/summary.txt`, `tools/`). A first attempt there, in
+    `results/invalid-first-attempt/`, built the bites against the unbroken
+    runtime by an include path mistake and caught nothing; it is not used.
+
 ## Code
 
 ### T1

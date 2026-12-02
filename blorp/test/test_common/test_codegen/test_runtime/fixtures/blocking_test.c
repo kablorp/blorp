@@ -65,7 +65,11 @@ static int probe_pipe(int ends[2]) {
 /* What a canceller that withdrew a job ends its wait with, as landing 5's cancelled code will. */
 /* Signals 1 to 31, which Linux and macOS both define. */
 enum { STANDARD_SIGNALS = 32 };
-enum { WITHDRAWN_OUTCOME = -2, TOTAL_JOBS = 2 * BLORP_BLOCKING_BOUNDED_CAP + 1, RACE_ROUNDS = 100000, MAX_DESCRIPTOR = 1024 };
+enum { WITHDRAWN_OUTCOME = -2, TOTAL_JOBS = 2 * BLORP_BLOCKING_BOUNDED_CAP + 1, MAX_DESCRIPTOR = 1024 };
+/* The suite passes the rounds of each race for the probe, as -DRACE_ROUNDS=N, and the suite's constants say why. */
+#ifndef RACE_ROUNDS
+#error "build with -DRACE_ROUNDS=N, the rounds each race runs"
+#endif
 /* A probe's job: the pool's, then what its run and its canceller record. */
 struct probe_job {
     struct blorp_blocking_job job;
