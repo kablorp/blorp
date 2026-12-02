@@ -380,10 +380,62 @@ private pure func compiler_inputs(input: CompileInput) -> List[String]:
         SuiteRoots(entry, grouped): ["--test-suite", entry].concat(grouped)
 
 
-private func instructions_within(prefix: String, ceiling: CompileCeiling) -> Result[Void, String]:
+-- The most times one compile's instructions are measured before it is judged.
+-- A compile's retired instructions include the kernel's work for it, which only
+-- adds: a freshly linked compiler's first run, and memory pressure from other
+-- processes during a gate, each added 13M to 16M to a 90M compile on
+-- 2026-12-01. The compiler's own work is deterministic, so a compile over its
+-- ceiling is measured again and judged by its lowest count; a real regression
+-- exceeds on every run.
+private MEASUREMENT_RUNS: Int = 3
+
+
+private func measured_instructions(prefix: String) -> Result[Int, String]:
     timing: String ?= read_file(prefix + ".instructions")
-    instructions: Int ?= parse_instructions(timing)
-    within_ceiling("compile retired instructions", instructions, ceiling.instructions)
+    parse_instructions(timing)
+
+
+-- The lowest count, measuring again while it is over `ceiling` and runs remain.
+private func lowest_instructions(
+    compile: () -> Result[Int, String],
+    prefix: String,
+    ceiling: Int,
+    lowest: Int,
+    runs: Int
+) -> Result[Int, String]:
+    if (lowest <= ceiling).or(runs >= MEASUREMENT_RUNS):
+        Ok(lowest)
+    else:
+        match remeasured(compile, prefix):
+            Ok(measured):
+                lowest_instructions(compile, prefix, ceiling, lowest.min(measured), runs + 1)
+            Err(error):
+                Err(error)
+
+
+private func remeasured(compile: () -> Result[Int, String], prefix: String) -> Result[Int, String]:
+    _ ?= compile()
+    measured_instructions(prefix)
+
+
+private func instructions_within(
+    compiler: String,
+    library_root: String,
+    inputs: List[String],
+    prefix: String,
+    ceiling: Int
+) -> Result[Void, String]:
+    first: Int ?= measured_instructions(prefix)
+
+    lowest: Int ?= lowest_instructions(
+        func() -> Result[Int, String]: compile_timed(True, compiler, library_root, inputs, prefix),
+        prefix,
+        ceiling,
+        first,
+        1
+    )
+
+    within_ceiling("compile retired instructions", lowest, ceiling)
 
 
 private func compile_within(
@@ -398,7 +450,7 @@ private func compile_within(
     _ ?= within_ceiling("compile allocations", allocations, ceiling.allocations)
 
     if check_instructions:
-        instructions_within(prefix, ceiling)
+        instructions_within(compiler, library_root, inputs, prefix, ceiling.instructions)
     else:
         Ok(void)
 
