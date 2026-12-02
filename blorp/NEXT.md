@@ -392,7 +392,8 @@ done.
     - the pure ports and foundations of the plan's step 2, each a small
       landing with its own brief: the web foundations, in
       `WEB_FOUNDATIONS_PLAN.md` once it lands; the Bytes and `binary`
-      design; Spike W; and the FFI plan;
+      design, proposed in `BYTES_PLAN.md` (below); Spike W; and the FFI
+      plan;
     - TUIs, by [`TUI_PLAN.md`](TUI_PLAN.md), below.
 
 - **Terminal UIs:** [`TUI_PLAN.md`](TUI_PLAN.md).
@@ -410,6 +411,19 @@ done.
     - TU-D (the screen) after the cell measurement;
     - TU-E (modes and `Resized`) right after `TERMINAL_INPUT_PLAN.md`'s
       landing B and before landing 5's 5c and 5f.
+
+- **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
+  plan's foundation 2.
+  - **Status:** proposed on 2026-12-02, after a soundness and an ergonomics
+    review. Measured on main: appends to a uniquely owned Bytes are already
+    in place, `slice` copies, and search allocates nothing. It proposes five
+    Bytes functions (`append_byte`, `index_of_byte`, `index_of`,
+    `occurs_at`, `split`) and a `binary` module whose readers and writers
+    name their encoding and byte order.
+  - **Next:** Keith's decisions B1 to B6. B6 adds two Float32 bit labels to
+    W5's L2 rotation, beside W6's pair, so it goes to W5's owner. Then the
+    toolkit and `binary`'s integers can land; its floats wait for the
+    labels and W5 L3.
 
 - **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
   - **Status:** approved by Keith on 2026-12-01, every decision as

@@ -14,6 +14,8 @@ Status: approved, 2026-12-02. Direction only: no landings yet.
 - **Revision 5,** 2026-12-02: nothing here waits for dimensions ("Scope and
   non-goals").
 - **Revision 6,** 2026-12-02: LD9, the way out of Blorp.
+- **Revision 7,** 2026-12-02: `BYTES_PLAN.md` proposes foundation 2, and
+  corrects step 2: W6's float bits need compiler labels before W5's L2.
 
 Each domain gets its own plan, reviewed for soundness and ergonomics,
 before its first landing. Written against origin/main `0f7c79c9c`.
@@ -136,7 +138,7 @@ planned, with the legacy precedent in brackets.
 | Foundation | Status | Needed by |
 | --- | --- | --- |
 | 1. Int32 and Float32 | W5, in progress | audio, games |
-| 2. A Bytes toolkit and one `binary` module: an in-place builder, search, shared slices | parts named in W2 and W9 | all four |
+| 2. A Bytes toolkit and one `binary` module: an in-place builder, search, shared slices | `BYTES_PLAN.md`, proposed | all four |
 | 3. Fibers, `first:`, timers and cancellation | landing 5, approved | TUIs, web, games |
 | 4. Channels | landing 6 | TUIs, web, games |
 | 5. Resources in concurrent work | conflicts with decision 6 (LD4) | TUIs, web, games |
@@ -149,9 +151,11 @@ planned, with the legacy precedent in brackets.
 
 1. **In flight, unchanged:** W5, landing 5, and terminal landing B.
 2. **Pure work, beside step 1,** needing no runtime or compiler change:
-   - new: the Bytes toolkit, one `binary` module, W6's `to_bits` and
-     `float_from_bits`, then `cbor` (F0); the types programs hand to adapters, a
-     `Frame` and a sample block (LD8);
+   - new: the Bytes toolkit and one `binary` module (`BYTES_PLAN.md`), then
+     `cbor` (F0); the types programs hand to adapters, a `Frame` and a
+     sample block (LD8). The exception is W6's `to_bits` and
+     `float_from_bits`, which `binary`'s floats and `cbor` use: their labels
+     must reach the compiler before W5's L2 rotation;
    - ported from the legacy: styling; hashes, base64 and UUIDs; URLs,
      MIME types and HTTP messages; the calendar and RFC 3339; `geometry`,
      `physics` and `noise`;
