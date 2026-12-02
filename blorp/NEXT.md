@@ -375,8 +375,9 @@ done.
     memory pressure, a cold compile can now exceed its ceiling; Keith kept
     the rule and recorded the limit (the plan's "T1 results").
   - **Landed:** T2, the e2e binary cache (the plan's "T2 results").
-  - **Next:** T4 waits for concurrency landing 5, and T1b, the Seed
-    workflow's diagnostic compiler at `-O2`, waits for T1's CI numbers.
+  - **Next:** T4, once concurrency landing 5 is in. Keith skipped T1b, the
+    Seed workflow's diagnostic compiler at `-O2`, on T1's CI numbers
+    (2026-12-01). S2, naming the seven slow e2e cases, can run at any time.
 
 ## Smaller follow-ups
 

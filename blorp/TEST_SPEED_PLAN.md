@@ -15,12 +15,14 @@ The landings:
 - **T1:** the test compiler at `-O2`. It needed no new mechanism, and it has
   landed: see [T1 results](#t1-results).
 - **T2:** the binary cache, a mechanism Keith approved under
-  [`AGENTS.md`](AGENTS.md)'s rule.
+  [`AGENTS.md`](AGENTS.md)'s rule. It has landed: see
+  [T2 results](#t2-results).
 - **T4:** parallel cases, approved the same way. It waits for concurrency
   landing 5.
 
-T1b, the Seed diagnostic compiler at `-O2`, waits on T1's CI numbers. T2 is
-next. The investigation S2 can run at any time.
+Keith skipped T1b, the Seed workflow's diagnostic compiler at `-O2`, on
+T1's CI numbers (2026-12-01). T4 is next, once concurrency landing 5 is in.
+The investigation S2 can run at any time.
 
 ## Problem
 
@@ -305,6 +307,24 @@ at a load average of 4 to 6.
     run it without memory pressure, and to rerun a failing case before
     suspecting a regression.
   - The same commit passed e2e without the check: 1,430 cases, none failed.
+- **CI.** These figures come from the runs for cce795b37, the landing
+  branch's and main's, against run 46570129697 before. The test jobs moved
+  as follows:
+
+  | Job | Before | After |
+  | --- | ---: | ---: |
+  | Linux x64 GCC | 17.9 min | 12–14 min |
+  | Linux ARM64 Clang | 18.8 min | 16 min |
+  | macOS ARM64 Clang | 15.2 min | 10–14 min |
+  | Linux x64 Clang | 10.9 min | 16 min |
+
+  - Linux x64 Clang now spends about 106 s linking the `-O2` test compiler,
+    which took about 12 s at `-O0`.
+  - The slowest test job went from 18.8 to 16 minutes.
+  - The Seed jobs build their own `-O0` compiler, which T1 does not change.
+    The Linux Seed jobs took about as long as before. The macOS Seed job
+    varied with its runner: 18.2 minutes before, 25.1 on the landing branch,
+    and cancelled for want of a runner on main.
 - The readings, scripts and table are in `build/ceilings-2026-12-01/`.
 
 ### T2: link an e2e program only when its C changed (decision D2)
@@ -625,7 +645,12 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   path, and would save about as much there as T1 saves in a test job. But it
   is a qualification artifact whose hash is recorded.
   Recommendation: a landing of its own after T1 (T1b), decided on T1's CI
-  numbers.
+  numbers. **Keith, 2026-12-01: "Skip T1b".** The plan's reasons, as
+  recommended to him:
+  - T1's CI gain was mixed (see "T1 results").
+  - T1b's gain is estimated at 2 to 3 minutes per Seed job, after the same
+    link cost.
+  - T1b changes a recorded qualification artifact.
 - **D2. Approve T2's binary cache,** a cache under `AGENTS.md`'s rule.
   - Scope: e2e programs linked through `build_program`, and the two suites
     that name binaries.
