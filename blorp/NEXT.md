@@ -377,7 +377,9 @@ done.
   - **Landed:** T2, the e2e binary cache (the plan's "T2 results").
   - **Next:** T4, once concurrency landing 5 is in. Keith skipped T1b, the
     Seed workflow's diagnostic compiler at `-O2`, on T1's CI numbers
-    (2026-12-01). S2, naming the seven slow e2e cases, can run at any time.
+    (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
+    warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
+    the concurrency plan's to decide.
 
 ## Smaller follow-ups
 

@@ -22,7 +22,7 @@ The landings:
 
 Keith skipped T1b, the Seed workflow's diagnostic compiler at `-O2`, on
 T1's CI numbers (2026-12-01). T4 is next, once concurrency landing 5 is in.
-The investigation S2 can run at any time.
+S2 is done: see [S2 results](#s2-results).
 
 ## Problem
 
@@ -491,6 +491,42 @@ Seven e2e cases take over 3 s each, 67 s in all, and three of them take over
 
 Any fix is a separate change.
 
+#### S2 results
+
+Measured on 2026-12-01 at d8a840e04, with T1 and T2 in and the binary cache
+warm, at a load average of 10 to 14.
+
+- **Method.** The driver ran under `script -q /dev/null`, so its stdout was a
+  terminal and each `[PASS]` line came out as its case ended. Every line was
+  stamped as it arrived, and a case's time is the gap to the line before it.
+- **The whole phase.** The run took 243 s for 1,431 cases. The stamped log
+  is in the main checkout's `build/s2-2026-12-01/`.
+- **The cases.** With T1 and T2 in, the cases over 3 s are no longer the seven
+  of the cold `-O0` run, whose gaps included compiles. They are these six, 58 s
+  in all:
+
+  | Case | Suite | Time | What it waits on |
+  | --- | --- | ---: | --- |
+  | a cancel racing a job's end never reaches the next job | Blocking pool | 29.5 s | 100,000 cancellable jobs, each raced by a canceller from its start, with jitter; run 4 times: 1 and 4 carriers, each on the ASan probe and the `-O2` probe |
+  | a cancel racing a job's start withdraws it or lets it end the wait | Blocking pool | 14.1 s | the same 4 × 100,000 rounds, raced from the submit |
+  | helping stays within the serial stack, diagnostics | Work-stealing pool | 3.7 s | a join of two 5 MiB-deep recursions, with timed waits |
+  | helping stays within the serial stack, normal | Work-stealing pool | 3.7 s | the same, without diagnostics |
+  | capture on another thread never forks between a pipe and its FD_CLOEXEC | Process runtime | 3.3 s | captures started from several threads, each counting the child's descriptors |
+  | a session leader's second Ctrl-Z during a slowed post-stop take | terminal runtime | 3.2 s | a post-stop take slowed on purpose, under a pseudo-terminal |
+
+- **Where the time goes.**
+  - The two blocking-pool races take 44 s, 18% of the warm phase. Their round
+    count, `RACE_ROUNDS = 100000` in
+    `test/test_common/test_codegen/test_runtime/fixtures/blocking_test.c`,
+    came with concurrency landing 4c (21422d6d2).
+  - The ASan probe runs with idle spins off and with ASan's fake stacks. The
+    split of time between the four runs was not measured.
+  - Cutting the rounds, or running fewer of them under ASan, trades race
+    coverage for time. That is the concurrency plan's decision, not this
+    plan's.
+  - The other four cases wait on deliberate depth, delays or children, and
+    each costs under 4 s.
+
 ## Code
 
 ### T1
@@ -771,7 +807,8 @@ blorp test-e2e`, then `make -C blorp test`.
   - CI's critical path, from the first test job's start to the Seed publish,
     takes at most 35 minutes (about 45 today);
   - every case still runs and is reported once.
-- [ ] **S2:** the seven cases are named, each with what it waits on.
+- [x] **S2:** the slow cases are named, each with what it waits on (see
+  "S2 results"): six over 3 s once T1 and T2 are in.
 
 ## Release strategy
 
