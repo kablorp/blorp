@@ -17,6 +17,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure |
 | `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
+| `binary` | fixed-width integers in `Bytes`, in either byte order | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
@@ -440,8 +441,8 @@ everywhere:
   remainder by zero gives 0. There is no `Negatable`: write `0 - value` for the wrapping result.
   `Stringable` is here because interpolating a byte needs it, as Int's does.
 
-There are no bit operations or shifts yet; a big-endian 16-bit value is
-`high.to_int() * 256 + low.to_int()`.
+`UInt8` is also `Bitwise`. A fixed-width number in bytes, such as a
+big-endian 16-bit field, is read with the [`binary` module](#binary).
 
 ### Bytes
 
@@ -504,6 +505,42 @@ Two limits are stated rather than fixed:
   signature is a function returning `from_list([137, 80, 78, 71])`.
 - `for byte in data` needs `for byte in data.to_list()`; `to_list` also hands
   `map`, `filter` and `find` to the List library at no cost.
+
+### Binary
+
+`binary.brp` reads and writes fixed-width integers in `Bytes`, little-endian
+(`_le`) or big-endian (`_be`). Import it as `binary: Bytes methods`. Each name
+says how the bytes encode the number, and integers are read and written as
+`Int` (an `Int32` through `to_int()`).
+
+| Encoding | Readers, each `(data, offset) -> Option[Int]` | Writers, each `(data, value: Int) -> Bytes` |
+| --- | --- | --- |
+| 8 bits | `uint8_at`, `int8_at` | `append_uint8`, `append_int8` |
+| 16 bits | `uint16_le_at`, `uint16_be_at`, `int16_le_at`, `int16_be_at` | `append_uint16_le`, `append_uint16_be`, `append_int16_le`, `append_int16_be` |
+| 32 bits | `uint32_le_at`, `uint32_be_at`, `int32_le_at`, `int32_be_at` | `append_uint32_le`, `append_uint32_be`, `append_int32_le`, `append_int32_be` |
+| 64 bits | `int64_le_at`, `int64_be_at` | `append_int64_le`, `append_int64_be` |
+
+- **A reader** returns `None` unless all of the value's bytes are inside the
+  data, so it never reads part of one; offsets past either end, `INT_MIN` and
+  `INT_MAX` included, give `None`.
+- **A writer** appends the value's low bits, two's complement, as the
+  `wrapped_to_` conversions keep them. So `append_uint16_le` and
+  `append_int16_le` write the same bytes; the name says how the format
+  defines the field. Writers append in place when the data is uniquely owned.
+- **There is no `uint64`:** `int64_le_at` returns all 64 bits, so a field at
+  or above 2^63 reads as negative, as C's conversion to `int64_t` gives.
+- `append_bool` writes one byte, 0 or 1, as an FFI adapter reads a Bool.
+- A fixed header reads best as one `match` over its readers, each offset once:
+
+```blorp
+pure func wave_format(data: Bytes) -> Result[WaveFormat, WaveError]:
+    match (data.uint16_le_at(20), data.uint16_le_at(22), data.uint32_le_at(24)):
+        (Some(1), Some(channels), Some(rate)): Ok({ channels = channels, sample_rate = rate })
+        (Some(encoding), Some(_), Some(_)): Err(WaveError.Unsupported(encoding))
+        _: Err(WaveError.TooShort)
+```
+
+Floats in bytes come with Float32 (`BYTES_PLAN.md`, B2).
 
 ### Largest and smallest
 

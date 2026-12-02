@@ -627,6 +627,27 @@ T, the toolkit, landed with this record.
   headroom, since the harness reads a little above a direct compile. Its
   instruction ceiling stays.
 
+## B1 results
+
+B1, `binary`'s integer readers and writers with `append_bool`, landed after
+T.
+- **Lines:** `binary.brp` is 215 lines, within its 230.
+- **Tests:** `test_binary.brp`, nine cases, all passing. Writing the bound
+  as `offset + width <= length` fails exactly one, the `INT_MAX` case.
+- **Self-compile cost, loaded run:** `self-compile-cost <T> <B1> --rounds
+  3` under the same load: allocations +0, identical C, instructions +0.087%,
+  with base samples of 14,927, 14,950 and 15,068 million (0.9% apart)
+  against 14,920, 15,029 and 14,963 million, and an own-source row of
+  −0.044%.
+- **Self-compile cost, quiet run:** `self-compile-cost <T> <B1> --rounds 5`:
+  fixed-input allocations +0, instructions −0.049%, identical C; own-source
+  allocations +0.004%, instructions +0.021%. Within the ceiling.
+- **Run costs,** measured as T's were: 250,000 `uint32_le_at` reads cost
+  48.7 instructions each and 250,000 `append_int32_le` writes 120 each, with
+  no allocation past the data's growth, within the criterion's 60.
+- **Its bytes** come from a mask and `to_uint8()`, whose `None` cannot
+  happen, until W5 L3's `wrapped_to_uint8`; L3's brief swaps it in.
+
 ## Decisions
 
 **Keith, 2026-12-02:** "Accept all six": B1 to B6 as recommended. B6's two
