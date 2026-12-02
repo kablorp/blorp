@@ -462,11 +462,43 @@ B`, then `B.from_list([1, 2])`.
 | `get_or(data, index, fallback)` | the byte, or `fallback` out of range |
 | `slice(data, start, end)` | the bytes from `start` up to `end`; both bounds clamp to the data and an `end` before `start` gives empty data, as `take` and `drop` clamp their count |
 | `starts_with(data, prefix)` | `Bool`; every data starts with the empty data |
+| `append_byte(data, value: UInt8)` | the data with one more byte; in place when `data` is uniquely owned |
+| `index_of_byte(data, value: UInt8, start)` | `Option[Int]`, the first index at or after `start` that holds `value` |
+| `index_of(data, needle, start)` | `Option[Int]`, the first index at or after `start` where `needle`'s bytes occur; an empty needle occurs at `start` |
+| `occurs_at(data, needle, offset)` | `Bool`, whether `needle`'s bytes are at `offset`, copying nothing; `False` where it does not fit |
+| `split(data, separator)` | `List[Bytes]`, the pieces between separators, each a copy: n separators give n + 1 pieces, and an empty separator gives `[data]` |
 | `to_text(data)` | `Option[String]`, `None` unless the bytes are valid UTF-8; the empty data is `""` |
 | `to_bytes(text)` | the text's UTF-8 bytes, including any NUL |
 
+A search's `start` clamps to 0 through the length, as `slice`'s bounds do, so a
+negative start is 0, not counted from the end. For one byte, `index_of_byte`
+takes a `UInt8`; `index_of` takes a `Bytes`.
+
 `Bytes` implements `Equatable`, `Addable` (concatenation) and `Hashable`, so it
-works as a `Dict` key. Two limits are stated rather than fixed:
+works as a `Dict` key. Appending builds in place: `append_byte`, and `+` whose
+left side is uniquely owned, grow the data's own storage, so a loop of
+`data = data.append_byte(value)` is linear. `+` cannot continue a method chain;
+`.add(more)` can, as in `head.add(body).add(trailer)`.
+
+A slice is a copy of its own length. Walk data with an offset, not by
+re-slicing what is left, which copies the rest each time: 200 KB took 7.3
+billion instructions that way.
+
+```blorp
+-- Quadratic: each slice copies everything left.
+while rest.is_empty().not():
+    records = records.append(rest.slice(0, 100))
+    rest = rest.slice(100, rest.length())
+
+-- Linear: keep an offset, and copy each record once.
+var offset = 0
+
+while offset < data.length():
+    records = records.append(data.slice(offset, offset + 100))
+    offset = offset + 100
+```
+
+Two limits are stated rather than fixed:
 
 - A constant cannot call a function, so a `Bytes` constant such as a file
   signature is a function returning `from_list([137, 80, 78, 71])`.

@@ -1,11 +1,13 @@
 # Bytes and `binary`
 
-Status: revision 2, 2026-12-02, written against origin/main `f20d41368`.
-Proposed: Keith decides B1 to B6.
+Status: approved, 2026-12-02: Keith accepted B1 to B6 as recommended
+("Decisions"). Written against origin/main `f20d41368`.
 - **Revision 1:** measurements, the design and the decisions.
 - **Revision 2:** a soundness review (0 blockers, 5 should-fixes, 4 nits)
   and an ergonomics review (0 blockers, 5 should-fixes, 3 nits). All were
   taken, and B5's recommendation changed to (b) ("Process").
+- **Revision 3:** Keith's decisions; T, the toolkit, lands with this
+  record ("T results"), and one acceptance criterion is corrected there.
 
 This is shared foundation 2 of `LIBRARY_DOMAINS_PLAN.md`: a Bytes toolkit
 and one `binary` module, which every domain uses. It also settles the names
@@ -519,7 +521,7 @@ pure func wave_format(data: Bytes, at: Int) -> Result[WaveFormat, WaveError]:
 
 - [ ] The suites and the fixture pass, with balanced allocations.
 - [ ] The `bytes/building` fixture's run keeps a constant allocation count
-      at 10,000 and 20,000 bytes, within its instruction ceiling.
+      at 10,000 and 20,000 bytes ("T results" corrects the rest).
 - [ ] On the measurement host, at -O2: `index_of` at most 25 instructions per
       byte, `uint32_le_at` at most 60 per value, both with no allocation.
 - [ ] The ceilings below hold.
@@ -563,7 +565,75 @@ From the draft, measured above:
   draft. Taken: a WAV example that compiles, unsigned writers (B5 (b)),
   HTTP's text helpers, and the slice trap documented, with `occurs_at`.
 
-## Decisions for Keith
+## T results
+
+T, the toolkit, landed with this record.
+- **Lines:** `bytes.brp` +112 −2, so +110 net, at its ceiling. The
+  formatter wraps `_base`'s import to ten lines, which the draft did not
+  count, so the comments were cut to fit; the README carries the rest.
+- **Tests:** `test_bytes_search.brp`, nine cases, all passing. Making
+  `index_of`'s bound exclusive fails four of them, the last-offset case
+  among them.
+- **Run costs, measured on the landed code:** the Measurements section's
+  programs (`search_toolkit`, `binary_read`, kept in the main checkout's
+  `build/bytes-spike-2026-12-02/programs/`), compiled by `make -C blorp
+  compiler` at `89568f9a1` against this branch's library, at `-O2`, median of
+  3 under `/usr/bin/time -l`. `index_of` of a 4-byte needle at the end of
+  1,000,000 bytes: 20.5 instructions per byte; `index_of_byte`: 5.5. Neither
+  allocates past the data's own 7, within the acceptance criterion's 25.
+- **The fixture** `bytes/building` allocates 11 at both 10,000 and 20,000
+  bytes. **Corrected criterion:** revision 2 also promised it an
+  instruction ceiling, but e2e runs have none: the harness holds only a
+  compile's. Adding one is a new mechanism, which needs Keith's approval
+  (`blorp/AGENTS.md`). The constant count rules out a copy per append, and
+  `list_reuse_test.c:540` already holds List's growth to doubling, so the
+  growth-by-one case the ceiling was for is covered.
+- **Self-compile cost, loaded run** (kept so the re-run's reason is on
+  file): `blorp/scripts/self-compile-cost 7a0037130 <T> --rounds 5` while
+  other lanes' gates ran (load average 11 to 13). Fixed-input allocations
+  +0, peak heap +0, identical C. Instructions +0.111%, but the samples
+  cannot resolve a 0.05% ceiling: base 14,947, 14,920, 14,933, 14,896 and
+  14,859 million against candidate 14,937, 14,940, 14,935, 14,960 and
+  14,870 million, base alone spreading 0.6%. The draft read +0.028% on a
+  quieter machine.
+- **Self-compile cost, quiet run,** with no other gate running (load about
+  3): `self-compile-cost 67dd91df9 <T> --rounds 5`: fixed-input allocations
+  +0, peak heap +0, instructions −0.065%, identical C; own-source
+  allocations +0.011%, instructions +0.065%. Within the ceiling.
+- **What every printing program pays.** The prelude's `print` comes from
+  `console/output`, which imports `bytes`, so any program that prints loads
+  the toolkit's text. Compile allocations, strict leak check, one test
+  compiler built at `7a0037130` with the library varied by
+  `--library-root` (allocations are deterministic; repeats matched):
+
+  | Program | Before | After | Change |
+  | --- | ---: | ---: | ---: |
+  | `effects/hello` | 41,937 | 43,267 | +1,330, +3.2% |
+  | `sorted_list/searches` | 79,661 | 80,996 | +1,335, +1.7% |
+  | `files/lines` | 225,362 | 226,703 | +1,341, +0.6% |
+  | `bytes/operations` | 112,820 | 114,156 | +1,336, +1.2% |
+
+  **Where it goes,** by library variants on hello: the new imports +76; six
+  signatures with stubbed bodies +408, about 68 each; parsing the six
+  bodies +846, about 14 per body line; comments +8. `LIBRARY_COST_PLAN.md`'s
+  option (b) is on main, so no unreached body is elaborated, but every
+  library body is still lexed and parsed. Instructions on
+  `bytes/operations`: 176 to 177 million before, 181 million after.
+- **Keith, 2026-12-02,** asked "Accept the toolkit's +1,335 allocations per
+  printing program?": "Accept the cost". `sorted_list/searches`' compile
+  allocation ceiling moves from 79,666 to 81,001: the candidate's own
+  compile reads 80,998 (the table's 80,996 is the library-variant probe,
+  main's compiler with the candidate's library), plus main's 3 of
+  headroom, since the harness reads a little above a direct compile. Its
+  instruction ceiling stays.
+
+## Decisions
+
+**Keith, 2026-12-02:** "Accept all six": B1 to B6 as recommended. B6's two
+Float32 labels join W6's pair in W5's L1c, before L2. `LIBRARY_DOMAINS_PLAN.md`'s
+foundation 2 now reads "slices that copy, and offsets" for B1 (a).
+
+## Decisions for Keith, as put
 
 - **B1. Slices.** (a) **Copy,** with search and readers taking offsets.
   (b) Share storage. **Recommended: (a)**, for "Alternatives rejected".

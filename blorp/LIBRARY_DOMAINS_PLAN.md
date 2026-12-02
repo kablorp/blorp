@@ -140,7 +140,7 @@ planned, with the legacy precedent in brackets.
 | Foundation | Status | Needed by |
 | --- | --- | --- |
 | 1. Int32 and Float32 | W5, in progress | audio, games |
-| 2. A Bytes toolkit and one `binary` module: an in-place builder, search, shared slices | `BYTES_PLAN.md`, proposed | all four |
+| 2. A Bytes toolkit and one `binary` module: an in-place builder, search, slices that copy, and offsets | `BYTES_PLAN.md`, approved; the toolkit landed | all four |
 | 3. Fibers, `first:`, timers and cancellation | landing 5, approved | TUIs, web, games |
 | 4. Channels | landing 6 | TUIs, web, games |
 | 5. Resources in concurrent work | conflicts with decision 6 (LD4) | TUIs, web, games |
