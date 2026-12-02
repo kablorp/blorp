@@ -6,7 +6,14 @@ publish_inference_type; temporary inference variables never become published Typ
 import:
     ../../syntax/names: NameId
     ../../syntax/source: ModuleId
-    ../../syntax/syntax: IntegerFormat(Int64Format), Purity, Span, WrittenName, ReceiverApplication
+    ../../syntax/syntax:
+        IntegerFormat(Int64Format),
+        FloatFormat(Float64Format),
+        WrittenFloat,
+        Purity,
+        Span,
+        WrittenName,
+        ReceiverApplication
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../ids: ConstantId, TraitMethodId, FunctionId, RecordId, VariantId
@@ -87,7 +94,8 @@ import:
             ListType,
             NominalType,
             ParameterType,
-            IntegerType
+            IntegerType,
+            FloatType
         ),
         CanonicalOperation,
         TypeUse,
@@ -181,7 +189,8 @@ union PendingBase:
     PendingContext(ConstructionId)
     AcceptedVoid
     AcceptedInteger(Int)
-    AcceptedFloat(Float)
+    -- Its format, and so its value, is fixed once its type publishes.
+    AcceptedFloat(WrittenFloat)
     AcceptedString(String)
     AcceptedConstant(ConstantId)
     AcceptedBinding(BindingId, Option[LiteralBinding])
@@ -1144,9 +1153,10 @@ union InferenceVariableState:
 
 
 -- Which formats a literal may take: an integer literal any integer format,
--- defaulting to Int.
+-- defaulting to Int, and a Float literal any Float format, defaulting to Float.
 fixed union LiteralKind:
     IntegerLiteralKind
+    FloatLiteralKind
 
 
 -- What a variable stands for: a type parameter of the call or construction
@@ -1770,22 +1780,51 @@ private pure func literal_kind(
 private pure func literal_default(kind: LiteralKind) -> TypeRef:
     match kind:
         IntegerLiteralKind: IntegerType(Int64Format)
+        FloatLiteralKind: FloatType(Float64Format)
 
 
--- A literal variable accepts only a format of its kind. Anything else is the
--- mismatch its default would have met, so its diagnostic is unchanged. Every
--- kind is an integer kind, so a bind to an integer type needs no lookup.
+private pure func literal_accepts(kind: LiteralKind, value_type: TypeRef) -> Bool:
+    match (kind, value_type):
+        (IntegerLiteralKind, IntegerType(_)): True
+        (FloatLiteralKind, FloatType(_)): True
+        _: False
+
+
+-- A literal variable accepts only a format of its kind, and merges with a
+-- literal variable only of its kind, so `1 + 0.5` still fails. Anything else
+-- is the mismatch its default would have met, so its diagnostic is unchanged.
+-- A merge looks its right side up only when its left is a literal variable.
 private pure func literal_action(
     action: InferenceAction,
     slots: List[InferenceSlot]
 ) -> InferenceAction:
     match action:
-        BindInference(id, AcceptedType(IntegerType(_))):
-            action
+        BindInference(id, AcceptedType(value_type)):
+            match id.literal_kind(slots):
+                Some(kind):
+                    if kind.literal_accepts(value_type):
+                        action
+                    else:
+                        InferenceMismatch
+                None:
+                    action
         BindInference(id, _):
             match id.literal_kind(slots):
                 Some(_): InferenceMismatch
                 None: action
+        MergeInference(left, right):
+            match left.literal_kind(slots):
+                Some(left_kind):
+                    match right.literal_kind(slots):
+                        Some(right_kind):
+                            if left_kind == right_kind:
+                                action
+                            else:
+                                InferenceMismatch
+                        None:
+                            action
+                None:
+                    action
         _:
             action
 
@@ -2014,9 +2053,14 @@ private pure func link_inference_variables(
         Ok(UpdateInferenceSlots([linked]))
 
 
--- The state of an integer literal that nothing constrained, built once.
+-- The state of each kind of literal that nothing constrained, built once.
 private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
     AcceptedType(IntegerLiteralKind.literal_default())
+)
+
+
+private FLOAT_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
+    AcceptedType(FloatLiteralKind.literal_default())
 )
 
 
@@ -2024,6 +2068,7 @@ private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
 private pure func defaulted_literal(kind: LiteralKind) -> InferenceVariableState:
     match kind:
         IntegerLiteralKind: INTEGER_LITERAL_DEFAULT
+        FloatLiteralKind: FLOAT_LITERAL_DEFAULT
 
 
 -- Every unbound literal variable that `terms` reach takes its kind's default:

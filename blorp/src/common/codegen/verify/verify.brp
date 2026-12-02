@@ -10,6 +10,7 @@ import:
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
+        FloatFormat(Float64Format, Float32Format),
         Diagnostic,
         DiagnosticKind(CompilerFault),
         EntryResult(IntegerExitStatus, SuccessfulExit),
@@ -1472,6 +1473,47 @@ private pure func definition_value(
         Err(verification_error(definition.span, "definition type does not match its operation"))
 
 
+-- 2^-149 and the largest binary32: every binary32 is a whole number of the
+-- first, no greater in magnitude than the second.
+private LEAST_FLOAT32: Float = 1.401298464324817e-45
+
+private LARGEST_FLOAT32: Float = 3.4028234663852886e38
+
+-- 2^24: a binary32's significand, normalized odd, is below it.
+private FLOAT32_SIGNIFICAND_LIMIT: Float = 16777216.0
+
+
+-- Whether a format holds `value` exactly: every finite Float is a Float64, and
+-- a Float32 is zero, or at most the largest binary32 and a whole number of
+-- 2^-149 steps whose odd part is below 2^24. This normalizes the value itself,
+-- rather than asking parse's rounding, so that a wrong rounding cannot verify
+-- itself.
+private pure func holds_exactly(format: FloatFormat, value: Float) -> Bool:
+    match format:
+        Float64Format:
+            value.is_finite()
+        Float32Format:
+            magnitude = value.abs()
+
+            if (
+                value
+                    .is_finite()
+                    .and(magnitude <= LARGEST_FLOAT32)
+            ):
+                -- Dividing by a power of two is exact, and so is halving a value
+                -- of 2^24 or more. A whole number of steps keeps an odd part
+                -- below 2^24 only if halving it below 2^24 leaves a whole number.
+                var steps = magnitude / LEAST_FLOAT32
+
+                while steps >= FLOAT32_SIGNIFICAND_LIMIT:
+                    steps = steps / 2.0
+
+                whole = steps.truncate()
+                whole.to_float() == steps
+            else:
+                False
+
+
 private pure func operation_value(
     definition: OwnedDefinition,
     state: VerificationFacts,
@@ -1599,10 +1641,15 @@ private pure func operation_value(
             else:
                 Err(verification_error(definition.span, "integer literal does not fit its format"))
         FloatDefinition(format, value):
-            if value.is_finite():
+            if format.holds_exactly(value):
                 definition.definition_value(FloatType(format), None, None)
             else:
-                Err(verification_error(definition.span, "Float literal must be finite"))
+                Err(
+                    verification_error(
+                        definition.span,
+                        "Float literal must be finite and exact in its format"
+                    )
+                )
         FreeCallableDefinition(id):
             match id.pinned_callable(functions, definition.span):
                 Err(error):

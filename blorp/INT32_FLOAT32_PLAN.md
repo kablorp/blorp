@@ -9,8 +9,8 @@ should-fixes and nits, all folded in.
 **Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
 blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
-on 2026-11-30, and L1a as `3d2fb0d41` on 2026-12-01 (results below); L1b is
-next. On 2026-12-01 Keith settled
+on 2026-11-30, L1a as `3d2fb0d41` on 2026-12-01, and L1b on 2026-12-02
+(results below); L1c is next. On 2026-12-01 Keith settled
 the open conversion question: Float to Int32 or UInt8 composes a named
 rounding with Int's `clamped_to_int32` or `clamped_to_uint8`, so L1a has no
 Float primitives ("Conversions"). He also folded UInt8's native bit
@@ -562,12 +562,23 @@ The review's own probes agree.
    help: Float and Float32 do not mix: convert the Float32 with to_float(), or the Float with to_float32(); or declare var speed: Float32 = 0.0
    ```
 
-   - **The hint stores the literal**, `DeclaredFloat(WrittenFloat)`. It shows
-     when the literal's own Float32 value is finite, and echoes its
-     spelling. The spike's version printed the binary64 again, so
-     `x64 = 1.0000000596046447753906` suggested `1.0000000596046448`, which
-     is a different Float32. It also skipped `3.4028235677973366e38`, whose
-     Float is infinite in Float32 although the literal is not.
+   - **The hint stores the literal's values**,
+     `DeclaredFloat(FloatLiteralValue)`. It offers the Float's shortest text
+     only when that text gives the same finite Float32 as the literal, and no
+     declaration otherwise, so it never suggests a different value. The
+     spike printed the binary64 again unchecked, so
+     `x64 = 1.0000000596046447753906` suggested `1.0000000596046448`, a
+     different Float32; that literal now gets the conversions alone.
+     `3.4028235677973366e38`, whose Float is infinite in Float32 although
+     the literal is not, is offered as `3.4028235677973366e+38`, the same
+     largest Float32.
+   - **Changed at L1b** (Keith, 2026-12-02: "Accept e3"). Revision 2 stored
+     `DeclaredFloat(WrittenFloat)` and echoed the literal as written. Its
+     String made `DeclaredLiteral` a heap union, so every literal-declared
+     local allocated in check: fixed-input allocations +174,674 (+1.29%) and
+     instructions +0.35% to +0.42%, against L1b's +100 and +0.15%. The
+     implementer's experiment e3 kept the union fixed. Echoing the spelling
+     is a follow-up.
    - **Int32,** with Q5: "Int32 and Int do not mix: convert the Int with
      to_int32() (an Option), clamped_to_int32() or wrapped_to_int32(), or
      the Int32 with to_int(); or declare count: Int32 = 7".
@@ -847,6 +858,99 @@ are in the main checkout's ignored `build/games/w5-l1a/`.
 - **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the final
   commit (307 suites, 4233 tests), and Seed CI run 46777345595 was green.
 
+## L1b results
+
+L1b landed on 2026-12-02 as two commits on `6b94e964e`: "Generalize the
+integer literal variable to a literal kind", then "Teach the compiler Float32
+and the deferred Float literal". Brief, logs and samples are in the main
+checkout's ignored `build/games/w5-l1b/`, and the landing's in its
+`landing/`.
+
+- **Setup:** Apple M4, macOS 26 (Darwin 25.6.0), Apple clang 21.0.0; the
+  test compiler at `-O2`. Several other sessions' gates shared the machine.
+- **History:** implemented and gated on 2026-12-01 on branch
+  `games/w5-l1b` (`270efb948`, on `0f7c79c9c`), then left unlanded when its
+  session failed. Replayed onto main without conflicts; main had gained U2's
+  ownership change and the fiber scheduler's runtime in between.
+- **What changed:** as the L1b landing below lists, with one deviation, the
+  declaration hint ("Soundness", 4), which Keith accepted.
+- **Cost,** `self-compile-cost 5624ebccd <L1b> --rounds 5`. The final base,
+  `6b94e964e`, differs from it in compiler source only by a two-line rename
+  in `lsp_command.brp`:
+  - fixed-input C identical (`bd5041f3a254a3d2`), allocations +57
+    (13,737,416 to 13,737,473), peak heap +1,153 bytes;
+  - fixed-input instructions +0.063%: base samples 14.832G to 14.844G,
+    the candidate's 14.842G to 14.862G;
+  - seven 5-round readings of the same self-compile path (the e3 and final
+    commits differ only in comments, line breaks and an error-path render
+    function): +0.074% (e3 against `77263ec88`), +0.186% and +0.148% (the
+    final commit against `77263ec88`), +0.158% (against `ff0823351`),
+    +0.1785% (against `67dd91df9`), +0.117% (against `6eb2acaf8`) and
+    +0.063% (against `5624ebccd`, after the concurrency kernel's removal).
+    Several other gates ran during most of them, and each side's samples
+    spread about ±0.3%;
+  - the coordinator's routine corrections (standing delegation): +0.15% to
+    +0.16% to +0.18%, on the first five readings, with allocations +57 and
+    the C identical;
+  - own source: allocations +0.79%, instructions +0.83%;
+  - the preparatory commit against its own parent, `--rounds 3`: C
+    identical, allocations +0, instructions +0.47% fixed input and +0.010%
+    own source. The fixed-input reading is noise, since the candidate's three
+    samples spread 0.6%; before the replay it read +0.003%.
+- **Hello world:** 41,747 allocations against 41,746, with identical C: the
+  seeded `Float32` word.
+- **Lines:**
+  - production +847 net (+1,067 −220): the preparatory commit +28, the main
+    commit +819;
+  - tests +3,330 −24.
+
+  The coordinator's routine correction (standing delegation): the ceiling
+  moves from +840 to +847, measured net of both commits. The spike's +741
+  included the literal-kind generalization, so the ceiling covers both
+  commits, and the commit messages report them apart.
+- **Fixtures:** all 830 inputs (the e2e fixtures and the compiler's
+  `main.brp`) are identical against main's compiler: exit status, output
+  and C, 694 of them accepted.
+- **Corpora,** rerun on the landing's compiler: 10,867 literals and the
+  review's 3,172, 0 wrong; the 10 overflow literals each rejected with the
+  range message.
+- **Mutations,** each failing its test, then restored:
+  - no halfway resolution: the unit suite, and 3,687 of the corpus's and
+    1,194 of the review classes' literals wrong;
+  - no overflow check: the overflow-edge unit case and both range
+    rejections;
+  - no `f` suffix: both `test_emit` literal cases;
+  - a Float kind taking an integer format: two check cases;
+  - verify without its exponent bound: 2^-150 verifies;
+  - the hint without its same-Float32 check: "no declaration is offered
+    when the Float's text is another Float32".
+- **Review:** 0 blockers; four should-fixes, resolved as recorded here: the
+  hint (Keith), the line ceiling (the coordinator), the instruction reading,
+  and this record. Three nits: the emit suite's helper returned `""` on a
+  failed compile, so its absence checks could pass vacuously, and now
+  returns an Option (proved by a program that does not compile); a comment
+  overstating `WrittenFloat`'s guarantee is reworded; a `deferred_kind`
+  helper was declined, since the kind is derived in one place.
+- **e2e ceilings:** the seeded word adds one allocation to every compile.
+  `sorted_list/searches`, whose ceiling U2 had set at its exact count,
+  failed on all four Seed CI platforms (run 46975282621) at 79,491 against
+  79,490. The coordinator approved 79,491, but `print_inline`'s landing
+  (`69cafa80f`) then set that ceiling to 79,666 over its own 79,664, so L1b
+  replayed onto it changes no ceiling. At a harness-shaped output path both
+  compilers read 79,664 there; at another path they read 79,673 and 79,674,
+  so the one allocation depends on the path and the library. A loaded local
+  gate also read three compile-instruction
+  ceilings over (ordering operators 146.7M against 140.3M, the constant
+  keyword table 163.6M against 154.6M, the carried Int 120.3M against
+  107.2M). Serial medians of five, base against L1b, are 119.9M and 120.3M
+  (+0.4%), 132.4M and 133.2M (+0.6%), and 90.5M and 91.5M (+1.1%), each
+  about 15% under its ceiling, so those ceilings stay.
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the final
+  code (319 suites, 4,373 tests), and Seed CI run 47016856320 was green on
+  every job. Main moved six times while L1b gated, the last removing the
+  concurrency kernel; each replay was gated again, and only this record
+  changed after the last gate.
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -987,7 +1091,7 @@ test fails. Each landing rebases onto main and re-measures its costs there.
     (`nearest_float32`, `float32_literal`);
   - in check: literal kinds and `DeferredLiteral`; the range error with the
     spelling; the Float mixing help; the declaration hint, storing
-    `DeclaredFloat(WrittenFloat)`;
+    `DeclaredFloat(FloatLiteralValue)` (Soundness, 4);
   - `FLOAT32_RUNTIME`, `FLOAT32_STRING_RUNTIME` and `c_float32_literal`;
   - verify's own representability check, and `Float32Constant`;
   - `static_shape`'s Float32 arm: it matches `(FloatType(Float64Format),
@@ -1049,8 +1153,9 @@ test fails. Each landing rebases onto main and re-measures its costs there.
       integer literal;
     - `1 + 0.5`, and `count = 7` then `0.5 + count`, unchanged;
     - the range error;
-    - both mixing helps, with the hint echoing `1.0000000596046447753906`
-      and offered for `3.4028235677973366e38`;
+    - both mixing helps, with no hint for `1.0000000596046447753906`, whose
+      Float's shortest text is another Float32, and `3.4028235677973366e+38`
+      offered for `3.4028235677973366e38`;
     - `count32 * 0.5`, rejected with "use an expression of type Int32
       here".
   - **e2e:** printing, conversions at the ends, NaN comparisons, `0.0`
@@ -1065,7 +1170,8 @@ test fails. Each landing rebases onto main and re-measures its costs there.
     `test_emit` case;
   - `literal_accepts` letting a Float kind take an integer format makes
     `count = 7` then `0.5 + count` compile, binding `0.5` to Int;
-  - the hint built from the binary64 again suggests `1.0000000596046448`.
+  - the hint offered without its same-Float32 check suggests
+    `1.0000000596046448` for `1.0000000596046447753906`.
 - **Acceptance:** tests above; all fixtures identical (the deferred literal
   changes no existing program); fixed-input C identical; within the L1b
   ceilings.
@@ -1148,7 +1254,7 @@ re-measured on main at landing time before it binds.
 | --- | --- | --- | --- | --- |
 | L0 | at most 450 gross, +100 net | C identical; allocations +0; instructions at most +0.1% | reported | +0 |
 | L1a | +263 net, landed (estimated +180, then +210; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
-| L1b | at most +840 net | C identical; allocations at most +100; instructions at most +0.15% | reported | at most +15 |
+| L1b | +847 net, landed (at most +840 until the correction in "L1b results") | C identical; allocations at most +100; instructions at most +0.18% (+0.15%, then +0.16%, until the corrections there) | reported | at most +15 |
 | L2 | `bootstrap.env` only | — | — | — |
 | L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
 | L4 | estimated +120, a growth-audit trigger | allocations +0 | reported | +0 |
@@ -1209,3 +1315,10 @@ re-measured on main at landing time before it binds.
   Float", for every format ("Soundness", 4).
 - Narrowing the trait-method clash rule, optional (Q6).
 - `parse_float32` as a native `strtof`, when a consumer needs it (Q4).
+- L1b's instructions: `literal_action` (`inference.brp`) looks the literal
+  kind up on every bind, where UInt8's `integer_action` let an integer bind
+  skip the slot lookup (S0). A cheaper path only if it stays sound: a Float
+  literal variable must still reject an integer bind (L1b's review).
+- The declaration hint echoing a Float literal as written, as revision 2
+  designed, once carrying the spelling costs no allocation per
+  literal-declared local ("Soundness", 4; L1b).

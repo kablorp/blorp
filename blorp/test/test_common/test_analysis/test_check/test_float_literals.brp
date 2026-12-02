@@ -1,0 +1,530 @@
+---
+A Float literal takes its format from its context, as an integer literal does:
+an expected Float32, or an unsolved variable that another operand or argument
+fixes later. One that nothing constrains is Float. Its value in Float32 is the
+literal's own nearest binary32, and a literal that would round to infinity is
+rejected once its format is fixed. Float literals and integer literals never
+take each other's types, so every program without Float32 checks as before.
+Rejections compare the rendered message, help and span.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: checked_functions
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/syntax/source: label_text, module_source, root_module_id
+    ../../../../src/common/syntax/syntax: FloatFormat(Float64Format, Float32Format)
+    ../../../support/float32_inputs: checked_float32, float32_rejection
+    ../../../support/text_search: find_text
+
+
+private GENERICS: String =
+    |pure func larger[T: Orderable](first: T, second: T) -> T:
+    |    first
+    |pure func same[T](first: T, second: T) -> T:
+    |    first
+    |func main() -> Int:
+    |    0
+    |
+
+
+private RANGE_HELP: String = "Float32 reaches about 3.4028235e38; use a smaller magnitude, or use a Float, which reaches about 1.8e308"
+
+
+private FLOAT32_THEN_FLOAT: String = "Float32 and Float do not mix: convert the Float with to_float32(), or the Float32 with to_float()"
+
+
+private pure func float32() -> model.TypeRef:
+    model.FloatType(Float32Format)
+
+
+private pure func float() -> model.TypeRef:
+    model.FloatType(Float64Format)
+
+
+-- Every Float literal among `values`, with its type, in evaluation order.
+private pure func literals_in(values: List[model.CheckedExpr]) -> List[(Float, model.TypeRef)]:
+    var found: List[(Float, model.TypeRef)] = []
+
+    for value in values:
+        match value.form:
+            model.LiteralFloat(literal): found = found.append((literal, value.value_type))
+            _: void
+
+        found = found.concat(literals_in(model.child_expressions(value.form)))
+
+    found
+
+
+-- The Float literals of the root module's function `name`; a rejection prints why.
+private func literal_types(source: String, name: String) -> List[(Float, model.TypeRef)]:
+    match checked_float32(GENERICS + source):
+        Err(diagnostic):
+            print_error("rejected: ${diagnostic.message} / ${diagnostic.help}")
+            []
+        Ok(checked):
+            var found: List[(Float, model.TypeRef)] = []
+
+            for function in checked_functions(checked).functions:
+                if label_text(function.label) == "module_0." + name:
+                    match function.elaboration:
+                        model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
+                            body: List[model.CheckedExpr] = match elaborated.body:
+                                model.CheckedValueBody(model.ReturnExpression(value)): [value]
+                                _: []
+
+                            found = literals_in(
+                                model.statement_expressions(elaborated.statements).concat(body)
+                            )
+                        model.BodyNotReached:
+                            void
+
+            found
+
+
+private func expect_literals(
+    source: String,
+    name: String,
+    expected: List[(Float, model.TypeRef)]
+) -> Bool:
+    found = literal_types(source, name)
+    var same: Bool = found.length() == expected.length()
+    var position = 0
+
+    for (value, value_type) in found:
+        match expected.get(position):
+            Some((expected_value, expected_type)):
+                same = same
+                    .and(value == expected_value)
+                    .and(value_type == expected_type)
+            None:
+                same = False
+
+        position = position + 1
+
+    if same.not():
+        print_error("found ${found.length()} literals, expected ${expected.length()}")
+
+        for (value, value_type) in found:
+            print_error("  ${value} ${value_type == float32()}")
+
+    same
+
+
+-- The single diagnostic, at the first occurrence of `fragment` after GENERICS.
+private func rejects_at(source: String, fragment: String, message: String, help: String) -> Bool:
+    rejects_after(source, fragment, fragment, message, help)
+
+
+-- The same, at the first `fragment` at or after the first `anchor`.
+private func rejects_after(
+    source: String,
+    anchor: String,
+    fragment: String,
+    message: String,
+    help: String
+) -> Bool:
+    whole = GENERICS + source
+    anchored = find_text(whole, anchor, GENERICS.length()).get_or(whole.length())
+
+    match (float32_rejection(whole), find_text(whole, fragment, anchored)):
+        (Some(diagnostics), Some(start)):
+            first = diagnostics.first
+
+            exact = (first.span.source == module_source(root_module_id()))
+                .and(first.span.start == start)
+                .and(first.span.end == start + fragment.length())
+                .and(first.message == message)
+                .and(first.help == help)
+                .and(diagnostics.remaining.is_empty())
+
+            if exact.not():
+                print_error(
+                    "reported ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
+                )
+
+            exact
+        (None, _):
+            print_error("checked without a diagnostic")
+            False
+        (_, None):
+            False
+
+
+func test_an_annotation_gives_a_literal_its_format_and_its_own_binary32() -> Bool:
+    source: String =
+        |pure func values() -> Float32:
+        |    step: Float32 = 0.1
+        |    step
+        |
+
+    expect_literals(source, "values", [(0.10000000149011612, float32())])
+
+
+func test_an_operand_gives_a_literal_its_format_on_either_side() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> List[Bool]:
+        |    half = step * 0.5
+        |    less = 1.0 - step
+        |    [step == 0.25, larger(step, 3.0) == larger(3.0, step)]
+        |
+
+    expect_literals(source, "values", [
+        (0.5, float32()),
+        (1.0, float32()),
+        (0.25, float32()),
+        (3.0, float32()),
+        (3.0, float32())
+    ])
+
+
+func test_an_expected_variant_or_list_gives_a_literal_its_format() -> Bool:
+    source: String =
+        |pure func values() -> List[Float32]:
+        |    maybe: Option[Float32] = Some(0.5)
+        |    [0.1, -0.5]
+        |
+
+    expect_literals(source, "values", [
+        (0.5, float32()),
+        (0.10000000149011612, float32()),
+        (-0.5, float32())
+    ])
+
+
+-- Nothing expects `paired`, so the call's literals wait and then default when
+-- the call finishes.
+func test_a_literal_nothing_constrains_is_float() -> Bool:
+    source: String =
+        |pure func values() -> Float:
+        |    gain = 0.1
+        |    listed = [0.5]
+        |    paired = same(1.5, 2.5)
+        |    paired
+        |
+
+    expect_literals(source, "values", [
+        (0.1, float()),
+        (0.5, float()),
+        (1.5, float()),
+        (2.5, float())
+    ])
+
+
+-- Both literals wait for T, and the two kinds never merge, so the first
+-- argument's default decides the message, as before Float32.
+func test_a_float_literal_meeting_an_integer_literal_is_rejected_as_before() -> Bool:
+    source: String =
+        |pure func values() -> Int:
+        |    total = same(1, 0.5)
+        |    0
+        |
+
+    rejects_at(
+        source,
+        "0.5",
+        "argument type does not match the parameter type",
+        "use an expression of type Int here"
+    )
+
+
+func test_an_integer_literal_plus_a_float_literal_is_rejected_as_before() -> Bool:
+    source: String =
+        |pure func values() -> Int:
+        |    total = 1 + 0.5
+        |    0
+        |
+
+    rejects_at(
+        source,
+        "0.5",
+        "argument type does not match the parameter type",
+        "use an expression of type Int here"
+    )
+
+
+-- Nothing expects `total`, so the literal waits for the operator's type, and
+-- the Int that then fixes it is not a Float format.
+func test_a_float_literal_plus_an_int_local_is_rejected_as_before() -> Bool:
+    source: String =
+        |pure func values() -> Int:
+        |    count = 7
+        |    total = 0.5 + count
+        |    0
+        |
+
+    rejects_after(
+        source,
+        "+ count",
+        "count",
+        "argument type does not match the parameter type",
+        "use an expression of type Float here"
+    )
+
+
+-- The literal waits for T, and the Int that then fixes T is not a Float
+-- format, so the literal's kind rejects it, as Float rejected it before.
+func test_a_deferred_float_literal_never_takes_an_integer_type() -> Bool:
+    source: String =
+        |pure func values() -> Int:
+        |    count = 7
+        |    total = same(0.5, count)
+        |    0
+        |
+
+    rejects_after(
+        source,
+        "0.5, count",
+        "count",
+        "argument type does not match the parameter type",
+        "use an expression of type Float here"
+    )
+
+
+func test_a_float32_literal_beyond_the_format_is_rejected_with_its_spelling() -> Bool:
+    source: String =
+        |pure func values() -> Float32:
+        |    huge: Float32 = 1e39
+        |    huge
+        |
+
+    rejects_at(
+        source,
+        "1e39",
+        "1e39 does not fit in Float32 (it would round to infinity)",
+        RANGE_HELP
+    )
+
+
+func test_a_negative_literal_beyond_the_format_keeps_its_minus() -> Bool:
+    source: String =
+        |pure func values() -> Float32:
+        |    -3.5e38
+        |
+
+    rejects_at(
+        source,
+        "-3.5e38",
+        "-3.5e38 does not fit in Float32 (it would round to infinity)",
+        RANGE_HELP
+    )
+
+
+func test_a_deferred_literal_is_checked_once_its_format_is_fixed() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    larger(340282356779733661637539395458142568448.0, step)
+        |
+
+    rejects_at(
+        source,
+        "340282356779733661637539395458142568448.0",
+        "340282356779733661637539395458142568448.0 does not fit in Float32 (it would round to infinity)",
+        RANGE_HELP
+    )
+
+
+-- Its binary64 is the halfway point to 2^128, but the literal is below it.
+func test_the_largest_binary32_spelled_by_its_binary64_text_is_accepted() -> Bool:
+    source: String =
+        |pure func values() -> Float32:
+        |    3.4028235677973366e38
+        |
+
+    expect_literals(source, "values", [(3.4028234663852886e38, float32())])
+
+
+func test_float32_and_float_mixing_names_both_conversions_and_the_declaration() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    gain = 3.0
+        |    step * gain
+        |
+
+    rejects_after(
+        source,
+        "* gain",
+        "gain",
+        "argument type does not match the parameter type",
+        "${FLOAT32_THEN_FLOAT}; or declare gain: Float32 = 3.0"
+    )
+
+
+func test_float_and_float32_mixing_suggests_the_mutable_declaration() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float:
+        |    var speed = 0.0
+        |    speed = speed + step
+        |    speed
+        |
+
+    rejects_after(
+        source,
+        "+ step",
+        "step",
+        "argument type does not match the parameter type",
+        "Float and Float32 do not mix: convert the Float32 with to_float(), or the Float with to_float32(); or declare var speed: Float32 = 0.0"
+    )
+
+
+-- The declaration is written in the Float's shortest text, which here is
+-- the literal's own Float32.
+func test_the_declaration_hint_writes_the_floats_shortest_text() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    gain = -2.50
+        |    step * gain
+        |
+
+    rejects_after(
+        source,
+        "* gain",
+        "gain",
+        "argument type does not match the parameter type",
+        "${FLOAT32_THEN_FLOAT}; or declare gain: Float32 = -2.5"
+    )
+
+
+-- The literal's Float is a halfway point between two Float32s, so its shortest
+-- text, 1.0000000596046448, would be another Float32 than the literal's 1.0.
+func test_no_declaration_is_offered_when_the_floats_text_is_another_float32() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    gain = 1.0000000596046447753906
+        |    step * gain
+        |
+
+    rejects_after(
+        source,
+        "* gain",
+        "gain",
+        "argument type does not match the parameter type",
+        FLOAT32_THEN_FLOAT
+    )
+
+
+-- Its Float rounds to an infinity in Float32, but its text, like the literal,
+-- is below the halfway point and so is the largest Float32.
+func test_the_declaration_hint_is_offered_for_the_largest_binary32() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    gain = 3.4028235677973366e38
+        |    step * gain
+        |
+
+    rejects_after(
+        source,
+        "* gain",
+        "gain",
+        "argument type does not match the parameter type",
+        "${FLOAT32_THEN_FLOAT}; or declare gain: Float32 = 3.4028235677973366e+38"
+    )
+
+
+func test_no_declaration_is_offered_for_a_literal_beyond_float32() -> Bool:
+    source: String =
+        |pure func values(step: Float32) -> Float32:
+        |    gain = 1.0e39
+        |    step * gain
+        |
+
+    rejects_after(
+        source,
+        "* gain",
+        "gain",
+        "argument type does not match the parameter type",
+        FLOAT32_THEN_FLOAT
+    )
+
+
+func test_an_int32_times_a_float_literal_asks_for_an_int32() -> Bool:
+    source: String =
+        |pure func values(count: Int32) -> Int32:
+        |    count * 0.5
+        |
+
+    rejects_at(
+        source,
+        "0.5",
+        "argument type does not match the parameter type",
+        "use an expression of type Int32 here"
+    )
+
+
+TESTS: TestSuite = {
+    description = "Blorp Float literal formats",
+    tests = [
+        (
+            "an annotation gives a literal its format and its own binary32",
+            test_an_annotation_gives_a_literal_its_format_and_its_own_binary32
+        ),
+        (
+            "an operand gives a literal its format on either side",
+            test_an_operand_gives_a_literal_its_format_on_either_side
+        ),
+        (
+            "an expected variant or list gives a literal its format",
+            test_an_expected_variant_or_list_gives_a_literal_its_format
+        ),
+        ("a literal nothing constrains is Float", test_a_literal_nothing_constrains_is_float),
+        (
+            "a Float literal meeting an integer literal is rejected as before",
+            test_a_float_literal_meeting_an_integer_literal_is_rejected_as_before
+        ),
+        (
+            "an integer literal plus a Float literal is rejected as before",
+            test_an_integer_literal_plus_a_float_literal_is_rejected_as_before
+        ),
+        (
+            "a Float literal plus an Int local is rejected as before",
+            test_a_float_literal_plus_an_int_local_is_rejected_as_before
+        ),
+        (
+            "a deferred Float literal never takes an integer type",
+            test_a_deferred_float_literal_never_takes_an_integer_type
+        ),
+        (
+            "a Float32 literal beyond the format is rejected with its spelling",
+            test_a_float32_literal_beyond_the_format_is_rejected_with_its_spelling
+        ),
+        (
+            "a negative literal beyond the format keeps its minus",
+            test_a_negative_literal_beyond_the_format_keeps_its_minus
+        ),
+        (
+            "a deferred literal is checked once its format is fixed",
+            test_a_deferred_literal_is_checked_once_its_format_is_fixed
+        ),
+        (
+            "the largest binary32 spelled by its binary64 text is accepted",
+            test_the_largest_binary32_spelled_by_its_binary64_text_is_accepted
+        ),
+        (
+            "Float32 and Float mixing names both conversions and the declaration",
+            test_float32_and_float_mixing_names_both_conversions_and_the_declaration
+        ),
+        (
+            "Float and Float32 mixing suggests the mutable declaration",
+            test_float_and_float32_mixing_suggests_the_mutable_declaration
+        ),
+        (
+            "the declaration hint writes the Float's shortest text",
+            test_the_declaration_hint_writes_the_floats_shortest_text
+        ),
+        (
+            "no declaration is offered when the Float's text is another Float32",
+            test_no_declaration_is_offered_when_the_floats_text_is_another_float32
+        ),
+        (
+            "the declaration hint is offered for the largest binary32",
+            test_the_declaration_hint_is_offered_for_the_largest_binary32
+        ),
+        (
+            "no declaration is offered for a literal beyond Float32",
+            test_no_declaration_is_offered_for_a_literal_beyond_float32
+        ),
+        (
+            "an Int32 times a Float literal asks for an Int32",
+            test_an_int32_times_a_float_literal_asks_for_an_int32
+        )
+    ]
+}

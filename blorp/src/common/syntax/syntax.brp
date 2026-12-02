@@ -1,4 +1,5 @@
 import:
+    ./float32_rounding: float32_literal
     ./names: NameId, NameTable
     ./source: compiler_source, ModuleId, SourceId
 
@@ -382,7 +383,7 @@ fixed union ArithmeticOperator:
 union ExpressionBase:
     VoidExpression
     IntegerExpression(Int)
-    FloatExpression(Float)
+    FloatExpression(WrittenFloat)
     StringExpression(String)
     -- Decoded located text expressions and ordinary hole expressions, in order.
     InterpolatedString(List[ValueExpression])
@@ -534,6 +535,45 @@ fixed union IntegerFormat:
 -- exhaustive projections of its facts.
 fixed union FloatFormat:
     Float64Format
+    Float32Format
+
+
+-- A Float literal as written, and its nearest value in each format. `nearest`
+-- is authoritative; the spelling is display text for diagnostics only, and
+-- includes a folded `-`. The two fields agree by convention, not by type:
+-- parse and the tests build every WrittenFloat through `written_float`, and
+-- nothing else should.
+record WrittenFloat {
+    spelling: String,
+    nearest: FloatLiteralValue
+}
+
+
+-- The nearest binary32 is not always the nearest binary64 rounded again. A
+-- binary32 beyond range is an infinity, which check rejects once the literal's
+-- format is known; parse has already rejected a literal beyond binary64.
+fixed record FloatLiteralValue {
+    float64: Float,
+    float32: Float
+}
+
+
+-- The literal written as the unsigned `digits`, negated when `negative`.
+-- `magnitude` is the digits' nearest binary64, finite, as parse_float gives it.
+pure func written_float(digits: String, magnitude: Float, negative: Bool) -> WrittenFloat:
+    float32 = digits.float32_literal(magnitude)
+
+    if negative:
+        { spelling = "-${digits}", nearest = { float64 = -magnitude, float32 = -float32 } }
+    else:
+        { spelling = digits, nearest = { float64 = magnitude, float32 = float32 } }
+
+
+-- The literal's value in `format`, an infinity when it is beyond that range.
+pure func in_format(value: FloatLiteralValue, format: FloatFormat) -> Float:
+    match format:
+        Float64Format: value.float64
+        Float32Format: value.float32
 
 
 fixed union ParsedBuiltinType:
@@ -744,6 +784,29 @@ fixed union BitwiseOperation:
     ShiftRight
 
 
+-- A conversion between Float formats, named by its direction, so that no
+-- conversion into its own format can be represented.
+fixed union FloatConversion:
+    -- Exact: every Float32 is a Float.
+    WidenToFloat
+    -- To the nearest Float32, with an infinity beyond range.
+    NarrowToFloat32
+
+
+-- The format a conversion reads.
+pure func conversion_source(conversion: FloatConversion) -> FloatFormat:
+    match conversion:
+        WidenToFloat: Float32Format
+        NarrowToFloat32: Float64Format
+
+
+-- The format a conversion gives.
+pure func conversion_target(conversion: FloatConversion) -> FloatFormat:
+    match conversion:
+        WidenToFloat: Float64Format
+        NarrowToFloat32: Float32Format
+
+
 -- The integer formats that have bit operations, which is narrower than
 -- IntegerFormat so that no phase handles an Int32 bit operation no label
 -- names. Int32's join it when `int32.brp` implements `Bitwise`.
@@ -782,8 +845,9 @@ fixed union ParsedRuntimeOperation:
     FloatBinaryBuiltin(FloatBinaryFunction)
     -- Toward zero, saturating at Int's limits, and 0 for NaN.
     FloatToIntBuiltin
-    -- The nearest Float.
-    IntToFloatBuiltin
+    -- The nearest value of the format: Float's, or Float32's, rounded once.
+    IntToFloatBuiltin(FloatFormat)
+    FloatConvertBuiltin(FloatConversion)
     -- The format of the value operated on, which is also the result's.
     IntegerBitwiseBuiltin(BitwiseFormat, BitwiseOperation)
     StringLengthBuiltin
@@ -876,6 +940,16 @@ PRIMITIVE_BUILTINS: List[PrimitiveBuiltin] = [
     { label = "float.copy_sign", operation = FloatCopySignBuiltin },
     { label = "float.equals", operation = FloatEqualsBuiltin(Float64Format) },
     { label = "float.less_than", operation = FloatLessThanBuiltin(Float64Format) },
+    { label = "float.to_float32", operation = FloatConvertBuiltin(NarrowToFloat32) },
+    { label = "float32.equals", operation = FloatEqualsBuiltin(Float32Format) },
+    { label = "float32.less_than", operation = FloatLessThanBuiltin(Float32Format) },
+    { label = "float32.add", operation = FloatAddBuiltin(Float32Format) },
+    { label = "float32.subtract", operation = FloatSubtractBuiltin(Float32Format) },
+    { label = "float32.multiply", operation = FloatMultiplyBuiltin(Float32Format) },
+    { label = "float32.divide", operation = FloatDivideBuiltin(Float32Format) },
+    { label = "float32.remainder", operation = FloatRemainderBuiltin(Float32Format) },
+    { label = "float32.to_string", operation = FloatToStringBuiltin(Float32Format) },
+    { label = "float32.to_float", operation = FloatConvertBuiltin(WidenToFloat) },
     { label = "float.sqrt", operation = FloatUnaryBuiltin(SquareRoot) },
     { label = "float.floor", operation = FloatUnaryBuiltin(Floor) },
     { label = "float.ceil", operation = FloatUnaryBuiltin(Ceiling) },
@@ -887,7 +961,8 @@ PRIMITIVE_BUILTINS: List[PrimitiveBuiltin] = [
     { label = "float.atan2", operation = FloatBinaryBuiltin(ArcTangent) },
     { label = "float.pow", operation = FloatBinaryBuiltin(Power) },
     { label = "float.to_int", operation = FloatToIntBuiltin },
-    { label = "int.to_float", operation = IntToFloatBuiltin },
+    { label = "int.to_float", operation = IntToFloatBuiltin(Float64Format) },
+    { label = "int.to_float32", operation = IntToFloatBuiltin(Float32Format) },
     { label = "string.length", operation = StringLengthBuiltin },
     { label = "string.add", operation = StringConcatBuiltin },
     { label = "string.append_int", operation = StringAppendIntBuiltin },

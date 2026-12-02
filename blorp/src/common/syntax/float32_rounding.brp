@@ -1,0 +1,283 @@
+---
+The nearest binary32 to a Float, and to a decimal Float literal. Compiler source
+holds no Float32 until the seed hosts the type, so a binary32 here is a Float
+that binary32 represents exactly: every binary32 is a binary64.
+---
+import:
+    list: repeat
+
+
+-- 2^-149, binary32's least positive value: every binary32 is a multiple of it.
+private LEAST_FLOAT32: Float = 1.401298464324817e-45
+
+private LEAST_FLOAT32_EXPONENT: Int = -149
+
+-- 2^-125: below it, binary32's spacing is LEAST_FLOAT32.
+private LEAST_SPACING_LIMIT: Float = 2.350988701644575e-38
+
+-- 2^128: a binary32 rounding that reaches it is an infinity.
+private FLOAT32_OVERFLOW: Float = 3.402823669209385e38
+
+-- 2^52: adding it to a value from 0 to 2^52 rounds away the fraction, ties to
+-- even, because every binary64 from 2^52 to 2^53 is an integer.
+private INTEGER_ROUNDING_BIAS: Float = 4503599627370496.0
+
+-- The largest binary64, doubled: arithmetic is the one way to an infinity.
+private INFINITY: Float = 1.7976931348623157e308 * 2.0
+
+-- Half of binary32's spacing: a binary64 this far from the nearest multiple of
+-- the spacing is a halfway point between two binary32s.
+private HALF_UNIT: Float = 0.5
+
+private ZERO_BYTE: UInt8 = 48
+private POINT_BYTE: UInt8 = 46
+private LOWER_E_BYTE: UInt8 = 101
+private UPPER_E_BYTE: UInt8 = 69
+
+
+-- The spacing of binary32 values at a magnitude: 2^exponent, so that dividing
+-- by it and multiplying by it are exact.
+private fixed record Float32Grid {
+    spacing: Float,
+    exponent: Int
+}
+
+
+private pure func float32_grid(magnitude: Float) -> Float32Grid:
+    var spacing = LEAST_FLOAT32
+    var exponent = LEAST_FLOAT32_EXPONENT
+    var limit = LEAST_SPACING_LIMIT
+
+    while magnitude >= limit:
+        spacing = spacing * 2.0
+        exponent = exponent + 1
+        limit = limit * 2.0
+
+    { spacing = spacing, exponent = exponent }
+
+
+-- `units` rounded to the nearest integer, ties to even. `units` is at least
+-- zero and below 2^52, as a magnitude over its grid's spacing always is.
+private pure func nearest_integer(units: Float) -> Float:
+    units + INTEGER_ROUNDING_BIAS - INTEGER_ROUNDING_BIAS
+
+
+-- A magnitude on binary32's grid, or an infinity once it reaches 2^128.
+private pure func within_range(magnitude: Float) -> Float:
+    if magnitude >= FLOAT32_OVERFLOW:
+        INFINITY
+    else:
+        magnitude
+
+
+-- The nearest binary32 to `value`, ties to even, and an infinity beyond
+-- binary32's range; NaN and the infinities are unchanged.
+pure func nearest_float32(value: Float) -> Float:
+    if value.is_finite():
+        magnitude = value.abs()
+        grid = magnitude.float32_grid()
+
+        (nearest_integer(magnitude / grid.spacing) * grid.spacing)
+            .within_range()
+            .copysign(value)
+    else:
+        value
+
+
+-- The nearest binary32 to the unsigned decimal `digits`, whose nearest binary64
+-- is `magnitude`. Every halfway point between two binary32s is a binary64, so
+-- none lies strictly between the decimal and `magnitude`: rounding `magnitude`
+-- again gives the decimal's own rounding unless `magnitude` is a halfway point.
+-- Then the decimal decides, compared with it exactly. That covers the overflow
+-- edge too, the halfway point between the largest binary32 and 2^128.
+pure func float32_literal(digits: String, magnitude: Float) -> Float:
+    grid = magnitude.float32_grid()
+    units = magnitude / grid.spacing
+    whole = nearest_integer(units)
+
+    if (whole - units).abs() == HALF_UNIT:
+        lower = units - HALF_UNIT
+
+        -- `magnitude` is units * 2^exponent, which is an odd integer times
+        -- 2^(exponent - 1).
+        halfway: HalfwayPoint = {
+            digits = (units * 2.0)
+                .truncate()
+                .integer_digits(),
+            exponent = grid.exponent - 1
+        }
+
+        chosen = match digits.decimal_number():
+            Some(decimal):
+                match decimal.compared_with(halfway):
+                    Greater: lower + 1.0
+                    Less: lower
+                    -- A tie goes to the even neighbour, as `whole` did.
+                    Equal: whole
+            -- An exponent beyond Int cannot be near a binary32.
+            None:
+                whole
+
+        (chosen * grid.spacing).within_range()
+    else:
+        nearest_float32(magnitude)
+
+
+-- `digits` times 10^exponent, the digits decimal and least significant first.
+private record DecimalNumber {
+    digits: List[Int],
+    exponent: Int
+}
+
+
+-- A halfway point between two binary32s: `digits`, an odd integer's decimal
+-- digits least significant first, times 2^exponent.
+private record HalfwayPoint {
+    digits: List[Int],
+    exponent: Int
+}
+
+
+private fixed union Comparison:
+    Less
+    Equal
+    Greater
+
+
+-- The decimal digits of a positive integer, least significant first.
+private pure func integer_digits(value: Int) -> List[Int]:
+    var digits: List[Int] = []
+    var rest = value
+
+    while rest > 0:
+        digits = digits.append(rest % 10)
+        rest = rest / 10
+
+    digits
+
+
+-- The digits and exponent of a literal spelled as digits, an optional fraction
+-- and an optional exponent, as the lexer reads one. None when the written
+-- exponent does not fit Int.
+private pure func decimal_number(spelling: String) -> Option[DecimalNumber]:
+    var most_significant_first: List[Int] = []
+    var fraction_digits = 0
+    var in_fraction: Bool = False
+    var position = 0
+    var exponent_start: Option[Int] = None
+
+    while (position < spelling.length()).and(exponent_start.is_none()):
+        match spelling.byte_at(position):
+            Some(byte):
+                if byte == POINT_BYTE:
+                    in_fraction = True
+                else if (byte == LOWER_E_BYTE).or(byte == UPPER_E_BYTE):
+                    exponent_start = Some(position + 1)
+                else:
+                    most_significant_first = most_significant_first.append(
+                        (byte - ZERO_BYTE).to_int()
+                    )
+
+                    if in_fraction:
+                        fraction_digits = fraction_digits + 1
+            None:
+                void
+
+        position = position + 1
+
+    -- parse_int reads the exponent's own sign.
+    written: Option[Int] = match exponent_start:
+        Some(start):
+            spelling
+                .slice(start, spelling.length())
+                .get_or("")
+                .parse_int()
+        None:
+            Some(0)
+
+    match written:
+        Some(exponent):
+            Some({
+                digits = most_significant_first.reverse(),
+                exponent = exponent - fraction_digits
+            })
+        None:
+            None
+
+
+-- Compares `decimal` with `halfway` exactly: each side becomes an integer by
+-- moving its negative powers of ten and of two to the other side.
+private pure func compared_with(decimal: DecimalNumber, halfway: HalfwayPoint) -> Comparison:
+    var left = decimal.digits
+    var right = halfway.digits
+
+    -- A power of ten is that many zeros below the least significant digit.
+    if decimal.exponent > 0:
+        left = repeat(0, decimal.exponent).concat(left)
+    else:
+        right = repeat(0, -decimal.exponent).concat(right)
+
+    if halfway.exponent > 0:
+        right = right.times_two_to(halfway.exponent)
+    else:
+        left = left.times_two_to(-halfway.exponent)
+
+    left.compare_digits(right)
+
+
+private pure func times_two_to(digits: List[Int], count: Int) -> List[Int]:
+    var current = digits
+    var index = 0
+
+    while index < count:
+        var doubled: List[Int] = []
+        var carry = 0
+
+        for digit in current:
+            twice = digit * 2 + carry
+            doubled = doubled.append(twice % 10)
+            carry = twice / 10
+
+        if carry > 0:
+            doubled = doubled.append(carry)
+
+        current = doubled
+        index = index + 1
+
+    current
+
+
+-- The count of digits up to the most significant nonzero one.
+private pure func significant_length(digits: List[Int]) -> Int:
+    var length = digits.length()
+
+    while (length > 0).and(digits.get_or(length - 1, 0) == 0):
+        length = length - 1
+
+    length
+
+
+private pure func compare_digits(left: List[Int], right: List[Int]) -> Comparison:
+    left_length = left.significant_length()
+    right_length = right.significant_length()
+
+    if left_length > right_length:
+        Greater
+    else if left_length < right_length:
+        Less
+    else:
+        var index = left_length - 1
+        var result: Comparison = Equal
+
+        while (index >= 0).and(result == Equal):
+            left_digit = left.get_or(index, 0)
+            right_digit = right.get_or(index, 0)
+
+            if left_digit > right_digit:
+                result = Greater
+            else if left_digit < right_digit:
+                result = Less
+
+            index = index - 1
+
+        result
