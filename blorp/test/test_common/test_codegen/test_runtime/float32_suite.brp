@@ -1,0 +1,97 @@
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/float: FLOAT_RUNTIME, FLOAT32_RUNTIME
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, run_expecting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+-- Builds fixtures/float32_test.c, which includes the fragments as
+-- float32_runtime.c and calls their C functions directly, under ASan and UBSan
+-- with no recovery: an undefined conversion aborts the case. FLOAT32_RUNTIME
+-- follows FLOAT_RUNTIME, as emit orders them.
+private func ready(c_compiler: String, directory: String) -> Result[String, String]:
+    _ ?= write_file(directory + "/float32_runtime.c", FLOAT_RUNTIME + FLOAT32_RUNTIME)
+    executable = directory + "/float32_test"
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined,float-cast-overflow",
+            "-fno-sanitize-recover=all",
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/float32_test.c",
+            "-o",
+            executable,
+            "-lm"
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("float32 native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("float32 native build: " + built.stderr)
+
+
+-- A case passes with exit 0 and nothing on either stream.
+private func native_case(executable: String, name: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, case, 0)
+
+    if (ran.stdout == "").and(ran.stderr == ""):
+        Ok(void)
+    else:
+        Err(name + ": wrote output: " + ran.stdout + ran.stderr)
+
+
+private func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+private func float32_tests(executable: String) -> List[(String, () -> Bool)]:
+    [
+        (
+            "Float to Float32 takes NaN and both ends itself, and rounds within range",
+            func(): reported(native_case(executable, "narrowing"))
+        ),
+        ("Float32 to Float is exact", func(): reported(native_case(executable, "widening"))),
+        (
+            "Int to Float32 rounds once at every end",
+            func(): reported(native_case(executable, "int_conversion"))
+        ),
+        (
+            "Float32 division and remainder give positive zero for a zero divisor",
+            func(): reported(native_case(executable, "zero_divisors"))
+        ),
+        (
+            "Float32 arithmetic rounds to binary32",
+            func(): reported(native_case(executable, "arithmetic"))
+        )
+    ]
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    -- A probe that does not build is one failing test.
+    tests: List[(String, () -> Bool)] = match ready(c_compiler, directory):
+        Err(error): [("the Float32 probe builds", func(): reported(Err(error)))]
+        Ok(executable): float32_tests(executable)
+
+    { description = "Float32 runtime", tests = tests }

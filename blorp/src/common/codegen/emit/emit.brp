@@ -17,6 +17,7 @@ import:
             FloatBinary,
             FloatToInt,
             IntToFloat,
+            FloatConvert,
             IntegerBitwise,
             IntegerAdd,
             IntegerSubtract,
@@ -72,7 +73,8 @@ import:
         BitwiseFormat(Int64Bits, UInt8Bits),
         BitwiseOperation(BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight),
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
-        FloatFormat(Float64Format),
+        FloatFormat(Float64Format, Float32Format),
+        FloatConversion(WidenToFloat, NarrowToFloat32),
         Diagnostic,
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
@@ -91,6 +93,7 @@ import:
             UInt8Constant,
             Int32Constant,
             FloatConstant,
+            Float32Constant,
             StringConstant,
             RecordConstant,
             VariantConstant,
@@ -145,6 +148,8 @@ import:
         FLOAT_PARSE_RUNTIME,
         FLOAT_RUNTIME,
         FLOAT_STRING_RUNTIME,
+        FLOAT32_RUNTIME,
+        FLOAT32_STRING_RUNTIME,
         float_binary_c_function,
         float_unary_c_function
     ../runtime/join: JOIN_RANGE_RUNTIME, JOIN_RUNTIME
@@ -242,7 +247,7 @@ import:
             MisusedReuseCell
         ),
         render
-    ./float_literal: c_float_literal
+    ./float_literal: c_float_literal, c_float32_literal
 
 
 private pure func append_parameter_name(output: String, index: Int) -> String:
@@ -375,6 +380,22 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some("blorp_float_remainder")
                 FloatToString(Float64Format):
                     Some("blorp_float_to_string")
+                FloatAdd(Float32Format):
+                    Some("blorp_float32_add")
+                FloatSubtract(Float32Format):
+                    Some("blorp_float32_subtract")
+                FloatMultiply(Float32Format):
+                    Some("blorp_float32_multiply")
+                FloatDivide(Float32Format):
+                    Some("blorp_float32_divide")
+                FloatRemainder(Float32Format):
+                    Some("blorp_float32_remainder")
+                FloatToString(Float32Format):
+                    Some("blorp_float32_to_string")
+                FloatConvert(WidenToFloat):
+                    Some("blorp_float32_to_float")
+                FloatConvert(NarrowToFloat32):
+                    Some("blorp_float_to_float32")
                 FloatCopySign:
                     Some("blorp_float_copy_sign")
                 FloatUnary(function):
@@ -383,8 +404,10 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some(function.float_binary_c_function())
                 FloatToInt:
                     Some("blorp_float_to_int")
-                IntToFloat:
+                IntToFloat(Float64Format):
                     Some("blorp_int_to_float")
+                IntToFloat(Float32Format):
+                    Some("blorp_int_to_float32")
                 IntegerBitwise(bits, bitwise):
                     Some(bitwise.bitwise_c_function(bits))
                 StringLength | StringByteLength:
@@ -918,6 +941,7 @@ private pure func integer_c_type(format: IntegerFormat) -> String:
 pure func float_c_type(format: FloatFormat) -> String:
     match format:
         Float64Format: "double"
+        Float32Format: "float"
 
 
 private pure func append_type_name(
@@ -1495,6 +1519,9 @@ private pure func append_operation(
             Ok("${output}((int32_t)${value})")
         FloatDefinition(Float64Format, value):
             Ok(output.concat(value.c_float_literal()))
+        -- Verification proved that binary32 holds the value exactly.
+        FloatDefinition(Float32Format, value):
+            Ok(output.concat(value.c_float32_literal()))
         StringDefinition(_):
             Ok("${output}blorp_string_literal_acquire(&${id.c_literal_name()}.value)")
         ReadConstantDefinition(constant):
@@ -4139,6 +4166,7 @@ private pure func innermost_element(value_type: TypeRef) -> TypeRef:
 private fixed record RuntimeRequirements {
     string_types: Bool,
     float_types: Bool,
+    float32_types: Bool,
     integer_addition: Bool,
     integer_arithmetic: Bool,
     integer_bits: Bool,
@@ -4156,6 +4184,7 @@ private fixed record RuntimeRequirements {
     string_to_bytes: Bool,
     bytes_to_text: Bool,
     float_formatting: Bool,
+    float32_formatting: Bool,
     float_parsing: Bool,
     thread_pool: Bool,
     clock_origin: Bool,
@@ -4167,6 +4196,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
     var requirements: RuntimeRequirements = {
         string_types = False,
         float_types = False,
+        float32_types = False,
         integer_addition = False,
         integer_arithmetic = False,
         integer_bits = False,
@@ -4184,6 +4214,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         string_to_bytes = False,
         bytes_to_text = False,
         float_formatting = False,
+        float32_formatting = False,
         float_parsing = False,
         thread_pool = inventory.pool_jobs
             .is_empty()
@@ -4198,9 +4229,15 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
 
     for value_type in inventory.types:
         match value_type.innermost_element():
-            StringType: requirements = { requirements | string_types = True }
-            FloatType(_): requirements = { requirements | float_types = True }
-            _: void
+            StringType:
+                requirements = { requirements | string_types = True }
+            FloatType(Float64Format):
+                requirements = { requirements | float_types = True }
+            -- Float32 needs Float's fragment too: its checks and contraction policy.
+            FloatType(Float32Format):
+                requirements = { requirements | float_types = True, float32_types = True }
+            _:
+                void
 
     for operation in inventory.runtime_calls:
         match operation:
@@ -4236,8 +4273,10 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | string_to_bytes = True }
             BytesToText(_):
                 requirements = { requirements | bytes_to_text = True }
-            FloatToString(_):
+            FloatToString(Float64Format):
                 requirements = { requirements | float_formatting = True }
+            FloatToString(Float32Format):
+                requirements = { requirements | float32_formatting = True }
             StringParseFloat(_):
                 requirements = { requirements | float_parsing = True }
             ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_):
@@ -4249,8 +4288,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
                 void
             -- Each takes or returns a Float, which selects FLOAT_RUNTIME: math.h,
-            -- the sign copy and the two conversions.
-            FloatUnary(_) | FloatBinary(_) | FloatCopySign | FloatToInt | IntToFloat:
+            -- the sign copy and the two conversions. Each that takes or returns a
+            -- Float32 also selects FLOAT32_RUNTIME, which holds its helper.
+            FloatUnary(_) | FloatBinary(_) | FloatCopySign | FloatToInt | IntToFloat(_) | FloatConvert(_):
                 void
             -- Reading the clock needs its origin taken when the program starts.
             SystemCall(ClockElapsed, _):
@@ -5083,6 +5123,8 @@ private pure func static_shape(
             Ok(StaticLeaf("((int32_t)${number})"))
         (FloatType(Float64Format), FloatConstant(number)):
             Ok(StaticLeaf(number.c_float_literal()))
+        (FloatType(Float32Format), Float32Constant(number)):
+            Ok(StaticLeaf(number.c_float32_literal()))
         (StringType, StringConstant(text)):
             Ok(StaticText(text))
         (ListType(element), ListConstant([])):
@@ -5531,8 +5573,14 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
     if requirements.float_types:
         fragments = fragments.append(FLOAT_RUNTIME)
 
+    if requirements.float32_types:
+        fragments = fragments.append(FLOAT32_RUNTIME)
+
     if requirements.float_formatting:
         fragments = fragments.append(FLOAT_STRING_RUNTIME)
+
+    if requirements.float32_formatting:
+        fragments = fragments.append(FLOAT32_STRING_RUNTIME)
 
     if requirements.float_parsing:
         fragments = fragments.append(FLOAT_PARSE_RUNTIME)

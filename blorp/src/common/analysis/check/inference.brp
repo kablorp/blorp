@@ -6,7 +6,14 @@ publish_inference_type; temporary inference variables never become published Typ
 import:
     ../../syntax/names: NameId
     ../../syntax/source: ModuleId
-    ../../syntax/syntax: IntegerFormat(Int64Format), Purity, Span, WrittenName, ReceiverApplication
+    ../../syntax/syntax:
+        IntegerFormat(Int64Format),
+        FloatFormat(Float64Format),
+        WrittenFloat,
+        Purity,
+        Span,
+        WrittenName,
+        ReceiverApplication
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../ids: ConstantId, TraitMethodId, FunctionId, RecordId, VariantId
@@ -87,7 +94,8 @@ import:
             ListType,
             NominalType,
             ParameterType,
-            IntegerType
+            IntegerType,
+            FloatType
         ),
         CanonicalOperation,
         TypeUse,
@@ -181,7 +189,8 @@ union PendingBase:
     PendingContext(ConstructionId)
     AcceptedVoid
     AcceptedInteger(Int)
-    AcceptedFloat(Float)
+    -- Its format, and so its value, is fixed once its type publishes.
+    AcceptedFloat(WrittenFloat)
     AcceptedString(String)
     AcceptedConstant(ConstantId)
     AcceptedBinding(BindingId, Option[LiteralBinding])
@@ -1144,9 +1153,10 @@ union InferenceVariableState:
 
 
 -- Which formats a literal may take: an integer literal any integer format,
--- defaulting to Int.
+-- defaulting to Int, and a Float literal any Float format, defaulting to Float.
 fixed union LiteralKind:
     IntegerLiteralKind
+    FloatLiteralKind
 
 
 -- What a variable stands for: a type parameter of the call or construction
@@ -1770,24 +1780,19 @@ private pure func literal_kind(
 private pure func literal_default(kind: LiteralKind) -> TypeRef:
     match kind:
         IntegerLiteralKind: IntegerType(Int64Format)
+        FloatLiteralKind: FloatType(Float64Format)
 
 
--- A literal variable accepts only a format of its kind. Anything else is the
--- mismatch its default would have met, so its diagnostic is unchanged. Every
--- kind is an integer kind, so a bind to an integer type needs no lookup.
-private pure func literal_action(
-    action: InferenceAction,
-    slots: List[InferenceSlot]
-) -> InferenceAction:
-    match action:
-        BindInference(id, AcceptedType(IntegerType(_))):
-            action
-        BindInference(id, _):
-            match id.literal_kind(slots):
-                Some(_): InferenceMismatch
-                None: action
-        _:
-            action
+private pure func literal_accepts(kind: LiteralKind, value_type: TypeRef) -> Bool:
+    match kind:
+        IntegerLiteralKind:
+            match value_type:
+                IntegerType(_): True
+                _: False
+        FloatLiteralKind:
+            match value_type:
+                FloatType(_): True
+                _: False
 
 
 record InferenceSlotUpdate {
@@ -1829,15 +1834,11 @@ pure func inspect_inference_equality(
     right ?= equality.actual.inference_head(slots, span)
     current = { equality | parameter = origin, relation = relation }
 
-    action = left
-        .inference_action(right)
-        .literal_action(slots)
-
-    match action:
+    match left.inference_action(right):
         SameInference:
             Ok(CompleteEquality)
         MergeInference(left_id, right_id):
-            left_id.link_inference_variables(right_id, slots, span)
+            left_id.link_inference_variables(right_id, current, relation, slots, addition, span)
         BindInference(id, value):
             position = match id:
                 InferenceVariableId.Underlying(position): position
@@ -1848,28 +1849,41 @@ pure func inspect_inference_equality(
                     .or_checker_invariant(span, InvalidInferenceVariable(position))
             ):
                 Ok(slot):
-                    match id.inference_occurs(value, slots, span):
-                        Ok(occurs):
+                    -- A literal variable accepts only a format of its kind; any
+                    -- other type is the mismatch its default would have met.
+                    accepted_binding: Bool = match slot.state:
+                        UnboundLiteralVariable(_, kind):
+                            match value:
+                                AcceptedType(value_type): kind.literal_accepts(value_type)
+                                _: False
+                        _:
+                            True
 
-                            if occurs:
-                                match current.origin:
-                                    ReceiverOverlapConstraint(_):
-                                        Ok(IncompatibleResult)
-                                    _:
-                                        match current.inference_occurs_error(id, value, slots):
-                                            Ok(occurs_error): Err(occurs_error)
-                                            Err(invariant): Err(invariant)
-                            else:
-                                Ok(
-                                    UpdateInferenceSlots([
-                                        {
-                                            position = position,
-                                            slot = { slot | state = BoundVariable(value) }
-                                        }
-                                    ])
-                                )
-                        Err(error):
-                            Err(error)
+                    if accepted_binding.not():
+                        current.inference_mismatch(relation, slots, addition)
+                    else:
+                        match id.inference_occurs(value, slots, span):
+                            Ok(occurs):
+
+                                if occurs:
+                                    match current.origin:
+                                        ReceiverOverlapConstraint(_):
+                                            Ok(IncompatibleResult)
+                                        _:
+                                            match current.inference_occurs_error(id, value, slots):
+                                                Ok(occurs_error): Err(occurs_error)
+                                                Err(invariant): Err(invariant)
+                                else:
+                                    Ok(
+                                        UpdateInferenceSlots([
+                                            {
+                                                position = position,
+                                                slot = { slot | state = BoundVariable(value) }
+                                            }
+                                        ])
+                                    )
+                            Err(error):
+                                Err(error)
                 Err(error):
                     Err(error)
         CallableEquality(purity, parameters, others, result, other):
@@ -1881,45 +1895,54 @@ pure func inspect_inference_equality(
         TupleEquality(left_arguments, right_arguments):
             Ok(ExpandInferenceArguments(current, left_arguments, right_arguments))
         InferenceMismatch:
-            match relation:
-                RequireEquality:
-                    match current.origin:
-                        LambdaConstraint(site):
-                            match current.lambda_constraint_error(slots, site):
-                                Ok(error): Err(error)
-                                Err(error): Err(error)
-                        ResultConstraint(_):
-                            -- The enclosing expression/field owns this mismatch diagnostic.
-                            Ok(IncompatibleResult)
-                        VariantConstraint(_, _):
-                            Ok(CompleteEquality)
-                        RecordFieldConstraint(_, _, _):
-                            Ok(CompleteEquality)
-                        ListElementConstraint(_, _):
-                            Ok(CompleteEquality)
-                        ReceiverOverlapConstraint(_):
-                            Ok(IncompatibleResult)
-                        ArgumentConstraint(_, _, _, _):
-                            match current.inference_conflict(slots, addition):
-                                Ok(error): Err(error)
-                                Err(error): Err(error)
-                CollectArguments:
-                    match current.origin:
-                        ArgumentConstraint(call, position, occurrence, written):
-                            -- Reported now, not left to the complete call's check: a
-                            -- parameter that only the result holds, which this argument
-                            -- would have determined, never lets the call complete.
-                            match current.argument_mismatch_found(
-                                slots,
-                                call,
-                                position,
-                                occurrence,
-                                written
-                            ):
-                                Ok(error): Err(error)
-                                Err(error): Err(error)
-                        _:
-                            Ok(CompleteEquality)
+            current.inference_mismatch(relation, slots, addition)
+
+
+private pure func inference_mismatch(
+    current: InferenceEquality,
+    relation: InferenceRelation,
+    slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation]
+) -> Result[InferenceStep, CheckError]:
+    match relation:
+        RequireEquality:
+            match current.origin:
+                LambdaConstraint(site):
+                    match current.lambda_constraint_error(slots, site):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+                ResultConstraint(_):
+                    -- The enclosing expression/field owns this mismatch diagnostic.
+                    Ok(IncompatibleResult)
+                VariantConstraint(_, _):
+                    Ok(CompleteEquality)
+                RecordFieldConstraint(_, _, _):
+                    Ok(CompleteEquality)
+                ListElementConstraint(_, _):
+                    Ok(CompleteEquality)
+                ReceiverOverlapConstraint(_):
+                    Ok(IncompatibleResult)
+                ArgumentConstraint(_, _, _, _):
+                    match current.inference_conflict(slots, addition):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+        CollectArguments:
+            match current.origin:
+                ArgumentConstraint(call, position, occurrence, written):
+                    -- Reported now, not left to the complete call's check: a
+                    -- parameter that only the result holds, which this argument
+                    -- would have determined, never lets the call complete.
+                    match current.argument_mismatch_found(
+                        slots,
+                        call,
+                        position,
+                        occurrence,
+                        written
+                    ):
+                        Ok(error): Err(error)
+                        Err(error): Err(error)
+                _:
+                    Ok(CompleteEquality)
 
 
 -- A collected argument that is not its parameter's type, reported when found
@@ -1951,10 +1974,15 @@ private pure func argument_mismatch_found(
 
 
 -- Two unbound variables become one: the lower-ranked links to the other.
+-- Two literal variables merge only when they have the same kind, so `1 + 0.5`
+-- still fails.
 private pure func link_inference_variables(
     left_id: InferenceVariableId,
     right_id: InferenceVariableId,
+    current: InferenceEquality,
+    relation: InferenceRelation,
     slots: List[InferenceSlot],
+    addition: Option[CanonicalOperation],
     span: Span
 ) -> Result[InferenceStep, CheckError]:
     left_position = match left_id:
@@ -1974,49 +2002,65 @@ private pure func link_inference_variables(
     left_rank ?= left_slot.state.inference_rank(span)
     right_rank ?= right_slot.state.inference_rank(span)
 
-    -- The root keeps a literal's constraint from either side.
-    literal: Option[LiteralKind] = match left_slot.state:
-        UnboundLiteralVariable(_, kind):
-            Some(kind)
-        _:
+    mismatched_literals: Bool = match left_slot.state:
+        UnboundLiteralVariable(_, left_kind):
             match right_slot.state:
-                UnboundLiteralVariable(_, kind): Some(kind)
-                _: None
+                UnboundLiteralVariable(_, right_kind): left_kind != right_kind
+                _: False
+        _:
+            False
 
-    -- Union by rank bounds chains without repeatedly rewriting old terms. The
-    -- root is rewritten only when it gains a rank or a literal constraint.
-    left_roots = left_rank >= right_rank
-
-    linked: InferenceSlotUpdate = if left_roots:
-        { position = right_position, slot = { right_slot | state = LinkedVariable(left_id) } }
+    if mismatched_literals:
+        current.inference_mismatch(relation, slots, addition)
     else:
-        { position = left_position, slot = { left_slot | state = LinkedVariable(right_id) } }
+        -- The root keeps a literal's constraint from either side.
+        literal: Option[LiteralKind] = match left_slot.state:
+            UnboundLiteralVariable(_, kind):
+                Some(kind)
+            _:
+                match right_slot.state:
+                    UnboundLiteralVariable(_, kind): Some(kind)
+                    _: None
 
-    if (left_rank == right_rank).or(literal.is_some()):
-        root_rank = if left_rank == right_rank:
-            left_rank + 1
-        else if left_roots:
-            left_rank
+        -- Union by rank bounds chains without repeatedly rewriting old terms. The
+        -- root is rewritten only when it gains a rank or a literal constraint.
+        left_roots = left_rank >= right_rank
+
+        linked: InferenceSlotUpdate = if left_roots:
+            { position = right_position, slot = { right_slot | state = LinkedVariable(left_id) } }
         else:
-            right_rank
+            { position = left_position, slot = { left_slot | state = LinkedVariable(right_id) } }
 
-        root_state: InferenceVariableState = match literal:
-            Some(kind): UnboundLiteralVariable(root_rank, kind)
-            None: UnboundVariable(root_rank)
+        if (left_rank == right_rank).or(literal.is_some()):
+            root_rank = if left_rank == right_rank:
+                left_rank + 1
+            else if left_roots:
+                left_rank
+            else:
+                right_rank
 
-        root: InferenceSlotUpdate = if left_roots:
-            { position = left_position, slot = { left_slot | state = root_state } }
+            root_state: InferenceVariableState = match literal:
+                Some(kind): UnboundLiteralVariable(root_rank, kind)
+                None: UnboundVariable(root_rank)
+
+            root: InferenceSlotUpdate = if left_roots:
+                { position = left_position, slot = { left_slot | state = root_state } }
+            else:
+                { position = right_position, slot = { right_slot | state = root_state } }
+
+            Ok(UpdateInferenceSlots([linked, root]))
         else:
-            { position = right_position, slot = { right_slot | state = root_state } }
-
-        Ok(UpdateInferenceSlots([linked, root]))
-    else:
-        Ok(UpdateInferenceSlots([linked]))
+            Ok(UpdateInferenceSlots([linked]))
 
 
--- The state of an integer literal that nothing constrained, built once.
+-- The state of each kind of literal that nothing constrained, built once.
 private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
     AcceptedType(IntegerLiteralKind.literal_default())
+)
+
+
+private FLOAT_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
+    AcceptedType(FloatLiteralKind.literal_default())
 )
 
 
@@ -2024,6 +2068,7 @@ private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
 private pure func defaulted_literal(kind: LiteralKind) -> InferenceVariableState:
     match kind:
         IntegerLiteralKind: INTEGER_LITERAL_DEFAULT
+        FloatLiteralKind: FLOAT_LITERAL_DEFAULT
 
 
 -- Every unbound literal variable that `terms` reach takes its kind's default:

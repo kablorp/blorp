@@ -8,6 +8,9 @@ import:
     ../../syntax/source: ModuleId, is_standard_library, module_number, source_module, stem_text
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
+        FloatFormat(Float64Format, Float32Format),
+        in_format,
+        written_float,
         Purity(Pure, Impure),
         Diagnostic,
         DiagnosticKind(ProgramProblem, CompilerFault),
@@ -52,6 +55,7 @@ import:
         integer_fits,
         integer_limits,
         integer_spelling,
+        float_spelling,
         render_builtin_type_error,
         runtime_declaration_help
     ../namespace/namespace:
@@ -1586,18 +1590,21 @@ private pure func render_call_error(
                 context
             )
         errors.GenericArgumentConflict(conflict):
+            -- The local that took its kind's default from a lone literal can
+            -- take the other format.
+            declared: Option[(errors.LiteralBinding, check.TypeRef)] = match (
+                conflict.current_literal,
+                conflict.previous_literal
+            ):
+                (Some(binding), _): Some((binding, conflict.mismatch.expected))
+                (None, Some(binding)): Some((binding, conflict.current.value_type))
+                (None, None): None
+
             match (conflict.mismatch.expected, conflict.current.value_type):
                 (check.IntegerType(expected), check.IntegerType(actual)):
-                    -- The local that took Int from a lone literal can take the other format.
-                    annotation: Option[(errors.LiteralBinding, IntegerFormat)] = match (
-                        conflict.current_literal,
-                        conflict.previous_literal
-                    ):
-                        (Some(binding), _): Some((binding, expected))
-                        (None, Some(binding)): Some((binding, actual))
-                        (None, None): None
-
-                    integer_mixing(expected, actual, annotation, context, span)
+                    integer_mixing(expected, actual).mixing_diagnostic(declared, context, span)
+                (check.FloatType(expected), check.FloatType(actual)):
+                    float_mixing(expected, actual).mixing_diagnostic(declared, context, span)
                 _:
                     type_diagnostic(
                         span,
@@ -2201,6 +2208,20 @@ private pure func render_value_error(
                 UInt8Format | Int32Format: "${held}; use an Int for values outside it"
 
             rendered(span, "${value} does not fit in ${spelling}", help)
+        errors.FloatLiteralOutOfRange(literal, format):
+            spelling = format.float_spelling()
+
+            -- Float holds every literal the parser accepts, so only a narrower
+            -- format has a wider one to suggest.
+            wider = match format:
+                Float64Format: ""
+                Float32Format: ", or use a Float, which reaches about ${float_reach(Float64Format)}"
+
+            rendered(
+                span,
+                "${literal} does not fit in ${spelling} (it would round to infinity)",
+                "${spelling} reaches about ${float_reach(format)}; use a smaller magnitude${wider}"
+            )
         errors.EmptyDictNeedsType:
             rendered(span, "an empty Dict needs its type", "write `name: Dict[k, v] = {}`")
         errors.DictLiteralRequiresDict:
@@ -3155,40 +3176,108 @@ private pure func integer_conversion(source: IntegerFormat, target: IntegerForma
                 UInt8Format | Int32Format: "to_int32()"
 
 
--- Integer formats never mix implicitly: the help names each conversion, and the
--- annotation that gives a literal-declared local the other format, when the
--- literal fits it.
-private pure func integer_mixing(
-    expected: IntegerFormat,
-    actual: IntegerFormat,
-    annotation: Option[(errors.LiteralBinding, IntegerFormat)],
+-- Integer formats never mix implicitly: the help names each conversion.
+private pure func integer_mixing(expected: IntegerFormat, actual: IntegerFormat) -> String:
+    left = expected.integer_spelling()
+    right = actual.integer_spelling()
+    "${left} and ${right} do not mix: convert the ${right} with ${integer_conversion(actual, expected)}, or the ${left} with ${integer_conversion(expected, actual)}"
+
+
+-- The library function that converts a Float of either format to `target`.
+private pure func float_conversion(target: FloatFormat) -> String:
+    match target:
+        Float64Format: "to_float()"
+        Float32Format: "to_float32()"
+
+
+-- Nor do Float formats.
+private pure func float_mixing(expected: FloatFormat, actual: FloatFormat) -> String:
+    left = expected.float_spelling()
+    right = actual.float_spelling()
+    "${left} and ${right} do not mix: convert the ${right} with ${float_conversion(expected)}, or the ${left} with ${float_conversion(actual)}"
+
+
+-- About the largest finite value of a format, for a range help.
+private pure func float_reach(format: FloatFormat) -> String:
+    match format:
+        Float64Format: "1.8e308"
+        Float32Format: "3.4028235e38"
+
+
+-- The type and literal of a declaration that gives a literal-declared local
+-- `format`, when its literal holds there: an integer's value when it fits, or
+-- a Float literal's shortest text. That text reads back to the literal's
+-- Float, but its own Float32 can differ from the literal's, or be an infinity,
+-- so it is offered only when it is the same finite value in `format`.
+private pure func declared_in(
+    literal: errors.DeclaredLiteral,
+    format: check.TypeRef
+) -> Option[String]:
+    match (literal, format):
+        (errors.DeclaredInteger(value), check.IntegerType(target)):
+            if integer_fits(target, value):
+                Some("${target.integer_spelling()} = ${value}")
+            else:
+                None
+        (errors.DeclaredFloat(nearest), check.FloatType(target)):
+            magnitude = nearest.float64.abs()
+            shortest = magnitude.to_string()
+
+            -- A whole number's shortest text can be all digits, an integer literal.
+            digits = if (
+                shortest
+                    .parse_int()
+                    .is_some()
+            ):
+                "${shortest}.0"
+            else:
+                shortest
+
+            retyped = digits.written_float(magnitude, 1.0.copysign(nearest.float64) < 0.0)
+            held = retyped.nearest.in_format(target)
+
+            if (
+                held
+                    .is_finite()
+                    .and(held == nearest.in_format(target))
+            ):
+                Some("${target.float_spelling()} = ${retyped.spelling}")
+            else:
+                None
+        _:
+            None
+
+
+-- A format mixing: the help names the conversions, then the declaration that
+-- would give the literal-declared local the other format, when there is one.
+private pure func mixing_diagnostic(
+    conversions: String,
+    declared: Option[(errors.LiteralBinding, check.TypeRef)],
     context: RenderContext,
     span: Span
 ) -> Diagnostic:
     message = "argument type does not match the parameter type"
-    left = expected.integer_spelling()
-    right = actual.integer_spelling()
-    conversions = "${left} and ${right} do not mix: convert the ${right} with ${integer_conversion(actual, expected)}, or the ${left} with ${integer_conversion(expected, actual)}"
 
-    match annotation:
+    declaration: Option[(errors.LiteralBinding, String)] = match declared:
         Some((binding, format)):
-            if integer_fits(format, binding.literal):
-                match binding.name.parsed_spelling(context.parsed.names, span):
-                    Err(fault):
-                        fault
-                    Ok(name):
-                        keyword = if binding.mutable:
-                            "var "
-                        else:
-                            ""
+            binding.literal
+                .declared_in(format)
+                .map(pure func(text): (binding, text))
+        None:
+            None
 
-                        rendered(
-                            span,
-                            message,
-                            "${conversions}; or declare ${keyword}${name}: ${format.integer_spelling()} = ${binding.literal}"
-                        )
-            else:
-                rendered(span, message, conversions)
+    match declaration:
+        Some((binding, text)):
+            match binding.name.parsed_spelling(context.parsed.names, span):
+                Err(fault):
+                    fault
+                Ok(name):
+                    keyword = if binding.mutable:
+                        "var "
+                    else:
+                        ""
+
+                    rendered(span, message, "${conversions}; or declare ${keyword}${name}: ${text}")
         None:
             rendered(span, message, conversions)
 

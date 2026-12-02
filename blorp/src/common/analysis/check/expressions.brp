@@ -8,6 +8,8 @@ import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
         FloatFormat(Float64Format),
+        WrittenFloat,
+        in_format,
         binder_span,
         ParsedLambda,
         ParsedBlock,
@@ -110,12 +112,13 @@ import:
             PlannedDict,
             PlannedStoredCall,
             PlannedLeaf,
-            PlannedIntegerLiteral,
+            PlannedLiteral,
             PlannedRecord,
             PlannedUpdate,
             PlannedVariant,
             PlannedList
         ),
+        DeferredLiteral(DeferredInteger, DeferredFloat),
         plan_list_literal,
         plan_qualified_variant,
         plan_union_variant,
@@ -173,7 +176,8 @@ import:
             ExpressionTypeMismatch,
             EmptyDictNeedsType,
             DictLiteralRequiresDict,
-            IntegerLiteralOutOfRange
+            IntegerLiteralOutOfRange,
+            FloatLiteralOutOfRange
         ),
         MethodError(NoApplicableMethod, MethodReceiverNeedsType),
         CheckerInvariant(
@@ -267,7 +271,7 @@ import:
         PendingVariantContract,
         InferenceVariableState(UnboundVariable, UnboundLiteralVariable),
         SlotOrigin(TypeParameterSlot, LiteralSlot),
-        LiteralKind(IntegerLiteralKind),
+        LiteralKind(IntegerLiteralKind, FloatLiteralKind),
         default_call_literals,
         default_every_literal,
         default_literals,
@@ -977,7 +981,7 @@ private pure func plan_base(
         IntegerExpression(value):
             value.plan_integer_literal(expectation, slots, body.base_span)
         FloatExpression(value):
-            Ok(PlannedLeaf(AcceptedFloat(value), FloatType(Float64Format), NoUses))
+            value.plan_float_literal(expectation, slots, body.base_span)
         TupleExpression(elements):
             match expectation.tuple_hints(slots, body.base_span):
                 Ok(hints): Ok(PlannedTuple(elements, hints))
@@ -1003,11 +1007,35 @@ private pure func plan_integer_literal(
                 Ok(AcceptedType(IntegerType(format))):
                     Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(format), NoUses))
                 Ok(CallVariable(_)):
-                    Ok(PlannedIntegerLiteral(value))
+                    Ok(PlannedLiteral(DeferredInteger(value)))
                 Ok(_):
                     Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
         None:
             Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
+
+
+-- A Float literal takes the Float format it is expected to have, waits for an
+-- unsolved variable to decide one, and is otherwise Float, as an integer
+-- literal does.
+private pure func plan_float_literal(
+    value: WrittenFloat,
+    expectation: Option[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[PlannedBase, CheckError]:
+    match expectation:
+        Some(hint):
+            match hint.inference_head(slots, span):
+                Err(error):
+                    Err(error)
+                Ok(AcceptedType(FloatType(format))):
+                    Ok(PlannedLeaf(AcceptedFloat(value), FloatType(format), NoUses))
+                Ok(CallVariable(_)):
+                    Ok(PlannedLiteral(DeferredFloat(value)))
+                Ok(_):
+                    Ok(PlannedLeaf(AcceptedFloat(value), FloatType(Float64Format), NoUses))
+        None:
+            Ok(PlannedLeaf(AcceptedFloat(value), FloatType(Float64Format), NoUses))
 
 
 -- A read of an outer `var`, which a closure cannot capture; a task names it.
@@ -2286,11 +2314,24 @@ private pure func elaborate_value(
 
                                                         operand_count = operand_count + 1
                                             -- Closed like any literal: only its format waits.
-                                            PlannedIntegerLiteral(integer):
+                                            -- Its base and its variable's kind both come
+                                            -- from the one deferred literal, in two matches
+                                            -- rather than one heap-allocated tuple.
+                                            PlannedLiteral(literal):
+                                                base: PendingBase = match literal:
+                                                    DeferredInteger(integer):
+                                                        AcceptedInteger(integer)
+                                                    DeferredFloat(written_float):
+                                                        AcceptedFloat(written_float)
+
+                                                kind: LiteralKind = match literal:
+                                                    DeferredInteger(_): IntegerLiteralKind
+                                                    DeferredFloat(_): FloatLiteralKind
+
                                                 value: PendingValue = {
                                                     span = written.span,
                                                     readiness = ClosedInference,
-                                                    base = AcceptedInteger(integer),
+                                                    base = base,
                                                     base_type = next_inference_variable(slots),
                                                     base_span = written.base_span,
                                                     operations = NoPendingOperations
@@ -2300,10 +2341,7 @@ private pure func elaborate_value(
                                                     origin = LiteralSlot,
                                                     call_span = written.base_span,
                                                     first_argument = None,
-                                                    state = UnboundLiteralVariable(
-                                                        0,
-                                                        IntegerLiteralKind
-                                                    )
+                                                    state = UnboundLiteralVariable(0, kind)
                                                 })
 
                                                 deferred_literals = True
@@ -4546,8 +4584,25 @@ private pure func freeze_pending_form(
             Ok(LiteralVoid)
         AcceptedInteger(integer):
             Ok(LiteralInteger(integer))
-        AcceptedFloat(number):
-            Ok(LiteralFloat(number))
+        -- A Float literal's format, and so its value, is fixed only now.
+        AcceptedFloat(literal):
+            match value.base_type.publish_inference_type(slots, CompleteInference, value.base_span):
+                Ok(FloatType(format)):
+                    selected = literal.nearest.in_format(format)
+
+                    if selected.is_finite():
+                        Ok(LiteralFloat(selected))
+                    else:
+                        Err(
+                            value_error(
+                                value.base_span,
+                                FloatLiteralOutOfRange(literal.spelling, format)
+                            )
+                        )
+                Ok(_):
+                    Err(checker_invariant(value.base_span, InvalidInferenceWorklist))
+                Err(error):
+                    Err(error)
         AcceptedString(text):
             Ok(LiteralString(text))
         AcceptedConstant(id):

@@ -1,0 +1,165 @@
+---
+Verification checks that a Float32 literal is exactly a binary32, with its own
+normalization rather than parse's rounding: zero of either sign, or a finite
+magnitude no greater than the largest binary32 that is a whole number of
+2^-149 steps with an odd part below 2^24. Each rejection replaces the one
+Float32 literal of an otherwise valid program.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: module_source, root_module_id
+    ../../../../src/common/syntax/syntax: FloatFormat(Float64Format, Float32Format)
+    ../../../support/float32_inputs: owned_float32
+    ../../../support/text_search: find_text
+
+
+private FLOAT32_LITERAL: String =
+    |pure func tenth() -> Float32:
+    |    0.1
+    |func main() -> Int:
+    |    match tenth() == tenth():
+    |        True: 0
+    |        False: 1
+    |
+
+
+private LEAST_FLOAT32: Float = 1.401298464324817e-45
+
+private LARGEST_FLOAT32: Float = 3.4028234663852886e38
+
+private MESSAGE: String = "Float literal must be finite and exact in its format"
+
+
+-- The program with its Float32 literal replaced by `replacement`.
+private pure func replaced(
+    program: own.OwnershipProgram,
+    replacement: own.OwnedValueOperation
+) -> own.OwnershipProgram:
+    functions = program.functions.map(pure func(function: own.OwnedFunction) -> own.OwnedFunction:
+        operations = function.operations.map(
+            pure func(operation: own.OwnershipOperation) -> own.OwnershipOperation:
+                match operation:
+                    own.DefineValue(definition):
+                        match definition.operation:
+                            own.FloatDefinition(Float32Format, _):
+                                own.DefineValue({ definition | operation = replacement })
+                            _:
+                                operation
+                    _:
+                        operation
+        )
+
+        { function | operations = operations }
+    )
+
+    { program | functions = functions }
+
+
+private pure func verified(value: Float) -> Bool:
+    match owned_float32(FLOAT32_LITERAL):
+        Ok(program): verify(program.replaced(own.FloatDefinition(Float32Format, value))).is_ok()
+        Err(_): False
+
+
+-- The one verification error, at the literal.
+private pure func rejected(value: Float) -> Bool:
+    match (owned_float32(FLOAT32_LITERAL), find_text(FLOAT32_LITERAL, "0.1", 0)):
+        (Ok(program), Some(start)):
+            match verify(program.replaced(own.FloatDefinition(Float32Format, value))):
+                Ok(_):
+                    False
+                Err(error):
+                    (error.message == "ownership verification failed: " + MESSAGE)
+                        .and(error.help == "report this compiler error with the input program")
+                        .and(
+                            (
+                                error.span
+                                == {
+                                    source = module_source(root_module_id()),
+                                    start = start,
+                                    end = start + 3
+                                }
+                            )
+                        )
+        _:
+            False
+
+
+pure func test_a_float32_literal_verifies() -> Bool:
+    owned_float32(FLOAT32_LITERAL)
+        .and_then(verify)
+        .is_ok()
+
+
+pure func test_the_least_and_largest_binary32_and_both_zeros_verify() -> Bool:
+    verified(LEAST_FLOAT32)
+        .and(verified(LARGEST_FLOAT32))
+        .and(verified(-LARGEST_FLOAT32))
+        .and(verified(0.0))
+        .and(verified(-0.0))
+        .and(verified(0.10000000149011612))
+        .and(verified(1.0000001192092896))
+
+
+-- Half the least binary32 is an odd part of one, but beneath the exponent bound.
+pure func test_two_to_the_minus_150_is_rejected() -> Bool:
+    rejected(7.006492321624085e-46)
+
+
+pure func test_one_binary64_step_above_the_largest_binary32_is_rejected() -> Bool:
+    rejected(3.402823466385289e38).and(rejected(3.402823669209385e38))
+
+
+-- Each is a binary64 with more significant bits than binary32 holds.
+pure func test_a_value_between_binary32s_is_rejected() -> Bool:
+    rejected(0.1).and(rejected(1.0000000596046448))
+
+
+pure func test_an_infinity_or_nan_is_rejected() -> Bool:
+    beyond = 1.0e300
+    infinity = beyond * beyond
+
+    rejected(infinity)
+        .and(rejected(-infinity))
+        .and(rejected(infinity - infinity))
+
+
+-- The operation's format, not the declared type, decides the literal's type.
+pure func test_a_float64_literal_in_a_float32_definition_is_rejected() -> Bool:
+    match (owned_float32(FLOAT32_LITERAL), find_text(FLOAT32_LITERAL, "0.1", 0)):
+        (Ok(program), Some(_)):
+            match verify(program.replaced(own.FloatDefinition(Float64Format, 0.5))):
+                Ok(_):
+                    False
+                Err(error):
+                    (
+                        error.message
+                        == "ownership verification failed: definition type does not match its operation"
+                    )
+        _:
+            False
+
+
+TESTS: TestSuite = {
+    description = "Blorp Float32 literal verification",
+    tests = [
+        ("a Float32 literal verifies", test_a_float32_literal_verifies),
+        (
+            "the least and largest binary32 and both zeros verify",
+            test_the_least_and_largest_binary32_and_both_zeros_verify
+        ),
+        ("2^-150 is rejected", test_two_to_the_minus_150_is_rejected),
+        (
+            "one binary64 step above the largest binary32 is rejected",
+            test_one_binary64_step_above_the_largest_binary32_is_rejected
+        ),
+        ("a value between binary32s is rejected", test_a_value_between_binary32s_is_rejected),
+        ("an infinity or NaN is rejected", test_an_infinity_or_nan_is_rejected),
+        (
+            "a Float64 literal in a Float32 definition is rejected",
+            test_a_float64_literal_in_a_float32_definition_is_rejected
+        )
+    ]
+}

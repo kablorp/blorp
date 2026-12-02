@@ -281,10 +281,12 @@ done.
       (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32:
       [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), approved
-      2026-11-30; L0, the float format, landed as `b686a1d5e`, and L1a,
-      Int32 with UInt8's native bit operations, as `3d2fb0d41`; L1b, Float32,
-      is next. Float's conversions to Int32 and UInt8 compose a rounding
-      (Keith, 2026-12-01);
+      2026-11-30; L0, the float format, landed as `b686a1d5e`, L1a, Int32
+      with UInt8's native bit operations, as `3d2fb0d41`, and L1b, Float32
+      and the deferred Float literal, on 2026-12-02. L1c, the four float-bit
+      labels (W6's pair and `BYTES_PLAN.md`'s B6), is next, then L2's
+      rotation and L3's library. Float's conversions to Int32 and UInt8
+      compose a rounding (Keith, 2026-12-01);
     - W6's `print_inline` and `print_error_inline`, in `console/output` and
       the prelude, one copy per call, landed;
     - G1, the math functions' move into `float.brp` and `int.brp`, with
