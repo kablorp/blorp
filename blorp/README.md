@@ -1908,6 +1908,9 @@ before suspecting a cost regression.
 The explicit [`json` module](standard_library/README.md#json) parses and
 renders pure JSON values, preserving exact numeric spelling and distinguishing
 absent object names from null. Parse errors report UTF-8 byte offsets.
+The explicit [`base64` and `hex` modules](standard_library/README.md#base64-and-hex)
+write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
+union for each refusal.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Float`, `String`, `Void` and

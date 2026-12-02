@@ -1,0 +1,282 @@
+-- Base64, RFC 4648. `to_base64` writes section 4's form: `A`-`Z`, `a`-`z`,
+-- `0`-`9`, `+` and `/`, with `=` filling the last group of four, as HTTP Basic
+-- authentication and data URLs use it. `to_base64_url` writes section 5's
+-- base64url: `-` and `_` in place of `+` and `/`, and no padding, as JSON Web
+-- Tokens use it. Each decoder accepts exactly the texts its encoder writes, so
+-- a decoded text is the one encoding of its bytes. Import it as
+-- `base64: to_base64, from_base64`; text becomes bytes first, as in
+-- `"user:secret".to_bytes().to_base64()`.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    bytes: Bytes, from_list, String methods
+    int: Int methods
+    list: List methods, repeat
+    string: String methods
+    uint8: UInt8 methods, Int methods
+
+
+-- Why `from_base64` or `from_base64_url` refused a text. An offset counts bytes
+-- from the start of the text. Errors in a character come first, in the order
+-- of their offsets, then a length error, then pad bits, so a text with a
+-- misplaced `=` and missing padding reports the `=`.
+fixed union Base64Error:
+    -- The byte at this offset is in neither alphabet's 64 digits, nor `=`.
+    InvalidCharacter(Int)
+    -- Padding that does not end the text by filling its last group, at the
+    -- offset of its first `=`: `=` in a group's first or second place, more `=`
+    -- than the group lacks, a digit after padding, or any `=` in base64url.
+    UnexpectedPadding(Int)
+    -- The last group of base64 has two or three digits, and too few `=` to
+    -- fill it to four.
+    MissingPadding
+    -- The last group has a single digit, whose six bits cannot hold a byte.
+    InvalidLength
+    -- The last digit, at this offset, sets bits past the end of the data. Its
+    -- form leaves them zero, so another text is the encoding of these bytes
+    -- (RFC 4648, section 3.5).
+    NonzeroPadBits(Int)
+
+
+implements Stringable for Base64Error:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidCharacter(offset):
+                "the byte at offset ${offset} is not a base64 digit: base64 uses A-Z, a-z, 0-9, + and /, and base64url uses - and _ in place of + and /"
+            UnexpectedPadding(offset):
+                "the padding at offset ${offset} does not end the text: = only fills the last group of four, and base64url has none"
+            MissingPadding:
+                "the text ends partway through a group: base64 fills its last group to four characters with ="
+            InvalidLength:
+                "the last group has one character, which cannot hold a byte: the text is cut short"
+            NonzeroPadBits(offset):
+                "the digit at offset ${offset} sets bits past the end of the data, which its encoding leaves zero"
+
+
+-- What a byte of encoded text is to one form: a digit with its six bits, `=`,
+-- or neither. `=` is Padding in both forms, and the form says whether it may
+-- appear, so a stray `=` in base64url is UnexpectedPadding.
+private fixed union Symbol:
+    Digit(UInt8)
+    Padding
+    Other
+
+
+-- One of RFC 4648's two forms. Both tables come from one spelling of its 64
+-- digits, so encoding and decoding cannot disagree about them.
+private record Form {
+    -- Each digit as a one-character String, indexed by its six bits.
+    digits: List[String],
+    -- What each byte is, indexed by the byte.
+    symbols: List[Symbol],
+    -- Whether `=` fills the last group to four characters.
+    padded: Bool
+}
+
+
+private PADDING: UInt8 = 61
+private BYTE_VALUES: Int = 256
+private BYTES_PER_GROUP: Int = 3
+private DIGITS_PER_GROUP: Int = 4
+private BITS_PER_DIGIT: Int = 6
+private BITS_PER_BYTE: Int = 8
+private DIGIT_MASK: Int = 63
+
+
+-- Section 4's form.
+private STANDARD: Form = form_from(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    True
+)
+
+
+-- Section 5's form, without padding.
+private URL_SAFE: Form = form_from(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+    False
+)
+
+
+-- Computed once, while compiling, from 64 ASCII digits. Each one-byte slice is
+-- present, so `get_or` keeps it; the suite's whole-alphabet test fails if a
+-- spelling is ever short or out of order.
+private pure func form_from(spelling: String, padded: Bool) -> Form:
+    var digits: List[String] = []
+    var symbols: List[Symbol] = repeat(Other, BYTE_VALUES).set(PADDING.to_int(), Padding)
+    var bits: UInt8 = 0
+    ascii = spelling.to_bytes()
+
+    for byte in ascii.to_list():
+        position = bits.to_int()
+
+        digits = digits.append(
+            spelling
+                .slice(position, position + 1)
+                .get_or("")
+        )
+
+        symbols = symbols.set(byte.to_int(), Digit(bits))
+        bits = bits + 1
+
+    { digits = digits, symbols = symbols, padded = padded }
+
+
+-- The digit for the six bits of `group` that start `shift` bits up.
+private pure func digit(form: Form, group: Int, shift: Int) -> String:
+    -- Six bits index the 64 digits, so `get_or` keeps them.
+    form.digits.get_or(
+        group
+            .shift_right(shift)
+            .bit_and(DIGIT_MASK),
+        ""
+    )
+
+
+-- Three bytes from `start` as 24 bits, the first highest. Bytes past the end
+-- read as zero, which is the encoding's own fill.
+private pure func group_at(values: List[UInt8], start: Int) -> Int:
+    values
+        .get_or(start, 0)
+        .to_int()
+        .shift_left(2 * BITS_PER_BYTE)
+        .bit_or(
+            values
+                .get_or(start + 1, 0)
+                .to_int()
+                .shift_left(BITS_PER_BYTE)
+        )
+        .bit_or(
+            values
+                .get_or(start + 2, 0)
+                .to_int()
+        )
+
+
+private pure func encode(data: Bytes, form: Form) -> String:
+    values = data.to_list()
+    var text = ""
+    var start = 0
+
+    while start < values.length():
+        group = values.group_at(start)
+        remaining = values.length() - start
+
+        -- A group of n bytes is n + 1 digits, so a short last group drops the
+        -- digits past its data, then pads to four if its form does.
+        text = text + form.digit(group, 3 * BITS_PER_DIGIT) + form.digit(group, 2 * BITS_PER_DIGIT)
+
+        if remaining >= 2:
+            text = text + form.digit(group, BITS_PER_DIGIT)
+        else if form.padded:
+            text = text + "="
+
+        if remaining >= BYTES_PER_GROUP:
+            text = text + form.digit(group, 0)
+        else if form.padded:
+            text = text + "="
+
+        start = start + BYTES_PER_GROUP
+
+    text
+
+
+-- What the byte at `offset` is to `form`; past the end it is Other.
+private pure func symbol_at(text: String, offset: Int, form: Form) -> Symbol:
+    match text.byte_at(offset):
+        Some(byte): form.symbols.get_or(byte.to_int(), Other)
+        None: Other
+
+
+-- One pass emits each byte as soon as its last bit arrives. The digit in place
+-- p of its group, from 1 to 3, ends a byte: the bits of the digit before it not
+-- yet in a byte, shifted up by 2p, then this digit's top 2p bits. UInt8 shifts
+-- drop the bits that belong to the previous byte.
+private pure func decode(text: String, form: Form) -> Result[Bytes, Base64Error]:
+    var values: List[UInt8] = []
+    var previous: UInt8 = 0
+    var digits = 0
+    var padding = 0
+    var failure: Option[Base64Error] = None
+
+    for offset in 0..text.length():
+        match text.symbol_at(offset, form):
+            Digit(bits):
+                if padding > 0:
+                    failure = Some(UnexpectedPadding(offset - padding))
+                    break
+
+                carried = 2 * (digits % DIGITS_PER_GROUP)
+
+                if carried > 0:
+                    values = values.append(
+                        previous
+                            .shift_left(carried)
+                            .bit_or(bits.shift_right(BITS_PER_DIGIT - carried))
+                    )
+
+                previous = bits
+                digits = digits + 1
+            Padding:
+                -- `=` takes a group's third or fourth place, after two digits.
+                if (
+                    form.padded
+                        .not()
+                        .or((digits + padding) % DIGITS_PER_GROUP < 2)
+                ):
+                    failure = Some(UnexpectedPadding(offset - padding))
+                    break
+
+                padding = padding + 1
+            Other:
+                failure = Some(InvalidCharacter(offset))
+                break
+
+    -- The digits of the last group, when it is not whole. Two or three digits
+    -- hold one or two bytes and 8 - 2n bits past them, which must be zero.
+    last_group = digits % DIGITS_PER_GROUP
+    one: UInt8 = 1
+    pad_mask = one.shift_left(BITS_PER_BYTE - 2 * last_group) - one
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if last_group == 1:
+                Err(InvalidLength)
+            else if form.padded.and((digits + padding) % DIGITS_PER_GROUP != 0):
+                Err(MissingPadding)
+            else if (last_group > 1).and(previous.bit_and(pad_mask) != 0):
+                Err(NonzeroPadBits(digits - 1))
+            else:
+                Ok(values.from_list())
+
+
+-- RFC 4648 section 4: `+` and `/`, padded with `=` to a multiple of four
+-- characters. The empty data is "".
+pure func to_base64(data: Bytes) -> String:
+    data.encode(STANDARD)
+
+
+-- The bytes `to_base64` encoded, and nothing else: no line breaks or spaces,
+-- and the padding it writes. The empty text is the empty data.
+pure func from_base64(text: String) -> Result[Bytes, Base64Error]:
+    text.decode(STANDARD)
+
+
+-- RFC 4648 section 5: `-` and `_`, without padding, so the text is safe in a
+-- URL or a file name. The empty data is "".
+pure func to_base64_url(data: Bytes) -> String:
+    data.encode(URL_SAFE)
+
+
+-- The bytes `to_base64_url` encoded, and nothing else: `=` is rejected. The
+-- empty text is the empty data.
+pure func from_base64_url(text: String) -> Result[Bytes, Base64Error]:
+    text.decode(URL_SAFE)

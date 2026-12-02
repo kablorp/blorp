@@ -1,0 +1,135 @@
+-- Hexadecimal, RFC 4648's base 16: each byte as two digits, the high half
+-- first. `to_hex` writes lowercase and `from_hex` reads either case. Import it
+-- as `hex: to_hex, from_hex`; text becomes bytes first, as in
+-- `"hi".to_bytes().to_hex()`, which is "6869".
+import:
+    _base: Int, UInt8, String, List, Bool, Option(Some, None), Result(Ok, Err), Stringable
+    bytes: Bytes, from_list
+    list: List methods
+    string: String methods
+    uint8: UInt8 methods
+
+
+-- Why `from_hex` refused a text. An offset counts bytes from the start of the
+-- text. A digit error comes before a length error, so the error names the first
+-- byte at which the text stopped being hex.
+fixed union HexError:
+    -- The byte at this offset is not a hex digit.
+    InvalidDigit(Int)
+    -- Every byte is a digit, but there is an odd number of them.
+    OddLength
+
+
+implements Stringable for HexError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidDigit(offset):
+                "the byte at offset ${offset} is not a hex digit: use 0-9, a-f or A-F"
+            OddLength:
+                "the text has an odd number of hex digits: each byte is two"
+
+
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_F: UInt8 = 70
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+-- A letter digit's value is its distance from `a` or `A`, plus ten.
+private FIRST_LETTER_VALUE: UInt8 = 10
+private DIGITS_PER_BYTE: Int = 2
+private BITS_PER_DIGIT: Int = 4
+private DIGIT_VALUES: Int = 16
+private BYTE_VALUES: Int = 256
+
+
+-- "00" to "ff", indexed by the byte they spell, so encoding appends one String
+-- a byte. Computed once, while compiling; the suite's every-byte test fails if
+-- a spelling is ever wrong.
+private BYTE_SPELLINGS: List[String] = byte_spellings()
+
+
+private pure func byte_spellings() -> List[String]:
+    digits = "0123456789abcdef"
+    var spellings: List[String] = []
+
+    for value in 0..BYTE_VALUES:
+        high = value / DIGIT_VALUES
+        low = value % DIGIT_VALUES
+
+        -- Both slices are one ASCII digit inside `digits`, so `get_or` keeps them.
+        spellings = spellings.append(
+            (
+                digits
+                    .slice(high, high + 1)
+                    .get_or("")
+                + digits
+                    .slice(low, low + 1)
+                    .get_or("")
+            )
+        )
+
+    spellings
+
+
+-- Two lowercase digits a byte, high half first; the empty data is "".
+pure func to_hex(data: Bytes) -> String:
+    var text = ""
+
+    for byte in data.to_list():
+        -- Every byte indexes the 256 spellings, so `get_or` keeps them.
+        text = text + BYTE_SPELLINGS.get_or(byte.to_int(), "")
+
+    text
+
+
+private pure func within(value: UInt8, first: UInt8, last: UInt8) -> Bool:
+    (value >= first).and(value <= last)
+
+
+-- A digit's value, 0 to 15, or None for any other byte or past the end.
+private pure func digit_value(byte: Option[UInt8]) -> Option[UInt8]:
+    match byte:
+        None:
+            None
+        Some(present):
+            if present.within(DIGIT_ZERO, DIGIT_NINE):
+                Some(present - DIGIT_ZERO)
+            else if present.within(LOWER_A, LOWER_F):
+                Some(present - LOWER_A + FIRST_LETTER_VALUE)
+            else if present.within(UPPER_A, UPPER_F):
+                Some(present - UPPER_A + FIRST_LETTER_VALUE)
+            else:
+                None
+
+
+-- The bytes two digits each spell, high half first, in either case. The
+-- empty text is the empty data.
+pure func from_hex(text: String) -> Result[Bytes, HexError]:
+    var values: List[UInt8] = []
+    var high: UInt8 = 0
+    var invalid: Option[Int] = None
+
+    for offset in 0..text.length():
+        match digit_value(text.byte_at(offset)):
+            None:
+                invalid = Some(offset)
+                break
+            Some(value):
+                if offset % DIGITS_PER_BYTE == 0:
+                    high = value
+                else:
+                    values = values.append(
+                        high
+                            .shift_left(BITS_PER_DIGIT)
+                            .bit_or(value)
+                    )
+
+    match invalid:
+        Some(offset):
+            Err(InvalidDigit(offset))
+        None:
+            if text.length() % DIGITS_PER_BYTE == 0:
+                Ok(values.from_list())
+            else:
+                Err(OddLength)

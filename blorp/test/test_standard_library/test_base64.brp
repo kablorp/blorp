@@ -1,0 +1,310 @@
+---
+base64 and base64url: RFC 4648's section 10 vectors, every digit of both
+alphabets, every byte value both ways, and each decoding error with its offset,
+its precedence and its wording.
+---
+import:
+    base64:
+        Base64Error(
+            InvalidCharacter,
+            UnexpectedPadding,
+            MissingPadding,
+            InvalidLength,
+            NonzeroPadBits
+        ),
+        to_base64,
+        from_base64,
+        to_base64_url,
+        from_base64_url
+    bytes: Bytes, from_list, String methods
+    test: TestSuite
+
+
+-- The 48 bytes whose encoding spells the whole alphabet once, in order.
+private pure func alphabet_bytes() -> Bytes:
+    from_list([
+        0,
+        16,
+        131,
+        16,
+        81,
+        135,
+        32,
+        146,
+        139,
+        48,
+        211,
+        143,
+        65,
+        20,
+        147,
+        81,
+        85,
+        151,
+        97,
+        150,
+        155,
+        113,
+        215,
+        159,
+        130,
+        24,
+        163,
+        146,
+        89,
+        167,
+        162,
+        154,
+        171,
+        178,
+        219,
+        175,
+        195,
+        28,
+        179,
+        211,
+        93,
+        183,
+        227,
+        158,
+        187,
+        243,
+        223,
+        191
+    ])
+
+
+private pure func every_byte() -> Bytes:
+    var values: List[UInt8] = []
+
+    for value in 0..256:
+        values = values.append(
+            value
+                .to_uint8()
+                .get_or(0)
+        )
+
+    from_list(values)
+
+
+-- RFC 4648, section 10, with base64url's text the same less its padding.
+private pure func test_rfc_4648_vectors_both_ways_in_both_forms() -> Bool:
+    cases: List[(String, String, String)] = [
+        ("", "", ""),
+        ("f", "Zg==", "Zg"),
+        ("fo", "Zm8=", "Zm8"),
+        ("foo", "Zm9v", "Zm9v"),
+        ("foob", "Zm9vYg==", "Zm9vYg"),
+        ("fooba", "Zm9vYmE=", "Zm9vYmE"),
+        ("foobar", "Zm9vYmFy", "Zm9vYmFy")
+    ]
+
+    var correct: Bool = True
+
+    for (plain, padded, unpadded) in cases:
+        data = plain.to_bytes()
+
+        correct = correct
+            .and(data.to_base64() == padded)
+            .and(padded.from_base64() == Ok(data))
+            .and(data.to_base64_url() == unpadded)
+            .and(unpadded.from_base64_url() == Ok(data))
+
+    correct
+
+
+private pure func test_every_digit_of_both_alphabets_in_order() -> Bool:
+    standard = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    url_safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    (alphabet_bytes().to_base64() == standard)
+        .and(standard.from_base64() == Ok(alphabet_bytes()))
+        .and(alphabet_bytes().to_base64_url() == url_safe)
+        .and(url_safe.from_base64_url() == Ok(alphabet_bytes()))
+
+
+private pure func test_every_byte_value_round_trips_in_both_forms() -> Bool:
+    data = every_byte()
+    padded = data.to_base64()
+    unpadded = data.to_base64_url()
+
+    -- 256 bytes are 85 whole groups and one byte: 344 digits padded, 342 not.
+    (padded.length() == 344)
+        .and(unpadded.length() == 342)
+        .and(padded.starts_with("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKiss"))
+        .and(padded.from_base64() == Ok(data))
+        .and(unpadded.from_base64_url() == Ok(data))
+
+
+-- Each form's own two digits are characters outside the other's alphabet.
+private pure func test_each_form_rejects_the_other_forms_digits() -> Bool:
+    ("+/+/".from_base64_url() == Err(InvalidCharacter(0)))
+        .and("-_-_".from_base64() == Err(InvalidCharacter(0)))
+        .and("ab+_".from_base64() == Err(InvalidCharacter(3)))
+
+
+private pure func test_bytes_outside_the_alphabet_are_invalid_characters() -> Bool:
+    cases: List[(String, Int)] = [
+        ("Zm 9v", 2),
+        ("Zm9v\n", 4),
+        ("\nZm9v", 0),
+        ("Zm9v\r\nYg==", 4),
+        ("Zm9.", 3),
+        ("é", 0)
+    ]
+
+    var correct: Bool = True
+
+    for (text, offset) in cases:
+        correct = correct
+            .and(text.from_base64() == Err(InvalidCharacter(offset)))
+            .and(text.from_base64_url() == Err(InvalidCharacter(offset)))
+
+    -- In base64url the `=` before the NUL is already wrong.
+    correct
+        .and("Zm9vYg=\u{0}".from_base64() == Err(InvalidCharacter(7)))
+        .and("Zm9vYg=\u{0}".from_base64_url() == Err(UnexpectedPadding(6)))
+
+
+-- The offset is the misplaced padding's first `=`.
+private pure func test_misplaced_padding_names_its_first_equals_sign() -> Bool:
+    cases: List[(String, Int)] = [
+        ("=", 0),
+        ("====", 0),
+        ("Z===", 1),
+        ("Zg===", 2),
+        ("Zg=x", 2),
+        ("Zg==Zg==", 2),
+        ("Zm9v=", 4),
+        ("Zm9v====", 4)
+    ]
+
+    var correct: Bool = True
+
+    for (text, offset) in cases:
+        correct = correct.and(text.from_base64() == Err(UnexpectedPadding(offset)))
+
+    correct
+
+
+private pure func test_base64url_rejects_any_padding() -> Bool:
+    ("Zg==".from_base64_url() == Err(UnexpectedPadding(2)))
+        .and("Zm8=".from_base64_url() == Err(UnexpectedPadding(3)))
+        .and("=".from_base64_url() == Err(UnexpectedPadding(0)))
+
+
+private pure func test_base64_needs_its_padding() -> Bool:
+    ("Zg".from_base64() == Err(MissingPadding))
+        .and("Zg=".from_base64() == Err(MissingPadding))
+        .and("Zm8".from_base64() == Err(MissingPadding))
+        .and("Zm9vYg".from_base64() == Err(MissingPadding))
+
+
+private pure func test_a_lone_last_digit_is_an_invalid_length_in_both_forms() -> Bool:
+    ("Z".from_base64() == Err(InvalidLength))
+        .and("Zm9vY".from_base64() == Err(InvalidLength))
+        .and("Z".from_base64_url() == Err(InvalidLength))
+        .and("Zm9vY".from_base64_url() == Err(InvalidLength))
+
+
+-- `h` is 33 and `9` is 61: each sets the lowest bit below the data's last
+-- byte. `I` is 8 and `C` is 2, the highest of the four or two such bits, and
+-- `w` is 48 and `8` is 60, the largest digits that leave them clear.
+private pure func test_nonzero_pad_bits_name_the_last_digit() -> Bool:
+    ("Zh==".from_base64() == Err(NonzeroPadBits(1)))
+        .and("Zm9=".from_base64() == Err(NonzeroPadBits(2)))
+        .and("ZI==".from_base64() == Err(NonzeroPadBits(1)))
+        .and("ZmC=".from_base64() == Err(NonzeroPadBits(2)))
+        .and("ZI".from_base64_url() == Err(NonzeroPadBits(1)))
+        .and("ZmC".from_base64_url() == Err(NonzeroPadBits(2)))
+        .and("Zw==".from_base64() == Ok(from_list([103])))
+        .and("Zm8=".from_base64() == Ok(from_list([102, 111])))
+        .and("Zm9vZh==".from_base64() == Err(NonzeroPadBits(5)))
+        .and("Zh".from_base64_url() == Err(NonzeroPadBits(1)))
+        .and("Zm9".from_base64_url() == Err(NonzeroPadBits(2)))
+
+
+-- A character error comes before a length error, and a length error before
+-- pad bits.
+private pure func test_errors_come_in_order_character_then_length_then_pad_bits() -> Bool:
+    ("Z!".from_base64() == Err(InvalidCharacter(1)))
+        .and("Zh=!".from_base64() == Err(InvalidCharacter(3)))
+        .and("Zh==Z".from_base64() == Err(UnexpectedPadding(2)))
+        .and("Zh".from_base64() == Err(MissingPadding))
+        .and("Zh=".from_base64() == Err(MissingPadding))
+        .and("Zm9vZ".from_base64_url() == Err(InvalidLength))
+
+
+private pure func test_empty_text_is_empty_data() -> Bool:
+    empty = from_list([])
+
+    ("".from_base64() == Ok(empty))
+        .and("".from_base64_url() == Ok(empty))
+        .and(empty.to_base64() == "")
+        .and(empty.to_base64_url() == "")
+
+
+private pure func test_errors_explain_themselves() -> Bool:
+    (Base64Error.InvalidCharacter(4).to_string() == "the byte at offset 4 is not a base64 digit: base64 uses A-Z, a-z, 0-9, + and /, and base64url uses - and _ in place of + and /")
+        .and(
+            (
+                Base64Error.UnexpectedPadding(2).to_string()
+                == "the padding at offset 2 does not end the text: = only fills the last group of four, and base64url has none"
+            )
+        )
+        .and(
+            (
+                Base64Error.MissingPadding.to_string()
+                == "the text ends partway through a group: base64 fills its last group to four characters with ="
+            )
+        )
+        .and(
+            (
+                Base64Error.InvalidLength.to_string()
+                == "the last group has one character, which cannot hold a byte: the text is cut short"
+            )
+        )
+        .and(
+            (
+                Base64Error.NonzeroPadBits(1).to_string()
+                == "the digit at offset 1 sets bits past the end of the data, which its encoding leaves zero"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "base64",
+    tests = [
+        ("RFC 4648 vectors both ways in both forms", test_rfc_4648_vectors_both_ways_in_both_forms),
+        ("every digit of both alphabets in order", test_every_digit_of_both_alphabets_in_order),
+        (
+            "every byte value round-trips in both forms",
+            test_every_byte_value_round_trips_in_both_forms
+        ),
+        (
+            "each form rejects the other form's digits",
+            test_each_form_rejects_the_other_forms_digits
+        ),
+        (
+            "bytes outside the alphabet are invalid characters",
+            test_bytes_outside_the_alphabet_are_invalid_characters
+        ),
+        (
+            "misplaced padding names its first equals sign",
+            test_misplaced_padding_names_its_first_equals_sign
+        ),
+        ("base64url rejects any padding", test_base64url_rejects_any_padding),
+        ("base64 needs its padding", test_base64_needs_its_padding),
+        (
+            "a lone last digit is an invalid length in both forms",
+            test_a_lone_last_digit_is_an_invalid_length_in_both_forms
+        ),
+        ("nonzero pad bits name the last digit", test_nonzero_pad_bits_name_the_last_digit),
+        (
+            "errors come in order: character, then length, then pad bits",
+            test_errors_come_in_order_character_then_length_then_pad_bits
+        ),
+        ("the empty text is the empty data", test_empty_text_is_empty_data),
+        ("errors explain themselves", test_errors_explain_themselves)
+    ]
+}

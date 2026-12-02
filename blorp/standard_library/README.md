@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
 | `json` | RFC 8259 JSON | pure |
+| `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
 | `path` | logical paths | pure |
 | `concurrency` | empty until `First` is declared in it (`FIBERS_PLAN.md`) | no public API |
 | `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
@@ -621,6 +622,69 @@ Parsing rendered values reconstructs their scalar contents, container members
 and exact numeric lexemes. Source whitespace and escape spelling normalize.
 There is no library size or digit-count limit. Memory follows the input and
 result, and parsing and rendering cost time linear in them.
+
+### base64 and hex
+
+Import `base64` or `hex` to write `Bytes` as text and read it back:
+
+```blorp
+import:
+    base64: Base64Error, to_base64, from_base64
+    bytes: Bytes, String methods
+    hex: to_hex
+
+
+-- "Basic dXNlcjpzZWNyZXQ=" for user "user" and password "secret".
+pure func basic_authorization(user: String, password: String) -> String:
+    "Basic " + "${user}:${password}".to_bytes().to_base64()
+
+
+-- The bytes a base64 text spells, in hex: "Zm9v" gives "666f6f".
+pure func spelled(text: String) -> Result[String, Base64Error]:
+    text
+        .from_base64()
+        .map(pure func(data: Bytes) -> String: data.to_hex())
+```
+
+Text becomes bytes first, with `to_bytes`, and decoded bytes become text with
+`to_text`, which is `None` unless they are UTF-8.
+
+| Function | Result |
+| --- | --- |
+| `to_base64(data)` | RFC 4648 section 4: `A`-`Z`, `a`-`z`, `0`-`9`, `+` and `/`, with `=` filling the last group to four characters, as HTTP Basic authentication and data URLs use it |
+| `from_base64(text)` | `Result[Bytes, Base64Error]`: the bytes `to_base64` encoded |
+| `to_base64_url(data)` | section 5's base64url: `-` and `_` in place of `+` and `/`, and no padding, as JSON Web Tokens use it |
+| `from_base64_url(text)` | `Result[Bytes, Base64Error]`: the bytes `to_base64_url` encoded |
+| `to_hex(data)` | two lowercase digits a byte, the high half first |
+| `from_hex(text)` | `Result[Bytes, HexError]`: two digits a byte, in either case |
+
+The empty data and the empty text encode each other. Each base64 decoder
+accepts exactly the texts its encoder writes, so a text that decodes is the
+one encoding of its bytes: line breaks, spaces, missing or extra padding,
+`=` in base64url, and a last digit whose unused bits are not zero (RFC 4648,
+section 3.5) are all errors. Some APIs pad base64url, as Python's
+`urlsafe_b64encode` does; `from_base64_url` rejects that `=` with
+`UnexpectedPadding`, so strip it first. `from_hex` is the one lenient reader,
+taking either case, since standards print digests in uppercase.
+
+An error's offset counts bytes from the start of the text. A character error
+comes first, at the earliest offset, then a length error, then pad bits.
+`error.to_string()` and `"${error}"` give its wording with the offset and a
+hint, such as `the byte at offset 1 is not a hex digit: use 0-9, a-f or
+A-F`.
+
+| `Base64Error` | When |
+| --- | --- |
+| `InvalidCharacter(offset)` | a byte that is not one of the form's 64 digits, nor `=` |
+| `UnexpectedPadding(offset)` | padding that does not end the text by filling its last group, at its first `=`: `=` in a group's first or second place, too many `=`, a digit after padding, or any `=` in base64url |
+| `MissingPadding` | base64 whose last group has two or three digits and too few `=` |
+| `InvalidLength` | a last group of one digit, whose six bits cannot hold a byte |
+| `NonzeroPadBits(offset)` | the last digit sets bits past the end of the data |
+
+| `HexError` | When |
+| --- | --- |
+| `InvalidDigit(offset)` | a byte that is not `0`-`9`, `a`-`f` or `A`-`F` |
+| `OddLength` | every byte is a digit, but there is an odd number of them |
 
 ### The file modules
 

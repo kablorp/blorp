@@ -329,9 +329,11 @@ done.
       files' builtins into test library roots;
     - the pure ports and foundations of the plan's step 2, each a small
       landing with its own brief: the web foundations, in
-      `WEB_FOUNDATIONS_PLAN.md` once it lands; the Bytes and `binary`
-      design, proposed in `BYTES_PLAN.md` (below); Spike W, done
-      (`GAMES_PLAN.md` W1); and the FFI plan;
+      [`WEB_FOUNDATIONS_PLAN.md`](WEB_FOUNDATIONS_PLAN.md), five landings
+      (base64 and hex landed on 2026-12-02; SHA-1, SHA-256 and
+      HMAC-SHA256 next, then URLs, media types and HTTP messages); the
+      Bytes and `binary` design, proposed in `BYTES_PLAN.md` (below);
+      Spike W, done (`GAMES_PLAN.md` W1); and the FFI plan;
     - TUIs, by [`TUI_PLAN.md`](TUI_PLAN.md), below.
 
 - **Terminal UIs:** [`TUI_PLAN.md`](TUI_PLAN.md).
