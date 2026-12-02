@@ -390,8 +390,26 @@ done.
       `STRING_PLAN.md` L3's String functions. It also moves about 120 test
       files' builtins into test library roots;
     - the pure ports and foundations of the plan's step 2, each a small
-      landing with its own brief;
-    - the TUI plan, before TUIs' first landing.
+      landing with its own brief: the web foundations, in
+      `WEB_FOUNDATIONS_PLAN.md` once it lands; the Bytes and `binary`
+      design; Spike W; and the FFI plan;
+    - TUIs, by [`TUI_PLAN.md`](TUI_PLAN.md), below.
+
+- **Terminal UIs:** [`TUI_PLAN.md`](TUI_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-02 ("Accept all seven"):
+    - styles as data;
+    - width from generated Unicode tables;
+    - a String per glyph, measured first;
+    - a pure decoder threaded through one-read `read_events`;
+    - a 25 ms lone-ESC wait;
+    - `with_screen_modes`;
+    - `Resized` as a read outcome.
+  - **Next:**
+    - TU-A (styles) and TU-B (width), library-only;
+    - TU-C, the key decoder, by the games session with W6;
+    - TU-D (the screen) after the cell measurement;
+    - TU-E (modes and `Resized`) right after `TERMINAL_INPUT_PLAN.md`'s
+      landing B and before landing 5's 5c and 5f.
 
 - **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
   - **Status:** approved by Keith on 2026-12-01, every decision as
