@@ -5,7 +5,8 @@ recommended ("Accept all ten"), after the soundness and ergonomics reviews
 and a second soundness round. This is the design note for landing 5 of
 [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md) ("the plan"), the concurrency
 MVP. It records Keith's decision that the scheduler is runtime C and his ten
-decisions on the design, and splits the landing into eleven sub-landings. It is named
+decisions on the design, and splits the landing into twelve sub-landings (5k, LD4's `first:` rule, was
+added on 2026-12-02). It is named
 for the fiber, the unit every part of the landing starts and waits for.
 Probes are in the main checkout's ignored `build/concurrency/landing5/probes/`.
 
@@ -705,8 +706,12 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
 | 5i | The prelude row | +10, +180 (+20, +200) | none | after 5h |
 | 5j | Fibers park during pool work (S1) | +180, +350 (+200, +400) | pool programs | no |
+| 5k | A `first:` branch on a lent resource (LD4 (a)) | +120, +250 (+150, +300) | none | no |
 
 - **Order.** 5r lands between record-reuse landings. 5j needs 5b and 5d.
+  5k needs 5e, and lands after `TERMINAL_INPUT_PLAN.md`'s landing B, which
+  also changes `runtime/terminal.brp`; 5c and 5f touch that file too, so
+  landing B goes before them as well.
   The rest follow in order.
 - **Rotation.** Only 5i brings new labels (`concurrency.fiber_map` and
   `fiber_each`) into what the seed reads.
@@ -856,6 +861,39 @@ with the migration, README and grammar.
 counts as pending, and choice 5 ends. It interacts with 5d's serial check.
 - **Test:** a fiber's map overlaps another fiber's timer.
 - **Bite:** the carrier running the work itself.
+
+**5k. A `first:` branch on a lent resource,** from LD4 (a) of
+[`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md), which Keith accepted
+on 2026-12-02. A branch may be one call on a lent resource, as a channel
+branch is one operation. The concurrency plan's decision 6 ("no resources
+in concurrent tasks") stays for every other task. Today the `Key` branch
+below is refused with "terminal is a resource, so a concurrent task cannot
+use it":
+
+```blorp
+func next_key(terminal: Terminal) -> First[TerminalInput]:
+    first:
+        timeout(milliseconds(250))
+        terminal.read_input(seconds(60))    -- one call on a lent resource
+```
+
+- **Review first.** Before code, a short addendum here, reviewed for
+  soundness against what decision 6 protects. It must show that the lender
+  outlives the call, since `first:` ends and joins its losing branches
+  before it returns. It must show that two branches cannot use one
+  resource at once, or that console admission orders them. And it must show
+  that a losing call consumes and produces nothing: `read_input`'s losing
+  wait already consumes nothing ("Cancelling natives" in the concurrency
+  plan). A call whose loss would leave an effect, such as a write, stays
+  refused, with a message that says why.
+- **Tests:** a key beside a timeout, each winning; two branches on one
+  terminal; a refused write branch, and a refused branch of two calls, each
+  with exact message, help and span.
+- **Bites:** the losing read consuming a key; the rule admitting a second
+  call.
+- **Not in landing 5:** LD4 (a)'s other half, a library fan-out that opens
+  each accepted connection in its own fiber under a bound, waits for
+  networking.
 
 ## Spikes
 
