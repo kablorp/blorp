@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 15, 2026-12-02.
+Status: revision 16, 2026-12-02.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -30,6 +30,8 @@ Status: revision 15, 2026-12-02.
   LD9): the FFI is the only way out of Blorp that a program controls, and
   `builtin(...)` bodies are allowed only in the standard library (G35).
 - **Revision 15,** 2026-12-02: Spike W ran on macOS and X11 ("W1 results").
+- **Revision 16,** 2026-12-02: W2's own plan, `FFI_PLAN.md`, is proposed;
+  the sketches here follow its spelling and symbol rule.
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -808,15 +810,15 @@ forms, so the Blorp side never names a platform:
 
 ```c
 /* open(width, height, title: List[UInt8]) -> Int: a handle, or a negative error code */
-int64_t blorp_window_open(int64_t width, int64_t height, uint8_t *title, int64_t title_length);
+int64_t window_open(int64_t width, int64_t height, uint8_t *title, int64_t title_length);
 /* present(window, pixels: List[UInt8], width, height) -> Int: RGBA, top row first */
-int64_t blorp_window_present(int64_t window, uint8_t *pixels, int64_t length, int64_t width, int64_t height);
+int64_t window_present(int64_t window, uint8_t *pixels, int64_t length, int64_t width, int64_t height);
 /* poll(window) -> List[UInt8]: the events since the last poll, as CBOR (G23) */
-int64_t blorp_window_poll(int64_t window, uint8_t **data);
+int64_t window_poll(int64_t window, uint8_t **data);
 /* size(window) -> List[Int]: width and height in points, then in pixels */
-int64_t blorp_window_size(int64_t window, int64_t **data);
+int64_t window_size(int64_t window, int64_t **data);
 /* close(window) -> Int */
-int64_t blorp_window_close(int64_t window);
+int64_t window_close(int64_t window);
 ```
 
 **Where the platforms differ, and how the surface hides it:**
@@ -862,8 +864,9 @@ from these.
 
 ## W2: the FFI
 
-W2 gets its own plan, reviewed for soundness and ergonomics, before F1. This
-section sets that plan's direction and decisions. Its syntax takes parser and
+W2 gets its own plan, reviewed for soundness and ergonomics, before F1:
+[`FFI_PLAN.md`](FFI_PLAN.md), proposed on 2026-12-02. This section sets that
+plan's direction and decisions. Its syntax takes parser and
 ergonomics input before implementation (root `AGENTS.md`).
 
 ### The design
@@ -1069,28 +1072,31 @@ NaN goes quiet with no trap, as long as C leaves the FP environment alone
   help that shows the wrapper pattern. By convention they are named
   `native_…`, as `files/read.brp`'s natives are today.
 
-A sketch for the FFI plan's reviewers, not a settled spelling:
+The spelling `FFI_PLAN.md` proposes (FX1), with each symbol named for its
+module (FX4):
 
 ```blorp
 foreign:
     source macos "window_macos.c"
     source linux "window_x11.c"
-    link macos "-framework AppKit" "-framework CoreGraphics"
-    link linux "-lX11"
+    framework macos "AppKit"
+    framework macos "QuartzCore"
+    framework macos "IOSurface"
+    library linux "X11"
 
 private foreign func native_open(
     width: Int,
     height: Int,
     title: List[UInt8]
-) -> Int = "blorp_window_open"
+) -> Int = "window_open"
 private foreign func native_present(
     window: Int,
     pixels: List[UInt8],
     width: Int,
     height: Int
-) -> Int = "blorp_window_present"
-private foreign func native_poll(window: Int) -> List[UInt8] = "blorp_window_poll"
-private foreign func native_close(window: Int) -> Int = "blorp_window_close"
+) -> Int = "window_present"
+private foreign func native_poll(window: Int) -> List[UInt8] = "window_poll"
+private foreign func native_close(window: Int) -> Int = "window_close"
 ```
 
 **G8. Platforms.**
@@ -1443,7 +1449,7 @@ its signature match `native_poll(window: Int) -> List[UInt8]`:
  * [2, code] key down, [3, code] key up, [4, x, y] mouse moved. */
 enum { EVENT_CLOSED = 1, EVENT_KEY_DOWN = 2, EVENT_KEY_UP = 3, EVENT_MOUSE_MOVED = 4 };
 
-int64_t blorp_window_poll(int64_t window, uint8_t **data) {
+int64_t window_poll(int64_t window, uint8_t **data) {
     struct pending events = drained_events(window); /* the platform code */
     blorp_cbor_writer out = blorp_cbor_writer_new();
     blorp_cbor_array(&out, events.count);
@@ -1600,11 +1606,11 @@ pure func append_bool(data: Bytes, value: Bool) -> Bytes
 private foreign func native_histogram(
     data: List[Float],
     buckets: Int
-) -> List[Float] = "blorp_stats_histogram"
+) -> List[Float] = "stats_histogram"
 
 -- One String comes back as bytes, and String's own constructor checks the
 -- UTF-8.
-private foreign func native_clipboard(window: Int) -> List[UInt8] = "blorp_window_clipboard"
+private foreign func native_clipboard(window: Int) -> List[UInt8] = "window_clipboard"
 
 func clipboard_text(window: Window) -> Option[String]:
     match window:
@@ -1625,7 +1631,7 @@ private pure func encoded_rectangle(data: Bytes, area: Rectangle) -> Bytes:
  * which the module decodes. */
 enum { RECTANGLE_SIZE = 32 };
 
-int64_t blorp_window_fill(int64_t window, uint8_t *data, int64_t length) {
+int64_t window_fill(int64_t window, uint8_t *data, int64_t length) {
     if (length != RECTANGLE_SIZE) return -1;
     double x, y, width, height;
     memcpy(&x, data, 8);
@@ -1841,8 +1847,8 @@ private foreign func native_open(
     width: Int,
     height: Int,
     title: List[UInt8]
-) -> Int = "blorp_window_open"
-private foreign func native_close(window: Int) -> Int = "blorp_window_close"
+) -> Int = "window_open"
+private foreign func native_close(window: Int) -> Int = "window_close"
 
 
 -- A negative Int is an error code; decoding it is ordinary Blorp.

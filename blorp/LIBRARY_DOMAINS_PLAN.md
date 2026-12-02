@@ -16,6 +16,8 @@ Status: approved, 2026-12-02. Direction only: no landings yet.
 - **Revision 6,** 2026-12-02: LD9, the way out of Blorp.
 - **Revision 7,** 2026-12-02: `BYTES_PLAN.md` proposes foundation 2, and
   corrects step 2: W6's float bits need compiler labels before W5's L2.
+- **Revision 8,** 2026-12-02: LD5's C sketch names its symbols for its
+  module, as `FFI_PLAN.md` proposes (FX4).
 
 Each domain gets its own plan, reviewed for soundness and ergonomics,
 before its first landing. Written against origin/main `0f7c79c9c`.
@@ -410,13 +412,13 @@ typedef struct {
     _Atomic int64_t written;    // samples ever written: only the producer stores it
     _Atomic int64_t read;       // samples ever read: only the device's thread stores it
     _Atomic int64_t underruns;  // device requests that found too few samples
-} blorp_audio_ring;
+} audio_output_ring;
 
 // Foreign (`native_queue`): the List[Float32] arrives as a fresh float * and a
 // length, and the handle as an int64_t (G7). Copies what fits, returns the count
 // at once, and never waits.
-int64_t blorp_audio_queue(int64_t output, float *data, int64_t length) {
-    blorp_audio_ring *ring = ring_of(output);
+int64_t audio_output_queue(int64_t output, float *data, int64_t length) {
+    audio_output_ring *ring = ring_of(output);
     int64_t written = atomic_load_explicit(&ring->written, memory_order_relaxed);
     int64_t read = atomic_load_explicit(&ring->read, memory_order_acquire);
     int64_t room = ring->capacity - (written - read);
@@ -432,7 +434,7 @@ int64_t blorp_audio_queue(int64_t output, float *data, int64_t length) {
 // The device's thread: CoreAudio's render callback calls it, and on Linux the
 // adapter's thread calls it before each snd_pcm_writei. No allocation, no lock,
 // no Blorp.
-static void fill(blorp_audio_ring *ring, float *out, int64_t wanted) {
+static void fill(audio_output_ring *ring, float *out, int64_t wanted) {
     int64_t read = atomic_load_explicit(&ring->read, memory_order_relaxed);
     int64_t written = atomic_load_explicit(&ring->written, memory_order_acquire);
     int64_t available = written - read;

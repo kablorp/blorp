@@ -5522,7 +5522,10 @@ compiled code.
 **Only for a named workload that needs them:**
 
 7. **Several carriers.** M:N scheduling and work stealing, for impure CPU
-   work that pure tasks do not cover.
+   work that pure tasks do not cover. It keeps every foreign call on
+   `main`'s carrier, the process's main thread, which AppKit requires, or it
+   brings a `main_thread` mark, with foreign functions declared thread-safe
+   or not (`GAMES_PLAN.md` G10, `FFI_PLAN.md`).
 8. **Readiness-based I/O.** Without networking it helps only pipes and
    terminals, since epoll refuses regular files.
 

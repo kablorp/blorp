@@ -428,6 +428,16 @@ done.
     toolkit and `binary`'s integers can land; its floats wait for the
     labels and W5 L3.
 
+- **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
+  - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
+    ergonomics review. It puts G35's guarantee first, settles the spelling
+    (`private foreign func ... = "symbol"` and a `foreign:` stanza), adds
+    no `blocking` mark, adds an adapter-owned thread and the full
+    no-unwinding rule to the contract, and lays out F0, F1a, F1b, F2 and
+    F3 with ceilings.
+  - **Next:** Keith's decisions FX1 to FX6. FX6 revises G11: sources compile
+    where they sit, so headers beside them are found.
+
 - **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
   - **Status:** approved by Keith on 2026-12-01, every decision as
     recommended:
