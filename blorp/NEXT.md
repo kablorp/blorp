@@ -168,7 +168,8 @@ done.
     `io/_launch`, and the `process.run` and `process.exit_interrupted`
     natives. L4 pinned a seed that knows both labels
     (`blorp-seed-d62b0aacb2f1`).
-  - **Next:** `blorp run` and `blorp test` (`RUN_AND_TEST_PLAN.md`).
+  - **Landed:** `blorp run` (`RUN_AND_TEST_PLAN.md`), at -O0 only.
+  - **Next:** `blorp test`, then `--release` (`RUN_AND_TEST_PLAN.md`).
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

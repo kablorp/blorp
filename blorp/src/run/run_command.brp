@@ -1,0 +1,361 @@
+---
+`blorp run`: reads its options into a request, and runs the request: load the
+program, generate its C, link it with the C compiler in a temporary directory,
+and run it on this terminal.
+---
+import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: WriteError, write_text
+    path: Path, PathError, to_path
+    process: Exit, FindProgramError, command, capture, find_program
+    terminal:
+        INTERRUPT_SIGNAL,
+        RunError(LaunchFailed, NotExecutable),
+        RunExit(Exited, Signaled),
+        exit_interrupted,
+        run,
+        terminal_command
+    ../common/analysis/load/load: LibrarySource(EmbeddedLibrary, LibraryDirectory), load_program
+    ../common/cli/report: report_failure
+    ../common/cli/usage:
+        EXIT_INTERNAL,
+        EXIT_PATH,
+        error_message,
+        given_twice,
+        option_value,
+        path_argument,
+        source_name,
+        unknown_option
+    ../common/codegen/generate_c: generate_c
+    ../common/syntax/syntax: singleton_diagnostic
+
+
+-- `input` is a .brp path and `arguments` go to the program as written.
+record RunRequest {
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[Path],
+    library: LibrarySource
+}
+
+
+-- What `blorp run` was asked: to run a program, or for its help, which only
+-- the words before the input can ask for.
+union RunCommand:
+    Start(RunRequest)
+    ShowHelp
+
+
+RUN_HELP: String =
+    |usage: blorp run [--cc PATH] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]
+    |
+    |Compiles INPUT.brp and the modules it imports, links the C with the C compiler
+    |at -O0 in a temporary directory, runs the program on this terminal and removes
+    |the directory. The program's exit status is blorp's. Every word after INPUT.brp
+    |goes to the program as written, including --help.
+    |
+    |options, before INPUT.brp:
+    |  --cc PATH                the C compiler to link with (default: cc on PATH)
+    |  --library-root DIRECTORY use this standard library directory instead of the one
+    |                           built into blorp
+    |  -h, --help               show this help
+    |
+    |exit status: the program's; but 1 to 4 also mean blorp itself failed, as for
+    |blorp compile, and a program ended by signal S gives 128 + S, except Ctrl-C,
+    |which ends blorp by that signal too
+
+
+private pure func missing_input() -> String:
+    error_message(
+        "blorp run needs an input file",
+        "run blorp run INPUT.brp, or blorp help run; options go before the input"
+    )
+
+
+-- The input must name a source file, as compile's must.
+private pure func source_input(text: String) -> Result[String, String]:
+    path ?= text.path_argument()
+
+    path
+        .source_name()
+        .map(pure func(_: String) -> String: text)
+
+
+-- Reads options up to the first word that is not one. That word is the input,
+-- and the words after it are the program's, so none of them is read here.
+private pure func read_run_options(
+    words: List[String],
+    c_compiler: Option[Path],
+    library_root: Option[String]
+) -> Result[RunCommand, String]:
+    match words:
+        []:
+            Err(missing_input())
+        ["-h", ..._]:
+            Ok(ShowHelp)
+        ["--help", ..._]:
+            Ok(ShowHelp)
+        ["--cc", ...following]:
+            if c_compiler.is_some():
+                Err(given_twice("--cc"))
+            else:
+                option_value("--cc", "PATH", following)
+                    .and_then(path_argument)
+                    .and_then(
+                        pure func(path: Path): following
+                            .drop(1)
+                            .read_run_options(Some(path), library_root)
+                    )
+        ["--library-root", ...following]:
+            if library_root.is_some():
+                Err(given_twice("--library-root"))
+            else:
+                option_value("--library-root", "DIRECTORY", following).and_then(
+                    pure func(root: String): following
+                        .drop(1)
+                        .read_run_options(c_compiler, Some(root))
+                )
+        [word, ...arguments]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, "run"))
+            else:
+                library: LibrarySource = match library_root:
+                    Some(root): LibraryDirectory(root)
+                    None: EmbeddedLibrary
+
+                word
+                    .source_input()
+                    .map(
+                        pure func(input: String): Start({
+                            input = input,
+                            arguments = arguments,
+                            c_compiler = c_compiler,
+                            library = library
+                        })
+                    )
+
+
+pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
+    words.read_run_options(None, None)
+
+
+-- Where blorp ended up: with the status of the program, or interrupted as it
+-- was.
+fixed union RunOutcome:
+    ExitWith(Int)
+    Interrupted
+
+
+-- A shell reports a program killed by signal S as 128 + S.
+private SIGNAL_STATUS_BASE: Int = 128
+
+
+-- What blorp does once the program has ended. Ctrl-C is the one signal that
+-- blorp repeats rather than reports, so that a shell loop over blorp run stops.
+pure func run_status(exit: RunExit) -> RunOutcome:
+    match exit:
+        Exited(status):
+            ExitWith(status)
+        Signaled(signal):
+            if signal == INTERRUPT_SIGNAL:
+                Interrupted
+            else:
+                ExitWith(SIGNAL_STATUS_BASE + signal)
+
+
+-- A failure already worded for the error stream, and the status that goes with it.
+private record RunFailure {
+    status: Int,
+    message: String
+}
+
+
+-- The status blorp returns after Ctrl-C when SIGINT itself cannot end it, as a
+-- shell reports it.
+private INTERRUPTED_STATUS: Int = 130
+
+
+-- Named: with no environment read there is no TMPDIR to ask.
+private TEMPORARY_PARENT: String = "/tmp"
+
+private TEMPORARY_PREFIX: String = "blorp-run-"
+
+private C_FILE: String = "program.c"
+
+private BINARY_FILE: String = "program"
+
+private REPORT_HELP: String = "this is a fault in blorp; report it"
+
+
+private pure func directory_failure(error: TemporaryDirectoryError) -> RunFailure:
+    {
+        status = EXIT_PATH,
+        message = error_message(
+            "could not make or remove a temporary directory in ${TEMPORARY_PARENT}: ${error}",
+            "make ${TEMPORARY_PARENT} writable"
+        )
+    }
+
+
+-- A path blorp builds from the temporary directory is nonempty, so it cannot
+-- fail to be one; if it did, that is blorp's fault.
+private pure func invalid_path(error: PathError) -> RunFailure:
+    {
+        status = EXIT_INTERNAL,
+        message = error_message("blorp made an invalid path: ${error}", REPORT_HELP)
+    }
+
+
+private pure func file_in(directory: Path, name: String) -> Result[Path, RunFailure]:
+    "${directory}/${name}"
+        .to_path()
+        .map_err(invalid_path)
+
+
+private pure func c_compiler_missing(name: String, cause: String) -> RunFailure:
+    {
+        status = EXIT_PATH,
+        message = error_message(
+            "could not run the C compiler ${name}: ${cause}",
+            "install a C compiler, or name one with blorp run --cc PATH"
+        )
+    }
+
+
+private func c_compiler_path(request: RunRequest) -> Result[Path, RunFailure]:
+    match request.c_compiler:
+        Some(path):
+            Ok(path)
+        None:
+            find_program("cc").map_err(
+                pure func(error: FindProgramError) -> RunFailure: c_compiler_missing(
+                    "cc",
+                    "${error}"
+                )
+            )
+
+
+-- -O0 keeps linking fast; no -Werror and no sanitizers, which are the
+-- repository's checks and not a user's.
+private pure func link_arguments(c_file: Path, binary: Path) -> List[String]:
+    [
+        "-std=c11",
+        "-O0",
+        "-DBLORP_MEMORY_DIAGNOSTICS=0",
+        "${c_file}",
+        "-o",
+        "${binary}",
+        "-lm",
+        "-lpthread"
+    ]
+
+
+private func link(c_compiler: Path, c_file: Path, binary: Path) -> Result[Void, RunFailure]:
+    linked = capture(command(c_compiler, link_arguments(c_file, binary)))
+
+    match linked:
+        Err(error):
+            Err(c_compiler_missing("${c_compiler}", "${error}"))
+        Ok(captured):
+            if captured.exit == Exit.Exited(0):
+                Ok(void)
+            else:
+                -- The C compiler's own diagnostics end in a line break, and
+                -- come before blorp's.
+                Err({
+                    status = EXIT_INTERNAL,
+                    message = (
+                        captured.stderr
+                        + error_message(
+                            "the C compiler rejected the C that blorp generated",
+                            REPORT_HELP
+                        )
+                    )
+                })
+
+
+-- The program blorp just linked did not start. A temporary directory on a
+-- filesystem mounted noexec stops it, which the user can see to; anything else
+-- is blorp's fault.
+private pure func launch_failure(error: RunError) -> RunFailure:
+    help = match error:
+        LaunchFailed(_) | NotExecutable:
+            "if ${TEMPORARY_PARENT} is mounted noexec, blorp run cannot start programs from it"
+        _:
+            REPORT_HELP
+
+    {
+        status = EXIT_INTERNAL,
+        message = error_message("could not start the program: ${error}", help)
+    }
+
+
+-- The temporary directory's whole use: write the C, link it, run it.
+private func link_and_run(
+    c_compiler: Path,
+    arguments: List[String],
+    generated_c: String,
+    directory: Path
+) -> Result[RunOutcome, RunFailure]:
+    c_file ?= file_in(directory, C_FILE)
+    binary ?= file_in(directory, BINARY_FILE)
+
+    _ ?= c_file
+        .write_text(generated_c)
+        .map_err(
+            pure func(error: WriteError) -> RunFailure: {
+                status = EXIT_PATH,
+                message = error_message(
+                    "could not write ${c_file}: ${error}",
+                    "make ${TEMPORARY_PARENT} writable"
+                )
+            }
+        )
+
+    _ ?= link(c_compiler, c_file, binary)
+
+    match run(terminal_command(binary, arguments)):
+        Ok(exit): Ok(exit.run_status())
+        Err(error): Err(launch_failure(error))
+
+
+-- Finds the C compiler first, so that a missing one makes no directory.
+private func linked_and_run(
+    request: RunRequest,
+    generated_c: String
+) -> Result[RunOutcome, RunFailure]:
+    c_compiler ?= c_compiler_path(request)
+
+    parent ?= TEMPORARY_PARENT
+        .to_path()
+        .map_err(invalid_path)
+
+    with_temporary_directory(
+        parent,
+        TEMPORARY_PREFIX,
+        func(directory: Path): link_and_run(c_compiler, request.arguments, generated_c, directory),
+        directory_failure
+    )
+
+
+-- The outcome acts only after the directory is gone: Ctrl-C ends blorp last.
+private func run_in_temporary_directory(request: RunRequest, generated_c: String) -> Int:
+    match request.linked_and_run(generated_c):
+        Err(failure):
+            print_error(failure.message)
+            failure.status
+        Ok(ExitWith(status)):
+            status
+        Ok(Interrupted):
+            exit_interrupted()
+            INTERRUPTED_STATUS
+
+
+func run_request(request: RunRequest) -> Int:
+    match request.input.load_program(request.library):
+        Err(failure):
+            failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
+        Ok(program):
+            match program.program.generate_c():
+                Err(errors): program.sources.report_failure(errors)
+                Ok(generated_c): request.run_in_temporary_directory(generated_c)

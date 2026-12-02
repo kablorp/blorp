@@ -5,12 +5,14 @@ defaults, and the exact text of each usage error.
 import:
     bool: and
     path: Path
+    terminal: RunExit(Exited, Signaled)
     test: TestSuite
     ../../src/common/analysis/load/load: LibrarySource(EmbeddedLibrary, LibraryDirectory)
     ../../src/common/cli/usage: path_argument
     ../../src/common/utils/results: translated_list
     ../../src/compile/compile_command: CompileInputs(ProgramInput, SuiteInputs)
-    ../../src/main: Command(Compile, Format, LanguageServer, Help), parse_command
+    ../../src/main: Command(Compile, Format, Run, LanguageServer, Help), parse_command
+    ../../src/run/run_command: RunOutcome(ExitWith, Interrupted), run_status
 
 
 -- What a rejection prints: the error line, then the help line.
@@ -38,6 +40,19 @@ private pure func format_request(
     Ok(Format({ roots = root_paths, excluded = excluded_paths, check_only = check_only }))
 
 
+private pure func run_request(
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[String],
+    library: LibrarySource
+) -> Result[Command, String]:
+    compiler: Option[Path] ?= match c_compiler:
+        Some(text): path_argument(text).map(pure func(path: Path) -> Option[Path]: Some(path))
+        None: Ok(None)
+
+    Ok(Run({ input = input, arguments = arguments, c_compiler = compiler, library = library }))
+
+
 private pure func rejected(words: List[String], message: String, help: String) -> Bool:
     parse_command(words) == Err(usage(message, help))
 
@@ -58,6 +73,8 @@ private FORMAT_HELP_START: String = "usage: blorp format"
 private HELP_HELP_START: String = "usage: blorp help"
 
 private LSP_HELP_START: String = "usage: blorp lsp"
+
+private RUN_HELP_START: String = "usage: blorp run"
 
 
 -- compile
@@ -443,6 +460,87 @@ pure func test_a_source_argument_ending_in_a_separator_is_refused() -> Bool:
     )
 
 
+-- run
+
+pure func test_run_reads_options_before_the_input() -> Bool:
+    (
+        parse_command(["run", "--cc", "/usr/bin/cc", "--library-root", "lib", "a.brp"])
+        == run_request("a.brp", [], Some("/usr/bin/cc"), LibraryDirectory("lib"))
+    )
+
+
+pure func test_run_without_options_uses_the_embedded_library_and_a_found_compiler() -> Bool:
+    parse_command(["run", "a.brp"]) == run_request("a.brp", [], None, EmbeddedLibrary)
+
+
+pure func test_run_passes_every_word_after_the_input_to_the_program() -> Bool:
+    (
+        parse_command(["run", "a.brp", "--help", "-h", "-x", "--cc", "gcc", "plain"])
+        == (run_request(
+            "a.brp",
+            ["--help", "-h", "-x", "--cc", "gcc", "plain"],
+            None,
+            EmbeddedLibrary
+        ))
+    )
+
+
+pure func test_run_help_is_asked_for_only_before_the_input() -> Bool:
+    prints_help(["run", "--help"], RUN_HELP_START)
+        .and(prints_help(["run", "-h", "a.brp"], RUN_HELP_START))
+        .and(prints_help(["run", "--cc", "gcc", "--help"], RUN_HELP_START))
+        .and(prints_help(["help", "run"], RUN_HELP_START))
+        .and(prints_help(["run", "a.brp", "--help"], RUN_HELP_START).not())
+
+
+pure func test_run_names_a_missing_input() -> Bool:
+    rejected(
+        ["run", "--library-root", "lib"],
+        "blorp run needs an input file",
+        "run blorp run INPUT.brp, or blorp help run; options go before the input"
+    )
+
+
+pure func test_run_names_an_unknown_option() -> Bool:
+    rejected(
+        ["run", "--release", "a.brp"],
+        "unknown option `--release` for blorp run",
+        "run blorp help run to list its options"
+    )
+
+
+pure func test_run_names_an_option_without_its_value() -> Bool:
+    rejected(["run", "--cc"], "`--cc` needs a value", "write --cc PATH")
+
+
+pure func test_run_names_a_repeated_option() -> Bool:
+    rejected(
+        ["run", "--library-root", "a", "--library-root", "b", "m.brp"],
+        "`--library-root` was given twice",
+        "give `--library-root` once"
+    )
+
+
+pure func test_run_rejects_an_input_that_is_not_a_source_file() -> Bool:
+    rejected(
+        ["run", "main.c"],
+        "`main.c` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure func test_run_status_passes_the_exit_status_through() -> Bool:
+    (run_status(Exited(0)) == ExitWith(0)).and(run_status(Exited(3)) == ExitWith(3))
+
+
+pure func test_run_status_reports_a_signal_as_a_shell_does() -> Bool:
+    (run_status(Signaled(6)) == ExitWith(134)).and(run_status(Signaled(9)) == ExitWith(137))
+
+
+pure func test_run_status_repeats_ctrl_c_instead_of_reporting_it() -> Bool:
+    run_status(Signaled(2)) == Interrupted
+
+
 TESTS: TestSuite = {
     description = "The blorp command's argument parsing",
     tests = [
@@ -501,6 +599,39 @@ TESTS: TestSuite = {
         ),
         ("compile names a repeated option", test_compile_names_a_repeated_option),
         ("compile names an unknown option", test_compile_names_an_unknown_option),
+        ("run reads options before the input", test_run_reads_options_before_the_input),
+        (
+            "run without options uses the embedded library and a found compiler",
+            test_run_without_options_uses_the_embedded_library_and_a_found_compiler
+        ),
+        (
+            "run passes every word after the input to the program",
+            test_run_passes_every_word_after_the_input_to_the_program
+        ),
+        (
+            "run help is asked for only before the input",
+            test_run_help_is_asked_for_only_before_the_input
+        ),
+        ("run names a missing input", test_run_names_a_missing_input),
+        ("run names an unknown option", test_run_names_an_unknown_option),
+        ("run names an option without its value", test_run_names_an_option_without_its_value),
+        ("run names a repeated option", test_run_names_a_repeated_option),
+        (
+            "run rejects an input that is not a source file",
+            test_run_rejects_an_input_that_is_not_a_source_file
+        ),
+        (
+            "run status passes the exit status through",
+            test_run_status_passes_the_exit_status_through
+        ),
+        (
+            "run status reports a signal as a shell does",
+            test_run_status_reports_a_signal_as_a_shell_does
+        ),
+        (
+            "run status repeats Ctrl-C instead of reporting it",
+            test_run_status_repeats_ctrl_c_instead_of_reporting_it
+        ),
         (
             "format without paths formats the current directory",
             test_format_without_paths_formats_the_current_directory

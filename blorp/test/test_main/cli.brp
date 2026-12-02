@@ -8,9 +8,10 @@ import:
     path: Path, to_path
     process: Captured, FindProgramError, command, find_program
     test: TestSuite
-    ../../src/common/cli/usage: EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
+    ../../src/common/cli/usage: EXIT_INTERNAL, EXIT_PATH, EXIT_REJECTED, EXIT_USAGE
     ../../src/lsp/protocol: file_uri
     ../../src/lsp/server: EXIT_ABANDONED
+    ../../src/run/run_command: RUN_HELP
     ../driver/file_access: read_file, write_file, make_directories
     ../driver/harness: COMPILATION_TIMEOUT_MS, LIBRARY_ROOT, isolated, reported, run_expecting
     ../support/text_search: occurrences
@@ -38,6 +39,7 @@ private OVERVIEW: String =
     |
     |commands:
     |  compile  write the C for a program
+    |  run      compile a program, link it and run it
     |  format   put source files in the canonical layout
     |  lsp      serve the Language Server Protocol to an editor
     |  help     show this overview, or the help of one command
@@ -96,6 +98,19 @@ private HELP_HELP: String =
     |usage: blorp help [COMMAND]
     |
     |Shows the overview of blorp, or the options of one command.
+
+
+private PRINTS_AND_EXITS_THREE: String = "func main() -> Int:\n    print(\"hello\")\n    3\n"
+
+
+-- The program's own words are everything after argv[0], which is a temporary path.
+private PRINTS_ITS_ARGUMENTS: String = "func main(arguments: List[String]) -> Int:\n    print(arguments.drop(1).join(\"|\"))\n    0\n"
+
+
+private READS_A_LINE: String = "import:\n    bytes: to_text\n    console/read_line: read_line\n\nfunc main() -> Int:\n    match read_line():\n        Ok(Some(line)):\n            text = line.to_text().get_or(\"?\")\n            print(\"read \" + text)\n            0\n        _:\n            1\n"
+
+
+private ABORTS: String = "import:\n    _native_errors: fault\n\nfunc main() -> Int:\n    fault(\"boom\")\n"
 
 
 private pure func expect(
@@ -1366,6 +1381,159 @@ private func help_lsp_prints_its_help(
     expect_output(output, LSP_HELP + "\n", "")
 
 
+-- run
+
+-- `blorp run --library-root LIBRARY_ROOT OPTIONS SOURCE ARGUMENTS`, with `source`
+-- written to a file first and `stdin` as the standard input.
+private func run_program(
+    compiler: String,
+    prefix: String,
+    source: String,
+    options: List[String],
+    arguments: List[String],
+    stdin: Option[String],
+    status: Int
+) -> Result[Captured, String]:
+    path = prefix + ".brp"
+    _ ?= written(path, source)
+
+    invocation ?= isolated(
+        compiler,
+        ["run", "--library-root", LIBRARY_ROOT]
+            .concat(options)
+            .concat([path])
+            .concat(arguments),
+        COMPILATION_TIMEOUT_MS
+    )
+
+    run_expecting(prefix, { invocation | stdin = stdin }, status)
+
+
+private func run_prints_and_exits_with_the_programs_status(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(
+        compiler,
+        "${work_directory}/cli_run_status",
+        PRINTS_AND_EXITS_THREE,
+        [],
+        [],
+        None,
+        3
+    )
+
+    expect_output(output, "hello\n", "")
+
+
+private func run_passes_every_word_after_the_input_to_the_program(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(
+        compiler,
+        "${work_directory}/cli_run_arguments",
+        PRINTS_ITS_ARGUMENTS,
+        [],
+        ["--flag", "--help", "-h", "-x", "--cc", "plain"],
+        None,
+        0
+    )
+
+    expect_output(output, "--flag|--help|-h|-x|--cc|plain\n", "")
+
+
+private func run_gives_the_program_this_standard_input(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(
+        compiler,
+        "${work_directory}/cli_run_stdin",
+        READS_A_LINE,
+        [],
+        [],
+        Some("typed line\n"),
+        0
+    )
+
+    expect_output(output, "read typed line\n", "")
+
+
+-- The same diagnostic and status as blorp compile gives for the file.
+private func run_reports_a_compile_error_as_compile_does(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_run_rejected"
+
+    output ?= run_program(compiler, prefix, UNPARSABLE, [], [], None, EXIT_REJECTED)
+    _ ?= expect_output(output, "", prefix + ".brp" + UNPARSABLE_DIAGNOSTIC)
+
+    compiled ?= run(
+        compiler,
+        ["compile", prefix + ".brp", "--library-root", LIBRARY_ROOT, "-o", prefix + ".c"],
+        prefix + "_compile",
+        EXIT_REJECTED
+    )
+
+    expect(output.stderr, compiled.stderr, "run's diagnostic beside compile's")
+
+
+private func run_names_a_c_compiler_that_cannot_start(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(
+        compiler,
+        "${work_directory}/cli_run_no_compiler",
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", "/nonexistent/cc"],
+        [],
+        None,
+        EXIT_PATH
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp run --cc PATH\n"
+    )
+
+
+-- /usr/bin/false exits 1 and writes nothing, as a C compiler that rejects the C
+-- would exit nonzero.
+private func run_reports_a_rejected_link_as_a_fault_in_blorp(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(
+        compiler,
+        "${work_directory}/cli_run_rejected_link",
+        PRINTS_AND_EXITS_THREE,
+        ["--cc", "/usr/bin/false"],
+        [],
+        None,
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+-- SIGABRT is signal 6.
+private func run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= run_program(compiler, "${work_directory}/cli_run_signaled", ABORTS, [], [], None, 134)
+
+    expect_output(output, "", "blorp: process runtime defect: boom\n")
+
+
 -- help and usage
 
 private func help_prints_the_overview_to_stdout(
@@ -1386,6 +1554,8 @@ private func help_format_and_the_flag_print_the_command_help(
     prefix = "${work_directory}/cli_help_format"
     output ?= run(compiler, ["help", "format"], prefix, 0)
     _ ?= expect_output(output, FORMAT_HELP + "\n", "")
+    run_help ?= run(compiler, ["help", "run"], prefix + "_run", 0)
+    _ ?= expect_output(run_help, RUN_HELP + "\n", "")
     compile_help ?= run(compiler, ["help", "compile"], prefix + "_compile", 0)
     _ ?= expect_output(compile_help, COMPILE_HELP + "\n", "")
     help_help ?= run(compiler, ["help", "help"], prefix + "_help", 0)
@@ -1734,6 +1904,51 @@ func suite(compiler: String, work_directory: String) -> TestSuite:
                 "help format and --help print the command's help to stdout",
                 func(): reported(
                     help_format_and_the_flag_print_the_command_help(compiler, work_directory)
+                )
+            ),
+            (
+                "run prints and exits with the program's status",
+                func(): reported(
+                    run_prints_and_exits_with_the_programs_status(compiler, work_directory)
+                )
+            ),
+            (
+                "run passes every word after the input to the program",
+                func(): reported(
+                    run_passes_every_word_after_the_input_to_the_program(compiler, work_directory)
+                )
+            ),
+            (
+                "run gives the program this standard input",
+                func(): reported(
+                    run_gives_the_program_this_standard_input(compiler, work_directory)
+                )
+            ),
+            (
+                "run reports a compile error as compile does",
+                func(): reported(
+                    run_reports_a_compile_error_as_compile_does(compiler, work_directory)
+                )
+            ),
+            (
+                "run names a C compiler that cannot start",
+                func(): reported(
+                    run_names_a_c_compiler_that_cannot_start(compiler, work_directory)
+                )
+            ),
+            (
+                "run reports a rejected link as a fault in blorp",
+                func(): reported(
+                    run_reports_a_rejected_link_as_a_fault_in_blorp(compiler, work_directory)
+                )
+            ),
+            (
+                "run reports a program ended by a signal as 128 plus the signal",
+                func(): reported(
+                    run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal(
+                        compiler,
+                        work_directory
+                    )
                 )
             ),
             (

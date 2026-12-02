@@ -26,7 +26,7 @@ make -C blorp example          # compile, build and run test/test_compile/fixtur
 ```
 
 The `blorp` command (`blorp/build/blorp`) has the commands
-`compile`, `format`, `lsp` and `help`. `compile` takes the input and where to write the
+`compile`, `run`, `format`, `lsp` and `help`. `compile` takes the input and where to write the
 C; the standard library is built into the binary:
 
 ```sh
@@ -36,6 +36,16 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm
 ```
 
 Without `-o` the C goes to the input's name with `.c` in the current directory.
+
+`blorp run [--cc PATH] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
+compiles the program, links it at `-O0` with `cc` (found on `PATH`, or `--cc`) in
+a temporary directory under `/tmp`, runs it on the terminal and removes the
+directory. Options come before the input; every word after it, `--help`
+included, goes to the program. The program's exit status is `blorp`'s; a
+program ended by signal S gives 128 + S, except Ctrl-C, which ends `blorp` by
+SIGINT as well. A compile error gives the statuses `blorp compile` gives, a C
+compiler that cannot start is 3, and C that fails to compile or link is 4.
+
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
 embedded copy, as the tests and the compiler's own build do. The embedded copy

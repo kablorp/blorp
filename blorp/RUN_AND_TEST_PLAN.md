@@ -1,8 +1,10 @@
 # `blorp run` and `blorp test`
 
 Status: revision 2 after review. Keith chose R0(a), the process API first,
-on 2026-11-08. R2 to R6 are recommendations to confirm before the CLI
-landing, the last of the five below.
+on 2026-11-08. On 2026-12-01 he confirmed R2, R3 (narrowed to `-O0` only: no
+`--release` yet), R5 and R6. R4 and the rest are still to confirm before
+`blorp test`. `blorp run` has landed on those terms; `blorp test` and
+`--release` have not.
 
 ## Problem
 
@@ -177,3 +179,47 @@ Under R0(a): process L0, L1, the `run` amendment, the seed rotation, then
 this change, each its own landing with its own brief and ceilings. Under
 R0(b): this change alone, rewritten when process L2 lands. Back out by
 reverting; `blorp compile` is unaffected.
+
+## `blorp run` landing: ceilings
+
+- **Set before implementation:** at most +260 production lines (`src/main.brp`
+  plus `src/run/`), and at most +0.4% self-compile allocations and retired
+  instructions.
+- **First measurement (7b146453e against 0f7c79c9c):** +364 lines, +1.04%
+  allocations, +1.06% instructions on the compiler compiling its own source.
+  The fixed-input workload was unchanged and its C identical, so the cost is
+  the compiler compiling more code.
+- **Keith, 2026-12-02:** "Accept, after two trims". The trims: the `.brp`
+  argument check moved into `common/cli/usage.brp` and shared by `compile` and
+  `run`; and path building reviewed for an infallible form. `path.join` takes a
+  `Path` child, and a `Path` from text is fallible, so no infallible join of a
+  file name exists: `file_in` and `invalid_path` stay.
+- **Final measurement (c1002a8ba against 0f7c79c9c), the new ceilings:** +354
+  net production lines in `src/` (`main.brp` +19, `run_command.brp` +335, the
+  shared check's move between `usage.brp` and `compile_command.brp` +0);
+  own-source allocations +1.04%, peak heap +0.79%,
+  retired instructions +0.78%; fixed input +0.0000% allocations, -0.06%
+  instructions, identical C. Raw samples: `build/run/cost2`.
+- **Why:** about 850 lines of library (`terminal`, `process`,
+  `files/temporary_directory`) that the compiler now compiles because `run`
+  needs them, plus one error path per way a step can fail.
+- **Routine correction, by the coordinator under Keith's standing delegation
+  (2026-12-02):** production lines rose from +354 to +380 for the review's
+  should-fixes:
+  - a launch failure of the fresh binary names a `noexec` `/tmp` as the likely
+    cause;
+  - the C compiler is found before the temporary directory is made;
+  - a link failure no longer prints a blank line first.
+- **Final measurement, on the landing base 89568f9a1 (c485dc8a6 against
+  it):**
+  - own-source allocations +1.05%; the fixes add 1,964 allocations,
+    +0.01 points;
+  - own-source peak heap +0.80%;
+  - own-source retired instructions +1.22%;
+  - the fixed input unchanged, with identical C.
+- **Instruction noise.** The same change before the fixes (d63f86af3)
+  measured +0.98% instructions on that base. The base itself measured 0.46%
+  apart in two runs, at a load average of 6 to 14, so the instruction figure
+  moves within run-to-run noise. Allocations, which are deterministic, hold
+  at +1.04% to +1.05%. These final figures are the landing's ceilings. Raw
+  samples are in `build/run-2026-12-02/`.
