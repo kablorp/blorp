@@ -9,7 +9,7 @@ checkout's ignored `build/record-reuse/`, starting with `RUN_RECORD.md`.
 
 **Status:** done, 2026-11-30. Keith accepted Q1 to Q3 ("Agree with the
 recommendations").
-- **P0 landed** as `82c9e024d` (`RECORD_REUSE_P0.md`).
+- **P0 landed** as `82c9e024d`.
 - **S0 ran** (below). Keith reset L1's ceilings from it ("Continue, reset
   ceilings").
 - **L1 landed** as `0bfa05852` and meets every binding ceiling ("L1
@@ -73,7 +73,7 @@ cell would skip the lock's init.
 - **Layouts.** Only a `CountedFields` record, as `specialize` publishes it
   on `ConcreteRecord`, is a counted cell. A constant's cell sits at
   `BLORP_STATIC_RECORD_REFERENCES` (`UINT64_MAX/2`), so it is never unique.
-- **The workaround so far.** `PARSER_STATE_PLAN.md` removed one such
+- **The workaround so far.** The parser state change (`046feb587`) removed one such
   allocation by regrouping fields, and deliberately left the general
   policy alone.
 

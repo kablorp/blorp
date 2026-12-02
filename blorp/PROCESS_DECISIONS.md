@@ -2,7 +2,7 @@
 
 `describe` below is history: the error unions implement `Stringable` instead
 (the `Stringable` landing). The module is now `process`: on 2026-11-29 the library dropped its `io/`
-folder (`LIBRARY_LAYOUT_PLAN.md`), and P7 and the landing records below keep
+folder (`8d9ebdca9`), and P7 and the landing records below keep
 the `io/` paths they were written with. The `Path`
 landing replaced `ProcessError` and
 `ProcessErrorKind` with one exact union per operation, none holding the

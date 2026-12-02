@@ -756,7 +756,7 @@ types.
 `Duration` is in the `time` module. It is `Equatable` and `Orderable`, its
 constructors and arithmetic saturate, and a negative duration is zero. The
 clock is in `time` too: `elapsed`, `sleep` and `sleep_until` (Keith,
-2026-11-28, `LIBRARY_LAYOUT_PLAN.md` D1). Everything else is in
+2026-11-28, the library layout's D1, `8d9ebdca9`). Everything else is in
 `concurrency`. Its functions are impure, except
 `milliseconds`, `seconds` and `parallel_map`, which are pure.
 
@@ -5451,7 +5451,7 @@ compiled code.
      - **`Duration`** is on main already, in `time`, in this plan's shape
        (`GAMES_PLAN.md` W0, landing 4): landing 5 reuses it. `elapsed`,
        `sleep` and `sleep_until` are in `time` too, in their pre-fiber
-       forms (`GAMES_PLAN.md` G2; `LIBRARY_LAYOUT_PLAN.md` moves them out of
+       forms (`GAMES_PLAN.md` G2; the library layout, `8d9ebdca9`, moved them out of
        `io/clock`). Landing 5 changes how they work but leaves them in `time`
        (Keith, 2026-11-28): `sleep` parks a fiber, and `elapsed` reads
        virtual time under `simulate`. It keeps `elapsed()`'s program-start

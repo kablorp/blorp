@@ -142,41 +142,6 @@ done.
     host. The sizes
     half moves to its own plan before T1 (T6); a compiled form for
     million-element tables is a later plan.
-- **Private variants:** [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md).
-  - **Status:** planned on 2026-11-23. Opaque types become unions with private
-    variants (`union UserId: private Underlying(Int)`) in nine landings: enable
-    private variants, rotate the seed, migrate every opaque use, then delete
-    the opaque machinery. Keith dropped the promise of no net growth on
-    2026-11-24; the estimate after landing 2 is about +400 lines.
-  - **Landed:** landing 0, `EQUALITY_PLAN.md`'s landing 3: the 29
-    hand-written identity equalities are gone, −149 lines (2026-11-23).
-    Landing 1, private variants and bare names when unambiguous, +651 lines
-    (2026-11-24). Landing 2, destructuring, unions stored as their payload,
-    and resource unions, +747 lines (2026-11-24). Landing 3, the rotation
-    to `blorp-seed-aad181bcdc73`, so `src` and the library may use the new
-    forms (2026-11-25). Landing 4, every opaque type in `src` and the
-    library migrated, +191 lines (2026-11-25). Landings 5 and 6 together:
-    the opaque machinery is deleted, −1,439 lines (2026-11-25). Landing 7,
-    destructuring single-variant unions not stored as their payload, +122
-    lines (2026-11-25). Landing 8, the `NominalId` and `EqualityOwner`
-    collapse into `AggregateId`, −87 lines (2026-11-25). The plan stands at
-    +185 production lines and is done. The deferred help fixes and
-    destructuring through an import alias (`ids.Len(v) = m`) followed, +171
-    lines (2026-11-26).
-  - **Next:** nothing in the plan. Waiting as follow-ups: memoized erasure and
-    the cost follow-ups the plan lists.
-- **Union destructuring removal:**
-  [`UNION_DESTRUCTURING_REMOVAL_PLAN.md`](UNION_DESTRUCTURING_REMOVAL_PLAN.md).
-  - **Status:** done on 2026-11-27. Keith chose `match` as the one way to
-    read a union. Five landings, net −114 production lines (+52, +123, 0,
-    +122, −411).
-  - **Landed:** landing 1, a resource union matched in its module; landing 2,
-    lower flattening a selection with no test; landing 3, the rotation to
-    `blorp-seed-94b463fdaa55`; landing 4, the migration of 208 sites; and
-    landing 5, the deletion. `match` is the one way to read a union.
-  - **Next:** nothing in the plan. Waiting as follow-ups: flattening one-variant
-    selections of unions that are not erased, and lending an arm input whose
-    root is a borrowed parameter.
 - **UInt8 and Bytes:** [`UINT8_BYTES_PLAN.md`](UINT8_BYTES_PLAN.md).
   - **Status:** U1 to U9 and B1 to B3 are decided. L0, the
     `IntegerType(Int64Format)` refactor, and L1, the compiler's `UInt8` with
@@ -300,29 +265,6 @@ done.
     owners they inherit at their last read; L3, stale workaround notes; and
     Q2, emit's failure-flag loops carrying a `Result`.
   - **Next:** land them in order. Records by value has its own plan below.
-- **Release in constant C stack:** [`RELEASE_PLAN.md`](RELEASE_PLAN.md).
-  - **Status:** Keith approved two stacked landings on 2026-11-16: L1, the
-    cold split (a drop only decrements and calls an out-of-line release
-    body), and L2, the depth budget (releasing any value uses bounded C
-    stack). The plan's measurements record each landing.
-  - **Next:** lifting the one-self-payload rule, which no longer protects
-    release; it waits for the recursive-unions decision.
-
-- **Recursive unions:** [`RECURSIVE_UNIONS_PLAN.md`](RECURSIVE_UNIONS_PLAN.md).
-  - **Status:** approved by Keith on 2026-11-16 and landed, after deep
-    release: Check classifies each union that contains itself and
-    specialization stores it on the heap, and a generic type may recurse
-    unless its arguments grow.
-  - **Follow-ups:** records by value joined the same classification.
-- **Records by value:** [`RECORDS_PLAN.md`](RECORDS_PLAN.md).
-  - **Status:** approved by Keith on 2026-11-16 (a bound of one counted
-    pointer per copy) and landed: Check classifies the records that contain
-    themselves, records first, and specialize stores every other record
-    inline, by value or in a counted cell from what a copy costs; `fixed`
-    only constrains fields.
-  - **Next:** raising the bound, after field moves in own, borrowed records
-    by address and `static` functions each measure (the plan's last
-    section).
 - **Ready for games:** [`GAMES_PLAN.md`](GAMES_PLAN.md).
   - **Status:** planned on 2026-11-27, and reframed in revision 7 to be
     game-agnostic.
@@ -352,8 +294,7 @@ done.
     - G1, the math functions' move into `float.brp` and `int.brp`, with
       `sqrt` renamed `square_root`, landed as `5cb9f14a5`;
     - the `^` power operator, with an `Exponentiable` trait and `E ^ x` in
-      place of `exp`: [`POWER_OPERATOR_PLAN.md`](POWER_OPERATOR_PLAN.md),
-      landed as `72f7edbe6` on 2026-12-01;
+      place of `exp`, landed as `72f7edbe6` on 2026-12-01;
     - Spike W, a window in plain C, ran on 2026-12-02 on macOS and X11
       ("W1 results"): IOSurface presents on macOS, a live resize that holds
       `poll`, and five foreign functions both adapters define. The FFI plan
@@ -466,6 +407,33 @@ done.
 ## Smaller follow-ups
 
 None of these is planned yet. Each wants its own short design or brief.
+
+- **From finished plans** (deleted on 2026-12-01; read them with
+  `git show 0f7c79c9c:blorp/<NAME>.md`):
+  - **Private variants** (`PRIVATE_VARIANTS_PLAN.md`): memoized erasure,
+    about +60 to +90 lines, publishing each erased key's concrete type and
+    classifying storage by cycles in the declaration graph. Its cost
+    follow-ups, each needing its own measurement: cache translated types per
+    type and substitution in specialize; memoize check's resource walk per
+    type; inline the fast path of List drops; and a callgrind mode for
+    `self-compile-cost`.
+  - **Union destructuring removal** (`UNION_DESTRUCTURING_REMOVAL_PLAN.md`):
+    flattening one-variant selections of unions that are not erased, and
+    lending an arm input whose root is a borrowed parameter (the borrowed
+    arm inputs plan).
+  - **Release in constant C stack** (`RELEASE_PLAN.md`): lifting the
+    one-self-payload rule, which no longer protects release.
+  - **Records by value** (`RECORDS_PLAN.md`): raising the copy-cost bound
+    of one counted pointer. The pilot measured a bound of two (allocations
+    -32.8%, cycles -7.8%, `-O0` frames half as large again) and of eight
+    (cycles +36%). First make copies rarer or cheaper, each measured alone
+    at stage 2: field moves in own, borrowed records by address, and
+    `static` emitted functions (1.0% of the compiler's instructions in the
+    pilot). Also from that plan: `prepare_union` costs each payload twice;
+    a union slot's copy cost repeats its storage tag; nested generic
+    instances cost the sum of their type sizes; and an inline union as wide
+    as a large record would want a boxing rule, as Rust's
+    `large_enum_variant` lint suggests.
 
 - **Patterns.**
   - Guards, such as `Exited(status) if status != 0`.

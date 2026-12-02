@@ -339,7 +339,7 @@ need.
 - **Recommended: (a).** Real-time programs need a clock before landing 5.
   Record the move in the concurrency plan.
 - **Later (Keith, 2026-11-28):** the clock stays in `time`, which takes in
-  `io/clock` (`LIBRARY_LAYOUT_PLAN.md` D1). Landing 5 changes how `sleep`
+  `io/clock` (the library layout's D1, `8d9ebdca9`). Landing 5 changes how `sleep`
   blocks, not where it lives.
 
 **Terminal input (`terminal`).**
@@ -2310,7 +2310,7 @@ settling:
 - whether a frame is a record or a union with a private variant.
 
 On the last question: today, updating a field of a record rebuilds the
-record, which takes every other field (`RECORDS_PLAN.md`). So a record-based
+record, which takes every other field (records by value). So a record-based
 frame would copy its whole pixel List on each plot until `own`'s field moves
 land. The prototype's in-place updates used a union read by destructuring,
 which main has since removed.
@@ -2421,7 +2421,7 @@ used in the standard library. That needs to be checked" (G35, revision
 | # | Decision | Accepted |
 | --- | --- | --- |
 | G1 | The math functions move into `float.brp` and `int.brp`, and `math` is deleted, once a seed knows their labels; `sqrt` becomes `square_root` | revised (Keith, 2026-11-28 and 2026-11-29); landed `5cb9f14a5` |
-| G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes; revised (Keith, 2026-11-28): the clock moves into `time` and stays there (`LIBRARY_LAYOUT_PLAN.md` D1) |
+| G2 | A clock lands as `io/clock`, the pre-fiber form; concurrency landing 5 replaces it | (a) yes; revised (Keith, 2026-11-28): the clock moves into `time` and stays there (the library layout's D1, `8d9ebdca9`) |
 | G3 | `foreign func`, one declaration each, plus one module stanza for sources and flags; `= "symbol"` and `private` required | yes; spelling in the FFI plan |
 | G4 | Every List copied in both directions, with no opt-out; C returns List results in memory from `malloc`, which Blorp copies and frees | decided |
 | G5 | Every foreign function is impure | decided |

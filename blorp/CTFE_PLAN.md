@@ -23,7 +23,7 @@ see [L4](#landings).
   specialized. This half is a direction, and T6 moves it to a plan of its
   own before T1.
 - **The language assumed.** The design targets the language after
-  [`PRIVATE_VARIANTS_PLAN.md`](PRIVATE_VARIANTS_PLAN.md): there is no
+  the private variants work (done 2026-11-25): there is no
   `into_opaque` and no opaque type. Any new identity type here is a union
   with a private variant, so L2 and L3 come after that plan's seed rotation
   (see [Where the plans meet](#where-the-plans-meet)).
@@ -97,7 +97,7 @@ Both should compile, and each read should cost nothing.
    Instead we'll have the ability to define union variants as private, which
    can serve the same purpose with less complexity."
    - Nothing here uses `into_opaque` or the opaque machinery that
-     `PRIVATE_VARIANTS_PLAN.md` deletes.
+     the private variants work deleted.
    - The sketches' identity types (`ConstantInstanceId`, `ConstantTable`) are
      written as unions with a private variant.
 
