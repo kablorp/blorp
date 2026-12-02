@@ -410,8 +410,10 @@ done.
     - a 25 ms lone-ESC wait;
     - `with_screen_modes`;
     - `Resized` as a read outcome.
+  - **Landed:** TU-A, `style.brp`: styles as data, with `styled` and
+    `colored` (`TUI_PLAN.md`, "Results").
   - **Next:**
-    - TU-A (styles) and TU-B (width), library-only;
+    - TU-B (width), library-only, with its packed tables;
     - TU-C, the key decoder, by the games session with W6;
     - TU-D (the screen) after the cell measurement;
     - TU-E (modes and `Resized`) right after `TERMINAL_INPUT_PLAN.md`'s

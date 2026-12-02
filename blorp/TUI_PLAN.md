@@ -414,6 +414,22 @@ func next_event(terminal: Terminal, decoder: KeyDecoder, reports: Channel[Report
 
 TU-A, TU-B and TU-D are library-only, and run beside landing 5.
 
+## Results
+
+**TU-A, styles (2026-12-02).**
+- **What landed:** `style.brp`, with `Color`, `Style`, `PLAIN_STYLE`, the
+  sixteen colour constants, `styled`, `colored` and `style_sequence`, as
+  section 1 sets out. The module is an explicit import, not in the prelude.
+- **One refinement of the brief:** `style_sequence(PLAIN_STYLE)` is the
+  plain reset `ESC[0m`, not `ESC[0;m`, since an empty parameter list joins
+  to nothing after the reset.
+- **Size:** production +193 lines, tests +180.
+- **Tests:** 17 component tests check exact bytes at every colour boundary
+  (indexes 7, 8, 15 and 16; RGB 0 and 255). Changing underline's parameter
+  failed exactly the three tests that use it.
+- **Gates:** `make -C blorp test` passed with no e2e ceiling exceeded, and
+  the dispatched Seed workflow ran on the landing branch.
+
 ## Risks and unknowns
 
 - **Compile cost.** A constant of about a thousand ranges is evaluated by

@@ -18,6 +18,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `bytes`, `string` | byte sequences and text | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
+| `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
 | `json` | RFC 8259 JSON | pure |
 | `path` | logical paths | pure |
 | `concurrency` | the kernel under the thread pool: the locked cell `Guarded[T]` and `update` | no public API |
@@ -203,6 +204,16 @@ entry failing with terminal's own codes (1 for `InputNotATerminal`, 2 for `InUse
 or an errno negated; `terminal.read_input` takes nanoseconds and returns the bytes
 typed and then one tag byte (0 `Typed`, 1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`);
 and `terminal.size` returns columns times 65,536 plus rows.
+
+`style.brp` has terminal styles as data: the fixed union `Color` (`Default`,
+`Indexed(UInt8)` and `Rgb`), the fixed record `Style` (two colours and the
+attributes `bold`, `dim`, `italic`, `underline`, `strikethrough` and `reverse`),
+`PLAIN_STYLE` and the sixteen colours `BLACK` to `WHITE` and `BRIGHT_BLACK` to
+`BRIGHT_WHITE`. `styled(text, style)` returns the text between the SGR sequence
+and a reset, or unchanged for `PLAIN_STYLE`; `colored(text, color)` is its
+one-colour form; `style_sequence(style)` is the sequence alone: `ESC[`, a reset
+parameter `0`, the parameters (attributes, foreground, background) and `m`. Whether
+the terminal supports colour is not detected here.
 
 `console/` has one module per error type, and reads and writes `Bytes`:
 

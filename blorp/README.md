@@ -1763,6 +1763,29 @@ Terminal gotchas:
 - The timeout has no cap: a long one sleeps a day at a time.
 - One terminal scope at a time: a scope cannot start inside another (`InUse`).
 
+#### Terminal styles
+
+`style` is an explicit import, not part of the prelude. A `Style` is a value:
+two colours and the attributes `bold`, `dim`, `italic`, `underline`,
+`strikethrough` and `reverse`. A `Color` is `Default`, `Indexed(n)` of the
+256-colour palette (0 to 15 are the terminal's own, named `BLACK` to `WHITE`
+and `BRIGHT_BLACK` to `BRIGHT_WHITE`) or `Rgb(red, green, blue)`. Change a
+style by updating `PLAIN_STYLE`.
+
+```blorp
+import:
+    style: PLAIN_STYLE, RED, colored, styled
+
+print(colored("error", RED))
+print(styled("done", { PLAIN_STYLE | bold = True, underline = True }))
+```
+
+`styled` writes the style's escape sequence, the text and a reset, so what
+follows is plain; with `PLAIN_STYLE` it returns the text unchanged.
+`colored(text, color)` sets only the foreground. Neither checks that the
+terminal shows colour: a program that may write to a file or pipe should
+decide that itself.
+
 #### Paths and files
 
 A `Path` is a nonempty UTF-8 spelling with no NUL byte. `"a/b".to_path()` is the
