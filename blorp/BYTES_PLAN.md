@@ -223,9 +223,8 @@ written with `bytes`' `append_byte` and read with `get`.
 
 ### How `binary` depends on W5 and W6
 
-- **Integers** use `Bitwise` on Int, on main, and a mask with `to_uint8()`
-  until W5 L3's `wrapped_to_uint8`, which L3's brief swaps in. They can land
-  now.
+- **Integers** use `Bitwise` on Int and W5 L3's `wrapped_to_uint8`, both on
+  main. (The draft masked with `to_uint8()` until L3 landed.)
 - **binary64** uses W6's `to_bits` and `float_from_bits`. They are native
   labels in `float.brp`, which the seed reads. So their row in the builtin
   table (`syntax.brp`), with `evaluate` and `emit`, must reach the compiler
@@ -399,14 +398,12 @@ pure func int16_be_at(data: Bytes, offset: Int) -> Option[Int]:
         .map(pure func(value: Int) -> Int: value.signed(16))
 
 
--- The byte `shift` bits up. The mask leaves 0 to 255, so to_uint8 cannot
--- give None; W5 L3 replaces the two calls with wrapped_to_uint8.
+-- The byte `shift` bits up from value's lowest; wrapped_to_uint8 keeps the low
+-- 8 bits, so every Int has one.
 private pure func byte_of(value: Int, shift: Int) -> UInt8:
     value
         .shift_right(shift)
-        .bit_and(255)
-        .to_uint8()
-        .get_or(0)
+        .wrapped_to_uint8()
 
 
 private pure func written_big(data: Bytes, value: Int, width: Int) -> Bytes:
@@ -651,6 +648,30 @@ T, the toolkit, landed with this record.
   - `filter_all_kept`, 58,526 to 59,854;
   - `filter_none_kept`, 55,744 to 57,072;
   - `filter_some_kept`, 56,250 to 57,578.
+
+## B1 results
+
+B1, `binary`'s integer readers and writers with `append_bool`, landed after
+T.
+- **Lines:** `binary.brp` is 215 lines, within its 230.
+- **Tests:** `test_binary.brp`, nine cases, all passing. Writing the bound
+  as `offset + width <= length` fails exactly one, the `INT_MAX` case.
+- **Self-compile cost, loaded run:** `self-compile-cost <T> <B1> --rounds
+  3` under the same load: allocations +0, identical C, instructions +0.087%,
+  with base samples of 14,927, 14,950 and 15,068 million (0.9% apart)
+  against 14,920, 15,029 and 14,963 million, and an own-source row of
+  −0.044%.
+- **Self-compile cost, quiet run:** `self-compile-cost <T> <B1> --rounds 5`:
+  fixed-input allocations +0, instructions −0.049%, identical C; own-source
+  allocations +0.004%, instructions +0.021%. Within the ceiling.
+- **Run costs,** measured as T's were: 250,000 `uint32_le_at` reads cost
+  48.7 instructions each and 250,000 `append_int32_le` writes 120 each, with
+  no allocation past the data's growth, within the criterion's 60.
+- **Its bytes** come from `wrapped_to_uint8`, which landed with W5 L3 and
+  replaces the earlier mask and `to_uint8()`.
+- **Replayed onto main at `df4450270`,** with `---` doc blocks on every
+  public function, the README's module table taken from main plus a `binary`
+  row, and `byte_of` using `wrapped_to_uint8`.
 
 ## Decisions
 

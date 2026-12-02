@@ -424,9 +424,10 @@ done.
     return Option; names give the encoding and byte order; a writer for
     every reader; Float32's bits as natives, in W5's L1c.
   - **Landed:** T, the toolkit: `append_byte`, `index_of_byte`, `index_of`,
-    `occurs_at` and `split`.
-  - **Next:** B1, `binary`'s integers; then B2, its floats, unblocked now that W5's
-    L1c, L2 and L3 have landed.
+    `occurs_at` and `split`; and B1, `binary`'s integer readers and writers
+    in both byte orders.
+  - **Next:** B2, `binary`'s floats, unblocked now that W5's L1c, L2
+    and L3 have landed.
 
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
