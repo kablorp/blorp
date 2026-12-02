@@ -41,8 +41,9 @@ BMP and QOI, the FFI's `binary` encoders (W2), and `cbor` (F0).
 
 **Provenance:** an Apple M4, macOS 26.7.1, Apple clang 21.0.0; the compiler
 from `make -C blorp compiler` at `f20d41368`; main's library plus the draft
-code below, in a copy under the ignored `build/bytes-spike/`, with the
-programs, `measure.sh` and raw output. Each program is compiled with
+code below, in a library copy; the programs, `measure.sh`, the draft
+modules and raw output are kept in the main checkout's ignored
+`build/bytes-spike-2026-12-02/`. Each program is compiled with
 `--library-root <copy>`, then linked twice: at `-O0
 -DBLORP_MEMORY_DIAGNOSTICS=1`, run with `BLORP_LEAK_CHECK=strict` (all
 balanced), and at `-O2`, run under `/usr/bin/time -l`.

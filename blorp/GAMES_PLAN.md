@@ -1,6 +1,6 @@
 # Making Blorp ready for games
 
-Status: revision 14, 2026-12-02.
+Status: revision 15, 2026-12-02.
 - **Revisions 1 to 6:** two rounds of soundness and ergonomics review, then
   focused soundness reviews of each FFI change.
 - **Revision 7** reframes the plan, at Keith's word:
@@ -29,6 +29,7 @@ Status: revision 14, 2026-12-02.
 - **Revision 14,** at Keith's word (2026-12-02, `LIBRARY_DOMAINS_PLAN.md`
   LD9): the FFI is the only way out of Blorp that a program controls, and
   `builtin(...)` bodies are allowed only in the standard library (G35).
+- **Revision 15,** 2026-12-02: Spike W ran on macOS and X11 ("W1 results").
 
 Keith decides the items marked **G**. The rest are recommendations.
 
@@ -698,6 +699,166 @@ not a real display's, and on a Linux desktop if one is at hand.
   main-thread rule, X11's connection, the pixel order each expects, and
   scaling on high-density screens;
 - what C must hand back to Blorp: events, sizes and errors.
+
+### W1 results
+
+Spike W ran on 2026-12-02. Two C files, one per platform, implement the same
+five foreign functions and measure them. Neither uses a third-party library.
+
+**Where and how:**
+- **The code and raw output:** `build/spike-w-2026-12-02/` in the main
+  checkout, which git ignores: `window_macos.c`, `window_x11.c`,
+  `docker/Dockerfile` and one `.txt` per run.
+- **macOS:** an Apple M4, macOS 26.7.1, Apple clang 21.0.0, on the built-in
+  Retina display (scale 2).
+- **Linux:** the cached `blorp-test-linux-arm64` image (Ubuntu 24.04, GCC
+  13.3, libX11 1.8.7), plus `libx11-dev` and `xvfb` from Ubuntu's archive.
+  It ran in Docker Desktop's VM on the same M4, under Xvfb 21.1.12, so its
+  timings are neither a real display's nor steady: read them as orders of
+  magnitude. `blorp-test-linux26-amd64` (Ubuntu 26.04, GCC 15.2) built it
+  with `-Werror` and passed the colour check, under emulation, untimed.
+- **Each measurement** is 600 frames: an RGBA frame made in C, a `memcpy`
+  standing in for the FFI's copy, then `present` and `poll`. Times are
+  medians unless marked.
+
+```sh
+cd build/spike-w-2026-12-02
+clang -std=c11 -O2 -Wall -Wextra window_macos.c -o window_macos \
+    -framework AppKit -framework QuartzCore -framework IOSurface
+SPIKE_PRESENT=3 ./window_macos measure 1280 720    # also: colors, selftest, tracking, off-main
+docker build -t blorp-spike-w-x11:arm64 docker
+docker run --rm -v "$PWD":/spike -w /spike blorp-spike-w-x11:arm64 sh -c '
+    cc -std=c11 -O2 -Wall -Wextra window_x11.c -o /tmp/window_x11 -lX11 &&
+    (Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp &) && sleep 1 &&
+    DISPLAY=:99 /tmp/window_x11 measure 1280 720'   # also: colors, selftest, thread, backpressure
+```
+
+**A present,** each frame stretched to a window of 1280×720 points on macOS
+(2560×1440 pixels) and 1280×720 pixels on X11:
+
+| Frame | macOS, CGImage | macOS, IOSurface | X11, `XPutImage` | The FFI's copy |
+| --- | --- | --- | --- | --- |
+| 640×360 | 1.2 ms | 0.07 to 0.19 ms | 2.8 ms | 0.03 ms |
+| 1280×720 | 4.4 ms | 0.30 to 0.61 ms | 2.7 ms | 0.16 to 0.32 ms |
+| 1920×1080 | 9.7 ms | 0.58 to 1.04 ms | 3.1 ms | 0.5 to 1.1 ms |
+
+- **macOS presents through an IOSurface.** The adapter copies the frame into
+  one of three IOSurfaces in turn and sets it as the content view's layer's
+  `contents`, which `CALayer.h` documents ("typically a CGImageRef or an
+  IOSurfaceRef"). The layer stretches it with nearest-neighbour filtering. A
+  CGImage costs 6 to 17 times as much, in colour matching and Core
+  Animation's own copy, and shifted pure green to (3, 255, 0).
+- **X11's cost follows the window, not the frame.** Core X11 neither scales
+  nor takes RGBA, so the adapter scales by nearest neighbour into a
+  window-sized image in the visual's format. That alone took 0.8 to 1.2 ms
+  at 1280×720 and 2.1 to 3.6 ms at 1920×1080, and the transfer the rest.
+  A 640×360 window took 0.6 to 1.1 ms a present, and a 1920×1080 window 6.6
+  to 8.3 ms. MIT-SHM (`libXext`) took 1.2 to 2.6 ms at 1280×720 and 4.0 to
+  6.9 ms at 1920×1080, waiting for the server each time.
+- **The FFI's copy** is what W2 estimated: under 0.35 ms at 1280×720, and
+  0.5 to 1.1 ms at 1920×1080.
+
+**Pacing at 60 fps,** by sleeping to each frame's deadline, with a
+1280×720 frame:
+- macOS: 59.99 to 60.00 fps; intervals 16.67 ms, p99 17.6 ms, max 17.7 ms.
+  Each wake came about 1 ms late, which the timer's coalescing explains.
+- X11 under Xvfb in the VM: 59.98 fps; p99 22.8 ms, max 58 ms. Each wake came
+  2.6 ms late, with a p99 of 39 ms. That is the VM, not X11.
+- No vertical sync on either: Core Animation shows a layer's contents at
+  its next frame, and core X11 has no sync to offer.
+
+**What blocks:**
+- **macOS:**
+  - `poll` drains with `nextEventMatchingMask:` and a `distantPast` date,
+    which never waits: median 0.02 to 0.05 ms, max 7 to 12 ms. The first
+    poll after open took 45 to 125 ms, while the app activates.
+  - **A live resize holds `poll`.** A mouse down on the window's edge or
+    corner makes `sendEvent:` run AppKit's own tracking loop until the mouse
+    comes up: 403 to 407 ms, with the release posted at 400 ms. A drag of the
+    title bar does not hold it; the window server moves the window.
+  - `present`, `size` and `close` wait for no input: `present`'s worst was
+    7 ms and `close`'s 21 ms. `open` took 150 to 530 ms, once.
+- **X11:**
+  - `poll` reads only what `XPending` says has arrived, so `XNextEvent`
+    never waits: at most 0.04 to 0.13 ms.
+  - **`present` waits while the server reads the frame.** `XPutImage`
+    writes to the server's socket. Back to back, 600 presents of a 1280×720
+    window ran at the server's pace, 2.7 ms each, and an `XSync` afterwards
+    waited 0.1 ms. A stalled server would stall the carrier.
+  - `XOpenDisplay` with no server listening returned NULL at once, and
+    `open` an error code. A remote display's connect timeout was not tried.
+
+**Threads:**
+- **macOS requires the main thread.** An `NSWindow` made on a second thread
+  aborts the process (exit 134): "NSWindow should only be instantiated on the
+  main thread!". C cannot catch an Objective-C exception, so the adapter
+  checks `pthread_main_np()` first and returns an error code.
+- **X11 has no main-thread rule.** A second thread opened, presented,
+  polled and closed with no `XInitThreads`, since one thread used the
+  connection.
+
+**Link flags:**
+- macOS: `-framework AppKit -framework QuartzCore -framework IOSurface`.
+  CoreGraphics, CoreFoundation and the Objective-C runtime come through
+  AppKit, checked with `-fno-modules -fno-autolink`.
+- Linux: `-lX11`. Building needs `libx11-dev`, and CI needs `xvfb`.
+
+**The foreign surface.** Both adapters define exactly these, in W2's type
+forms, so the Blorp side never names a platform:
+
+```c
+/* open(width, height, title: List[UInt8]) -> Int: a handle, or a negative error code */
+int64_t blorp_window_open(int64_t width, int64_t height, uint8_t *title, int64_t title_length);
+/* present(window, pixels: List[UInt8], width, height) -> Int: RGBA, top row first */
+int64_t blorp_window_present(int64_t window, uint8_t *pixels, int64_t length, int64_t width, int64_t height);
+/* poll(window) -> List[UInt8]: the events since the last poll, as CBOR (G23) */
+int64_t blorp_window_poll(int64_t window, uint8_t **data);
+/* size(window) -> List[Int]: width and height in points, then in pixels */
+int64_t blorp_window_size(int64_t window, int64_t **data);
+/* close(window) -> Int */
+int64_t blorp_window_close(int64_t window);
+```
+
+**Where the platforms differ, and how the surface hides it:**
+
+| Difference | macOS | X11 | The surface |
+| --- | --- | --- | --- |
+| Thread | main thread only, or abort | any one thread per connection | `open` returns an error code off the main thread (G10 keeps foreign calls on `main`'s carrier) |
+| Connection | implicit | `XOpenDisplay(NULL)`, from `DISPLAY` | `open` returns an error code with no display |
+| Pixel order | IOSurface `'BGRA'`, a swizzle in C (`'RGBA'` also displayed correctly on 26.7) | the visual's masks, here `ff0000`, `00ff00`, `0000ff`, least significant byte first | always RGBA in; `open` refuses a visual that is not 24- or 32-bit TrueColor |
+| Scaling | the layer stretches, in points; scale 2 handled by Core Animation | none: the adapter scales while converting | a frame of any size stretches to the window |
+| Size | points and a backing scale | pixels only | `size` returns points, then pixels; on X11 they are equal |
+| Coordinates | points from the bottom left | pixels from the top left | events carry positions in the frame's pixels from the top left |
+| Key codes | virtual key codes (`a` is 0) | evdev codes plus 8 (`a` is 38) | each adapter maps to one shared table of key codes |
+| Close | the delegate's `windowShouldClose:` | `WM_DELETE_WINDOW` | a close-requested event; the program decides |
+
+**What C hands back:** events from `poll` as CBOR (key down and up, mouse
+moved and buttons, resized, close requested), a size, and negative error
+codes: not the main thread, already open, a bad size or length, no window,
+no display, and an unsupported visual. Self-tests posted a key down and up,
+a move and a click, a resize and a close on each platform, and `poll`
+reported each.
+
+**Not checked:** a real Linux display; whether GitHub's macOS-15 runner can
+open a window (W3's brief runs it there); text input and key repeat; full
+screen; more than one window; and whether App Nap slows a hidden window's
+sleeps.
+
+**For W2:** the window layer never waits for I/O. It holds its carrier in
+two bounded cases: a live resize, for as long as the user holds the mouse,
+and an X server reading a frame. The FFI plan decides G10's `blocking` mark
+from these.
+
+**For W3:**
+- **A resizable window** stalls the program during a drag on macOS. W3
+  decides between a window the user cannot resize, which games usually are,
+  and documenting the stall.
+- **X11's present at 1920×1080** costs 6.6 to 8.3 ms under Xvfb. A faster
+  path needs MIT-SHM, from `libXext`, which G34's "libX11" did not name. W3
+  measures on a real display before asking Keith.
+- **macOS's `'RGBA'` IOSurface** saves the swizzle, up to 0.17 ms, but
+  `'BGRA'` is Core Animation's documented format. W3 keeps `'BGRA'` unless
+  `'RGBA'` is checked on macOS 15.
 
 ## W2: the FFI
 

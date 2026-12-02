@@ -352,7 +352,10 @@ done.
     - the `^` power operator, with an `Exponentiable` trait and `E ^ x` in
       place of `exp`: [`POWER_OPERATOR_PLAN.md`](POWER_OPERATOR_PLAN.md),
       landed as `72f7edbe6` on 2026-12-01;
-    - Spike W, a window in plain C.
+    - Spike W, a window in plain C, ran on 2026-12-02 on macOS and X11
+      ("W1 results"): IOSurface presents on macOS, a live resize that holds
+      `poll`, and five foreign functions both adapters define. The FFI plan
+      is next.
 
     The plan's "Handing this plan to an implementer" lists which landings
     are ready to brief.
@@ -392,8 +395,8 @@ done.
     - the pure ports and foundations of the plan's step 2, each a small
       landing with its own brief: the web foundations, in
       `WEB_FOUNDATIONS_PLAN.md` once it lands; the Bytes and `binary`
-      design, proposed in `BYTES_PLAN.md` (below); Spike W; and the FFI
-      plan;
+      design, proposed in `BYTES_PLAN.md` (below); Spike W, done
+      (`GAMES_PLAN.md` W1); and the FFI plan;
     - TUIs, by [`TUI_PLAN.md`](TUI_PLAN.md), below.
 
 - **Terminal UIs:** [`TUI_PLAN.md`](TUI_PLAN.md).
