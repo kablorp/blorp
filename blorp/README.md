@@ -2269,23 +2269,27 @@ the output may already be new.
    stored managed occurrence gets its own obligation, and an argument stays
    alive until the call's result owner exists. A managed parameter is owned
    when its value can reach an in-place update (`append`, `set`, `concat`,
-   String `+`, `append_int`) or another owned parameter, and a call moves the
-   caller's owner there at its last use. These labels change where a program
-   copies, never what it computes. An obligation ends at its last use, where
-   a move takes it or a drop ends it, except one that a loop iteration
-   inherits but never reads, such as a field a `while` condition read: that
-   one ends at the back edge. So an update (`append`, `set`, `concat`, `+`)
-   reuses its operand when no later code can read the old value and no such
-   owner still holds it; otherwise it copies. A record or tuple that is a
-   heap object (one that holds more than one String, List, function or
-   heap-stored value, or contains itself), and a lambda bound to a name,
-   allocate each time they are built, with one exception. When an owner of
-   such a record ends and the same block later builds a record of the same
-   type, with no `break` or `continue` between, `own` pairs the two, as it
-   pairs an owner of a union that contains itself with a later value of that
-   union, of any variant: at run time the drop keeps the record's cell or the
-   union's node if nothing else holds it, and the construction fills it. A
-   constant read borrows the constant's static storage, which is never freed.
+   String `+`, `append_int`) or another owned parameter, or when its function
+   rebuilds it: the parameter is a heap record or a union that contains
+   itself, an arm of a match on it builds a value of its type, or a block
+   reads one of its fields and then builds one, and owning it lets that value
+   fill its cell (below). A call moves the caller's owner there at its last
+   use. These labels change where a program copies, never what it computes.
+   An obligation ends at its last use, where a move takes it or a drop ends
+   it, except one that a loop iteration inherits but never reads, such as a
+   field a `while` condition read: that one ends at the back edge. So an
+   update (`append`, `set`, `concat`, `+`) reuses its operand when no later
+   code can read the old value and no such owner still holds it; otherwise it
+   copies. A record or tuple that is a heap object (one that holds more than
+   one String, List, function or heap-stored value, or contains itself), and
+   a lambda bound to a name, allocate each time they are built, with one
+   exception. When an owner of such a record ends and the same block later
+   builds a record of the same type, with no `break` or `continue` between,
+   `own` pairs the two, as it pairs an owner of a union that contains itself
+   with a later value of that union, of any variant: at run time the drop
+   keeps the record's cell or the union's node if nothing else holds it, and
+   the construction fills it. A constant read borrows the constant's static
+   storage, which is never freed.
 9. **Verify** ([`verify`](src/common/codegen/verify/verify.brp)) checks the ownership IR
    independently and alone produces a `VerifiedProgram`. It rejects dead or
    wrong owners, invalid borrows, undischarged obligations, calls that disagree

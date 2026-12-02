@@ -1,0 +1,266 @@
+---
+Label solving owns a parameter whose counted cell its own function rebuilds:
+the parameter is tried owned when a join matches it, or a block reads one of
+its fields, and that block then builds a value of the same cell. The label is
+kept only where the drop before that construction pairs with it under the
+labels being tried. Each test reads the published labels and the cells
+released for reuse from real insertion.
+---
+import:
+    bool: and
+    list: repeat
+    test: TestSuite
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../support/list_update_inputs: owned_source
+    ./reuse_pairings: function_named, operation_lists, parameter_owner, released_owners
+
+
+-- Chain contains itself, so each of its values is a counted node; Bag holds
+-- two Lists, so it is a counted record.
+private DECLARATIONS: String =
+    |union Chain:
+    |    Link(Int, Chain)
+    |    End
+    |record Bag { items: List[Int], extra: List[Int] }
+    |pure func plus(left: Int, right: Int) -> Int:
+    |    builtin("int.add")
+    |pure func built(count: Int) -> Chain:
+    |    var chain: Chain = End
+    |    for value in 0..count:
+    |        chain = Link(value, chain)
+    |    chain
+    |pure func head(chain: Chain) -> Int:
+    |    match chain:
+    |        Link(value, _): value
+    |        End: 0
+    |
+
+
+-- `name`'s function in `body`'s program, once insertion and verification
+-- both accept the program.
+private pure func verified_function(body: String, name: String) -> Option[own.OwnedFunction]:
+    match owned_source(DECLARATIONS + body):
+        Err(_):
+            None
+        Ok(program):
+            if verify(program).is_ok():
+                program.function_named(name)
+            else:
+                None
+
+
+-- `function` owns none of its parameters, by its published rows.
+private pure func borrows_its_parameters(function: own.OwnedFunction) -> Bool:
+    function.parameters.all(pure func(row): own.parameter_owned(row).not())
+
+
+-- `name` in `body` owns none of its parameters. A value it owns otherwise may
+-- still release its cell.
+private pure func stays_borrowed(body: String, name: String) -> Bool:
+    match verified_function(body, name):
+        None: False
+        Some(function): borrows_its_parameters(function)
+
+
+-- `name` in `body` owns its one parameter and releases its cell `releases`
+-- times, once in each list that rebuilds it.
+private pure func owns_and_releases(body: String, name: String, releases: Int) -> Bool:
+    match verified_function(body, name):
+        None:
+            False
+        Some(function):
+            match parameter_owner(function):
+                None: False
+                Some(owner): released_owners(function) == repeat(owner, releases)
+
+
+-- How many call arguments of `function` pass an obligation, across all its lists.
+private pure func consumed_arguments(function: own.OwnedFunction) -> Int:
+    var count = 0
+
+    for operations in operation_lists(function.operations):
+        for operation in operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(_, arguments):
+                            for argument in arguments:
+                                match argument:
+                                    own.ConsumedArgument(_, _): count = count + 1
+                                    _: void
+                        _:
+                            void
+                _:
+                    void
+
+    count
+
+
+-- `bumped` only matches its chain, so nothing else would make it owned. Owned,
+-- the chain is dropped at the start of each arm, and the arm's construction
+-- refills its node.
+pure func test_a_parameter_its_join_arm_rebuilds_is_owned() -> Bool:
+    body: String =
+        |pure func bumped(chain: Chain) -> Chain:
+        |    match chain:
+        |        Link(value, rest): Link(plus(value, 1), rest)
+        |        End: End
+        |func main() -> Int:
+        |    head(bumped(built(3)))
+        |
+
+    owns_and_releases(body, "bumped", 2)
+
+
+-- The bag's last use is the read of its items, so its drop comes before the
+-- construction, which refills its cell.
+pure func test_a_parameter_whose_field_a_block_reads_before_rebuilding_is_owned() -> Bool:
+    body: String =
+        |pure func refreshed(bag: Bag) -> Bag:
+        |    count = length(bag.items)
+        |    { items = [count], extra = [] }
+        |func main() -> Int:
+        |    length(refreshed({ items = [1], extra = [2] }).items)
+        |
+
+    owns_and_releases(body, "refreshed", 1)
+
+
+-- Neither function builds a value of its parameter's cell.
+pure func test_a_parameter_only_read_stays_borrowed() -> Bool:
+    body: String =
+        |pure func size(bag: Bag) -> Int:
+        |    length(bag.items)
+        |func main() -> Int:
+        |    plus(size({ items = [1], extra = [2] }), head(built(3)))
+        |
+
+    and(stays_borrowed(body, "size"), stays_borrowed(body, "head"))
+
+
+-- The bag's items are read in the function's block, but a Bag is built only
+-- in the arms of the `if` that follows, which are other blocks, so the read
+-- nominates nothing. Owned, the bag's last use in the first arm would be the
+-- call to `size`, and its drop would pair with that arm's Bag.
+pure func test_a_field_read_does_not_nominate_a_construction_in_a_nested_arm() -> Bool:
+    body: String =
+        |pure func size(bag: Bag) -> Int:
+        |    length(bag.items)
+        |pure func resized(bag: Bag, grow: Bool) -> Bag:
+        |    count = length(bag.items)
+        |    if grow:
+        |        total = size(bag)
+        |        { items = [total], extra = [] }
+        |    else:
+        |        { items = [count], extra = [] }
+        |func main() -> Int:
+        |    length(resized({ items = [1], extra = [2] }, True).items)
+        |
+
+    stays_borrowed(body, "resized")
+
+
+-- `both` reads its bag and then builds a Bag, so label solving tries the bag
+-- owned. It reads the bag again after the construction, so the bag's drop
+-- comes after it: nothing pairs, and the label is not kept.
+pure func test_a_nominated_parameter_whose_rebuild_cannot_pair_stays_borrowed() -> Bool:
+    body: String =
+        |pure func both(bag: Bag) -> Int:
+        |    count = length(bag.items)
+        |    next: Bag = { items = [count], extra = [] }
+        |    plus(length(next.items), length(bag.extra))
+        |func main() -> Int:
+        |    both({ items = [1], extra = [2] })
+        |
+
+    stays_borrowed(body, "both")
+
+
+-- The inner match's scrutinee `rest` comes from the chain, and its arms build
+-- Chains, but only the parameter itself is nominated. Nothing else in
+-- `second_bumped` builds a Chain, so the chain stays borrowed.
+pure func test_a_value_derived_from_a_parameter_does_not_count() -> Bool:
+    body: String =
+        |pure func second_bumped(chain: Chain) -> Chain:
+        |    match chain:
+        |        Link(_, rest):
+        |            match rest:
+        |                Link(value, tail): Link(plus(value, 1), tail)
+        |                End: End
+        |        End: chain
+        |func main() -> Int:
+        |    head(second_bumped(built(3)))
+        |
+
+    stays_borrowed(body, "second_bumped")
+
+
+-- Once `doubled` owns its chain, the arm input `rest` is its last use at the
+-- recursive call, which now takes an owned argument, so `rest` moves there.
+pure func test_recursion_owns_the_recursive_argument() -> Bool:
+    body: String =
+        |pure func doubled(chain: Chain) -> Chain:
+        |    match chain:
+        |        Link(value, rest): Link(plus(value, value), doubled(rest))
+        |        End: End
+        |func main() -> Int:
+        |    head(doubled(built(3)))
+        |
+
+    match verified_function(body, "doubled"):
+        None:
+            False
+        Some(function):
+            and(consumed_arguments(function) == 1, owns_and_releases(body, "doubled", 2))
+
+
+-- A body taken as a callable keeps the borrowed callable ABI, though each of
+-- its arms rebuilds the chain it matches. Borrowed, it ends no owner of the
+-- chain, so no arm releases a node.
+pure func test_a_taken_instance_keeps_its_borrowed_abi() -> Bool:
+    body: String =
+        |pure func bumped(chain: Chain) -> Chain:
+        |    match chain:
+        |        Link(value, rest): Link(plus(value, 1), rest)
+        |        End: End
+        |func main(arguments: List[String]) -> Int:
+        |    callbacks: List[pure (Chain) -> Chain] = [bumped]
+        |    match callbacks:
+        |        [callback]: head(callback(built(3)))
+        |        _: length(arguments)
+        |
+
+    match verified_function(body, "bumped"):
+        None: False
+        Some(function): and(borrows_its_parameters(function), released_owners(function).is_empty())
+
+
+TESTS: TestSuite = {
+    description = "Label solving owns a parameter whose cell its function rebuilds",
+    tests = [
+        (
+            "a parameter its join arm rebuilds is owned",
+            test_a_parameter_its_join_arm_rebuilds_is_owned
+        ),
+        (
+            "a parameter whose field a block reads before rebuilding is owned",
+            test_a_parameter_whose_field_a_block_reads_before_rebuilding_is_owned
+        ),
+        ("a parameter only read stays borrowed", test_a_parameter_only_read_stays_borrowed),
+        (
+            "a field read does not nominate a construction in a nested arm",
+            test_a_field_read_does_not_nominate_a_construction_in_a_nested_arm
+        ),
+        (
+            "a nominated parameter whose rebuild cannot pair stays borrowed",
+            test_a_nominated_parameter_whose_rebuild_cannot_pair_stays_borrowed
+        ),
+        (
+            "a value derived from a parameter does not count",
+            test_a_value_derived_from_a_parameter_does_not_count
+        ),
+        ("recursion owns the recursive argument", test_recursion_owns_the_recursive_argument),
+        ("a taken instance keeps its borrowed ABI", test_a_taken_instance_keeps_its_borrowed_abi)
+    ]
+}

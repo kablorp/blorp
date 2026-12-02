@@ -3767,19 +3767,28 @@ private pure func nearest_release(
     nearest
 
 
--- One walk of a finished function's operations, in dense owner and value
--- order, projects its owner-type table and pairs, in each list, a construction
--- of a counted record or of any variant of a boxed union with the nearest
--- earlier unpaired drop of a value in the same counted cell, if nothing between
--- them may leave the list. A boxed union's one node fits every variant, so an
--- End can refill a Link. Kernel cells and inline unions have no counted cell,
--- so never pair: a reused kernel cell would skip its lock's init. Only a
--- function with a pairing is rebuilt.
-private pure func publish_function(
+-- A function's owner-type table, and the drops its lists pair with later
+-- constructions that refill their cells.
+private record CellPairings {
+    owner_types: List[TypeRef],
+    pairings: List[ReusePairing]
+}
+
+
+-- One walk of a function's operations, in dense owner and value order,
+-- projects its owner-type table and pairs, in each list, a construction of a
+-- counted record or of any variant of a boxed union with the nearest earlier
+-- unpaired drop of a value in the same counted cell, if nothing between them
+-- may leave the list. A boxed union's one node fits every variant, so an End
+-- can refill a Link. Kernel cells and inline unions have no counted cell, so
+-- never pair: a reused kernel cell would skip its lock's init. Publication
+-- applies the pairings, and label solving reads them to confirm a parameter
+-- nominated for its cell.
+private pure func cell_pairings(
     function: FunctionBody,
     records: List[ConcreteRecord],
     unions: List[ConcreteUnion]
-) -> Result[OwnedFunction, Diagnostic]:
+) -> Result[CellPairings, Diagnostic]:
     blocks = function.operations.ownership_blocks()
     var values: List[TypeRef] = []
     var owners: List[TypeRef] = []
@@ -3893,9 +3902,20 @@ private pure func publish_function(
         if failure.is_some():
             break
 
-    _: Void ?= match failure:
+    match failure:
         Some(error): Err(error)
-        None: Ok(void)
+        None: Ok({ owner_types = owners, pairings = pairings })
+
+
+-- The function with its cell pairings applied, and its owner-type table. Only
+-- a function with a pairing is rebuilt.
+private pure func publish_function(
+    function: FunctionBody,
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion]
+) -> Result[OwnedFunction, Diagnostic]:
+    paired ?= function.cell_pairings(records, unions)
+    pairings = paired.pairings
 
     operations: List[OwnershipOperation] ?= if pairings.is_empty():
         Ok(function.operations)
@@ -3912,7 +3932,7 @@ private pure func publish_function(
         label = function.label,
         parameters = function.parameters,
         return_type = function.return_type,
-        owner_types = owners,
+        owner_types = paired.owner_types,
         operations = operations,
         result = function.result
     })
@@ -4187,13 +4207,18 @@ private pure func row_at[T](rows: List[T], index: Int) -> Result[T, Diagnostic]:
 -- Parameter p reaches reuse when its owner, or an owner carrying its
 -- obligation, is consumed at a reusing runtime operand, an owned user
 -- position or a kernel cell's owned operand, whose value a later take moves
--- out to update in place. An owner carries p's obligation when a loop
--- header, join input or join or loop output takes it, when a construction
--- stores a carrier of it, or when it was acquired from a carrier that is then
--- dropped before the acquisition is consumed: the acquisition may then hold
--- the only reference. An acquisition consumed while its carrier is still
--- live, or a carrier that is only dropped or returned, reaches nothing.
-private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[Bool], Diagnostic]:
+-- out to update in place, or when a drop of it is one of `pairings`, whose
+-- release keeps its cell for a construction to refill. An owner carries p's
+-- obligation when a loop header, join input or join or loop output takes it,
+-- when a construction stores a carrier of it, or when it was acquired from a
+-- carrier that is then dropped before the acquisition is consumed: the
+-- acquisition may then hold the only reference. An acquisition consumed while
+-- its carrier is still live, or a carrier that is only returned or dropped
+-- without a pairing, reaches nothing.
+private pure func reached_parameters(
+    inserted: InsertedFunction,
+    pairings: List[ReusePairing]
+) -> Result[List[Bool], Diagnostic]:
     unset: Option[Int] = None
     var carrier = repeat(unset, inserted.owner_count)
     var pending = repeat(unset, inserted.owner_count)
@@ -4394,6 +4419,12 @@ private pure func reached_parameters(inserted: InsertedFunction) -> Result[List[
                                 Ok(None):
                                     void
                                 Ok(Some(origin)):
+                                    -- A paired drop consumes its owner, as a
+                                    -- consumed argument does.
+                                    for pairing in pairings:
+                                        if pairing.owner == owner:
+                                            reached = reached.set(origin, True)
+
                                     if pending_count > 0:
                                         var acquired = 0
 
@@ -4587,14 +4618,43 @@ private record CallEdge {
 
 
 -- One function's calls as the inference reads them: the parameters that may
--- reach a reusing runtime operand or a kernel cell's owned operand, its user
--- calls, and the instances it takes as callables or a join or parallel map
--- calls, which keep the borrowed callable ABI.
+-- reach a reusing runtime operand or a kernel cell's owned operand, or whose
+-- counted cell the function may rebuild, its user calls, and the instances it
+-- takes as callables or a join or parallel map calls, which keep the borrowed
+-- callable ABI.
 private record CallFacts {
     reusing: List[Bool],
+    -- Some parameter is nominated for the cell its function rebuilds, so the
+    -- function's analyses pair cells to confirm it.
+    rebuilds_a_parameter: Bool,
     calls: List[CallEdge],
     taken: List[Int]
 }
+
+
+-- A parameter whose value lives in a counted cell, by the value its
+-- ParameterValue defines.
+private fixed record CountedParameter {
+    value: ValueId,
+    position: Int,
+    cell: CountedCell
+}
+
+
+-- The counted parameter whose own value `value` is. A value derived from a
+-- parameter is not it: only the parameter's own node is released when it is
+-- owned.
+private pure func parameter_of(
+    parameters: List[CountedParameter],
+    value: ValueId
+) -> Option[CountedParameter]:
+    var found: Option[CountedParameter] = None
+
+    for parameter in parameters:
+        if parameter.value == value:
+            found = Some(parameter)
+
+    found
 
 
 -- What the scan writes for one value a join or loop introduces.
@@ -4604,10 +4664,12 @@ private record CarriedValue {
 }
 
 
--- A block the scan visits, then its loop tail, if it ends in one.
+-- A block the scan visits, then its loop tail, if it ends in one, with the
+-- counted parameter its join's scrutinee is, when it is a join's arm.
 private record ScannedBlock {
     steps: List[LoweredStep],
-    tail: Option[lower.LoopTail]
+    tail: Option[lower.LoopTail],
+    matched_parameter: Option[CountedParameter]
 }
 
 
@@ -4650,17 +4712,28 @@ private pure func carried_by(
 -- so every value a step reads is already written. Values are numbered depth
 -- first, so the table grows past values that are written later; until then
 -- those rows hold the lattice's bottom.
+--
+-- A parameter in a counted cell is nominated when a block either is an arm of
+-- a join whose scrutinee is the parameter, or reads one of its fields, and
+-- then builds a value of its cell: owning it may let that construction refill
+-- its cell. Label solving keeps the label only where a pairing confirms it.
 private pure func call_facts(
     function: LoweredFunction,
-    caller: Int
+    caller: Int,
+    records: List[ConcreteRecord],
+    unions: List[ConcreteUnion]
 ) -> Result[CallFacts, Diagnostic]:
     unreached: Bool = False
     var reusing = repeat(unreached, function.signature.parameters.length())
+    var rebuilds_a_parameter: Bool = False
+    -- A list literal allocates, so blocks that rebuild nothing share this one.
+    no_parameters: List[CountedParameter] = []
+    var counted = no_parameters
     var calls: List[CallEdge] = []
     var taken: List[Int] = []
     var table: List[Carried] = []
     var failure: Option[Diagnostic] = None
-    start: ScannedBlock = { steps = function.steps, tail = None }
+    start: ScannedBlock = { steps = function.steps, tail = None, matched_parameter = None }
     var blocks: List[ScannedBlock] = [start]
     var next = 0
 
@@ -4672,11 +4745,49 @@ private pure func call_facts(
             None:
                 failure = Some(internal_error(compiler_span(), "ownership scan block is missing"))
             Some(scanned):
+                -- The counted parameters this block has matched or read a field of.
+                var rebuilding: List[CountedParameter] = match scanned.matched_parameter:
+                    Some(parameter): [parameter]
+                    None: no_parameters
+
                 for step in scanned.steps:
                     match step:
                         Define(definition):
+                            -- A construction of a cell this block matched or read a
+                            -- field of nominates that parameter.
+                            match definition.operation:
+                                ReadRecordFieldValue(_, parent):
+                                    match (
+                                        counted.parameter_of(parent),
+                                        rebuilding.parameter_of(parent)
+                                    ):
+                                        (Some(parameter), None):
+                                            rebuilding = rebuilding.append(parameter)
+                                        _:
+                                            void
+                                ConstructValue(_, _) | ConstructRecordValue(_, _):
+                                    if rebuilding.length() > 0:
+                                        built = definition.value_type.counted_cell(records, unions)
+
+                                        for parameter in rebuilding:
+                                            if Some(parameter.cell) == built:
+                                                reusing = reusing.set(parameter.position, True)
+                                                rebuilds_a_parameter = True
+                                _:
+                                    void
+
                             produced: Result[Carried, Diagnostic] = match definition.operation:
                                 ParameterValue(position):
+                                    match definition.value_type.counted_cell(records, unions):
+                                        Some(cell):
+                                            counted = counted.append({
+                                                value = definition.id,
+                                                position = position,
+                                                cell = cell
+                                            })
+                                        None:
+                                            void
+
                                     Ok(CarriesParameter(position))
                                 ReadRecordFieldValue(_, parent) | PayloadValue(_, parent) | ListElementValue(_, parent):
                                     table.row_at(parent.value_number())
@@ -4774,6 +4885,10 @@ private pure func call_facts(
                                             }
                                         )
 
+                                    matched_parameter = counted.parameter_of(
+                                        join.selection.scrutinee
+                                    )
+
                                     for arm in join.arms:
                                         introduced = introduced.concat(
                                             arm.inputs.map(
@@ -4790,7 +4905,8 @@ private pure func call_facts(
 
                                         blocks = blocks.append({
                                             steps = arm.steps,
-                                            tail = exit_tail
+                                            tail = exit_tail,
+                                            matched_parameter = matched_parameter
                                         })
 
                                     for written in introduced:
@@ -4846,7 +4962,8 @@ private pure func call_facts(
 
                                     blocks = blocks.append({
                                         steps = loop.body.steps,
-                                        tail = Some(loop.body.tail)
+                                        tail = Some(loop.body.tail),
+                                        matched_parameter = None
                                     })
 
                 match scanned.tail:
@@ -4864,14 +4981,22 @@ private pure func call_facts(
 
                                     blocks = blocks.append({
                                         steps = arm.body.steps,
-                                        tail = Some(arm.body.tail)
+                                        tail = Some(arm.body.tail),
+                                        matched_parameter = None
                                     })
                     _:
                         void
 
     match failure:
-        Some(error): Err(error)
-        None: Ok({ reusing = reusing, calls = calls, taken = taken })
+        Some(error):
+            Err(error)
+        None:
+            Ok({
+                reusing = reusing,
+                rebuilds_a_parameter = rebuilds_a_parameter,
+                calls = calls,
+                taken = taken
+            })
 
 
 -- Labels only add owned positions, so two rows of one function compare by
@@ -4946,6 +5071,7 @@ private record Analysis {
 
 private pure func analyse(
     function: LoweredFunction,
+    rebuilds_a_parameter: Bool,
     tried: List[OwnedParameter],
     current: List[OwnedParameter],
     labels: List[List[OwnedParameter]],
@@ -4958,7 +5084,17 @@ private pure func analyse(
         records
     )
 
-    reached ?= inserted.reached_parameters()
+    -- A parameter nominated for the cell its function rebuilds is confirmed
+    -- only by a pairing on this insertion: a paired drop consumes its owner.
+    -- Only such a function pairs here, which bounds the walk's cost.
+    pairings: List[ReusePairing] ?= if rebuilds_a_parameter:
+        inserted.function
+            .cell_pairings(records, unions)
+            .map(pure func(found): found.pairings)
+    else:
+        Ok([])
+
+    reached ?= inserted.reached_parameters(pairings)
     merged ?= current.owning_rows(reached)
     Ok({ inserted = inserted, merged = merged })
 
@@ -4975,8 +5111,9 @@ private record Instance {
 
 -- The labels of every instance, solved. Each instance is analysed with its
 -- labels plus every managed parameter of an unpinned instance that the scan
--- says may reach an in-place operand or a cell's owned operand provisionally
--- owned, and keeps those whose owners the reach walk finds consumed. Labels
+-- says may reach an in-place operand or a cell's owned operand, or whose cell
+-- it may rebuild, provisionally owned, and keeps those whose owners the reach
+-- walk finds consumed or released for reuse. Labels
 -- only flip from borrowed to owned, so each parameter flips at most once. A
 -- flip re-analyses only the callers that pass a parameter into the flipped
 -- position, and every caller drops its kept insertion, whose calls to the
@@ -5081,6 +5218,7 @@ private pure func solve_labels(
                                 .and(tried.owned_count() > current.owned_count())
                         ):
                             match instance.function.analyse(
+                                instance.facts.rebuilds_a_parameter,
                                 tried,
                                 current,
                                 labels,
@@ -5156,7 +5294,7 @@ private pure func inserted_instances(
 
     for function in contents.functions:
         match (
-            function.call_facts(scanned.length()),
+            function.call_facts(scanned.length(), contents.records, contents.unions),
             function.signature.parameters.borrowed_rows(contents.unions, contents.records)
         ):
             (Ok(found), Ok(rows)):
@@ -5264,17 +5402,21 @@ pure func insert_ownership(
 
 
 -- For tests: how many owned labels of the inferred program its final
--- insertion never consumes. Each would cost every caller an acquisition.
+-- insertion never consumes, a paired drop counting as consumption. Each would
+-- cost every caller an acquisition.
 pure func unconsumed_owned_labels(program: LoweredProgram) -> Result[Int, Diagnostic]:
-    inserted ?= program
-        .lowered_functions()
-        .inserted_instances(InferredLabels)
+    contents = program.lowered_functions()
+    inserted ?= contents.inserted_instances(InferredLabels)
 
     var unconsumed = 0
     var failure: Option[Diagnostic] = None
 
     for function in inserted:
-        match function.reached_parameters():
+        match (
+            function.function
+                .cell_pairings(contents.records, contents.unions)
+                .and_then(pure func(found): function.reached_parameters(found.pairings))
+        ):
             Err(error):
                 failure = Some(error)
             -- Only owned parameters have carriers, so reached ones are owned.

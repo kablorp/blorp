@@ -85,7 +85,8 @@ done.
       excludes kernel cells, is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
       L1 `0bfa05852`); a channel step reuses its state only if it owns its
-      base, which landing 6 tests.
+      base, which union reuse's U2 now infers when the step rebuilds a
+      parameter, and which landing 6 tests.
       In the same area, own: a field read out of a by-value record that dies
       at once is dupped and the record dropped, 2 count operations per
       `update` ("Landing 4g results").
@@ -447,13 +448,13 @@ None of these is planned yet. Each wants its own short design or brief.
     per self-compile, because `Entity.Alias` holds an `AliasedModule` with a
     path, so they cannot be `fixed`.
 - **Record reuse follow-ups** ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md),
-  "Not in this plan"): union cells next, on the same cell identity (its Q1),
-  planned in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md) (approved; S1
-  ran; U1, a boxed union's node refilled in a function that owns it,
-  landed; U2 next), whose U2 also owns a borrowed update base when its
-  function rebuilds it. U2 adds about 0.93% to a self-compile, two thirds of
-  it the extra insertions label solving makes (S1): a candidate for making
-  label solving cheaper.
+  "Not in this plan"): union cells, on the same cell identity (its Q1), are
+  done in [`UNION_REUSE_PLAN.md`](UNION_REUSE_PLAN.md): U1 refills a boxed
+  union's node in a function that owns it, and U2 owns a parameter whose
+  node or cell its function rebuilds, update bases included. U2 adds 0.92%
+  of allocations and about 0.8% of instructions to a self-compile, two
+  thirds of it the extra insertions label solving makes (S1): a candidate
+  for making label solving cheaper.
   `scripts/attribution/patch_emit_markers.py` still matches the two-payload
   `ConstructRecordDefinition` and `ConstructDefinition`, and has no
   `ReleaseForReuse` case.

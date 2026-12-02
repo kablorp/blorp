@@ -8,12 +8,13 @@ should-fixes and 7 nits. Round 2 found B1's fix sound, and 2 should-fixes
 and 1 nit. Evidence, commands and raw reports are in the main checkout's ignored
 `build/union-reuse/`, starting with `RUN_RECORD.md`.
 
-**Status:** approved, 2026-12-01. Keith, on the outline: "Yes, include U2.
+**Status:** done, 2026-12-01. Keith, on the outline: "Yes, include U2.
 Yes, order sounds good." The order is a spike (S1), then U1, then U2. On
 the plan: "Accept all", so Q1 to Q3 are decided as recommended.
 - **S1 ran** (below). Keith reset the ceilings from it ("Accept
   recommendations"), and decided against drop sinking (Q3).
-- **U1 landed** as `e02126bf9` ("U1 results", below). U2 is next.
+- **U1 landed** as `e02126bf9` ("U1 results", below).
+- **U2 landed** ("U2 results", below).
 
 ## Problem
 
@@ -686,6 +687,103 @@ S1's U1 diff and differs from it in three ways:
   the kept chain's total as 999999.
 - **README.** Besides the reuse sentence and Phases item 8, the `retitle`
   sentence was stale: `Entry` is a struct, so its update allocates nothing.
+
+## U2 results
+
+U2 is one commit, "Own a parameter whose node or cell its function
+rebuilds", on `77263ec88`. A commit cannot name its own hash, so its record,
+the main checkout's `build/union-reuse-u2/RUN_RECORD.md`, names it. It ports
+S1's block rule (`ce5baf6c1`) to the landed U1 and differs from it in three
+ways:
+- **`reached_parameters` takes the pairings** and checks a carrier's drop
+  against them. S1 built a table of paired owners, which an analysis that
+  ran no pairing passed empty.
+- **The scan** finds a parameter by its own value with a loop rather than a
+  closure, keeps each read parameter once per block, computes a
+  construction's cell once, and shares one empty list between blocks.
+- **The comments** at `cell_pairings` and `analyse` say that label solving
+  now runs the pairing walk, withdrawing L1's rule, and that only a function
+  that rebuilds a parameter runs it, which bounds its cost.
+
+Its soundness review found no blocker, 4 should-fixes and 6 nits, all
+applied before landing; its sanitizer and strict-leak probes matched the
+base's output.
+
+| Measure | Ceiling | U2 |
+| --- | --- | ---: |
+| Production lines: specialize, own, emit, evaluate, diagnostics | at most +200 | +142 |
+| Fixed-input allocations | at most +1.0% | +0.9161% |
+| Fixed-input instructions, median of 3 | at most +1.0% | +0.8519% |
+| Stage-2 allocations | down at least 0.8% | −0.8688% |
+| Stage-2 instructions, median of 3 | not rising | −0.6451% |
+| Stage-2 peak heap | reported | +0 |
+| The reproduction | at most 1,010 allocations and 33,000 bytes | 1,002, 32,032 bytes |
+
+- **Lines.** own +183, −41; tests +444, −55.
+- **Cost,** `self-compile-cost 77263ec88 <U2> --rounds 3 --stage2`, on the
+  landing's source. Allocations are exact, and the same as before review:
+  the review's changes leave the fixed input's C byte-identical. The
+  instruction samples spread 0.12% (base) and 0.24% (candidate) on the
+  fixed input, and 0.52% and 0.48% at stage 2; the run before review read
+  +0.73% and −0.29%, with stage-2 spreads of 0.05% and 0.03%. Stage-2 C is
+  identical to the base's. Own-source allocations rise 1.06% and
+  instructions 0.95%, reported.
+- **Labels,** from a probe that never lands, on the fixed input: 628 owned
+  parameters without the rebuild rule and 774 with it, 146 more and none
+  lost. 72 of the 146 never pair: 71 are callers that pass their parameter
+  into a position U2 made owned, and are consumed there, and 1 is nominated
+  itself and lost its pairing once a callee flipped. No owned parameter is
+  left unconsumed. The rule nominates 90 parameters that nothing else does.
+- **Pairings** in the fixed input's C: records 258 to 330, unions 10 to 23,
+  and unions with reuse helpers 3 to 5.
+- **E2e figures.** Eleven fall and none rise; every output is unchanged:
+  - Dict compaction, `dict.rebuilt`, now owns the contents it compacts and
+    refills their record: churn on 10 keys 2,517 to 2,016, churn on 1,000
+    keys 117 to 96, the compaction boundary 43 to 38, 1,000 inserts 47 to
+    39, the 65,536-key build 78 to 64, 100,000 absent keys 62 to 51 and the
+    constant Dict oracle 57 to 55.
+  - The two-payload tree 75 to 61 and the generic search tree 101 to 54.
+  - `doubled_local` (`recursive/reuse/owned_rebuild`) 2,004 to 1,004, now
+    that `rest` moves into an owned `doubled`, and the captured chain 662 to
+    642 at every thread count, from its `doubled_local` calls.
+  - A caller that keeps its chain (`kept_rebuild`) stays at 2,006: it
+    acquires the chain for the owned call, so every node is shared.
+  - New: the reproduction (`recursive/reuse/parameter_rebuild`) at 1,002,
+    and a tree map that builds in its arms (`recursive/reuse/tree_map`,
+    2,047 nodes) at 2,048, against 4,095 before U2.
+- **Tests,** in `test_own/test_rebuilt_parameters.brp`: a parameter its
+  join's arm rebuilds is owned, and one whose field a block reads before it
+  rebuilds; a parameter only read stays borrowed, as does a nominated one
+  whose rebuild can't pair; a field read doesn't nominate a construction in
+  a nested arm; a derived value doesn't count; recursion owns the recursive
+  argument; a taken instance keeps its borrowed ABI and releases nothing,
+  the case the retired "a borrowed base never pairs" covered. The two tests
+  that pinned a borrowed update base now assert that U2 owns it:
+  `test_record_reuse`'s base pairs, and `test_borrowed_projections`' update
+  acquires the field it keeps from its dying base.
+- **Mutations,** each restored afterwards:
+  - removing `analyse`'s pairing fails the three tests that expect an owned
+    label and the two update tests, and the reproduction is back to 2,003;
+  - removing the nomination fails the same five, and the reproduction is
+    back to 2,003;
+  - counting every drop as consumption fails "a nominated parameter whose
+    rebuild can't pair" and three owned-parameter tests;
+  - letting a derived scrutinee nominate fails "a derived value";
+  - flipping pinned instances fails verification of the test driver itself
+    ("pinned instance has an owned parameter");
+  - nominating every counted parameter and counting every drop fails "only
+    read", "can't pair" and "derived", and seven older tests;
+  - a free callable not taken fails "a taken instance" and the older "an
+    instance taken as a callable stays borrowed";
+  - one `rebuilding` list for the whole function, not one per block, fails
+    "a field read in a nested arm" and "a derived value".
+  The last two change only own's source, which the unmutated compiler
+  builds into the suites, so the suites run.
+- **One ceiling corrected at landing.** Rebased onto SortedList
+  (`d2e58003a`), whose new `sorted_list/searches` fixture had set its
+  compile-allocation ceiling at its exact count, 79,463. U2's label solving
+  adds 27 allocations to that compile, so the ceiling is now 79,490: a
+  routine correction under the coordinator's standing delegation.
 
 ## Questions for Keith
 
