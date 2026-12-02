@@ -1,10 +1,11 @@
 # Web foundations: base64 and hex, hashes, URLs, media types, HTTP messages
 
-Status: landing 1, base64 and hex, landed on 2026-12-02; landing 2 is
-next. Step 2 of [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s
-order: pure Blorp, with no compiler, runtime or prelude change. Five landings, each with its
-own tests, review and gates. This document holds the API every landing
-adds, the briefs, and each landing's results.
+Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
+landed on 2026-12-02; landing 3, URLs, is next. Step 2 of
+[`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
+with no compiler, runtime or prelude change. Five landings, each with its
+own tests, review and gates. This document holds the API every landing adds,
+the briefs, and each landing's results.
 
 ## Problem
 
@@ -78,7 +79,8 @@ Each module is an explicit import, as `json` is. None enters the prelude.
 | `base64` | 1 | RFC 4648 base64 and base64url | `to_base64`, `from_base64`, `to_base64_url`, `from_base64_url`, `Base64Error` |
 | `hex` | 1 | RFC 4648 base 16, two digits a byte | `to_hex`, `from_hex`, `HexError` |
 | `sha1` | 2 | FIPS 180-4 SHA-1 | `Sha1Digest`, `sha1`, `to_hex`, `to_bytes` |
-| `sha256` | 2 | FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 | `Sha256Digest`, `sha256`, `hmac_sha256`, `to_hex`, `to_bytes` |
+| `sha256` | 2 | FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 | `Sha256Digest`, `sha256`, `hmac_sha256`, `verify_hmac_sha256`, `to_hex`, `to_bytes` |
+| `_sha_blocks` | 2 | what `sha1` and `sha256` share; internal, as `_launch` is | |
 | `url` | 3 | RFC 3986 URLs, percent-encoding, query strings | its own brief |
 | `media_type` | 4 | media types by file extension | its own brief |
 | `http` | 5 | HTTP/1.1 messages over `Bytes` | its own brief, after the Bytes toolkit's design |
@@ -230,8 +232,17 @@ named consumer; until then a published checksum is compared as hex text.
 after each addition and rotation, as Int32 does not reach the library
 until W5's L3. The round constants are spelled in hexadecimal, as FIPS
 180-4 prints them, and converted once while compiling, since Blorp has no
-hexadecimal literal. Whole 64-byte blocks are read in place from the input;
-only the last one or two blocks, holding the padding and length, are built.
+hexadecimal literal. The constant evaluator has no shifts yet, so the
+conversion adds each digit as `word * 16 + digit` (see "Follow-ups").
+Whole 64-byte blocks are read in place from the input; only the last one
+or two blocks, holding the padding and length, are built. Each block's
+message schedule is one List, updated in place.
+
+**`_sha_blocks`** holds what both hashes share, so each concept has one
+home: the padding, big-endian words in and out, the rotations, the
+constants' reader, and `same_bytes`, the constant-time comparison behind
+both digests' `==` and `verify_hmac_sha256`. It is internal, as `_launch`
+is.
 
 **Throughput** is measured on 1 MB and recorded under "Measurements". A
 builtin is considered only if Blorp is unacceptable, and only through the
@@ -360,9 +371,9 @@ private ROUND_CONSTANTS: List[Int] = words(
 - **Hash throughput.** Blorp's Int arithmetic is 64-bit and wrapping, so a
   32-bit word costs a mask after each addition. If 1 MB takes too long,
   the measurement goes to the coordinator before any builtin.
-- **Constant evaluation of the round constants.** If a constant cannot
-  call the hex-word parser within the evaluator's limits, the constants are
-  written in decimal with the hex in a comment.
+- **Constant evaluation of the round constants.** Met in landing 2: the
+  evaluator has no shifts, so the reader adds digits arithmetically, which
+  it can evaluate ("Follow-ups").
 
 ## Testing
 
@@ -426,6 +437,68 @@ reverted whole.
 
 Each landing's record. Host: Apple M4, arm64, macOS. Raw logs and samples
 are under `build/libweb/` (ignored) in the landing's worktree.
+
+### Landing 2: SHA-1, SHA-256 and HMAC-SHA256
+
+Stacked on landing 1: base `92382d66c`, candidate `c103ac5be`.
+
+- **Gate:** `make -C blorp test` passed, exit 0 (58, 267 and 35 test
+  groups), log `l2-make-test-2.log`. `make -C blorp test-e2e
+  INSTRUCTION_CHECK=on` passed, every ceiling held
+  (`l2-e2e-instructions.log`). Replayed with landing 1 as main moved,
+  last onto `5624ebccd` as `3e4840616`: the gate passed again
+  (`l2-make-test-4.log`), with the Seed job on that commit (run
+  `47016539376`).
+- **`self-compile-cost 92382d66c c103ac5be --rounds 5`:**
+
+  | | base | candidate | change |
+  | --- | ---: | ---: | ---: |
+  | fixed-input allocations | 13,850,807 | 13,850,807 | +0.0000% |
+  | fixed-input peak heap, bytes | 204,941,667 | 204,941,667 | +0.0000% |
+  | fixed-input instructions, median of 5 | 15,122,896,545 | 15,127,250,826 | +0.0288% |
+  | own-source allocations | 13,850,807 | 13,852,619 | +0.0131% |
+  | own-source peak heap, bytes | 204,941,666 | 204,993,460 | +0.0253% |
+  | own-source instructions, median of 5 | 15,129,909,024 | 15,138,466,813 | +0.0566% |
+
+  The fixed-input C is identical (`1e4b4a9081727f50`). A first run with
+  three rounds read +0.35% for fixed-input instructions, with the base's
+  own samples 0.5% apart while other gates ran; five rounds settle it.
+- **Hello world:** 41,936 allocations with landing 1's library and 41,938
+  with landing 2's, and byte-identical C. The README's SHA-256 example
+  compiles with 185,117 allocations, most of them computing the round
+  constants while compiling.
+
+- **Lines:** `_sha_blocks.brp` 199, `sha1.brp` 159 and `sha256.brp` 249 in
+  the library; the suites `test_sha1.brp` 123 and `test_sha256.brp` 287.
+- **Tests:** 5 SHA-1 cases and 8 SHA-256 cases, against FIPS 180-4's
+  examples, RFC 4231 (all seven cases; RFC 2202 is HMAC-SHA1's, which this
+  landing does not have), RFC 6455's handshake, and digests at the padding's
+  edges from Python's `hashlib`. Mutations, each failing only its own tests:
+  - SHA-256's first round constant changed fails six of its eight tests,
+    all but `verify` and the digest's own comparisons, which agree with
+    themselves; SHA-1's pass;
+  - SHA-1's first stage constant changed fails four of its five, and
+    SHA-256's pass;
+  - `same_bytes` reading only 16 bytes fails "verify accepts only the exact
+    tag", which changes byte 0, 17 and 31 in turn;
+  - a key longer than a block left unhashed fails "RFC 4231 cases" and
+    "keys at a block's edge, and empty".
+- **Review.** No blockers. Its two should-fixes are taken: each
+  `compress` is split into FIPS 180-4's named functions (the four sigmas,
+  the message schedules, and `choice` and `majority`, which both hashes
+  share from `_sha_blocks`), so every rotation count sits in a function
+  that cites its equation; and the byte loops count from `WORD_BYTES` and
+  `LENGTH_BYTES`.
+- **Throughput,** `clang -O2`, 1 MiB of `index % 251`, best of five, on an
+  idle machine after the review's split: SHA-256 12.7 ms (82 MB/s), SHA-1
+  12.2 ms (86 MB/s); before it, beside a running gate, 63 to 74 and 80. At
+  `-O0`, as component suites compile, SHA-256 takes 808 ms (1.3 MB/s).
+  Python's `hashlib`, through OpenSSL with the M4's SHA instructions, takes
+  0.66 ms (1,592 MB/s). Blorp's is fast enough for what the web domain
+  hashes: HMACs of tokens and handshakes, whose inputs are small. No
+  builtin is proposed.
+- **Suite time:** at `-O0` the million-`a` cases take most of the two
+  suites' 2.3 s.
 
 ### Landing 1: base64 and hex
 

@@ -1,0 +1,249 @@
+-- SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104), in Blorp. Import it as
+-- `sha256: Sha256Digest, sha256, hmac_sha256`; selecting the digest type
+-- reaches `to_hex` and `to_bytes`. Text becomes bytes first, as in
+-- `"abc".to_bytes().sha256().to_hex()`.
+import:
+    _base: Int, UInt8, String, List, Bool, Equatable, Stringable
+    _sha_blocks:
+        BLOCK_BYTES,
+        BLOCK_WORDS,
+        WORD_BYTES,
+        WORD_MASK,
+        choice,
+        hex_words,
+        last_blocks,
+        majority,
+        rotate_right,
+        same_bytes,
+        word_at,
+        word_bytes
+    bytes: Bytes, from_list
+    hex: Bytes methods
+    int: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+-- 32 bytes, built only by `sha256` and `hmac_sha256`, so its length holds.
+union Sha256Digest:
+    private Underlying(Bytes)
+
+
+-- Compares every byte whatever the first difference, so checking a computed
+-- MAC against an expected one takes, by intent, the same time wherever they
+-- differ; a C compiler is not bound to keep it so.
+implements Equatable for Sha256Digest:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left
+            .to_bytes()
+            .same_bytes(right.to_bytes())
+
+
+-- The 64 lowercase hex digits.
+implements Stringable for Sha256Digest:
+    pure func to_string(value: Self) -> String:
+        value.to_hex()
+
+
+-- The 32 bytes.
+pure func to_bytes(digest: Sha256Digest) -> Bytes:
+    match digest:
+        Underlying(data): data
+
+
+-- 64 lowercase hex digits, as `sha256sum` prints them.
+pure func to_hex(digest: Sha256Digest) -> String:
+    digest
+        .to_bytes()
+        .to_hex()
+
+
+private ROUNDS: Int = 64
+
+
+-- The first 32 bits of the fractional parts of the square roots of the first
+-- eight primes (FIPS 180-4, 5.3.3).
+private INITIAL_HASH: List[Int] = hex_words(
+    "6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f 9b05688c 1f83d9ab 5be0cd19"
+)
+
+
+-- The first 32 bits of the fractional parts of the cube roots of the first 64
+-- primes (FIPS 180-4, 4.2.2), laid out as FIPS prints them.
+private ROUND_CONSTANTS: List[Int] = hex_words(
+    |428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5
+    |d807aa98 12835b01 243185be 550c7dc3 72be5d74 80deb1fe 9bdc06a7 c19bf174
+    |e49b69c1 efbe4786 0fc19dc6 240ca1cc 2de92c6f 4a7484aa 5cb0a9dc 76f988da
+    |983e5152 a831c66d b00327c8 bf597fc7 c6e00bf3 d5a79147 06ca6351 14292967
+    |27b70a85 2e1b2138 4d2c6dfc 53380d13 650a7354 766a0abb 81c2c92e 92722c85
+    |a2bfe8a1 a81a664b c24b8b70 c76c51a3 d192e819 d6990624 f40e3585 106aa070
+    |19a4c116 1e376c08 2748774c 34b0bcb5 391c0cb3 4ed8aa4a 5b9cca4f 682e6ff3
+    |748f82ee 78a5636f 84c87814 8cc70208 90befffa a4506ceb bef9a3f7 c67178f2
+)
+
+
+-- FIPS 180-4, 4.1.2, equations 4.4 to 4.7: the rotations and shifts that mix
+-- one word, with the standard's counts.
+private pure func big_sigma_zero(word: Int) -> Int:
+    word
+        .rotate_right(2)
+        .bit_xor(word.rotate_right(13))
+        .bit_xor(word.rotate_right(22))
+
+
+private pure func big_sigma_one(word: Int) -> Int:
+    word
+        .rotate_right(6)
+        .bit_xor(word.rotate_right(11))
+        .bit_xor(word.rotate_right(25))
+
+
+private pure func small_sigma_zero(word: Int) -> Int:
+    word
+        .rotate_right(7)
+        .bit_xor(word.rotate_right(18))
+        .bit_xor(word.shift_right(3))
+
+
+private pure func small_sigma_one(word: Int) -> Int:
+    word
+        .rotate_right(17)
+        .bit_xor(word.rotate_right(19))
+        .bit_xor(word.shift_right(10))
+
+
+-- FIPS 180-4, 6.2.2, step 1: the block's 16 words, then 48 more, each from
+-- the words 2, 7, 15 and 16 before it.
+private pure func message_schedule(values: List[UInt8], offset: Int) -> List[Int]:
+    var schedule: List[Int] = repeat(0, ROUNDS)
+
+    for index in 0..BLOCK_WORDS:
+        schedule = schedule.set(index, values.word_at(offset + index * WORD_BYTES))
+
+    for index in BLOCK_WORDS..ROUNDS:
+        word = (
+            small_sigma_one(schedule.get_or(index - 2, 0))
+            + schedule.get_or(index - 7, 0)
+            + small_sigma_zero(schedule.get_or(index - 15, 0))
+            + schedule.get_or(index - 16, 0)
+        )
+
+        schedule = schedule.set(index, word.bit_and(WORD_MASK))
+
+    schedule
+
+
+-- The hash value after one block, the 16 words from `offset` in `values`
+-- (FIPS 180-4, 6.2.2, steps 2 to 4). Every sum is masked to 32 bits, as the
+-- standard adds modulo 2^32.
+private pure func compress(hash: List[Int], values: List[UInt8], offset: Int) -> List[Int]:
+    schedule = message_schedule(values, offset)
+
+    -- a to h are FIPS 180-4's working variables.
+    var a = hash.get_or(0, 0)
+    var b = hash.get_or(1, 0)
+    var c = hash.get_or(2, 0)
+    var d = hash.get_or(3, 0)
+    var e = hash.get_or(4, 0)
+    var f = hash.get_or(5, 0)
+    var g = hash.get_or(6, 0)
+    var h = hash.get_or(7, 0)
+
+    for index in 0..ROUNDS:
+        first = (
+            h
+            + big_sigma_one(e)
+            + choice(e, f, g)
+            + ROUND_CONSTANTS.get_or(index, 0)
+            + schedule.get_or(index, 0)
+        )
+
+        second = big_sigma_zero(a) + majority(a, b, c)
+
+        h = g
+        g = f
+        f = e
+        e = (d + first).bit_and(WORD_MASK)
+        d = c
+        c = b
+        b = a
+        a = (first + second).bit_and(WORD_MASK)
+
+    [
+        (hash.get_or(0, 0) + a).bit_and(WORD_MASK),
+        (hash.get_or(1, 0) + b).bit_and(WORD_MASK),
+        (hash.get_or(2, 0) + c).bit_and(WORD_MASK),
+        (hash.get_or(3, 0) + d).bit_and(WORD_MASK),
+        (hash.get_or(4, 0) + e).bit_and(WORD_MASK),
+        (hash.get_or(5, 0) + f).bit_and(WORD_MASK),
+        (hash.get_or(6, 0) + g).bit_and(WORD_MASK),
+        (hash.get_or(7, 0) + h).bit_and(WORD_MASK)
+    ]
+
+
+-- Whole blocks are read in place; only the last one or two, which hold the
+-- padding, are built.
+pure func sha256(data: Bytes) -> Sha256Digest:
+    values = data.to_list()
+    var hash = INITIAL_HASH
+
+    for block in 0..values.length() / BLOCK_BYTES:
+        hash = hash.compress(values, block * BLOCK_BYTES)
+
+    tail = values.last_blocks()
+
+    for block in 0..tail.length() / BLOCK_BYTES:
+        hash = hash.compress(tail, block * BLOCK_BYTES)
+
+    Underlying(hash.word_bytes())
+
+
+-- The bytes each key byte is XORed with, inside and outside (RFC 2104).
+private INNER_PAD: UInt8 = 54
+private OUTER_PAD: UInt8 = 92
+
+
+-- The key as one block: hashed first when longer than a block, then filled
+-- with zeros.
+private pure func key_block(key: Bytes) -> List[UInt8]:
+    var block = if key.length() > BLOCK_BYTES:
+        key
+            .sha256()
+            .to_bytes()
+            .to_list()
+    else:
+        key.to_list()
+
+    while block.length() < BLOCK_BYTES:
+        block = block.append(0)
+
+    block
+
+
+-- Each byte of the key block XORed with `pad`.
+private pure func xor_each_byte(block: List[UInt8], pad: UInt8) -> Bytes:
+    var values: List[UInt8] = []
+
+    for byte in block:
+        values = values.append(byte.bit_xor(pad))
+
+    from_list(values)
+
+
+-- RFC 2104's MAC with SHA-256, for a key of any length:
+-- `secret.hmac_sha256(payload)` signs `payload` with `secret`.
+pure func hmac_sha256(key: Bytes, message: Bytes) -> Sha256Digest:
+    block = key.key_block()
+    inner = (block.xor_each_byte(INNER_PAD) + message).sha256()
+
+    (block.xor_each_byte(OUTER_PAD) + inner.to_bytes()).sha256()
+
+
+-- Whether `tag` is the MAC of `message` under `key`, compared in constant time:
+-- `secret.verify_hmac_sha256(payload, received)`. A tag of the wrong length is
+-- False.
+pure func verify_hmac_sha256(key: Bytes, message: Bytes, tag: Bytes) -> Bool:
+    key
+        .hmac_sha256(message)
+        .to_bytes()
+        .same_bytes(tag)

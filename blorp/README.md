@@ -1911,6 +1911,8 @@ absent object names from null. Parse errors report UTF-8 byte offsets.
 The explicit [`base64` and `hex` modules](standard_library/README.md#base64-and-hex)
 write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
 union for each refusal.
+The [`sha1` and `sha256` modules](standard_library/README.md#sha-1-sha-256-and-hmac-sha256)
+hash `Bytes` and sign them with HMAC-SHA256, in Blorp.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Float`, `String`, `Void` and

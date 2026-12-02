@@ -1,0 +1,199 @@
+-- What SHA-1 and SHA-256 share (FIPS 180-4): a message read as 64-byte blocks
+-- of big-endian 32-bit words, its padding, and the digest's bytes. Words are
+-- Ints whose bits above the low 32 are zero. Internal to `sha1` and `sha256`,
+-- and not API.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None)
+    bytes: Bytes, from_list
+    int: Int methods
+    list: List methods
+    string: String methods
+    uint8: UInt8 methods, Int methods
+
+
+BLOCK_BYTES: Int = 64
+BLOCK_WORDS: Int = 16
+WORD_BYTES: Int = 4
+WORD_MASK: Int = 4294967295
+private WORD_BITS: Int = 32
+private BYTE_BITS: Int = 8
+private BYTE_MASK: Int = 255
+-- The bit after the message (FIPS 180-4, 5.1.1).
+private END_MARKER: UInt8 = 128
+-- The message's length in bits fills a block's last 8 bytes, so its data and
+-- the marker end within 56.
+private LENGTH_BYTES: Int = 8
+private HEX_BASE: Int = 16
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+private FIRST_LETTER_VALUE: Int = 10
+
+
+-- `word` turned left by `count` bits, for `count` from 1 to 31.
+pure func rotate_left(word: Int, count: Int) -> Int:
+    word
+        .shift_left(count)
+        .bit_or(word.shift_right(WORD_BITS - count))
+        .bit_and(WORD_MASK)
+
+
+-- `word` turned right by `count` bits, for `count` from 1 to 31.
+pure func rotate_right(word: Int, count: Int) -> Int:
+    word
+        .shift_right(count)
+        .bit_or(word.shift_left(WORD_BITS - count))
+        .bit_and(WORD_MASK)
+
+
+-- FIPS 180-4, 4.1.1 and 4.1.2: each bit of `y` where `x` has a 1, and of `z`
+-- where it has a 0.
+pure func choice(x: Int, y: Int, z: Int) -> Int:
+    x
+        .bit_and(y)
+        .bit_xor(
+            x
+                .bit_xor(WORD_MASK)
+                .bit_and(z)
+        )
+
+
+-- FIPS 180-4, 4.1.1 and 4.1.2: each bit set in at least two of the three.
+pure func majority(x: Int, y: Int, z: Int) -> Int:
+    x
+        .bit_and(y)
+        .bit_xor(x.bit_and(z))
+        .bit_xor(y.bit_and(z))
+
+
+-- The big-endian word in the four bytes from `offset`.
+pure func word_at(values: List[UInt8], offset: Int) -> Int:
+    var word = 0
+
+    for index in offset..offset + WORD_BYTES:
+        word = word
+            .shift_left(BYTE_BITS)
+            .bit_or(
+                values
+                    .get_or(index, 0)
+                    .to_int()
+            )
+
+    word
+
+
+-- The low 8 bits. Masked first, so `to_uint8` is never None; W5's
+-- `wrapped_to_uint8` will replace this.
+private pure func low_byte(value: Int) -> UInt8:
+    masked = value.bit_and(BYTE_MASK)
+
+    match masked.to_uint8():
+        Some(byte): byte
+        None: 0
+
+
+-- The words' bytes, each word big-endian.
+pure func word_bytes(words: List[Int]) -> Bytes:
+    var values: List[UInt8] = []
+
+    for word in words:
+        for place in 1..WORD_BYTES + 1:
+            values = values.append(
+                word
+                    .shift_right((WORD_BYTES - place) * BYTE_BITS)
+                    .low_byte()
+            )
+
+    from_list(values)
+
+
+-- The message's bytes past its whole blocks, then the padding: the end
+-- marker, zeros, and the message's length in bits, big-endian. One block, or
+-- two when the rest leaves no room for the length.
+pure func last_blocks(values: List[UInt8]) -> List[UInt8]:
+    count = values.length()
+
+    var tail = values
+        .slice(count - count % BLOCK_BYTES, count)
+        .append(END_MARKER)
+
+    while tail.length() % BLOCK_BYTES != BLOCK_BYTES - LENGTH_BYTES:
+        tail = tail.append(0)
+
+    -- Lengths wrap modulo 2^64, as FIPS 180-4 allows a message below 2^64 bits.
+    bits = count * BYTE_BITS
+
+    for place in 1..LENGTH_BYTES + 1:
+        tail = tail.append(
+            bits
+                .shift_right((LENGTH_BYTES - place) * BYTE_BITS)
+                .low_byte()
+        )
+
+    tail
+
+
+-- A lowercase hex digit's value, or None for any other byte or past the end.
+private pure func lowercase_digit(byte: Option[UInt8]) -> Option[Int]:
+    match byte:
+        None:
+            None
+        Some(present):
+            if (present >= DIGIT_ZERO).and(present <= DIGIT_NINE):
+                Some(present.to_int() - DIGIT_ZERO.to_int())
+            else if (present >= LOWER_A).and(present <= LOWER_F):
+                Some(present.to_int() - LOWER_A.to_int() + FIRST_LETTER_VALUE)
+            else:
+                None
+
+
+-- Words spelled as FIPS 180-4 prints them, lowercase hex digits separated by
+-- spaces or line breaks. The modules' constants read them once, while
+-- compiling, and a constant cannot shift yet, so each digit is added as
+-- `word * 16 + digit`. Any other byte separates words, so a misspelled
+-- constant reads wrong rather than failing; the suites' vectors catch it.
+pure func hex_words(spelling: String) -> List[Int]:
+    var result: List[Int] = []
+    var word = 0
+    var digits = 0
+
+    for offset in 0..spelling.length():
+        match lowercase_digit(spelling.byte_at(offset)):
+            Some(value):
+                word = word * HEX_BASE + value
+                digits = digits + 1
+            None:
+                if digits > 0:
+                    result = result.append(word)
+
+                word = 0
+                digits = 0
+
+    if digits > 0:
+        result.append(word)
+    else:
+        result
+
+
+-- Whether the two are the same bytes, comparing every byte whatever the first
+-- difference, so that by intent the time taken says nothing about where they
+-- differ; a C compiler is not bound to keep it so. Lengths are public, so
+-- different lengths return at once.
+pure func same_bytes(left: Bytes, right: Bytes) -> Bool:
+    left_values = left.to_list()
+    right_values = right.to_list()
+
+    if left_values.length() != right_values.length():
+        False
+    else:
+        var difference: UInt8 = 0
+
+        for index in 0..left_values.length():
+            difference = difference.bit_or(
+                left_values
+                    .get_or(index, 0)
+                    .bit_xor(right_values.get_or(index, 0))
+            )
+
+        difference == 0

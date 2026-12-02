@@ -14,6 +14,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_methods` | the implicit import of library modules | pure |
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure |
+| `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure |
 | `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
@@ -21,6 +22,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
 | `json` | RFC 8259 JSON | pure |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
+| `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure |
 | `path` | logical paths | pure |
 | `concurrency` | empty until `First` is declared in it (`FIBERS_PLAN.md`) | no public API |
 | `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
@@ -35,10 +37,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 
 Three things the table does not say:
 
-- `_base` is importable: any module may import it. `_launch` and
-  `_native_errors` are internal and not API. Blorp has no module-internal
-  visibility, so their names are public, and only convention keeps programs
-  from importing them.
+- `_base` is importable: any module may import it. `_launch`,
+  `_native_errors` and `_sha_blocks` are internal and not API. Blorp has no
+  module-internal visibility, so their names are public, and only convention
+  keeps programs from importing them.
 - `console/` is the standard streams of the program, piped or not.
   `terminal` is the terminal the program runs in.
 - `process` captures a program's output. `terminal.run` hands the program the
@@ -685,6 +687,50 @@ A-F`.
 | --- | --- |
 | `InvalidDigit(offset)` | a byte that is not `0`-`9`, `a`-`f` or `A`-`F` |
 | `OddLength` | every byte is a digit, but there is an odd number of them |
+
+### SHA-1, SHA-256 and HMAC-SHA256
+
+Import `sha256` for SHA-256 digests and HMAC-SHA256 MACs, and `sha1` for SHA-1:
+
+```blorp
+import:
+    bytes: Bytes, String methods
+    sha256: Sha256Digest, sha256, hmac_sha256, verify_hmac_sha256
+
+
+-- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+pure func fingerprint() -> String:
+    "abc".to_bytes().sha256().to_hex()
+
+
+-- Whether `signature` is the MAC of `payload` under `secret`.
+pure func signed(secret: Bytes, payload: Bytes, signature: Bytes) -> Bool:
+    secret.verify_hmac_sha256(payload, signature)
+```
+
+Selecting the digest type reaches its functions through UFCS. Both modules are
+written in Blorp from FIPS 180-4 and RFC 2104.
+
+| Function | Result |
+| --- | --- |
+| `sha256(data)` | `Sha256Digest`, 32 bytes |
+| `hmac_sha256(key, message)` | `Sha256Digest`: RFC 2104's MAC, for a key of any length; a key longer than 64 bytes is hashed first |
+| `verify_hmac_sha256(key, message, tag)` | `Bool`: whether `tag` is that MAC, compared in constant time; a tag of another length is `False` |
+| `sha1(data)` | `Sha1Digest`, 20 bytes |
+| `to_hex(digest)`, `"${digest}"` | 64 or 40 lowercase hex digits |
+| `to_bytes(digest)` | the 32 or 20 bytes |
+
+A digest is built only by these functions, so its length holds by
+construction, and there is no way to make one from received bytes: compare a
+received MAC with `verify_hmac_sha256`, and a published checksum as hex text.
+A digest's `==` compares every byte whatever the first difference, by intent
+(a C compiler is not bound to keep it so). `==` on `Bytes` or `String` stops at
+the first difference, so it leaks where a guess went wrong: never compare a
+secret, such as a received MAC, with it.
+
+SHA-1 is broken for collision resistance. It is here for protocols that
+require it, such as the WebSocket handshake (RFC 6455); use SHA-256 for
+anything new. There is no streaming form yet: the whole message is one `Bytes`.
 
 ### The file modules
 
