@@ -28,16 +28,19 @@ private RUN_TIMEOUT_MS: Int = 10000
 private LINES_CEILING: CompileCeiling = { allocations = 128552, instructions = 141069790 }
 private PROTOCOL_CEILING: CompileCeiling = { allocations = 151491, instructions = 165105888 }
 private PROMPT_CEILING: CompileCeiling = { allocations = 171485, instructions = 178622434 }
+private INLINE_CEILING: CompileCeiling = { allocations = 52340, instructions = 104394555 }
 private TERMINAL_INPUT_CEILING: CompileCeiling = { allocations = 133660, instructions = 189848407 }
 
 
 -- One run of a compiled program: what it is given on standard input and after its
--- name, what it must print, and how many allocations its strict run makes.
+-- name, what it must print on standard output and standard error, and how many
+-- allocations its strict run makes.
 record Case {
     label: String,
     arguments: List[String],
     stdin: String,
     stdout: String,
+    stderr: String,
     allocations: Int
 }
 
@@ -48,11 +51,30 @@ private pure func input_case(
     stdout: String,
     allocations: Int
 ) -> Case:
-    { label = label, arguments = [], stdin = stdin, stdout = stdout, allocations = allocations }
+    {
+        label = label,
+        arguments = [],
+        stdin = stdin,
+        stdout = stdout,
+        stderr = "",
+        allocations = allocations
+    }
 
 
--- A balanced strict report of exactly `allocations`.
-private pure func exactly(report: String, allocations: Int) -> Result[Void, String]:
+-- The strict run's standard error: exactly `printed`, then a balanced report of
+-- exactly `allocations`.
+private pure func exactly(
+    stderr: String,
+    printed: String,
+    allocations: Int
+) -> Result[Void, String]:
+    report ?= if stderr.starts_with(printed):
+        stderr
+            .slice(printed.length(), stderr.length())
+            .to_result("standard error is shorter than the program's own")
+    else:
+        Err("expected standard error to begin ${printed}; got ${stderr}")
+
     counted ?= report_allocations(report)
 
     if counted == allocations:
@@ -73,9 +95,13 @@ private func run_case(binary: String, strict: Bool, case: Case) -> Result[Void, 
     ran ?= run_expecting(name, { started | stdin = Some(case.stdin), environment = environment }, 0)
 
     _ ?= if strict:
-        exactly(ran.stderr, case.allocations).map_err(pure func(error: String): "${name}: ${error}")
-    else:
+        exactly(ran.stderr, case.stderr, case.allocations).map_err(
+            pure func(error: String): "${name}: ${error}"
+        )
+    else if ran.stderr == case.stderr:
         Ok(void)
+    else:
+        Err("${name}: expected stderr ${case.stderr}; got ${ran.stderr}")
 
     if ran.stdout == case.stdout:
         Ok(void)
@@ -212,6 +238,19 @@ func suite(
                 )
             ),
             (
+                "print_inline and print_error_inline write the text alone, in the buffer's order",
+                func(): run_cases_of(console_program("console_inline", "inline", INLINE_CEILING), [
+                    {
+                        label = "inline",
+                        arguments = [],
+                        stdin = "",
+                        stdout = "a\nbc\n\u{e9}\u{20ac}\u{1f600}z\n",
+                        stderr = "e1\u{e9}\u{20ac}3",
+                        allocations = 9
+                    }
+                ])
+            ),
+            (
                 "a prompt appears before the reply, print and write keep their order, and write sits beside write_text",
                 func(): run_cases_of(console_program("console_prompt", "prompt", PROMPT_CEILING), [
                     {
@@ -219,6 +258,7 @@ func suite(
                         arguments = [written_file],
                         stdin = "hi\n",
                         stdout = "prompt> \n[\nhi]\n\nwritten\n",
+                        stderr = "",
                         allocations = 11
                     }
                 ])

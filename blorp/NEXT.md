@@ -347,6 +347,8 @@ done.
       Int32 with UInt8's native bit operations, as `3d2fb0d41`; L1b, Float32,
       is next. Float's conversions to Int32 and UInt8 compose a rounding
       (Keith, 2026-12-01);
+    - W6's `print_inline` and `print_error_inline`, in `console/output` and
+      the prelude, one copy per call, landed;
     - G1, the math functions' move into `float.brp` and `int.brp`, with
       `sqrt` renamed `square_root`, landed as `5cb9f14a5`;
     - the `^` power operator, with an `Exponentiable` trait and `E ^ x` in

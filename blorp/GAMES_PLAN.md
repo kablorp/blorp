@@ -2050,6 +2050,15 @@ module waits for W0.
 | `fault` | lives in `_native_errors` and prints "process runtime defect" | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
+**W6 status: `print_inline` and `print_error_inline` landed.**
+- They are in `console/output` and the prelude, composing `native_write` and
+  `native_write_error`, so no builtin and no seed rotation.
+- Each call copies the text to a `List[UInt8]`: one allocation. A zero-copy
+  form is a native (`string.print_inline`, `string.print_error_inline`, beside
+  `string.print`), which needs a seed rotation; propose it if a frame loop
+  measures the copy.
+- Hello world's compile allocations rose from 41,763 to 41,938 (+0.42%).
+
 **Dropped from revision 1: `cycled(values, index)`.**
 - It has no answer for an empty list. An `Option` saves nothing over
   `get_or`, and anything else breaks principle 1.

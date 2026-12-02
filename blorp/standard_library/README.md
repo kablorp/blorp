@@ -62,10 +62,10 @@ The library root contains three designated foundation modules:
   `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
 - `prelude.brp` imports the base types, the operation modules' methods,
-  `parallel` with `ParallelList`, and `console/output`'s `print` and
-  `print_error`. It
-  is the implicit import of user modules: application roots and ordinary user
-  helper modules receive its selections, and it cannot be imported explicitly.
+  `parallel` with `ParallelList`, and `console/output`'s `print`,
+  `print_error`, `print_inline` and `print_error_inline`. It is the implicit
+  import of user modules: application roots and ordinary user helper modules
+  receive its selections, and it cannot be imported explicitly.
 - `_methods.brp` imports the methods of Option, Result and Bool. It is the
   implicit import of library modules: every library module except `option`,
   `result` and `bool`, which it imports, receives its `methods` selections,
@@ -206,7 +206,8 @@ and `terminal.size` returns columns times 65,536 plus rows.
 
 `console/` has one module per error type, and reads and writes `Bytes`:
 
-- `output.brp`: `print` and `print_error`, and the byte writes `write`,
+- `output.brp`: `print` and `print_error`, `print_inline` and
+  `print_error_inline` (text with no newline), and the byte writes `write`,
   `write_error` and `flush`. A write a closed pipe refuses is dropped.
 - `read_line.brp`: `read_line` and `ReadLineError`.
 - `read_exact.brp`: `read_exact` and `ReadExactError`.
@@ -218,7 +219,7 @@ terminal's ^D, is not.
 
 `output.brp`'s `print` adapts the legacy
 [`standard_library/src/io.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/io.brp). The prelude
-supplies `print` and `print_error`. `print(String) -> Void` is concrete and
+supplies `print`, `print_error`, `print_inline` and `print_error_inline`. `print(String) -> Void` is concrete and
 impure, mapped to the closed `string.print` operation. It borrows the String,
 writes every byte and appends LF. Program input arrives explicitly through
 `main(args: List[String])`, including the executable name at index 0.

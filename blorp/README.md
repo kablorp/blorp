@@ -1527,15 +1527,17 @@ The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
 selections: the base types, `Bool`, `Option` and `Result`
 with their constructors, the operator traits, `Bitwise`, `Equatable`, `Hashable`,
-`Stringable`, `Dict`, the console functions `print` and `print_error`, the
-generic `max` and `min` of any `Orderable`, the conversions
+`Stringable`, `Dict`, the console functions `print`, `print_error`,
+`print_inline` and `print_error_inline`, the generic `max` and `min` of any
+`Orderable`, the conversions
 `to_uint8` and `parse_uint8`, and the methods of Bool, Int, UInt8, Float,
 String, List, Option and Result. So `(42 + 1).to_string().length()`,
 `args.get(1).get_or("none")` and `done.not()` need no import. Other direct
 calls need named imports: console text output is in the prelude, while byte
 console I/O, files, processes, the environment, random seeds and the clock are
 explicit imports. A user
-module cannot declare `print`, `print_error`, `max` or `min` ("max is provided
+module cannot declare `print`, `print_error`, `print_inline`,
+`print_error_inline`, `max` or `min` ("max is provided
 by the prelude", with the help "give this function another name"). Selecting
 what the prelude supplies, such as `print` from `console/output` or
 `list: List methods`, is redundant but accepted: an import of a name already
@@ -1590,6 +1592,15 @@ a Dict. The full contract is in the
 The prelude's `print` writes a String and LF to stdout, and `print_error` writes
 to stderr. Both are impure and write every byte, including NUL. `print_error`
 writes the LF only after the text was written in full, and never retries.
+
+`print_inline(text)` and `print_error_inline(text)` are the same two without
+the LF: they write the text alone, which is how a terminal frame or a prompt
+goes out. `print_inline` shares standard output's buffer with `print` and
+`write`, so output from the three keeps the order of the calls.
+`print_error_inline`, like `print_error`, is unbuffered, so its bytes go out at
+once. Standard error is a separate stream: its order against standard output is
+the buffer's flush order, as for `print_error`. Each call copies the text to
+bytes first, one allocation. An empty text writes nothing.
 
 #### Command-line input
 
@@ -1936,7 +1947,8 @@ output under the guard, and close it at exit the same way.
 The library exposes them as bytes under `console/`, one module per error
 type:
 
-- `console/output`: `print` and `print_error` for text lines, and
+- `console/output`: `print` and `print_error` for text lines,
+  `print_inline` and `print_error_inline` for text without a newline, and
   `write(data: Bytes)`, `write_error(data: Bytes)` and `flush()`. They return
   `Void`: a write a closed pipe refuses is dropped, by design.
 - `console/read_line`: `read_line() -> Result[Option[Bytes], ReadLineError]`
