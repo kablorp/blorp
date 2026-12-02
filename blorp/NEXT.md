@@ -419,15 +419,14 @@ done.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.
-  - **Status:** proposed on 2026-12-02, after a soundness and an ergonomics
-    review. Measured on main: appends to a uniquely owned Bytes are already
-    in place, `slice` copies, and search allocates nothing. It proposes five
-    Bytes functions (`append_byte`, `index_of_byte`, `index_of`,
-    `occurs_at`, `split`) and a `binary` module whose readers and writers
-    name their encoding and byte order.
-  - **Next:** Keith's decisions B1 to B6. B6's `to_bits`, `float_from_bits`,
-    and `float32_from_bits` landed with W5 L1c/L2/L3 (`blorp-seed-5f58c6a59213`
-    pinned), so the toolkit and `binary`'s integers and floats are unblocked.
+  - **Status:** approved by Keith on 2026-12-02, B1 to B6 as recommended:
+    slices copy and readers take offsets; Bytes is its own builder; readers
+    return Option; names give the encoding and byte order; a writer for
+    every reader; Float32's bits as natives, in W5's L1c.
+  - **Landed:** T, the toolkit: `append_byte`, `index_of_byte`, `index_of`,
+    `occurs_at` and `split`.
+  - **Next:** B1, `binary`'s integers; then B2, its floats, unblocked now that W5's
+    L1c, L2 and L3 have landed.
 
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
@@ -526,7 +525,14 @@ None of these is planned yet. Each wants its own short design or brief.
   sized, endian segments and storage-sharing slices. It waits for a
   binary-format consumer.
 - **Checking cost follows the library, not the program:** see
-  [`LIBRARY_COST_PLAN.md`](LIBRARY_COST_PLAN.md).
+  [`LIBRARY_COST_PLAN.md`](LIBRARY_COST_PLAN.md). Next structurally: skip
+  lexing and parsing a library body until something reaches it, about two
+  thirds of what `bytes`' toolkit costs every printing program
+  (`BYTES_PLAN.md`, "T results").
+- **Run-time instruction ceilings for e2e programs.** The harness holds a
+  compile's instructions, not a run's, so `bytes/building` proves in-place
+  appends by its allocation count alone (`BYTES_PLAN.md`, "T results"). A
+  run ceiling is a new harness mechanism, which needs Keith's approval.
 - **Names and errors:**
   - **The clash message for a prelude String method's name.** A user function
     `lines(text: String)` reports "two functions named lines can accept the
