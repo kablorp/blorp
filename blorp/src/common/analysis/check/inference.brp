@@ -1167,21 +1167,27 @@ record InferenceUse {
 }
 
 
--- An unbound variable's rank bounds union-find chains. An integer variable
--- is an integer literal's type, or a variable linked to one: only an integer
--- format may fill it, and it publishes as Int when nothing does.
+-- An unbound variable's rank bounds union-find chains. A literal variable is
+-- a literal's type, or a variable linked to one: only a format of its kind may
+-- fill it, and it publishes as its kind's default when nothing does.
 union InferenceVariableState:
     UnboundVariable(Int)
-    UnboundIntegerVariable(Int)
+    UnboundLiteralVariable(Int, LiteralKind)
     BoundVariable(InferenceType)
     LinkedVariable(InferenceVariableId)
 
 
+-- Which formats a literal may take: an integer literal any integer format,
+-- defaulting to Int.
+fixed union LiteralKind:
+    IntegerLiteralKind
+
+
 -- What a variable stands for: a type parameter of the call or construction
--- that created it, or an integer literal whose format its context decides.
+-- that created it, or a literal whose format its context decides.
 fixed union SlotOrigin:
     TypeParameterSlot(TypeParameterId)
-    IntegerLiteralSlot
+    LiteralSlot
 
 
 record InferenceSlot {
@@ -1197,15 +1203,15 @@ pure func next_inference_variable(slots: List[InferenceSlot]) -> InferenceType:
     CallVariable(InferenceVariableId.Underlying(slots.length()))
 
 
--- The parameter a variable names in a published type or a diagnostic. An
--- integer literal's class publishes as its format before any reader asks.
+-- The parameter a variable names in a published type or a diagnostic. A
+-- literal's class publishes as its format before any reader asks.
 private pure func slot_parameter(
     slot: InferenceSlot,
     span: Span
 ) -> Result[TypeParameterId, CheckError]:
     match slot.origin:
         TypeParameterSlot(parameter): Ok(parameter)
-        IntegerLiteralSlot: Err(checker_invariant(span, InvalidInferenceWorklist))
+        LiteralSlot: Err(checker_invariant(span, InvalidInferenceWorklist))
 
 
 record CallResultContext {
@@ -1440,7 +1446,7 @@ pure func inference_head(
                 match slots.get(number):
                     Some(slot):
                         match slot.state:
-                            UnboundVariable(_) | UnboundIntegerVariable(_): complete = True
+                            UnboundVariable(_) | UnboundLiteralVariable(_, _): complete = True
                             BoundVariable(value): current = value
                             LinkedVariable(next): current = CallVariable(next)
                     None:
@@ -1521,36 +1527,37 @@ pure func publish_inference_type(
                 CallVariable(original): original
                 _: id
 
-            if id.integer_variable(slots):
-                -- An integer literal that nothing constrained is Int.
-                Ok(IntegerType(Int64Format))
-            else:
-                number = match requested:
-                    InferenceVariableId.Underlying(number): number
+            match id.literal_kind(slots):
+                -- A literal that nothing constrained takes its kind's default.
+                Some(kind):
+                    Ok(kind.literal_default())
+                None:
+                    number = match requested:
+                        InferenceVariableId.Underlying(number): number
 
-                match slots.get(number):
-                    Some(slot):
-                        match slot.origin:
-                            IntegerLiteralSlot:
-                                Err(checker_invariant(span, InvalidInferenceWorklist))
-                            TypeParameterSlot(parameter):
-                                match publication:
-                                    CompleteInference:
-                                        Err(
-                                            call_error(
-                                                slot.call_span,
-                                                UninferableTypeParameter(parameter)
+                    match slots.get(number):
+                        Some(slot):
+                            match slot.origin:
+                                LiteralSlot:
+                                    Err(checker_invariant(span, InvalidInferenceWorklist))
+                                TypeParameterSlot(parameter):
+                                    match publication:
+                                        CompleteInference:
+                                            Err(
+                                                call_error(
+                                                    slot.call_span,
+                                                    UninferableTypeParameter(parameter)
+                                                )
                                             )
-                                        )
-                                    DiagnosticInference:
-                                        Ok(ParameterType(parameter))
-                                    OccursInference(root, occurring):
-                                        if root == id:
-                                            Ok(ParameterType(occurring))
-                                        else:
+                                        DiagnosticInference:
                                             Ok(ParameterType(parameter))
-                    None:
-                        Err(checker_invariant(span, InvalidInferenceVariable(number)))
+                                        OccursInference(root, occurring):
+                                            if root == id:
+                                                Ok(ParameterType(occurring))
+                                            else:
+                                                Ok(ParameterType(parameter))
+                        None:
+                            Err(checker_invariant(span, InvalidInferenceVariable(number)))
         InferredCallable(purity, parameters, result):
             match parameters.translated_list(
                 pure func(child: InferenceType) -> Result[TypeRef, CheckError]:
@@ -1795,27 +1802,37 @@ private pure func inference_rank(
     span: Span
 ) -> Result[Int, CheckError]:
     match state:
-        UnboundVariable(rank) | UnboundIntegerVariable(rank): Ok(rank)
+        UnboundVariable(rank) | UnboundLiteralVariable(rank, _): Ok(rank)
         _: Err(checker_invariant(span, InvalidInferenceWorklist))
 
 
--- Whether the root `id` reaches is an unbound integer variable. Callers
--- pass a root, or accept that a bound one is not.
-private pure func integer_variable(id: InferenceVariableId, slots: List[InferenceSlot]) -> Bool:
+-- The kind of literal whose unbound variable is the root `id` reaches, if
+-- any. Callers pass a root, or accept that a bound one is not.
+private pure func literal_kind(
+    id: InferenceVariableId,
+    slots: List[InferenceSlot]
+) -> Option[LiteralKind]:
     match id:
         InferenceVariableId.Underlying(number):
             match slots.get(number):
                 Some(slot):
                     match slot.state:
-                        UnboundIntegerVariable(_): True
-                        _: False
+                        UnboundLiteralVariable(_, kind): Some(kind)
+                        _: None
                 None:
-                    False
+                    None
 
 
--- An integer variable accepts only an integer type. Anything else is the
--- mismatch an Int literal would have met, so its diagnostic is unchanged.
-private pure func integer_action(
+-- The type of a literal that nothing constrained.
+private pure func literal_default(kind: LiteralKind) -> TypeRef:
+    match kind:
+        IntegerLiteralKind: IntegerType(Int64Format)
+
+
+-- A literal variable accepts only a format of its kind. Anything else is the
+-- mismatch its default would have met, so its diagnostic is unchanged. Every
+-- kind is an integer kind, so a bind to an integer type needs no lookup.
+private pure func literal_action(
     action: InferenceAction,
     slots: List[InferenceSlot]
 ) -> InferenceAction:
@@ -1823,10 +1840,9 @@ private pure func integer_action(
         BindInference(id, AcceptedType(IntegerType(_))):
             action
         BindInference(id, _):
-            if id.integer_variable(slots):
-                InferenceMismatch
-            else:
-                action
+            match id.literal_kind(slots):
+                Some(_): InferenceMismatch
+                None: action
         _:
             action
 
@@ -1872,7 +1888,7 @@ pure func inspect_inference_equality(
 
     action = left
         .inference_action(right)
-        .integer_action(slots)
+        .literal_action(slots)
 
     match action:
         SameInference:
@@ -2017,17 +2033,17 @@ private pure func link_inference_variables(
     left_rank ?= left_slot.state.inference_rank(span)
     right_rank ?= right_slot.state.inference_rank(span)
 
-    -- The root keeps an integer literal's constraint from either side.
-    integer: Bool = match left_slot.state:
-        UnboundIntegerVariable(_):
-            True
+    -- The root keeps a literal's constraint from either side.
+    literal: Option[LiteralKind] = match left_slot.state:
+        UnboundLiteralVariable(_, kind):
+            Some(kind)
         _:
             match right_slot.state:
-                UnboundIntegerVariable(_): True
-                _: False
+                UnboundLiteralVariable(_, kind): Some(kind)
+                _: None
 
     -- Union by rank bounds chains without repeatedly rewriting old terms. The
-    -- root is rewritten only when it gains a rank or an integer constraint.
+    -- root is rewritten only when it gains a rank or a literal constraint.
     left_roots = left_rank >= right_rank
 
     linked: InferenceSlotUpdate = if left_roots:
@@ -2035,7 +2051,7 @@ private pure func link_inference_variables(
     else:
         { position = left_position, slot = { left_slot | state = LinkedVariable(right_id) } }
 
-    if integer.or(left_rank == right_rank):
+    if (left_rank == right_rank).or(literal.is_some()):
         root_rank = if left_rank == right_rank:
             left_rank + 1
         else if left_roots:
@@ -2043,10 +2059,9 @@ private pure func link_inference_variables(
         else:
             right_rank
 
-        root_state: InferenceVariableState = if integer:
-            UnboundIntegerVariable(root_rank)
-        else:
-            UnboundVariable(root_rank)
+        root_state: InferenceVariableState = match literal:
+            Some(kind): UnboundLiteralVariable(root_rank, kind)
+            None: UnboundVariable(root_rank)
 
         root: InferenceSlotUpdate = if left_roots:
             { position = left_position, slot = { left_slot | state = root_state } }
@@ -2058,16 +2073,22 @@ private pure func link_inference_variables(
         Ok(UpdateInferenceSlots([linked]))
 
 
--- The state of an integer literal that nothing constrained.
-private INTEGER_DEFAULT: InferenceVariableState = BoundVariable(
-    AcceptedType(IntegerType(Int64Format))
+-- The state of an integer literal that nothing constrained, built once.
+private INTEGER_LITERAL_DEFAULT: InferenceVariableState = BoundVariable(
+    AcceptedType(IntegerLiteralKind.literal_default())
 )
 
 
--- Every unbound integer variable that `terms` reach becomes Int: the type of an
--- integer literal that nothing constrained by the time the call, variant,
--- record or list it fills finishes.
-pure func default_integer_literals(
+-- The state of a literal of `kind` that nothing constrained.
+private pure func defaulted_literal(kind: LiteralKind) -> InferenceVariableState:
+    match kind:
+        IntegerLiteralKind: INTEGER_LITERAL_DEFAULT
+
+
+-- Every unbound literal variable that `terms` reach takes its kind's default:
+-- the type of a literal that nothing constrained by the time the call,
+-- variant, record or list it fills finishes.
+pure func default_literals(
     terms: List[InferenceType],
     slots: List[InferenceSlot],
     span: Span
@@ -2086,8 +2107,13 @@ pure func default_integer_literals(
                 match current.get(position):
                     Some(slot):
                         match slot.state:
-                            UnboundIntegerVariable(_):
-                                Ok(current.set(position, { slot | state = INTEGER_DEFAULT }))
+                            UnboundLiteralVariable(_, kind):
+                                Ok(
+                                    current.set(
+                                        position,
+                                        { slot | state = kind.defaulted_literal() }
+                                    )
+                                )
                             _:
                                 Ok(current)
                     None:
@@ -2097,13 +2123,13 @@ pure func default_integer_literals(
             Ok(InferredCallable(_, parameters, result)):
                 parameters
                     .append(result)
-                    .default_integer_literals(current, span)
+                    .default_literals(current, span)
             Ok(InferredList(element) | InferredGuarded(element)):
-                [element].default_integer_literals(current, span)
+                [element].default_literals(current, span)
             Ok(InferredTuple(elements)):
-                elements.default_integer_literals(current, span)
+                elements.default_literals(current, span)
             Ok(InferredNominal(_, arguments)):
-                arguments.default_integer_literals(current, span)
+                arguments.default_literals(current, span)
 
         match step:
             Ok(updated):
@@ -2133,20 +2159,21 @@ pure func default_call_literals(
             )
         )
 
-    variables.default_integer_literals(slots, call.span)
+    variables.default_literals(slots, call.span)
 
 
--- Once inference stops making progress, every unbound integer variable is
--- Int; None when there is none, so that the caller knows it is stuck.
-pure func default_every_integer_literal(slots: List[InferenceSlot]) -> Option[List[InferenceSlot]]:
+-- Once inference stops making progress, every unbound literal variable takes
+-- its kind's default; None when there is none, so that the caller knows it is
+-- stuck.
+pure func default_every_literal(slots: List[InferenceSlot]) -> Option[List[InferenceSlot]]:
     var current = slots
     var changed: Bool = False
     var position = 0
 
     for slot in slots:
         match slot.state:
-            UnboundIntegerVariable(_):
-                current = current.set(position, { slot | state = INTEGER_DEFAULT })
+            UnboundLiteralVariable(_, kind):
+                current = current.set(position, { slot | state = kind.defaulted_literal() })
                 changed = True
             _:
                 void
