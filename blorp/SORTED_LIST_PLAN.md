@@ -1,6 +1,7 @@
 # A sorted List type
 
-Status: approved by Keith on 2026-12-01. It was proposed the same day with
+Status: landed on 2026-12-01 as `d2e58003a`, after Keith approved it the
+same day. It was proposed the same day with
 a spike (`spike/sorted-list` at `1b588b6c8`, never to land) and revised
 after a soundness and an ergonomics review (0 blockers; their majors are
 taken in). Keith settled D1 to D3 in discussion and accepted the

@@ -322,11 +322,6 @@ done.
   - **Next:** raising the bound, after field moves in own, borrowed records
     by address and `static` functions each measure (the plan's last
     section).
-- **Sorted lists:** [`SORTED_LIST_PLAN.md`](SORTED_LIST_PLAN.md).
-  - **Status:** Keith approved it on 2026-12-01: `SortedList` in
-    `sorted_list.brp` and `List.sort`, with no prelude row (Q1), NaN
-    elements documented as unspecified (Q2), and `discard` (Q3).
-  - **Next:** the one landing.
 - **Ready for games:** [`GAMES_PLAN.md`](GAMES_PLAN.md).
   - **Status:** planned on 2026-11-27, and reframed in revision 7 to be
     game-agnostic.
