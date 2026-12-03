@@ -809,11 +809,18 @@ limit outside the checker: it runs until its next wait. On one carrier it
 also delays every timer, so make heavy work a pure task.
 
 **Stack overflow.** A fiber's stack is a lazily committed reservation behind
-a guard gap of at least 64 KiB, so a frame larger than a page cannot step
-over it into the next fiber's stack. Where the C compiler supports it,
-`-fstack-clash-protection` is on. Pool threads get the same guard. Running
-out of stack, or failing to map a stack or start a thread, is an
-infrastructure stop with a message, as running out of memory is today.
+a 64 KiB guard, so a frame of up to 64 KiB cannot step over it into the next
+fiber's stack. A larger frame can, unless the C build probes the stack,
+touching each page as the frame grows so that its first touch past the stack
+is in the guard. Blorp emits C, so that build is the user's: the README's
+build commands pass the probing flag, as does every C build of a program
+that the tests and CI run (`STACK_PROBE_FLAG` in `blorp/Makefile`). GCC and
+Clang on Linux spell it `-fstack-clash-protection`; Apple's clang spells it
+`-fstack-check` ("Stack probing results"). Pool threads get the same guard.
+Running out of stack, or failing to map a stack or start a thread, is an
+infrastructure stop with a message, as running out of memory is today. The
+runtime does not yet catch the guard's fault, so running out of stack ends
+the program by its signal, SIGSEGV or SIGBUS, with no message.
 
 **What a user cannot do:**
 - create an OS thread, lock or atomic;
@@ -5256,6 +5263,39 @@ blocks in a generic function (e2e). Two mutations were each caught: a one-task
 block that made a closure and called it failed both shape tests and emitted an
 `ops->invoke` call; skipping `admit_closure` for `RunTask` failed the one-task
 scoped-callable case, and for `JoinTasks` three rejection tests.
+
+### Stack probing results
+
+From fiber safety A (2026-12-02), after an external review of the fibers
+runtime. A function with a 256 KiB local array whose address escapes, read in
+each compiler's disassembly under `-Werror`; the evidence is in the main
+checkout's `build/concurrency/fiber-safety/A/`.
+
+| Compiler | Probes a 256 KiB frame by default | `-fstack-clash-protection` under `-Werror` | Under AddressSanitizer |
+| --- | --- | --- | --- |
+| Apple clang 21.0.0, macOS arm64 | yes: `___chkstk_darwin`, from the driver's default `-fstack-check` | refused, "argument unused during compilation" | no probe: the driver drops `-fstack-check`; an explicit `-fstack-check` restores it |
+| Clang 18.1.3, Ubuntu 24.04, arm64 and x86-64 | no | accepted: a probe each 4 KiB | probes with the flag |
+| Clang 21.1.8, Ubuntu 26.04, x86-64 | no | accepted: a probe each 4 KiB | probes with the flag; the image has no ASan headers to run it |
+| GCC 13.3, Ubuntu 24.04, arm64 and x86-64 | yes: Ubuntu turns it on; a probe each 64 KiB on arm64, each 4 KiB on x86-64 | accepted | probes |
+| GCC 15.2, Ubuntu 26.04, x86-64 (CI's GCC) | yes, as GCC 13 | accepted | probes |
+
+Homebrew's LLVM clang 23 on macOS, which Blorp does not support, neither
+probes by default nor accepts either flag usefully: it refuses
+`-fstack-clash-protection` under `-Werror` and ignores `-fstack-check`.
+
+So `STACK_PROBE_FLAG` is `-fstack-check` on macOS and
+`-fstack-clash-protection` elsewhere. The fiber suite's large-frame case
+proves it: a fiber 8 KiB from the end of its stack calls a function whose
+frame is four times the guard and writes its lowest byte first, and the
+probe must end in a fault inside the guard with a canary at the base of the
+fiber's stack below, the next mapping, intact. It passes with the flag on
+every compiler above, on both the sanitized and the `-O2` probe (Clang 21:
+`-O2` only). Built without probing (`-fno-stack-clash-protection`, or
+`-fno-stack-check` on macOS), and with no flag under Clang or Apple's ASan,
+it fails on every compiler with "a frame larger than the guard wrote into
+the next fiber's stack". A pool thread has no such case: the probes are in
+the function, whatever stack it runs on, and placing a canary below a pool
+thread's guard would need each platform's own stack queries.
 
 ## Landings
 

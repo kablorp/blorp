@@ -6,7 +6,7 @@ import:
     files/entry: Entry, EntryKind(File, Directory)
     path: Path, parent, to_path
     process: Command, command
-    ./harness: LIBRARY_ROOT, strict_leak_check
+    ./harness: CCompiler, LIBRARY_ROOT, strict_leak_check
 
 
 -- Where the component programs are built, and the root their directories
@@ -23,7 +23,7 @@ private TEST_SOURCE_SUFFIX: String = ".brp"
 -- come from Make's TEST_COMPILER_LIBRARIES, so the driver never names them.
 record Tools {
     compiler: String,
-    c_compiler: String,
+    c_compiler: CCompiler,
     libraries: List[String]
 }
 
@@ -124,6 +124,7 @@ pure func compile_arguments(group: ComponentGroup, program: String) -> List[Stri
 -- The C compiler's arguments.
 pure func link_arguments(tools: Tools, program: String) -> List[String]:
     COMPONENT_FLAGS
+        .append(tools.c_compiler.stack_probe)
         .concat([program + ".c", "-o", program])
         .concat(tools.libraries)
 
@@ -228,12 +229,13 @@ pure func without_final_newline(text: String) -> String:
 
 
 -- The driver's three modes. Make passes absolute tool paths, so the driver never
--- searches PATH or guesses a working directory.
---   components COMPILER C_COMPILER [LIBRARY...] [-- SOURCE...]
+-- searches PATH or guesses a working directory, and the C compiler's
+-- stack-probing flag, STACK_PROBE_FLAG, which it chooses per platform.
+--   components COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
 --       builds and runs one program per directory of SOURCE..., or of the
 --       built-in selection when none are given. The built-in selection first
 --       fails on any test_*.brp under blorp/test that it does not list.
---   e2e COMPILER C_COMPILER TEMPORARY_PARENT [--check-instructions]
+--   e2e COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [--check-instructions]
 --       runs the native examples in a directory made inside TEMPORARY_PARENT.
 --       With the flag, each ported example's compile must also stay within its
 --       retired-instruction ceiling (macOS /usr/bin/time -l); without it only
@@ -245,7 +247,7 @@ private CHECK_INSTRUCTIONS_FLAG: String = "--check-instructions"
 private PATH_ROOT: String = "/"
 
 
-USAGE: String = "usage: self-hosted components COMPILER C_COMPILER [LIBRARY...] [-- SOURCE...]\n       self-hosted e2e COMPILER C_COMPILER TEMPORARY_PARENT [--check-instructions]"
+USAGE: String = "usage: self-hosted components COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted e2e COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [--check-instructions]"
 
 
 NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
@@ -260,7 +262,7 @@ record ComponentRun {
 
 record EndToEndRun {
     compiler: String,
-    c_compiler: String,
+    c_compiler: CCompiler,
     temporary_parent: String,
     check_instructions: Bool
 }
@@ -278,7 +280,7 @@ private pure func is_absolute(path: String) -> Bool:
 -- Libraries come before the separator and sources after it.
 private pure func components_run(
     compiler: String,
-    c_compiler: String,
+    c_compiler: CCompiler,
     rest: List[String]
 ) -> ComponentRun:
     var libraries: List[String] = []
@@ -308,14 +310,26 @@ private pure func parse_components(rest: List[String]) -> Result[Invocation, Str
         .get(1)
         .to_result(USAGE)
 
+    stack_probe ?= rest
+        .get(2)
+        .to_result(USAGE)
+
     if is_absolute(compiler).and(is_absolute(c_compiler)):
-        invocation: Invocation = Components(components_run(compiler, c_compiler, rest.drop(2)))
+        invocation: Invocation = Components(
+            components_run(
+                compiler,
+                { path = c_compiler, stack_probe = stack_probe },
+                rest.drop(3)
+            )
+        )
+
         Ok(invocation)
     else:
         Err(NOT_ABSOLUTE)
 
 
--- The three paths, then optionally the instruction flag; nothing else.
+-- The two tool paths, the stack-probing flag and the temporary parent, then
+-- optionally the instruction flag; nothing else.
 private pure func parse_end_to_end(rest: List[String]) -> Result[Invocation, String]:
     compiler ?= rest
         .get(0)
@@ -325,11 +339,15 @@ private pure func parse_end_to_end(rest: List[String]) -> Result[Invocation, Str
         .get(1)
         .to_result(USAGE)
 
-    temporary_parent ?= rest
+    stack_probe ?= rest
         .get(2)
         .to_result(USAGE)
 
-    flags = rest.drop(3)
+    temporary_parent ?= rest
+        .get(3)
+        .to_result(USAGE)
+
+    flags = rest.drop(4)
 
     check_instructions: Bool ?= if flags.is_empty():
         Ok(False)
@@ -345,7 +363,7 @@ private pure func parse_end_to_end(rest: List[String]) -> Result[Invocation, Str
     ):
         run: EndToEndRun = {
             compiler = compiler,
-            c_compiler = c_compiler,
+            c_compiler = { path = c_compiler, stack_probe = stack_probe },
             temporary_parent = temporary_parent,
             check_instructions = check_instructions
         }

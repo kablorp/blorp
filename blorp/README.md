@@ -31,10 +31,16 @@ C; the standard library is built into the binary:
 
 ```sh
 blorp/build/blorp compile input.brp -o output.c
-clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 -fstack-clash-protection output.c -o program -lm  # Linux
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 -fstack-check output.c -o program -lm             # macOS
 ./program
 ```
 
+The last flag probes the stack: a function whose frame is larger than a page
+touches each page as the frame grows, so a frame larger than the guard below a
+thread's stack stops there instead of writing past it ("Limits", under
+"Concurrent blocks"). Apple's clang spells it `-fstack-check`, and refuses
+`-fstack-clash-protection` under `-Werror`.
 Without `-o` the C goes to the input's name with `.c` in the current directory.
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
@@ -1269,6 +1275,33 @@ task borrows what it captures from the code around the block, which holds it
 until every task has finished, so a task that updates a captured value always
 copies it.
 
+#### Limits
+
+The pool's threads, and the fibers that impure tasks will run on once the
+concurrency runtime lands, have these practical limits, measured in
+`CONCURRENCY_PLAN.md`:
+
+- **One carrier.** Fibers run on one carrier thread, so a fiber that computes
+  without waiting delays every other fiber and timer; heavy work belongs in a
+  pure task, which runs on the pool ("The concurrency MVP").
+- **Stack reservation.** A pool thread's or fiber's stack is the main thread's
+  size, 8 MiB, behind a 64 KiB guard, and only the pages it touches are
+  committed: a parked fiber holds about 16 KB on macOS arm64, and about 8 KB on
+  Linux arm64, half of it page tables ("Landing 4b results"). A frame larger
+  than the guard stops at it only when the C build probes the stack, as the
+  build commands above do.
+- **Linux's map count.** Each live fiber holds two memory mappings, so Linux's
+  default `vm.max_map_count` of 65,530 allows about 32,700 live fibers; past it,
+  starting one stops the program with a message that names the limit
+  ("Landing 4b results").
+- **The stack cache.** Up to 64 stacks of ended fibers are kept, with the pages
+  their fibers touched, for the next fibers: at most 512 MiB of address space.
+- **The helper pool.** Blocking natives (files, the console, processes) run on
+  helper threads, at most 16 bounded jobs at once. Helpers never exit, and each
+  holds two descriptors, so macOS's default of 256 open files allows 126
+  helpers; the 127th stops the program with "error: cannot start a blocking
+  helper: pipe failed: Too many open files" ("Landing 4c results").
+
 ### Generics and declaration bounds
 
 ```blorp
@@ -2364,9 +2397,12 @@ allocation and release.
 
 ```sh
 blorp/build/blorp compile program.brp --library-root blorp/standard_library -o program.c
-clang -std=c11 -O0 -DBLORP_MEMORY_DIAGNOSTICS=1 -fsanitize=address,undefined program.c -o program -lm -lpthread
+clang -std=c11 -O0 -fstack-clash-protection -DBLORP_MEMORY_DIAGNOSTICS=1 -fsanitize=address,undefined program.c -o program -lm -lpthread
 BLORP_LEAK_CHECK=strict ./program
 ```
+
+On macOS, write `-fstack-check` for `-fstack-clash-protection`: Apple's clang
+probes the stack by default, but not under `-fsanitize=address` unless asked.
 
 With `BLORP_LEAK_CHECK=strict`, a diagnostic build prints two lines to stderr
 as it exits, `blorp: leak check: N allocs, N releases, N leaked, N bytes` and

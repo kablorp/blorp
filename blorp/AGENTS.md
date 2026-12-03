@@ -172,7 +172,8 @@ runner API the cases share (`Program`, `verify_program` and the rest) is
 `make -C blorp test-e2e` runs the native cases and process-runtime checks. Its approved orchestration entry is an ordinary `main(args)` that
 constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once per
 invocation with the compiler under test and passes a mode (`components`
-or `e2e`), the exact compiler and C compiler paths and, for the
+or `e2e`), the exact compiler and C compiler paths, the C compiler's
+stack-probing flag (`STACK_PROBE_FLAG`) and, for the
 component modes, the link libraries as argv; the driver makes its own e2e work
 directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
 does not authorize alternate fixture mains or assertion frameworks.
