@@ -430,6 +430,36 @@ TU-A, TU-B and TU-D are library-only, and run beside landing 5.
 - **Gates:** `make -C blorp test` passed with no e2e ceiling exceeded, and
   the dispatched Seed workflow ran on the landing branch.
 
+**TU-C, keys (2026-12-02).**
+- **What landed:** `keys.brp`, with `Key`, `Modifiers`, `NO_MODIFIERS`,
+  `MouseButton`, `MouseAction`, `MouseReport`, `TerminalEvent`, `KeyDecoder`,
+  `DecodedEvents`, `ESCAPE_WAIT`, `SEQUENCE_LIMIT`, `PASTE_PIECE_LIMIT`,
+  `new_decoder`, `read_deadline`, `decode` and `read_events`, as section 3
+  sets out. The module is an explicit import, not in the prelude.
+- **One refinement of the brief:** `decode(decoder, input, waited)` takes the
+  read's wait duration alongside `read_deadline(decoder, timeout)`, so callers
+  that drive `read_input` directly share the 25 ms lone-ESC accumulator without
+  a second clock.
+- **Size:** production (`standard_library/keys.brp`) +961 lines, tests
+  (`test_keys.brp`) +907.
+- **Tests:** 40 component tests covering CSI/SS3 cursor and editing keys, F1
+  to F12, xterm modifiers, SGR (1006) and X10 mouse reports, control keys, Alt,
+  focus reports, valid/invalid/split UTF-8, bounded sequences at
+  `SEQUENCE_LIMIT`, bracketed paste pieces and flush splitting at
+  `PASTE_PIECE_LIMIT`, resets on `Resumed`/`Closed`, and sub-25 ms expiry
+  (all passing with 0 leaks). Review caught overlong paste flushes exceeding
+  `PASTE_PIECE_LIMIT` and an off-by-one blind spot at `SEQUENCE_LIMIT`; both
+  were fixed and covered by tests.
+- **Cost (`self-compile-cost` vs `5624ebccd`, 3 rounds, host Darwin arm64,
+  Apple clang 21.0.0, samples in `build/games/keys/self-compile-cost`):**
+  fixed-input allocations `13,737,416` (`+0.0000%`), peak heap `203,653,250` B
+  (`+0.0000%`), instructions `+0.0078%`, fixed-input C identical
+  (`bd5041f3a254a3d2`); own-source allocations `+0.0103%`, instructions
+  `+0.0559%` from embedding `keys.brp`.
+- **Gates:** `make -C blorp test` passed (4,339 checks, 0 failures, no e2e
+  ceiling exceeded; log `build/games/keys/make-test-final.log`), and the
+  dispatched Blorp/Seed workflow ran on `games/keys-decoder`.
+
 ## Risks and unknowns
 
 - **Compile cost.** A constant of about a thousand ranges is evaluated by

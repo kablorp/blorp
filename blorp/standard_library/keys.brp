@@ -1,0 +1,961 @@
+-- Terminal input as keys and events: a pure decoder turns the bytes `read_input`
+-- returns into `TerminalEvent`s, and `read_events` is one `read_input` call
+-- followed by that decoder. The decoder is a value, threaded from one read to
+-- the next as `random`'s generator is, so a sequence split across two reads is
+-- completed by the second. TUI_PLAN.md, section 3, owns the design.
+--
+-- Decoding is total and bounded: every byte sequence gives events, and the
+-- decoder holds at most one unfinished sequence of SEQUENCE_LIMIT bytes, or
+-- one paste piece of PASTE_PIECE_LIMIT bytes.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None)
+    bytes: Bytes, from_list, to_bytes, to_list, to_text
+    int: Int methods
+    list: List methods
+    order: max, min
+    string: String methods, from_codepoint
+    terminal: Terminal, TerminalInput, read_input
+    time: Duration, milliseconds, nanoseconds
+    uint8: UInt8 methods
+
+
+---
+The modifier keys held with a key or a mouse report. Terminals report `shift`
+only for keys that have no character of their own (xterm's `;m` parameter, a
+mouse report): a typed capital is `Character("A")` with `shift` off.
+---
+fixed record Modifiers {
+    shift: Bool,
+    alt: Bool,
+    control: Bool
+}
+
+
+---
+No modifier held.
+---
+NO_MODIFIERS: Modifiers = { shift = False, alt = False, control = False }
+
+
+---
+A key, without its modifiers.
+---
+union Key:
+    -- One code point, so `Character("q")` is a pattern. Invalid UTF-8 is
+    -- U+FFFD.
+    Character(String)
+    Enter
+    Tab
+    Backspace
+    Escape
+    -- Named so that a game's own `Up` does not clash.
+    ArrowUp
+    ArrowDown
+    ArrowLeft
+    ArrowRight
+    Home
+    End
+    PageUp
+    PageDown
+    Insert
+    Delete
+    -- F1 to F12.
+    Function(Int)
+    -- The bytes of an escape sequence this decoder does not know, whole.
+    Unrecognized(Bytes)
+
+
+---
+A mouse button. A wheel is a button, reported with `Pressed`.
+---
+fixed union MouseButton:
+    Left
+    Middle
+    Right
+    WheelUp
+    WheelDown
+    WheelLeft
+    WheelRight
+    -- Motion with no button held: a hover. X10 reports a release this way too,
+    -- since it does not say which button was released.
+    NoButton
+    -- Any other button, by xterm's number: 8 to 11 for the extra buttons.
+    OtherButton(Int)
+
+
+---
+What the button did. A drag is `Moved` with the held button, and a hover is
+`Moved` with `NoButton`.
+---
+fixed union MouseAction:
+    Pressed
+    Released
+    Moved
+
+
+---
+One mouse report, with the position of the cell it is over: zero-based, as
+`TerminalSize` counts, though both protocols send it one-based.
+---
+fixed record MouseReport {
+    button: MouseButton,
+    action: MouseAction,
+    column: Int,
+    row: Int,
+    modifiers: Modifiers
+}
+
+
+---
+Everything a terminal loop handles. `Idle`, `Resumed`, `Resized` and `Closed`
+are `read_input`'s outcomes, so that one union carries them all. `Resized`
+comes from the runtime, which does not report it yet.
+---
+union TerminalEvent:
+    KeyPressed(Key, Modifiers)
+    -- Text pasted while bracketed paste is on: control bytes included, an
+    -- empty paste not at all, and a long one in several events of at most
+    -- PASTE_PIECE_LIMIT bytes.
+    Pasted(String)
+    Mouse(MouseReport)
+    FocusGained
+    FocusLost
+    -- The timeout passed with nothing to report.
+    Idle
+    Resumed
+    Resized
+    Closed
+
+
+---
+The decoder: what an earlier read left unfinished. Build one with
+`new_decoder` and keep the one each call returns.
+---
+union KeyDecoder:
+    -- The bytes of one unfinished sequence, none between sequences, and how
+    -- long the terminal has been silent since the last byte arrived.
+    private Reading(List[UInt8], Duration)
+    -- Inside a bracketed paste: the text not yet delivered, with any start of
+    -- the closing marker.
+    private Pasting(List[UInt8])
+
+
+---
+What one read gave, and the decoder to use for the next.
+---
+record DecodedEvents {
+    events: List[TerminalEvent],
+    decoder: KeyDecoder
+}
+
+
+---
+How long a lone ESC waits for the rest of a sequence before it is the Escape
+key. A terminal sends a sequence in one burst, so a pause this long means the
+key was pressed alone; a very slow link can still split an arrow key and read
+as Escape and keys.
+---
+ESCAPE_WAIT: Duration = milliseconds(25)
+
+---
+The most bytes of one escape sequence the decoder holds. A sequence that
+reaches it without ending is `Unrecognized`, and what follows is decoded as
+new input.
+---
+SEQUENCE_LIMIT: Int = 32
+
+---
+The most input bytes of one `Pasted` event; invalid UTF-8 expands to U+FFFD.
+---
+PASTE_PIECE_LIMIT: Int = 16384
+
+-- A parameter saturates here, as xterm's 16-bit parameters do, so a long run
+-- of digits never wraps and a coordinate is never negative.
+private PARAMETER_LIMIT: Int = 65535
+
+private NO_WAIT: Duration = nanoseconds(0)
+
+-- The replacement character, U+FFFD, as text and as UTF-8.
+private REPLACEMENT_CHARACTER: String = "\u{FFFD}"
+
+
+private REPLACEMENT_BYTES: List[UInt8] = REPLACEMENT_CHARACTER
+    .to_bytes()
+    .to_list()
+
+
+-- Control bytes and the ASCII ranges that ground decoding tells apart.
+private ENTER_BYTE: Int = 13
+private TAB_BYTE: Int = 9
+private ESCAPE_BYTE: Int = 27
+private NUL_BYTE: Int = 0
+private SPACE_BYTE: Int = 32
+private DELETE_BYTE: Int = 127
+private LAST_CONTROL_LETTER: Int = 26
+-- Ctrl+A is byte 1, so adding 96 gives "a"; Ctrl+\ is byte 28, so adding 64
+-- gives "\".
+private CONTROL_LETTER_OFFSET: Int = 96
+private CONTROL_SYMBOL_OFFSET: Int = 64
+
+-- Escape sequences (ECMA-48, as xterm sends them): ESC [ opens a CSI, ESC O an
+-- SS3, and a CSI is parameter bytes, intermediate bytes, then one final byte.
+private CSI_INTRODUCER: Int = 91
+private SS3_INTRODUCER: Int = 79
+private INTRODUCER_LENGTH: Int = 2
+private FIRST_DIGIT: Int = 48
+private LAST_DIGIT: Int = 57
+private PARAMETER_SEPARATOR: Int = 59
+-- A "<" first marks an SGR mouse report.
+private SGR_MOUSE_MARKER: Int = 60
+-- Bytes 32 to 63 are intermediates and parameter bytes, and 64 to 126 end the
+-- sequence.
+private FIRST_INTERMEDIATE_BYTE: Int = 32
+private LAST_PARAMETER_BYTE: Int = 63
+private FIRST_FINAL_BYTE: Int = 64
+private LAST_FINAL_BYTE: Int = 126
+
+-- ESC [ M and then three bytes is an X10 mouse report: the button, column and
+-- row, each plus 32.
+private X10_MOUSE_FINAL: Int = 77
+private X10_REPORT_LENGTH: Int = 6
+private X10_OFFSET: Int = 32
+
+-- A mouse button code (xterm's "Cb"): the low two bits pick the button, and
+-- the flags add modifiers, motion, the wheel and the extra buttons.
+private BUTTON_BITS: Int = 3
+private SHIFT_FLAG: Int = 4
+private ALT_FLAG: Int = 8
+private CONTROL_FLAG: Int = 16
+private MOTION_FLAG: Int = 32
+private WHEEL_FLAG: Int = 64
+private EXTRA_BUTTON_FLAG: Int = 128
+private NO_BUTTON_BITS: Int = 3
+private FIRST_EXTRA_BUTTON: Int = 8
+
+-- A modifier parameter is one plus a mask of these bits, with "meta" (8)
+-- counted as alt.
+private MODIFIER_SHIFT_BIT: Int = 1
+private MODIFIER_ALT_BITS: Int = 10
+private MODIFIER_CONTROL_BIT: Int = 4
+
+-- ESC [ 200 ~ opens a bracketed paste and ESC [ 201 ~ ends it.
+private PASTE_START_PARAMETER: Int = 200
+
+
+private PASTE_END: List[UInt8] = "\u{1B}[201~"
+    .to_bytes()
+    .to_list()
+
+
+-- UTF-8: a lead byte, then continuation bytes 128 to 191.
+private FIRST_CONTINUATION: Int = 128
+private LAST_CONTINUATION: Int = 191
+private CONTINUATION_PAYLOAD_BITS: Int = 6
+private CONTINUATION_PAYLOAD_MASK: Int = 63
+private UTF8_LEAD_MASK_BASE: Int = 127
+private LONGEST_UTF8: Int = 4
+
+
+-- One step of the scan over the bytes: what the front of the unread bytes is.
+private union Unit:
+    -- An event, made of this many bytes.
+    Found(TerminalEvent, Int)
+    -- The start of a bracketed paste, this many bytes long.
+    PasteBegins(Int)
+    -- A sequence more bytes could complete. If none come, the unread bytes
+    -- are this event.
+    NeedsMore(TerminalEvent)
+
+
+-- Where a scan starts.
+private union ScanStart:
+    FromGround
+    FromPaste
+    -- Between sequences, with nothing more to come: the unfinished bytes end.
+    FromExpiry
+
+
+private union CsiScan:
+    Sequence(CsiSequence, Int)
+    -- Bytes that are no sequence: it was aborted, or reached the cap.
+    Garbled(Int)
+    Unfinished
+
+
+private record CsiSequence {
+    sgr_mouse: Bool,
+    parameters: List[Int],
+    final_byte: Int
+}
+
+
+private union PasteStep:
+    -- The events, and the bytes consumed including the end marker.
+    PasteEnded(List[TerminalEvent], Int)
+    -- The events, and the bytes consumed; the rest stays held.
+    PasteOpen(List[TerminalEvent], Int)
+
+
+private union Utf8Step:
+    Scalar(Int, Int)
+    -- Bytes that are no character: a replacement for this many.
+    Invalid(Int)
+    -- The start of a character the next read may finish.
+    Truncated
+
+
+-- A code point as text. The protocol names its keys by letter, so a final byte
+-- is read as one.
+private pure func char_text(codepoint: Int) -> String:
+    match from_codepoint(codepoint):
+        Some(text): text
+        -- Every caller passes a scalar it has validated.
+        None: REPLACEMENT_CHARACTER
+
+
+private pure func in_range(value: Int, low: Int, high: Int) -> Bool:
+    (value >= low).and(value <= high)
+
+
+private pure func byte_at(data: List[UInt8], index: Int) -> Option[Int]:
+    match data.get(index):
+        Some(byte): Some(byte.to_int())
+        None: None
+
+
+private pure func unrecognized(data: List[UInt8], start: Int, length: Int) -> TerminalEvent:
+    KeyPressed(Unrecognized(from_list(data.slice(start, start + length))), NO_MODIFIERS)
+
+
+-- Whether the byte starts a character's continuation, for cutting a paste.
+private pure func is_continuation(byte: Option[Int]) -> Bool:
+    match byte:
+        Some(code): in_range(code, FIRST_CONTINUATION, LAST_CONTINUATION)
+        None: False
+
+
+-- The length of a character from its lead byte, and the range of its second
+-- byte: Unicode's Table 3-7 forbids overlong forms, surrogates and values past
+-- U+10FFFF there. None when the byte starts no character. The numbers are the
+-- table's, in decimal: 194 is C2, 224 is E0, 237 is ED, 240 is F0 and 244 is F4.
+private pure func utf8_shape(lead: Int) -> Option[(Int, Int, Int)]:
+    if in_range(lead, 194, 223):
+        Some((2, 128, 191))
+    else if lead == 224:
+        Some((3, 160, 191))
+    else if lead == 237:
+        Some((3, 128, 159))
+    else if in_range(lead, 225, 239):
+        Some((3, 128, 191))
+    else if lead == 240:
+        Some((4, 144, 191))
+    else if in_range(lead, 241, 243):
+        Some((4, 128, 191))
+    else if lead == 244:
+        Some((4, 128, 143))
+    else:
+        None
+
+
+-- The character at `start`. A malformed one is replaced by the bytes read so
+-- far, as the WHATWG decoder replaces it.
+private pure func utf8_step(data: List[UInt8], start: Int) -> Utf8Step:
+    match byte_at(data, start):
+        None:
+            Truncated
+        Some(lead):
+            if lead < FIRST_CONTINUATION:
+                Scalar(lead, 1)
+            else:
+                match utf8_shape(lead):
+                    None:
+                        Invalid(1)
+                    Some((length, second_low, second_high)):
+                        var codepoint = lead.bit_and(UTF8_LEAD_MASK_BASE.shift_right(length))
+                        var outcome = Utf8Step.Scalar(0, length)
+
+                        for offset in 1..length:
+                            low = if offset == 1:
+                                second_low
+                            else:
+                                FIRST_CONTINUATION
+
+                            high = if offset == 1:
+                                second_high
+                            else:
+                                LAST_CONTINUATION
+
+                            match byte_at(data, start + offset):
+                                None:
+                                    outcome = Truncated
+                                    break
+                                Some(next):
+                                    if in_range(next, low, high):
+                                        payload = next.bit_and(CONTINUATION_PAYLOAD_MASK)
+
+                                        codepoint = (
+                                            codepoint.shift_left(CONTINUATION_PAYLOAD_BITS)
+                                            + payload
+                                        )
+                                    else:
+                                        outcome = Invalid(offset)
+                                        break
+
+                        match outcome:
+                            Scalar(_, _): Scalar(codepoint, length)
+                            _: outcome
+
+
+-- The text of data[start, end), with U+FFFD for each malformed or truncated
+-- part. Valid text, nearly always, is returned as it is.
+private pure func lossy_text(data: List[UInt8], start: Int, end: Int) -> String:
+    window = data.slice(start, end)
+
+    match from_list(window).to_text():
+        Some(text):
+            text
+        None:
+            var repaired: List[UInt8] = []
+            var index = 0
+
+            while index < window.length():
+                match utf8_step(window, index):
+                    Scalar(_, length):
+                        repaired = repaired.concat(window.slice(index, index + length))
+                        index = index + length
+                    Invalid(length):
+                        repaired = repaired.concat(REPLACEMENT_BYTES)
+                        index = index + length
+                    Truncated:
+                        repaired = repaired.concat(REPLACEMENT_BYTES)
+                        index = window.length()
+
+            match from_list(repaired).to_text():
+                Some(text): text
+                -- The pieces are whole characters and replacements.
+                None: REPLACEMENT_CHARACTER
+
+
+private pure func pasted_events(data: List[UInt8], start: Int, end: Int) -> List[TerminalEvent]:
+    if end > start:
+        [Pasted(lossy_text(data, start, end))]
+    else:
+        []
+
+
+-- A modifier parameter: one plus the bits shift 1, alt 2, control 4 and meta 8.
+-- Below one, as when a field is empty, no modifier.
+private pure func modifiers_of(parameter: Int) -> Modifiers:
+    bits = max(parameter - 1, 0)
+
+    {
+        shift = bits.bit_and(MODIFIER_SHIFT_BIT) != 0,
+        alt = bits.bit_and(MODIFIER_ALT_BITS) != 0,
+        control = bits.bit_and(MODIFIER_CONTROL_BIT) != 0
+    }
+
+
+private pure func mouse_report(code: Int, column: Int, row: Int, released: Bool) -> MouseReport:
+    low = code.bit_and(BUTTON_BITS)
+
+    button: MouseButton = if code.bit_and(EXTRA_BUTTON_FLAG) != 0:
+        OtherButton(FIRST_EXTRA_BUTTON + low)
+    else if code.bit_and(WHEEL_FLAG) != 0:
+        match low:
+            0: WheelUp
+            1: WheelDown
+            2: WheelLeft
+            _: WheelRight
+    else:
+        match low:
+            0: Left
+            1: Middle
+            2: Right
+            _: NoButton
+
+    action: MouseAction = if code.bit_and(MOTION_FLAG) != 0:
+        Moved
+    else if released:
+        Released
+    else:
+        Pressed
+
+    {
+        button = button,
+        action = action,
+        column = max(column - 1, 0),
+        row = max(row - 1, 0),
+        modifiers = {
+            shift = code.bit_and(SHIFT_FLAG) != 0,
+            alt = code.bit_and(ALT_FLAG) != 0,
+            control = code.bit_and(CONTROL_FLAG) != 0
+        }
+    }
+
+
+-- The X10 report whose ESC [ M starts at `start`; None until its three bytes
+-- have arrived. X10 sends no button for a release, only the "no button" code.
+private pure func x10_mouse(data: List[UInt8], start: Int) -> Option[MouseReport]:
+    match (byte_at(data, start + 3), byte_at(data, start + 4), byte_at(data, start + 5)):
+        (Some(code), Some(column), Some(row)):
+            code_sent = max(code - X10_OFFSET, 0)
+
+            released = (
+                code_sent.bit_and(BUTTON_BITS + MOTION_FLAG + WHEEL_FLAG + EXTRA_BUTTON_FLAG)
+                == NO_BUTTON_BITS
+            )
+
+            Some(mouse_report(code_sent, column - X10_OFFSET, row - X10_OFFSET, released))
+        _:
+            None
+
+
+-- The key a CSI or SS3 final letter names, with xterm's `1;m` forms and the
+-- application-mode SS3 forms alike.
+private pure func letter_key(letter: String) -> Option[Key]:
+    match letter:
+        "A": Some(Key.ArrowUp)
+        "B": Some(Key.ArrowDown)
+        "C": Some(Key.ArrowRight)
+        "D": Some(Key.ArrowLeft)
+        "H": Some(Key.Home)
+        "F": Some(Key.End)
+        "P": Some(Key.Function(1))
+        "Q": Some(Key.Function(2))
+        "R": Some(Key.Function(3))
+        "S": Some(Key.Function(4))
+        _: None
+
+
+-- The key a `ESC [ n ~` number names: vt220's, with rxvt's 7 and 8 for Home and
+-- End and the gaps xterm leaves between F5 and F6, and F10 and F11.
+private pure func tilde_key(number: Int) -> Option[Key]:
+    match number:
+        1: Some(Key.Home)
+        2: Some(Key.Insert)
+        3: Some(Key.Delete)
+        4: Some(Key.End)
+        5: Some(Key.PageUp)
+        6: Some(Key.PageDown)
+        7: Some(Key.Home)
+        8: Some(Key.End)
+        11: Some(Key.Function(1))
+        12: Some(Key.Function(2))
+        13: Some(Key.Function(3))
+        14: Some(Key.Function(4))
+        15: Some(Key.Function(5))
+        17: Some(Key.Function(6))
+        18: Some(Key.Function(7))
+        19: Some(Key.Function(8))
+        20: Some(Key.Function(9))
+        21: Some(Key.Function(10))
+        23: Some(Key.Function(11))
+        24: Some(Key.Function(12))
+        _: None
+
+
+-- What a complete CSI means, or None for a sequence this decoder does not know.
+private pure func csi_unit(sequence: CsiSequence, length: Int) -> Option[Unit]:
+    letter = char_text(sequence.final_byte)
+    parameters = sequence.parameters
+
+    if sequence.sgr_mouse:
+        match (letter, parameters):
+            ("M", [code, column, row]):
+                Some(Found(Mouse(mouse_report(code, column, row, False)), length))
+            ("m", [code, column, row]):
+                Some(Found(Mouse(mouse_report(code, column, row, True)), length))
+            _:
+                None
+    else if (letter == "~").and(parameters == [PASTE_START_PARAMETER]):
+        Some(PasteBegins(length))
+    else if letter == "~":
+        match parameters:
+            [number]:
+                match tilde_key(number):
+                    Some(key): Some(Found(KeyPressed(key, NO_MODIFIERS), length))
+                    None: None
+            [number, modifier]:
+                match tilde_key(number):
+                    Some(key): Some(Found(KeyPressed(key, modifiers_of(modifier)), length))
+                    None: None
+            _:
+                None
+    else if (letter == "I").and(parameters.is_empty()):
+        Some(Found(FocusGained, length))
+    else if (letter == "O").and(parameters.is_empty()):
+        Some(Found(FocusLost, length))
+    else if (letter == "Z").and(parameters.is_empty()):
+        Some(Found(KeyPressed(Tab, { NO_MODIFIERS | shift = True }), length))
+    else:
+        match letter_key(letter):
+            None:
+                None
+            Some(key):
+                match parameters:
+                    []: Some(Found(KeyPressed(key, NO_MODIFIERS), length))
+                    [1]: Some(Found(KeyPressed(key, NO_MODIFIERS), length))
+                    [1, modifier]: Some(Found(KeyPressed(key, modifiers_of(modifier)), length))
+                    _: None
+
+
+-- The CSI whose ESC [ starts at `start`. It ends at its final byte, aborts at a
+-- byte that cannot belong to it (ESC, a control byte, DEL or a byte past ASCII),
+-- and is garbled once it reaches SEQUENCE_LIMIT bytes.
+private pure func scan_csi(data: List[UInt8], start: Int) -> CsiScan:
+    limit = min(data.length(), start + SEQUENCE_LIMIT)
+    var length = INTRODUCER_LENGTH
+    var sgr_mouse: Bool = False
+    var unknown_form: Bool = False
+    var parameters: List[Int] = []
+    var current = 0
+    var has_parameters: Bool = False
+    var outcome = CsiScan.Unfinished
+
+    for byte in data.slice(start + INTRODUCER_LENGTH, limit):
+        code = byte.to_int()
+        length = length + 1
+
+        if in_range(code, FIRST_DIGIT, LAST_DIGIT):
+            current = min(current * 10 + code - FIRST_DIGIT, PARAMETER_LIMIT)
+            has_parameters = True
+        else if code == PARAMETER_SEPARATOR:
+            parameters = parameters.append(current)
+            current = 0
+            has_parameters = True
+        else if (code == SGR_MOUSE_MARKER).and(length == INTRODUCER_LENGTH + 1):
+            sgr_mouse = True
+        else if in_range(code, FIRST_INTERMEDIATE_BYTE, LAST_PARAMETER_BYTE):
+            -- An intermediate or a private parameter byte: complete, but not
+            -- a sequence this decoder knows.
+            unknown_form = True
+        else if in_range(code, FIRST_FINAL_BYTE, LAST_FINAL_BYTE):
+            if has_parameters:
+                parameters = parameters.append(current)
+
+            outcome = if unknown_form:
+                Garbled(length)
+            else:
+                Sequence(
+                    { sgr_mouse = sgr_mouse, parameters = parameters, final_byte = code },
+                    length
+                )
+
+            break
+        else:
+            outcome = Garbled(length - 1)
+            break
+
+    match outcome:
+        Unfinished:
+            if length >= SEQUENCE_LIMIT:
+                Garbled(length)
+            else:
+                Unfinished
+        _:
+            outcome
+
+
+private pure func scan_csi_unit(data: List[UInt8], start: Int) -> Unit:
+    match byte_at(data, start + INTRODUCER_LENGTH):
+        None:
+            NeedsMore(unrecognized(data, start, INTRODUCER_LENGTH))
+        Some(third):
+            if third == X10_MOUSE_FINAL:
+                match x10_mouse(data, start):
+                    Some(report): Found(Mouse(report), X10_REPORT_LENGTH)
+                    None: NeedsMore(unrecognized(data, start, data.length() - start))
+            else:
+                match scan_csi(data, start):
+                    Sequence(sequence, length):
+                        match csi_unit(sequence, length):
+                            Some(unit): unit
+                            None: Found(unrecognized(data, start, length), length)
+                    Garbled(length):
+                        Found(unrecognized(data, start, length), length)
+                    Unfinished:
+                        NeedsMore(unrecognized(data, start, data.length() - start))
+
+
+-- ESC O and one final byte; an application-mode cursor or function key. A byte
+-- that cannot be a final one aborts it, as it aborts a CSI.
+private pure func scan_ss3_unit(data: List[UInt8], start: Int) -> Unit:
+    match byte_at(data, start + INTRODUCER_LENGTH):
+        None:
+            NeedsMore(unrecognized(data, start, INTRODUCER_LENGTH))
+        Some(final_byte):
+            length = INTRODUCER_LENGTH + 1
+
+            if in_range(final_byte, SPACE_BYTE, DELETE_BYTE - 1):
+                match letter_key(char_text(final_byte)):
+                    Some(key): Found(KeyPressed(key, NO_MODIFIERS), length)
+                    None: Found(unrecognized(data, start, length), length)
+            else:
+                Found(unrecognized(data, start, INTRODUCER_LENGTH), INTRODUCER_LENGTH)
+
+
+-- The key a byte, or a UTF-8 character, is, with its length in bytes; None
+-- when the character is cut short and the next read may finish it. Control
+-- bytes are Ctrl and a letter, except those that keep their names.
+private pure func plain_key(data: List[UInt8], start: Int) -> Option[(Key, Modifiers, Int)]:
+    match byte_at(data, start):
+        None:
+            None
+        Some(code):
+            if code == ENTER_BYTE:
+                Some((Key.Enter, NO_MODIFIERS, 1))
+            else if code == TAB_BYTE:
+                Some((Key.Tab, NO_MODIFIERS, 1))
+            else if code == DELETE_BYTE:
+                Some((Key.Backspace, NO_MODIFIERS, 1))
+            else if code == NUL_BYTE:
+                Some((Key.Character(char_text(SPACE_BYTE)), { NO_MODIFIERS | control = True }, 1))
+            else if code < SPACE_BYTE:
+                offset = if code <= LAST_CONTROL_LETTER:
+                    CONTROL_LETTER_OFFSET
+                else:
+                    CONTROL_SYMBOL_OFFSET
+
+                Some(
+                    (Key.Character(char_text(code + offset)), { NO_MODIFIERS | control = True }, 1)
+                )
+            else if code < FIRST_CONTINUATION:
+                Some((Key.Character(char_text(code)), NO_MODIFIERS, 1))
+            else:
+                match utf8_step(data, start):
+                    Scalar(codepoint, length):
+                        Some((Key.Character(char_text(codepoint)), NO_MODIFIERS, length))
+                    Invalid(length):
+                        Some((Key.Character(REPLACEMENT_CHARACTER), NO_MODIFIERS, length))
+                    Truncated:
+                        None
+
+
+-- Where ESC starts. Alone it waits, as a key that starts no sequence follows
+-- it as Alt, ESC twice is two Escape keys, and `[` and `O` start sequences.
+private pure func scan_escape(data: List[UInt8], start: Int) -> Unit:
+    match byte_at(data, start + 1):
+        None:
+            NeedsMore(KeyPressed(Escape, NO_MODIFIERS))
+        Some(next):
+            if next == CSI_INTRODUCER:
+                scan_csi_unit(data, start)
+            else if next == SS3_INTRODUCER:
+                scan_ss3_unit(data, start)
+            else if next == ESCAPE_BYTE:
+                Found(KeyPressed(Escape, NO_MODIFIERS), 1)
+            else:
+                match plain_key(data, start + 1):
+                    Some((key, modifiers, length)):
+                        Found(KeyPressed(key, { modifiers | alt = True }), length + 1)
+                    None:
+                        NeedsMore(
+                            KeyPressed(
+                                Character(REPLACEMENT_CHARACTER),
+                                { NO_MODIFIERS | alt = True }
+                            )
+                        )
+
+
+private pure func scan_unit(data: List[UInt8], start: Int) -> Unit:
+    if byte_at(data, start) == Some(ESCAPE_BYTE):
+        scan_escape(data, start)
+    else:
+        match plain_key(data, start):
+            Some((key, modifiers, length)): Found(KeyPressed(key, modifiers), length)
+            None: NeedsMore(KeyPressed(Character(REPLACEMENT_CHARACTER), NO_MODIFIERS))
+
+
+-- Whole pieces of a paste while more than a piece remains, each cut on a
+-- character boundary, and where the rest begins.
+private pure func full_paste_pieces(
+    data: List[UInt8],
+    start: Int,
+    end: Int
+) -> (List[TerminalEvent], Int):
+    var events: List[TerminalEvent] = []
+    var next = start
+
+    while end - next > PASTE_PIECE_LIMIT:
+        var cut = next + PASTE_PIECE_LIMIT
+
+        for _ in 1..LONGEST_UTF8:
+            if is_continuation(byte_at(data, cut)):
+                cut = cut - 1
+
+        events = events.append(Pasted(lossy_text(data, next, cut)))
+        next = cut
+
+    (events, next)
+
+
+-- Where the paste's end marker starts at or after `start`.
+private pure func find_paste_end(data: List[UInt8], start: Int) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for position in start..(data.length() - PASTE_END.length() + 1):
+        if byte_at(data, position) == Some(ESCAPE_BYTE):
+            if data.slice(position, position + PASTE_END.length()) == PASTE_END:
+                found = Some(position)
+                break
+
+    found
+
+
+-- How many bytes at the end of data[start..] begin the end marker.
+private pure func partial_paste_end_length(data: List[UInt8], start: Int) -> Int:
+    var longest = 0
+
+    for length in 1..PASTE_END.length():
+        if data.length() - start >= length:
+            if data.slice(data.length() - length, data.length()) == PASTE_END.take(length):
+                longest = length
+
+    longest
+
+
+private pure func paste_events(data: List[UInt8], start: Int, end: Int) -> List[TerminalEvent]:
+    (pieces, next) = full_paste_pieces(data, start, end)
+    pieces.concat(pasted_events(data, next, end))
+
+
+private pure func scan_paste(data: List[UInt8], start: Int) -> PasteStep:
+    match find_paste_end(data, start):
+        Some(position):
+            PasteEnded(paste_events(data, start, position), position + PASTE_END.length() - start)
+        None:
+            (pieces, next) = full_paste_pieces(
+                data,
+                start,
+                data.length() - partial_paste_end_length(data, start)
+            )
+
+            PasteOpen(pieces, next - start)
+
+
+-- Decodes every complete unit of `data`, and returns what is left unfinished
+-- in the decoder.
+private pure func scan(data: List[UInt8], start_at: ScanStart) -> DecodedEvents:
+    var events: List[TerminalEvent] = []
+    var index = 0
+    var in_paste = start_at == FromPaste
+
+    while index < data.length():
+        if in_paste:
+            match scan_paste(data, index):
+                PasteEnded(found, consumed):
+                    events = events.concat(found)
+                    index = index + consumed
+                    in_paste = False
+                PasteOpen(found, consumed):
+                    events = events.concat(found)
+                    index = index + consumed
+                    break
+        else:
+            match scan_unit(data, index):
+                Found(event, length):
+                    events = events.append(event)
+                    index = index + length
+                PasteBegins(length):
+                    index = index + length
+                    in_paste = True
+                NeedsMore(event_at_expiry):
+                    if start_at == FromExpiry:
+                        events = events.append(event_at_expiry)
+                        index = data.length()
+                    else:
+                        break
+
+    rest = data.drop(index)
+
+    decoder = if in_paste:
+        KeyDecoder.Pasting(rest)
+    else:
+        KeyDecoder.Reading(rest, NO_WAIT)
+
+    { events = events, decoder = decoder }
+
+
+-- What the bytes held when the terminal stopped or went: an unfinished
+-- sequence as it is, and a paste as far as it got.
+private pure func flushed(decoder: KeyDecoder) -> List[TerminalEvent]:
+    match decoder:
+        KeyDecoder.Reading(pending, _):
+            if pending.is_empty():
+                []
+            else:
+                [KeyPressed(Unrecognized(from_list(pending)), NO_MODIFIERS)]
+        KeyDecoder.Pasting(held):
+            paste_events(held, 0, held.length())
+
+
+---
+A decoder with nothing pending.
+---
+pure func new_decoder() -> KeyDecoder:
+    KeyDecoder.Reading([], NO_WAIT)
+
+
+---
+The longest one read may wait: `timeout`, or what is left of ESCAPE_WAIT when
+a lone ESC or an unfinished sequence is pending, whichever is shorter.
+---
+pure func read_deadline(decoder: KeyDecoder, timeout: Duration) -> Duration:
+    match decoder:
+        KeyDecoder.Reading(pending, idle):
+            if pending.is_empty():
+                timeout
+            else:
+                min(timeout, ESCAPE_WAIT - idle)
+        KeyDecoder.Pasting(_):
+            timeout
+
+
+---
+The events one read gives, and the decoder for the next. `waited` is how long
+the read waited, which counts only when `input` is `NothingYet`: unfinished
+bytes whose silence reaches ESCAPE_WAIT end there, a lone ESC as `Escape`, an
+unfinished UTF-8 character as U+FFFD (with `alt` after ESC) and an unfinished
+CSI or SS3 as `Unrecognized`, and a read that ends none of them is `Idle`.
+`Resumed` and `Closed` flush what is pending first: the terminal's flush on
+stopping dropped the rest, so nothing completes it.
+---
+pure func decode(decoder: KeyDecoder, input: TerminalInput, waited: Duration) -> DecodedEvents:
+    match input:
+        TerminalInput.Typed(typed):
+            incoming = typed.to_list()
+
+            if incoming.is_empty():
+                { events = [], decoder = decoder }
+            else:
+                match decoder:
+                    KeyDecoder.Reading(pending, _): scan(pending.concat(incoming), FromGround)
+                    KeyDecoder.Pasting(held): scan(held.concat(incoming), FromPaste)
+        TerminalInput.NothingYet:
+            match decoder:
+                KeyDecoder.Reading(pending, idle):
+                    silence = idle + waited
+
+                    if pending.is_empty():
+                        { events = [Idle], decoder = decoder }
+                    else if silence >= ESCAPE_WAIT:
+                        scan(pending, FromExpiry)
+                    else:
+                        { events = [Idle], decoder = KeyDecoder.Reading(pending, silence) }
+                KeyDecoder.Pasting(_):
+                    { events = [Idle], decoder = decoder }
+        TerminalInput.Resumed:
+            { events = flushed(decoder).append(TerminalEvent.Resumed), decoder = new_decoder() }
+        TerminalInput.EndOfInput:
+            { events = flushed(decoder).append(Closed), decoder = new_decoder() }
+
+
+---
+Waits up to `timeout` for input, with one `read_input` call, and decodes it.
+A pending lone ESC shortens the wait to what is left of ESCAPE_WAIT, so the
+loop sees `Escape` once the terminal has been silent that long; keep the
+returned decoder for the next call.
+---
+func read_events(terminal: Terminal, decoder: KeyDecoder, timeout: Duration) -> DecodedEvents:
+    deadline = read_deadline(decoder, timeout)
+    decode(decoder, terminal.read_input(deadline), deadline)
