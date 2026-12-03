@@ -443,6 +443,14 @@ cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not th
 pass 'test-e2e runs the e2e mode with absolute tools, the stack probe and the symlink-resolved temporary parent'
 
 reset_driver_logs
+if ! run_test_target test-runtime-tsan; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan must run the driver'; fi
+printf 'driver:runtime-tsan:strict:%s\n' "$fixture" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-runtime-tsan did not run exactly the runtime-tsan mode strictly from the repository root'
+printf 'runtime-tsan|%s|%s|%s\n' "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'runtime-tsan arguments are not the absolute C compiler, the stack probe and the physical temporary parent'
+pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute C compiler, the stack probe and the symlink-resolved temporary parent'
+
+reset_driver_logs
 if ! run_test_target test-e2e INSTRUCTION_CHECK=on; then cat "$scratch/make.stderr" >&2; fail 'test-e2e with INSTRUCTION_CHECK must run the driver'; fi
 printf 'e2e|%s|%s|%s|%s|--check-instructions\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'INSTRUCTION_CHECK did not pass --check-instructions to the e2e mode'

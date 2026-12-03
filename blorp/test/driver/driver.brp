@@ -42,10 +42,10 @@ import:
     ../test_main/cli as cli_tests
     ./components as component_tests
     ./file_access: list_entries
-    ./harness: prepare_binaries
+    ./harness: CCompiler, prepare_binaries
     ./selection:
         EndToEndRun,
-        Invocation(Components, EndToEnd),
+        Invocation(Components, EndToEnd, ThreadSanitized),
         group_sources,
         component_selection,
         scan_entries,
@@ -523,6 +523,22 @@ private func run_native_suites(run: EndToEndRun, work_directory: String) -> Int:
         1
 
 
+-- 0 only when every runtime suite whose probe starts threads or fibers passed
+-- under ThreadSanitizer.
+private func run_thread_sanitized_suites(c_compiler: CCompiler, work_directory: String) -> Int:
+    statuses = [
+        run_suite(fiber_tests.thread_sanitized_suite(c_compiler, work_directory)),
+        run_suite(scheduler_tests.thread_sanitized_suite(c_compiler, work_directory)),
+        run_suite(blocking_tests.thread_sanitized_suite(c_compiler, work_directory)),
+        run_suite(pool_tests.thread_sanitized_suite(c_compiler, work_directory))
+    ]
+
+    if statuses.all(pure func(status: Int): status == 0):
+        0
+    else:
+        1
+
+
 -- The binary cache is prepared before any suite runs.
 private func run_native(run: EndToEndRun) -> Int:
     match prepare_binaries(run.c_compiler):
@@ -530,21 +546,24 @@ private func run_native(run: EndToEndRun) -> Int:
             print_error(error)
             1
         Ok(_):
-            run_native_in_work_directory(run)
+            in_work_directory(
+                run.temporary_parent,
+                func(work_directory: String): run_native_suites(run, work_directory)
+            )
 
 
--- The work directory is removed when the suites end, pass or fail; failing to
--- remove it fails the run.
-private func run_native_in_work_directory(run: EndToEndRun) -> Int:
-    match run.temporary_parent.to_path():
+-- `suites` run in a work directory made inside `temporary_parent`, which is
+-- removed when they end, pass or fail; failing to remove it fails the run.
+private func in_work_directory(temporary_parent: String, suites: (String) -> Int) -> Int:
+    match temporary_parent.to_path():
         Err(error):
-            print_error("${run.temporary_parent}: ${error}")
+            print_error("${temporary_parent}: ${error}")
             1
         Ok(parent):
             outcome = with_temporary_directory(
                 parent,
                 TEMPORARY_PREFIX,
-                func(work_directory: Path): Ok(run_native_suites(run, "${work_directory}")),
+                func(work_directory: Path): Ok(suites("${work_directory}")),
                 pure func(error: TemporaryDirectoryError) -> String: "${error}"
             )
 
@@ -584,3 +603,11 @@ func main(arguments: List[String]) -> Int:
                             1
                 EndToEnd(run):
                     run_native(run)
+                ThreadSanitized(run):
+                    in_work_directory(
+                        run.temporary_parent,
+                        func(work_directory: String): run_thread_sanitized_suites(
+                            run.c_compiler,
+                            work_directory
+                        )
+                    )

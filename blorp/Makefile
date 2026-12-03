@@ -58,7 +58,7 @@ TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 EMBED_LIBRARY := build/generated/embed_library
 EMBEDDED_LIBRARY := build/generated/embedded_library.brp
 
-.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e build-test-driver
+.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-runtime-tsan build-test-driver
 
 # Links the test compiler too, so that a test target run after `make compiler`
 # tests this C, not whatever test compiler an earlier build left.
@@ -189,3 +189,13 @@ test-e2e: build-test-driver
 		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
 			"$$temporary_parent" \
 			$(if $(INSTRUCTION_CHECK),$(if $(filter on,$(INSTRUCTION_CHECK)),--check-instructions,$(error INSTRUCTION_CHECK must be empty or on, not $(INSTRUCTION_CHECK))))
+
+# The runtime suites whose probes start threads or fibers, with their racing
+# cases built under ThreadSanitizer instead of AddressSanitizer. CI runs it on
+# native Linux x64 with Clang: GCC refuses the pool's atomic_thread_fence under
+# -Werror=tsan. Not part of `test`; it needs the test compiler built.
+test-runtime-tsan: build-test-driver
+	@set -eu; $(RESOLVE_TEST_TOOLS); \
+		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" runtime-tsan "$$cc_path" "$(STACK_PROBE_FLAG)" \
+			"$$temporary_parent"

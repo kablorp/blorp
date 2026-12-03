@@ -5297,6 +5297,33 @@ the next fiber's stack". A pool thread has no such case: the probes are in
 the function, whatever stack it runs on, and placing a canary below a pool
 thread's guard would need each platform's own stack queries.
 
+### The ThreadSanitizer gate
+
+From fiber safety C (2026-12-02): `make -C blorp test-runtime-tsan` runs the
+driver's `runtime-tsan` mode, and CI's "Linux x64 Clang ThreadSanitizer" job
+runs it, before the seed publishes. The runtime suites whose probes run the
+runtime's own threads or fibers are the fiber, scheduler, blocking and pool
+suites, and the console and fs suites, which run blocking jobs; the system
+job suite only builds its probe. The first four each name their racing cases,
+which `threaded_probes.brp` builds at `-O1` under TSan with the stack probe
+and runs with `halt_on_error=1`: 30 runs. A run passes only with exit 0 and no
+output.
+
+- **Clean:** macOS with Apple clang 21, 63 s with the driver's build, and the
+  arm64 image with Clang 18, 28 s three times.
+- **Bite:** `blorp_wait_end`'s permit exchange made acquire only, so the
+  winner's outcome is not released to the fiber. The ASan and `-O2` fiber and
+  blocking suites pass with it; TSan reports a data race between
+  `blorp_wait_end`'s write and `blorp_wait_outcome`'s read, and the wait and
+  withdraw races fail.
+- **GCC** builds every probe but the pool's, whose `atomic_thread_fence` it
+  refuses under `-Werror=tsan`, so the gate is Clang's.
+- **Left out:** the console and fs suites, whose helper cases ran clean
+  under TSan by hand in 4c to 4h; the process suite, whose threads fork,
+  which TSan does not do reliably in a threaded process (4a); and the
+  terminal suite, whose threads are the fixture's own, around signals. Each
+  would add its runs.
+
 ## Landings
 
 Each is a vertical slice that can be tested on its own. Every one runs

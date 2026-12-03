@@ -1,0 +1,130 @@
+---
+What the runtime suites whose probes start threads or fibers share: writing a
+probe's runtime files, and the probe's ThreadSanitizer build, which
+`make -C blorp test-runtime-tsan` runs and CI runs on Linux x64 with Clang.
+Each suite names its runs whose threads race. A run must exit 0 and print
+nothing, so a report, which TSan prints on stderr, fails it.
+---
+import:
+    process: CaptureError, Exit(Exited), capture
+    test: TestSuite
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: CCompiler, ending, isolated, reported, run_expecting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+-- TSan runs a probe several times slower than its -O2 build.
+private CHILD_TIMEOUT_MS: Int = 300000
+-- The idle waits never spin, as in the ASan probes, so every wait sleeps.
+private SANITIZER_FLAGS: List[String] = ["-O1", "-g", "-fsanitize=thread", "-DBLORP_IDLE_SPINS=0"]
+-- A report ends the run at once, with TSan's status 66.
+private TSAN_OPTIONS: String = "halt_on_error=1"
+
+
+-- A probe built under TSan: its executable's name, its source, the defines it
+-- needs, and the runtime files it includes, each a name and its text.
+record SanitizedProbe {
+    name: String,
+    source: String,
+    defines: List[String],
+    runtimes: List[(String, String)]
+}
+
+
+-- One run of a probe: its arguments, and the variables set over its isolated
+-- environment.
+record SanitizedRun {
+    arguments: List[String],
+    environment: Dict[String, Option[String]]
+}
+
+
+-- A run with `arguments` that sets nothing.
+pure func run_with(arguments: List[String]) -> SanitizedRun:
+    { arguments = arguments, environment = {} }
+
+
+-- Writes each runtime file into `directory`.
+func write_runtimes(directory: String, runtimes: List[(String, String)]) -> Result[Void, String]:
+    var written: Result[Void, String] = Ok(void)
+
+    for (name, text) in runtimes:
+        if written.is_ok():
+            written = write_file(directory + "/" + name, text)
+
+    written
+
+
+private func build(
+    c_compiler: CCompiler,
+    directory: String,
+    probe: SanitizedProbe
+) -> Result[String, String]:
+    _ ?= write_runtimes(directory, probe.runtimes)
+    executable = directory + "/" + probe.name
+
+    command ?= isolated(
+        c_compiler.path,
+        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", c_compiler.stack_probe]
+            .concat(SANITIZER_FLAGS)
+            .concat(probe.defines)
+            .concat(["-I", directory, probe.source, "-o", executable]),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting(probe.name + " build", command, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err(probe.name + " build: " + built.stderr)
+
+
+private func runs_clean(executable: String, run: SanitizedRun) -> Result[Void, String]:
+    command ?= isolated(executable, run.arguments, CHILD_TIMEOUT_MS)
+    label = run.arguments.join(" ")
+    var environment = command.environment.set("TSAN_OPTIONS", Some(TSAN_OPTIONS))
+
+    for (name, value) in run.environment.entries():
+        environment = environment.set(name, value)
+
+    captured ?= capture({ command | environment = environment }).map_err(
+        pure func(error: CaptureError) -> String: "${label}: ${error}"
+    )
+
+    if (
+        (captured.exit == Exited(0))
+            .and(captured.stdout == "")
+            .and(captured.stderr == "")
+    ):
+        Ok(void)
+    else:
+        Err(
+            "${label}: expected exit 0 and no output; got ${captured.exit.ending(command.timeout_ms)}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- `probe` built under TSan in `directory`, with a case for each of `runs`.
+func thread_sanitized(
+    description: String,
+    c_compiler: CCompiler,
+    directory: String,
+    probe: SanitizedProbe,
+    runs: List[SanitizedRun]
+) -> TestSuite:
+    match build(c_compiler, directory, probe):
+        Err(error):
+            {
+                description = description,
+                tests = [("the ThreadSanitizer probe builds", func(): reported(Err(error)))]
+            }
+        Ok(executable):
+            {
+                description = description,
+                tests = runs.map(
+                    pure func(run: SanitizedRun): (
+                        run.arguments.join(" "),
+                        func(): reported(runs_clean(executable, run))
+                    )
+                )
+            }

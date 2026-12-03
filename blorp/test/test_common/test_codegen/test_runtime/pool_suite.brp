@@ -4,13 +4,18 @@ import:
     ../../../../src/common/codegen/runtime/join: JOIN_RUNTIME
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
-    ../../../driver/file_access: write_file
     ../../../driver/harness: CCompiler, ending, isolated, run_expecting
     ../../../driver/reports: without_peak_heap
+    ./threaded_probes: SanitizedProbe, SanitizedRun, thread_sanitized, write_runtimes
 
 
 private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 60000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/pool_test.c"
+
+
 -- The pool sizes of the cases: serial, a pair, a typical machine and more
 -- threads than most test machines have cores.
 private THREAD_COUNTS: List[Int] = [1, 2, 4, 8]
@@ -39,6 +44,15 @@ private NORMAL_SMALL: List[String] = [
 -- SIGABRT, which a failed thread start ends the program with, as an allocation
 -- failure does.
 private ABORT_SIGNAL: Int = 6
+
+
+private RUNTIMES: List[(String, String)] = [
+    ("memory_runtime.c", MEMORY_RUNTIME),
+    ("thread_runtime.c", THREAD_RUNTIME),
+    ("join_runtime.c", JOIN_RUNTIME)
+]
+
+
 private BAD_THREADS_MESSAGE: String = "error: BLORP_THREADS must be a positive integer or unset\n"
 
 
@@ -86,13 +100,7 @@ private func build_probe(
             "-fno-sanitize-recover=all"
         ]
             .concat(defines)
-            .concat([
-                "-I",
-                directory,
-                "blorp/test/test_common/test_codegen/test_runtime/fixtures/pool_test.c",
-                "-o",
-                executable
-            ]),
+            .concat(["-I", directory, PROBE_SOURCE, "-o", executable]),
         COMPILE_TIMEOUT_MS
     )
 
@@ -105,9 +113,7 @@ private func build_probe(
 
 
 private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
-    _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
-    _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
-    _ ?= write_file(directory + "/join_runtime.c", JOIN_RUNTIME)
+    _ ?= write_runtimes(directory, RUNTIMES)
     diagnostic ?= build_probe(c_compiler, directory, "probe", DIAGNOSTIC)
     normal ?= build_probe(c_compiler, directory, "probe_normal", NORMAL)
     diagnostic_small ?= build_probe(c_compiler, directory, "probe_small", DIAGNOSTIC_SMALL)
@@ -221,6 +227,32 @@ private func rejects_threads(executable: String, value: String) -> Bool:
         report(run_matches(executable, "start", Some(value), False, Exited(0), ""))
     else:
         report(run_matches(executable, "start", Some(value), False, Exited(1), BAD_THREADS_MESSAGE))
+
+
+-- `mode` on a pool of `threads`.
+private pure func on_threads(mode: String, threads: Int) -> SanitizedRun:
+    { arguments = [mode], environment = { "BLORP_THREADS" => Some("${threads}") } }
+
+
+-- Under ThreadSanitizer, the cases whose threads steal and join, on 4 threads,
+-- and the leapfrog gap on its 3.
+func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    probe: SanitizedProbe = {
+        name = "pool_probe_tsan",
+        source = PROBE_SOURCE,
+        defines = ["-DBLORP_MEMORY_DIAGNOSTICS=0"],
+        runtimes = RUNTIMES
+    }
+
+    thread_sanitized("Work-stealing pool under ThreadSanitizer", c_compiler, directory, probe, [
+        on_threads("nested_joins", 4),
+        on_threads("uneven_halves", 4),
+        on_threads("helping_stack", 4),
+        on_threads("leapfrog_gap", 3),
+        on_threads("take_back_race", 4),
+        on_threads("thread_count", 4),
+        on_threads("exit_while_idle", 4)
+    ])
 
 
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:

@@ -60,6 +60,7 @@ make -C blorp test             # build the test compiler, run components and e2e
 make -C blorp test-e2e         # e2e only, with the test compiler already built
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/test/test_common/test_utils/test_text.brp
 make -C blorp test INSTRUCTION_CHECK=on   # macOS: also hold retired-instruction ceilings
+make -C blorp test-runtime-tsan   # the threaded runtime suites' races under ThreadSanitizer
 ```
 
 `make -C blorp test` links the test compiler, `blorp/build/blorp-test` (the C of
