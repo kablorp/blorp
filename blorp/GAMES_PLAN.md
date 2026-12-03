@@ -2427,6 +2427,14 @@ LD9): "FFI is the way out that users can control. Yes, builtin can only be
 used in the standard library. That needs to be checked" (G35, revision
 14). On the compiler's own builtin bodies: "Use library functions".
 
+**Keith, 2026-12-02, on the console's byte output** (W6's neighbours in
+`console/output`): "Maybe write should be write_bytes. It seems arbitrary for
+'write' to mean print for bytes only." A console `write_bytes` would clash on
+import with `files/write`'s `write_bytes`, so asked for the name, he chose
+"print_bytes". `write` and `write_error` become `print_bytes` and
+`print_error_bytes`: every name that writes to the console starts with
+`print`, and the `files/` modules' start with `write`.
+
 
 | # | Decision | Accepted |
 | --- | --- | --- |

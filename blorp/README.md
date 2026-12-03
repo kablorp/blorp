@@ -1868,7 +1868,7 @@ writes the LF only after the text was written in full, and never retries.
 `print_inline(text)` and `print_error_inline(text)` are the same two without
 the LF: they write the text alone, which is how a terminal frame or a prompt
 goes out. `print_inline` shares standard output's buffer with `print` and
-`write`, so output from the three keeps the order of the calls.
+`print_bytes`, so output from the three keeps the order of the calls.
 `print_error_inline`, like `print_error`, is unbuffered, so its bytes go out at
 once. Standard error is a separate stream: its order against standard output is
 the buffer's flush order, as for `print_error`. Each call copies the text to
@@ -2400,8 +2400,10 @@ type:
 
 - `console/output`: `print` and `print_error` for text lines,
   `print_inline` and `print_error_inline` for text without a newline, and
-  `write(data: Bytes)`, `write_error(data: Bytes)` and `flush()`. They return
-  `Void`: a write a closed pipe refuses is dropped, by design.
+  `print_bytes(data: Bytes)`, `print_error_bytes(data: Bytes)` and `flush()`
+  for bytes exactly as given, with no newline. Every name that writes to the
+  console starts with `print`; the `files/` modules' start with `write`. They
+  return `Void`: a write a closed pipe refuses is dropped, by design.
 - `console/read_line`: `read_line() -> Result[Option[Bytes], ReadLineError]`
   gives the line without its LF or a CR just before it (a lone CR stays), a
   last line without an LF as it is, and `None` at end of input.
