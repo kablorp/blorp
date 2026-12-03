@@ -1769,6 +1769,96 @@ Terminal gotchas:
 - One terminal scope at a time: a scope cannot start inside another (`InUse`),
   so a game wants `with_alternate_screen` alone, not inside `with_raw_mode`.
 
+#### Terminal keys
+
+`keys` is an explicit import, not part of the prelude. `read_events(terminal,
+decoder, timeout)` makes one `read_input` call and decodes what it returns into
+`TerminalEvent`s, so a program handles keys, not bytes. It returns a record: the
+`events` and the `decoder` to pass to the next call. `new_decoder()` makes the
+first.
+
+- A `Key` is `Character(text)` (one code point, so `Character("q")` is a
+  pattern), `Enter`, `Tab`, `Backspace`, `Escape`, `ArrowUp`, `ArrowDown`,
+  `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`,
+  `Delete`, `Function(n)` for F1 to F12, or `Unrecognized(bytes)`, an escape
+  sequence the decoder does not know, whole.
+- A `TerminalEvent` is `KeyPressed(key, modifiers)`, `Pasted(text)`,
+  `Mouse(report)`, `FocusGained`, `FocusLost`, or one of `read_input`'s outcomes:
+  `Idle` (the timeout passed), `Resumed` and `Closed`. `Resized` is reserved for
+  the runtime's window-size report, which does not exist yet.
+- `Modifiers` is a record of `shift`, `alt` and `control`. Ctrl and a letter is
+  `Character("a")` with `control`; Tab, Enter (13) and Backspace (127) keep their
+  names, and Ctrl-C, Ctrl-Z and Ctrl-\ never arrive, since the terminal still
+  handles them. Alt is ESC before the key. `shift` is set only for keys without a
+  character of their own, such as `ArrowUp` with xterm's `;2`; a typed capital is
+  `Character("A")`.
+- Recognized: CSI and SS3 cursor and editing keys (Home and End in both their
+  `~` and letter forms), xterm's `;m` modifiers, F1 to F12, Shift+Tab, focus
+  reports, bracketed paste, and SGR (1006) and legacy X10 mouse reports. A
+  `MouseReport` has `button` (`Left`, `Middle`, `Right`, `WheelUp`, `WheelDown`,
+  `WheelLeft`, `WheelRight`, `NoButton`, `OtherButton(n)`), `action` (`Pressed`,
+  `Released`, `Moved`), a zero-based `column` and `row`, and `modifiers`. A wheel
+  turn is its button `Pressed`, a drag is `Moved` with the held button, and a
+  hover is `Moved` with `NoButton`. Nothing turns these modes on yet: write the
+  terminal's enable sequences with `print_inline`, and its disable ones before
+  you leave.
+
+```blorp
+import:
+    keys: Key(Character, Escape), TerminalEvent(Closed, KeyPressed), new_decoder, read_events
+    terminal: Terminal
+    time: seconds
+
+-- Counts keys until q or Escape is typed, or the window closes.
+func count_keys(terminal: Terminal) -> Int:
+    var decoder = new_decoder()
+    var counted = 0
+    var open: Bool = True
+
+    while open:
+        read = terminal.read_events(decoder, seconds(60))
+        decoder = read.decoder
+
+        for event in read.events:
+            match event:
+                KeyPressed(Character("q"), _) | KeyPressed(Escape, _) | Closed: open = False
+                KeyPressed(_, _): counted = counted + 1
+                _: void
+
+    counted
+```
+
+An arrow key is an escape sequence that can arrive split across two reads, so the
+decoder keeps what is unfinished. **A lone ESC waits 25 ms.** ESC alone is the
+Escape key, but it also starts every sequence and every Alt key, so the decoder
+cannot tell until more bytes come or the terminal has been silent for `ESCAPE_WAIT`
+(25 ms). The read's deadline is the shorter of your timeout and what is left of
+that wait, so a loop with a 16 ms timeout gets `Escape` on its second frame, and
+the call is still one read. A very slow link can split an arrow key by more than
+25 ms, which reads as Escape and some keys.
+
+Decoding is total and bounded, and never fails:
+
+- invalid UTF-8 is U+FFFD, with `alt` after ESC;
+- an escape sequence ends at its final byte, aborts at ESC or a control byte (the
+  bytes so far are `Unrecognized`, and the byte is decoded afresh), and is
+  `Unrecognized` when it reaches `SEQUENCE_LIMIT` (32) bytes;
+- a parameter saturates at 65,535, so a mouse position is never negative;
+- a paste longer than `PASTE_PIECE_LIMIT` (16,384) bytes comes in several `Pasted`
+  events, and an empty one in none. A paste that contains the end marker ends
+  early, since terminals are expected to strip it from pasted text;
+- after the silence, a lone ESC is `Escape`, ESC and a byte that starts no sequence
+  (it is decoded at once) is that key with `alt`, an unfinished CSI or SS3 sequence
+  is `Unrecognized`, and an unfinished UTF-8 character is U+FFFD. A pause does not
+  end a paste;
+- `Resumed` and `Closed` end whatever is pending: the bytes of an unfinished
+  sequence come first as `Unrecognized`, an open paste ends with what it has, and
+  the decoder starts afresh, since the terminal's flush dropped the rest.
+
+`decode(decoder, input, waited)` is the pure function under `read_events`, and
+`read_deadline(decoder, timeout)` is the wait it passes `read_input`; a program that
+reads another way can call them directly.
+
 #### Terminal styles
 
 `style` is an explicit import, not part of the prelude. A `Style` is a value:

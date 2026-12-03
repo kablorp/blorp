@@ -1,0 +1,907 @@
+---
+The key decoder: every recognized sequence decodes to exact events, whole and
+split at every byte boundary across two reads; control characters, UTF-8,
+bracketed paste, the resets, the caps, and what expires with a short timeout.
+---
+import:
+    bytes: from_list, to_bytes, to_list
+    keys:
+        ESCAPE_WAIT,
+        Key(
+            ArrowDown,
+            ArrowLeft,
+            ArrowRight,
+            ArrowUp,
+            Backspace,
+            Character,
+            Delete,
+            End,
+            Enter,
+            Escape,
+            Function,
+            Home,
+            Insert,
+            PageDown,
+            PageUp,
+            Tab,
+            Unrecognized
+        ),
+        KeyDecoder,
+        Modifiers,
+        MouseAction(Moved, Pressed, Released),
+        MouseButton(
+            Left,
+            Middle,
+            NoButton,
+            OtherButton,
+            Right,
+            WheelDown,
+            WheelLeft,
+            WheelRight,
+            WheelUp
+        ),
+        NO_MODIFIERS,
+        PASTE_PIECE_LIMIT,
+        SEQUENCE_LIMIT,
+        TerminalEvent(Closed, FocusGained, FocusLost, Idle, KeyPressed, Mouse, Pasted, Resumed),
+        decode,
+        new_decoder,
+        read_deadline
+    list: repeat
+    terminal: TerminalInput
+    test: TestSuite
+    time: milliseconds, nanoseconds
+
+
+private ESC: String = "\u{1B}"
+
+private SHIFT: Modifiers = { NO_MODIFIERS | shift = True }
+private ALT: Modifiers = { NO_MODIFIERS | alt = True }
+private CONTROL: Modifiers = { NO_MODIFIERS | control = True }
+
+
+private pure func bytes_of(text: String) -> List[UInt8]:
+    text
+        .to_bytes()
+        .to_list()
+
+
+private pure func plain(key: Key) -> TerminalEvent:
+    KeyPressed(key, NO_MODIFIERS)
+
+
+private pure func letter(text: String) -> TerminalEvent:
+    KeyPressed(Character(text), NO_MODIFIERS)
+
+
+private pure func chord(key: Key, modifiers: Modifiers) -> TerminalEvent:
+    KeyPressed(key, modifiers)
+
+
+private pure func unrecognized(text: String) -> TerminalEvent:
+    KeyPressed(Unrecognized(to_bytes(text)), NO_MODIFIERS)
+
+
+private pure func click(
+    button: MouseButton,
+    action: MouseAction,
+    column: Int,
+    row: Int
+) -> TerminalEvent:
+    Mouse({
+        button = button,
+        action = action,
+        column = column,
+        row = row,
+        modifiers = NO_MODIFIERS
+    })
+
+
+private pure func typed(values: List[UInt8]) -> TerminalInput:
+    TerminalInput.Typed(from_list(values))
+
+
+-- What reading the chunks in turn gives: every event, and the decoder after.
+private pure func read_chunks(chunks: List[List[UInt8]]) -> (List[TerminalEvent], KeyDecoder):
+    var decoder = new_decoder()
+    var events: List[TerminalEvent] = []
+
+    for chunk in chunks:
+        result = decode(decoder, typed(chunk), nanoseconds(0))
+        events = events.concat(result.events)
+        decoder = result.decoder
+
+    (events, decoder)
+
+
+-- The input gives `expected` read whole, and read as two chunks cut at every
+-- byte boundary, and the decoder is empty after.
+private pure func case_holds(input: List[UInt8], expected: List[TerminalEvent]) -> Bool:
+    (events, decoder) = read_chunks([input])
+    var holds: Bool = (events == expected).and(decoder == new_decoder())
+
+    for cut in 1..input.length():
+        (split_events, split_decoder) = read_chunks([input.take(cut), input.drop(cut)])
+
+        holds = holds
+            .and(split_events == expected)
+            .and(split_decoder == new_decoder())
+
+    holds
+
+
+private pure func text_case(
+    text: String,
+    expected: List[TerminalEvent]
+) -> (List[UInt8], List[TerminalEvent]):
+    (bytes_of(text), expected)
+
+
+private pure func every_case_holds(cases: List[(List[UInt8], List[TerminalEvent])]) -> Bool:
+    var holds: Bool = True
+
+    for (input, expected) in cases:
+        holds = holds.and(case_holds(input, expected))
+
+    holds
+
+
+-- What one silent read gives a decoder, as a timeout of `milliseconds` passes.
+private pure func wait(
+    decoder: KeyDecoder,
+    milliseconds_waited: Int
+) -> (List[TerminalEvent], KeyDecoder):
+    result = decode(decoder, TerminalInput.NothingYet, milliseconds(milliseconds_waited))
+    (result.events, result.decoder)
+
+
+private pure func after_typing(
+    decoder: KeyDecoder,
+    text: String
+) -> (List[TerminalEvent], KeyDecoder):
+    result = decode(decoder, typed(bytes_of(text)), nanoseconds(0))
+    (result.events, result.decoder)
+
+
+private pure func test_cursor_keys_in_csi_and_ss3_forms() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[A", [plain(ArrowUp)]),
+        text_case(ESC + "[B", [plain(ArrowDown)]),
+        text_case(ESC + "[C", [plain(ArrowRight)]),
+        text_case(ESC + "[D", [plain(ArrowLeft)]),
+        text_case(ESC + "OA", [plain(ArrowUp)]),
+        text_case(ESC + "OB", [plain(ArrowDown)]),
+        text_case(ESC + "OC", [plain(ArrowRight)]),
+        text_case(ESC + "OD", [plain(ArrowLeft)]),
+        text_case(ESC + "[1A", [plain(ArrowUp)]),
+        text_case(ESC + "[A" + ESC + "[B", [plain(ArrowUp), plain(ArrowDown)])
+    ])
+
+
+private pure func test_home_and_end_in_letter_and_tilde_forms() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[H", [plain(Home)]),
+        text_case(ESC + "[F", [plain(End)]),
+        text_case(ESC + "OH", [plain(Home)]),
+        text_case(ESC + "OF", [plain(End)]),
+        text_case(ESC + "[1~", [plain(Home)]),
+        text_case(ESC + "[4~", [plain(End)]),
+        text_case(ESC + "[7~", [plain(Home)]),
+        text_case(ESC + "[8~", [plain(End)])
+    ])
+
+
+private pure func test_editing_keys() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[2~", [plain(Insert)]),
+        text_case(ESC + "[3~", [plain(Delete)]),
+        text_case(ESC + "[5~", [plain(PageUp)]),
+        text_case(ESC + "[6~", [plain(PageDown)]),
+        text_case(ESC + "[Z", [chord(Tab, SHIFT)])
+    ])
+
+
+private pure func test_function_keys_f1_to_f12() -> Bool:
+    every_case_holds([
+        text_case(ESC + "OP", [plain(Function(1))]),
+        text_case(ESC + "OQ", [plain(Function(2))]),
+        text_case(ESC + "OR", [plain(Function(3))]),
+        text_case(ESC + "OS", [plain(Function(4))]),
+        text_case(ESC + "[11~", [plain(Function(1))]),
+        text_case(ESC + "[12~", [plain(Function(2))]),
+        text_case(ESC + "[13~", [plain(Function(3))]),
+        text_case(ESC + "[14~", [plain(Function(4))]),
+        text_case(ESC + "[15~", [plain(Function(5))]),
+        text_case(ESC + "[17~", [plain(Function(6))]),
+        text_case(ESC + "[18~", [plain(Function(7))]),
+        text_case(ESC + "[19~", [plain(Function(8))]),
+        text_case(ESC + "[20~", [plain(Function(9))]),
+        text_case(ESC + "[21~", [plain(Function(10))]),
+        text_case(ESC + "[23~", [plain(Function(11))]),
+        text_case(ESC + "[24~", [plain(Function(12))]),
+        text_case(ESC + "[1;2P", [chord(Function(1), SHIFT)])
+    ])
+
+
+private pure func test_xterm_modifier_parameters() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[1;2A", [chord(ArrowUp, SHIFT)]),
+        text_case(ESC + "[1;3A", [chord(ArrowUp, ALT)]),
+        text_case(ESC + "[1;4A", [chord(ArrowUp, { SHIFT | alt = True })]),
+        text_case(ESC + "[1;5A", [chord(ArrowUp, CONTROL)]),
+        text_case(ESC + "[1;6C", [chord(ArrowRight, { SHIFT | control = True })]),
+        text_case(ESC + "[1;8D", [chord(ArrowLeft, { ALT | shift = True, control = True })]),
+        -- 9 is meta, which counts as alt.
+        text_case(ESC + "[1;9B", [chord(ArrowDown, ALT)]),
+        text_case(ESC + "[1;5H", [chord(Home, CONTROL)]),
+        text_case(ESC + "[3;5~", [chord(Delete, CONTROL)]),
+        text_case(ESC + "[5;2~", [chord(PageUp, SHIFT)]),
+        text_case(ESC + "[15;3~", [chord(Function(5), ALT)]),
+        -- An empty modifier field means none.
+        text_case(ESC + "[1;A", [plain(ArrowUp)]),
+        text_case(ESC + "[1;1A", [plain(ArrowUp)])
+    ])
+
+
+private pure func test_sgr_mouse_buttons_and_wheels() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[<0;10;5M", [click(Left, Pressed, 9, 4)]),
+        text_case(ESC + "[<0;10;5m", [click(Left, Released, 9, 4)]),
+        text_case(ESC + "[<1;1;1M", [click(Middle, Pressed, 0, 0)]),
+        text_case(ESC + "[<2;120;45M", [click(Right, Pressed, 119, 44)]),
+        text_case(ESC + "[<2;120;45m", [click(Right, Released, 119, 44)]),
+        text_case(ESC + "[<64;3;4M", [click(WheelUp, Pressed, 2, 3)]),
+        text_case(ESC + "[<65;3;4M", [click(WheelDown, Pressed, 2, 3)]),
+        text_case(ESC + "[<66;3;4M", [click(WheelLeft, Pressed, 2, 3)]),
+        text_case(ESC + "[<67;3;4M", [click(WheelRight, Pressed, 2, 3)])
+    ])
+
+
+private pure func test_sgr_mouse_drag_hover_modifiers_and_other_buttons() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[<32;11;5M", [click(Left, Moved, 10, 4)]),
+        text_case(ESC + "[<34;11;5M", [click(Right, Moved, 10, 4)]),
+        text_case(ESC + "[<35;11;5M", [click(NoButton, Moved, 10, 4)]),
+        -- 4 shift, 8 alt and 16 control are added to the code.
+        text_case(ESC + "[<28;2;2M", [
+            Mouse({
+                button = Left,
+                action = Pressed,
+                column = 1,
+                row = 1,
+                modifiers = { ALT | shift = True, control = True }
+            })
+        ]),
+        text_case(ESC + "[<128;1;1M", [click(OtherButton(8), Pressed, 0, 0)]),
+        text_case(ESC + "[<131;1;1m", [click(OtherButton(11), Released, 0, 0)]),
+        -- Zero coordinates clamp to the first cell instead of going negative.
+        text_case(ESC + "[<0;0;0M", [click(Left, Pressed, 0, 0)]),
+        -- A report with no position is not one this decoder knows.
+        text_case(ESC + "[<0;10M", [unrecognized(ESC + "[<0;10M")])
+    ])
+
+
+private pure func test_x10_mouse_reports() -> Bool:
+    ascii_reports = every_case_holds([
+        -- ESC [ M, then the button, column and row, each plus 32.
+        text_case(ESC + "[M *%", [click(Left, Pressed, 9, 4)]),
+        text_case(ESC + "[M!*%", [click(Middle, Pressed, 9, 4)]),
+        text_case(ESC + "[M\"*%", [click(Right, Pressed, 9, 4)]),
+        -- The code 3 is a release, whichever button it was.
+        text_case(ESC + "[M#*%", [click(NoButton, Released, 9, 4)]),
+        text_case(ESC + "[M`*%", [click(WheelUp, Pressed, 9, 4)]),
+        text_case(ESC + "[Maa*", [click(WheelDown, Pressed, 64, 9)]),
+        text_case(ESC + "[M@*%", [click(Left, Moved, 9, 4)]),
+        text_case(ESC + "[MC*%", [click(NoButton, Moved, 9, 4)]),
+        -- A key after it decodes as usual.
+        text_case(ESC + "[M *%q", [click(Left, Pressed, 9, 4), letter("q")])
+    ])
+
+    -- Bytes past ASCII are coordinates, not UTF-8; bytes below 33 saturate to
+    -- the first cell.
+    raw_reports = every_case_holds([
+        ([27, 91, 77, 32, 232, 252], [click(Left, Pressed, 199, 219)]),
+        ([27, 91, 77, 32, 255, 255], [click(Left, Pressed, 222, 222)]),
+        ([27, 91, 77, 32, 32, 0], [click(Left, Pressed, 0, 0)])
+    ])
+
+    ascii_reports.and(raw_reports)
+
+
+private pure func test_control_characters_are_ctrl_letters_except_named_keys() -> Bool:
+    every_case_holds([
+        text_case("\u{1}", [chord(Character("a"), CONTROL)]),
+        text_case("\u{1A}", [chord(Character("z"), CONTROL)]),
+        text_case("\u{A}", [chord(Character("j"), CONTROL)]),
+        text_case("\u{8}", [chord(Character("h"), CONTROL)]),
+        text_case("\u{1C}", [chord(Character("\\"), CONTROL)]),
+        text_case("\u{1F}", [chord(Character("_"), CONTROL)]),
+        text_case("\u{0}", [chord(Character(" "), CONTROL)]),
+        text_case("\t", [plain(Tab)]),
+        text_case("\r", [plain(Enter)]),
+        text_case("\u{7F}", [plain(Backspace)]),
+        text_case("aZ ~", [letter("a"), letter("Z"), letter(" "), letter("~")])
+    ])
+
+
+private pure func test_alt_is_esc_before_a_key() -> Bool:
+    every_case_holds([
+        text_case(ESC + "x", [chord(Character("x"), ALT)]),
+        text_case(ESC + "X", [chord(Character("X"), ALT)]),
+        text_case(ESC + "\r", [chord(Enter, ALT)]),
+        text_case(ESC + "\u{7F}", [chord(Backspace, ALT)]),
+        text_case(ESC + "\u{1}", [chord(Character("a"), { ALT | control = True })]),
+        text_case(ESC + "é", [chord(Character("é"), ALT)]),
+        -- ESC twice is two Escape keys: the first is not an Alt prefix.
+        text_case(ESC + ESC + "a", [plain(Escape), chord(Character("a"), ALT)]),
+        text_case(ESC + ESC + "[A", [plain(Escape), plain(ArrowUp)])
+    ])
+
+
+private pure func test_focus_reports() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[I", [FocusGained]),
+        text_case(ESC + "[O", [FocusLost]),
+        text_case(ESC + "[Ix" + ESC + "[O", [FocusGained, letter("x"), FocusLost])
+    ])
+
+
+private pure func test_utf8_characters_whole_and_split() -> Bool:
+    every_case_holds([
+        text_case("é", [letter("é")]),
+        text_case("€", [letter("€")]),
+        text_case("😀", [letter("😀")]),
+        text_case("a€b😀", [letter("a"), letter("€"), letter("b"), letter("😀")])
+    ])
+
+
+private pure func test_invalid_utf8_becomes_replacement_characters() -> Bool:
+    every_case_holds([
+        -- A byte that starts no character, a continuation with no lead,
+        -- and an overlong form.
+        ([255], [letter("\u{FFFD}")]),
+        ([128, 97], [letter("\u{FFFD}"), letter("a")]),
+        ([192, 128], [letter("\u{FFFD}"), letter("\u{FFFD}")]),
+        -- A lead whose continuation is not one: the lead alone is replaced.
+        ([195, 40], [letter("\u{FFFD}"), letter("(")]),
+        -- A cut-short character is one replacement, however many bytes it had.
+        ([226, 130, 97], [letter("\u{FFFD}"), letter("a")]),
+        -- A surrogate is not a character: ED A0 80 is three bad bytes.
+        ([237, 160, 128], [letter("\u{FFFD}"), letter("\u{FFFD}"), letter("\u{FFFD}")]),
+        -- Past U+10FFFF.
+        (
+            [244, 144, 128, 128],
+            [letter("\u{FFFD}"), letter("\u{FFFD}"), letter("\u{FFFD}"), letter("\u{FFFD}")]
+        ),
+        -- After ESC, with alt.
+        ([27, 255], [chord(Character("\u{FFFD}"), ALT)]),
+        ([27, 226, 130, 97], [chord(Character("\u{FFFD}"), ALT), letter("a")])
+    ])
+
+
+private pure func test_unknown_sequences_come_back_whole() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[99~", [unrecognized(ESC + "[99~")]),
+        text_case(ESC + "[1;5;7A", [unrecognized(ESC + "[1;5;7A")]),
+        text_case(ESC + "[?25h", [unrecognized(ESC + "[?25h")]),
+        text_case(ESC + "[2 q", [unrecognized(ESC + "[2 q")]),
+        text_case(ESC + "[201~", [unrecognized(ESC + "[201~")]),
+        text_case(ESC + "OZ", [unrecognized(ESC + "OZ")]),
+        text_case(ESC + "[Ax", [plain(ArrowUp), letter("x")])
+    ])
+
+
+private pure func test_esc_or_a_control_byte_aborts_a_sequence() -> Bool:
+    every_case_holds([
+        -- The aborted bytes are unrecognized, and the byte that aborted
+        -- them is decoded afresh.
+        text_case(ESC + "[1;" + ESC + "[A", [unrecognized(ESC + "[1;"), plain(ArrowUp)]),
+        text_case(ESC + "[1\r", [unrecognized(ESC + "[1"), plain(Enter)]),
+        text_case(ESC + "[\t", [unrecognized(ESC + "["), plain(Tab)]),
+        text_case(ESC + "O\r", [unrecognized(ESC + "O"), plain(Enter)]),
+        text_case(ESC + "O" + ESC + "OP", [unrecognized(ESC + "O"), plain(Function(1))]),
+        ([27, 91, 49, 255], [unrecognized(ESC + "[1"), letter("\u{FFFD}")])
+    ])
+
+
+private pure func test_a_paste_is_one_event() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[200~hello" + ESC + "[201~", [Pasted("hello")]),
+        text_case("a" + ESC + "[200~b" + ESC + "[201~c", [letter("a"), Pasted("b"), letter("c")]),
+        text_case(ESC + "[200~é€😀" + ESC + "[201~", [Pasted("é€😀")]),
+        -- An empty paste is no event.
+        text_case(ESC + "[200~" + ESC + "[201~", []),
+        text_case(ESC + "[200~x" + ESC + "[201~" + ESC + "[200~y" + ESC + "[201~", [
+            Pasted("x"),
+            Pasted("y")
+        ])
+    ])
+
+
+private pure func test_a_paste_keeps_control_bytes_and_other_sequences() -> Bool:
+    every_case_holds([
+        text_case(ESC + "[200~a\r\n\t" + ESC + "[A\u{7F}b" + ESC + "[201~", [
+            Pasted("a\r\n\t" + ESC + "[A\u{7F}b")
+        ]),
+        -- Not the end marker, though it starts like one.
+        text_case(ESC + "[200~" + ESC + "[20x" + ESC + "[201~", [Pasted(ESC + "[20x")]),
+        text_case(ESC + "[200~" + ESC + ESC + "[201~", [Pasted(ESC)]),
+        text_case(ESC + "[200~" + ESC + "[200~" + ESC + "[201~", [Pasted(ESC + "[200~")])
+    ])
+
+
+private pure func test_invalid_utf8_in_a_paste_is_replaced() -> Bool:
+    every_case_holds([
+        ([27, 91, 50, 48, 48, 126, 97, 255, 98, 27, 91, 50, 48, 49, 126], [Pasted("a\u{FFFD}b")]),
+        ([27, 91, 50, 48, 48, 126, 226, 130, 27, 91, 50, 48, 49, 126], [Pasted("\u{FFFD}")])
+    ])
+
+
+private pure func test_a_paste_split_across_reads_ends_when_its_marker_does() -> Bool:
+    (events, decoder) = read_chunks([
+        bytes_of(ESC + "[200~par"),
+        bytes_of("t one "),
+        bytes_of("and two" + ESC + "["),
+        bytes_of("20"),
+        bytes_of("1~x")
+    ])
+
+    (events == [TerminalEvent.Pasted("part one and two"), letter("x")]).and(
+        decoder == new_decoder()
+    )
+
+
+private pure func test_an_overlong_paste_is_delivered_in_pieces() -> Bool:
+    over = PASTE_PIECE_LIMIT + 100
+
+    body = "a"
+        .repeat(over)
+        .join("")
+
+    whole = bytes_of(ESC + "[200~" + body + ESC + "[201~")
+
+    -- In one read, and as two reads cut inside the first piece and inside the second.
+    (one_read, one_decoder) = read_chunks([whole])
+
+    (two_reads, _) = read_chunks([
+        whole.take(PASTE_PIECE_LIMIT + 50),
+        whole.drop(PASTE_PIECE_LIMIT + 50)
+    ])
+
+    expected: List[TerminalEvent] = [
+        Pasted(
+            "a"
+                .repeat(PASTE_PIECE_LIMIT)
+                .join("")
+        ),
+        Pasted(
+            "a"
+                .repeat(100)
+                .join("")
+        )
+    ]
+
+    (one_read == expected)
+        .and(two_reads == expected)
+        .and(one_decoder == new_decoder())
+
+
+private pure func test_a_partial_end_marker_at_the_limit_stays_held() -> Bool:
+    -- The first read holds LIMIT + 2 bytes past the start marker, the last four
+    -- of them the start of the end marker; none of them may reach a piece.
+    body = "a"
+        .repeat(PASTE_PIECE_LIMIT - 2)
+        .join("")
+
+    (first_events, held) = after_typing(new_decoder(), ESC + "[200~" + body + ESC + "[20")
+    (last_events, decoder) = after_typing(held, "1~")
+
+    first_events
+        .is_empty()
+        .and(last_events == [TerminalEvent.Pasted(body)])
+        .and(decoder == new_decoder())
+
+
+private pure func test_a_piece_is_never_cut_inside_a_character() -> Bool:
+    -- The euro sign is three bytes, which 16384 does not divide, so the first
+    -- cut lands inside a character and moves back to its start.
+    text = "€"
+        .repeat(PASTE_PIECE_LIMIT / 3 + 10)
+        .join("")
+
+    (events, _) = read_chunks([bytes_of(ESC + "[200~" + text + ESC + "[201~")])
+    var rebuilt = ""
+    var every_piece_fits: Bool = True
+
+    for event in events:
+        match event:
+            Pasted(piece):
+                rebuilt = rebuilt + piece
+                every_piece_fits = every_piece_fits.and(piece.length() <= PASTE_PIECE_LIMIT)
+            _:
+                every_piece_fits = False
+
+    (events.length() == 2)
+        .and(rebuilt == text)
+        .and(every_piece_fits)
+
+
+private pure func test_oversized_parameters_saturate() -> Bool:
+    -- Eleven digits would pass 65535, and twenty would wrap an Int64 twice.
+    digits = "9"
+        .repeat(11)
+        .join("")
+
+    wrapping = "1"
+        .repeat(20)
+        .join("")
+
+    every_dimension: TerminalEvent = Mouse({
+        button = OtherButton(11),
+        action = Moved,
+        column = 0,
+        row = 0,
+        modifiers = { shift = True, alt = True, control = True }
+    })
+
+    every_case_holds([
+        -- 65535 less the one that makes a position zero-based.
+        text_case(ESC + "[<0;" + digits + ";" + digits + "M", [click(Left, Pressed, 65534, 65534)]),
+        -- 65534 has the alt and control bits set, and not shift.
+        text_case(ESC + "[1;" + digits + "A", [chord(ArrowUp, { ALT | control = True })]),
+        -- A saturated button code has every flag set.
+        text_case(ESC + "[<" + wrapping + ";1;1M", [every_dimension])
+    ])
+
+
+private pure func test_an_endless_parameter_list_is_unrecognized_and_ground_follows() -> Bool:
+    text = (
+        ESC
+        + "["
+        + "1;"
+            .repeat(40)
+            .join("")
+    )
+
+    result = decode(new_decoder(), typed(bytes_of(text)), nanoseconds(0))
+
+    -- The first SEQUENCE_LIMIT bytes, then the rest as typed characters.
+    head = unrecognized(
+        text
+            .slice(0, SEQUENCE_LIMIT)
+            .get_or("")
+    )
+
+    tail = text
+        .slice(SEQUENCE_LIMIT, text.length())
+        .get_or("")
+
+    var expected: List[TerminalEvent] = [head]
+
+    for index in 0..tail.length():
+        expected = expected.append(
+            letter(
+                tail
+                    .slice(index, index + 1)
+                    .get_or("")
+            )
+        )
+
+    (result.events == expected).and(result.decoder == new_decoder())
+
+
+private pure func test_a_sequence_that_ends_at_the_limit_is_decoded() -> Bool:
+    -- ESC [ then 28 zeroes, "1", then "A": exactly SEQUENCE_LIMIT (32) bytes,
+    -- which parses as parameter 1 and decodes as ArrowUp.
+    body = (
+        "0"
+            .repeat(SEQUENCE_LIMIT - 4)
+            .join("")
+        + "1"
+    )
+
+    (events, decoder) = read_chunks([bytes_of(ESC + "[" + body + "A")])
+
+    -- One more zero pushes "A" to byte 33: the first 32 bytes are unrecognized
+    -- and "A" decodes afresh as a character.
+    one_more = (
+        "0"
+            .repeat(SEQUENCE_LIMIT - 3)
+            .join("")
+        + "1"
+    )
+
+    (longer, longer_decoder) = read_chunks([bytes_of(ESC + "[" + one_more + "A")])
+
+    (events == [plain(ArrowUp)])
+        .and(decoder == new_decoder())
+        .and(longer == [unrecognized(ESC + "[" + one_more), letter("A")])
+        .and(longer_decoder == new_decoder())
+
+
+private pure func test_resumed_and_closed_flush_what_is_pending() -> Bool:
+    (_, in_sequence) = after_typing(new_decoder(), ESC + "[1;")
+    (_, lone_escape) = after_typing(new_decoder(), ESC)
+    (_, in_paste) = after_typing(new_decoder(), ESC + "[200~abc")
+    resumed = decode(in_sequence, TerminalInput.Resumed, nanoseconds(0))
+    closed = decode(lone_escape, TerminalInput.EndOfInput, nanoseconds(0))
+    closed_paste = decode(in_paste, TerminalInput.EndOfInput, nanoseconds(0))
+
+    (resumed.events == [unrecognized(ESC + "[1;"), Resumed])
+        .and(resumed.decoder == new_decoder())
+        .and(closed.events == [unrecognized(ESC), Closed])
+        .and(closed.decoder == new_decoder())
+        .and(closed_paste.events == [TerminalEvent.Pasted("abc"), Closed])
+        .and(closed_paste.decoder == new_decoder())
+
+
+private pure func test_resumed_and_closed_with_nothing_pending_are_alone() -> Bool:
+    resumed = decode(new_decoder(), TerminalInput.Resumed, nanoseconds(0))
+    closed = decode(new_decoder(), TerminalInput.EndOfInput, nanoseconds(0))
+    (_, empty_paste) = after_typing(new_decoder(), ESC + "[200~")
+    closed_empty_paste = decode(empty_paste, TerminalInput.EndOfInput, nanoseconds(0))
+
+    (resumed.events == [TerminalEvent.Resumed])
+        .and(closed.events == [TerminalEvent.Closed])
+        .and(closed_empty_paste.events == [TerminalEvent.Closed])
+
+
+private pure func test_a_reset_decoder_decodes_the_next_read_afresh() -> Bool:
+    (_, half_sequence) = after_typing(new_decoder(), ESC + "[1;")
+    reset = decode(half_sequence, TerminalInput.Resumed, nanoseconds(0))
+    (events, _) = after_typing(reset.decoder, "A")
+
+    events == [letter("A")]
+
+
+private pure func test_a_lone_escape_is_idle_until_25_ms_have_passed() -> Bool:
+    (typed_events, pending) = after_typing(new_decoder(), ESC)
+    (first_events, after_first) = wait(pending, 10)
+    (second_events, after_second) = wait(after_first, 10)
+    (third_events, after_third) = wait(after_second, 10)
+
+    typed_events
+        .is_empty()
+        .and(first_events == [TerminalEvent.Idle])
+        .and(second_events == [TerminalEvent.Idle])
+        .and(third_events == [plain(Escape)])
+        .and(after_third == new_decoder())
+
+
+private pure func test_two_16_ms_frames_make_escape_on_the_second() -> Bool:
+    (_, pending) = after_typing(new_decoder(), ESC)
+    (first_events, after_first) = wait(pending, 16)
+    (second_events, _) = wait(after_first, 16)
+
+    (first_events == [TerminalEvent.Idle]).and(second_events == [plain(Escape)])
+
+
+private pure func test_the_wait_is_exactly_the_constant() -> Bool:
+    (_, pending) = after_typing(new_decoder(), ESC)
+    (before, after_before) = wait(pending, 24)
+    (at_limit, _) = wait(after_before, 1)
+    (instant, _) = wait(pending, 25)
+
+    (ESCAPE_WAIT == milliseconds(25))
+        .and(before == [TerminalEvent.Idle])
+        .and(at_limit == [plain(Escape)])
+        .and(instant == [plain(Escape)])
+
+
+private pure func test_idle_with_nothing_pending_changes_nothing() -> Bool:
+    (events, decoder) = wait(new_decoder(), 1000)
+
+    (events == [TerminalEvent.Idle]).and(decoder == new_decoder())
+
+
+private pure func test_a_key_after_a_pause_is_alt_and_not_escape() -> Bool:
+    (_, pending) = after_typing(new_decoder(), ESC)
+    (idle_events, still_pending) = wait(pending, 10)
+    (events, decoder) = after_typing(still_pending, "x")
+
+    (idle_events == [TerminalEvent.Idle])
+        .and(events == [chord(Character("x"), ALT)])
+        .and(decoder == new_decoder())
+
+
+private pure func test_a_byte_restarts_the_count() -> Bool:
+    (_, pending) = after_typing(new_decoder(), ESC)
+    (_, waited) = wait(pending, 20)
+    -- The `[` came, so the 20 ms before it no longer count.
+    (typed_events, in_sequence) = after_typing(waited, "[")
+    (idle_events, still_in_sequence) = wait(in_sequence, 20)
+    (expired_events, _) = wait(still_in_sequence, 5)
+
+    typed_events
+        .is_empty()
+        .and(idle_events == [TerminalEvent.Idle])
+        .and(expired_events == [unrecognized(ESC + "[")])
+
+
+private pure func test_an_unfinished_csi_ss3_or_x10_report_expires_as_unrecognized() -> Bool:
+    (_, in_csi) = after_typing(new_decoder(), ESC + "[1;")
+    (_, in_ss3) = after_typing(new_decoder(), ESC + "O")
+    (_, in_x10) = after_typing(new_decoder(), ESC + "[M *")
+    (csi_idle, csi_waiting) = wait(in_csi, 10)
+    (csi_events, csi_after) = wait(csi_waiting, 20)
+    (ss3_events, ss3_after) = wait(in_ss3, 30)
+    (x10_events, x10_after) = wait(in_x10, 30)
+
+    (csi_idle == [TerminalEvent.Idle])
+        .and(csi_events == [unrecognized(ESC + "[1;")])
+        .and(csi_after == new_decoder())
+        .and(ss3_events == [unrecognized(ESC + "O")])
+        .and(ss3_after == new_decoder())
+        .and(x10_events == [unrecognized(ESC + "[M *")])
+        .and(x10_after == new_decoder())
+
+
+private pure func test_resumed_and_closed_split_an_overlong_open_paste() -> Bool:
+    -- PASTE_PIECE_LIMIT bytes plus four bytes of a partial end marker stay held
+    -- while open; flushing must still respect PASTE_PIECE_LIMIT per piece.
+    body = "a"
+        .repeat(PASTE_PIECE_LIMIT)
+        .join("")
+
+    tail = ESC + "[20"
+    (open_events, held) = after_typing(new_decoder(), ESC + "[200~" + body + tail)
+    resumed = decode(held, TerminalInput.Resumed, nanoseconds(0))
+    closed = decode(held, TerminalInput.EndOfInput, nanoseconds(0))
+
+    open_events
+        .is_empty()
+        .and(resumed.events == [TerminalEvent.Pasted(body), TerminalEvent.Pasted(tail), Resumed])
+        .and(resumed.decoder == new_decoder())
+        .and(closed.events == [TerminalEvent.Pasted(body), TerminalEvent.Pasted(tail), Closed])
+        .and(closed.decoder == new_decoder())
+
+
+private pure func test_an_empty_typed_chunk_keeps_the_pending_wait() -> Bool:
+    (_, lone) = after_typing(new_decoder(), ESC)
+    (_, waited) = wait(lone, 15)
+    empty = decode(waited, typed([]), nanoseconds(0))
+    (expired, after_expired) = wait(empty.decoder, 10)
+
+    empty.events
+        .is_empty()
+        .and(empty.decoder.read_deadline(milliseconds(60000)) == milliseconds(10))
+        .and(expired == [plain(Escape)])
+        .and(after_expired == new_decoder())
+
+
+private pure func test_an_unfinished_utf8_character_expires_as_a_replacement() -> Bool:
+    (_, alone) = decode_chunk([226, 130])
+    (_, after_escape) = decode_chunk([27, 226])
+    (alone_idle, alone_waiting) = wait(alone, 10)
+    (alone_events, alone_after) = wait(alone_waiting, 15)
+    (escape_idle, escape_waiting) = wait(after_escape, 10)
+    (escape_events, escape_after) = wait(escape_waiting, 15)
+
+    (alone_idle == [TerminalEvent.Idle])
+        .and(alone_events == [letter("\u{FFFD}")])
+        .and(alone_after == new_decoder())
+        .and(escape_idle == [TerminalEvent.Idle])
+        .and(escape_events == [chord(Character("\u{FFFD}"), ALT)])
+        .and(escape_after == new_decoder())
+
+
+private pure func decode_chunk(values: List[UInt8]) -> (List[TerminalEvent], KeyDecoder):
+    result = decode(new_decoder(), typed(values), nanoseconds(0))
+    (result.events, result.decoder)
+
+
+private pure func test_a_pause_does_not_end_a_paste() -> Bool:
+    (_, open_paste) = after_typing(new_decoder(), ESC + "[200~ab")
+    (idle_events, still_open) = wait(open_paste, 5000)
+    (events, decoder) = after_typing(still_open, "c" + ESC + "[201~")
+
+    (idle_events == [TerminalEvent.Idle])
+        .and(events == [TerminalEvent.Pasted("abc")])
+        .and(decoder == new_decoder())
+
+
+private pure func test_the_read_deadline_is_what_is_left_of_the_wait() -> Bool:
+    (_, lone) = after_typing(new_decoder(), ESC)
+    (_, partly_waited) = wait(lone, 16)
+    (_, open_paste) = after_typing(new_decoder(), ESC + "[200~a")
+    long_wait = milliseconds(60000)
+
+    (new_decoder().read_deadline(long_wait) == long_wait)
+        .and(lone.read_deadline(long_wait) == milliseconds(25))
+        .and(partly_waited.read_deadline(long_wait) == milliseconds(9))
+        .and(lone.read_deadline(milliseconds(5)) == milliseconds(5))
+        .and(partly_waited.read_deadline(milliseconds(5)) == milliseconds(5))
+        .and(lone.read_deadline(nanoseconds(0)) == nanoseconds(0))
+        .and(open_paste.read_deadline(long_wait) == long_wait)
+
+
+TESTS: TestSuite = {
+    description = "Terminal keys and events",
+    tests = [
+        ("cursor keys in CSI and SS3 forms", test_cursor_keys_in_csi_and_ss3_forms),
+        ("Home and End in letter and tilde forms", test_home_and_end_in_letter_and_tilde_forms),
+        ("editing keys and Shift+Tab", test_editing_keys),
+        ("function keys F1 to F12", test_function_keys_f1_to_f12),
+        ("xterm modifier parameters", test_xterm_modifier_parameters),
+        ("SGR mouse buttons and wheels", test_sgr_mouse_buttons_and_wheels),
+        (
+            "SGR mouse drag, hover, modifiers and other buttons",
+            test_sgr_mouse_drag_hover_modifiers_and_other_buttons
+        ),
+        ("X10 mouse reports", test_x10_mouse_reports),
+        (
+            "control characters are Ctrl letters except named keys",
+            test_control_characters_are_ctrl_letters_except_named_keys
+        ),
+        ("ESC before a key is Alt", test_alt_is_esc_before_a_key),
+        ("focus reports", test_focus_reports),
+        ("UTF-8 characters whole and split", test_utf8_characters_whole_and_split),
+        ("invalid UTF-8 becomes U+FFFD", test_invalid_utf8_becomes_replacement_characters),
+        ("unknown sequences come back whole", test_unknown_sequences_come_back_whole),
+        ("ESC or a control byte aborts a sequence", test_esc_or_a_control_byte_aborts_a_sequence),
+        ("a paste is one event", test_a_paste_is_one_event),
+        (
+            "a paste keeps control bytes and other sequences",
+            test_a_paste_keeps_control_bytes_and_other_sequences
+        ),
+        ("invalid UTF-8 in a paste is replaced", test_invalid_utf8_in_a_paste_is_replaced),
+        (
+            "a paste split across reads ends with its marker",
+            test_a_paste_split_across_reads_ends_when_its_marker_does
+        ),
+        ("an overlong paste comes in pieces", test_an_overlong_paste_is_delivered_in_pieces),
+        (
+            "a partial end marker at the limit stays held",
+            test_a_partial_end_marker_at_the_limit_stays_held
+        ),
+        ("a piece is never cut inside a character", test_a_piece_is_never_cut_inside_a_character),
+        ("oversized parameters saturate", test_oversized_parameters_saturate),
+        (
+            "an endless parameter list is unrecognized and ground follows",
+            test_an_endless_parameter_list_is_unrecognized_and_ground_follows
+        ),
+        ("a sequence at the limit is decoded", test_a_sequence_that_ends_at_the_limit_is_decoded),
+        ("Resumed and Closed flush what is pending", test_resumed_and_closed_flush_what_is_pending),
+        (
+            "Resumed and Closed split an overlong open paste",
+            test_resumed_and_closed_split_an_overlong_open_paste
+        ),
+        (
+            "Resumed and Closed with nothing pending",
+            test_resumed_and_closed_with_nothing_pending_are_alone
+        ),
+        ("a reset decoder decodes afresh", test_a_reset_decoder_decodes_the_next_read_afresh),
+        (
+            "an empty typed chunk keeps the pending wait",
+            test_an_empty_typed_chunk_keeps_the_pending_wait
+        ),
+        (
+            "a lone ESC is Idle until 25 ms have passed",
+            test_a_lone_escape_is_idle_until_25_ms_have_passed
+        ),
+        (
+            "two 16 ms frames make Escape on the second",
+            test_two_16_ms_frames_make_escape_on_the_second
+        ),
+        ("the wait is exactly 25 ms", test_the_wait_is_exactly_the_constant),
+        (
+            "Idle with nothing pending changes nothing",
+            test_idle_with_nothing_pending_changes_nothing
+        ),
+        ("a key after a pause is Alt, not Escape", test_a_key_after_a_pause_is_alt_and_not_escape),
+        ("a byte restarts the count", test_a_byte_restarts_the_count),
+        (
+            "an unfinished CSI, SS3 or X10 report expires as Unrecognized",
+            test_an_unfinished_csi_ss3_or_x10_report_expires_as_unrecognized
+        ),
+        (
+            "an unfinished UTF-8 character expires as U+FFFD",
+            test_an_unfinished_utf8_character_expires_as_a_replacement
+        ),
+        ("a pause does not end a paste", test_a_pause_does_not_end_a_paste),
+        (
+            "the read deadline is what is left of the wait",
+            test_the_read_deadline_is_what_is_left_of_the_wait
+        )
+    ]
+}

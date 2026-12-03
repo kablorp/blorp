@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
+| `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | pure, except `read_events` |
 | `json` | RFC 8259 JSON | pure |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure |
@@ -218,6 +219,20 @@ and a reset, or unchanged for `PLAIN_STYLE`; `colored(text, color)` is its
 one-colour form; `style_sequence(style)` is the sequence alone: `ESC[`, a reset
 parameter `0`, the parameters (attributes, foreground, background) and `m`. Whether
 the terminal supports colour is not detected here.
+
+`keys.brp` decodes the bytes `read_input` returns. `read_events(terminal, decoder,
+timeout)` makes one `read_input` call and returns a `DecodedEvents` record of
+`events` (a `List[TerminalEvent]`) and the `decoder` for the next call;
+`new_decoder()`, `decode(decoder, input, waited)` and `read_deadline(decoder,
+timeout)` are its pure parts. `KeyDecoder` has two private variants, an
+unfinished sequence with the silence since its last byte, and an open paste, so
+the pending state is a value the caller threads and cannot edit. `Modifiers` is a
+fixed record of `shift`, `alt` and `control` (`NO_MODIFIERS`); `MouseReport` is a
+fixed record of a `MouseButton`, a `MouseAction`, a zero-based `column` and `row`
+and `Modifiers`. The decoder is a byte-level state machine over the pending bytes
+plus the new ones, so a sequence split anywhere decodes as it would whole.
+`ESCAPE_WAIT` (25 ms), `SEQUENCE_LIMIT` (32) and `PASTE_PIECE_LIMIT` (16,384) are
+public. See [Terminal keys](../README.md#terminal-keys) and `TUI_PLAN.md`.
 
 `console/` has one module per error type, and reads and writes `Bytes`:
 
