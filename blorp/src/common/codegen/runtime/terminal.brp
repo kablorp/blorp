@@ -1,7 +1,8 @@
--- The C half of standard_library/terminal.brp's terminal scope: the state
--- every party shares, the signal handlers that keep the terminal safe, entry,
--- leave and the window's size. TERMINAL_INPUT_PLAN.md is the design, and
--- console.brp's terminal_read_input_runtime is read_input.
+-- The C half of standard_library/terminal.brp's terminal scopes, raw mode and
+-- the alternate screen: the state every party shares, the signal handlers that
+-- keep the terminal safe, entry, leave and the window's size.
+-- TERMINAL_INPUT_PLAN.md is the design, and console.brp's
+-- terminal_read_input_runtime is read_input.
 --
 -- One state word orders every party: entry, leave, read_input's wake, run's
 -- refusal, exit_interrupted, the exit handler and the handlers on any thread.
@@ -35,26 +36,27 @@ TERMINAL_STATE_RUNTIME: String =
         |_Static_assert(sizeof(pid_t)<=sizeof(int),"the owner's pid fits the lock-free atomic_int");
         |enum blorp_terminal_phase {
         |    BLORP_TERMINAL_IDLE,      /* no scope: the terminal is as the program found it */
-        |    BLORP_TERMINAL_HELD,      /* a scope holds it, raw */
+        |    BLORP_TERMINAL_HELD,      /* a scope holds it: raw, and on the alternate screen when `screen` */
         |    BLORP_TERMINAL_SUSPENDED, /* a scope holds it, and a stop gave it back: published only after the give-back */
         |    BLORP_TERMINAL_CHANGING   /* claimed: one party is changing the terminal, and every other waits */
         |};
         |/* The first entry writes `owner` and `wake`, before any handler is installed, and every entry writes the settings
-        |   inside its claim, before it publishes HELD; every reader claims first. A handler reads `owner` before it
-        |   claims, since in a forked child the claim may never be released, and `stops_ended` before it claims too, so
-        |   both are atomic. */
+        |   and `screen` inside its claim, before it publishes HELD; every reader claims first. A handler reads `owner`
+        |   before it claims, since in a forked child the claim may never be released, and `stops_ended` before it claims
+        |   too, so both are atomic. */
         |struct blorp_terminal {
         |    atomic_int phase;
         |    atomic_int owner;       /* the entering process, once set up: in a forked child every handler acts as the default */
         |    atomic_int stops_ended; /* counts continues, and stops' post-stop takes; wraps, and is only compared */
         |    int suspended_at;       /* SUSPENDED's stop: stops_ended at its give-back or takeover; under way while equal */
         |    int stopping;           /* stops in flight, past their give-back's release and not yet at their post-stop claim */
+        |    int screen;             /* with_alternate_screen's scope: a give-back leaves the screen, and a take enters it */
         |    int wake[2];            /* every take writes [1], as does the last stop in flight to find IDLE; read_input and a
         |                               waiting entry wait on [0]; private, both O_NONBLOCK */
         |    struct termios saved;   /* the settings the scope found */
         |    struct termios raw;
         |};
-        |struct blorp_terminal blorp_terminal={.phase=BLORP_TERMINAL_IDLE,.owner=0,.stops_ended=0,.suspended_at=0,.stopping=0,.wake={-1,-1}};
+        |struct blorp_terminal blorp_terminal={.phase=BLORP_TERMINAL_IDLE,.owner=0,.stops_ended=0,.suspended_at=0,.stopping=0,.screen=0,.wake={-1,-1}};
         |/* Waits until no party is changing the terminal, takes the claim, and returns the phase it replaced. */
         |enum blorp_terminal_phase blorp_terminal_claim(void){
         |for(;;){
@@ -89,17 +91,41 @@ TERMINAL_STATE_RUNTIME: String =
         |do{result=tcsetattr(STDIN_FILENO,TCSANOW,settings);}while(result!=0&&errno==EINTR);
         |return result;
         |}
-        |/* Keys typed for the program are dropped, so they never reach the shell, then the settings the scope found. */
+        |/* xterm's DECSET 1049, the alternate screen with the cursor saved, and DECTCEM 25, the cursor shown, from XTerm
+        |   Control Sequences; a terminal without them ignores them. */
+        |static const char BLORP_TERMINAL_ENTER_SCREEN[]="\x1b[?1049h\x1b[?25l";
+        |static const char BLORP_TERMINAL_LEAVE_SCREEN[]="\x1b[?1049l\x1b[?25h";
+        |/* To standard output by write(2), past stdio's buffer, which a handler may not touch; retried on EINTR. A terminal
+        |   that has gone leaves nothing to do. */
+        |static void blorp_terminal_put(const char *escapes,size_t length){
+        |while(length>0){
+        |const ssize_t written=write(STDOUT_FILENO,escapes,length);
+        |if(written<0&&errno==EINTR)continue;
+        |if(written<=0)return;
+        |escapes+=written;
+        |length-=(size_t)written;
+        |}
+        |}
+        |/* The main screen and the cursor first, while IXON is still off, so no Ctrl-S holds them; then keys typed for the
+        |   program are dropped, so they never reach the shell; then the settings the scope found. */
         |void blorp_terminal_give_back(void){
+        |if(blorp_terminal.screen)blorp_terminal_put(BLORP_TERMINAL_LEAVE_SCREEN,sizeof BLORP_TERMINAL_LEAVE_SCREEN-1);
         |(void)tcflush(STDIN_FILENO,TCIFLUSH);
         |(void)blorp_terminal_set(&blorp_terminal.saved);
         |}
         |/* The raw settings, IXON off first, then output restarted, since clearing IXON leaves an earlier Ctrl-S in force.
         |   Returns 0 or the raw settings' errno, which the handlers ignore. */
-        |int blorp_terminal_take(void){
+        |int blorp_terminal_take_settings(void){
         |if(blorp_terminal_set(&blorp_terminal.raw)!=0)return errno;
         |(void)tcflow(STDIN_FILENO,TCOON);
         |return 0;
+        |}
+        |/* The settings, then the alternate screen, whose escapes can no longer wait behind a Ctrl-S. Nothing is written
+        |   when the settings fail. */
+        |int blorp_terminal_take(void){
+        |const int number=blorp_terminal_take_settings();
+        |if(number==0&&blorp_terminal.screen)blorp_terminal_put(BLORP_TERMINAL_ENTER_SCREEN,sizeof BLORP_TERMINAL_ENTER_SCREEN-1);
+        |return number;
         |}
         |/* Every take writes one byte to the wake pipe, the "resumed" report's only record; a full pipe already holds one. */
         |void blorp_terminal_wake(void){
@@ -133,9 +159,10 @@ TERMINAL_STATE_RUNTIME: String =
         |
 
 
--- Raw mode's entry, with the handlers it installs and the set-up its first
--- call makes. The error codes are terminal.brp's own tags, which agree with
--- it only by the tests, or an errno negated.
+-- The entry both scopes share, raw mode's and the alternate screen's, with the
+-- handlers it installs and the set-up its first call makes. The error codes
+-- are terminal.brp's own tags, which agree with it only by the tests, or an
+-- errno negated.
 --
 -- Every handler has a full sa_mask and SA_RESTART, saves errno, and acts as
 -- the default in a forked child. Entry installs each only over a default
@@ -148,18 +175,21 @@ TERMINAL_STATE_RUNTIME: String =
 -- any abort()) give the terminal back and end the program by the default
 -- action, keeping the claim, so nothing takes the terminal back before the end.
 -- SIGTSTP gives it back and stops, and after its continue in the foreground
--- takes it again and writes the wake byte. A continue in the background stops
--- the group again by SIGTTOU, as the kernel stops a background tcsetattr, so
--- the shell's fg continues it in the foreground; one in the foreground with no
--- stop in flight, as after SIGSTOP, takes the terminal itself. An entry after a
--- leave during a stop waits for that stop. SIGKILL, SIGSTOP and SIGSEGV leave
--- it raw; the README suggests `reset`.
-TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
+-- takes it again and writes the wake byte. On the alternate screen a give-back
+-- leaves the screen and shows the cursor first, and a take enters it again
+-- after the raw settings, but for a continue that finds the terminal held,
+-- whose screen was never left. A continue in the background stops the group
+-- again by SIGTTOU, as the kernel stops a background tcsetattr, so the shell's
+-- fg continues it in the foreground; one in the foreground with no stop in
+-- flight, as after SIGSTOP, takes the terminal itself. An entry after a leave
+-- during a stop waits for that stop. SIGKILL, SIGSTOP and SIGSEGV leave it raw,
+-- and on the alternate screen; the README suggests `reset`.
+TERMINAL_ENTRY_RUNTIME: String =
     raw
         |#include <fcntl.h>
         |#include <pthread.h>
         |#include <string.h>
-        |enum {BLORP_TERMINAL_INPUT_NOT_A_TERMINAL=1,BLORP_TERMINAL_IN_USE=2};
+        |enum {BLORP_TERMINAL_INPUT_NOT_A_TERMINAL=1,BLORP_TERMINAL_IN_USE=2,BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL=3};
         |static const int blorp_terminal_endings[]={SIGINT,SIGQUIT,SIGTERM,SIGHUP,SIGABRT};
         |static int blorp_terminal_disposition_is(int number,void (*disposition)(int)){
         |struct sigaction current;
@@ -265,8 +295,9 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |const int foreground=held&&blorp_terminal_foreground();
         |if(foreground&&blorp_terminal.stopping==0){
         |/* From held too: SIGSTOP, which no handler sees, or this continue run on another thread after a stop's post-stop
-        |   check took the terminal back. */
-        |(void)blorp_terminal_take();
+        |   check took the terminal back. Neither left the screen, so only the settings are taken: entered twice, the
+        |   alternate screen would be cleared under a redraw already drawn. */
+        |(void)(was==BLORP_TERMINAL_SUSPENDED?blorp_terminal_take():blorp_terminal_take_settings());
         |blorp_terminal_wake();
         |blorp_terminal_release(BLORP_TERMINAL_HELD);
         |}else if(held&&!foreground){
@@ -291,9 +322,11 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |if(blorp_terminal_disposition_is(SIGCONT,SIG_DFL))blorp_terminal_install(SIGCONT,blorp_terminal_on_continue);
         |}
         |/* exit(), such as join's BLORP_THREADS failure, skips the scope's leave. Registered after the console's, so it
-        |   runs first. */
+        |   runs first, and flushes first as a leave does, so a frame print left buffered stays on the alternate screen. */
         |static void blorp_terminal_at_exit(void){
-        |if(blorp_terminal_owned())blorp_terminal_end_scope();
+        |if(!blorp_terminal_owned())return;
+        |(void)blorp_console_flush_stream(stdout);
+        |blorp_terminal_end_scope();
         |}
         |static pthread_mutex_t blorp_terminal_set_up_lock=PTHREAD_MUTEX_INITIALIZER;
         |/* Once, outside any claim, since the pipe's fork lock and the mutex can abort: the wake pipe and the exit handler,
@@ -341,7 +374,8 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |struct pollfd wake={.fd=blorp_terminal.wake[0],.events=POLLIN,.revents=0};
         |return poll(&wake,1,-1)>=0||errno==EINTR?0:-(int64_t)errno;
         |}
-        |uint8_t blorp_terminal_enter_raw_mode(int64_t *error){
+        |/* `screen` is with_alternate_screen's: standard output must be a terminal too, and the take enters the screen. */
+        |uint8_t blorp_terminal_enter(int screen,int64_t *error){
         |/* Earlier output is out first, and this registers the console's exit handler before the terminal's. */
         |(void)blorp_console_flush_stream(stdout);
         |int64_t code=blorp_terminal_set_up();
@@ -354,6 +388,7 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |if(was!=BLORP_TERMINAL_IDLE)code=BLORP_TERMINAL_IN_USE;
         |else if(blorp_terminal.stopping>0){(void)blorp_terminal_drain_wake();wait_for=blorp_terminal_wait_for_stop;}
         |else if(tcgetattr(STDIN_FILENO,&found)!=0)code=errno==ENOTTY?BLORP_TERMINAL_INPUT_NOT_A_TERMINAL:-(int64_t)errno;
+        |else if(screen&&!isatty(STDOUT_FILENO))code=BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL;
         |else if(!blorp_terminal_foreground()&&!blorp_terminal_disposition_is(SIGTTOU,SIG_IGN))wait_for=blorp_terminal_wait_for_foreground;
         |else{
         |blorp_terminal_arm();
@@ -365,6 +400,7 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |blorp_terminal.raw.c_iflag&=~(tcflag_t)(IXON|ICRNL);
         |blorp_terminal.raw.c_cc[VMIN]=0;
         |blorp_terminal.raw.c_cc[VTIME]=0;
+        |blorp_terminal.screen=screen;
         |const int number=blorp_terminal_take();
         |if(number!=0)code=-(int64_t)number;
         |}
@@ -378,6 +414,19 @@ TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
         |*error=code;
         |return BLORP_FS_FAILED;
         |}
+        |
+
+
+-- Each scope's own label, so that a native takes no Bool.
+TERMINAL_ENTER_RAW_MODE_RUNTIME: String =
+    raw
+        |uint8_t blorp_terminal_enter_raw_mode(int64_t *error){return blorp_terminal_enter(0,error);}
+        |
+
+
+TERMINAL_ENTER_ALTERNATE_SCREEN_RUNTIME: String =
+    raw
+        |uint8_t blorp_terminal_enter_alternate_screen(int64_t *error){return blorp_terminal_enter(1,error);}
         |
 
 

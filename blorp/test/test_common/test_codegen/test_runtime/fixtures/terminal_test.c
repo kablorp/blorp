@@ -1,7 +1,8 @@
-/* Native probe of the terminal natives: raw mode's entry and leave, read_input, the size, and every restore of
- * the terminal, Ctrl-Z, fg and bg included (TERMINAL_INPUT_PLAN.md, "Tests"). It is built with the unmodified
- * production fragments and the List layouts a program that uses them emits. Each case is one argument, after which
- * comes a directory the case may use; a case that passes returns 0 and prints nothing on standard output.
+/* Native probe of the terminal natives: raw mode's and the alternate screen's entry, the leave, read_input, the
+ * size, and every restore of the terminal, Ctrl-Z, fg and bg included (TERMINAL_INPUT_PLAN.md, "Tests"). It is
+ * built with the unmodified production fragments and the List layouts a program that uses them emits. Each case is
+ * one argument, after which comes a directory the case may use; a case that passes returns 0 and prints nothing on
+ * standard output.
  *
  * A terminal is a pseudo-terminal from posix_openpt: the case keeps the controller, the side a terminal window
  * holds, and puts the terminal on descriptor 0, and on 1 where the case needs it. Opened with O_NOCTTY it is not
@@ -264,13 +265,20 @@ typedef struct blorp_l_0_s *strings_list;
 
 /* The codes the library decodes, as literals, independently of the runtime's enums: an entry's error tags, the
  * reply's tag byte, and run's TerminalHeld, tag 8 with detail 0. */
-enum { INPUT_NOT_A_TERMINAL_CODE = 1, IN_USE_CODE = 2 };
+enum { INPUT_NOT_A_TERMINAL_CODE = 1, IN_USE_CODE = 2, OUTPUT_NOT_A_TERMINAL_CODE = 3 };
 enum { TYPED = 0, NOTHING_YET = 1, RESUMED = 2, END_OF_INPUT = 3 };
 enum { TERMINAL_HELD_CODE = 8 };
 enum { NANOSECONDS_PER_MILLISECOND = 1000000, A_DAY_IN_MILLISECONDS = 86400000 };
 /* Every process a case starts ends within these, so a missing restore or wake fails the case instead of hanging
  * it. A session's waits for an event are shorter, so its shell reports first. */
 enum { CASE_ALARM_SECONDS = 40, CHILD_ALARM_SECONDS = 20, EVENT_MILLISECONDS = 5000 };
+/* xterm's alternate screen and cursor, as literals, independently of the runtime's escapes. */
+#define ENTER_SCREEN "\x1b[?1049h\x1b[?25l"
+#define LEAVE_SCREEN "\x1b[?1049l\x1b[?25h"
+/* A marker a case or its shell writes to the terminal: once the controller has given it back, it has given back
+ * everything before it. A key that signals discards output the controller has not read, and so does a session's end
+ * on Linux, so a session marks before each and checks what its terminal showed up to the last mark. */
+#define MARK "|"
 
 /* ---- failing, and tearing down what a case started ---- */
 
@@ -407,9 +415,19 @@ static int is_as(int descriptor, const struct termios *expected) {
 
 /* ---- the natives ---- */
 
-static int64_t enter_code(void) {
+/* Raw mode's entry, or the alternate screen's when `screen`. */
+static int64_t entry_code(int screen) {
     int64_t error = 0;
-    return blorp_terminal_enter_raw_mode(&error) == BLORP_FS_SUCCEEDED ? 0 : error;
+    const uint8_t entered =
+        screen ? blorp_terminal_enter_alternate_screen(&error) : blorp_terminal_enter_raw_mode(&error);
+    return entered == BLORP_FS_SUCCEEDED ? 0 : error;
+}
+
+/* The entry of every process a case starts from here on: a case that sets it does so before it starts any. */
+static int entering_the_screen = 0;
+
+static int64_t enter_code(void) {
+    return entry_code(entering_the_screen);
 }
 
 static void enter(void) {
@@ -471,6 +489,38 @@ static void write_all(int descriptor, const void *bytes, size_t length) {
 
 static void say(int descriptor, char byte) {
     write_all(descriptor, &byte, 1);
+}
+
+/* What a terminal showed before its last mark is exactly `expected`; a mismatch prints it, with ESC as ^[. */
+static void expect_showed(const char *shown, size_t length, const char *expected, const char *what) {
+    const size_t wanted = strlen(expected);
+    if (length != wanted + 1 || shown[wanted] != MARK[0] || memcmp(shown, expected, wanted) != 0) {
+        say_error("terminal_test: the terminal showed: ");
+        for (size_t index = 0; index < length; index++) {
+            char text[3] = {shown[index], 0, 0};
+            if (shown[index] == '\x1b') {
+                memcpy(text, "^[", 2);
+            }
+            say_error(text);
+        }
+        say_error("\n");
+        fail(what);
+    }
+}
+
+/* Marks `device` and reads the controller up to the mark: Linux passes a pty's output to the controller later, so
+ * the read waits for it. */
+static void expect_shown(int controller, int device, const char *expected, const char *what) {
+    write_all(device, MARK, 1);
+    char shown[256];
+    size_t length = 0;
+    while (length == 0 || shown[length - 1] != MARK[0]) {
+        struct pollfd wait = {controller, POLLIN, 0};
+        REQUIRE(length < sizeof shown && poll(&wait, 1, EVENT_MILLISECONDS) == 1, what);
+        REQUIRE(read(controller, shown + length, 1) == 1, "reading the controller");
+        length++;
+    }
+    expect_showed(shown, length, expected, what);
 }
 
 /* The next byte within `milliseconds`, or 0 at a timeout or the end. */
@@ -810,20 +860,33 @@ static struct termios ending_original;
 static void (*ending)(void) = NULL;
 static int ending_signal = 0;
 
+/* On the alternate screen, standard output is the terminal too, and a frame waits in stdio's buffer as the child
+ * ends. */
 static void enter_then_end(void) {
     put_on(ending_terminal.device, STDIN_FILENO);
+    if (entering_the_screen) {
+        put_on(ending_terminal.device, STDOUT_FILENO);
+    }
     enter();
+    if (entering_the_screen) {
+        REQUIRE(fputs("frame", stdout) >= 0, "fputs");
+    }
     ending();
 }
 
-/* A child on a fresh terminal enters raw mode, then ends by `end`; returns its wait status, after checking that
- * the terminal has its settings back. */
-static int status_after_ending(void (*end)(void), const char *what) {
+/* A child on a fresh terminal enters raw mode, or the alternate screen when the terminal must show `shown`, then
+ * ends by `end`; returns its wait status, after checking that the terminal has its settings back, and showed
+ * exactly `shown`. */
+static int status_after_ending(void (*end)(void), const char *shown, const char *what) {
     ending_terminal = open_terminal();
     ending_original = settings_of(ending_terminal.device);
     ending = end;
+    entering_the_screen = shown != NULL;
     const int status = status_of_child(enter_then_end);
     REQUIRE(is_as(ending_terminal.device, &ending_original), what);
+    if (shown != NULL) {
+        expect_shown(ending_terminal.controller, ending_terminal.device, shown, what);
+    }
     REQUIRE(close(ending_terminal.device) == 0 && close(ending_terminal.controller) == 0, "close");
     return status;
 }
@@ -833,7 +896,7 @@ static void exit_one(void) {
 }
 
 static void exit_in_a_scope(void) {
-    const int status = status_after_ending(exit_one, "exit(1) in a scope left the terminal raw");
+    const int status = status_after_ending(exit_one, NULL, "exit(1) in a scope left the terminal raw");
     REQUIRE(exited_with(status, 1), "exit(1) in a scope did not exit 1");
 }
 
@@ -851,10 +914,10 @@ static void each_fatal_signal(void) {
     const int endings[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGABRT};
     for (size_t index = 0; index < sizeof endings / sizeof endings[0]; index++) {
         ending_signal = endings[index];
-        const int status = status_after_ending(raise_the_signal, "a fatal signal left the terminal raw");
+        const int status = status_after_ending(raise_the_signal, NULL, "a fatal signal left the terminal raw");
         REQUIRE(ended_by(status, endings[index]), "a fatal signal did not end the program by itself");
     }
-    const int status = status_after_ending(abort_the_program, "abort() left the terminal raw");
+    const int status = status_after_ending(abort_the_program, NULL, "abort() left the terminal raw");
     REQUIRE(ended_by(status, SIGABRT), "abort() did not end the program by SIGABRT");
 }
 
@@ -895,7 +958,8 @@ static void call_exit_interrupted(void) {
 }
 
 static void exit_interrupted_in_a_scope(void) {
-    const int status = status_after_ending(call_exit_interrupted, "exit_interrupted in a scope left the terminal raw");
+    const int status =
+        status_after_ending(call_exit_interrupted, NULL, "exit_interrupted in a scope left the terminal raw");
     REQUIRE(ended_by(status, SIGINT), "exit_interrupted did not end the program by SIGINT");
 }
 
@@ -932,7 +996,7 @@ static void two_fatal_signals(void) {
 
 static void two_fatal_signals_on_two_threads(void) {
     REQUIRE(pipe(race_notice) == 0, "pipe");
-    const int status = status_after_ending(two_fatal_signals, "two fatal signals left the terminal raw");
+    const int status = status_after_ending(two_fatal_signals, NULL, "two fatal signals left the terminal raw");
     REQUIRE(ended_by(status, SIGINT), "the second signal ended the program before the first's restore");
 }
 
@@ -1011,8 +1075,106 @@ static void reset_between_scopes(void) {
 }
 
 static void rearmed_after_a_reset(void) {
-    const int status = status_after_ending(reset_between_scopes, "a SIGINT reset between scopes left the terminal raw");
+    const int status =
+        status_after_ending(reset_between_scopes, NULL, "a SIGINT reset between scopes left the terminal raw");
     REQUIRE(ended_by(status, SIGINT), "the second scope's SIGINT did not end the program");
+}
+
+/* ---- the alternate screen ---- */
+
+/* Output printed before the scope stays on the main screen, and a frame printed in it is out before the main screen
+ * and the cursor come back: entry and leaving flush first. Leaving restores the settings exactly. */
+static void the_screen_around_a_frame(void) {
+    const struct terminal terminal = terminal_on_input(1);
+    const struct termios original = settings_of(STDIN_FILENO);
+    REQUIRE(fputs("before", stdout) >= 0, "fputs");
+    REQUIRE(entry_code(1) == 0, "the alternate screen's entry failed");
+    REQUIRE(is_raw_from(STDIN_FILENO, &original), "the alternate screen's settings are not raw mode's");
+    REQUIRE(fputs("frame", stdout) >= 0, "fputs");
+    leave();
+    REQUIRE(is_as(STDIN_FILENO, &original), "leaving the alternate screen did not restore the settings exactly");
+    expect_shown(terminal.controller, terminal.device, "before" ENTER_SCREEN "frame" LEAVE_SCREEN,
+                 "the escapes are not around the frame");
+}
+
+/* The escapes follow the raw settings and the restart of output, so an earlier Ctrl-S cannot hold them. */
+static void ctrl_s_before_the_screen(void) {
+    entering_the_screen = 1;
+    ctrl_s_before_entry_output_flows();
+}
+
+/* A fault's message goes to standard error, here away from the terminal, before its abort(). macOS's abort() flushes
+ * stdio first, and glibc's does not, so the frame is out before the fault. */
+static void fault_the_program(void) {
+    const int quiet = open("/dev/null", O_WRONLY);
+    REQUIRE(quiet >= 0 && fflush(stdout) == 0, "open /dev/null");
+    put_on(quiet, STDERR_FILENO);
+    int64_t error = 0;
+    (void)blorp_process_fault(blorp_string_from_bytes("a fault", 7), &error);
+}
+
+/* Every ending the runtime controls leaves the screen and shows the cursor, after the frame when the ending flushes
+ * stdio, as exit and exit_interrupted do, and with it dropped when a signal's default action ends the program. */
+static void each_ending_on_the_screen(void) {
+    const char *const dropped = ENTER_SCREEN LEAVE_SCREEN;
+    const char *const flushed = ENTER_SCREEN "frame" LEAVE_SCREEN;
+    REQUIRE(exited_with(status_after_ending(exit_one, flushed, "exit(1) on the alternate screen"), 1),
+            "exit(1) on the alternate screen did not exit 1");
+    const struct {
+        int number;
+        const char *what;
+    } endings[] = {{SIGINT, "SIGINT on the alternate screen"},
+                   {SIGQUIT, "SIGQUIT on the alternate screen"},
+                   {SIGTERM, "SIGTERM on the alternate screen"},
+                   {SIGHUP, "SIGHUP on the alternate screen"},
+                   {SIGABRT, "SIGABRT on the alternate screen"}};
+    for (size_t index = 0; index < sizeof endings / sizeof endings[0]; index++) {
+        ending_signal = endings[index].number;
+        const int status = status_after_ending(raise_the_signal, dropped, endings[index].what);
+        REQUIRE(ended_by(status, endings[index].number), endings[index].what);
+    }
+    const int faulted = status_after_ending(fault_the_program, flushed, "a fault on the alternate screen");
+    REQUIRE(ended_by(faulted, SIGABRT), "a fault on the alternate screen did not end by SIGABRT");
+    const int interrupted = status_after_ending(call_exit_interrupted, flushed, "exit_interrupted on the screen");
+    REQUIRE(ended_by(interrupted, SIGINT), "exit_interrupted on the alternate screen did not end by SIGINT");
+}
+
+/* Neither scope starts inside the other, or inside itself: InUse, with nothing written and nothing changed. */
+static void the_screen_in_use_for_each_nesting(void) {
+    const struct terminal terminal = terminal_on_input(1);
+    const struct termios original = settings_of(STDIN_FILENO);
+    REQUIRE(entry_code(0) == 0, "raw mode's entry failed");
+    REQUIRE(entry_code(1) == IN_USE_CODE, "the alternate screen inside raw mode is not InUse");
+    leave();
+    REQUIRE(entry_code(1) == 0, "the alternate screen's entry failed");
+    REQUIRE(entry_code(0) == IN_USE_CODE, "raw mode inside the alternate screen is not InUse");
+    REQUIRE(entry_code(1) == IN_USE_CODE, "the alternate screen inside itself is not InUse");
+    REQUIRE(is_raw_from(STDIN_FILENO, &original), "a refused entry changed the terminal");
+    leave();
+    REQUIRE(is_as(STDIN_FILENO, &original), "leaving did not restore the settings exactly");
+    expect_shown(terminal.controller, terminal.device, ENTER_SCREEN LEAVE_SCREEN,
+                 "a refused entry wrote, or a leave did not");
+}
+
+/* The alternate screen needs a terminal on standard output too, and raw mode does not. A refusal changes and writes
+ * nothing, and a pipe on standard input is InputNotATerminal first. */
+static void output_not_a_terminal(void) {
+    const struct terminal terminal = terminal_on_input(0);
+    const struct termios original = settings_of(STDIN_FILENO);
+    int output[2];
+    REQUIRE(pipe(output) == 0 && fcntl(output[0], F_SETFL, O_NONBLOCK) == 0, "pipe");
+    put_on(output[1], STDOUT_FILENO);
+    REQUIRE(entry_code(1) == OUTPUT_NOT_A_TERMINAL_CODE, "a pipe on standard output is not OutputNotATerminal");
+    REQUIRE(is_as(STDIN_FILENO, &original), "the refused entry changed the terminal");
+    REQUIRE(entry_code(0) == 0, "raw mode refused a pipe on standard output");
+    leave();
+    char byte;
+    REQUIRE(read(output[0], &byte, 1) < 0 && errno == EAGAIN, "the refused entry wrote to standard output");
+    expect_shown(terminal.controller, terminal.device, "", "the refused entry wrote to the terminal");
+    int input[2];
+    REQUIRE(pipe(input) == 0, "pipe");
+    put_on(input[0], STDIN_FILENO);
+    REQUIRE(entry_code(1) == INPUT_NOT_A_TERMINAL_CODE, "with neither a terminal, entry is not InputNotATerminal");
 }
 
 /* ---- the wake pipe ---- */
@@ -1088,8 +1250,11 @@ static void the_size_off_a_terminal(void) {
 /* ---- sessions: a shell, the program in its own group, and the controller ---- */
 
 /* The shell's state: the controller it types at, the settings the session started with, the pipe of group ids
- * it reports to the case for tear-down, and the program and its pipes. */
+ * it reports to the case for tear-down, the pipe on which the case acknowledges each mark, and the program and its
+ * pipes. A session on the alternate screen checks what its terminal showed against `session_shows`. */
 static int session_controller = -1;
+static int session_marks_read = -1;
+static const char *session_shows = NULL;
 static struct termios session_original;
 static int session_groups = -1;
 static pid_t program = 0;
@@ -1097,6 +1262,11 @@ static int program_reports = -1;
 
 static void type_key(char key) {
     write_all(session_controller, &key, 1);
+}
+
+static void mark(void) {
+    write_all(STDOUT_FILENO, MARK, 1);
+    REQUIRE(hear_within(session_marks_read, EVENT_MILLISECONDS) == 'm', "the case did not read the mark");
 }
 
 static void report_group(pid_t group) {
@@ -1223,11 +1393,13 @@ static void end_the_program(void) {
     REQUIRE(is_as(STDIN_FILENO, &session_original), "the program's end left the terminal changed");
 }
 
-/* The program most sessions run: it enters, says 'e', then reads, and says 'r' at each Resumed. */
+/* The program most sessions run: it enters, draws F, says 'e', then reads, and at each Resumed redraws R and says 'r'.
+ * Each frame is out before its report. */
 static void read_and_report(int report) {
     for (;;) {
         const struct input input = read_within(10000);
         if (input.tag == RESUMED) {
+            write_all(STDOUT_FILENO, "R", 1);
             say(report, 'r');
         }
     }
@@ -1235,6 +1407,7 @@ static void read_and_report(int report) {
 
 static void reading_program(int report) {
     enter();
+    write_all(STDOUT_FILENO, "F", 1);
     say(report, 'e');
     read_and_report(report);
 }
@@ -1243,6 +1416,7 @@ static void enter_in_the_foreground(void) {
     start_program(reading_program, 1);
     expect_report('e', "the program did not enter");
     REQUIRE(is_raw_from(STDIN_FILENO, &session_original), "the program's entry did not make the terminal raw");
+    mark();
 }
 
 static void ctrl_z(void) {
@@ -1774,6 +1948,15 @@ static void leave_and_enter_during_a_stop(void) {
     end_the_program();
 }
 
+/* Ctrl-C ends the program by SIGINT, cooked. */
+static void ctrl_c(void) {
+    enter_in_the_foreground();
+    type_key((char)session_original.c_cc[VINTR]);
+    const struct event event = next_change();
+    REQUIRE(event.report == 0 && ended_by(event.status, SIGINT), "Ctrl-C did not end the program by SIGINT");
+    REQUIRE(is_as(STDIN_FILENO, &session_original), "Ctrl-C left the terminal changed");
+}
+
 /* As `exec ./game`: the session leader is the program, and its stop is discarded, so the post-stop check takes
  * the terminal back and reports Resumed. */
 static void as_the_session_leader(void) {
@@ -1829,12 +2012,13 @@ static void session_leader_second_ctrl_z(void) {
 }
 
 /* The shell: it leads a new session on the terminal, as a login shell does, and ignores the job-control signals,
- * as shells do. */
+ * as shells do. The case drains the controller, keeps what it showed, and acknowledges each mark; the shell marks
+ * last, before its end hangs the terminal up. */
 static void lead_the_terminal_session(void (*scenario)(void)) {
     const struct terminal terminal = open_terminal();
     session_original = settings_of(terminal.device);
-    int reported[2];
-    REQUIRE(pipe(reported) == 0, "pipe");
+    int reported[2], marked[2];
+    REQUIRE(pipe(reported) == 0 && pipe(marked) == 0, "pipe");
     REQUIRE(fflush(NULL) == 0, "fflush");
     const pid_t shell = fork();
     REQUIRE(shell >= 0, "fork");
@@ -1842,8 +2026,10 @@ static void lead_the_terminal_session(void (*scenario)(void)) {
         alarm(CHILD_ALARM_SECONDS);
         no_core_dumps();
         close(reported[0]);
+        close(marked[1]);
         session_groups = reported[1];
         session_controller = terminal.controller;
+        session_marks_read = marked[0];
         REQUIRE(setsid() >= 0 && ioctl(terminal.device, TIOCSCTTY, 0) == 0, "the session's controlling terminal");
         put_on(terminal.device, STDIN_FILENO);
         put_on(terminal.device, STDOUT_FILENO);
@@ -1852,12 +2038,16 @@ static void lead_the_terminal_session(void (*scenario)(void)) {
         as_ignored(SIGTTIN);
         as_ignored(SIGTSTP);
         scenario();
+        mark();
         _exit(0);
     }
     close(reported[1]);
+    close(marked[0]);
     close(terminal.device);
     started_group(shell);
     REQUIRE(fcntl(reported[0], F_SETFL, O_NONBLOCK) == 0, "fcntl");
+    char shown[1024];
+    size_t length = 0;
     int status = 0;
     pid_t ended = 0;
     while (ended == 0) {
@@ -1865,8 +2055,15 @@ static void lead_the_terminal_session(void (*scenario)(void)) {
         (void)poll(waits, 2, 10);
         char drained[256];
         if ((waits[0].revents & POLLIN) != 0) {
-            const ssize_t shown = read(terminal.controller, drained, sizeof drained);
-            (void)shown;
+            const ssize_t received = read(terminal.controller, drained, sizeof drained);
+            for (ssize_t index = 0; index < received; index++) {
+                if (length < sizeof shown) {
+                    shown[length++] = drained[index];
+                }
+                if (drained[index] == MARK[0]) {
+                    say(marked[1], 'm');
+                }
+            }
         }
         pid_t group;
         while (read(reported[0], &group, sizeof group) == (ssize_t)sizeof group) {
@@ -1877,6 +2074,9 @@ static void lead_the_terminal_session(void (*scenario)(void)) {
     }
     tear_down();
     REQUIRE(exited_with(status, 0), "the session failed");
+    if (session_shows != NULL) {
+        expect_showed(shown, length, session_shows, "the alternate screen's escapes are not around each frame");
+    }
 }
 
 static void session_ctrl_z_then_fg(void) { lead_the_terminal_session(ctrl_z_then_fg); }
@@ -1900,6 +2100,21 @@ static void session_continue_before_the_raise(void) { lead_the_terminal_session(
 static void session_two_stops_in_flight(void) { lead_the_terminal_session(two_stops_in_flight); }
 static void session_leave_and_enter_during_a_stop(void) { lead_the_terminal_session(leave_and_enter_during_a_stop); }
 
+/* The same sessions on the alternate screen, with what the terminal must show: every give-back leaves the screen and
+ * every take enters it, but for fg's continue after SIGSTOP, which finds the screen never left. */
+static void on_the_screen(void (*scenario)(void), const char *shows) {
+    entering_the_screen = 1;
+    session_shows = shows;
+    lead_the_terminal_session(scenario);
+}
+
+static const char STOPPED_AND_CONTINUED[] = ENTER_SCREEN "F" MARK LEAVE_SCREEN ENTER_SCREEN "R" LEAVE_SCREEN;
+static void screen_ctrl_z_then_fg(void) { on_the_screen(ctrl_z_then_fg, STOPPED_AND_CONTINUED); }
+static void screen_bg(void) { on_the_screen(ctrl_z_bg_then_fg, STOPPED_AND_CONTINUED); }
+static void screen_sigstop(void) { on_the_screen(sigstop_then_fg, ENTER_SCREEN "F" MARK "R" LEAVE_SCREEN); }
+static void screen_ctrl_c(void) { on_the_screen(ctrl_c, ENTER_SCREEN "F" MARK LEAVE_SCREEN); }
+static void screen_background_entry(void) { on_the_screen(background_entry_then_fg, ENTER_SCREEN "F" LEAVE_SCREEN); }
+
 /* ---- the cases ---- */
 
 struct terminal_case {
@@ -1914,8 +2129,11 @@ static const struct terminal_case CASES[] = {
     {"raw_flags_and_exact_restore", raw_flags_and_exact_restore},
     {"control_keys_arrive_as_bytes", control_keys_arrive_as_bytes},
     {"ctrl_s_before_entry_output_flows", ctrl_s_before_entry_output_flows},
+    {"ctrl_s_before_the_screen", ctrl_s_before_the_screen},
     {"in_use_from_the_claimed_phase", in_use_from_the_claimed_phase},
+    {"the_screen_in_use_for_each_nesting", the_screen_in_use_for_each_nesting},
     {"input_not_a_terminal", input_not_a_terminal},
+    {"output_not_a_terminal", output_not_a_terminal},
     {"not_the_controlling_terminal", not_the_controlling_terminal},
     {"read_exact_then_read_input", read_exact_then_read_input},
     {"nothing_yet_no_sooner_than_the_timeout", nothing_yet_no_sooner_than_the_timeout},
@@ -1934,6 +2152,8 @@ static const struct terminal_case CASES[] = {
     {"a_forked_childs_sigterm", a_forked_childs_sigterm},
     {"run_in_a_scope", run_in_a_scope_here},
     {"rearmed_after_a_reset", rearmed_after_a_reset},
+    {"the_screen_around_a_frame", the_screen_around_a_frame},
+    {"each_ending_on_the_screen", each_ending_on_the_screen},
     {"session_ctrl_z_then_fg", session_ctrl_z_then_fg},
     {"session_bg", session_bg},
     {"session_bg_with_a_second_member", session_bg_with_a_second_member},
@@ -1952,6 +2172,11 @@ static const struct terminal_case CASES[] = {
     {"session_continue_before_the_raise", session_continue_before_the_raise},
     {"session_two_stops_in_flight", session_two_stops_in_flight},
     {"session_leave_and_enter_during_a_stop", session_leave_and_enter_during_a_stop},
+    {"screen_ctrl_z_then_fg", screen_ctrl_z_then_fg},
+    {"screen_bg", screen_bg},
+    {"screen_sigstop", screen_sigstop},
+    {"screen_ctrl_c", screen_ctrl_c},
+    {"screen_background_entry", screen_background_entry},
     {"resumed_ends_another_threads_wait", resumed_ends_another_threads_wait},
     {"a_stale_wake_reports_nothing", a_stale_wake_reports_nothing},
     {"the_size_is_the_windows", the_size_is_the_windows},

@@ -3,7 +3,13 @@
 Status: approved, 2026-11-28. Keith accepted every recommendation, G25 to
 G33. Landing A landed as `468cff47d` on 2026-11-29, after five soundness
 review rounds that produced §6's stop-path invariant; its results are in
-`GAMES_PLAN.md`'s W0 "Landed". Landing B waits for Keith's go.
+`GAMES_PLAN.md`'s W0 "Landed". Keith gave landing B its go on 2026-12-02.
+Since `blorp run` (`67dd91df9`) made the compiler import `terminal`, the
+pinned seed compiles the library's terminal module and must host landing B's
+new `terminal.enter_alternate_screen` label, so B lands in two parts around a
+seed rotation: B0, the compiler and runtime (the label, the screen state and
+escapes, the shared entry, and the pty suite), then, after the seed is
+pinned, B1, the library's `with_alternate_screen` and its docs.
 - **What it is:** the design for `GAMES_PLAN.md` W0, "Terminal input". It
   settles the nine questions of its brief,
   `build/games/w0-terminal/DESIGN_BRIEF.md` in the main checkout.
