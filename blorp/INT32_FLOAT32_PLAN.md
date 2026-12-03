@@ -10,7 +10,8 @@ should-fixes and nits, all folded in.
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
 blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
 on 2026-11-30, L1a as `3d2fb0d41` on 2026-12-01, and L1b on 2026-12-02
-(results below); L1c is next. On 2026-12-01 Keith settled
+(results below); L1c, the float-bit labels, landed on 2026-12-02, and L2
+is next. On 2026-12-01 Keith settled
 the open conversion question: Float to Int32 or UInt8 composes a named
 rounding with Int's `clamped_to_int32` or `clamped_to_uint8`, so L1a has no
 Float primitives ("Conversions"). He also folded UInt8's native bit
@@ -97,6 +98,19 @@ Settled; not reopened here.
   `NEXT.md`'s games entry say otherwise and are stale.
 - **Principles:** no runtime panics, so Int32 division by zero gives 0,
   overflow wraps and `INT32_MIN / -1` wraps; no type erasure.
+- **Float bits** (`BYTES_PLAN.md`'s B6; Keith, 2026-12-02: "Accept all
+  six"). W6's `to_bits(Float) -> Int` and `float_from_bits(Int) -> Float`,
+  and Float32's `to_bits(Float32) -> Int` and `float32_from_bits(Int) ->
+  Float32`, are natives. Their labels reach the compiler in L1c, before
+  L2's rotation, so the seed hosts them when L3's library uses them. Each
+  is exact both ways, a NaN's sign and payload included, quiet or
+  signalling on the supported targets, x86-64 and arm64, which return a
+  float in a vector register (32-bit x86's x87 return would quiet one).
+- **The bits' sign** (coordinator, 2026-12-02). `to_bits` reads a value's
+  bits as a signed integer of its width, so a negative Float32 gives a
+  negative Int, as a negative Float does, like Java's `floatToRawIntBits`.
+  `float32_from_bits` takes an Int's low 32 bits, so it is total, and the
+  values of both `int32_le_at` and `uint32_le_at` round-trip.
 
 ### Questions
 
@@ -951,6 +965,44 @@ checkout's ignored `build/games/w5-l1b/`, and the landing's in its
   concurrency kernel; each replay was gated again, and only this record
   changed after the last gate.
 
+## L1c results
+
+L1c landed on 2026-12-02 as "Teach the compiler the float bit labels for the
+next seed", on L1b. Logs and samples are in the main checkout's ignored
+`build/games/w5-l1c/`.
+
+- **Cost,** `self-compile-cost <L1b> <L1c> --rounds 3`: fixed-input C
+  identical (`1e0b5869d45c7ac1`), allocations +0, instructions −0.097%
+  (noise); own source allocations +0.14%, instructions −0.005%.
+- **Hello world:** 41,921 allocations on both, with identical C.
+- **Lines:** production +92 net (+95 −3); tests +344 −11. No ceiling was
+  set before L1c; these are its measurements.
+- **Fixtures:** all 831 inputs identical against L1b's compiler, 696 of
+  them accepted.
+- **e2e:** `float32/bits` prints the bits of Floats and Float32s, quiet,
+  signalling and negative NaNs among them, and reads them back, matching
+  Python's `struct` packing. Its compile ceilings are its measured 14,968
+  allocations and 59.7M instructions plus 15%; it runs in 27 allocations.
+- **Mutations,** each failing only its own test, then restored:
+  - Float32's `to_bits` zero-extending (a `uint32_t` read): the C probe's
+    `float32_bits`;
+  - a value cast in place of `memcpy` in `blorp_float_from_bits` or
+    `blorp_float_to_bits`: the C probe's `float_bits`;
+  - Float32's `to_bits` emitted as Float's helper: "each bit operation
+    calls its helper";
+  - Float32's bit operations selecting Float's runtime: "a bit operation
+    selects only its format's runtime";
+  - the `to_bits` contract taking an Int: "a bit contract trades its
+    format's value for an Int".
+- **Review:** 0 blockers; one should-fix, fixed: the README's list of
+  labels the library does not declare yet gains the four. Three nits: the
+  signalling-NaN claim now names the targets it holds on, here and in the
+  runtime's comment; the commit message gained its body; marking
+  `GAMES_PLAN.md`'s W6 row waits for L3, which declares the functions.
+- **Gates:** `make -C blorp test INSTRUCTION_CHECK=on` exited 0 on the final
+  code (319 suites, 4,381 tests), and Seed CI run 47016860430 was green on
+  every job. Only this record changed after the gate.
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -1176,10 +1228,25 @@ test fails. Each landing rebases onto main and re-measures its costs there.
   changes no existing program); fixed-input C identical; within the L1b
   ceilings.
 
+### L1c, the float-bit labels
+
+- **Problem:** W6's float bits and B6's Float32 bits are natives in
+  `float.brp` and `float32.brp`, which the seed reads, so the seed must host
+  their labels before the library can declare them.
+- **Change:** `FloatToBitsBuiltin(FloatFormat)` and
+  `FloatFromBitsBuiltin(FloatFormat)`, with the labels `float.to_bits`,
+  `float.from_bits`, `float32.to_bits` and `float32.from_bits`; their
+  contracts and declaration helps; `evaluate`'s unhosted arms; and emit's
+  `FLOAT_BITS_RUNTIME` and `FLOAT32_BITS_RUNTIME`, each selected only by a
+  call of its format's operations, so no other program's C changes. The
+  library is unchanged until L3.
+
 ### L2, the seed rotation
 
-A plain rotation onto L1b (`scripts/README.md`, "Rotating the seed pin"),
-with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`.
+A plain rotation onto L1c (`scripts/README.md`, "Rotating the seed pin"),
+with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`. It waits
+for terminal landing B's B0, so that one seed hosts both lanes' labels
+(coordinator, 2026-12-02).
 
 ### L3, the library
 
@@ -1193,6 +1260,8 @@ with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`.
     `float32.brp`, each computing in Float and rounding once;
   - `uint8.brp`'s `wrapped_to_uint8`, `clamped_to_uint8`, and UInt8's Q5
     help;
+  - W6's `to_bits` and `float_from_bits` in `float.brp`, and Float32's
+    `to_bits` and `float32_from_bits` in `float32.brp`, on L1c's labels;
   - `uint8.brp`'s `implements Bitwise for UInt8` on the `uint8.bit_*`
     natives instead of a round trip through Int, with `bit_not` as `bit_xor`
     with 255 (Keith, 2026-12-01);
@@ -1255,6 +1324,7 @@ re-measured on main at landing time before it binds.
 | L0 | at most 450 gross, +100 net | C identical; allocations +0; instructions at most +0.1% | reported | +0 |
 | L1a | +263 net, landed (estimated +180, then +210; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
 | L1b | +847 net, landed (at most +840 until the correction in "L1b results") | C identical; allocations at most +100; instructions at most +0.18% (+0.15%, then +0.16%, until the corrections there) | reported | at most +15 |
+| L1c | +92 net, landed (no ceiling was set; measured) | C identical; allocations +0 | reported | +0 |
 | L2 | `bootstrap.env` only | — | — | — |
 | L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
 | L4 | estimated +120, a growth-audit trigger | allocations +0 | reported | +0 |
