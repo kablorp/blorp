@@ -1,0 +1,416 @@
+---
+Checking rules for debug.log, debug.to_string, unreserved `debug`, prelude
+module aliases, D1a statement positions, and pure-argument enforcement.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load: LibrarySource(LibraryDirectory), load_program
+    ../../../../src/common/syntax/source: module_source, root_module_id
+    ../../../../src/common/syntax/syntax: Diagnostics
+    ../../../support/debug_inputs:
+        checked_debug,
+        debug_module_id,
+        debug_program,
+        debug_program_importing_debug,
+        debug_program_importing_io,
+        diagnose_debug,
+        diagnose_debug_module,
+        plain_program
+    ../../../support/marked_rejection: rejects_marked, rejects_marked_in
+
+
+private pure func checks(source: String) -> Bool:
+    checked_debug(source).is_ok()
+
+
+-- Without `debug as debug` in the prelude, `debug` is an ordinary identifier.
+pure func test_debug_is_unreserved_when_not_in_prelude() -> Bool:
+    source: String =
+        |pure func debug(value: Int) -> Int:
+        |    value + 1
+        |func main() -> Int:
+        |    x = debug(41)
+        |    x
+        |
+
+    match plain_program(source):
+        Err(_): False
+        Ok(parsed): check(parsed).is_ok()
+
+
+-- A user module calls debug.log, debug.to_string, and passes debug.to_string as
+-- a first-class pure callable without importing debug.
+pure func test_prelude_debug_alias_works_without_import() -> Bool:
+    source: String =
+        |pure func render_with(f: pure (Int) -> String, x: Int) -> String:
+        |    f(x)
+        |func main() -> Int:
+        |    debug.log("started")
+        |    y = debug.log(42)
+        |    formatted = debug.to_string(y)
+        |    rendered = render_with(debug.to_string, y)
+        |    print(formatted + rendered)
+        |    0
+        |
+
+    checks(source)
+
+
+-- Explicitly importing `debug as debug` is idempotent with the prelude alias.
+pure func test_explicit_debug_alias_matches_prelude() -> Bool:
+    source: String =
+        |import:
+        |    debug as debug
+        |func main() -> Int:
+        |    debug.log(1)
+        |    0
+        |
+
+    match debug_program_importing_debug(source):
+        Err(_): False
+        Ok(parsed): check(parsed).is_ok()
+
+
+-- Declaring a function named `debug` conflicts with the prelude alias.
+func test_declaring_debug_conflicts_with_prelude_alias() -> Bool:
+    marked: String =
+        |func [[debug]]() -> Int:
+        |    0
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "debug is provided by the prelude",
+        "give this function another name; the prelude's module alias debug is always in scope",
+        diagnose_debug
+    )
+
+
+-- Builtin contract mismatches report the declaration help for debug.log and debug.to_string.
+func test_debug_log_builtin_contract_mismatch() -> Bool:
+    marked: String =
+        |import:
+        |    _base: Int, String
+        |pure func log(value: Int) -> Int:
+        |    builtin([["debug.log"]])
+        |pure func to_string[T](value: T) -> String:
+        |    builtin("debug.to_string")
+        |
+
+    rejects_marked_in(
+        marked,
+        debug_module_id(),
+        "builtin declaration does not match its runtime contract",
+        "declare log[T] as a pure function with one T parameter returning T",
+        diagnose_debug_module
+    )
+
+
+func test_debug_to_string_builtin_contract_mismatch() -> Bool:
+    marked: String =
+        |import:
+        |    _base: Int, String
+        |pure func log[T](value: T) -> T:
+        |    builtin("debug.log")
+        |pure func to_string[T](value: T) -> T:
+        |    builtin([["debug.to_string"]])
+        |
+
+    rejects_marked_in(
+        marked,
+        debug_module_id(),
+        "builtin declaration does not match its runtime contract",
+        "declare to_string[T] as a pure function with one T parameter returning String",
+        diagnose_debug_module
+    )
+
+
+-- D1a: direct debug.log(...) is accepted in statement positions even though it returns T.
+pure func test_debug_log_accepted_in_statement_positions() -> Bool:
+    source: String =
+        |pure func helper(flag: Bool, value: Option[Int]) -> Int:
+        |    debug.log("enter")
+        |    if flag:
+        |        debug.log(123)
+        |    match value:
+        |        Some(n):
+        |            debug.log(n)
+        |        None:
+        |            debug.log("none")
+        |    debug.log(debug.log(7))
+        |func main() -> Int:
+        |    debug.log("start")
+        |    concurrent:
+        |        debug.log("task-a")
+        |        debug.log("task-b")
+        |    helper(True, Some(5))
+        |
+
+    checks(source)
+
+
+-- Reading a local var inside debug.log is allowed, even in an impure caller.
+pure func test_debug_log_allows_local_var_read() -> Bool:
+    source: String = (
+        "func main() -> Int:\n"
+        + "    var count = 1\n"
+        + "    count = count + 1\n"
+        + "    debug.log(count)\n"
+        + "    debug.log(\"count=$\{count}\")\n"
+        + "    0\n"
+    )
+
+    checks(source)
+
+
+-- Non-debug.log non-Void expression statements remain rejected.
+func test_other_non_void_statement_still_rejected() -> Bool:
+    marked: String =
+        |pure func id[T](x: T) -> T:
+        |    x
+        |func main() -> Int:
+        |    [[id(1)]]
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "expression statement must return Void",
+        "bind this value with name = expression, or make it the final expression",
+        diagnose_debug
+    )
+
+
+-- Pure-argument enforcement: impure function call inside debug.log is rejected
+-- even when the caller is impure.
+func test_debug_log_rejects_impure_call_argument() -> Bool:
+    marked: String =
+        |func side_effect() -> Int:
+        |    print("boom")
+        |    1
+        |func main() -> Int:
+        |    debug.log([[side_effect]]())
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "`side_effect` is impure, and debug.log arguments must be pure",
+        "compute the value before calling debug.log",
+        diagnose_debug
+    )
+
+
+-- Pure-argument enforcement: impure call inside string interpolation.
+func test_debug_log_rejects_impure_call_in_interpolation() -> Bool:
+    marked: String = (
+        "func side_effect() -> Int:\n"
+        + "    print(\"boom\")\n"
+        + "    1\n"
+        + "func main() -> Int:\n"
+        + "    debug.log(\"v=$\{[[side_effect]]()}\")\n"
+        + "    0\n"
+    )
+
+    rejects_marked(
+        marked,
+        "`side_effect` is impure, and debug.log arguments must be pure",
+        "compute the value before calling debug.log",
+        diagnose_debug
+    )
+
+
+-- Pure-argument enforcement: impure trait method call inside debug.log.
+func test_debug_log_rejects_impure_trait_method() -> Bool:
+    marked: String =
+        |trait Noisy:
+        |    func shout(value: Self) -> Int
+        |implements Noisy for Int:
+        |    func shout(value: Self) -> Int:
+        |        print("hi")
+        |        value
+        |func run[T: Noisy](x: T) -> Int:
+        |    debug.log(x.[[shout]]())
+        |    0
+        |func main() -> Int:
+        |    run(1)
+        |
+
+    rejects_marked(
+        marked,
+        "`Noisy.shout` is impure, and debug.log arguments must be pure",
+        "compute the value before calling debug.log",
+        diagnose_debug
+    )
+
+
+-- Pure-argument enforcement: impure callable parameter inside debug.log.
+func test_debug_log_rejects_impure_callable_argument() -> Bool:
+    marked: String =
+        |func run(action: () -> Int) -> Int:
+        |    debug.log([[action]]())
+        |    0
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "debug.log cannot call an impure callable",
+        "compute the value before calling debug.log",
+        diagnose_debug
+    )
+
+
+-- Pure-argument enforcement: UFCS `impure().log()` where `log` is debug.log.
+func test_debug_log_rejects_impure_ufcs_receiver() -> Bool:
+    marked: String =
+        |import:
+        |    debug: log
+        |func side_effect() -> Int:
+        |    print("boom")
+        |    1
+        |func main() -> Int:
+        |    [[side_effect]]().log()
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "`side_effect` is impure, and debug.log arguments must be pure",
+        "compute the value before calling debug.log",
+        diagnose_debug_importing_debug
+    )
+
+
+private pure func diagnose_debug_importing_debug(source: String) -> Result[Void, Diagnostics]:
+    match debug_program_importing_debug(source):
+        Err(error):
+            Err({ first = error, remaining = [] })
+        Ok(parsed):
+            match check(parsed):
+                Ok(_): Ok(void)
+                Err(failure): Err(render_failure(failure))
+
+
+-- Importing a name `debug` from another module conflicts with the prelude alias.
+func test_importing_name_debug_conflicts_with_prelude_alias() -> Bool:
+    marked: String =
+        |import:
+        |    io: [[debug]]
+        |func main() -> Int:
+        |    0
+        |
+
+    rejects_marked(
+        marked,
+        "debug is provided by the prelude",
+        "omit debug from this selection, or reach it through a module alias",
+        diagnose_debug_importing_io
+    )
+
+
+private pure func diagnose_debug_importing_io(source: String) -> Result[Void, Diagnostics]:
+    match debug_program_importing_io(source):
+        Err(error):
+            Err({ first = error, remaining = [] })
+        Ok(parsed):
+            match check(parsed):
+                Ok(_): Ok(void)
+                Err(failure): Err(render_failure(failure))
+
+
+-- Void-returning inline lambda calling debug.log(impure()) must still be rejected
+-- even though Void normalization moves the body into statements.
+func test_debug_log_rejects_impure_call_in_void_inline_lambda() -> Bool:
+    marked: String =
+        |func impure_void() -> Void:
+        |    print("boom")
+        |func run(action: () -> Void) -> Int:
+        |    action()
+        |    0
+        |func main() -> Int:
+        |    run(func(): debug.log([[impure_void]]()))
+        |
+
+    rejects_marked(
+        marked,
+        "`impure_void` is impure, and debug.log arguments must be pure",
+        "compute the value before calling debug.log",
+        diagnose_debug
+    )
+
+
+-- Calling debug.log from a pure function works directly.
+pure func test_debug_log_works_inside_pure_function() -> Bool:
+    source: String =
+        |pure func compute(x: Int) -> Int:
+        |    debug.log(x)
+        |    y = debug.log(x + 1)
+        |    y
+        |func main() -> Int:
+        |    compute(4)
+        |
+
+    checks(source)
+
+
+-- Loading from the on-disk reduced library (debug_inputs/library) also wires
+-- prelude `debug as debug` cleanly.
+func test_on_disk_debug_library_loads_and_checks() -> Bool:
+    match load_program(
+        "blorp/test/test_compile/debug_inputs/values.brp",
+        LibraryDirectory("blorp/test/test_compile/debug_inputs/library")
+    ):
+        Err(_): False
+        Ok(loaded): check(loaded.program).is_ok()
+
+
+TESTS: TestSuite = {
+    description = "debug.log and debug.to_string checking",
+    tests = [
+        ("debug is unreserved when not in prelude", test_debug_is_unreserved_when_not_in_prelude),
+        ("prelude debug alias works without import", test_prelude_debug_alias_works_without_import),
+        ("explicit debug alias matches prelude", test_explicit_debug_alias_matches_prelude),
+        (
+            "declaring debug conflicts with prelude alias",
+            test_declaring_debug_conflicts_with_prelude_alias
+        ),
+        ("debug.log builtin contract mismatch", test_debug_log_builtin_contract_mismatch),
+        (
+            "debug.to_string builtin contract mismatch",
+            test_debug_to_string_builtin_contract_mismatch
+        ),
+        (
+            "debug.log accepted in statement positions",
+            test_debug_log_accepted_in_statement_positions
+        ),
+        ("debug.log allows local var read", test_debug_log_allows_local_var_read),
+        ("other non-Void statement still rejected", test_other_non_void_statement_still_rejected),
+        ("debug.log rejects impure call argument", test_debug_log_rejects_impure_call_argument),
+        (
+            "debug.log rejects impure call in interpolation",
+            test_debug_log_rejects_impure_call_in_interpolation
+        ),
+        ("debug.log rejects impure trait method", test_debug_log_rejects_impure_trait_method),
+        (
+            "debug.log rejects impure callable argument",
+            test_debug_log_rejects_impure_callable_argument
+        ),
+        ("debug.log rejects impure UFCS receiver", test_debug_log_rejects_impure_ufcs_receiver),
+        (
+            "importing name debug conflicts with prelude alias",
+            test_importing_name_debug_conflicts_with_prelude_alias
+        ),
+        (
+            "debug.log rejects impure call in Void inline lambda",
+            test_debug_log_rejects_impure_call_in_void_inline_lambda
+        ),
+        ("debug.log works inside pure function", test_debug_log_works_inside_pure_function),
+        ("on-disk debug library loads and checks", test_on_disk_debug_library_loads_and_checks)
+    ]
+}

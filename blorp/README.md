@@ -36,9 +36,11 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm
 ```
 
 Without `-o` the C goes to the input's name with `.c` in the current directory.
+Pass `--release` to elide `debug.log` calls.
 
-`blorp run [--cc PATH] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
-compiles the program, links it at `-O0` with `cc` (found on `PATH`, or `--cc`) in
+`blorp run [--cc PATH] [--release] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
+compiles the program, links it at `-O0` (or `-O2` with `--release`, which also
+elides `debug.log` calls) with `cc` (found on `PATH`, or `--cc`) in
 a temporary directory under `/tmp`, runs it on the terminal and removes the
 directory. Options come before the input; every word after it, `--help`
 included, goes to the program. The program's exit status is `blorp`'s; a

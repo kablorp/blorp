@@ -1,0 +1,245 @@
+---
+Reduced in-memory programs for debug.log and debug.to_string unit tests:
+module 0 is the root user module, 1 is the debug library module, 2 is io,
+3 is _base (with Int32 and Stringable/Addable), 4 is the prelude (importing
+`debug as debug` and `io: print`), and 5 is the empty methods module.
+---
+import:
+    ../../src/common/analysis/assemble:
+        ParsedAssembly,
+        ParsedProgram,
+        append_module,
+        assembly_names,
+        EMPTY_ASSEMBLY
+    ../../src/common/analysis/check/check: CheckedProgram, check
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/syntax/lex: lex
+    ../../src/common/syntax/parse: parse_module
+    ../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(
+            UserModule,
+            LibraryModule,
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule
+        ),
+        module_id,
+        module_source,
+        root_module_id
+    ../../src/common/syntax/syntax: Diagnostic, Diagnostics, diagnostic
+    ./input: setup_diagnostic
+    ./module_input: FOUNDATION_TYPES, sealed
+
+
+private DEBUG_POSITION: Int = 1
+private IO_POSITION: Int = 2
+private BASE_POSITION: Int = 3
+private PRELUDE_POSITION: Int = 4
+private METHODS_POSITION: Int = 5
+
+
+private DEBUG_BASE_EXTRA: String =
+    |type Int32 = builtin
+    |trait Stringable:
+    |    pure func to_string(value: Self) -> String
+    |trait Addable:
+    |    pure func add(left: Self, right: Self) -> Self
+    |
+
+
+private DEBUG_MODULE: String =
+    |import:
+    |    _base: String
+    |pure func log[T](value: T) -> T:
+    |    builtin("debug.log")
+    |pure func to_string[T](value: T) -> String:
+    |    builtin("debug.to_string")
+    |
+
+
+private IO_MODULE: String =
+    |import:
+    |    _base: Int, String, Void, Stringable, Addable
+    |func print(value: String) -> Void:
+    |    builtin("string.print")
+    |pure func debug() -> Int:
+    |    0
+    |implements Stringable for Int:
+    |    pure func to_string(value: Self) -> String:
+    |        builtin("int.to_string")
+    |implements Stringable for String:
+    |    pure func to_string(value: Self) -> String:
+    |        value
+    |implements Addable for Int:
+    |    pure func add(left: Self, right: Self) -> Self:
+    |        builtin("int.add")
+    |implements Addable for String:
+    |    pure func add(left: Self, right: Self) -> Self:
+    |        builtin("string.add")
+    |
+
+
+private DEBUG_PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err), Stringable, Addable
+    |    debug as debug
+    |    io: print
+    |
+
+
+private PLAIN_PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err), Stringable, Addable
+    |    io: print
+    |
+
+
+private pure func append_source(
+    assembly: ParsedAssembly,
+    position: Int,
+    source: String,
+    targets: List[ModuleId],
+    role: ModuleKind,
+    label: String
+) -> Result[ParsedAssembly, Diagnostic]:
+    invalid = diagnostic(
+        { source = module_source(root_module_id()), start = 0, end = 0 },
+        "invalid debug fixture module",
+        "use the six fixture module positions"
+    )
+
+    module ?= module_id(position).to_result(invalid)
+
+    tokens ?= lex(module_source(module), source, assembly_names(assembly)).map_err(
+        pure func(failure): failure.error
+    )
+
+    parsed ?= parse_module(tokens, module)
+    append_module(assembly, parsed, targets, role, label)
+
+
+private pure func assemble_debug(
+    root_source: String,
+    root_targets: List[Int],
+    debug_source: String,
+    prelude_source: String,
+    prelude_has_debug: Bool
+) -> Result[ParsedProgram, Diagnostic]:
+    invalid = diagnostic(
+        { source = module_source(root_module_id()), start = 0, end = 0 },
+        "invalid debug fixture module",
+        "use the six fixture module positions"
+    )
+
+    debug_id ?= module_id(DEBUG_POSITION).to_result(invalid)
+    io_id ?= module_id(IO_POSITION).to_result(invalid)
+    base_id ?= module_id(BASE_POSITION).to_result(invalid)
+
+    var resolved_root_targets: List[ModuleId] = []
+    var target_error: Option[Diagnostic] = None
+
+    for index in root_targets:
+        match module_id(index):
+            Some(target): resolved_root_targets = resolved_root_targets.append(target)
+            None: target_error = Some(invalid)
+
+    checked_targets: Result[Void, Diagnostic] = match target_error:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    _ ?= checked_targets
+
+    prelude_targets = if prelude_has_debug:
+        [base_id, debug_id, io_id]
+    else:
+        [base_id, io_id]
+
+    root ?= append_source(EMPTY_ASSEMBLY, 0, root_source, resolved_root_targets, UserModule, "root")
+
+    debug_mod ?= append_source(
+        root,
+        DEBUG_POSITION,
+        debug_source,
+        [base_id],
+        LibraryModule,
+        "debug"
+    )
+
+    io_mod ?= append_source(debug_mod, IO_POSITION, IO_MODULE, [base_id], LibraryModule, "io")
+
+    base ?= append_source(
+        io_mod,
+        BASE_POSITION,
+        FOUNDATION_TYPES + DEBUG_BASE_EXTRA,
+        [],
+        FoundationTypesModule,
+        "_base"
+    )
+
+    prelude ?= append_source(
+        base,
+        PRELUDE_POSITION,
+        prelude_source,
+        prelude_targets,
+        FoundationPreludeModule,
+        "prelude"
+    )
+
+    methods ?= append_source(prelude, METHODS_POSITION, "", [], FoundationMethodsModule, "_methods")
+    sealed(methods)
+
+
+-- Root module with `debug as debug` supplied by the prelude.
+pure func debug_program(source: String) -> Result[ParsedProgram, Diagnostic]:
+    assemble_debug(source, [], DEBUG_MODULE, DEBUG_PRELUDE, True)
+
+
+-- Root module that also imports `debug` explicitly (at target ordinal 1).
+pure func debug_program_importing_debug(source: String) -> Result[ParsedProgram, Diagnostic]:
+    assemble_debug(source, [DEBUG_POSITION], DEBUG_MODULE, DEBUG_PRELUDE, True)
+
+
+-- Root module that imports `io` (target ordinal 2), e.g. to test selection conflict with prelude alias.
+pure func debug_program_importing_io(source: String) -> Result[ParsedProgram, Diagnostic]:
+    assemble_debug(source, [IO_POSITION], DEBUG_MODULE, DEBUG_PRELUDE, True)
+
+
+-- Root module without `debug as debug` in the prelude (tests unreserved `debug`).
+pure func plain_program(source: String) -> Result[ParsedProgram, Diagnostic]:
+    assemble_debug(source, [], DEBUG_MODULE, PLAIN_PRELUDE, False)
+
+
+-- Program with a custom `debug` library module body (tests builtin contract checks).
+pure func custom_debug_module(debug_source: String) -> Result[ParsedProgram, Diagnostic]:
+    assemble_debug("func main() -> Int:\n    0\n", [], debug_source, DEBUG_PRELUDE, True)
+
+
+-- ModuleId of the debug library module in these assemblies.
+pure func debug_module_id() -> ModuleId:
+    module_id(DEBUG_POSITION).get_or(root_module_id())
+
+
+pure func checked_debug(source: String) -> Result[CheckedProgram, Diagnostic]:
+    parsed ?= debug_program(source)
+    check(parsed).map_err(setup_diagnostic)
+
+
+pure func diagnose_debug(source: String) -> Result[Void, Diagnostics]:
+    match debug_program(source):
+        Err(error):
+            Err({ first = error, remaining = [] })
+        Ok(parsed):
+            match check(parsed):
+                Ok(_): Ok(void)
+                Err(failure): Err(render_failure(failure))
+
+
+pure func diagnose_debug_module(debug_source: String) -> Result[Void, Diagnostics]:
+    match custom_debug_module(debug_source):
+        Err(error):
+            Err({ first = error, remaining = [] })
+        Ok(parsed):
+            match check(parsed):
+                Ok(_): Ok(void)
+                Err(failure): Err(render_failure(failure))

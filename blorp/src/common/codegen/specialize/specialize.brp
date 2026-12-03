@@ -90,7 +90,11 @@ import:
             FloatRemainder,
             FloatToString,
             ConcurrencyParallelMap,
-            ConcurrencyParallelFilter
+            ConcurrencyParallelFilter,
+            DebugLog,
+            DebugToString,
+            DebugLogLine,
+            DebugQuoteString
         ),
         MapTypes,
         RuntimeType(
@@ -121,6 +125,7 @@ import:
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
+    ./debug_format: debug_format_template, debug_log_template
 
 
 -- Instance identities are issued only by this compilation's specialization builder.
@@ -1303,6 +1308,7 @@ private pure func body_digest(body: model.BodyOwner) -> Int:
         model.DerivedEqualityBody(model.RecordAggregate(id)): id.record_number()
         model.DerivedEqualityBody(model.UnionAggregate(id)): id.union_number()
         model.DerivedTupleEquality(arity): arity
+        model.DebugFormatBody: 0
         model.InitializerBody(id): id.constant_number()
 
 
@@ -3540,10 +3546,48 @@ private record SelectedBody {
 }
 
 
+-- Whether `id` declares `builtin("debug.log")`.
+private pure func is_debug_log_declaration(
+    id: FunctionId,
+    functions: List[model.CheckedFunction]
+) -> Bool:
+    match functions.get(id.function_number()):
+        Some(function):
+            match function.elaboration:
+                model.ElaboratedBuiltin(builtins.DebugLog(_), _): True
+                _: False
+        None:
+            False
+
+
+-- The sole value operand of a direct `debug.log(arg)` call, or None.
+private pure func debug_log_operand(
+    value: model.CheckedExpr,
+    functions: List[model.CheckedFunction]
+) -> Option[model.CheckedExpr]:
+    match value.form:
+        model.InvokeFunction(call):
+            match call.target:
+                model.UserFunction(id, _):
+                    if id.is_debug_log_declaration(functions):
+                        match call.operands:
+                            [model.ValueOperand(operand)]: Some(operand)
+                            _: None
+                    else:
+                        None
+                _:
+                    None
+        _:
+            None
+
+
 private pure func selected_body(
     checked: model.CheckedFunctions,
     owner: model.BodyOwner,
-    source: RequestSource
+    arguments: List[model.TypeRef],
+    source: RequestSource,
+    names: CheckedNames,
+    release: Bool
 ) -> Result[SelectedBody, Diagnostic]:
     match owner:
         model.DeclaredBody(id):
@@ -3552,6 +3596,36 @@ private pure func selected_body(
                     Err(missing_body(source, "unknown function declaration"))
                 Some(function):
                     match function.elaboration:
+                        model.ElaboratedBuiltin(builtins.DebugLog(_), _):
+                            match arguments:
+                                [target]:
+                                    template = debug_log_template(
+                                        target,
+                                        release,
+                                        function.label,
+                                        model.FunctionDeclaration(function.id),
+                                        function.signature.return_type.span
+                                    )
+
+                                    Ok({
+                                        base_label = template.label,
+                                        captures = [],
+                                        parameter_owner = template.parameter_owner,
+                                        type_parameters = function.signature.type_parameters,
+                                        parameters = template.parameters,
+                                        return_type = template.return_type,
+                                        bindings = template.bindings,
+                                        statements = template.statements,
+                                        body = template.body,
+                                        execution = OrdinaryCalls
+                                    })
+                                _:
+                                    Err(
+                                        missing_body(
+                                            source,
+                                            "debug.log expects one concrete type argument"
+                                        )
+                                    )
                         model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
                             Ok({
                                 base_label = function.label,
@@ -3658,6 +3732,30 @@ private pure func selected_body(
                                 execution = OrdinaryCalls
                             })
 
+        model.DebugFormatBody:
+            match arguments:
+                [target]:
+                    debug_format_template(target, checked, names, compiler_span()).map(
+                        pure func(template) -> SelectedBody: {
+                            base_label = template.label,
+                            captures = [],
+                            parameter_owner = template.parameter_owner,
+                            -- Synthesized templates hold no ParameterType; TupleDeclaration(1)
+                            -- satisfies validate_type_parameters's single-slot arity check.
+                            type_parameters = [
+                                model.type_parameter_id(model.TupleDeclaration(1), 0)
+                            ],
+                            parameters = template.parameters,
+                            return_type = template.return_type,
+                            bindings = template.bindings,
+                            statements = template.statements,
+                            body = template.body,
+                            execution = OrdinaryCalls
+                        }
+                    )
+                _:
+                    Err(missing_body(source, "debug.to_string expects one concrete type argument"))
+
 
 private pure func place_types(place: model.CheckedPatternPlace, span: Span) -> List[model.TypeUse]:
     own: model.TypeUse = { value_type = place.value_type, span = span }
@@ -3724,17 +3822,58 @@ private pure func runtime_key(
     checked: model.CheckedFunctions,
     span: Span
 ) -> Result[InstanceKey, Diagnostic]:
-    function ?= checked.selected_body(body, ConcreteRequest(span))
+    match body:
+        model.DebugFormatBody:
+            Ok({ body = body, arguments = arguments, callables = [] })
+        _:
+            match checked.runtime_callable_modes(body, span):
+                Ok(modes): Ok({ body = body, arguments = arguments, callables = modes })
+                Err(error): Err(error)
+
+
+private pure func runtime_callable_modes(
+    checked: model.CheckedFunctions,
+    body: model.BodyOwner,
+    span: Span
+) -> Result[List[CallableMode], Diagnostic]:
+    bindings: Result[List[model.BindingDefinition], Diagnostic] = match body:
+        model.DeclaredBody(id):
+            match checked.functions.get(id.function_number()):
+                Some(function):
+                    match function.elaboration:
+                        model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
+                            Ok(elaborated.bindings)
+                        model.BodyNotReached:
+                            Err(
+                                internal_error(
+                                    span,
+                                    "library function body that checking did not reach"
+                                )
+                            )
+                None:
+                    Err(internal_error(span, "unknown function declaration"))
+        model.LambdaBody(id):
+            match checked.lambdas.get(id.lambda_number()):
+                Some(lambda): Ok(lambda.bindings)
+                None: Err(internal_error(span, "unknown lambda identity"))
+        model.InitializerBody(id):
+            match checked.constants.get(id.constant_number()):
+                Some(constant): Ok(constant.bindings)
+                None: Err(internal_error(span, "unknown constant initializer"))
+        model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody:
+            Ok([])
+
+    definitions ?= bindings
     var modes: List[CallableMode] = []
 
-    for binding in function.bindings:
+    for binding in definitions:
         match binding.origin:
             model.CallableParameterBinding(parameter):
                 modes = modes.append(RuntimeCallable(parameter))
             _:
                 void
 
-    Ok({ body = body, arguments = arguments, callables = modes })
+    Ok(modes)
 
 
 private pure func runtime_instance(
@@ -3871,7 +4010,7 @@ private pure func builtin_method(
                     .get(id.function_number())
                     .map(pure func(function): function.elaboration)
             ):
-                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)):
+                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(DebugLog(_), _)) | Some(model.ElaboratedBuiltin(DebugToString(_), _)):
                     None
                 Some(model.ElaboratedBuiltin(operation, _)):
                     Some({
@@ -3883,7 +4022,7 @@ private pure func builtin_method(
                     })
                 Some(model.ElaboratedBody(_)) | Some(model.BodyNotReached) | None:
                     None
-        model.LambdaBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+        model.LambdaBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
             None
 
 
@@ -4090,7 +4229,8 @@ private pure func prepare_function(
     function: SelectedBody,
     request: FunctionRequest,
     checked: model.CheckedFunctions,
-    initial: PreparedInstances
+    initial: PreparedInstances,
+    release: Bool
 ) -> Result[PreparedInstances, Diagnostic]:
     semantic ?= function.function_substitution(request.key.arguments, function.return_type.span)
 
@@ -4134,7 +4274,18 @@ private pure func prepare_function(
             Ok(_): void
             Err(_): break
 
-    for value in model.body_instance_requests(function.statements, function.body):
+    instance_requests = if release:
+        model.body_instance_requests_excluding(
+            function.statements,
+            function.body,
+            pure func(expr): expr
+                .debug_log_operand(checked.functions)
+                .is_some()
+        )
+    else:
+        model.body_instance_requests(function.statements, function.body)
+
+    for value in instance_requests:
         outcome = outcome.prepare_creation(value, request, semantic, storage_arguments, checked)
 
         match outcome:
@@ -4143,14 +4294,26 @@ private pure func prepare_function(
 
     outcome = outcome.converted_environments(function, request.key)
 
-    for call in model.body_calls(function.statements, function.body):
+    calls = if release:
+        model.body_calls_excluding(
+            function.statements,
+            function.body,
+            pure func(expr): expr
+                .debug_log_operand(checked.functions)
+                .is_some()
+        )
+    else:
+        model.body_calls(function.statements, function.body)
+
+    for call in calls:
         outcome = outcome.prepare_call(
             call,
             request,
             semantic,
             storage_arguments,
             has_type_parameters,
-            checked
+            checked,
+            release
         )
 
         match outcome:
@@ -4205,7 +4368,8 @@ private pure func prepare_call(
     semantic: declarations.Substitution,
     storage_arguments: List[TypeRef],
     has_type_parameters: Bool,
-    checked: model.CheckedFunctions
+    checked: model.CheckedFunctions,
+    release: Bool
 ) -> Result[PreparedInstances, Diagnostic]:
     prepared ?= outcome
 
@@ -4249,6 +4413,18 @@ private pure func prepare_call(
                             "a parallel map or filter takes a List and its callback"
                         )
                     )
+        model.RuntimeFunction(builtins.DebugToString(element)):
+            match semantic_type(element, semantic, call.span):
+                Err(error):
+                    Err(error)
+                Ok(target):
+                    prepare_body_instance(
+                        model.DebugFormatBody,
+                        [target],
+                        checked,
+                        prepared,
+                        call.span
+                    )
         model.RuntimeFunction(_):
             Ok(prepared)
         model.ValueCall(_):
@@ -4256,16 +4432,19 @@ private pure func prepare_call(
         model.CallableParameter(parameter):
             prepared.prepare_parameter_call(parameter, request, checked, call.span)
         model.UserFunction(declaration, arguments):
-            prepared.prepare_user_call(
-                declaration,
-                arguments,
-                call,
-                request,
-                semantic,
-                storage_arguments,
-                has_type_parameters,
-                checked
-            )
+            if release.and(declaration.is_debug_log_declaration(checked.functions)):
+                Ok(prepared)
+            else:
+                prepared.prepare_user_call(
+                    declaration,
+                    arguments,
+                    call,
+                    request,
+                    semantic,
+                    storage_arguments,
+                    has_type_parameters,
+                    checked
+                )
 
 
 -- `prepared` with the instance a call of the callable `parameter` names
@@ -4581,7 +4760,9 @@ private pure func request_call(
 
 private pure func expand_instances(
     checked: model.CheckedFunctions,
-    initial: PreparedInstances
+    initial: PreparedInstances,
+    names: CheckedNames,
+    release: Bool
 ) -> Result[PreparedInstances, Diagnostic]:
     var outcome: Result[PreparedInstances, Diagnostic] = Ok(initial)
     var cursor: Int = 0
@@ -4591,7 +4772,7 @@ private pure func expand_instances(
     -- The loop carries the Result, and its condition reads it through a borrowed
     -- parameter, so each step is the tables' only owner when they grow.
     while outcome.has_pending_request(cursor):
-        outcome = outcome.expand_request(cursor, checked)
+        outcome = outcome.expand_request(cursor, checked, names, release)
         cursor = cursor + 1
 
     outcome
@@ -4611,7 +4792,9 @@ private pure func has_pending_request(
 private pure func expand_request(
     outcome: Result[PreparedInstances, Diagnostic],
     cursor: Int,
-    checked: model.CheckedFunctions
+    checked: model.CheckedFunctions,
+    names: CheckedNames,
+    release: Bool
 ) -> Result[PreparedInstances, Diagnostic]:
     prepared ?= outcome
 
@@ -4619,9 +4802,15 @@ private pure func expand_request(
         None:
             Err(internal_error(compiler_span(), "missing instance request"))
         Some(request):
-            match checked.selected_body(request.key.body, request.source):
+            match checked.selected_body(
+                request.key.body,
+                request.key.arguments,
+                request.source,
+                names,
+                release
+            ):
                 Err(error): Err(error)
-                Ok(function): function.prepare_function(request, checked, prepared)
+                Ok(function): function.prepare_function(request, checked, prepared, release)
 
 
 -- A call's concrete result instance names the designated union's constructors.
@@ -4692,7 +4881,8 @@ private record TranslationContext {
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
-    constant_instances: List[Option[ConstantInstanceId]]
+    constant_instances: List[Option[ConstantInstanceId]],
+    release: Bool
 }
 
 
@@ -4880,6 +5070,14 @@ private pure func translate_call(
                 .map(pure func(callback): MapElements(callback))
         model.RuntimeFunction(builtins.ConcurrencyParallelFilter(element, boolean)):
             context.filtered_callback(call, element, boolean)
+        model.RuntimeFunction(builtins.DebugToString(element)):
+            match semantic_type(element, context.substitution, call.span):
+                Err(error):
+                    Err(error)
+                Ok(target):
+                    context.keys
+                        .runtime_instance(model.DebugFormatBody, [target], call.span)
+                        .map(pure func(id): UserFunction(id))
         model.RuntimeFunction(operation):
             operation
                 .concrete_operation(
@@ -5162,6 +5360,12 @@ private pure func concrete_operation(
                 Err(error): Err(error)
         ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
             Err(internal_error(span, "a native's call names its callables"))
+        DebugLog(_) | DebugToString(_):
+            Err(internal_error(span, "a debug operation is lowered during specialization"))
+        DebugLogLine:
+            Ok(builtins.DebugLogLine)
+        DebugQuoteString:
+            Ok(builtins.DebugQuoteString)
 
 
 -- The instance of a block task's lambda, which the block calls directly. The
@@ -5438,8 +5642,47 @@ private pure func translate_call_chain(
         Err(error): Err(error)
 
 
+-- When `--release` elides a direct `debug.log(arg)` call, return its already
+-- translated operand (from `translate_call_chain`) or translate the operand.
+private pure func elide_release_invocation(
+    context: TranslationContext,
+    call: model.CheckedCall,
+    first: Option[ConcreteExpr]
+) -> Option[Result[ConcreteExpr, Diagnostic]]:
+    if context.release:
+        match call.target:
+            model.UserFunction(declaration, _):
+                if declaration.is_debug_log_declaration(context.functions):
+                    match first:
+                        Some(below):
+                            Some(Ok(below))
+                        None:
+                            match call.operands:
+                                [model.ValueOperand(operand)]:
+                                    Some(translate_expr(context, operand))
+                                _:
+                                    None
+                else:
+                    None
+            _:
+                None
+    else:
+        None
+
+
 -- `first` is the call's first operand when a chain loop has translated it.
 private pure func translate_invocation(
+    context: TranslationContext,
+    value: model.CheckedExpr,
+    call: model.CheckedCall,
+    first: Option[ConcreteExpr]
+) -> Result[ConcreteExpr, Diagnostic]:
+    match elide_release_invocation(context, call, first):
+        Some(elided): elided
+        None: translate_kept_invocation(context, value, call, first)
+
+
+private pure func translate_kept_invocation(
     context: TranslationContext,
     value: model.CheckedExpr,
     call: model.CheckedCall,
@@ -5958,7 +6201,20 @@ private pure func translate_statements(
     context: TranslationContext,
     statements: List[model.CheckedStatement]
 ) -> Result[List[ConcreteStatement], Diagnostic]:
-    statements.translated_list(
+    active = if context.release:
+        statements.filter(pure func(statement: model.CheckedStatement) -> Bool:
+            match statement:
+                model.DiscardExpression(value):
+                    value
+                        .debug_log_operand(context.functions)
+                        .is_none()
+                _:
+                    True
+        )
+    else:
+        statements
+
+    active.translated_list(
         pure func(statement: model.CheckedStatement) -> Result[ConcreteStatement, Diagnostic]:
             match statement:
                 model.InitializeBinding(id, value):
@@ -6644,7 +6900,7 @@ private pure func translate_parameters(
     var failure: Option[Diagnostic] = None
 
     match key.body:
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
             void
         model.LambdaBody(id):
             match id.lambda_storage(
@@ -6815,7 +7071,8 @@ private pure func translate_function(
     key: InstanceKey,
     prepared: SealedInstances,
     traits: AcceptedTraits,
-    functions: List[model.CheckedFunction]
+    functions: List[model.CheckedFunction],
+    release: Bool
 ) -> Result[ConcreteFunction, Diagnostic]:
     span = function.return_type.span
     substitution ?= function.function_substitution(key.arguments, span)
@@ -6833,7 +7090,8 @@ private pure func translate_function(
         keys = prepared.functions,
         unions = unions,
         records = records,
-        constant_instances = prepared.constant_instances
+        constant_instances = prepared.constant_instances,
+        release = release
     }
 
     return_type ?= context.translated_type(
@@ -6856,7 +7114,7 @@ private pure func translate_function(
     label = match key.body:
         model.LambdaBody(_):
             function.base_label.lambda_label()
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
             function.base_label
 
     concrete: ConcreteFunction = {
@@ -7322,6 +7580,13 @@ private pure func cycle_parts(
 
 
 pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diagnostic]:
+    program.specialize_program(False)
+
+
+pure func specialize_program(
+    program: CheckedProgram,
+    release: Bool
+) -> Result[SpecializedProgram, Diagnostic]:
     checked = program.checked_functions()
     names = program.checked_names()
 
@@ -7352,7 +7617,7 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
         initial = initial.reach_root_constant(constant, names)
 
     rooted ?= initial
-    expanded ?= checked.expand_instances(rooted)
+    expanded ?= checked.expand_instances(rooted, names, release)
     sealed_unions ?= expanded.unions.seal_unions(checked.unions)
     sealed_records ?= expanded.records.seal_records(expanded.converted_environments)
 
@@ -7366,7 +7631,13 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
 
     functions ?= prepared.functions.entries.translated_list(
         pure func(request: FunctionRequest) -> Result[ConcreteFunction, Diagnostic]:
-            match checked.selected_body(request.key.body, request.source):
+            match checked.selected_body(
+                request.key.body,
+                request.key.arguments,
+                request.source,
+                names,
+                release
+            ):
                 Err(error):
                     Err(error)
                 Ok(function):
@@ -7375,7 +7646,8 @@ pure func specialize(program: CheckedProgram) -> Result[SpecializedProgram, Diag
                         request.key,
                         prepared,
                         checked.traits,
-                        checked.functions
+                        checked.functions,
+                        release
                     )
     )
 

@@ -26,7 +26,7 @@ import:
         path_argument,
         source_name,
         unknown_option
-    ../common/codegen/generate_c: generate_c
+    ../common/codegen/generate_c: generate_c_with_release
     ../common/syntax/syntax: singleton_diagnostic
 
 
@@ -35,7 +35,8 @@ record RunRequest {
     input: String,
     arguments: List[String],
     c_compiler: Option[Path],
-    library: LibrarySource
+    library: LibrarySource,
+    release: Bool
 }
 
 
@@ -47,15 +48,16 @@ union RunCommand:
 
 
 RUN_HELP: String =
-    |usage: blorp run [--cc PATH] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]
+    |usage: blorp run [--cc PATH] [--release] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]
     |
     |Compiles INPUT.brp and the modules it imports, links the C with the C compiler
-    |at -O0 in a temporary directory, runs the program on this terminal and removes
-    |the directory. The program's exit status is blorp's. Every word after INPUT.brp
-    |goes to the program as written, including --help.
+    |at -O0 (or -O2 with --release) in a temporary directory, runs the program on
+    |this terminal and removes the directory. The program's exit status is blorp's.
+    |Every word after INPUT.brp goes to the program as written, including --help.
     |
     |options, before INPUT.brp:
     |  --cc PATH                the C compiler to link with (default: cc on PATH)
+    |  --release                elide debug.log calls and link at -O2
     |  --library-root DIRECTORY use this standard library directory instead of the one
     |                           built into blorp
     |  -h, --help               show this help
@@ -86,7 +88,8 @@ private pure func source_input(text: String) -> Result[String, String]:
 private pure func read_run_options(
     words: List[String],
     c_compiler: Option[Path],
-    library_root: Option[String]
+    library_root: Option[String],
+    release: Bool
 ) -> Result[RunCommand, String]:
     match words:
         []:
@@ -104,7 +107,7 @@ private pure func read_run_options(
                     .and_then(
                         pure func(path: Path): following
                             .drop(1)
-                            .read_run_options(Some(path), library_root)
+                            .read_run_options(Some(path), library_root, release)
                     )
         ["--library-root", ...following]:
             if library_root.is_some():
@@ -113,8 +116,13 @@ private pure func read_run_options(
                 option_value("--library-root", "DIRECTORY", following).and_then(
                     pure func(root: String): following
                         .drop(1)
-                        .read_run_options(c_compiler, Some(root))
+                        .read_run_options(c_compiler, Some(root), release)
                 )
+        ["--release", ...following]:
+            if release:
+                Err(given_twice("--release"))
+            else:
+                following.read_run_options(c_compiler, library_root, True)
         [word, ...arguments]:
             if word.starts_with("-"):
                 Err(unknown_option(word, "run"))
@@ -130,13 +138,14 @@ private pure func read_run_options(
                             input = input,
                             arguments = arguments,
                             c_compiler = c_compiler,
-                            library = library
+                            library = library,
+                            release = release
                         })
                     )
 
 
 pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
-    words.read_run_options(None, None)
+    words.read_run_options(None, None, False)
 
 
 -- Where blorp ended up: with the status of the program, or interrupted as it
@@ -235,12 +244,17 @@ private func c_compiler_path(request: RunRequest) -> Result[Path, RunFailure]:
             )
 
 
--- -O0 keeps linking fast; no -Werror and no sanitizers, which are the
--- repository's checks and not a user's.
-private pure func link_arguments(c_file: Path, binary: Path) -> List[String]:
+-- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
+-- sanitizers, which are the repository's checks and not a user's.
+private pure func link_arguments(c_file: Path, binary: Path, release: Bool) -> List[String]:
+    optimization = if release:
+        "-O2"
+    else:
+        "-O0"
+
     [
         "-std=c11",
-        "-O0",
+        optimization,
         "-DBLORP_MEMORY_DIAGNOSTICS=0",
         "${c_file}",
         "-o",
@@ -250,8 +264,13 @@ private pure func link_arguments(c_file: Path, binary: Path) -> List[String]:
     ]
 
 
-private func link(c_compiler: Path, c_file: Path, binary: Path) -> Result[Void, RunFailure]:
-    linked = capture(command(c_compiler, link_arguments(c_file, binary)))
+private func link(
+    c_compiler: Path,
+    c_file: Path,
+    binary: Path,
+    release: Bool
+) -> Result[Void, RunFailure]:
+    linked = capture(command(c_compiler, link_arguments(c_file, binary, release)))
 
     match linked:
         Err(error):
@@ -294,6 +313,7 @@ private pure func launch_failure(error: RunError) -> RunFailure:
 private func link_and_run(
     c_compiler: Path,
     arguments: List[String],
+    release: Bool,
     generated_c: String,
     directory: Path
 ) -> Result[RunOutcome, RunFailure]:
@@ -312,7 +332,7 @@ private func link_and_run(
             }
         )
 
-    _ ?= link(c_compiler, c_file, binary)
+    _ ?= link(c_compiler, c_file, binary, release)
 
     match run(terminal_command(binary, arguments)):
         Ok(exit): Ok(exit.run_status())
@@ -333,7 +353,13 @@ private func linked_and_run(
     with_temporary_directory(
         parent,
         TEMPORARY_PREFIX,
-        func(directory: Path): link_and_run(c_compiler, request.arguments, generated_c, directory),
+        func(directory: Path): link_and_run(
+            c_compiler,
+            request.arguments,
+            request.release,
+            generated_c,
+            directory
+        ),
         directory_failure
     )
 
@@ -356,6 +382,6 @@ func run_request(request: RunRequest) -> Int:
         Err(failure):
             failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
         Ok(program):
-            match program.program.generate_c():
+            match program.program.generate_c_with_release(request.release):
                 Err(errors): program.sources.report_failure(errors)
                 Ok(generated_c): request.run_in_temporary_directory(generated_c)

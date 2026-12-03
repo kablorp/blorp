@@ -1,0 +1,180 @@
+---
+Native end-to-end tests for debug.log, debug.to_string, `blorp compile --release`,
+and `blorp run` / `blorp run --release` against the reduced library in
+debug_inputs/library (standard_library/debug.brp lands in Landing D2 after the
+seed rotation).
+---
+import:
+    test: TestSuite
+    ../driver/file_access: make_directories
+    ../driver/harness: COMPILATION_TIMEOUT_MS, isolated, reported, run_expecting, strict_leak_check
+    ../driver/reports: verify_accounting
+
+
+private DEBUG_INPUT: String = "blorp/test/test_compile/debug_inputs/values.brp"
+private DEBUG_LIBRARY: String = "blorp/test/test_compile/debug_inputs/library"
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private EXPECTED_STDOUT: String = (
+    "void: void\n"
+    + "int: -42\n"
+    + "i32: -7\n"
+    + "u8: 255\n"
+    + "float: 3.5\n"
+    + "str: \"a\\\"b\\\\c\\n\\r\\t\\0é😀\"\n"
+    + "bool: True False\n"
+    + "list0: []\n"
+    + "list: [1, 2, 3]\n"
+    + "strs: [\"a\", \"b\\nc\"]\n"
+    + "tuple: (1, \"hi\", True)\n"
+    + "single: Single { only = 1 }\n"
+    + "box: Box { label = \"k\", value = 9 }\n"
+    + "tag: Only(7)\n"
+    + "unit: Alone\n"
+    + "pair: Item(1, \"x\") Missing\n"
+    + "tree: Node(Leaf(1), Leaf(2))\n"
+    + "opt: Some(5) None\n"
+    + "fn: <function>\n"
+    + "const: Box { label = \"const\\nline\", value = 7 }\n"
+    + "vals: 9 42 99\n"
+)
+
+
+private EXPECTED_DEV_STDERR: String = (
+    "raw \"hello\"\n"
+    + "123\n"
+    + "5\n"
+    + "9\n"
+    + "9\n"
+    + "42\n"
+    + "99\n"
+)
+
+
+private pure func expect_equal(
+    actual: String,
+    expected: String,
+    label: String
+) -> Result[Void, String]:
+    if actual == expected:
+        Ok(void)
+    else:
+        Err("${label}: expected [${expected}], got [${actual}]")
+
+
+private func verify_compiled(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    release: Bool
+) -> Result[Void, String]:
+    tag = if release:
+        "release"
+    else:
+        "dev"
+
+    directory = "${work_directory}/debug_e2e_${tag}"
+    _ ?= make_directories(directory)
+    c_path = "${directory}/values.c"
+    binary_path = "${directory}/values"
+
+    compile_args = if release:
+        ["compile", "--release", DEBUG_INPUT, "--library-root", DEBUG_LIBRARY, "-o", c_path]
+    else:
+        ["compile", DEBUG_INPUT, "--library-root", DEBUG_LIBRARY, "-o", c_path]
+
+    compile_cmd ?= isolated(compiler, compile_args, COMPILATION_TIMEOUT_MS)
+    compiled ?= run_expecting("debug compile " + tag, compile_cmd, 0)
+    _ ?= expect_equal(compiled.stderr, "", "debug compile ${tag} stderr")
+
+    link_cmd ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            c_path,
+            "-o",
+            binary_path,
+            "-lm",
+            "-lpthread"
+        ],
+        COMPILATION_TIMEOUT_MS
+    )
+
+    linked ?= run_expecting("debug link " + tag, link_cmd, 0)
+    _ ?= expect_equal(linked.stderr, "", "debug link ${tag} stderr")
+
+    run_cmd ?= isolated(binary_path, [], RUN_TIMEOUT_MS)
+    ran ?= run_expecting("debug run " + tag, { run_cmd | environment = strict_leak_check() }, 0)
+    _ ?= expect_equal(ran.stdout, EXPECTED_STDOUT, "debug ${tag} stdout")
+
+    expected_stderr = if release:
+        ""
+    else:
+        EXPECTED_DEV_STDERR
+
+    report ?= if ran.stderr.starts_with(expected_stderr):
+        ran.stderr
+            .slice(expected_stderr.length(), ran.stderr.length())
+            .to_result("debug ${tag}: stderr shorter than expected output")
+    else:
+        Err("debug ${tag}: expected stderr prefix [${expected_stderr}], got [${ran.stderr}]")
+
+    verify_accounting(report, False).map_err(
+        pure func(message: String) -> String: "debug ${tag}: ${message}: ${report}"
+    )
+
+
+private func verify_blorp_run(compiler: String, release: Bool) -> Result[Void, String]:
+    tag = if release:
+        "run_release"
+    else:
+        "run_dev"
+
+    arguments = if release:
+        ["run", "--release", "--library-root", DEBUG_LIBRARY, DEBUG_INPUT]
+    else:
+        ["run", "--library-root", DEBUG_LIBRARY, DEBUG_INPUT]
+
+    cmd ?= isolated(compiler, arguments, COMPILATION_TIMEOUT_MS)
+    ran ?= run_expecting("debug " + tag, cmd, 0)
+    _ ?= expect_equal(ran.stdout, EXPECTED_STDOUT, "debug ${tag} stdout")
+
+    expected_stderr = if release:
+        ""
+    else:
+        EXPECTED_DEV_STDERR
+
+    expect_equal(ran.stderr, expected_stderr, "debug ${tag} stderr")
+
+
+func suite(compiler: String, c_compiler: String, work_directory: String) -> TestSuite:
+    {
+        description = "Blorp debug.log and debug.to_string",
+        tests = [
+            (
+                "dev compile logs every type to stderr cleanly under ASan/UBSan and strict leak check",
+                func(): reported(verify_compiled(compiler, c_compiler, work_directory, False))
+            ),
+            (
+                "release compile elides debug.log while preserving debug.to_string and return values",
+                func(): reported(verify_compiled(compiler, c_compiler, work_directory, True))
+            ),
+            (
+                "blorp run enables debug.log by default",
+                func(): reported(verify_blorp_run(compiler, False))
+            ),
+            (
+                "blorp run --release elides debug.log and links at -O2",
+                func(): reported(verify_blorp_run(compiler, True))
+            )
+        ]
+    }

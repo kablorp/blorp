@@ -32,7 +32,8 @@ import:
         ),
         RuntimeOperation,
         DesignatedBoolean,
-        DesignatedOption
+        DesignatedOption,
+        DesignatedUnions
     ../namespace/namespace: TypeHead(ListHead, PrimitiveHead, RecordHead, UnionHead)
 
 
@@ -891,6 +892,7 @@ fixed union BodyOwner:
     LambdaBody(LambdaId)
     DerivedEqualityBody(AggregateId)
     DerivedTupleEquality(Int)
+    DebugFormatBody
     -- A constant's initializer: a pure body with no parameters whose result
     -- is the annotation, so its bindings, lambdas and name uses scope to it.
     InitializerBody(ConstantId)
@@ -1317,6 +1319,7 @@ record CheckedFunctions {
     lambdas: List[CheckedLambda],
     -- Every constant, dense by ConstantId.
     constants: List[CheckedConstant],
+    designated: DesignatedUnions,
     entrypoint: Entrypoint[FunctionId]
 }
 
@@ -1526,6 +1529,114 @@ pure func body_calls(statements: List[CheckedStatement], body: CheckedBody) -> L
     append_calls([], body_expressions(statements, body))
 
 
+-- Like `child_expressions`, but omits `DiscardExpression(value)` statements
+-- matching `skip_discard` inside nested `Match` arms.
+private pure func child_expressions_excluding(
+    form: CheckedForm,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    match form:
+        Match(join):
+            var children = [join.scrutinee]
+
+            for arm in join.arms:
+                children = children
+                    .concat(arm.statements.statement_expressions_excluding(skip_discard))
+                    .append(arm.value)
+
+            children
+        _:
+            form.child_expressions()
+
+
+private pure func statement_expressions_excluding(
+    statements: List[CheckedStatement],
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    var values: List[CheckedExpr] = []
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value):
+                values = values.append(value)
+            DiscardExpression(value):
+                if skip_discard(value).not():
+                    values = values.append(value)
+            RunWhile(loop):
+                values = values
+                    .append(loop.condition)
+                    .concat(loop.body.statement_expressions_excluding(skip_discard))
+            RunFor(loop):
+                match loop.iteration:
+                    ListIteration(iterable, _, _):
+                        values = values.append(iterable)
+                    AscendingIntRange(start, end, _):
+                        values = values
+                            .append(start)
+                            .append(end)
+
+                values = values.concat(loop.body.statement_expressions_excluding(skip_discard))
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    values
+
+
+private pure func body_expressions_excluding(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    var values = statements.statement_expressions_excluding(skip_discard)
+
+    match body:
+        CheckedValueBody(exit):
+            values.concat(exit.exit_expressions())
+        CheckedMatchBody(matched):
+            values = values.append(matched.scrutinee)
+
+            for arm in matched.arms:
+                values = values
+                    .concat(arm.statements.statement_expressions_excluding(skip_discard))
+                    .concat(arm.body.exit_expressions())
+
+            values
+
+
+private pure func append_calls_excluding(
+    collected: List[CheckedCall],
+    values: List[CheckedExpr],
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedCall]:
+    var calls = collected
+
+    for value in values:
+        calls = calls.append_calls_excluding(
+            value.form.child_expressions_excluding(skip_discard),
+            skip_discard
+        )
+
+        match value.form:
+            InvokeFunction(call): calls = calls.append(call)
+            _: void
+
+    calls
+
+
+-- Used by `--release` specialization to omit calls inside elided `debug.log`
+-- statements without cloning the checked AST.
+pure func body_calls_excluding(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedCall]:
+    append_calls_excluding(
+        [],
+        body_expressions_excluding(statements, body, skip_discard),
+        skip_discard
+    )
+
+
 -- Every expression a body evaluates, in order: its statements, then its value
 -- or its scrutinee with each arm's statements and exit.
 private pure func body_expressions(
@@ -1593,6 +1704,36 @@ pure func body_instance_requests(
     body: CheckedBody
 ) -> List[CheckedExpr]:
     body_expressions(statements, body).instance_requests()
+
+
+private pure func instance_requests_excluding(
+    values: List[CheckedExpr],
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    var found: List[CheckedExpr] = []
+
+    for value in values:
+        match value.form:
+            MakeCallable(_) | ReadConstant(_): found = found.append(value)
+            _: void
+
+        found = found.concat(
+            value.form
+                .child_expressions_excluding(skip_discard)
+                .instance_requests_excluding(skip_discard)
+        )
+
+    found
+
+
+pure func body_instance_requests_excluding(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    skip_discard: pure (CheckedExpr) -> Bool
+) -> List[CheckedExpr]:
+    body_expressions_excluding(statements, body, skip_discard).instance_requests_excluding(
+        skip_discard
+    )
 
 
 -- The callable parameters a body uses as values: a read of a parameter's own

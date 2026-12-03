@@ -149,6 +149,8 @@ import:
             ImpureCallback,
             ImpureParallelCallback,
             ImpureDeclaredCallback,
+            DebugLogImpureCall,
+            DebugLogImpureCallable,
             CallableValueRequired,
             UnknownFunction,
             UncallableBinding
@@ -336,7 +338,18 @@ import:
             ConstantTarget
         ),
         callable_parameter,
-        CallTarget(RuntimeFunction, TraitMethod),
+        callable_owner,
+        callable_position,
+        child_expressions,
+        CallTarget(
+            RuntimeFunction,
+            TraitMethod,
+            UserFunction,
+            CallableParameter,
+            ValueCall,
+            RunTask,
+            JoinTasks
+        ),
         TypeRef(
             ParameterType,
             CallableType,
@@ -372,7 +385,7 @@ import:
         bind_local,
         readable_names,
         readable_from
-    ./signatures: AcceptedFunction
+    ./signatures: AcceptedFunction, is_debug_log_function
     ./traits: TraitAvailability
     ./well_formed: TraitAvailability methods
 
@@ -689,7 +702,7 @@ private pure func register_capture(
                         Ok(lambdas)
                     else:
                         match pending.parent:
-                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
                                 Err(checker_invariant(span, InvalidInferenceWorklist))
                             model.LambdaBody(parent):
                                 match lambdas.register_capture(parent, capture):
@@ -743,7 +756,7 @@ pure func capture_operands(
             Ok(ReadBinding(capture.binding.binding))
         else:
             match parent_body:
-                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
                     Err(checker_invariant(span, InvalidInferenceWorklist))
                 model.LambdaBody(owner):
                     match lambdas.lambda_captures(owner, span):
@@ -1935,6 +1948,8 @@ private pure func elaborate_value(
     var slots: List[InferenceSlot] = []
     -- Whether any integer literal waits for its format; until one does, nothing defaults.
     var integer_literals: Bool = False
+    -- Whether any call in this expression targets `builtin("debug.log")`.
+    var has_debug_log: Bool = False
 
     var work: List[Option[ExpressionWork]] = [
         Some(FinishRoot),
@@ -2073,7 +2088,12 @@ private pure func elaborate_value(
                                                 operand_count = operand_count + 1
                                             Err(error):
                                                 failure = Some(error)
-                    EnterExpression(written, hint):
+                    EnterExpression(raw_written, hint):
+                        written = raw_written.rewrite_implicit_alias_expression(
+                            scope,
+                            site.site_context()
+                        )
+
                         match scope.resolve_postfixes(written, site.site_context()):
                             Err(error):
                                 failure = Some(error)
@@ -2205,7 +2225,7 @@ private pure func elaborate_value(
                                                 accepted_base: Result[PendingBase, CheckError] = match base:
                                                     PendingCapture(binding, captured):
                                                         match site.site_context().caller.body:
-                                                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                                                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
                                                                 Err(
                                                                     checker_invariant(
                                                                         written.span,
@@ -3034,7 +3054,7 @@ private pure func elaborate_value(
                                     )
                                 else:
                                     match context.caller.body:
-                                        DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.InitializerBody(_):
+                                        DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
                                             Err(
                                                 checker_invariant(
                                                     contract.span,
@@ -3091,6 +3111,13 @@ private pure func elaborate_value(
                                 work_count = work_count + 1
 
                     StartCall(call, arguments, placement, hint):
+                        match call.target:
+                            PendingDeclared(id):
+                                if id.is_debug_log_function(site.site_context().signatures):
+                                    has_debug_log = True
+                            _:
+                                void
+
                         match call.call_argument_hints(hint, slots):
                             Err(error):
                                 failure = Some(error)
@@ -3830,29 +3857,30 @@ private pure func elaborate_value(
                                     None:
                                         void
                     FreezeRoot(value):
+                        context = site.site_context()
+
                         match lambda_work.freeze_lambdas(
                             slots,
                             lambdas,
                             context_work,
                             assumptions,
-                            site.site_context().traits
+                            context.traits,
+                            has_debug_log,
+                            context.signatures
                         ):
                             Err(error):
                                 failure = Some(error)
                             Ok(rows):
                                 lambdas = rows
 
-                                captures: CaptureScope = BodyCaptures(
-                                    site.site_context().caller.body,
-                                    lambdas
-                                )
+                                captures: CaptureScope = BodyCaptures(context.caller.body, lambdas)
 
                                 match value.freeze_pending_value(
                                     slots,
                                     captures,
                                     context_work,
                                     assumptions,
-                                    site.site_context().traits
+                                    context.traits
                                 ):
                                     Err(error):
                                         failure = Some(
@@ -3864,7 +3892,16 @@ private pure func elaborate_value(
                                             )
                                         )
                                     Ok(frozen_value):
-                                        accepted = Some(frozen_value)
+                                        if has_debug_log:
+                                            match frozen_value.validate_debug_log_expr(
+                                                False,
+                                                context.signatures,
+                                                context.traits
+                                            ):
+                                                Err(error): failure = Some(error)
+                                                Ok(_): accepted = Some(frozen_value)
+                                        else:
+                                            accepted = Some(frozen_value)
             _:
                 failure = Some(checker_invariant(body.span, InvalidInferenceWorklist))
 
@@ -4682,6 +4719,114 @@ private pure func freeze_pending_step(
     Ok({ form = form, value_type = value_type, span = step.span })
 
 
+-- Impure calls inside a `debug.log(...)` argument are rejected even in an
+-- impure function so `--release` elision can never drop a side effect.
+private pure func check_debug_log_target(
+    call: CheckedCall,
+    signatures: List[AcceptedFunction],
+    traits: TraitAvailability
+) -> Result[Void, CheckError]:
+    match call.target:
+        UserFunction(id, _):
+            match signatures.get(id.function_number()):
+                Some(accepted):
+                    if accepted.signature.purity == Impure:
+                        Err(call_error(call.span, DebugLogImpureCall(CalledFunction(id))))
+                    else:
+                        Ok(void)
+                None:
+                    Err(checker_invariant(call.span, InvalidInferenceWorklist))
+        TraitMethod(method):
+            match method_id_contract(
+                call.span,
+                model.method_identity(method),
+                traits.accepted_traits()
+            ):
+                Err(error):
+                    Err(error)
+                Ok(contract):
+                    if contract.signature.purity == Impure:
+                        Err(
+                            call_error(
+                                call.span,
+                                DebugLogImpureCall(CalledMethod(model.method_identity(method)))
+                            )
+                        )
+                    else:
+                        Ok(void)
+        RuntimeFunction(operation):
+            if operation.runtime_contract().purity == Impure:
+                Err(call_error(call.span, DebugLogImpureCallable))
+            else:
+                Ok(void)
+        CallableParameter(parameter):
+            match signatures.get(
+                parameter
+                    .callable_owner()
+                    .function_number()
+            ):
+                None:
+                    Err(checker_invariant(call.span, InvalidInferenceWorklist))
+                Some(owner):
+                    match owner.signature.parameters.get(parameter.callable_position()):
+                        None:
+                            Err(checker_invariant(call.span, InvalidInferenceWorklist))
+                        Some(param_type):
+                            match param_type.value_type:
+                                CallableType(Impure, _, _):
+                                    Err(call_error(call.span, DebugLogImpureCallable))
+                                _:
+                                    Ok(void)
+        ValueCall(callee):
+            match callee.value_type:
+                CallableType(Impure, _, _): Err(call_error(call.span, DebugLogImpureCallable))
+                _: Ok(void)
+        RunTask(_) | JoinTasks(_, _):
+            Ok(void)
+
+
+private pure func validate_debug_log_expr(
+    expr: CheckedExpr,
+    inside_debug_log: Bool,
+    signatures: List[AcceptedFunction],
+    traits: TraitAvailability
+) -> Result[Void, CheckError]:
+    next_inside: Bool = match expr.form:
+        InvokeFunction(call):
+            match call.target:
+                UserFunction(id, _):
+                    if id.is_debug_log_function(signatures):
+                        True
+                    else:
+                        inside_debug_log
+                _:
+                    inside_debug_log
+        _:
+            inside_debug_log
+
+    target_checked: Result[Void, CheckError] = match expr.form:
+        InvokeFunction(call):
+            if inside_debug_log:
+                call.check_debug_log_target(signatures, traits)
+            else:
+                Ok(void)
+        _:
+            Ok(void)
+
+    _ ?= target_checked
+    var failure: Option[CheckError] = None
+
+    for child in expr.form.child_expressions():
+        if failure.is_none():
+            match child.validate_debug_log_expr(next_inside, signatures, traits):
+                Ok(_): void
+                Err(error): failure = Some(error)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
 pure func synthesize_value(
     scope: List[ScopedValue],
     body: ValueExpression,
@@ -5053,13 +5198,76 @@ private pure func resolve_callable_operand(
     written.resolve_body_callable_operand(scope, site.site_context(), site, start)
 
 
-private pure func resolve_body_callable_operand(
+-- An implicit prelude module alias (such as `debug`) is not in the file's own
+-- import block, so parsing sees `alias.member` or `alias.member(args)` as a
+-- postfix on `NameExpression(alias)`. Rewriting the leading step here gives it
+-- the same qualified form and spans as an explicit alias.
+private pure func rewrite_implicit_alias_expression(
     written: ValueExpression,
+    scope: List[ScopedValue],
+    context: ResolutionContext
+) -> ValueExpression:
+    match written.base:
+        NameExpression(module_alias):
+            if written.base_span == module_alias.span:
+                match written.applications:
+                    [first, ...rest]:
+                        match scope.lookup_binding(module_alias.id):
+                            None:
+                                match context.namespace.named_value(
+                                    context.module,
+                                    module_alias.id
+                                ):
+                                    Some(NamedAlias(_)):
+                                        match first:
+                                            ReceiverInvocation(app):
+                                                { written |
+                                                    base = QualifiedApplication(
+                                                        {
+                                                            module = module_alias,
+                                                            name = app.callee
+                                                        },
+                                                        app.arguments
+                                                    ),
+                                                    base_span = { module_alias.span |
+                                                        end = app.span.end
+                                                    },
+                                                    applications = rest
+                                                }
+                                            FieldAccess(field):
+                                                { written |
+                                                    base = QualifiedName({
+                                                        module = module_alias,
+                                                        name = field
+                                                    }),
+                                                    base_span = { module_alias.span |
+                                                        end = field.span.end
+                                                    },
+                                                    applications = rest
+                                                }
+                                            TupleIndex(_, _) | CompletionMemberHole(_):
+                                                written
+                                    _:
+                                        written
+                            Some(_):
+                                written
+                    []:
+                        written
+            else:
+                written
+        _:
+            written
+
+
+private pure func resolve_body_callable_operand(
+    raw_written: ValueExpression,
     scope: List[ScopedValue],
     context: ResolutionContext,
     site: ExpressionSite,
     start: Int
 ) -> Result[CallableInput, CheckError]:
+    written = raw_written.rewrite_implicit_alias_expression(scope, context)
+
     if (
         written.applications
             .is_empty()
@@ -5527,7 +5735,9 @@ private pure func freeze_lambdas(
     rows: List[LambdaRow],
     constructions: List[ContextWork],
     assumptions: List[model.TraitRequirement],
-    traits: TraitAvailability
+    traits: TraitAvailability,
+    check_debug_log: Bool,
+    signatures: List[AcceptedFunction]
 ) -> Result[List[LambdaRow], CheckError]:
     var complete = rows
     var failure: Option[CheckError] = None
@@ -5549,38 +5759,49 @@ private pure func freeze_lambdas(
                     Err(error):
                         failure = Some(error)
                     Ok(frozen):
-                        match admission.checked_lambda(
-                            bindings,
-                            [],
-                            CheckedValueBody(ReturnExpression(frozen)),
-                            slots,
-                            complete
-                        ):
+                        -- Validate before Void normalization moves `frozen` into
+                        -- `statements = [DiscardExpression(frozen)]`.
+                        debug_checked: Result[Void, CheckError] = if check_debug_log:
+                            frozen.validate_debug_log_expr(False, signatures, traits)
+                        else:
+                            Ok(void)
+
+                        match debug_checked:
                             Err(error):
                                 failure = Some(error)
-                            Ok(row):
-                                var published = row
+                            Ok(_):
+                                match admission.checked_lambda(
+                                    bindings,
+                                    [],
+                                    CheckedValueBody(ReturnExpression(frozen)),
+                                    slots,
+                                    complete
+                                ):
+                                    Err(error):
+                                        failure = Some(error)
+                                    Ok(row):
+                                        var published = row
 
-                                if row.return_type.value_type == VoidType:
-                                    match frozen.form:
-                                        LiteralVoid:
-                                            void
-                                        _:
-                                            published = { row |
-                                                statements = [DiscardExpression(frozen)],
-                                                body = CheckedValueBody(
-                                                    ReturnExpression({
-                                                        form = LiteralVoid,
-                                                        value_type = VoidType,
-                                                        span = frozen.span
-                                                    })
-                                                )
-                                            }
+                                        if row.return_type.value_type == VoidType:
+                                            match frozen.form:
+                                                LiteralVoid:
+                                                    void
+                                                _:
+                                                    published = { row |
+                                                        statements = [DiscardExpression(frozen)],
+                                                        body = CheckedValueBody(
+                                                            ReturnExpression({
+                                                                form = LiteralVoid,
+                                                                value_type = VoidType,
+                                                                span = frozen.span
+                                                            })
+                                                        )
+                                                    }
 
-                                complete = complete.set(
-                                    admission.id.lambda_number(),
-                                    CheckedLambdaRow(published)
-                                )
+                                        complete = complete.set(
+                                            admission.id.lambda_number(),
+                                            CheckedLambdaRow(published)
+                                        )
 
         if failure.is_some():
             break

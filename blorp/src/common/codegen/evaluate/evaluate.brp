@@ -1035,6 +1035,119 @@ private pure func apply_operation(
         -- calls.
         builtins.ConcurrencyParallelMap(_) | builtins.ConcurrencyParallelFilter(_, _):
             AppliedFault(evaluation_error(span, "a concurrency native reached evaluation"))
+        builtins.DebugLog(_) | builtins.DebugToString(_):
+            AppliedFault(evaluation_error(span, "a debug operation reached evaluation"))
+        -- debug.log is a pure no-op during compile-time constant evaluation.
+        builtins.DebugLogLine:
+            match operands:
+                [StringConstant(_)]: AppliedValue(VoidConstant)
+                _: mismatched(span)
+        builtins.DebugQuoteString:
+            match operands:
+                [StringConstant(text)]:
+                    if text.debug_quoted_length() > limit:
+                        AppliedProblem(ValueTooLarge(span))
+                    else:
+                        AppliedValue(StringConstant(text.debug_quote_constant()))
+                _:
+                    mismatched(span)
+
+
+private HEX_DIGITS: String = "0123456789abcdef"
+
+
+private pure func hex_digit(nibble: Int) -> String:
+    HEX_DIGITS
+        .slice(nibble, nibble + 1)
+        .get_or("0")
+
+
+-- Exact quoted byte length before allocating, matching `blorp_debug_quote_string`
+-- in `runtime/string.brp`.
+private pure func debug_quoted_length(text: String) -> Int:
+    var out = 2
+    var index = 0
+    total = text.length()
+
+    while index < total:
+        byte = match text.byte_at(index):
+            Some(value): value.to_int()
+            None: 32
+
+        added = match byte:
+            34 | 92 | 10 | 13 | 9 | 0:
+                2
+            _:
+                if (byte < 32).or(byte == 127):
+                    6
+                else:
+                    1
+
+        out = out + added
+        index = index + 1
+
+    out
+
+
+-- Matches `blorp_debug_quote_string` in `runtime/string.brp` byte-for-byte.
+private pure func debug_quote_constant(text: String) -> String:
+    var out = "\""
+    var run_start = 0
+    var index = 0
+    total = text.length()
+
+    while index < total:
+        byte = match text.byte_at(index):
+            Some(value): value.to_int()
+            None: 32
+
+        escaped: Option[String] = match byte:
+            34:
+                Some("\\\"")
+            92:
+                Some("\\\\")
+            10:
+                Some("\\n")
+            13:
+                Some("\\r")
+            9:
+                Some("\\t")
+            0:
+                Some("\\0")
+            _:
+                if (byte < 32).or(byte == 127):
+                    hi = hex_digit(byte / 16)
+                    lo = hex_digit(byte % 16)
+                    Some("\\u{${hi}${lo}}")
+                else:
+                    None
+
+        match escaped:
+            Some(replacement):
+                if index > run_start:
+                    out = (
+                        out
+                        + text
+                            .slice(run_start, index)
+                            .get_or("")
+                    )
+
+                out = out + replacement
+                run_start = index + 1
+            None:
+                void
+
+        index = index + 1
+
+    if total > run_start:
+        out = (
+            out
+            + text
+                .slice(run_start, total)
+                .get_or("")
+        )
+
+    out + "\""
 
 
 -- How a callable value is called: a closure lends its environment first.

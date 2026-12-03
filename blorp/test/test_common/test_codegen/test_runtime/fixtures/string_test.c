@@ -588,6 +588,45 @@ static void test_slice_ownership(void) {
     assert(destruction_count == 4);
 }
 
+static void assert_debug_quote(const char *input, int64_t input_len, const char *expected, int64_t expected_len, int64_t expected_code_points) {
+    struct blorp_string *src = blorp_string_from_bytes(input, input_len);
+    struct blorp_string *quoted = blorp_debug_quote_string(src);
+    assert(quoted->length == expected_len);
+    assert(quoted->code_points == expected_code_points);
+    assert(memcmp(quoted->bytes, expected, (size_t)expected_len) == 0);
+    assert(quoted->bytes[expected_len] == '\0');
+    blorp_string_release(quoted);
+    blorp_string_release(src);
+}
+
+static void test_debug_quote_values(void) {
+    assert_debug_quote("", 0, "\"\"", 2, 2);
+    assert_debug_quote("hello", 5, "\"hello\"", 7, 7);
+    assert_debug_quote("a\"b\\c", 5, "\"a\\\"b\\\\c\"", 9, 9);
+    assert_debug_quote("x\ny\rz\t!", 7, "\"x\\ny\\rz\\t!\"", 12, 12);
+    const char nul_in[] = {'a', '\0', 'b'};
+    assert_debug_quote(nul_in, 3, "\"a\\0b\"", 6, 6);
+}
+
+static void test_debug_quote_controls_and_utf8(void) {
+    const char ctrl_in[] = {0x01, 0x1b, 0x7f};
+    assert_debug_quote(ctrl_in, 3, "\"\\u{01}\\u{1b}\\u{7f}\"", 20, 20);
+    const char utf8_in[] = "\xc3\xa9\xf0\x9f\x98\x80\n";
+    const char utf8_out[] = "\"\xc3\xa9\xf0\x9f\x98\x80\\n\"";
+    assert_debug_quote(utf8_in, 7, utf8_out, 10, 6);
+}
+
+static void test_debug_quote_borrows_input(void) {
+    struct blorp_string *src = blorp_string_from_bytes("keep", 4);
+    assert(atomic_load(&src->references) == 1);
+    struct blorp_string *quoted = blorp_debug_quote_string(src);
+    assert(atomic_load(&src->references) == 1);
+    assert(atomic_load(&quoted->references) == 1);
+    assert(quoted != src);
+    blorp_string_release(quoted);
+    blorp_string_release(src);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     assert(argc == 2);
@@ -689,6 +728,12 @@ int main(int argc, char **argv) {
         test_bytes_final_release();
     } else if (strcmp(argv[1], "bytes_balanced_lifetimes") == 0) {
         test_bytes_balanced_lifetimes();
+    } else if (strcmp(argv[1], "debug_quote_values") == 0) {
+        test_debug_quote_values();
+    } else if (strcmp(argv[1], "debug_quote_controls_and_utf8") == 0) {
+        test_debug_quote_controls_and_utf8();
+    } else if (strcmp(argv[1], "debug_quote_borrows_input") == 0) {
+        test_debug_quote_borrows_input();
     } else {
         fprintf(stderr, "unknown String runtime test: %s\n", argv[1]);
         return EXIT_FAILURE;

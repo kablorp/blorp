@@ -1,10 +1,9 @@
 # `blorp run` and `blorp test`
 
 Status: revision 2 after review. Keith chose R0(a), the process API first,
-on 2026-11-08. On 2026-12-01 he confirmed R2, R3 (narrowed to `-O0` only: no
-`--release` yet), R5 and R6. R4 and the rest are still to confirm before
-`blorp test`. `blorp run` has landed on those terms; `blorp test` and
-`--release` have not.
+on 2026-11-08. On 2026-12-01 he confirmed R2, R3, R5 and R6. `blorp run`
+(including `--release` at `-O2`, which also elides `debug.log`, landed in
+`DEBUG_PLAN.md` Landing D1) has landed; `blorp test` has not.
 
 ## Problem
 

@@ -1,0 +1,629 @@
+---
+Synthesized checked bodies for `debug.to_string[T]` and `debug.log[T]`.
+Each body is ordinary checked IR, so specialization, lowering, ownership,
+verification, CTFE evaluation and emission handle every layout, including
+erased unions, tuples, records, lists and recursive types, without duplicating
+representation rules.
+---
+import:
+    ../../analysis/assemble: parsed_contents
+    ../../analysis/check/check: CheckedNames
+    ../../analysis/check/declarations: Substitution, substitute_type
+    ../../analysis/check/model as model:
+        AggregateId(RecordAggregate, UnionAggregate),
+        BindingDefinition,
+        BindingId,
+        BindingOrigin(BodyLocal, MatchCapture, ParameterBinding),
+        CheckedBody(CheckedValueBody),
+        CheckedCall,
+        CheckedCallOperand(ValueOperand),
+        CheckedDecisionNode(EnterArm, TestVariant),
+        CheckedExit(ReturnExpression),
+        CheckedExpr,
+        CheckedForm(
+            ConstructVariant,
+            InvokeFunction,
+            LiteralString,
+            Match,
+            ReadBinding,
+            ReadRecordField,
+            ReadTupleElement
+        ),
+        CheckedFunctions,
+        CheckedJoinArm,
+        CheckedPatternArgument(BorrowPlace),
+        CheckedPatternPlace,
+        CheckedPatternRoute(MatchRoot, UnionField),
+        CheckedSelection,
+        CheckedStatement(DiscardExpression, InitializeBinding, ReassignBinding, RunFor),
+        CheckedIteration(ListIteration),
+        TypeParameterOwner(RecordDeclaration, TupleDeclaration, UnionDeclaration),
+        TypeRef(
+            CallableType,
+            FloatType,
+            IntegerType,
+            ListType,
+            NominalType,
+            ParameterType,
+            StringType,
+            TupleType,
+            VoidType
+        ),
+        TypeUse,
+        binding_id,
+        decision_node_id,
+        match_arm_id
+    ../../analysis/ids: RecordId, UnionId, VariantId, inventory_records, record_number, union_number
+    ../../analysis/namespace/builtins as builtins:
+        DesignatedBoolean,
+        RuntimeOperation(
+            DebugLogLine,
+            DebugQuoteString,
+            DebugToString,
+            FloatToString,
+            IntegerToString,
+            StringConcat
+        )
+    ../../syntax/names: name_spelling
+    ../../syntax/source: FunctionLabel, debug_format_label
+    ../../syntax/syntax: Diagnostic, Span, WrittenName, internal_error, or_internal_error
+
+
+record DebugTemplate {
+    label: FunctionLabel,
+    parameter_owner: TypeParameterOwner,
+    parameters: List[TypeUse],
+    return_type: TypeUse,
+    bindings: List[BindingDefinition],
+    statements: List[CheckedStatement],
+    body: CheckedBody
+}
+
+
+private pure func string_literal(text: String, span: Span) -> CheckedExpr:
+    { form = LiteralString(text), value_type = StringType, span = span }
+
+
+private pure func read_binding(id: BindingId, value_type: TypeRef, span: Span) -> CheckedExpr:
+    { form = ReadBinding(id), value_type = value_type, span = span }
+
+
+private pure func runtime_call(
+    operation: RuntimeOperation[VariantId, TypeRef],
+    arguments: List[CheckedExpr],
+    value_type: TypeRef,
+    span: Span
+) -> CheckedExpr:
+    call: CheckedCall = {
+        target = model.RuntimeFunction(operation),
+        operands = arguments.map(pure func(arg): ValueOperand(arg)),
+        span = span
+    }
+
+    { form = InvokeFunction(call), value_type = value_type, span = span }
+
+
+private pure func concat_strings(left: CheckedExpr, right: CheckedExpr, span: Span) -> CheckedExpr:
+    runtime_call(StringConcat, [left, right], StringType, span)
+
+
+private pure func debug_format_call(value: CheckedExpr, span: Span) -> CheckedExpr:
+    runtime_call(DebugToString(value.value_type), [value], StringType, span)
+
+
+private pure func parameter_binding(value_type: TypeRef, span: Span) -> BindingDefinition:
+    {
+        origin = ParameterBinding(0),
+        mutable = False,
+        named = True,
+        value_type = value_type,
+        span = span
+    }
+
+
+private pure func local_binding(
+    mutable: Bool,
+    value_type: TypeRef,
+    span: Span
+) -> BindingDefinition:
+    { origin = BodyLocal, mutable = mutable, named = False, value_type = value_type, span = span }
+
+
+private pure func boolean_expr(
+    value: Bool,
+    boolean: DesignatedBoolean[VariantId],
+    span: Span
+) -> CheckedExpr:
+    variant = match value:
+        True: boolean.true_variant
+        False: boolean.false_variant
+
+    {
+        form = ConstructVariant(variant, []),
+        value_type = NominalType(UnionAggregate(variant.variant_owner()), []),
+        span = span
+    }
+
+
+private pure func spelled_name(
+    names: CheckedNames,
+    written: WrittenName,
+    span: Span
+) -> Result[String, Diagnostic]:
+    names.parsed
+        .parsed_contents().names
+        .name_spelling(written.id)
+        .or_internal_error(span, "unknown debug declaration spelling")
+
+
+private pure func format_list(
+    target: TypeRef,
+    element: TypeRef,
+    checked: CheckedFunctions,
+    span: Span
+) -> DebugTemplate:
+    boolean = checked.designated.boolean
+    bool_type: TypeRef = NominalType(UnionAggregate(boolean.true_variant.variant_owner()), [])
+    param = binding_id(0)
+    out = binding_id(1)
+    has_previous = binding_id(2)
+    item = binding_id(3)
+
+    false_arm = match_arm_id(0)
+    true_arm = match_arm_id(1)
+    bool_place: CheckedPatternPlace = { route = MatchRoot, value_type = bool_type }
+
+    prefix: CheckedExpr = {
+        form = Match({
+            scrutinee = read_binding(has_previous, bool_type, span),
+            selection = {
+                nodes = [
+                    EnterArm(false_arm, []),
+                    EnterArm(true_arm, []),
+                    TestVariant(
+                        bool_place,
+                        boolean.true_variant,
+                        decision_node_id(1),
+                        decision_node_id(0)
+                    )
+                ],
+                entry = decision_node_id(2)
+            },
+            arms = [
+                {
+                    id = false_arm,
+                    inputs = [],
+                    statements = [],
+                    value = read_binding(out, StringType, span)
+                },
+                {
+                    id = true_arm,
+                    inputs = [],
+                    statements = [],
+                    value = concat_strings(
+                        read_binding(out, StringType, span),
+                        string_literal(", ", span),
+                        span
+                    )
+                }
+            ],
+            carried = []
+        }),
+        value_type = StringType,
+        span = span
+    }
+
+    loop_body: List[CheckedStatement] = [
+        ReassignBinding(
+            out,
+            concat_strings(
+                prefix,
+                debug_format_call(read_binding(item, element, span), span),
+                span
+            )
+        ),
+        ReassignBinding(has_previous, boolean_expr(True, boolean, span))
+    ]
+
+    statements: List[CheckedStatement] = [
+        InitializeBinding(out, string_literal("[", span)),
+        InitializeBinding(has_previous, boolean_expr(False, boolean, span)),
+        RunFor({
+            iteration = ListIteration(
+                read_binding(param, target, span),
+                element,
+                checked.designated.option
+            ),
+            item = Some(item),
+            body = loop_body,
+            carried = [out, has_previous],
+            span = span
+        })
+    ]
+
+    {
+        label = debug_format_label(),
+        parameter_owner = TupleDeclaration(1),
+        parameters = [{ value_type = target, span = span }],
+        return_type = { value_type = StringType, span = span },
+        bindings = [
+            parameter_binding(target, span),
+            local_binding(True, StringType, span),
+            local_binding(True, bool_type, span),
+            local_binding(False, element, span)
+        ],
+        statements = statements,
+        body = CheckedValueBody(
+            ReturnExpression(
+                concat_strings(
+                    read_binding(out, StringType, span),
+                    string_literal("]", span),
+                    span
+                )
+            )
+        )
+    }
+
+
+-- Synthesized templates have no `ParameterType` occurrences; `TupleDeclaration(1)`
+-- satisfies `validate_type_parameters`'s single-slot arity check for `DebugFormatBody`.
+private pure func simple_format_template(
+    target: TypeRef,
+    result: CheckedExpr,
+    span: Span
+) -> DebugTemplate:
+    {
+        label = debug_format_label(),
+        parameter_owner = TupleDeclaration(1),
+        parameters = [{ value_type = target, span = span }],
+        return_type = { value_type = StringType, span = span },
+        bindings = [parameter_binding(target, span)],
+        statements = [],
+        body = CheckedValueBody(ReturnExpression(result))
+    }
+
+
+private pure func format_tuple(
+    target: TypeRef,
+    elements: List[TypeRef],
+    span: Span
+) -> DebugTemplate:
+    param = read_binding(binding_id(0), target, span)
+    var current = string_literal("(", span)
+    var index = 0
+
+    for element in elements:
+        if index > 0:
+            current = concat_strings(current, string_literal(", ", span), span)
+
+        projected: CheckedExpr = {
+            form = ReadTupleElement(param, index),
+            value_type = element,
+            span = span
+        }
+
+        current = concat_strings(current, debug_format_call(projected, span), span)
+        index = index + 1
+
+    simple_format_template(target, concat_strings(current, string_literal(")", span), span), span)
+
+
+private pure func substituted_type(
+    value: TypeRef,
+    substitution: Substitution,
+    span: Span
+) -> Result[TypeRef, Diagnostic]:
+    match substitute_type(value, substitution, span):
+        Ok(replaced): Ok(replaced)
+        Err(_): Err(internal_error(span, "unresolved type parameter in debug.to_string"))
+
+
+private pure func format_record(
+    target: TypeRef,
+    record_id: RecordId,
+    arguments: List[TypeRef],
+    checked: CheckedFunctions,
+    names: CheckedNames,
+    span: Span
+) -> Result[DebugTemplate, Diagnostic]:
+    record_row ?= checked.records
+        .get(record_id.record_number())
+        .or_internal_error(span, "unknown record in debug.to_string")
+
+    declaration ?= names.parsed
+        .parsed_contents().declarations
+        .inventory_records()
+        .get(record_id.record_number())
+        .or_internal_error(span, "unknown record declaration in debug.to_string")
+
+    record_name ?= names.spelled_name(declaration.declaration.type_name, span)
+    substitution: Substitution = { owner = RecordDeclaration(record_id), values = arguments }
+    param = read_binding(binding_id(0), target, span)
+    var current = string_literal("${record_name} { ", span)
+    var index = 0
+    var failure: Option[Diagnostic] = None
+
+    for field in record_row.fields:
+        if failure.is_none():
+            match names.spelled_name(field.name, span):
+                Err(error):
+                    failure = Some(error)
+                Ok(field_name):
+                    match substituted_type(field.value_type.value_type, substitution, span):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(field_type):
+                            prefix_text = if index == 0:
+                                "${field_name} = "
+                            else:
+                                ", ${field_name} = "
+
+                            current = concat_strings(
+                                current,
+                                string_literal(prefix_text, span),
+                                span
+                            )
+
+                            projected: CheckedExpr = {
+                                form = ReadRecordField(param, field.id),
+                                value_type = field_type,
+                                span = span
+                            }
+
+                            current = concat_strings(
+                                current,
+                                debug_format_call(projected, span),
+                                span
+                            )
+
+                            index = index + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok(
+                simple_format_template(
+                    target,
+                    concat_strings(current, string_literal(" }", span), span),
+                    span
+                )
+            )
+
+
+private pure func format_union(
+    target: TypeRef,
+    union_id: UnionId,
+    arguments: List[TypeRef],
+    checked: CheckedFunctions,
+    names: CheckedNames,
+    span: Span
+) -> Result[DebugTemplate, Diagnostic]:
+    union_row ?= checked.unions
+        .get(union_id.union_number())
+        .or_internal_error(span, "unknown union in debug.to_string")
+
+    substitution: Substitution = { owner = UnionDeclaration(union_id), values = arguments }
+    root: CheckedPatternPlace = { route = MatchRoot, value_type = target }
+    var bindings: List[BindingDefinition] = [parameter_binding(target, span)]
+    var arms: List[CheckedJoinArm] = []
+    var enter_nodes: List[CheckedDecisionNode] = []
+    var failure: Option[Diagnostic] = None
+
+    for variant in union_row.variants:
+        if failure.is_none():
+            match names.spelled_name(variant.name, span):
+                Err(error):
+                    failure = Some(error)
+                Ok(variant_name):
+                    var inputs: List[BindingId] = []
+                    var captured_fields: List[(BindingId, TypeRef)] = []
+                    var pattern_args: List[CheckedPatternArgument] = []
+                    var position = 0
+
+                    for field in variant.fields:
+                        if failure.is_none():
+                            match substituted_type(field.value_type, substitution, span):
+                                Err(error):
+                                    failure = Some(error)
+                                Ok(field_type):
+                                    capture_id = binding_id(bindings.length())
+                                    inputs = inputs.append(capture_id)
+
+                                    captured_fields = captured_fields.append(
+                                        (capture_id, field_type)
+                                    )
+
+                                    bindings = bindings.append({
+                                        origin = MatchCapture,
+                                        mutable = False,
+                                        named = False,
+                                        value_type = field_type,
+                                        span = span
+                                    })
+
+                                    pattern_args = pattern_args.append(
+                                        BorrowPlace({
+                                            route = UnionField(root, variant.id, position),
+                                            value_type = field_type
+                                        })
+                                    )
+
+                                    position = position + 1
+
+                    if failure.is_none():
+                        arm_value: CheckedExpr = if captured_fields.is_empty():
+                            string_literal(variant_name, span)
+                        else:
+                            var text = string_literal("${variant_name}(", span)
+                            var field_index = 0
+
+                            for entry in captured_fields:
+                                if field_index > 0:
+                                    text = concat_strings(text, string_literal(", ", span), span)
+
+                                match entry:
+                                    (captured, field_type):
+                                        text = concat_strings(
+                                            text,
+                                            debug_format_call(
+                                                read_binding(captured, field_type, span),
+                                                span
+                                            ),
+                                            span
+                                        )
+
+                                field_index = field_index + 1
+
+                            concat_strings(text, string_literal(")", span), span)
+
+                        arm = match_arm_id(arms.length())
+
+                        arms = arms.append({
+                            id = arm,
+                            inputs = inputs,
+                            statements = [],
+                            value = arm_value
+                        })
+
+                        enter_nodes = enter_nodes.append(EnterArm(arm, pattern_args))
+
+    failed: Result[Void, Diagnostic] = match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    _ ?= failed
+
+    count = union_row.variants.length()
+
+    selection_result: Result[CheckedSelection, Diagnostic] = if count == 0:
+        Err(internal_error(span, "empty union in debug.to_string"))
+    else if count == 1:
+        Ok({ nodes = enter_nodes, entry = decision_node_id(0) })
+    else:
+        var nodes = enter_nodes
+        var current_miss = decision_node_id(count - 1)
+        var index = count - 2
+
+        while index >= 0:
+            match union_row.variants.get(index):
+                Some(variant):
+                    node_id = decision_node_id(nodes.length())
+
+                    nodes = nodes.append(
+                        TestVariant(root, variant.id, decision_node_id(index), current_miss)
+                    )
+
+                    current_miss = node_id
+                None:
+                    void
+
+            index = index - 1
+
+        Ok({ nodes = nodes, entry = current_miss })
+
+    selection ?= selection_result
+
+    matched: CheckedExpr = {
+        form = Match({
+            scrutinee = read_binding(binding_id(0), target, span),
+            selection = selection,
+            arms = arms,
+            carried = []
+        }),
+        value_type = StringType,
+        span = span
+    }
+
+    Ok({
+        label = debug_format_label(),
+        parameter_owner = TupleDeclaration(1),
+        parameters = [{ value_type = target, span = span }],
+        return_type = { value_type = StringType, span = span },
+        bindings = bindings,
+        statements = [],
+        body = CheckedValueBody(ReturnExpression(matched))
+    })
+
+
+-- Synthesizes the checked body for `debug.to_string[target]`.
+pure func debug_format_template(
+    target: TypeRef,
+    checked: CheckedFunctions,
+    names: CheckedNames,
+    span: Span
+) -> Result[DebugTemplate, Diagnostic]:
+    param = read_binding(binding_id(0), target, span)
+
+    match target:
+        VoidType:
+            Ok(simple_format_template(target, string_literal("void", span), span))
+        IntegerType(format):
+            Ok(
+                simple_format_template(
+                    target,
+                    runtime_call(IntegerToString(format), [param], StringType, span),
+                    span
+                )
+            )
+        FloatType(format):
+            Ok(
+                simple_format_template(
+                    target,
+                    runtime_call(FloatToString(format), [param], StringType, span),
+                    span
+                )
+            )
+        StringType:
+            Ok(
+                simple_format_template(
+                    target,
+                    runtime_call(DebugQuoteString, [param], StringType, span),
+                    span
+                )
+            )
+        CallableType(_, _, _):
+            Ok(simple_format_template(target, string_literal("<function>", span), span))
+        ListType(element):
+            Ok(format_list(target, element, checked, span))
+        TupleType(elements):
+            Ok(format_tuple(target, elements, span))
+        NominalType(RecordAggregate(record_id), arguments):
+            format_record(target, record_id, arguments, checked, names, span)
+        NominalType(UnionAggregate(union_id), arguments):
+            format_union(target, union_id, arguments, checked, names, span)
+        ParameterType(_):
+            Err(internal_error(span, "unsubstituted type parameter in debug.to_string"))
+
+
+-- Synthesizes the checked body for `debug.log[target]`. In `--release`, this
+-- body is reached only when `debug.log` is held as a function value, where it
+-- acts as the identity function. In dev mode, Strings print as-is and any other
+-- value formats through `debug.to_string[target]`.
+pure func debug_log_template(
+    target: TypeRef,
+    release: Bool,
+    label: FunctionLabel,
+    parameter_owner: TypeParameterOwner,
+    span: Span
+) -> DebugTemplate:
+    param = read_binding(binding_id(0), target, span)
+
+    statements: List[CheckedStatement] = if release:
+        []
+    else:
+        message = match target:
+            StringType: param
+            _: debug_format_call(param, span)
+
+        [DiscardExpression(runtime_call(DebugLogLine, [message], VoidType, span))]
+
+    {
+        label = label,
+        parameter_owner = parameter_owner,
+        parameters = [{ value_type = target, span = span }],
+        return_type = { value_type = target, span = span },
+        bindings = [parameter_binding(target, span)],
+        statements = statements,
+        body = CheckedValueBody(ReturnExpression(param))
+    }

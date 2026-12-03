@@ -1,0 +1,194 @@
+---
+C emission and CTFE for debug.log and debug.to_string in dev and --release
+modes: dev emits stderr printing and string quoting on demand, --release elides
+debug.log and its discarded pure arguments, and pure debug.to_string stays
+present in both modes and evaluates at compile time.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/generate_c: generate_c_with_release
+    ../../../support/debug_inputs: debug_program
+    ../../../support/text_search: has_text
+
+
+private pure func emitted(source: String, release: Bool) -> String:
+    match debug_program(source):
+        Ok(parsed):
+            match generate_c_with_release(parsed, release):
+                Ok(c): c
+                Err(_): ""
+        Err(_):
+            ""
+
+
+private STATEMENT_LOG: String = (
+    "pure func expensive_tag(x: Int) -> String:\n"
+    + "    \"tag-$\{x}\"\n"
+    + "func main() -> Int:\n"
+    + "    debug.log(expensive_tag(7))\n"
+    + "    0\n"
+)
+
+
+private VALUE_LOG: String =
+    |func main() -> Int:
+    |    y = debug.log(41 + 1)
+    |    y
+    |
+
+
+private QUOTED_RECORD: String =
+    |record Point {
+    |    label: String,
+    |    x: Int
+    |}
+    |func main() -> Int:
+    |    p: Point = { label = "hi", x = 3 }
+    |    print(debug.to_string(p))
+    |    0
+    |
+
+
+private VOID_IF_LOG: String =
+    |pure func pure_void(x: Int) -> Void:
+    |    void
+    |func main() -> Int:
+    |    if Bool.True:
+    |        debug.log(pure_void(7))
+    |    0
+    |
+
+
+private CONSTANT_DEBUG: String =
+    |record Pair {
+    |    name: String,
+    |    value: Int
+    |}
+    |pure func build_note(p: Pair) -> String:
+    |    debug.log("ignored in ctfe")
+    |    debug.to_string(p)
+    |NOTE: String = build_note({ name = "a\nb", value = 9 })
+    |func main() -> Int:
+    |    print(NOTE)
+    |    0
+    |
+
+
+pure func test_dev_mode_emits_debug_log_and_helper() -> Bool:
+    c = emitted(STATEMENT_LOG, False)
+
+    c
+        .has_text("blorp_string_print_error")
+        .and(c.has_text("expensive_tag"))
+
+
+pure func test_release_mode_elides_discarded_debug_log_and_its_argument() -> Bool:
+    c = emitted(STATEMENT_LOG, True)
+
+    (c.length() > 0)
+        .and(
+            c
+                .has_text("blorp_string_print_error")
+                .not()
+        )
+        .and(
+            c
+                .has_text("blorp_debug_quote_string")
+                .not()
+        )
+        .and(
+            c
+                .has_text("expensive_tag")
+                .not()
+        )
+
+
+pure func test_release_mode_reduces_value_position_debug_log_to_its_argument() -> Bool:
+    dev_c = emitted(VALUE_LOG, False)
+    rel_c = emitted(VALUE_LOG, True)
+
+    dev_c
+        .has_text("blorp_string_print_error")
+        .and(rel_c.length() > 0)
+        .and(
+            rel_c
+                .has_text("blorp_string_print_error")
+                .not()
+        )
+        .and(
+            rel_c
+                .has_text("blorp_debug_quote_string")
+                .not()
+        )
+
+
+pure func test_debug_to_string_survives_release_and_emits_quoting_helper() -> Bool:
+    c = emitted(QUOTED_RECORD, True)
+
+    c
+        .has_text("blorp_debug_quote_string")
+        .and(
+            c
+                .has_text("blorp_string_print_error")
+                .not()
+        )
+
+
+pure func test_release_mode_elides_void_debug_log_in_if_branch() -> Bool:
+    dev_c = emitted(VOID_IF_LOG, False)
+    rel_c = emitted(VOID_IF_LOG, True)
+
+    dev_c
+        .has_text("pure_void")
+        .and(rel_c.length() > 0)
+        .and(
+            rel_c
+                .has_text("pure_void")
+                .not()
+        )
+        .and(
+            rel_c
+                .has_text("blorp_string_print_error")
+                .not()
+        )
+
+
+pure func test_ctfe_evaluates_debug_to_string_and_elides_debug_log() -> Bool:
+    dev_c = emitted(CONSTANT_DEBUG, False)
+    rel_c = emitted(CONSTANT_DEBUG, True)
+
+    -- Both dev and release fold NOTE to the exact static String constant:
+    -- `Pair { name = "a\nb", value = 9 }` (33 bytes, 33 code points).
+    expected_static = "BLORP_STATIC_STRING(blorp_k_0_0,33,33,{80,97,105,114,32,123,32,110,97,109,101,32,61,32,34,97,92,110,98,34,44,32,118,97,108,117,101,32,61,32,57,32,125});"
+
+    dev_c
+        .has_text(expected_static)
+        .and(rel_c.has_text(expected_static))
+
+
+TESTS: TestSuite = {
+    description = "debug.log and debug.to_string C emission and CTFE",
+    tests = [
+        ("dev mode emits debug.log and helper", test_dev_mode_emits_debug_log_and_helper),
+        (
+            "release mode elides discarded debug.log and its argument",
+            test_release_mode_elides_discarded_debug_log_and_its_argument
+        ),
+        (
+            "release mode reduces value-position debug.log to its argument",
+            test_release_mode_reduces_value_position_debug_log_to_its_argument
+        ),
+        (
+            "debug.to_string survives release and emits quoting helper",
+            test_debug_to_string_survives_release_and_emits_quoting_helper
+        ),
+        (
+            "release mode elides Void debug.log in if branch",
+            test_release_mode_elides_void_debug_log_in_if_branch
+        ),
+        (
+            "CTFE evaluates debug.to_string and elides debug.log",
+            test_ctfe_evaluates_debug_to_string_and_elides_debug_log
+        )
+    ]
+}

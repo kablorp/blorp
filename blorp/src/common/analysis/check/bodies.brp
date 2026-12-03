@@ -152,6 +152,7 @@ import:
             LambdaBody,
             DerivedEqualityBody,
             DerivedTupleEquality,
+            DebugFormatBody,
             InitializerBody
         ),
         BodyRoot(FunctionRoot, InitializerRoot),
@@ -257,7 +258,10 @@ import:
         with_literal,
         lookup_binding,
         CallableBinding
-    ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction
+    ./signatures:
+        AcceptedBody(BuiltinBody, MatchBody, ValueBody),
+        AcceptedFunction,
+        is_debug_log_function
     ./traits: TraitAvailability
 
 
@@ -625,6 +629,48 @@ private fixed union VoidPosition:
     ConcurrentTaskValue
 
 
+-- Direct `debug.log(...)` calls are allowed in statement positions even though
+-- `debug.log[T](value: T) -> T` returns `T` (DEBUG_PLAN.md, D1a).
+private pure func is_debug_log_call(value: CheckedExpr, signatures: List[AcceptedFunction]) -> Bool:
+    match value.form:
+        InvokeFunction(call):
+            match call.target:
+                UserFunction(id, _): id.is_debug_log_function(signatures)
+                _: False
+        _:
+            False
+
+
+private record NormalizedStatementValue {
+    statements: List[CheckedStatement],
+    value: CheckedExpr
+}
+
+
+-- When a Void-typed branch or arm accepted a direct `debug.log(...)` call,
+-- discard it as a statement so the branch/arm result stays Void and `--release`
+-- erases even a Void-typed `debug.log(expr)` completely.
+private pure func normalize_statement_debug_log(
+    statements: List[CheckedStatement],
+    value: CheckedExpr,
+    expectation: ValueExpectation,
+    signatures: List[AcceptedFunction]
+) -> NormalizedStatementValue:
+    discarded: Bool = match expectation:
+        StatementValue | StatementArm | AbsentElseBranch(_) | TaskStatementValue:
+            value.is_debug_log_call(signatures)
+        UntypedValue | ConditionValue(_) | CheckedAgainst(_, _) | VoidTail:
+            False
+
+    if discarded:
+        {
+            statements = statements.append(DiscardExpression(value)),
+            value = { form = LiteralVoid, value_type = VoidType, span = value.span }
+        }
+    else:
+        { statements = statements, value = value }
+
+
 private pure func statement_value(
     scope: List[ScopedValue],
     written: ValueExpression,
@@ -634,7 +680,7 @@ private pure func statement_value(
 ) -> Result[CheckedValueResult, CheckError]:
     value ?= scope.synthesize_value(written, None, context, lambdas, resolve_lambda_block)
 
-    if value.value.value_type == VoidType:
+    if (value.value.value_type == VoidType).or(value.value.is_debug_log_call(context.signatures)):
         Ok(value)
     else:
         rejection: CheckError = match position:
@@ -773,14 +819,20 @@ private pure func resolve_join_arms(
                                 ConditionValue(_) | CheckedAgainst(_, _) | StatementValue | StatementArm | AbsentElseBranch(_) | VoidTail | TaskStatementValue:
                                     progress.expectation
 
+                            normalized = prefix.block.statements.normalize_statement_debug_log(
+                                value.value,
+                                progress.expectation,
+                                context.signatures
+                            )
+
                             written.resolve_join_arms(
                                 match_context,
                                 {
                                     arms = progress.arms.append({
                                         id = match_arm_id(progress.arms.length()),
                                         inputs = prefix.inputs,
-                                        statements = prefix.block.statements,
-                                        value = value.value
+                                        statements = normalized.statements,
+                                        value = normalized.value
                                     }),
                                     cases = progress.cases.concat(prefix.rows),
                                     lambdas = value.lambdas,
@@ -1120,14 +1172,21 @@ private pure func resolve_if_branch(
                         _:
                             Err(value_error(written.span, IfBranchWithoutValue))
 
+    normalized = prefix.statements.normalize_statement_debug_log(
+        resolved.value,
+        expectation,
+        context.signatures
+    )
+
     Ok({
         block = { prefix |
             bindings = resolved.bindings,
             lambdas = resolved.lambdas,
+            statements = normalized.statements,
             reassigned = resolved.reassigned,
             uses = prefix.uses.concat(resolved.uses)
         },
-        value = resolved.value
+        value = normalized.value
     })
 
 
@@ -2979,7 +3038,7 @@ private pure func reach_method(
                 -- Structural-equality templates are seeds, lambdas belong to
                 -- the body that creates them, and no initializer implements a
                 -- trait member.
-                LambdaBody(_) | DerivedEqualityBody(_) | InitializerBody(_):
+                LambdaBody(_) | DerivedEqualityBody(_) | DebugFormatBody | InitializerBody(_):
                     queue
                 -- A tuple's template is built on request and compares its elements
                 -- through the member, so any implementation of it can run.
