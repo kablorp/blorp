@@ -295,15 +295,44 @@ done.
     The plan's "Handing this plan to an implementer" lists which landings
     are ready to brief.
 
+- **Capabilities and permissions:** [`CAPABILITIES_PLAN.md`](CAPABILITIES_PLAN.md).
+  - **Status:** revision 3 on 2026-12-03, after parser, soundness, and
+    ergonomics reviews plus second-round blocker checks (all blockers and
+    should-fixes closed). Keith settled the design and decisions C1 to C5:
+    - default-deny OS access; explicit unbracketed `allow` (reserved
+      keywords `allow`/`disallow`) in any application module (Option 2,
+      monotonic non-escalation; `disallow` only inside `allow`; libraries
+      and dependencies cannot write `allow`);
+    - Model A compiler-computed capability summaries over a `fixed record
+      PermissionSet` of `Bool`s, with concrete impure `var` forbidden and
+      full callable/trait/closure/constant dataflow;
+    - 10 permissions (`Console`, `Terminal`, `FileRead`, `FileWrite`,
+      `Process`, `Environment`, `Clock`, `Random`, plus planned `Network`
+      and `Foreign`), with `terminal_size` in `Terminal` (C1) and
+      `process.find_program` in `Process` (C2);
+    - Policy 1 lent resources (`OperationAuthority`: `Requires`,
+      `LentResource`, `RuntimeFault`) enforced exhaustively on
+      `SystemOperation` / `RuntimeContract.effect` and verified against
+      explicit stdlib `builtin("label", ...)` declarations;
+    - `?=` permitted inside top-level `allow`/`disallow` with per-segment
+      desugaring (C4);
+    - `foreign func` restricted to application code (forbidden in
+      dependencies), with first-party device support moving to core Blorp
+      builtin libraries (C5, amending LD8/LD9 and `FFI_PLAN.md`);
+    - future manifests: optional app `restrict-to` and deny-by-default
+      dependency ceilings required to be a subset of `restrict-to`.
+  - **Next:** landing C0 (with LD9 as a prerequisite before C3).
+
 - **Library domains: web services, games, TUIs and audio:**
   [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md).
   - **Status:** approved by Keith on 2026-12-02: LD1 to LD7 as
-    recommended, LD8 adopted, and LD9 in his own words:
+    recommended, LD8 adopted, and LD9 in his own words (LD8 and LD9 amended
+    on 2026-12-03 by C5):
     - TUIs first, then networking, with audio after the FFI on the games
       track (LD1);
     - blocking and cancellable operations, such as sockets, are runtime
-      natives, and prompt platform interfaces, such as the audio device,
-      are `foreign func` adapters (LD2);
+      natives, and prompt platform interfaces were `foreign func` adapters
+      (LD2; first-party devices amended to core Blorp builtins by C5);
     - no TLS for now (LD3);
     - a `first:` branch may be one call on a lent resource, and accepted
       connections fan out through a library function (LD4);
@@ -311,13 +340,15 @@ done.
       drains (LD5);
     - the legacy library's modules for these domains are ported to
       today's rules, from `01af568c7` (LD6, LD7);
-    - devices (windows, audio, gamepads, the GPU) come through first-party
-      FFI adapters outside the standard library, which keeps algorithms,
-      shared types and the portable OS services, the terminal and sockets
-      among them (LD8). `GAMES_PLAN.md`'s W3 follows;
-    - `foreign func` is the only way out of Blorp a program controls, and
-      `builtin(...)` bodies are allowed only in the standard library, which
-      `check` must enforce (LD9, G35).
+    - devices (windows, audio, gamepads, the GPU) originally went through
+      first-party FFI adapters outside the standard library (LD8), then
+      amended on 2026-12-03 (`CAPABILITIES_PLAN.md`, C5) to be core Blorp
+      builtin libraries with narrow permissions and zero copy latency;
+      `GAMES_PLAN.md`'s W3 follows;
+    - `foreign func` is application-only (amended from "a program or its
+      dependencies" by C5 on 2026-12-03), and `builtin(...)` bodies are
+      allowed only in the standard library, which `check` must enforce
+      (LD9, G35).
 
     Keith added two rules: no third-party code, as `pkg/` once linked, and
     no dimensions (sizes in types) in this effort.
@@ -369,11 +400,13 @@ done.
 
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
-    ergonomics review. It puts G35's guarantee first, settles the spelling
-    (`private foreign func ... = "symbol"` and a `foreign:` stanza), adds
-    no `blocking` mark, adds an adapter-owned thread and the full
-    no-unwinding rule to the contract, and lays out F0, F1a, F1b, F2 and
-    F3 with ceilings.
+    ergonomics review; amended on 2026-12-03 (`CAPABILITIES_PLAN.md`, C5) to
+    restrict `foreign func` to application code (forbidden in dependencies)
+    and move first-party device libraries to core Blorp builtins. It puts
+    G35's guarantee first, settles the spelling (`private foreign func ... =
+    "symbol"` and a `foreign:` stanza), adds no `blocking` mark, adds an
+    adapter-owned thread and the full no-unwinding rule to the contract, and
+    lays out F0, F1a, F1b, F2 and F3 with ceilings.
   - **Next:** Keith's decisions FX1 to FX6. FX6 revises G11: sources compile
     where they sit, so headers beside them are found.
 
