@@ -547,15 +547,18 @@ static int stale(void) {
 
 /* Waits that parties on other threads end while their fibers park, RACE_ROUNDS of them over the carriers' fibers, one
  * fiber per carrier. Each fiber publishes its wait's generation, jitters, and parks; each party polls the fibers it
- * serves, jitters, and ends every new wait it sees. A party that ends a wait records it, and two records for one wait
- * fail at once; a lost wake leaves a fiber parked, which the watchdog reports. With one party per fiber, the wake races
- * the park; with PARTIES per fiber, the parties also race each other to end it. */
-enum { RACE_ROUNDS = 100000, PARTIES = 4, JITTER_MASK = 1023, DOUBLE_END_EXIT = 4 };
+ * serves, jitters, and ends every new wait it sees, with an outcome that names the generation and the party. A fiber
+ * that reads another wait's outcome fails at once, a second winner for one wait fails at once, and after the race each
+ * wait's outcome must name the party that won it. A lost wake leaves a fiber parked, which the watchdog reports. With
+ * one party per fiber, the wake races the park; with PARTIES per fiber, the parties also race each other to end it. */
+enum { RACE_ROUNDS = 100000, PARTIES = 4, JITTER_MASK = 1023, DOUBLE_END_EXIT = 4, PARTY_BITS = 8 };
 static _Atomic uint64_t published[MAX_CARRIERS];
 static struct blorp_fiber *racers[MAX_CARRIERS];
-static atomic_char *ends;
+static atomic_char *winners; /* each wait's winning party plus one, or 0 */
+static int64_t *outcomes;    /* each wait's outcome, as its fiber read it */
 static atomic_int racing;
 static int party_count, rounds_each;
+static int64_t race_outcome(uint64_t generation, int party) { return (int64_t)(generation << PARTY_BITS | (uint64_t)party); }
 static void race_entry(struct task *task) {
     struct blorp_fiber *const self = task->fiber;
     uint64_t random = RANDOM_SEED * (uint64_t)(task->index + 1);
@@ -565,8 +568,9 @@ static void race_entry(struct task *task) {
         atomic_store_explicit(&published[task->index], generation, memory_order_release);
         jitter(&random, JITTER_MASK);
         blorp_fiber_park(self);
-        const int64_t winner = blorp_wait_outcome(self, generation);
-        assert(winner >= 0 && winner < party_count);
+        const int64_t outcome = blorp_wait_outcome(self, generation);
+        assert((uint64_t)outcome >> PARTY_BITS == generation);
+        outcomes[(size_t)task->index * (size_t)rounds_each + (size_t)round] = outcome;
     }
     atomic_fetch_sub(&racing, 1);
 }
@@ -583,9 +587,11 @@ static void *party_main(void *argument) {
             seen[fiber] = generation;
             found = 1;
             jitter(&random, JITTER_MASK);
-            const enum blorp_wait_claim claim = blorp_wait_end(racers[fiber], generation, party_count == 1 ? 0 : party);
+            const enum blorp_wait_claim claim = blorp_wait_end(racers[fiber], generation, race_outcome(generation, party));
             if (claim == BLORP_WAIT_LOST) continue;
-            if (atomic_fetch_add(&ends[(size_t)fiber * (size_t)rounds_each + generation - 1], 1) != 0) {
+            atomic_char *const winner = &winners[(size_t)fiber * (size_t)rounds_each + generation - 1];
+            char unended = 0;
+            if (!atomic_compare_exchange_strong(winner, &unended, (char)(party + 1))) {
                 fprintf(stderr, "wait %llu of fiber %d was ended twice\n", (unsigned long long)generation, fiber);
                 _exit(DOUBLE_END_EXIT);
             }
@@ -599,7 +605,9 @@ static int race(int carriers_used, int parties) {
     use_carriers(carriers_used);
     party_count = parties;
     rounds_each = RACE_ROUNDS / carriers_used;
-    ends = calloc((size_t)RACE_ROUNDS, sizeof *ends);
+    const size_t waits = (size_t)rounds_each * (size_t)carriers_used;
+    winners = calloc(waits, sizeof *winners);
+    outcomes = calloc(waits, sizeof *outcomes);
     atomic_store(&racing, carriers_used);
     for (int index = 0; index < carriers_used; index++) racers[index] = spawn(index, race_entry);
     const int threads = parties == 1 ? carriers_used : parties;
@@ -607,8 +615,12 @@ static int race(int carriers_used, int parties) {
     for (int index = 0; index < threads; index++) pthread_create(&ids[index], NULL, party_main, (void *)(intptr_t)index);
     run_carriers();
     for (int index = 0; index < threads; index++) pthread_join(ids[index], NULL);
-    for (size_t index = 0; index < (size_t)rounds_each * (size_t)carriers_used; index++) assert(atomic_load(&ends[index]) == 1);
-    free(ends);
+    for (size_t index = 0; index < waits; index++) {
+        const int winner = atomic_load(&winners[index]) - 1;
+        assert(winner >= 0 && outcomes[index] == race_outcome(index % (size_t)rounds_each + 1, winner));
+    }
+    free(winners);
+    free(outcomes);
     return 0;
 }
 
