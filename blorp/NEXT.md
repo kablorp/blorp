@@ -295,15 +295,16 @@ done.
     The plan's "Handing this plan to an implementer" lists which landings
     are ready to brief.
 
-- **Capabilities and permissions:** [`CAPABILITIES_PLAN.md`](CAPABILITIES_PLAN.md).
-  - **Status:** revision 3 on 2026-12-03, after parser, soundness, and
+- **Permissions:** [`PERMISSIONS_PLAN.md`](PERMISSIONS_PLAN.md).
+  - **Status:** revision 4 on 2026-12-03, after parser, soundness, and
     ergonomics reviews plus second-round blocker checks (all blockers and
-    should-fixes closed). Keith settled the design and decisions C1 to C5:
+    should-fixes closed). Keith settled the design, naming ("Permissions"),
+    and decisions C1 to C5:
     - default-deny OS access; explicit unbracketed `allow` (reserved
       keywords `allow`/`disallow`) in any application module (Option 2,
       monotonic non-escalation; `disallow` only inside `allow`; libraries
       and dependencies cannot write `allow`);
-    - Model A compiler-computed capability summaries over a `fixed record
+    - Model A compiler-computed permission summaries over a `fixed record
       PermissionSet` of `Bool`s, with concrete impure `var` forbidden and
       full callable/trait/closure/constant dataflow;
     - 10 permissions (`Console`, `Terminal`, `FileRead`, `FileWrite`,
@@ -342,7 +343,7 @@ done.
       today's rules, from `01af568c7` (LD6, LD7);
     - devices (windows, audio, gamepads, the GPU) originally went through
       first-party FFI adapters outside the standard library (LD8), then
-      amended on 2026-12-03 (`CAPABILITIES_PLAN.md`, C5) to be core Blorp
+      amended on 2026-12-03 (`PERMISSIONS_PLAN.md`, C5) to be core Blorp
       builtin libraries with narrow permissions and zero copy latency;
       `GAMES_PLAN.md`'s W3 follows;
     - `foreign func` is application-only (amended from "a program or its
@@ -400,7 +401,7 @@ done.
 
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
-    ergonomics review; amended on 2026-12-03 (`CAPABILITIES_PLAN.md`, C5) to
+    ergonomics review; amended on 2026-12-03 (`PERMISSIONS_PLAN.md`, C5) to
     restrict `foreign func` to application code (forbidden in dependencies)
     and move first-party device libraries to core Blorp builtins. It puts
     G35's guarantee first, settles the spelling (`private foreign func ... =

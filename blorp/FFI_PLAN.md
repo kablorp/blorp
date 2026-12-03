@@ -9,7 +9,7 @@ Proposed: Keith decides FX1 to FX6.
   review (1 blocker, 8 should-fixes, 2 nits). All were taken ("Process").
   The blocker revises G11, so FX6 asks Keith.
 - **Revision 3,** 2026-12-03: records Keith's C5 amendment
-  (`CAPABILITIES_PLAN.md`): `foreign func` is restricted to application code
+  (`PERMISSIONS_PLAN.md`): `foreign func` is restricted to application code
   (forbidden in dependencies, gated by `allow Foreign:`), and first-party
   device libraries (windows, audio, etc.) move to core Blorp builtin
   libraries rather than FFI adapters.
@@ -24,10 +24,10 @@ what W2 left open. W2's tables (types and copies, the CBOR profile,
 Keith, 2026-12-02 (G35, `LIBRARY_DOMAINS_PLAN.md` LD9): **the runtime's
 natives are the standard library's way out of Blorp, and `foreign func` is
 the only way out a program or its dependencies control.**
-**Amendment (Keith, 2026-12-03, `CAPABILITIES_PLAN.md` C5):** `foreign func`
+**Amendment (Keith, 2026-12-03, `PERMISSIONS_PLAN.md` C5):** `foreign func`
 is restricted to **application code** (forbidden in dependencies, and gated
-by `allow Foreign:` once capabilities land), so dependencies remain closed
-under Blorp's static capability model. First-party device support (windows,
+by `allow Foreign:` once permissions land), so dependencies remain closed
+under Blorp's static permission model. First-party device support (windows,
 audio, etc.) will ship as core Blorp builtin libraries rather than FFI
 adapters, avoiding FFI List-copy latency and exposing narrow device
 permissions.

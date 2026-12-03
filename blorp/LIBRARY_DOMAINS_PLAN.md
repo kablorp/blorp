@@ -18,7 +18,7 @@ Status: approved, 2026-12-02. Direction only: no landings yet.
   corrects step 2: W6's float bits need compiler labels before W5's L2.
 - **Revision 8,** 2026-12-02: LD5's C sketch names its symbols for its
   module, as `FFI_PLAN.md` proposes (FX4).
-- **Revision 9,** 2026-12-03: Keith's C5 amendment (`CAPABILITIES_PLAN.md`)
+- **Revision 9,** 2026-12-03: Keith's C5 amendment (`PERMISSIONS_PLAN.md`)
   supersedes LD8's FFI-adapter placement for first-party devices and restricts
   `foreign func` to application code (see "Decisions").
 
@@ -522,10 +522,10 @@ builtin can only be used in the standard library. That needs to be
 checked" (LD9). Then, on the compiler's builtins: "Use library
 functions".
 
-**Keith, 2026-12-03 (`CAPABILITIES_PLAN.md`, C5 — amends LD8 and LD9):**
+**Keith, 2026-12-03 (`PERMISSIONS_PLAN.md`, C5 — amends LD8 and LD9):**
 "`foreign func` MUST be defined in application code" (forbidden in
 dependencies, because C in dependencies runs against the grain of
-capabilities). First-party device libraries (windows, audio, gamepads, the
+permissions). First-party device libraries (windows, audio, gamepads, the
 GPU) will instead be core Blorp builtin libraries—avoiding FFI List-copying
 latency and exposing narrow device permissions (such as `Window` and
 `Audio`) with Policy 1 lent resources. Conditional runtime emission and
