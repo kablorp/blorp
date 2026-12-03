@@ -266,15 +266,32 @@ typedef struct blorp_l_0_s *strings_list;
 /* The codes the library decodes, as literals, independently of the runtime's enums: an entry's error tags, the
  * reply's tag byte, and run's TerminalHeld, tag 8 with detail 0. */
 enum { INPUT_NOT_A_TERMINAL_CODE = 1, IN_USE_CODE = 2, OUTPUT_NOT_A_TERMINAL_CODE = 3 };
-enum { TYPED = 0, NOTHING_YET = 1, RESUMED = 2, END_OF_INPUT = 3 };
+enum { TYPED = 0, NOTHING_YET = 1, RESUMED = 2, END_OF_INPUT = 3, RESIZED = 4 };
 enum { TERMINAL_HELD_CODE = 8 };
+enum {
+    MODE_MOUSE_CLICKS = 2,
+    MODE_MOUSE_DRAGS = 4,
+    MODE_MOUSE_MOTION = 8,
+    MODE_PASTE = 16,
+    MODE_FOCUS = 32
+};
 enum { NANOSECONDS_PER_MILLISECOND = 1000000, A_DAY_IN_MILLISECONDS = 86400000 };
 /* Every process a case starts ends within these, so a missing restore or wake fails the case instead of hanging
  * it. A session's waits for an event are shorter, so its shell reports first. */
 enum { CASE_ALARM_SECONDS = 40, CHILD_ALARM_SECONDS = 20, EVENT_MILLISECONDS = 5000 };
-/* xterm's alternate screen and cursor, as literals, independently of the runtime's escapes. */
-#define ENTER_SCREEN "\x1b[?1049h\x1b[?25l"
-#define LEAVE_SCREEN "\x1b[?1049l\x1b[?25h"
+/* xterm's alternate screen, cursor, auto-wrap and modes, as literals, independently of the runtime's escapes. */
+#define ENTER_SCREEN "\x1b[?1049h\x1b[?25l\x1b[?7l"
+#define LEAVE_SCREEN "\x1b[?7h\x1b[?1049l\x1b[?25h"
+#define ENTER_CLICKS "\x1b[?1000h\x1b[?1006h"
+#define LEAVE_CLICKS "\x1b[?1006l\x1b[?1000l"
+#define ENTER_DRAGS "\x1b[?1002h\x1b[?1006h"
+#define LEAVE_DRAGS "\x1b[?1006l\x1b[?1002l"
+#define ENTER_MOTION "\x1b[?1003h\x1b[?1006h"
+#define LEAVE_MOTION "\x1b[?1006l\x1b[?1003l"
+#define ENTER_PASTE "\x1b[?2004h"
+#define LEAVE_PASTE "\x1b[?2004l"
+#define ENTER_FOCUS "\x1b[?1004h"
+#define LEAVE_FOCUS "\x1b[?1004l"
 /* A marker a case or its shell writes to the terminal: once the controller has given it back, it has given back
  * everything before it. A key that signals discards output the controller has not read, and so does a session's end
  * on Linux, so a session marks before each and checks what its terminal showed up to the last mark. */
@@ -425,8 +442,18 @@ static int64_t entry_code(int screen) {
 
 /* The entry of every process a case starts from here on: a case that sets it does so before it starts any. */
 static int entering_the_screen = 0;
+static int64_t entering_modes = -1;
+
+static int64_t enter_modes_code(int64_t mask) {
+    int64_t error = 0;
+    const uint8_t entered = blorp_terminal_enter_screen_modes(mask, &error);
+    return entered == BLORP_FS_SUCCEEDED ? 0 : error;
+}
 
 static int64_t enter_code(void) {
+    if (entering_modes >= 0) {
+        return enter_modes_code(entering_modes);
+    }
     return entry_code(entering_the_screen);
 }
 
@@ -1401,6 +1428,8 @@ static void read_and_report(int report) {
         if (input.tag == RESUMED) {
             write_all(STDOUT_FILENO, "R", 1);
             say(report, 'r');
+        } else if (input.tag == RESIZED) {
+            say(report, 'w');
         }
     }
 }
@@ -2115,6 +2144,248 @@ static void screen_sigstop(void) { on_the_screen(sigstop_then_fg, ENTER_SCREEN "
 static void screen_ctrl_c(void) { on_the_screen(ctrl_c, ENTER_SCREEN "F" MARK LEAVE_SCREEN); }
 static void screen_background_entry(void) { on_the_screen(background_entry_then_fg, ENTER_SCREEN "F" LEAVE_SCREEN); }
 
+/* ---- screen modes and Resized (TU-E) ---- */
+
+static void screen_modes_enter_and_leave_each_combination(void) {
+    const struct {
+        int64_t mask;
+        const char *expected;
+        const char *what;
+    } combinations[] = {
+        {0, ENTER_SCREEN "frame" LEAVE_SCREEN, "zero mode mask"},
+        {MODE_MOUSE_CLICKS, ENTER_SCREEN ENTER_CLICKS "frame" LEAVE_CLICKS LEAVE_SCREEN, "mouse clicks"},
+        {MODE_MOUSE_DRAGS, ENTER_SCREEN ENTER_DRAGS "frame" LEAVE_DRAGS LEAVE_SCREEN, "mouse drags"},
+        {MODE_MOUSE_MOTION, ENTER_SCREEN ENTER_MOTION "frame" LEAVE_MOTION LEAVE_SCREEN, "mouse motion"},
+        {MODE_PASTE, ENTER_SCREEN ENTER_PASTE "frame" LEAVE_PASTE LEAVE_SCREEN, "bracketed paste"},
+        {MODE_FOCUS, ENTER_SCREEN ENTER_FOCUS "frame" LEAVE_FOCUS LEAVE_SCREEN, "focus reports"},
+        {MODE_MOUSE_MOTION | MODE_PASTE | MODE_FOCUS,
+         ENTER_SCREEN ENTER_MOTION ENTER_PASTE ENTER_FOCUS "frame" LEAVE_FOCUS LEAVE_PASTE LEAVE_MOTION LEAVE_SCREEN,
+         "all modes together"},
+    };
+    for (size_t index = 0; index < sizeof combinations / sizeof combinations[0]; index++) {
+        const struct terminal terminal = terminal_on_input(1);
+        const struct termios original = settings_of(STDIN_FILENO);
+        REQUIRE(enter_modes_code(combinations[index].mask) == 0, combinations[index].what);
+        REQUIRE(is_raw_from(STDIN_FILENO, &original), "screen modes did not set raw settings");
+        REQUIRE(fputs("frame", stdout) >= 0, "fputs");
+        leave();
+        REQUIRE(is_as(STDIN_FILENO, &original), "leaving screen modes did not restore settings");
+        expect_shown(terminal.controller, terminal.device, combinations[index].expected, combinations[index].what);
+        REQUIRE(close(terminal.device) == 0 && close(terminal.controller) == 0, "close");
+    }
+}
+
+#define ENTER_MODES_SAMPLE ENTER_SCREEN ENTER_DRAGS ENTER_PASTE ENTER_FOCUS
+#define LEAVE_MODES_SAMPLE LEAVE_FOCUS LEAVE_PASTE LEAVE_DRAGS LEAVE_SCREEN
+
+static void screen_modes_each_ending(void) {
+    entering_modes = MODE_MOUSE_DRAGS | MODE_PASTE | MODE_FOCUS;
+    const char *const dropped = ENTER_MODES_SAMPLE LEAVE_MODES_SAMPLE;
+    const char *const flushed = ENTER_MODES_SAMPLE "frame" LEAVE_MODES_SAMPLE;
+    REQUIRE(exited_with(status_after_ending(exit_one, flushed, "exit(1) with screen modes"), 1),
+            "exit(1) with screen modes did not exit 1");
+    const struct {
+        int number;
+        const char *what;
+    } endings[] = {{SIGINT, "SIGINT with screen modes"},
+                   {SIGQUIT, "SIGQUIT with screen modes"},
+                   {SIGTERM, "SIGTERM with screen modes"},
+                   {SIGHUP, "SIGHUP with screen modes"},
+                   {SIGABRT, "SIGABRT with screen modes"}};
+    for (size_t index = 0; index < sizeof endings / sizeof endings[0]; index++) {
+        ending_signal = endings[index].number;
+        const int status = status_after_ending(raise_the_signal, dropped, endings[index].what);
+        REQUIRE(ended_by(status, endings[index].number), endings[index].what);
+    }
+    const int faulted = status_after_ending(fault_the_program, flushed, "a fault with screen modes");
+    REQUIRE(ended_by(faulted, SIGABRT), "a fault with screen modes did not end by SIGABRT");
+    const int interrupted = status_after_ending(call_exit_interrupted, flushed, "exit_interrupted with screen modes");
+    REQUIRE(ended_by(interrupted, SIGINT), "exit_interrupted with screen modes did not end by SIGINT");
+    entering_modes = -1;
+}
+
+static void screen_modes_ctrl_z_then_fg(void) {
+    entering_modes = MODE_MOUSE_DRAGS | MODE_PASTE | MODE_FOCUS;
+    on_the_screen(ctrl_z_then_fg,
+                  ENTER_MODES_SAMPLE "F" MARK LEAVE_MODES_SAMPLE ENTER_MODES_SAMPLE "R" LEAVE_MODES_SAMPLE);
+    entering_modes = -1;
+}
+
+static void screen_modes_sigstop(void) {
+    entering_modes = MODE_MOUSE_DRAGS | MODE_PASTE | MODE_FOCUS;
+    on_the_screen(sigstop_then_fg, ENTER_MODES_SAMPLE "F" MARK "R" LEAVE_MODES_SAMPLE);
+    entering_modes = -1;
+}
+
+static void screen_modes_output_not_a_terminal(void) {
+    const struct terminal terminal = terminal_on_input(0);
+    const struct termios original = settings_of(STDIN_FILENO);
+    int output[2];
+    REQUIRE(pipe(output) == 0 && fcntl(output[0], F_SETFL, O_NONBLOCK) == 0, "pipe");
+    put_on(output[1], STDOUT_FILENO);
+    REQUIRE(enter_modes_code(MODE_MOUSE_CLICKS | MODE_PASTE) == OUTPUT_NOT_A_TERMINAL_CODE,
+            "screen modes on a pipe stdout is not OutputNotATerminal");
+    REQUIRE(is_as(STDIN_FILENO, &original), "refused screen modes changed the terminal");
+    char byte;
+    REQUIRE(read(output[0], &byte, 1) < 0 && errno == EAGAIN, "refused screen modes wrote to stdout");
+    expect_shown(terminal.controller, terminal.device, "", "refused screen modes wrote to the terminal");
+}
+
+static void two_resizes_in_child(void) {
+    terminal_on_input(0);
+    enter();
+    REQUIRE(raise(SIGWINCH) == 0 && raise(SIGWINCH) == 0, "raise SIGWINCH");
+    const struct input first = read_within(EVENT_MILLISECONDS);
+    REQUIRE(first.tag == RESIZED && first.length == 0, "two SIGWINCHs did not report Resized");
+    const struct input second = read_within(100);
+    REQUIRE(second.tag == NOTHING_YET, "two SIGWINCHs reported Resized twice");
+    leave();
+}
+
+static void two_resizes_report_one_resized(void) {
+    const int status = status_of_child(two_resizes_in_child);
+    REQUIRE(exited_with(status, 0), "two resizes did not report one Resized");
+}
+
+static void resize_on_another_thread(void) {
+    terminal_on_input(0);
+    enter();
+    atomic_store(&input_waits, 0);
+    pthread_t reader;
+    REQUIRE(pthread_create(&reader, NULL, read_until_resumed, NULL) == 0, "pthread_create");
+    while (atomic_load(&input_waits) == 0) {
+        (void)poll(NULL, 0, 1);
+    }
+    const int64_t start = milliseconds_now();
+    REQUIRE(raise(SIGWINCH) == 0, "raise SIGWINCH");
+    REQUIRE(pthread_join(reader, NULL) == 0, "pthread_join");
+    REQUIRE(woken_input.tag == RESIZED && woken_input.length == 0, "SIGWINCH did not wake read_input with Resized");
+    REQUIRE(milliseconds_now() - start < 2000, "read_input waited past SIGWINCH");
+    leave();
+}
+
+static void resize_wakes_another_threads_wait(void) {
+    const int status = status_of_child(resize_on_another_thread);
+    REQUIRE(exited_with(status, 0), "SIGWINCH did not wake another thread's read_input");
+}
+
+static void ctrl_z_resize_then_fg(void) {
+    enter_in_the_foreground();
+    ctrl_z();
+    const struct winsize resized = {40, 120, 0, 0};
+    REQUIRE(ioctl(session_controller, TIOCSWINSZ, &resized) == 0, "TIOCSWINSZ");
+    REQUIRE(kill(-program, SIGWINCH) == 0, "SIGWINCH");
+    foreground_continue();
+    expect_report('r', "fg after resize during stop did not report Resumed");
+    REQUIRE(is_raw_from(STDIN_FILENO, &session_original), "fg did not make the terminal raw");
+    expect_quiet(300, "a resize during a stop reported Resized or another Resumed");
+    end_the_program();
+}
+
+static void resize_during_stop_reports_only_resumed(void) {
+    lead_the_terminal_session(ctrl_z_resize_then_fg);
+}
+
+static void stale_resize_in_child(void) {
+    terminal_on_input(0);
+    enter();
+    REQUIRE(raise(SIGWINCH) == 0, "raise SIGWINCH");
+    leave();
+    enter();
+    const struct input input = read_within(100);
+    REQUIRE(input.tag == NOTHING_YET, "an earlier scope's resize reported Resized");
+    leave();
+}
+
+static void stale_resize_reports_nothing(void) {
+    const int status = status_of_child(stale_resize_in_child);
+    REQUIRE(exited_with(status, 0), "a stale resize was reported");
+}
+
+static void bell_without_flag_in_child(void) {
+    const struct terminal terminal = terminal_on_input(0);
+    enter();
+    atomic_store(&input_waits, 0);
+    pthread_t reader;
+    REQUIRE(pthread_create(&reader, NULL, read_until_resumed, NULL) == 0, "pthread_create");
+    while (atomic_load(&input_waits) == 0) {
+        (void)poll(NULL, 0, 1);
+    }
+    /* Ring the doorbell with neither flag set: read_input must drain it and keep waiting. */
+    blorp_terminal_wake();
+    (void)poll(NULL, 0, 80);
+    write_all(terminal.controller, "k", 1);
+    REQUIRE(pthread_join(reader, NULL) == 0, "pthread_join");
+    REQUIRE(typed(&woken_input, "k"), "a bare wake bell ended read_input instead of waiting for the key");
+    leave();
+}
+
+static void bell_with_no_flag_keeps_waiting(void) {
+    const int status = status_of_child(bell_without_flag_in_child);
+    REQUIRE(exited_with(status, 0), "a wake bell with no flag did not keep waiting");
+}
+
+static int report_controller = -1;
+
+/* Waits until the controller sees the disable sequence, then sends an in-flight report 5 ms later. */
+static const char *report_disable = NULL;
+static const char *report_payload = NULL;
+
+static void *send_in_flight_report(void *unused) {
+    (void)unused;
+    char seen[256];
+    size_t length = 0;
+    const size_t disable_length = strlen(report_disable);
+    while (length < sizeof seen) {
+        struct pollfd wait = {report_controller, POLLIN, 0};
+        REQUIRE(poll(&wait, 1, EVENT_MILLISECONDS) == 1, "controller did not see mode disable");
+        const ssize_t received = read(report_controller, seen + length, 1);
+        REQUIRE(received == 1, "read controller");
+        length++;
+        if (length >= disable_length && memcmp(seen + length - disable_length, report_disable, disable_length) == 0) {
+            break;
+        }
+    }
+    (void)poll(NULL, 0, 5);
+    write_all(report_controller, report_payload, strlen(report_payload));
+    return NULL;
+}
+
+static void drain_report_in_child(int64_t mode, const char *disable, const char *payload) {
+    const struct terminal terminal = terminal_on_input(1);
+    const struct termios original = settings_of(STDIN_FILENO);
+    report_controller = terminal.controller;
+    report_disable = disable;
+    report_payload = payload;
+    REQUIRE(enter_modes_code(mode) == 0, "enter report mode");
+    pthread_t sender;
+    REQUIRE(pthread_create(&sender, NULL, send_in_flight_report, NULL) == 0, "pthread_create");
+    leave();
+    REQUIRE(pthread_join(sender, NULL) == 0, "pthread_join");
+    REQUIRE(is_as(STDIN_FILENO, &original), "leave did not restore settings after draining reports");
+    /* Switch off ICANON briefly so even a partial line without '\n' (like an SGR mouse report) is readable. */
+    struct termios peek = original;
+    peek.c_lflag &= ~(tcflag_t)ICANON;
+    peek.c_cc[VMIN] = 0;
+    peek.c_cc[VTIME] = 0;
+    REQUIRE(tcsetattr(STDIN_FILENO, TCSANOW, &peek) == 0, "tcsetattr peek");
+    char leftover[64];
+    const ssize_t leaked = read(STDIN_FILENO, leftover, sizeof leftover);
+    REQUIRE(leaked == 0 || (leaked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)),
+            "an in-flight report remained in stdin after leave");
+    REQUIRE(close(terminal.device) == 0 && close(terminal.controller) == 0, "close");
+}
+
+static void mouse_exit_drain_in_child(void) {
+    drain_report_in_child(MODE_MOUSE_CLICKS, LEAVE_CLICKS, "\x1b[<0;10;5M");
+    drain_report_in_child(MODE_FOCUS, LEAVE_FOCUS, "\x1b[O");
+}
+
+static void mouse_exit_drains_in_flight_report(void) {
+    const int status = status_of_child(mouse_exit_drain_in_child);
+    REQUIRE(exited_with(status, 0), "normal exit with mouse or focus reporting on did not drain in-flight reports");
+}
+
 /* ---- the cases ---- */
 
 struct terminal_case {
@@ -2181,6 +2452,17 @@ static const struct terminal_case CASES[] = {
     {"a_stale_wake_reports_nothing", a_stale_wake_reports_nothing},
     {"the_size_is_the_windows", the_size_is_the_windows},
     {"the_size_off_a_terminal", the_size_off_a_terminal},
+    {"screen_modes_enter_and_leave_each_combination", screen_modes_enter_and_leave_each_combination},
+    {"screen_modes_each_ending", screen_modes_each_ending},
+    {"screen_modes_ctrl_z_then_fg", screen_modes_ctrl_z_then_fg},
+    {"screen_modes_sigstop", screen_modes_sigstop},
+    {"screen_modes_output_not_a_terminal", screen_modes_output_not_a_terminal},
+    {"two_resizes_report_one_resized", two_resizes_report_one_resized},
+    {"resize_wakes_another_threads_wait", resize_wakes_another_threads_wait},
+    {"resize_during_stop_reports_only_resumed", resize_during_stop_reports_only_resumed},
+    {"stale_resize_reports_nothing", stale_resize_reports_nothing},
+    {"bell_with_no_flag_keeps_waiting", bell_with_no_flag_keeps_waiting},
+    {"mouse_exit_drains_in_flight_report", mouse_exit_drains_in_flight_report},
 };
 
 int main(int argc, char **argv) {
@@ -2199,7 +2481,7 @@ int main(int argc, char **argv) {
     driver = getpid();
     /* Every case starts from the default dispositions, whatever started the suite: a script's `make test &` ignores
      * SIGINT and SIGQUIT, and entry rightly leaves an ignored signal ignored. */
-    const int defaults[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGCONT, SIGTTOU, SIGTTIN};
+    const int defaults[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP, SIGCONT, SIGTTOU, SIGTTIN, SIGWINCH};
     for (size_t index = 0; index < sizeof defaults / sizeof defaults[0]; index++) {
         as_the_default(defaults[index]);
     }
