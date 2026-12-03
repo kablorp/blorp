@@ -34,7 +34,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure |
 | `environment` | the current directory | mixed: `get_current_directory` |
 | `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` |
-| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `read_input` and `terminal_size` |
+| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` |
 
 Three things the table does not say:
 
@@ -199,16 +199,20 @@ counted from program start, `sleep(duration)` and `sleep_until(deadline)`. The
 clock stays in `time`; the concurrency plan's landing 5 changes how `sleep`
 blocks, not where it lives.
 
-`terminal.brp`, beside `run`, has terminal input: `with_raw_mode(body, on_error)`
-and `with_alternate_screen(body, on_error)` lend a `Terminal`, which
-`read_input(terminal, timeout)` takes and answers with a `TerminalInput`, and
-`terminal_size()` reads the window as a `TerminalSize`; entry's failure is a
-`TerminalError`. See [Terminal input](../README.md#terminal-input). Its natives take
-no handle: `terminal.enter_raw_mode`, `terminal.enter_alternate_screen` and
-`terminal.leave` return Void, entry failing with terminal's own codes (1 for
-`InputNotATerminal`, 2 for `InUse`, 3 for `OutputNotATerminal`) or an errno negated; `terminal.read_input` takes nanoseconds and returns the bytes
-typed and then one tag byte (0 `Typed`, 1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`);
-and `terminal.size` returns columns times 65,536 plus rows.
+`terminal.brp`, beside `run`, has terminal input: `with_raw_mode(body, on_error)`,
+`with_alternate_screen(body, on_error)` and `with_screen_modes(modes, body, on_error)`
+lend a `Terminal`, which `read_input(terminal, timeout)` takes and answers with a
+`TerminalInput`, and `terminal_size()` reads the window as a `TerminalSize`;
+entry's failure is a `TerminalError`. `ScreenModes` (`PLAIN_SCREEN_MODES`)
+selects `MouseMode` (`Off`, `Clicks`, `Drags`, `Motion`), `bracketed_paste` and
+`focus`. See [Terminal input](../README.md#terminal-input). Its natives take
+no handle: `terminal.enter_raw_mode`, `terminal.enter_alternate_screen`,
+`terminal.enter_screen_modes` (taking an `Int` mode mask) and `terminal.leave`
+return Void, entry failing with terminal's own codes (1 for `InputNotATerminal`,
+2 for `InUse`, 3 for `OutputNotATerminal`) or an errno negated; `terminal.read_input`
+takes nanoseconds and returns the bytes typed and then one tag byte (0 `Typed`,
+1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`, 4 `Resized`); and `terminal.size`
+returns columns times 65,536 plus rows.
 
 `style.brp` has terminal styles as data: the fixed union `Color` (`Default`,
 `Indexed(UInt8)` and `Rgb`), the fixed record `Style` (two colours and the

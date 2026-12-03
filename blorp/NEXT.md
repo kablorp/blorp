@@ -346,13 +346,13 @@ done.
     - `with_screen_modes`;
     - `Resized` as a read outcome.
   - **Landed:** TU-A, `style.brp`: styles as data, with `styled` and
-    `colored`; TU-C, `keys.brp`: the key decoder and `read_events`
+    `colored`; TU-C, `keys.brp`: the key decoder and `read_events`; TU-E,
+    screen modes (`with_screen_modes`), auto-wrap and `Resized`
     (`TUI_PLAN.md`, "Results").
   - **Next:**
     - TU-B (width), library-only, with its packed tables;
     - TU-D (the screen) after the cell measurement;
-    - TU-E (modes and `Resized`) right after `TERMINAL_INPUT_PLAN.md`'s
-      landing B and before landing 5's 5c and 5f.
+    - TU-F (the README's loop examples) once 5k and landing 6 land.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

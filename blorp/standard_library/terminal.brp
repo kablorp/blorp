@@ -7,12 +7,21 @@
 -- src/common/codegen/runtime/process.brp owns that C side, and _launch the
 -- protocol this module shares with process.
 --
--- with_raw_mode and with_alternate_screen lend a Terminal, which read_input
--- takes, as with_reader lends a Reader. src/common/codegen/runtime/terminal.brp
+-- with_raw_mode, with_alternate_screen and with_screen_modes lend a Terminal,
+-- which read_input takes, as with_reader lends a Reader. src/common/codegen/runtime/terminal.brp
 -- owns their C side, with console.brp's read_input, and TERMINAL_INPUT_PLAN.md
 -- is their design.
 import:
-    _base: Int, UInt8, String, Void, List, Bool, Option(Some, None), Result(Ok, Err), Stringable
+    _base:
+        Int,
+        UInt8,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
     _launch:
         CONTAINS_NUL_TAG,
         DIRECTORY_FAILED_TAG,
@@ -200,7 +209,7 @@ implements Stringable for RunError:
             DirectoryFailed(cause):
                 "cannot enter the directory: ${cause}"
             TerminalHeld:
-                "a terminal scope holds the terminal; leave with_raw_mode or with_alternate_screen before run"
+                "a terminal scope holds the terminal; leave with_raw_mode, with_alternate_screen or with_screen_modes before run"
 
 
 -- The terminal while a scope holds it. Only this module builds one. A body
@@ -213,13 +222,34 @@ resource union Terminal:
 fixed union TerminalError:
     -- Standard input is a pipe or a file, not a terminal.
     InputNotATerminal
-    -- Standard output is not a terminal. Only with_alternate_screen gives
-    -- this, so with_raw_mode's on_error never sees it.
+    -- Standard output is not a terminal. Only with_alternate_screen and
+    -- with_screen_modes give this, so with_raw_mode's on_error never sees it.
     OutputNotATerminal
     -- A scope already holds the terminal: one cannot start inside another.
     InUse
     -- Any other errno, such as EIO in a process group whose shell has gone.
     OtherOs(Int)
+
+
+-- Mouse reporting for with_screen_modes, always as SGR (1006). Off by default,
+-- since mouse reporting takes over the terminal's text selection.
+fixed union MouseMode:
+    Off
+    Clicks
+    Drags
+    Motion
+
+
+-- Modes enabled for a with_screen_modes scope and turned off on every restore
+-- path. Start from PLAIN_SCREEN_MODES by record update.
+fixed record ScreenModes {
+    mouse: MouseMode,
+    bracketed_paste: Bool,
+    focus: Bool
+}
+
+
+PLAIN_SCREEN_MODES: ScreenModes = { mouse = Off, bracketed_paste = False, focus = False }
 
 
 -- What read_input found.
@@ -234,6 +264,9 @@ union TerminalInput:
     -- The program was stopped and continued, and the screen may be blank:
     -- redraw everything. It carries no bytes; keys come with the next call.
     Resumed
+    -- The terminal window changed size: read terminal_size() again and redraw.
+    -- Carries no bytes; Resumed absorbs a resize pending alongside it.
+    Resized
     -- The terminal has gone, as when its window closed.
     EndOfInput
 
@@ -253,6 +286,10 @@ private func native_enter_alternate_screen() -> Result[Void, Int]:
     builtin("terminal.enter_alternate_screen")
 
 
+private func native_enter_screen_modes(modes: Int) -> Result[Void, Int]:
+    builtin("terminal.enter_screen_modes")
+
+
 private func native_leave() -> Result[Void, Int]:
     builtin("terminal.leave")
 
@@ -268,21 +305,46 @@ private func native_terminal_size() -> Result[Int, Int]:
 
 
 -- The codes of runtime/terminal.brp's and runtime/console.brp's enums, which
--- agree with these only by the tests: an entry's own error tags, read_input's
--- tag byte, and the size's span.
+-- agree with these only by the tests: an entry's own error tags, the screen
+-- mode bits, read_input's tag byte, and the size's span.
 private INPUT_NOT_A_TERMINAL_TAG: Int = 1
 private IN_USE_TAG: Int = 2
 private OUTPUT_NOT_A_TERMINAL_TAG: Int = 3
+private MOUSE_CLICKS_BIT: Int = 2
+private MOUSE_DRAGS_BIT: Int = 4
+private MOUSE_MOTION_BIT: Int = 8
+private BRACKETED_PASTE_BIT: Int = 16
+private FOCUS_REPORTS_BIT: Int = 32
 private TYPED_TAG: UInt8 = 0
 private NOTHING_YET_TAG: UInt8 = 1
 private RESUMED_TAG: UInt8 = 2
 private END_OF_INPUT_TAG: UInt8 = 3
+private RESIZED_TAG: UInt8 = 4
 private SIZE_SPAN: Int = 65536
 
 
--- The decoders are public so that their test binds them to literal native
--- codes; they are not API for programs.
---
+-- The encoders and decoders are public so that their test binds them to literal
+-- native codes; they are not API for programs.
+pure func encode_screen_modes(modes: ScreenModes) -> Int:
+    mouse = match modes.mouse:
+        Off: 0
+        Clicks: MOUSE_CLICKS_BIT
+        Drags: MOUSE_DRAGS_BIT
+        Motion: MOUSE_MOTION_BIT
+
+    paste = if modes.bracketed_paste:
+        BRACKETED_PASTE_BIT
+    else:
+        0
+
+    focus = if modes.focus:
+        FOCUS_REPORTS_BIT
+    else:
+        0
+
+    mouse + paste + focus
+
+
 -- An entry's error is one of its own tags, or an errno negated. Any other code
 -- stays visible as OtherOs, as _native_errors keeps an unsupported kind.
 pure func decode_terminal_error(code: Int) -> TerminalError:
@@ -316,6 +378,8 @@ pure func decode_input(reply: List[UInt8]) -> Option[TerminalInput]:
                 Some(Resumed)
             else if tag == END_OF_INPUT_TAG:
                 Some(EndOfInput)
+            else if tag == RESIZED_TAG:
+                Some(Resized)
             else:
                 None
 
@@ -359,10 +423,10 @@ func with_raw_mode[T, E](
     native_enter_raw_mode().run_held(body, on_error)
 
 
--- with_raw_mode's terminal on the alternate screen, with the cursor hidden.
--- The main screen and the cursor come back with the terminal, on every exit
--- and around Ctrl-Z and fg. Standard output must be a terminal too, or entry
--- is OutputNotATerminal.
+-- with_raw_mode's terminal on the alternate screen, with the cursor hidden and
+-- auto-wrap off. The main screen, auto-wrap and the cursor come back with the
+-- terminal, on every exit and around Ctrl-Z and fg. Standard output must be a
+-- terminal too, or entry is OutputNotATerminal.
 func with_alternate_screen[T, E](
     body: scoped (Terminal) -> Result[T, E],
     on_error: pure (TerminalError) -> E
@@ -370,8 +434,21 @@ func with_alternate_screen[T, E](
     native_enter_alternate_screen().run_held(body, on_error)
 
 
--- Both scopes, from their entry's reply: body runs only once entry has taken
--- the terminal, and the leave follows it whatever it returns.
+-- with_alternate_screen's scope with optional SGR mouse reporting, bracketed
+-- paste and focus reports. Every enabled mode is disabled on every restore
+-- path and re-enabled after Ctrl-Z and fg. On a normal exit with mouse or
+-- focus reporting on, leave waits until 50 ms pass with no new input so
+-- reports already in flight do not reach the shell.
+func with_screen_modes[T, E](
+    modes: ScreenModes,
+    body: scoped (Terminal) -> Result[T, E],
+    on_error: pure (TerminalError) -> E
+) -> Result[T, E]:
+    native_enter_screen_modes(encode_screen_modes(modes)).run_held(body, on_error)
+
+
+-- All three scopes, from their entry's reply: body runs only once entry has
+-- taken the terminal, and the leave follows it whatever it returns.
 private func run_held[T, E](
     entered: Result[Void, Int],
     body: scoped (Terminal) -> Result[T, E],

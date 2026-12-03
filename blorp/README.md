@@ -1673,9 +1673,15 @@ is typed, such as a game. `with_raw_mode(body, on_error)` lends a `Terminal` to
 `body`, as `with_reader` lends a `Reader`: keys arrive as they are typed,
 unseen, and Ctrl-C, Ctrl-\ and Ctrl-Z still work.
 `with_alternate_screen(body, on_error)` is raw mode on the alternate screen with
-the cursor hidden, as full-screen programs such as `vim` and `less` draw: the
-shell's screen and the cursor come back with the terminal. `read_input(terminal,
-timeout)` waits up to a `Duration` for input. A frame loop:
+the cursor hidden and auto-wrap off (DECAWM), as full-screen programs such as
+`vim` and `less` draw: the shell's screen, auto-wrap and the cursor come back
+with the terminal. `with_screen_modes(modes, body, on_error)` opens the same
+full-screen scope with optional SGR (1006) mouse reporting (`MouseMode`: `Off`,
+`Clicks`, `Drags` or `Motion`), bracketed paste (`bracketed_paste`) and focus
+reports (`focus`), starting from `PLAIN_SCREEN_MODES` by record update; every
+enabled mode turns back off on every restore path and turns back on after Ctrl-Z
+and `fg`. `read_input(terminal, timeout)` waits up to a `Duration` for input. A
+frame loop:
 
 ```blorp
 import:
@@ -1683,12 +1689,12 @@ import:
     terminal:
         Terminal,
         TerminalError,
-        TerminalInput(Typed, NothingYet, Resumed, EndOfInput),
+        TerminalInput(Typed, NothingYet, Resumed, Resized, EndOfInput),
         with_alternate_screen,
         read_input
     time: milliseconds
 
--- Counts frames until q is typed, and redraws after Ctrl-Z and fg.
+-- Counts frames until q is typed, and redraws after Ctrl-Z and fg or a resize.
 func play(terminal: Terminal) -> Int:
     var frames = 0
     var playing: Bool = True
@@ -1698,8 +1704,8 @@ func play(terminal: Terminal) -> Int:
         match terminal.read_input(milliseconds(16)):
             Typed(bytes): playing = bytes.to_text() != Some("q")
             NothingYet: frames = frames + 1
-            -- Redraw everything: the screen may be blank, and no keys came with it.
-            Resumed: print("press q to stop")
+            -- Redraw everything: the screen may be blank or its size changed.
+            Resumed | Resized: print("press q to stop")
             EndOfInput: playing = False
 
     frames
@@ -1719,19 +1725,21 @@ func main() -> Int:
             1
 ```
 
-- Both scopes return the body's result, Ok or Err, once the terminal is back,
-  or `Err(on_error(error))` when they cannot take it: `InputNotATerminal` when
-  standard input is a pipe or a file, `OutputNotATerminal` when
-  `with_alternate_screen`'s standard output is not a terminal, `InUse` inside
-  another terminal scope, and `OtherOs(errno)` otherwise. Each `TerminalError`
-  reads as text. Raw mode is the settings the scope found with line buffering,
-  echo, IEXTEN, IXON and ICRNL off; signals and output processing stay, so
-  `print`'s LF still starts a line. What the program printed before the scope
-  stays on the shell's screen.
+- All three scopes return the body's result, Ok or Err, once the terminal is
+  back, or `Err(on_error(error))` when they cannot take it: `InputNotATerminal`
+  when standard input is a pipe or a file, `OutputNotATerminal` when a
+  full-screen scope's standard output is not a terminal, `InUse` inside another
+  terminal scope, and `OtherOs(errno)` otherwise. Each `TerminalError` reads as
+  text. Raw mode is the settings the scope found with line buffering, echo,
+  IEXTEN, IXON and ICRNL off; signals and output processing stay, so `print`'s
+  LF still starts a line. What the program printed before the scope stays on the
+  shell's screen.
 - `read_input` returns `Typed(bytes)`, `NothingYet` when the timeout passed,
-  `Resumed`, or `EndOfInput` when the terminal has gone, as when its window
-  closed. A zero timeout only looks. It flushes standard output first, so a
-  frame shows before the wait, and shares the buffer of `read_line` and
+  `Resumed`, `Resized` when the window changed size (SIGWINCH), or `EndOfInput`
+  when the terminal has gone, as when its window closed. A zero timeout only
+  looks. Multiple resizes before a read collapse to one `Resized`, and `Resumed`
+  absorbs a `Resized` pending alongside it. It flushes standard output first, so
+  a frame shows before the wait, and shares the buffer of `read_line` and
   `read_exact`, so bytes they left come first.
 - `terminal_size()` is standard output's window, `Some` of a `TerminalSize`
   with `columns` and `rows`, read each call; `None` when standard output is not
@@ -1765,9 +1773,15 @@ Terminal gotchas:
   `TerminalHeld`, since the child would get the raw terminal.
   `exit_interrupted` gives the terminal back itself.
 - Leaving discards keys typed and not yet read, so they never reach the shell.
+  On a normal exit from `with_screen_modes` with mouse or focus reporting on,
+  leave writes the disable sequences while still in raw mode and drains input
+  until 50 ms pass with nothing new so reports already in flight do not reach
+  the shell; a signal handler cannot wait, so a stray mouse or focus report can
+  still arrive after Ctrl-C or Ctrl-Z.
 - The timeout has no cap: a long one sleeps a day at a time.
 - One terminal scope at a time: a scope cannot start inside another (`InUse`),
-  so a game wants `with_alternate_screen` alone, not inside `with_raw_mode`.
+  so a game wants `with_alternate_screen` or `with_screen_modes` alone, not
+  inside `with_raw_mode`.
 
 #### Terminal keys
 
@@ -1784,8 +1798,7 @@ first.
   sequence the decoder does not know, whole.
 - A `TerminalEvent` is `KeyPressed(key, modifiers)`, `Pasted(text)`,
   `Mouse(report)`, `FocusGained`, `FocusLost`, or one of `read_input`'s outcomes:
-  `Idle` (the timeout passed), `Resumed` and `Closed`. `Resized` is reserved for
-  the runtime's window-size report, which does not exist yet.
+  `Idle` (the timeout passed), `Resumed`, `Resized` and `Closed`.
 - `Modifiers` is a record of `shift`, `alt` and `control`. Ctrl and a letter is
   `Character("a")` with `control`; Tab, Enter (13) and Backspace (127) keep their
   names, and Ctrl-C, Ctrl-Z and Ctrl-\ never arrive, since the terminal still
@@ -1799,9 +1812,8 @@ first.
   `WheelLeft`, `WheelRight`, `NoButton`, `OtherButton(n)`), `action` (`Pressed`,
   `Released`, `Moved`), a zero-based `column` and `row`, and `modifiers`. A wheel
   turn is its button `Pressed`, a drag is `Moved` with the held button, and a
-  hover is `Moved` with `NoButton`. Nothing turns these modes on yet: write the
-  terminal's enable sequences with `print_inline`, and its disable ones before
-  you leave.
+  hover is `Moved` with `NoButton`. Enable mouse reporting, bracketed paste and
+  focus reports through `terminal`'s `with_screen_modes`.
 
 ```blorp
 import:

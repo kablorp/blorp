@@ -460,6 +460,39 @@ TU-A, TU-B and TU-D are library-only, and run beside landing 5.
   ceiling exceeded; log `build/games/keys/make-test-final.log`), and the
   dispatched Blorp/Seed workflow ran on `games/keys-decoder`.
 
+**TU-E, screen modes, auto-wrap and `Resized` (2026-12-02).**
+- **What landed (in two parts around a seed rotation, since `blorp run` imports
+  `terminal.brp`):**
+  - **TU-E0 (compiler, runtime and pty suite):** `terminal.enter_screen_modes`
+    taking a mode bitmask (`Int`); `struct blorp_terminal` replaces its
+    `screen` flag with `modes`, static 64-byte `enter_escapes`/`leave_escapes`
+    buffers (including DECAWM `?7l`/`?7h`, SGR mouse `?1000`/`?1002`/`?1003` +
+    `?1006`, bracketed paste `?2004` and focus `?1004`), and atomic
+    `resumed_pending`/`resized_pending` flags; `SIGWINCH` sets `resized_pending`
+    and rings the wake pipe; `read_input` drains the pipe, checks `Resumed`
+    first (clearing `Resized`), then `Resized` (`tag 4`), and keeps waiting on
+    a bare bell; normal `leave` with mouse or focus reporting on writes the
+    disable escapes outside the claim in raw mode and drains stdin until 50 ms
+    pass with nothing new (`select` on macOS for `/dev/tty`, `poll` elsewhere).
+  - **TU-E1 (library, tests and docs):** `MouseMode`, `ScreenModes`,
+    `PLAIN_SCREEN_MODES`, `with_screen_modes` and `TerminalInput.Resized` in
+    `standard_library/terminal.brp`; `TerminalInput.Resized ->
+    TerminalEvent.Resized` (without resetting pending input) in `keys.brp`;
+    README and library README updates.
+- **Soundness review & mutations (TU-E0):** Pro soundness review found 0
+  blockers and 1 should-fix (macOS `poll` returning `POLLNVAL` on `/dev/tty`,
+  fixed with `#ifdef __APPLE__` `select`). Four targeted mutations (`?7l`
+  removed, `Resumed` not absorbing `Resized`, 50 ms drain disabled, bare bell
+  reporting `Resumed`) each failed their named pty case.
+- **Cost (TU-E0 `self-compile-cost --stage2` vs `dc452703a`, 3 rounds, Darwin
+  arm64, Apple clang 21.0.0, samples in `build/games/tui-e0/self-compile-cost`):**
+  fixed-input and stage-2 allocations `+0.0000%`, peak heap `+0.0000%`,
+  fixed-input instructions `-0.0679%`, stage-2 instructions `-0.0371%`,
+  stage-2 fixed-input C identical (`d0700bdf17fa1264`).
+- **Tests:** pty suite grew from 55 to 66 cases (both ASan/UBSan and `-O2`),
+  plus library decoder/encoder/keys/e2e cases; full `make -C blorp test` and
+  dispatched Blorp/Seed CI passed for both halves.
+
 ## Risks and unknowns
 
 - **Compile cost.** A constant of about a thousand ranges is evaluated by
