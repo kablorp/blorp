@@ -2063,9 +2063,10 @@ it may declare builtin types. `prelude.brp` is the implicit import of user modul
 implement the traits and provide functions, some with `builtin("label")` bodies
 that name a compiler-known operation. The compiler also accepts
 `type Int32 = builtin`, the `int32.*` labels, `type Float32 = builtin`, the
-`float32.*` labels, `float.to_float32` and `int.to_float32`, which the library
-does not declare yet. Where a `Float32` is declared, a Float literal takes its
-type from its context as an integer literal does, rounds once to the nearest
+`float32.*` labels, `float.to_float32`, `int.to_float32`, `float.to_bits` and
+`float.from_bits`, which the library does not declare yet. Where a `Float32` is
+declared, a Float literal takes its type from its context as an integer literal
+does, rounds once to the nearest
 `Float32`, and is an error if it would round to infinity; a Float literal that
 nothing constrains is still a `Float`. The
 [standard library README](standard_library/README.md) owns every contract.

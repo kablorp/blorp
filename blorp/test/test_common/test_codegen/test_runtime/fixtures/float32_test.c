@@ -113,6 +113,57 @@ static int arithmetic_rounds_to_binary32(void) {
     return 0;
 }
 
+/* A Float's bits are the int64_t with the same two's complement bits. Each
+ * pattern comes back unchanged, so a NaN keeps its sign and payload, quiet or
+ * signalling. */
+static int float_bits_round_trip_exactly(void) {
+    const int64_t patterns[] = {
+        0,
+        INT64_MIN,
+        INT64_C(4607182418800017408),
+        INT64_C(-4610560118520545280),
+        1,
+        INT64_C(9218868437227405312),
+        INT64_C(9221120237041090561),
+        INT64_C(9218868437227405313),
+        INT64_C(-2251799813685248),
+        -1,
+    };
+    for (size_t index = 0; index < sizeof patterns / sizeof patterns[0]; index++) {
+        assert(blorp_float_to_bits(blorp_float_from_bits(patterns[index])) == patterns[index]);
+    }
+    assert(blorp_float_to_bits(0.0) == 0);
+    assert(blorp_float_to_bits(-0.0) == INT64_MIN);
+    assert(blorp_float_to_bits(1.0) == INT64_C(4607182418800017408));
+    assert(blorp_float_to_bits(-2.5) == INT64_C(-4610560118520545280));
+    assert(blorp_float_to_bits(0x1p-1074) == 1);
+    assert(blorp_float_to_bits(INFINITY) == INT64_C(9218868437227405312));
+    assert(blorp_float_from_bits(INT64_C(4607182418800017408)) == 1.0);
+    assert(blorp_float_from_bits(1) == 0x1p-1074);
+    assert(isnan(blorp_float_from_bits(-1)));
+    return 0;
+}
+
+/* A Float32's bits read as an int32_t, so a negative value gives a negative
+ * Int; back from an Int, only its low 32 bits count. */
+static int float32_bits_sign_extend_and_take_the_low_bits(void) {
+    assert(blorp_float32_to_bits(1.0f) == 1065353216);
+    assert(blorp_float32_to_bits(-0.0f) == INT32_MIN);
+    assert(blorp_float32_to_bits(-2.5f) == -1071644672);
+    assert(blorp_float32_to_bits(0x1p-149f) == 1);
+    assert(blorp_float32_to_bits(INFINITY) == 2139095040);
+    assert(same_float(blorp_float32_from_bits(1065353216), 1.0f));
+    assert(same_float(blorp_float32_from_bits(-1082130432), -1.0f));
+    assert(same_float(blorp_float32_from_bits(INT64_C(4294967296) + 1065353216), 1.0f));
+    assert(same_float(blorp_float32_from_bits(INT64_MIN), 0.0f));
+    assert(same_float(blorp_float32_from_bits(INT64_C(2147483648)), -0.0f));
+    const int64_t patterns[] = {0, INT32_MIN, 1, 2143289345, 2139095041, -4194304, -1};
+    for (size_t index = 0; index < sizeof patterns / sizeof patterns[0]; index++) {
+        assert(blorp_float32_to_bits(blorp_float32_from_bits(patterns[index])) == patterns[index]);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *name = argv[1];
@@ -126,6 +177,10 @@ int main(int argc, char **argv) {
         return zero_divisors_give_positive_zero();
     } else if (strcmp(name, "arithmetic") == 0) {
         return arithmetic_rounds_to_binary32();
+    } else if (strcmp(name, "float_bits") == 0) {
+        return float_bits_round_trip_exactly();
+    } else if (strcmp(name, "float32_bits") == 0) {
+        return float32_bits_sign_extend_and_take_the_low_bits();
     }
     return 1;
 }
