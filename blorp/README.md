@@ -626,13 +626,13 @@ elements as equal when neither is less than the other. For a record whose
 `Orderable` compares one field, records that agree on it match even if other
 fields differ. A `SortedList`'s own `==` compares its Lists.
 
-A value not ordered with itself, such as a Float NaN, is in no `SortedList`:
-`contains`, `index_of` and `discard` with a NaN find nothing and remove
-nothing. As a bound of `range` it counts as below everything, so
-`range(nan, x)` is every element below `x`. A NaN element, given to
-`to_sorted_list` or `insert`, or alone to `from_ascending`, leaves the order
-and the answers near it unspecified, though nothing fails; `from_ascending`
-gives `None` for any NaN beside another element.
+A value not ordered with itself, such as a Float NaN (or a List holding one),
+is in no `SortedList`: `contains`, `index_of` and `discard` with it find nothing
+and remove nothing, and `from_ascending` gives `None` for any list holding one
+(even a single element). As a bound of `range` it counts as below everything, so
+`range(nan, x)` is every element below `x`. Given to `to_sorted_list` or
+`insert`, incomparable values are placed at the end so ordered queries keep
+working.
 
 ### Records
 
@@ -1771,7 +1771,7 @@ Terminal gotchas:
 - What the program writes to standard error on the alternate screen leaves
   with it, a fault's message included. Redirect standard error to keep it:
   `./game 2> errors.log`.
-- Leave the scope before `process.run`, which refuses inside it with
+- Leave the scope before `terminal.run`, which refuses inside it with
   `TerminalHeld`, since the child would get the raw terminal.
   `exit_interrupted` gives the terminal back itself.
 - Leaving discards keys typed and not yet read, so they never reach the shell.
@@ -2040,8 +2040,7 @@ The library is ordinary Blorp under [`standard_library/`](standard_library/).
 it may declare builtin types. `prelude.brp` is the implicit import of user modules,
 `_methods.brp` that of library modules, and the operation modules
 implement the traits and provide functions, some with `builtin("label")` bodies
-that name a compiler-known operation. The compiler also accepts
-`type Int32 = builtin`, the `int32.*` labels and UInt8's `uint8.bit_*` labels,
+that name a compiler-known operation. The compiler also accepts `type Int32 = builtin` and the `int32.*` labels,
 which the library does not declare yet. The
 [standard library README](standard_library/README.md) owns every contract.
 
@@ -2079,7 +2078,7 @@ and drop bytes already read if the read then fails. The writes and the
 flush run under the SIGPIPE guard `process.capture` uses, so a reader that has
 gone is an error, not the end of the program. Every console operation also
 closes standard output at exit under that guard, so the final flush cannot
-raise SIGPIPE. `process.run` and `process.exit_interrupted` also flush standard
+raise SIGPIPE. `terminal.run` and `terminal.exit_interrupted` also flush standard
 output under the guard, and close it at exit the same way.
 
 The library exposes them as bytes under `console/`, one module per error

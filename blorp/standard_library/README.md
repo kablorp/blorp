@@ -20,13 +20,13 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
-| `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | pure, except `read_events` |
+| `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` |
 | `json` | RFC 8259 JSON | pure |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure |
 | `path` | logical paths | pure |
 | `concurrency` | empty until `First` is declared in it (`FIBERS_PLAN.md`) | no public API |
-| `parallel` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
+| `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |
@@ -51,9 +51,8 @@ Three things the table does not say:
 
 These modules are compiled by Blorp for input programs. They are separate
 from the legacy library, preserved at
-[`standard_library/src/`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/). All active Blorp tests
-use this target library. The
-pinned Blorp2 compiler uses this target library when compiling compiler source.
+[`standard_library/src/`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/). All active Blorp tests use this target library. The pinned Blorp compiler seed
+uses this target library when compiling compiler source.
 
 The directory was renamed from `standard_library_temp` on 2026-10-18. Dated
 benchmark reports and retained raw evidence keep the historical path to preserve
@@ -62,12 +61,13 @@ measurement provenance; current commands use `blorp/standard_library`.
 The library root contains three designated foundation modules:
 
 - `_base.brp` owns Int, UInt8, Float, String, Void, List, Bool, Option, Result, the
-  `Equatable`, `Orderable`, `Hashable` and `Stringable` traits and the arithmetic traits
+  `Equatable`, `Orderable`, `Hashable`, `Stringable` and `Bitwise` traits and the arithmetic traits
   `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable`,
   `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
-- `prelude.brp` imports the base types, the operation modules' methods,
-  `parallel` with `ParallelList`, and `console/output`'s `print`,
+- `prelude.brp` imports the base types and core traits (all of `_base` except `MathError`),
+  `dict: Dict`, `order: max, min`, the operation modules' methods,
+  `parallel_list`'s `parallel` and `ParallelList`, and `console/output`'s `print`,
   `print_error`, `print_inline` and `print_error_inline`. It is the implicit
   import of user modules: application roots and ordinary user helper modules
   receive its selections, and it cannot be imported explicitly.
@@ -92,11 +92,13 @@ so aliases and contextual callable references dispatch by the actual receiver.
 `Orderable` requires `less_than` and defaults `greater_than`, `less_than_or_equal`
 and `greater_than_or_equal` from it; the defaults assume a total order. A library
 module may implement a trait declared in `_base`, or the canonical Equatable, for
-a type declared in `_base`: `int.brp`
-and `float.brp` implement Equatable, Orderable and the seven arithmetic traits,
-`string.brp` implements Equatable and Addable, and `list.brp` implements Equatable.
+a type declared in `_base`: `int.brp` and `float.brp` implement Equatable,
+Orderable and the seven arithmetic traits (plus `Bitwise` on `Int`), `uint8.brp`
+implements Equatable, Orderable, Hashable, Stringable, Bitwise and six arithmetic
+traits (all but `Negatable`), `string.brp` implements Equatable, Hashable,
+Stringable and Addable, and `list.brp` implements Equatable and Orderable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
-interpolation hole that is not already a String calls. Int, Float, String
+interpolation hole that is not already a String calls. Int, UInt8, Float, String
 (as the identity) and Bool (`True` and `False`) implement it.
 Each arithmetic trait has one member: `add`, `subtract`, `multiply`, `divide` and
 `remainder` take `(left: Self, right: Self)`, `power` takes `(base: Self,
@@ -144,11 +146,10 @@ detects a wrapped product by dividing it back; `divide_checked`,
 prelude selects neither MathError nor its cases, so `Overflow` and
 `DivisionByZero` stay free for user declarations; naming the type or a case
 requires `_base: MathError(DivisionByZero, Overflow)`.
-The Float adapter implements the same six traits for Float64, plus `Exponentiable`
-as C's `pow`, with `negate` as
-`multiply(value, -1.0)` so that the sign of zero flips, `Stringable` with a
-builtin `to_string`, plus concrete `copysign`, `equals`, `is_nan`, `is_finite`
-and `abs`. `copysign` counts a NaN sign as positive, so a NaN's sign bit, which
+The Float adapter implements the seven arithmetic traits for Float64
+(`Exponentiable` as C's `pow`, `negate` as `multiply(value, -1.0)` so that the
+sign of zero flips), `Equatable`, `Orderable` and `Stringable` (with a builtin
+`to_string`), plus concrete `copysign`, `is_nan`, `is_finite` and `abs`. `copysign` counts a NaN sign as positive, so a NaN's sign bit, which
 differs between x86-64 and arm64, is never observable. `is_nan`
 uses ordinary self-equality, and `is_finite` compares
 ordinary self-subtraction with zero; neither requires a builtin label.
@@ -162,7 +163,8 @@ signed Int. For values compared by equality, equal values must have equal hashes
 distinct values may collide. Hashable requires Equatable, written or
 automatic, so a hashed type also has `==`. A hash is never derived.
 String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
-unseeded) and Bool in `bool.brp` (`False` 0, `True` 1). The compiler's
+unseeded), UInt8 in `uint8.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
+List in `dict.brp`, Bytes in `bytes.brp` and Path in `path.brp`. The compiler's
 `Dict[K, V]` (`K: Hashable`) uses this method
 for home slots and still compares keys by equality when probing collisions.
 
@@ -171,8 +173,11 @@ declarations are enabled only as their features enter the supported subset.
 The original modules are preserved in the legacy
 [standard_library/src](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/).
 
-Pass `blorp/standard_library` explicitly as the argument to `blorp compile --library-root`. Bare `int: add` imports resolve here; relative
-imports still resolve beside their importer. There is no host-library fallback.
+`blorp compile` embeds `blorp/standard_library` by default; pass
+`--library-root <dir>` to override it with a library directory on disk (tests
+and the build pass `--library-root blorp/standard_library`). Bare `int: add`
+imports resolve from the active library root; relative imports resolve beside
+their importer.
 
 `float.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
 `log` and the constants `PI` and `E`, and the saturating conversions to Int `floor`,
@@ -363,7 +368,7 @@ The combined library also supplies these ordinary pure helpers:
 | `find[T](values, predicate: pure (T) -> Bool) -> Option[T]` | Return the first match in input order and skip later elements. |
 | `all[T](values, predicate: pure (T) -> Bool) -> Bool` | Stop at the first False; empty input returns True. |
 | `sort[T: Orderable](values) -> List[T]` | Stable ascending order, each element its own key; `sort_by` with the element as the key. |
-| `sort_by[T, Key: Orderable](values, key: pure (T) -> Key) -> List[T]` | Stable ascending key order; equal keys retain input order. A key order that is not total, such as Float NaN, still yields a permutation, in an unspecified order. |
+| `sort_by[T, Key: Orderable](values, key: pure (T) -> Key) -> List[T]` | Stable ascending key order; equal keys retain input order. Keys not ordered with themselves, such as Float NaN, sort after all ordered keys in their input order. |
 
 Inputs are borrowed; returned managed values retain independent ownership and
 older aliases remain valid. Predicate/key callbacks may capture immutable data.
@@ -375,19 +380,20 @@ two buffers: each of its log n passes merges adjacent runs from one buffer into
 the other with `set`, so a sort does O(n log n) key comparisons and copies with
 constant stack, and allocates at most two Lists, each buffer's first copy of a
 shared input.
-Integrated correctness, self-compilation and resource acceptance remain separate.
 
 A List of `Orderable` elements is `Orderable`: lexicographic, the first differing
 position decides, and a prefix sorts before the longer List. `[1, 2] < [1, 3]`,
-`[1] < [1, 2]`.
+`[1] < [1, 2]`. Incomparable elements such as Float NaN compare false for every
+ordering operator.
 
 ### sorted_list
 
-`import sorted_list: SortedList, to_sorted_list` brings in a List that is kept
+Importing `sorted_list: SortedList, to_sorted_list` brings in a List that is kept
 in ascending order, so a search halves it at each step. Only the module builds
 one (its variant is private), which is how "sorted" stays a fact of the type.
 `to_sorted_list` sorts once, in O(n log n); `from_ascending` instead checks, in
-O(n), a List that already arrives in order and gives None when it is not, and
+O(n), a List that already arrives in order and gives None when it is not (or
+holds a value not ordered with itself, such as Float NaN), and
 is imported by name too.
 
 | Function | Cost | Meaning |
@@ -396,14 +402,15 @@ is imported by name too.
 | `count_at_most(sorted, value) -> Int` | O(log n) | Elements less than or equal to `value`: `bisect_right`, `upper_bound`. A NaN query counts as `count_below`. |
 | `contains`, `index_of(sorted, value)` | O(log n) | Whether, and where first, an element is neither less nor greater than `value`. |
 | `range(sorted, low, high)` | O(log n) + O(k) | The elements from `low` up to, not including, `high`. |
-| `insert(sorted, value)` | O(n) | Adds `value` after its equals. Build with `to_sorted_list`, not repeated `insert`. |
+| `insert(sorted, value)` | O(n) | Adds `value` after its equals (or at the end for a value not ordered with itself). Build with `to_sorted_list`, not repeated `insert`. |
 | `discard(sorted, value)` | O(n) | Removes the first equal element; unchanged without one. |
 | `length`, `is_empty`, `get`, `get_or`, `first`, `last` | O(1) | As List's, with `first` and `last` the minimum and maximum. |
 | `to_list(sorted)` | O(1) | The elements in order, shared. |
 
 Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
-`==` compares its Lists. A Float NaN element leaves the order, and the answers
-near it, unspecified; a NaN query finds nothing.
+`==` compares its Lists. Incomparable elements such as Float NaN are placed at
+the end by `to_sorted_list` and `insert`, so ordered queries stay valid; a NaN
+query finds nothing.
 
 ### UInt8
 
@@ -412,18 +419,17 @@ selects `uint8: UInt8 methods, Int methods, String methods`, so these work
 everywhere:
 
 - `to_int(value: UInt8) -> Int` always succeeds.
-- `to_uint8(count: Int) -> Option[UInt8]` is `None` outside 0 to 255; there is
+- `to_uint8(value: Int) -> Option[UInt8]` is `None` outside 0 to 255; there is
   no wrapping or truncating conversion.
 - `parse_uint8(text: String) -> Option[UInt8]` is `parse_int` followed by
   `to_uint8`, written in Blorp, with `parse_int`'s strictness.
 - `Equatable`, `Orderable`, `Hashable` (the value as an `Int`), `Stringable`
-  (decimal digits), `Addable`, `Subtractable`, `Multipliable`, `Divisible` and
+  (decimal digits), `Bitwise` (native 8-bit `bit_and`, `bit_or`, `bit_xor`,
+  `bit_not`, `shift_left` and logical `shift_right`, returning `0` for shift
+  counts outside 0 to 7), `Addable`, `Subtractable`, `Multipliable`, `Divisible`,
   `Modulable` and `Exponentiable`. Arithmetic wraps modulo 256 and division or
   remainder by zero gives 0. There is no `Negatable`: write `0 - value` for the wrapping result.
   `Stringable` is here because interpolating a byte needs it, as Int's does.
-
-There are no bit operations or shifts yet; a big-endian 16-bit value is
-`high.to_int() * 256 + low.to_int()`.
 
 ### Bytes
 
@@ -442,25 +448,22 @@ B`, then `B.from_list([1, 2])`.
 | `length(data)`, `is_empty(data)` | `Int`, `Bool` |
 | `get(data, index)` | `Option[UInt8]`, `None` out of range |
 | `get_or(data, index, fallback)` | the byte, or `fallback` out of range |
-| `slice(data, start, end)` | the bytes from `start` up to `end`; both bounds clamp to the data and an `end` before `start` gives empty data, as `take` and `drop` clamp their count |
+| `slice(data, start, end)` | the bytes from `start` up to `end`; both bounds clamp to the data and an `end` before `start` gives empty data, as List's `take` and `drop` clamp their count |
 | `starts_with(data, prefix)` | `Bool`; every data starts with the empty data |
 | `to_text(data)` | `Option[String]`, `None` unless the bytes are valid UTF-8; the empty data is `""` |
 | `to_bytes(text)` | the text's UTF-8 bytes, including any NUL |
 
 `Bytes` implements `Equatable`, `Addable` (concatenation) and `Hashable`, so it
-works as a `Dict` key. Two limits are stated rather than fixed:
-
-- A constant cannot call a function, so a `Bytes` constant such as a file
-  signature is a function returning `from_list([137, 80, 78, 71])`.
-- `for byte in data` needs `for byte in data.to_list()`; `to_list` also hands
-  `map`, `filter` and `find` to the List library at no cost.
+works as a `Dict` key. Constants may call `from_list` directly through
+compile-time evaluation. Iterating bytes uses `for byte in data.to_list()`;
+`to_list` also hands `map`, `filter` and `find` to the List library at no cost.
 
 ### Largest and smallest
 
 `max[T: Orderable](first, second) -> T` and `min[T: Orderable](first, second) -> T`
 are declared once, in `order.brp`, and the prelude selects them. `_base` cannot
 hold them, because it declares no functions. Both `max(a, b)` and `a.max(b)`
-work for Int, Float, a List of Orderable and any user type that implements
+work for Int, UInt8, Float, Duration, a List of Orderable and any user type that implements
 `Orderable`. When neither argument is less, both return `first`. String has no
 `Orderable` yet, so `max` and `min` do not accept Strings.
 
@@ -483,8 +486,8 @@ built against both; that constraint is gone. The internal `list.set` builtin imp
 no-op-on-invalid update; checked `set_index` is an ordinary function. The desired
 later rename to checked `set` and no-op `set_or_keep` updates this library
 and all callers together.
-The base module provides the ordinary generic Result union with Ok/Err for
-pure calculator parsing and evaluation; it has no compiler-specific behavior.
+The base module provides the ordinary generic `Result[Value, Error]` union with
+`Ok` and `Err`; it has no compiler-specific behavior.
 
 Bool is a fixed union and Option and Result are ordinary unions, all owned by
 `_base.brp`; user modules receive their types and constructors through the
@@ -512,17 +515,14 @@ it once for Some; Result.map and and_then once for Ok; map_err once for Err.
 The other branch preserves its variant and payload without invoking the callback.
 Data arguments evaluate eagerly. Inputs are borrowed and returned managed values
 remain independently owned, including bypass payloads. Void payloads are supported.
-Lambdas/captures and explicit compiler-source operation imports are implemented
-in the combined compiler. Integrated self-compilation and resource acceptance
-remain separate.
 
-The String adapter
-exposes strict counted-byte `parse_int`, `parse_float` and `equals` operations.
-Their builtin bodies name only the operation; results refer to the
+The String adapter exposes strict counted-byte `parse_int`, `parse_float`,
+`length`, `byte_at`, `from_codepoint`, `append_int`, `equals` and `add`
+operations. Their builtin bodies name only the operation; results refer to the
 foundation's designated Bool and Option, found by name in `_base.brp`, and
-layout follows the unions' declaration order. FFI remains inactive.
+layout follows the unions' declaration order.
 
-`string.starts_with` is an ordinary pure counted-byte prefix helper.
+`string.starts_with` is an ordinary pure counted-byte prefix helper using a `for` loop.
 `string.lines(text) -> List[String]` splits at each LF and drops it with a CR just
 before it, exactly as `fold_lines` does: a last line without LF is kept, a lone CR
 stays in its line, and empty text has no lines. It reads the text once and
@@ -565,14 +565,15 @@ and their explicit wire encoding, and `fault`, which stops the program on a
 reply a native never sends. Its encoder is exhaustive; its decoder's
 inventory order and compiler variant tags do not determine wire values.
 Operation decoders preserve unsupported and unknown codes as `OtherOs` with the
-original code negated. `_native_errors` is internal by convention only: Blorp has
-neither re-exports nor module-private imports, so its types and helpers are
-public by necessity, but they are not part of the library's API. Programs should
-not import it, and it may change without notice. (`_base`, the foundation
-module, is the other underscore module, and any module may import it.) The
-decoders in the `files/`, `environment`, `process` and `terminal` modules
-are public for the same reason: tests bind them to literal codes, and they are not API.
-`_launch`, which `process` and `terminal` share, is internal in the same way.
+original code negated. `_native_errors`, `_launch` and `_sha_blocks` are internal
+by convention only: Blorp has neither re-exports nor module-private imports, so
+their types and helpers are public by necessity, but they are not part of the
+library's API. Programs should not import them, and they may change without
+notice. (`_base` and `_methods` are the other two underscore modules: `_base` is
+importable by any module, and `_methods` is implicitly imported by library
+modules.) The protocol decoders and encoders in the `files/`, `console/`,
+`environment`, `process` and `terminal` modules are public for the same reason:
+tests bind them to literal codes, and they are not API.
 
 ### JSON
 
@@ -771,8 +772,8 @@ denied"`), never `strerror` text.
 
 | Module (`files/…`) | Operations | Error | Variants |
 | --- | --- | --- | --- |
-| `read` | `read_text`, `read_bytes`, `fold_lines`, `with_reader`, `read_chunk` | `ReadError` | `NotFound` `PermissionDenied` `NotADirectory` `IsADirectory` `FileTooLarge` `InvalidUtf8` `OtherOs` |
-| `write` | `write_text`, `write_bytes`, `with_atomic_writer`, `write_all` | `WriteError` | `NotFound` `PermissionDenied` `AlreadyExists` `NotADirectory` `IsADirectory` `DirectoryNotEmpty` `NotARegularFile` `ReadOnlyFilesystem` `NoSpace` `FileTooLarge` `OtherOs` |
+| `read` | `Reader`, `read_text`, `read_bytes`, `fold_lines`, `with_reader`, `read_chunk` | `ReadError` | `NotFound` `PermissionDenied` `NotADirectory` `IsADirectory` `FileTooLarge` `InvalidUtf8` `OtherOs` |
+| `write` | `Writer`, `write_text`, `write_bytes`, `with_atomic_writer`, `write_all` | `WriteError` | `NotFound` `PermissionDenied` `AlreadyExists` `NotADirectory` `IsADirectory` `DirectoryNotEmpty` `NotARegularFile` `ReadOnlyFilesystem` `NoSpace` `FileTooLarge` `OtherOs` |
 | `entry` | `entry_kind`, `Entry`, `EntryKind` | `EntryError` | `PermissionDenied` `OtherOs` |
 | `list` | `list_directory` | `ListError` | `NotFound` `PermissionDenied` `NotADirectory` `InvalidUtf8` `OtherOs` |
 | `create_directory` | `create_directory`, `create_directories` | `CreateDirectoryError` | `NotFound` `PermissionDenied` `AlreadyExists` `NotADirectory` `ReadOnlyFilesystem` `NoSpace` `OtherOs` |
@@ -1032,7 +1033,8 @@ pass. `run_suite_result` prints results and returns `TestCounts { passed, failed
 
 `process` runs a program, waits for it and keeps what it printed. A program
 that should share this terminal instead, as a shell does, is `run` in `terminal`
-(below). The prelude and compiler source do not import either. [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
+(below). Neither is in the prelude (`blorp run` in `src/run/run_command.brp`
+imports both). [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
 records the design and its decisions.
 
 ```blorp
@@ -1146,7 +1148,8 @@ func run_suite(suite: Path) -> Result[RunExit, RunError]:
   without the UTF-8 variants, with the same checks, the same causes and the same
   text, and `TerminalHeld`. There is no shell and no PATH search, and a relative
   program is found from `directory`.
-- Inside a terminal scope (`with_raw_mode`), `run` is `Err(TerminalHeld)` before
+- Inside a terminal scope (`with_raw_mode`, `with_alternate_screen` or
+  `with_screen_modes`), `run` is `Err(TerminalHeld)` before
   anything starts, since the child would get the raw terminal; `exit_interrupted`
   gives the terminal back before it raises SIGINT.
 - The child keeps this process's stdin, stdout, stderr and process group, so
