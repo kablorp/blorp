@@ -62,10 +62,9 @@ static int probe_pipe(int ends[2]) {
 #undef pipe
 #include "carrier_harness.h"
 
-/* What a canceller that withdrew a job ends its wait with, as landing 5's cancelled code will. */
 /* Signals 1 to 31, which Linux and macOS both define. */
 enum { STANDARD_SIGNALS = 32 };
-enum { WITHDRAWN_OUTCOME = -2, TOTAL_JOBS = 2 * BLORP_BLOCKING_BOUNDED_CAP + 1, MAX_DESCRIPTOR = 1024 };
+enum { TOTAL_JOBS = 2 * BLORP_BLOCKING_BOUNDED_CAP + 1, MAX_DESCRIPTOR = 1024 };
 /* The suite passes the rounds of each race for the probe, as -DRACE_ROUNDS=N, and the suite's constants say why. */
 #ifndef RACE_ROUNDS
 #error "build with -DRACE_ROUNDS=N, the rounds each race runs"
@@ -84,6 +83,9 @@ static void submit(struct blorp_fiber *self, struct probe_job *job, enum blorp_j
     job->job.generation = blorp_wait_arm(self);
     blorp_blocking_submit(&job->job);
 }
+/* What a canceller that withdrew a job ends its wait with, as landing 5's cancelled code will: negative, so never the
+ * pool's BLORP_BLOCKING_COMPLETED, and naming the wait, so a waiter that read an earlier wait's outcome fails. */
+static int64_t withdrawn_outcome(const struct probe_job *job) { return -(int64_t)job->job.generation; }
 static int64_t await(struct probe_job *job) {
     blorp_fiber_park(job->job.waiter);
     return blorp_wait_outcome(job->job.waiter, job->job.generation);
@@ -91,7 +93,7 @@ static int64_t await(struct probe_job *job) {
 /* As a canceller that withdrew `job` does. */
 static void end_withdrawn(struct probe_job *job) {
     atomic_store(&job->withdrawn, 1);
-    const enum blorp_wait_claim claim = blorp_wait_end(job->job.waiter, job->job.generation, WITHDRAWN_OUTCOME);
+    const enum blorp_wait_claim claim = blorp_wait_end(job->job.waiter, job->job.generation, withdrawn_outcome(job));
     assert(claim != BLORP_WAIT_LOST);
     if (claim == BLORP_WAIT_QUEUE) blorp_kernel_queue(job->job.waiter);
 }
@@ -215,7 +217,7 @@ static void submit_bounded(struct task *task) {
     struct probe_job *const job = &jobs[task->index];
     submit(task->fiber, job, BLORP_JOB_BOUNDED, hold_at_gate);
     atomic_fetch_add(&submitted, 1);
-    assert(await(job) == (atomic_load(&job->withdrawn) ? WITHDRAWN_OUTCOME : BLORP_BLOCKING_COMPLETED));
+    assert(await(job) == (atomic_load(&job->withdrawn) ? withdrawn_outcome(job) : BLORP_BLOCKING_COMPLETED));
 }
 static void *withdraw_one_queued(void *argument) {
     (void)argument;
@@ -263,7 +265,7 @@ static atomic_int stage;
 static void cancelled_calls(struct task *task) {
     submit(task->fiber, &calls[0], BLORP_JOB_CANCELLABLE, note_run);
     atomic_store(&stage, 1);
-    assert(await(&calls[0]) == WITHDRAWN_OUTCOME && !atomic_load(&calls[0].ran));
+    assert(await(&calls[0]) == withdrawn_outcome(&calls[0]) && !atomic_load(&calls[0].ran));
     submit(task->fiber, &calls[1], BLORP_JOB_CANCELLABLE, await_cancel);
     assert(await(&calls[1]) == BLORP_BLOCKING_COMPLETED && atomic_load(&calls[1].cancelled));
     submit(task->fiber, &calls[2], BLORP_JOB_CANCELLABLE, note_run);
@@ -333,7 +335,7 @@ static void race_entry(struct task *task) {
         atomic_store(&current[task->index], NULL);
         blorp_kernel_unlock(&leave);
         const int withdrawn = atomic_load(&job->withdrawn), ran = atomic_load(&job->ran);
-        assert(withdrawn != ran && outcome == (withdrawn ? WITHDRAWN_OUTCOME : BLORP_BLOCKING_COMPLETED));
+        assert(withdrawn != ran && outcome == (withdrawn ? withdrawn_outcome(job) : BLORP_BLOCKING_COMPLETED));
         free(job);
     }
     atomic_fetch_sub(&racing, 1);
@@ -569,7 +571,7 @@ int main(int argc, char **argv) {
     assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
     if (strcmp(mode, "ended_elsewhere") == 0) {
         until(&refused.started);
-        assert(blorp_wait_end(fiber, refused.job.generation, WITHDRAWN_OUTCOME) == BLORP_WAIT_QUEUE);
+        assert(blorp_wait_end(fiber, refused.job.generation, withdrawn_outcome(&refused)) == BLORP_WAIT_QUEUE);
         atomic_store(&go, 1);
     }
     if (drain_consumed) {
