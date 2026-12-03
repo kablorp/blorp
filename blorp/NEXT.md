@@ -176,7 +176,8 @@ done.
     resolves to; the console labels with their runtime; a seed rotation to
     `blorp-seed-4fee244ad96f`; and the byte console library, one module per
     error type: `console/output` (`print`, `write`, `write_error`,
-    `flush`), `console/read_line` and `console/read_exact`. Then 9a,
+    `flush`; the byte writes are `print_bytes` and `print_error_bytes` since
+    2026-12-02), `console/read_line` and `console/read_exact`. Then 9a,
     the `blorp lsp` server core: the command, transport, lifecycle, UTF-8
     and UTF-16 positions, open documents and diagnostics (`src/lsp/`). Then
     9b: semantic tokens, with staleness, analysis on demand and watched

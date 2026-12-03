@@ -222,8 +222,10 @@ the terminal supports colour is not detected here.
 `console/` has one module per error type, and reads and writes `Bytes`:
 
 - `output.brp`: `print` and `print_error`, `print_inline` and
-  `print_error_inline` (text with no newline), and the byte writes `write`,
-  `write_error` and `flush`. A write a closed pipe refuses is dropped.
+  `print_error_inline` (text with no newline), `print_bytes` and
+  `print_error_bytes` (bytes exactly as given), and `flush`. Every name that
+  writes to the console starts with `print`; the `files/` modules' start with
+  `write`. A write a closed pipe refuses is dropped.
 - `read_line.brp`: `read_line` and `ReadLineError`.
 - `read_exact.brp`: `read_exact` and `ReadExactError`.
 
