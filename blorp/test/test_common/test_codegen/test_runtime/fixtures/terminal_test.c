@@ -927,6 +927,42 @@ static void exit_in_a_scope(void) {
     REQUIRE(exited_with(status, 1), "exit(1) in a scope did not exit 1");
 }
 
+static void print_before_enter_then_exit(void) {
+    put_on(ending_terminal.device, STDIN_FILENO);
+    put_on(ending_terminal.device, STDOUT_FILENO);
+    static char output_buffer[BUFSIZ];
+    REQUIRE(setvbuf(stdout, output_buffer, _IOFBF, sizeof output_buffer) == 0, "setvbuf");
+    struct blorp_string *before = blorp_string_from_bytes("before", 6);
+    struct blorp_string *frame = blorp_string_from_bytes("frame", 5);
+    REQUIRE(blorp_string_print(before) == (uint8_t)0, "print before");
+    enter();
+    REQUIRE(blorp_string_print(frame) == (uint8_t)0, "print frame");
+    blorp_string_release(frame);
+    blorp_string_release(before);
+    exit(1);
+}
+
+/* Calling print before entering the alternate screen arms STDOUT_EXIT_RUNTIME's blorp_stdout_close first;
+ * terminal entry registers blorp_terminal_at_exit after it, so exit(1) still flushes the buffered frame
+ * before leaving the alternate screen and restores termios. */
+static void print_before_screen_exit(void) {
+    ending_terminal = open_terminal();
+    struct termios adjusted = settings_of(ending_terminal.device);
+    adjusted.c_oflag &= ~(tcflag_t)ONLCR;
+    REQUIRE(tcsetattr(ending_terminal.device, TCSANOW, &adjusted) == 0, "tcsetattr");
+    ending_original = settings_of(ending_terminal.device);
+    entering_the_screen = 1;
+    const int status = status_of_child(print_before_enter_then_exit);
+    entering_the_screen = 0;
+    REQUIRE(exited_with(status, 1), "print before the alternate screen did not exit 1");
+    REQUIRE(is_as(ending_terminal.device, &ending_original),
+            "print before the alternate screen left the terminal raw");
+    expect_shown(ending_terminal.controller, ending_terminal.device,
+                 "before\n" ENTER_SCREEN "frame\n" LEAVE_SCREEN,
+                 "print before the alternate screen lost the frame or exit order");
+    REQUIRE(close(ending_terminal.device) == 0 && close(ending_terminal.controller) == 0, "close");
+}
+
 static void raise_the_signal(void) {
     (void)raise(ending_signal);
     _exit(99);
@@ -2463,6 +2499,7 @@ static const struct terminal_case CASES[] = {
     {"stale_resize_reports_nothing", stale_resize_reports_nothing},
     {"bell_with_no_flag_keeps_waiting", bell_with_no_flag_keeps_waiting},
     {"mouse_exit_drains_in_flight_report", mouse_exit_drains_in_flight_report},
+    {"print_before_screen_exit", print_before_screen_exit},
 };
 
 int main(int argc, char **argv) {

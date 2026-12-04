@@ -22,28 +22,9 @@ CONSOLE_HELPERS_RUNTIME: String =
         |int64_t blorp_console_error(int number){
         |return blorp_fs_errno_code_within(number!=0?number:EIO,BLORP_CONSOLE_KINDS);
         |}
-        |/* print shares standard output's buffer, so their order holds. Every console
-        | * operation, and process.run and exit_interrupted, which flush stdout, arm, once,
-        | * an exit handler that closes stdout under the guard. exit_interrupted needs it only
-        | * when SIGINT is blocked and it returns, for the caller to exit 130.
-        | * Without it, stdio's own flush at exit would write to a closed pipe unguarded and
-        | * the program would die of SIGPIPE instead of exiting with its status: a failed
-        | * fflush keeps the buffer, so stdio's flush would retry. fclose flushes once under
-        | * the guard and removes the stream, leaving nothing for stdio. It flushes what print
-        | * buffered too, or drops it when the reader has gone. The only other atexit handler,
-        | * the terminal's (terminal.brp), is registered after this one, so it runs first: it
-        | * flushes stdout through blorp_console_flush_stream, then may leave the alternate
-        | * screen by write(2). Nothing that runs after this one writes stdout; keep it that
-        | * way. It allocates nothing, and the leak check, which runs inside main, has finished. */
-        |static pthread_once_t blorp_console_exit_once=PTHREAD_ONCE_INIT;
-        |static void blorp_console_close_stdout(void){
-        |struct blorp_pipe_guard guard;
-        |if(blorp_block_sigpipe(&guard)!=0){return;}
-        |errno=0;
-        |const int failed=fclose(stdout)!=0;
-        |blorp_restore_sigpipe(&guard,failed&&errno==EPIPE);
-        |}
-        |static void blorp_console_register_exit(void){(void)atexit(blorp_console_close_stdout);}
+        |/* print shares standard output's buffer and guarded exit handler
+        | * (STDOUT_EXIT_RUNTIME in sigpipe.brp), so their order holds and both
+        | * drop writes refused by a closed pipe without raising SIGPIPE at exit. */
         |/* No retry on EINTR here: Blorp's catching signal handlers, the terminal's, all use
         | * SA_RESTART, so a write or flush sees EINTR only under a handler installed elsewhere
         | * without it, and then reports it as its error. Some bytes may already be out when a
@@ -52,7 +33,7 @@ CONSOLE_HELPERS_RUNTIME: String =
         |/* Sends the stream's buffer under the SIGPIPE guard, so a reader that has gone
         | * yields EPIPE and not the end of the program. Returns 0 or the errno. */
         |int blorp_console_flush_stream(FILE *stream){
-        |(void)pthread_once(&blorp_console_exit_once,blorp_console_register_exit);
+        |blorp_guard_stdout_exit();
         |struct blorp_pipe_guard guard;
         |const int blocked=blorp_block_sigpipe(&guard);
         |if(blocked!=0){return blocked;}
@@ -65,7 +46,7 @@ CONSOLE_HELPERS_RUNTIME: String =
         |/* The bytes through the stream's stdio buffer, under the same guard. A buffered
         | * stream reports a closed reader only when the buffer fills or is flushed. */
         |int blorp_console_write_stream(FILE *stream,const void *bytes,size_t length){
-        |(void)pthread_once(&blorp_console_exit_once,blorp_console_register_exit);
+        |blorp_guard_stdout_exit();
         |struct blorp_pipe_guard guard;
         |const int blocked=blorp_block_sigpipe(&guard);
         |if(blocked!=0){return blocked;}
@@ -299,7 +280,7 @@ pure func console_read_exact_runtime(byte_list_type: String) -> String:
     |${list_root_allocation(byte_list_type, "result", "first")}
     |if(count<=0){
     |/* No read or flush, but buffered print output still needs guarded shutdown. */
-    |(void)pthread_once(&blorp_console_exit_once,blorp_console_register_exit);
+    |blorp_guard_stdout_exit();
     |*bytes=result;return BLORP_FS_SUCCEEDED;
     |}
     |/* The flush is unbounded, and no cancel reaches it: to a full pipe, it waits until the reader drains it. */

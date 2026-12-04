@@ -1,7 +1,10 @@
-/* print calls flockfile, which glibc declares only under POSIX. */
+/* print calls flockfile and the SIGPIPE guard, which glibc declares only under POSIX. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>

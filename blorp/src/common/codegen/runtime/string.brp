@@ -305,28 +305,49 @@ STRING_SLICE_RUNTIME: String =
 -- Counted output preserves embedded NUL and UTF-8 bytes; the String is borrowed.
 -- One counted request; a short transfer stops before LF, including EINTR.
 -- Void conveys no delivery status, and the caller retains its String owner.
--- Both prints hold their stream's lock from the text to the LF, so a line from
--- another thread never lands inside it; flockfile needs the POSIX prelude.
+-- Both prints run under SIGPIPE_GUARD_RUNTIME so a closed pipe drops output
+-- rather than ending the program; print also arms STDOUT_EXIT_RUNTIME so
+-- buffered output flushes under the guard at exit. The trailing LF uses fwrite
+-- rather than fputc because BSD stdio's fputc on unbuffered stderr leaves the
+-- byte in _nbuf after EPIPE, which libc's exit flush would later write
+-- unguarded. Both hold their stream's lock from the text to the LF, so a line
+-- from another thread never lands inside it; flockfile needs the POSIX prelude.
 STRING_PRINT_ERROR_RUNTIME: String =
-    |uint8_t blorp_string_print_error(const struct blorp_string *value) {
-    |    const size_t length = (size_t)value->length;
-    |    flockfile(stderr);
-    |    if (fwrite(value->bytes, 1, length, stderr) == length) {
-    |        (void)fputc('\n', stderr);
-    |    }
-    |    funlockfile(stderr);
-    |    return (uint8_t)0;
-    |}
-    |
+    raw
+        |uint8_t blorp_string_print_error(const struct blorp_string *value) {
+        |struct blorp_pipe_guard guard;
+        |if (blorp_block_sigpipe(&guard) != 0) {
+        |return (uint8_t)0;
+        |}
+        |const size_t length = (size_t)value->length;
+        |flockfile(stderr);
+        |clearerr(stderr);
+        |errno = 0;
+        |const int failed = fwrite(value->bytes, 1, length, stderr) != length || fwrite("\n", 1, 1, stderr) != 1;
+        |const int pipe_broken = failed && errno == EPIPE;
+        |funlockfile(stderr);
+        |blorp_restore_sigpipe(&guard, pipe_broken);
+        |return (uint8_t)0;
+        |}
+        |
 
 
 STRING_PRINT_RUNTIME: String =
     raw
         |uint8_t blorp_string_print(const struct blorp_string *value) {
+        |blorp_guard_stdout_exit();
+        |struct blorp_pipe_guard guard;
+        |if (blorp_block_sigpipe(&guard) != 0) {
+        |return (uint8_t)0;
+        |}
+        |const size_t length = (size_t)value->length;
         |flockfile(stdout);
-        |(void)fwrite(value->bytes,1,(size_t)value->length,stdout);
-        |(void)fputc('\n',stdout);
+        |clearerr(stdout);
+        |errno = 0;
+        |const int failed = fwrite(value->bytes, 1, length, stdout) != length || fwrite("\n", 1, 1, stdout) != 1;
+        |const int pipe_broken = failed && errno == EPIPE;
         |funlockfile(stdout);
+        |blorp_restore_sigpipe(&guard, pipe_broken);
         |return (uint8_t)0;
         |}
         |

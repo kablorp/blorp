@@ -31,7 +31,7 @@ C; the standard library is built into the binary:
 
 ```sh
 blorp/build/blorp compile input.brp -o output.c
-clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm -lpthread
 ./program
 ```
 
@@ -59,7 +59,9 @@ when a path could not be read or written, and 4 for a fault in blorp itself.
 Every error has a
 source location, an explanation and a help line. A rejected program writes no
 C and leaves an existing output file as it was. Programs that use Float need
-`-lm`. `BLORP_CC` selects the C compiler `make` uses (default `clang`).
+`-lm`, and programs that use `print`, `print_error`, console, process,
+terminal, filesystem or concurrency natives need `-lpthread`. `BLORP_CC` selects
+the C compiler `make` uses (default `clang`).
 
 ```sh
 make -C blorp test             # build the test compiler, run components and e2e
@@ -2074,12 +2076,14 @@ of zero or less. Once a read has returned the end of a FIFO or pipe, every later
 read returns the end at once, so a second writer's bytes go unread; the end of a
 file, or a terminal's ^D, is not final. Both reads share standard input's one
 buffer, flush standard output before waiting for input so a prompt shows,
-and drop bytes already read if the read then fails. The writes and the
-flush run under the SIGPIPE guard `process.capture` uses, so a reader that has
-gone is an error, not the end of the program. Every console operation also
-closes standard output at exit under that guard, so the final flush cannot
-raise SIGPIPE. `terminal.run` and `terminal.exit_interrupted` also flush standard
-output under the guard, and close it at exit the same way.
+and drop bytes already read if the read then fails. The writes, the flush,
+`string.print` and `string.print_error` all run under the SIGPIPE guard
+`process.capture` uses, so a reader that has gone does not end the program
+(console writes and flush report an error; `print` and `print_error` drop the
+output). `string.print` and every console operation also close standard output
+at exit under that guard, so the final flush cannot raise SIGPIPE. `terminal.run`
+and `terminal.exit_interrupted` also flush standard output under the guard, and
+close it at exit the same way.
 
 The library exposes them as bytes under `console/`, one module per error
 type:

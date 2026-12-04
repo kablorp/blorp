@@ -1,11 +1,12 @@
--- The SIGPIPE guard, which process.capture and the console's stream helpers use;
--- process.run and exit_interrupted flush through those helpers.
+-- The SIGPIPE guard, which process.capture, print, print_error and the
+-- console's stream helpers use; process.run and exit_interrupted flush through
+-- those helpers.
 
 
 -- Emitted once, however many operations use it. The leading blank line keeps
 -- each #include at the start of a line. Both functions are static: every
--- operation that lists the fragment calls both, itself or through the console's
--- stream helpers.
+-- operation that lists the fragment calls both, itself or through
+-- STDOUT_EXIT_RUNTIME or the console's stream helpers.
 SIGPIPE_GUARD_RUNTIME: String =
     raw
         |
@@ -39,5 +40,40 @@ SIGPIPE_GUARD_RUNTIME: String =
         |        (void)sigwait(&pipe_only, &taken);
         |    }
         |    (void)pthread_sigmask(SIG_SETMASK, &guard->original, NULL);
+        |}
+        |
+
+
+-- Emitted once whenever a program calls print or a console operation (or
+-- process.run, exit_interrupted or terminal entry, which flush stdout). Without
+-- it, stdio's own flush at exit would write to a closed pipe unguarded and the
+-- program would die of SIGPIPE instead of exiting with its status: a failed
+-- fflush keeps the buffer, so stdio's flush would retry. fclose flushes once
+-- under the guard and removes the stream, leaving nothing for stdio. The only
+-- other atexit handler, the terminal's (terminal.brp), is registered after this
+-- one, so it runs first: it flushes stdout through blorp_console_flush_stream,
+-- then may leave the alternate screen by write(2). Nothing that runs after this
+-- one writes stdout; keep it that way. It allocates nothing, and the leak
+-- check, which runs inside main, has finished.
+STDOUT_EXIT_RUNTIME: String =
+    raw
+        |
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |static pthread_once_t blorp_stdout_exit_once = PTHREAD_ONCE_INIT;
+        |static void blorp_stdout_close(void) {
+        |    struct blorp_pipe_guard guard;
+        |    if (blorp_block_sigpipe(&guard) != 0) {
+        |        return;
+        |    }
+        |    errno = 0;
+        |    const int failed = fclose(stdout) != 0;
+        |    blorp_restore_sigpipe(&guard, failed && errno == EPIPE);
+        |}
+        |static void blorp_stdout_register_exit(void) {
+        |    (void)atexit(blorp_stdout_close);
+        |}
+        |static void blorp_guard_stdout_exit(void) {
+        |    (void)pthread_once(&blorp_stdout_exit_once, blorp_stdout_register_exit);
         |}
         |

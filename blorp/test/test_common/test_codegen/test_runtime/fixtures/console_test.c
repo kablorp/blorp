@@ -39,18 +39,18 @@
 /* The whole-lines case yields to the other threads inside print, between its text and its
  * LF, where a print that is not one locked operation tears. */
 static int yield_before_newline = 0;
-static int probe_fputc(int character, FILE *stream);
-#define fputc probe_fputc
+static size_t probe_fwrite(const void *bytes, size_t size, size_t count, FILE *stream);
+#define fwrite probe_fwrite
 #include "console_runtime.c"
-#undef fputc
+#undef fwrite
 #include "carrier_harness.h"
 #include "job_harness.h"
 
-static int probe_fputc(int character, FILE *stream) {
-    if (yield_before_newline) {
+static size_t probe_fwrite(const void *bytes, size_t size, size_t count, FILE *stream) {
+    if (yield_before_newline && size == 1 && count == 1 && *(const char *)bytes == '\n') {
         (void)sched_yield();
     }
-    return fputc(character, stream);
+    return fwrite(bytes, size, count, stream);
 }
 
 typedef struct blorp_l_0_b *bytes_list;
@@ -349,6 +349,91 @@ static int closed_write_error(void) {
     clearerr(stderr);
     expect_closed_reader(result, error);
     blorp_list_drop_0_b(data);
+    return 0;
+}
+
+/* print to a closed pipe whose buffer overflows, and an empty print on unbuffered
+ * stdout (where the LF write itself hits EPIPE), both drop output without SIGPIPE. */
+static int closed_print(void) {
+    close_reader(STDOUT_FILENO);
+    static char large[1 << 20];
+    memset(large, 'x', sizeof large);
+    struct blorp_string *text = blorp_string_from_bytes(large, (int64_t)sizeof large);
+    assert(blorp_string_print(text) == (uint8_t)0);
+    expect_no_pending_sigpipe();
+    assert(setvbuf(stdout, NULL, _IONBF, 0) == 0);
+    struct blorp_string *empty = blorp_string_from_bytes("", 0);
+    assert(blorp_string_print(empty) == (uint8_t)0);
+    expect_no_pending_sigpipe();
+    blorp_string_release(empty);
+    blorp_string_release(text);
+    return 0;
+}
+
+/* print_error to a closed pipe drops both non-empty and empty lines without SIGPIPE. */
+static int closed_print_error(void) {
+    const int saved = dup(STDERR_FILENO);
+    assert(saved >= 0);
+    close_reader(STDERR_FILENO);
+    struct blorp_string *text = blorp_string_from_bytes("x", 1);
+    struct blorp_string *empty = blorp_string_from_bytes("", 0);
+    const uint8_t first = blorp_string_print_error(text);
+    const uint8_t second = blorp_string_print_error(empty);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    clearerr(stderr);
+    assert(first == (uint8_t)0);
+    assert(second == (uint8_t)0);
+    expect_no_pending_sigpipe();
+    blorp_string_release(empty);
+    blorp_string_release(text);
+    return 0;
+}
+
+/* A child that only called print, with its reader gone, must exit 0: print must arm
+ * the guarded stdout close so stdio's exit flush does not raise SIGPIPE. */
+static int closed_print_exit(void) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close_reader(STDOUT_FILENO);
+        static char output_buffer[BUFSIZ];
+        assert(setvbuf(stdout, output_buffer, _IOFBF, sizeof output_buffer) == 0);
+        struct blorp_string *text = blorp_string_from_bytes("printed", 7);
+        assert(blorp_string_print(text) == (uint8_t)0);
+        blorp_string_release(text);
+        exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+    blorp_list_drop_0_b(bytes_of("done", 4));
+    return 0;
+}
+
+/* A child that only called print_error (including an empty line), with stderr closed,
+ * must exit 0: nothing may remain buffered in stderr for libc's exit flush. */
+static int closed_print_error_exit(void) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close_reader(STDERR_FILENO);
+        struct blorp_string *text = blorp_string_from_bytes("x", 1);
+        struct blorp_string *empty = blorp_string_from_bytes("", 0);
+        assert(blorp_string_print_error(text) == (uint8_t)0);
+        assert(blorp_string_print_error(empty) == (uint8_t)0);
+        blorp_string_release(empty);
+        blorp_string_release(text);
+        exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+    blorp_list_drop_0_b(bytes_of("done", 4));
     return 0;
 }
 
@@ -1253,6 +1338,14 @@ int main(int argc, char **argv) {
         failed = closed_flush();
     } else if (strcmp(name, "closed_write_error") == 0) {
         failed = closed_write_error();
+    } else if (strcmp(name, "closed_print") == 0) {
+        failed = closed_print();
+    } else if (strcmp(name, "closed_print_error") == 0) {
+        failed = closed_print_error();
+    } else if (strcmp(name, "closed_print_exit") == 0) {
+        failed = closed_print_exit();
+    } else if (strcmp(name, "closed_print_error_exit") == 0) {
+        failed = closed_print_error_exit();
     } else if (strcmp(name, "closed_exit") == 0) {
         failed = closed_exit();
     } else if (strcmp(name, "closed_flush_exit") == 0) {
