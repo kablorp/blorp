@@ -315,7 +315,8 @@ static int no_child(void) {
     return waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD;
 }
 
-/* No child remains after a timeout, an exit or a signal, and a zero timeout never forks. */
+/* No child remains after a timeout, an exit or a signal; a zero timeout never forks,
+ * while a 1 ms timeout (what sub-millisecond Durations round up to) always forks and reaps. */
 static int capture_reap(const char *program) {
     const char *const pause_arguments[] = {"pause"};
     const char *const exit_arguments[] = {"exit", "0"};
@@ -334,7 +335,14 @@ static int capture_reap(const char *program) {
     const uint8_t at_once = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(0), &exit, &error);
     const int unstarted = at_once && exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN &&
         fork_count == forks;
-    return timed_out && exited && signaled && unstarted ? 0 : 1;
+    exit = -1;
+    error = 0;
+    const uint8_t one_ms = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(1), &exit, &error);
+    const int one_ms_launched = one_ms &&
+        (exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN ||
+         exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN) &&
+        fork_count == forks + 1 && no_child();
+    return timed_out && exited && signaled && unstarted && one_ms_launched ? 0 : 1;
 }
 
 /* A child stalled before exec has neither exec'd nor written its report: the deadline
