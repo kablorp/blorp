@@ -121,7 +121,7 @@ Checking runs in `check/permissions.brp` right after `validate_supertrait_implem
 fixed record PermissionSet {
     console: Bool, terminal: Bool, file_read: Bool, file_write: Bool,
     network: Bool, process: Bool, environment: Bool, clock: Bool,
-    random: Bool, foreign: Bool
+    random: Bool, foreign_code: Bool
 }
 
 fixed record PermissionPair {
@@ -383,7 +383,7 @@ help: write `FileRead`
 
 | Landing | Work | Est. prod lines | Fixed-input ceiling |
 |---|---|---|---|
-| **C0** | `Permission`, `PermissionSet`, `fixed union OperationAuthority`/`RuntimeEffect`, zero-alloc `runtime_effect` + exhaustive `system_authority`, `parsed_runtime_operation_label` | +240 | alloc +0%; instr +0.05% |
+| **C0** | `Permission`, `PermissionSet`, `fixed union OperationAuthority`/`RuntimeEffect`, zero-alloc `runtime_effect` + exhaustive `system_authority`, `parsed_runtime_operation_label` | +265 *(was +240; actual +262)* | alloc +0%; instr +0.05% *(pass)* |
 | **C1** | Reserve `allow`/`disallow`, contextual `fault`; parse `permission_block` (`NestedValue` + C4 `?=`) and optional `builtin` authority; AST, formatter (`HeaderConstruct`), `grammar.ebnf`; `NominalCallableFacts` + concrete impure `var` ban (4 tests); `ScopedStatements`/`PermissionScope` erased in `check`; `test.brp:run_suite_with`; LSP `NoCompletion` | +850 | alloc +0.05%; instr +0.15% |
 | **C2** | Seed rotation pinning C1 (`bootstrap.env`) | — | per rotation gates |
 | **C3** | Require authority on impure stdlib `builtin(...)` + ban impure user `builtin(...)` + annotate `standard_library/`; `_`-module import guard (`is_internal_library`); `check/permissions.brp` + `render_permissions.brp` + `Analysis` accessor; `assemble.brp` `run_suite_with`; migrate `src/`, `scripts/` (+ `embed_library.brp` compile smoke test), tests, `README.md`, `standard_library/README.md`; whole-library audit | +1,150 | alloc +0.15%; instr +0.35% |
@@ -393,11 +393,18 @@ help: write `FileRead`
 
 ## Acceptance criteria
 
-- [ ] Adding a `SystemOperation` without a `system_authority` arm fails compiler self-compilation.
+- [x] Adding a `SystemOperation` without a `system_authority` arm fails compiler self-compilation.
 - [ ] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare impure `builtin(...)` (pure ones wait on LD9/`STRING_PLAN.md` L3) or import `_native_errors`.
 - [ ] All soundness, parser, formatter, and diagnostic tests pass with exact message, help, span, and located notes.
 - [ ] Whole-library audit test passes for all 47 stdlib modules.
 - [ ] `make -C blorp test`, format check, self-compile ceilings, and CI fixpoint proof pass per landing.
+
+## C0 results (2026-12-04)
+
+- **Line audit & routine budget correction:** `+240 -> +265` net production lines (actual `+262` prod / `+418` test after cutting `is_empty_permissions` and `remove_permission`). Growth over the uncompiled rev-3 sketch is from rev-5's `runtime_effect` and `parsed_runtime_operation_label` plus 10-field `PermissionSet` formatting.
+- **Self-compile cost** (`Darwin arm64`, Apple clang 21.0.0, seed `blorp-seed-5f88b74f6b3a`, `-O2`, `blorp/scripts/self-compile-cost f7c919d6c 5a3b0a056 --rounds 5`, raw samples `blorp/build/self-compile-cost/f7c919d6c-5a3b0a056/run-nvy8xnyp`):
+  - **Fixed input:** allocations `13,845,701 -> 13,845,701` (`+0.0000%`), peak heap `207,165,857 -> 207,165,857` (`+0.0000%`), instructions median of 5 `13,884,895,932 -> 13,882,029,264` (`-0.0206%`; base `13873427202, 13880765982, 13884895932, 13900376133, 13885235351`, candidate `13881109664, 13882029264, 13883495268, 13871326346, 13898867582`), emitted C identical (`437e18d0ad8a8965`). *(First draft called `runtime_effect()` inside `runtime_contract`, costing `+0.1205%` instructions; setting `effect` directly per arm removed the extra 54-arm dispatch.)*
+  - **Own source:** allocations `13,845,701 -> 13,887,647` (`+0.3030%`), peak heap `207,165,856 -> 207,475,173` (`+0.1493%`), instructions median of 5 `13,933,676,398 -> 13,953,053,260` (`+0.1391%`).
 
 ## Process
 
