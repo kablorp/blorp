@@ -22,6 +22,7 @@ import:
         decode_capture_error,
         decode_find_program_error,
         decode_system_call_error,
+        encode_timeout_ms,
         find_program,
         output
     terminal:
@@ -33,6 +34,7 @@ import:
         run,
         terminal_command
     test: TestSuite
+    time: milliseconds, nanoseconds
     ../../../../src/common/codegen/runtime/console: CONSOLE_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/list:
@@ -124,7 +126,7 @@ private func child_ready(c_compiler: String, directory: String) -> Result[Path, 
 
     built ?= run_expecting(
         "process probe build",
-        { build | timeout_ms = Some(COMPILE_TIMEOUT_MS) },
+        { build | timeout = Some(milliseconds(COMPILE_TIMEOUT_MS)) },
         0
     )
 
@@ -218,7 +220,7 @@ private pure func expect_text(actual: String, expected: String) -> Result[Void, 
 private pure func child_command(child: Path, arguments: List[String]) -> Command:
     { command(child, arguments) |
         environment = without_diagnostics(),
-        timeout_ms = Some(CHILD_TIMEOUT_MS)
+        timeout = Some(milliseconds(CHILD_TIMEOUT_MS))
     }
 
 
@@ -245,7 +247,11 @@ private func signaled_case(child: Path) -> Result[Void, String]:
 
 private func timed_out_case(child: Path, directory: String) -> Result[Void, String]:
     ready_path = directory + "/capture-timeout.ready"
-    timed = { child_command(child, ["partial", ready_path]) | timeout_ms = Some(TIMEOUT_PROBE_MS) }
+
+    timed = { child_command(child, ["partial", ready_path]) |
+        timeout = Some(milliseconds(TIMEOUT_PROBE_MS))
+    }
+
     _ ?= timed.captured_as("TimedOut [ok] [er]")
     ready: String ?= read_file(ready_path)
     expect_text(ready, "ready\n")
@@ -408,10 +414,23 @@ private func launch_case(child: Path, directory: String) -> Result[Void, String]
     command(script_file, []).captured_as("NotExecutable")
 
 
+private pure func test_timeout_encoder_rounds_positive_durations_up_without_overflow() -> Bool:
+    (encode_timeout_ms(None) == -1)
+        .and(encode_timeout_ms(Some(milliseconds(0))) == 0)
+        .and(encode_timeout_ms(Some(milliseconds(-5))) == 0)
+        .and(encode_timeout_ms(Some(nanoseconds(1))) == 1)
+        .and(encode_timeout_ms(Some(nanoseconds(999999))) == 1)
+        .and(encode_timeout_ms(Some(milliseconds(1))) == 1)
+        .and(encode_timeout_ms(Some(nanoseconds(1000001))) == 2)
+        .and(encode_timeout_ms(Some(nanoseconds(INT_MAX))) == 9223372036855)
+
+
 private func zero_timeout_case(directory: String) -> Result[Void, String]:
     missing ?= path_of(directory + "/never-started")
-    _ ?= { command(missing, []) | timeout_ms = Some(0) }.captured_as("TimedOut [] []")
-    { command(missing, []) | timeout_ms = Some(-5) }.captured_as("TimedOut [] []")
+    _ ?= { command(missing, []) | timeout = Some(milliseconds(0)) }.captured_as("TimedOut [] []")
+    _ ?= { command(missing, []) | timeout = Some(milliseconds(-5)) }.captured_as("TimedOut [] []")
+    -- A positive sub-millisecond Duration rounds up to 1 ms, so capture still attempts launch.
+    { command(missing, []) | timeout = Some(nanoseconds(1)) }.captured_as("LaunchFailed(NotFound)")
 
 
 private pure func expect_output_error(
@@ -708,8 +727,12 @@ private func capture_tests(child: Path, directory: String) -> List[(String, () -
             func(): reported(launch_case(child, directory))
         ),
         (
-            "capture: a timeout of zero or less times out at once without starting the program",
+            "capture: zero timeout times out without starting, while a positive sub-millisecond Duration launches",
             func(): reported(zero_timeout_case(directory))
+        ),
+        (
+            "the timeout encoder maps None, zero, sub-millisecond, exact ms and INT_MAX nanoseconds",
+            test_timeout_encoder_rounds_positive_durations_up_without_overflow
         ),
         (
             "output: stdout after Exited(0), and Unsuccessful carrying the capture otherwise",

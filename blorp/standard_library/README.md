@@ -198,8 +198,9 @@ Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
 the width gives 0.
 
 `random.brp` has the pure SplitMix64 generator `Random`: `seeded`, `next_int`,
-`next_below`, `next_float` and `split` (which derives a gamma for the second
-generator, as Java's `SplittableRandom` does), each returning the next generator.
+`next_below`, `next_float` (each returning `RandomDraw[T] { value, next }`) and
+`split` (returning `RandomSplit { parent, child }`, deriving a gamma for `child`
+as Java's `SplittableRandom` does).
 It matches that class draw for draw, and is not cryptographic. It also has the
 impure seeds: `random_seed` (getentropy), `random_generator`, and
 `random_below` and `random_float`, which seed and draw once. `random_seed`
@@ -1075,10 +1076,11 @@ value, so the wrapping is a `match` or a lambda.
 
 - `command(program, arguments)` builds a `Command`; change its `directory`,
   `environment` (`Some` sets a variable, `None` removes it, the rest is
-  inherited), `stdin` (`None` is `/dev/null`) and `timeout_ms` by record
-  update. `program` is a `Path`, such as the one `find_program` returns, and
-  `directory` an `Option[Path]`. There is no shell and no PATH search, and
-  every argument is literal. A relative program is found from `directory`.
+  inherited), `stdin` (`None` is `/dev/null`) and `timeout` (`Option[Duration]`)
+  by record update. `program` is a `Path`, such as the one `find_program`
+  returns, and `directory` an `Option[Path]`. There is no shell and no PATH
+  search, and every argument is literal. A relative program is found from
+  `directory`.
 - `capture(command)` returns `Ok(Captured { exit, stdout, stderr })` for
   every way the child can end: `Exited(status)`, `Signaled(signal)` or
   `TimedOut`; its error is a `CaptureError`. `output(command)` returns stdout
@@ -1093,8 +1095,9 @@ value, so the wrapping is a `match` or a lambda.
 - `stdin` is written while both outputs are read; a child that exits without
   reading it is not an error. SIGPIPE is blocked in the calling thread only
   while writing, the SIGPIPE a write raised is consumed, and no signal
-  disposition changes. A timeout of 0 or less is `TimedOut` at once, without
-  starting the program.
+  disposition changes. A zero `Duration` timeout is `TimedOut` at once, without
+  starting the program; any positive `Duration` rounds up to whole milliseconds
+  (so sub-millisecond durations become 1 ms).
 - Output must be UTF-8: otherwise the error is `StdoutNotUtf8(exit)` or
   `StderrNotUtf8(exit)`. After `Signaled` or `TimedOut`, up to three bytes of a
   character cut off at the end of a stream are dropped first.
@@ -1156,7 +1159,7 @@ func run_suite(suite: Path) -> Result[RunExit, RunError]:
 
 - `terminal_command(program, arguments)` builds a `TerminalCommand` with the
   `program`, `arguments`, `directory` and `environment` of a `Command`, which mean
-  the same here; there is no `stdin` text and no `timeout_ms`.
+  the same here; there is no `stdin` text and no `timeout`.
 - `run(command)` returns `Ok(Exited(status))` or `Ok(Signaled(signal))` when the
   child ends; every `RunExit` is `Ok`. Its error is a `RunError`: `CaptureError`
   without the UTF-8 variants, with the same checks, the same causes and the same

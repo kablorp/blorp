@@ -12,8 +12,8 @@
 --   next_below(bound) nextLong(bound); a bound of 0 or less gives 0, where the
 --                     JDK throws
 --   next_float        nextDouble()
---   split             split(), returned as (parent, child); the child's gamma
---                     is derived, as the JDK derives it
+--   split             split(), returned as RandomSplit { parent, child }; the
+--                     child's gamma is derived, as the JDK derives it
 -- It is fast and good for simulations and games, and it is not for cryptography.
 import:
     _base: Int, Float, Bool(True, False), Result(Ok, Err)
@@ -25,6 +25,22 @@ import:
 -- module builds or reads one.
 fixed union Random:
     private Underlying(Int, Int)
+
+
+-- One drawn value alongside the advanced generator to use for the next draw.
+record RandomDraw[T] {
+    value: T,
+    next: Random
+}
+
+
+-- Two independent generators returned by `split`: `parent` continues this
+-- generator's sequence and `child` starts a separate sequence with its own
+-- gamma.
+fixed record RandomSplit {
+    parent: Random,
+    child: Random
+}
 
 
 -- The constants, as signed Ints with the same bits, since Blorp has no
@@ -55,11 +71,11 @@ pure func seeded(seed: Int) -> Random:
 
 
 -- Any Int, each with equal chance, and the next generator.
-pure func next_int(generator: Random) -> (Int, Random):
+pure func next_int(generator: Random) -> RandomDraw[Int]:
     match generator:
         Underlying(state, gamma):
             advanced = state + gamma
-            (advanced.mixed(), Underlying(advanced, gamma))
+            { value = advanced.mixed(), next = Underlying(advanced, gamma) }
 
 
 -- SplitMix64's output mix (Stafford's variant 13), as splitmix64.c and the
@@ -73,12 +89,12 @@ private pure func mixed(state: Int) -> Int:
 -- An Int from 0 up to, not including, `bound`, each with equal chance, and the
 -- next generator. A bound of 0 or less gives 0 and the generator unchanged. As
 -- the JDK does, a power of two masks one draw, and any other bound rejects.
-pure func next_below(generator: Random, bound: Int) -> (Int, Random):
+pure func next_below(generator: Random, bound: Int) -> RandomDraw[Int]:
     if bound <= 0:
-        (0, generator)
+        { value = 0, next = generator }
     else if bound.bit_and(bound - 1) == 0:
-        (drawn, next) = generator.next_int()
-        (drawn.bit_and(bound - 1), next)
+        draw = generator.next_int()
+        { value = draw.value.bit_and(bound - 1), next = draw.next }
     else:
         generator.drawn_below(bound)
 
@@ -88,39 +104,43 @@ pure func next_below(generator: Random, bound: Int) -> (Int, Random):
 -- from it would make the low values likelier. Then it draws again, which
 -- happens with a chance below one half.
 @tail_recursive
-private pure func drawn_below(generator: Random, bound: Int) -> (Int, Random):
-    (drawn, next) = generator.next_int()
-    candidate = drawn.shift_right(1)
+private pure func drawn_below(generator: Random, bound: Int) -> RandomDraw[Int]:
+    draw = generator.next_int()
+    candidate = draw.value.shift_right(1)
     remainder = candidate % bound
 
     match candidate - remainder <= INT_MAX - (bound - 1):
-        True: (remainder, next)
-        False: next.drawn_below(bound)
+        True: { value = remainder, next = draw.next }
+        False: draw.next.drawn_below(bound)
 
 
 -- A Float from 0.0 up to, not including, 1.0: one of the 2^53 evenly spaced
 -- values, each with equal chance, and the next generator.
-pure func next_float(generator: Random) -> (Float, Random):
-    (drawn, next) = generator.next_int()
+pure func next_float(generator: Random) -> RandomDraw[Float]:
+    draw = generator.next_int()
 
-    significand = drawn
+    significand = draw.value
         .shift_right(FLOAT_DISCARDED_BITS)
         .to_float()
 
-    (significand * FLOAT_UNIT, next)
+    { value = significand * FLOAT_UNIT, next = draw.next }
 
 
 -- Two generators for separate streams, as for work that runs in parallel:
--- the first continues this one, and the second has its own gamma, so the two
--- walk different sequences rather than one cycle from two points. As the
--- JDK's `split`, the second starts from the next draw and takes its gamma from
--- the state after it.
-pure func split(generator: Random) -> (Random, Random):
+-- `parent` continues this one, and `child` has its own gamma, so the two walk
+-- different sequences rather than one cycle from two points. As the JDK's
+-- `split`, `child` starts from the next draw and takes its gamma from the state
+-- after it.
+pure func split(generator: Random) -> RandomSplit:
     match generator:
         Underlying(state, gamma):
             first = state + gamma
             second = first + gamma
-            (Underlying(second, gamma), Underlying(first.mixed(), second.mixed_gamma()))
+
+            {
+                parent = Underlying(second, gamma),
+                child = Underlying(first.mixed(), second.mixed_gamma())
+            }
 
 
 -- MurmurHash3's finalizer, made odd, and flipped against alternating bits if
@@ -193,11 +213,9 @@ func random_below(bound: Int) -> Int:
     if bound <= 0:
         0
     else:
-        (value, _) = random_generator().next_below(bound)
-        value
+        random_generator().next_below(bound).value
 
 
 -- One Float from 0.0 up to, not including, 1.0, from a fresh seed.
 func random_float() -> Float:
-    (value, _) = random_generator().next_float()
-    value
+    random_generator().next_float().value

@@ -422,23 +422,25 @@ beside the next generator, so a run follows from its seed and replays exactly:
 import:
     random: seeded, next_below
 func main() -> Int:
-    (first, generator) = seeded(2026).next_below(6)
-    (second, _) = generator.next_below(6)
-    first + second
+    first = seeded(2026).next_below(6)
+    second = first.next.next_below(6)
+    first.value + second.value
 ```
 
 This exits 5, on every platform and every run. `seeded(seed)` makes a
 generator from any Int. `next_int` draws any Int,
 `next_below(bound)` an Int from 0 up to `bound` (0 when `bound` is 0 or less),
-unbiased by rejection, and `next_float` a Float in [0, 1) with 53 random bits.
-`split` gives two generators for separate streams, as for parallel work: the
-second has a gamma of its own, derived as Java's `SplittableRandom` derives it,
-so the streams are different sequences and not one cycle from two points. The
-generator is SplitMix64, and it draws what `java.util.SplittableRandom` draws
-from the same seed: `seeded` is `new SplittableRandom(seed)`, `next_int` is
-`nextLong()`, `next_below(bound)` is `nextLong(bound)` (a bound of 0 or less
-gives 0 where the JDK throws), `next_float` is `nextDouble()` and `split` is
-`split()`, returned as (parent, child). It is fast and good for simulations and
+unbiased by rejection, and `next_float` a Float in [0, 1) with 53 random bits;
+each returns a `RandomDraw[T]` record of `{ value, next }`.
+`split` returns a `RandomSplit` record of `{ parent, child }` for separate
+streams, as for parallel work: `child` has a gamma of its own, derived as Java's
+`SplittableRandom` derives it, so the streams are different sequences and not
+one cycle from two points. The generator is SplitMix64, and it draws what
+`java.util.SplittableRandom` draws from the same seed: `seeded` is
+`new SplittableRandom(seed)`, `next_int` is `nextLong()`, `next_below(bound)` is
+`nextLong(bound)` (a bound of 0 or less gives 0 where the JDK throws),
+`next_float` is `nextDouble()` and `split` is `split()`, returned as
+`RandomSplit { parent, child }`. It is fast and good for simulations and
 games, and not cryptographic: do not use it for keys or tokens. Only a seed
 comes from outside the program: `random_seed` in `random` reads it, and
 `random_generator`, `random_below` and `random_float` build on it (see

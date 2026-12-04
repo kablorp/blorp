@@ -36,9 +36,9 @@ import:
     dict: Dict
     int: Int methods
     list: List methods
-    order: max, min
     path: Path, to_path
     string: String methods
+    time: Duration, to_nanoseconds
 
 
 -- What to run. Build one with `command`, then change fields by record update.
@@ -53,9 +53,10 @@ record Command {
     environment: Dict[String, Option[String]],
     -- None is /dev/null; Some is written, then closed.
     stdin: Option[String],
-    -- None waits; Some(n) with n <= 0 times out at once, without starting the
-    -- program. Only time the machine is awake counts.
-    timeout_ms: Option[Int]
+    -- None waits; Some(zero) times out at once, without starting the program.
+    -- Any positive Duration rounds up to whole milliseconds (so sub-millisecond
+    -- durations become 1 ms). Only time the machine is awake counts.
+    timeout: Option[Duration]
 }
 
 
@@ -115,6 +116,7 @@ union OutputError:
 
 -- The native's timeout when there is none; any other is at least 0.
 private NO_TIMEOUT: Int = -1
+private NANOSECONDS_PER_MILLISECOND: Int = 1000000
 
 
 -- Program, arguments, then the directory and stdin as lists of zero or one
@@ -142,7 +144,7 @@ pure func command(program: Path, arguments: List[String]) -> Command:
         directory = None,
         environment = {},
         stdin = None,
-        timeout_ms = None
+        timeout = None
     }
 
 
@@ -228,10 +230,22 @@ private pure func decode_captured(reply: List[String]) -> Option[Captured]:
             None
 
 
-private pure func native_timeout(timeout_ms: Option[Int]) -> Int:
-    timeout_ms
-        .map(pure func(milliseconds: Int) -> Int: milliseconds.max(0))
-        .get_or(NO_TIMEOUT)
+-- Public so that process_suite tests its boundary values directly; not API for
+-- programs. Converts an Option[Duration] to the native's millisecond timeout:
+-- None is NO_TIMEOUT (-1), a zero Duration is 0, and any positive Duration
+-- rounds up to whole milliseconds (so sub-millisecond durations become 1 ms).
+-- `(total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1` cannot overflow at INT_MAX.
+pure func encode_timeout_ms(timeout: Option[Duration]) -> Int:
+    match timeout:
+        None:
+            NO_TIMEOUT
+        Some(limit):
+            total_ns = limit.to_nanoseconds()
+
+            if total_ns <= 0:
+                0
+            else:
+                (total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1
 
 
 -- Runs the program with no shell and no PATH search, writes `stdin`, and
@@ -255,7 +269,7 @@ func capture(invocation: Command) -> Result[Captured, CaptureError]:
                 invocation.directory.directory_argument(),
                 invocation.environment.environment_entries(),
                 invocation.stdin.zero_or_one(),
-                invocation.timeout_ms.native_timeout()
+                invocation.timeout.encode_timeout_ms()
             )
 
             match reply:

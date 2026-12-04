@@ -7,7 +7,8 @@ the `io/` paths they were written with. The `Path`
 landing replaced `ProcessError` and
 `ProcessErrorKind` with one exact union per operation, none holding the
 program or the directory, and made `Command.directory` an `Option[Path]` and
-`find_program` return a `Path`; the types below are as they are now.
+`find_program` return a `Path`; `Command.timeout` later replaced `timeout_ms`
+with `Option[Duration]`, and the other types below are as they are now.
 
 Status: approved by Keith on 2026-11-06 (revision 3, after ergonomics,
 data-model and feasibility reviews), with P1 to P4 decided as recommended.
