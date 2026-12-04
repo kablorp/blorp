@@ -124,6 +124,7 @@ import:
         TypeHead(PrimitiveHead, ListHead, UnionHead, RecordHead)
     ./declarations:
         ResolvedType(ResolvedTypeTerm),
+        TypeParameterContext(OrdinaryTypePosition, ImplementationMethodSignature),
         TypeScope,
         LocalTypeParameter,
         Substitution,
@@ -132,6 +133,7 @@ import:
         TypeAccess(PrivateTypeUse),
         type_access,
         local_type_parameters,
+        collect_implicit_type_parameters,
         parameter_requirements,
         resolve_bounds,
         annotated_types
@@ -358,7 +360,8 @@ private pure func accept_functions(
             namespace = namespace,
             module = function.module,
             access = type_access(function.visibility, function.function_name.id),
-            parameters = []
+            parameters = [],
+            parameter_context = OrdinaryTypePosition
         }
 
         match row.resolve_function(parsed, headers, contracts, is_entry, scope, designated):
@@ -480,7 +483,10 @@ private pure func resolve_signature(
             label = label,
             declaration = function,
             signature = signature,
-            body_types = { scope | access = PrivateTypeUse },
+            body_types = { scope |
+                access = PrivateTypeUse,
+                parameter_context = OrdinaryTypePosition
+            },
             body = body
         },
         uses = formal_parameters.uses
@@ -988,6 +994,7 @@ private pure func implementation_headers(
             module = row.header.module,
             access = PrivateTypeUse,
             parameters = [],
+            parameter_context = OrdinaryTypePosition,
             self_binding = None
         }
 
@@ -1035,6 +1042,7 @@ private pure func resolve_implementation_function(
     ).or_checker_invariant(implementation.header.span, InvalidFunctionContract)
 
     normalized = { body_scope |
+        parameter_context = ImplementationMethodSignature,
         self_binding = Some({
             name = parsed.names.contextual_words().self_word,
             value_type = receiver,
@@ -1232,26 +1240,29 @@ private pure func resolve_free_function(
     scope: TypeScope,
     designated: DesignatedUnions
 ) -> Result[AcceptedSignature, CheckError]:
-    _: Void ?= match row.declaration.type_parameters.get(0):
-        Some(name):
+    owner: TypeParameterOwner = FunctionDeclaration(row.id)
+
+    explicit ?= row.declaration.type_parameters.local_type_parameters(owner, scope)
+    bounds ?= row.declaration.type_parameters.resolve_bounds(explicit)
+    var gathered = explicit.parameters
+
+    for parameter in row.declaration.parameters:
+        gathered = parameter.type_name.collect_implicit_type_parameters(owner, gathered)
+
+    gathered = match row.declaration.return_type:
+        Some(written): written.collect_implicit_type_parameters(owner, gathered)
+        None: gathered
+
+    parameters = { explicit | parameters = gathered }
+
+    _: Void ?= match parameters.parameters.get(0):
+        Some(first):
             if is_entry:
-                Err(
-                    signature_error(
-                        name.name.span,
-                        GenericMain(type_parameter_id(FunctionDeclaration(row.id), 0))
-                    )
-                )
+                Err(signature_error(first.name.span, GenericMain(first.id)))
             else:
                 Ok(void)
         None:
             Ok(void)
-
-    parameters ?= row.declaration.type_parameters.local_type_parameters(
-        FunctionDeclaration(row.id),
-        scope
-    )
-
-    bounds ?= row.declaration.type_parameters.resolve_bounds(parameters)
 
     row.declaration.resolve_signature(
         row.id,
@@ -1259,7 +1270,7 @@ private pure func resolve_free_function(
         is_entry,
         parameters,
         parameters.declared_parameters(),
-        bounds.bounds.parameter_requirements(FunctionDeclaration(row.id)),
+        bounds.bounds.parameter_requirements(owner),
         designated,
         bounds.uses
     )

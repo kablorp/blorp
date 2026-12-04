@@ -56,6 +56,7 @@ import:
     ../namespace/namespace:
         Conflict,
         Entity(Trait, Method, Function, Constant, Constructor, Type, Alias),
+        Namespace,
         NamespaceProblem(
             InvalidTraitInventory,
             InvalidImplementationTrait,
@@ -83,7 +84,8 @@ import:
             SeveralPrivateVariants,
             ImportedThere,
             ProvidedThere
-        )
+        ),
+        module_names
     ./check: CheckFailure
     ./errors as errors
     ./model as check:
@@ -99,20 +101,32 @@ import:
 
 private record RenderContext {
     parsed: ParsedContents,
-    functions: List[AcceptedFunction]
+    functions: List[AcceptedFunction],
+    namespace: Option[Namespace]
 }
 
 
 pure func render_failure(failure: CheckFailure) -> Diagnostics:
-    render_errors(failure.failure_program(), failure.check_errors(), failure.failure_functions())
+    render_errors(
+        failure.failure_program(),
+        failure.check_errors(),
+        failure.failure_functions(),
+        failure.failure_namespace()
+    )
 
 
 private pure func render_errors(
     program: ParsedProgram,
     failures: errors.CheckErrors,
-    functions: List[AcceptedFunction]
+    functions: List[AcceptedFunction],
+    namespace: Option[Namespace]
 ) -> Diagnostics:
-    context: RenderContext = { parsed = program.parsed_contents(), functions = functions }
+    context: RenderContext = {
+        parsed = program.parsed_contents(),
+        functions = functions,
+        namespace = namespace
+    }
+
     var remaining: List[Diagnostic] = []
 
     for error in failures.remaining:
@@ -335,7 +349,10 @@ private pure func callee_label(
 
 
 pure func render_check_error(program: ParsedProgram, error: errors.CheckError) -> Diagnostic:
-    render_context_error({ parsed = program.parsed_contents(), functions = [] }, error)
+    render_context_error(
+        { parsed = program.parsed_contents(), functions = [], namespace = None },
+        error
+    )
 
 
 private pure func render_context_error(
@@ -1156,6 +1173,18 @@ private pure func render_type_term_error(
                 "unknown type",
                 "declare or import this type; builtin types and declared type parameters are also available"
             )
+        errors.UnknownTypeParameter(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Err(error):
+                    error
+                Ok(spelling):
+                    help = match spelling.visible_concrete_type_hint(context, span):
+                        Some(concrete):
+                            "did you mean `${concrete}`? concrete types are CapitalizedCamelCase; lowercase names are type parameters"
+                        None:
+                            "declare `${spelling}` on the enclosing type, introduce it in the function signature, or write a CapitalizedCamelCase concrete type"
+
+                    rendered(span, "unknown type parameter `${spelling}`", help)
         errors.NonApplicableType(_):
             rendered(
                 span,
@@ -3098,11 +3127,21 @@ private pure func type_diagnostic(
 ) -> Diagnostic:
     match expected_type:
         check.ParameterType(_):
-            rendered(
-                span,
-                message,
-                "use a value already typed as this declaration's type parameter"
-            )
+            match expected_type.parameter_concrete_hint(context, span):
+                Err(fault):
+                    fault
+                Ok(Some((param, concrete))):
+                    rendered(
+                        span,
+                        message,
+                        "`${param}` is a lowercase type parameter; if you meant concrete `${concrete}`, capitalize it (or use a value typed as `${param}`)"
+                    )
+                Ok(None):
+                    rendered(
+                        span,
+                        message,
+                        "use a value already typed as this declaration's type parameter"
+                    )
         _:
             match expected_type.type_spelling(context, span):
                 Err(error): error
@@ -3258,17 +3297,9 @@ private pure func render_trait_error(
                 "write one distinct fresh parameter for every receiver argument; specialized or nested receiver patterns are not supported"
             )
         errors.MissingTraitBound(_, receiver):
-            match receiver.resource_name(context, span):
-                Err(fault):
-                    fault
-                Ok(held):
-                    help = match held:
-                        Some(name):
-                            "generic functions cannot take a ${name}; call functions or methods on the ${name} directly instead"
-                        None:
-                            "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
-
-                    rendered(span, "type does not satisfy the required trait bound", help)
+            match receiver.missing_trait_bound_help(context, span):
+                Err(fault): fault
+                Ok(help): rendered(span, "type does not satisfy the required trait bound", help)
         errors.OrphanImplementation(_, _):
             rendered(
                 span,
@@ -3735,6 +3766,126 @@ private pure func accepted_parameter_spelling(
                         Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
                 None:
                     Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+
+
+private ASCII_UPPER_A: UInt8 = 65
+private ASCII_UPPER_Z: UInt8 = 90
+private ASCII_LOWER_A: UInt8 = 97
+private ASCII_LOWER_Z: UInt8 = 122
+private ASCII_CASE_OFFSET: UInt8 = 32
+
+
+private pure func ascii_lower(byte: UInt8) -> UInt8:
+    if (byte >= ASCII_UPPER_A).and(byte <= ASCII_UPPER_Z):
+        byte + ASCII_CASE_OFFSET
+    else:
+        byte
+
+
+private pure func same_ascii_case_insensitive(left: String, right: String) -> Bool:
+    if left.length() != right.length():
+        False
+    else:
+        var equal: Bool = True
+
+        for index in 0..left.length():
+            if (
+                left
+                    .byte_at(index)
+                    .map(ascii_lower)
+                != right
+                    .byte_at(index)
+                    .map(ascii_lower)
+            ):
+                equal = False
+                break
+
+        equal
+
+
+private pure func starts_lowercase(spelling: String) -> Bool:
+    match spelling.byte_at(0):
+        Some(first): (first >= ASCII_LOWER_A).and(first <= ASCII_LOWER_Z)
+        None: False
+
+
+-- Finds a visible concrete type in `span`'s module matching a lowercase
+-- `spelling` ASCII case-insensitively (`int` -> `Int`, `uint8` -> `UInt8`,
+-- `point` -> `Point`). Guards on lowercase so uppercase transition parameters
+-- never trigger a "lowercase type parameter" hint.
+private pure func visible_concrete_type_hint(
+    spelling: String,
+    context: RenderContext,
+    span: Span
+) -> Option[String]:
+    if (
+        spelling
+            .starts_lowercase()
+            .not()
+    ):
+        None
+    else:
+        match (context.namespace, source_module(span.source)):
+            (Some(namespace), Some(module)):
+                var found: Option[String] = None
+
+                for entry in namespace.module_names(module):
+                    match entry.entity:
+                        Type(_):
+                            match context.parsed.names.name_spelling(entry.name.id):
+                                Some(candidate):
+                                    if same_ascii_case_insensitive(spelling, candidate):
+                                        found = Some(candidate)
+                                        break
+                                None:
+                                    void
+                        _:
+                            void
+
+                found
+            _:
+                None
+
+
+private pure func missing_trait_bound_help(
+    receiver: check.TypeRef,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    held ?= receiver.resource_name(context, span)
+    hint ?= receiver.parameter_concrete_hint(context, span)
+
+    match (held, hint):
+        (Some(name), _):
+            Ok(
+                "generic functions cannot take a ${name}; call functions or methods on the ${name} directly instead"
+            )
+        (None, Some((param, concrete))):
+            Ok(
+                "`${param}` is a lowercase type parameter; if you meant concrete `${concrete}`, capitalize it (or constrain `${param}` in `[...]`)"
+            )
+        (None, None):
+            Ok(
+                "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
+            )
+
+
+private pure func parameter_concrete_hint(
+    receiver: check.TypeRef,
+    context: RenderContext,
+    span: Span
+) -> Result[Option[(String, String)], Diagnostic]:
+    match receiver:
+        check.ParameterType(id):
+            id
+                .parameter_spelling(context, span)
+                .map(pure func(spelling: String):
+                    spelling
+                        .visible_concrete_type_hint(context, span)
+                        .map(pure func(concrete: String) -> (String, String): (spelling, concrete))
+                )
+        _:
+            Ok(None)
 
 
 private pure func parameter_spelling(

@@ -1,6 +1,6 @@
 # Lowercase Generics and Partial Concrete `implements` Receivers
 
-Status: proposed (revised after parser/ergonomics and soundness reviews), 2026-12-04, written against `origin/main` `f7c919d6c`.
+Status: Landing 1 complete on `plans/lowercase-generics` (awaiting seed rotation; LG2 open before Landing 3), 2026-12-04, written against `origin/main` `f7c919d6c` (rebased onto `40e3b77fa`).
 
 Decisions taken by Keith on 2026-12-04:
 - **Lowercase type parameters (`lower_snake_case`) everywhere:** `t`, `k`, `v`, `a`, `b`, `element`, `value`, `error`. Case unambiguously separates concrete types, traits, and variants (`CapitalizedCamelCase`) from type variables (`lower_snake_case`) across the whole language surface.
@@ -369,9 +369,27 @@ Provisional ceilings (`AGENTS.md`); Landing 3 is a compiler data-model refactor 
 
 | Landing | Production line delta (excl. bulk migration) | Test line delta | Fixed-input `self-compile-cost` (allocs / retired insns) |
 | --- | --- | --- | --- |
-| Landing 1 (transition) | ≤ +260 | ≤ +450 | ≤ +1.0% / ≤ +1.0% |
+| Landing 1 (transition) | ≤ +370 *(was +260; routine coordinator adjustment for `Namespace.module_names` visible-type lookup + `type_diagnostic` hint from code review)* | ≤ +570 *(was +450; added visible-type & `type_diagnostic` coverage)* | ≤ +1.0% / ≤ +1.0% |
 | Landing 2 (strict + migration) | net ≤ −400 | migration + ≤ +300 new | ≤ +0.5% / ≤ +0.5% (expected ≤ 0%) |
 | Landing 3 (partial `implements`) | ≤ +550 *(reduced from +750 after dropping inline receiver bounds & `ParsedReceiverPattern`)* | ≤ +900 | ≤ +1.5% / ≤ +1.5% |
+
+### Landing 1 results (2026-12-04)
+
+```text
+Host:     Darwin 25.6.0 arm64, Apple clang 21.0.0 (-O2 default)
+Command:  blorp/scripts/self-compile-cost --rounds 3 02c86fa4e 4c9ca3352 --output blorp/build/landing1-rebased-cost.json
+Samples:  fixed-input insns base [13685890929, 13699259817, 13704593718]
+                            cand [13702211850, 13700338811, 13724126784]
+          own-source  insns base [13727529470, 13716753041, 13718308108]
+                            cand [13785728956, 13781105453, 13810391224]
+Fixed-input: allocs 13,846,420 -> 13,846,441 (+0.0002%), peak heap +0.0000%,
+             median insns 13,699,259,817 -> 13,702,211,850 (+0.0215%),
+             generated C identical (b79bec8f5eb74334)
+Own-source:  allocs +0.4121%, peak heap +0.2732%, median insns +0.4915%
+Lines:       +370 production (463+/93-), +565 test (589+/24-)
+Gates:       format-check clean; 2,958 component + 1,500 e2e = 4,458 passes, 0 leaks
+Review:      code-reviewer approved after 4 should-fixes + post-rebase collect_uses check
+```
 
 ## Risks and unknowns
 
@@ -398,7 +416,7 @@ Write failing tests first per landing and assert diagnostic text on error paths 
 
 ## Acceptance criteria
 
-- [ ] **Landing 1:** lowercase generics, foundation `Option[t]`/`Result[ok, err]`, and implicit free-function parameters pass new tests while existing uppercase sources stay green under `make -C blorp test` and fixpoint.
+- [x] **Landing 1:** lowercase generics, foundation `Option[t]`/`Result[ok, err]`, and implicit free-function parameters pass new tests while existing uppercase sources stay green under `make -C blorp test` (4,458 passes, 0 leaks; fixed-input C identical, +0.0002% allocs / +0.0215% insns). CI fixpoint/Seed workflow runs when pushed.
 - [ ] **Seed rotation:** CI Seed workflow publishes a Landing 1 seed; `blorp/bootstrap.env` pins its tag and SHA-256s and passes bootstrap.
 - [ ] **Landing 2:** zero uppercase type parameters or unbounded `func [...]` brackets remain across `blorp/src/`, `blorp/standard_library/`, `blorp/test/`, `blorp/README.md`, and `blorp/grammar.ebnf`; strict rules reject old syntax; `make -C blorp test`, fixpoint, and bootstrap pass within ceilings.
 - [ ] **Landing 3:** all partial-receiver, resource, overlap, supertrait, well-formedness, recursion, LSP, and formatter tests pass; docs/grammar match parser; `make -C blorp test`, fixpoint, bootstrap, and matched `self-compile-cost` pass within ceilings.

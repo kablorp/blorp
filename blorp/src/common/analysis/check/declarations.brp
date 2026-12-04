@@ -12,7 +12,14 @@ import:
         ParsedTypeParameter,
         Span,
         compiler_span,
-        TypeSyntax(TupleTypeSyntax, AtomicType, AppliedType, QualifiedType, CallableTypeSyntax),
+        TypeSyntax(
+            TypeParameterSyntax,
+            TupleTypeSyntax,
+            AtomicType,
+            AppliedType,
+            QualifiedType,
+            CallableTypeSyntax
+        ),
         UnionKind(FixedUnion),
         WrittenName,
         Visibility(Private, Public)
@@ -25,6 +32,7 @@ import:
         NominalRow(UnionDeclarationRow, RecordDeclarationRow),
         DeclarationInventory,
         RecordId,
+        TraitMethodId,
         UnionId,
         inventory_records,
         inventory_unions
@@ -54,7 +62,7 @@ import:
             NonFixedField,
             RecursiveFixedType
         ),
-        TraitError(InvalidTraitBound),
+        TraitError(GenericRequirement, IndependentImplementationParameters, InvalidTraitBound),
         TypeTermError(
             PrivateTypeInPublicDeclaration,
             TraitUsedAsType,
@@ -63,7 +71,8 @@ import:
             MissingTypeArguments,
             TypeArgumentCountMismatch,
             OrdinaryTypeApplied,
-            UnknownType
+            UnknownType,
+            UnknownTypeParameter
         ),
         QualifiedError(UnknownModuleAlias, QualifiedNotOffered),
         qualified_error,
@@ -137,6 +146,13 @@ record SelfBinding {
 }
 
 
+-- Why an undeclared lowercase type parameter is rejected in this `TypeScope`.
+fixed union TypeParameterContext:
+    OrdinaryTypePosition
+    TraitMethodSignature(TraitMethodId)
+    ImplementationMethodSignature
+
+
 -- The type names visible where a type is written: the module's namespace, the
 -- declarations' row tables and the enclosing declaration's own type parameters.
 record TypeScope {
@@ -145,7 +161,8 @@ record TypeScope {
     namespace: Namespace,
     module: ModuleId,
     access: TypeAccess,
-    parameters: List[LocalTypeParameter]
+    parameters: List[LocalTypeParameter],
+    parameter_context: TypeParameterContext
 }
 
 
@@ -234,6 +251,45 @@ private pure func declare_type_parameters(
 
 pure func declared_parameters(scope: TypeScope) -> List[TypeParameterId]:
     scope.parameters.map(pure func(parameter: LocalTypeParameter): parameter.id)
+
+
+-- Appends any undeclared lowercase `TypeParameterSyntax` names found left-to-right
+-- in `written`, recording each parameter's first-appearance span as its declaration.
+pure func collect_implicit_type_parameters(
+    written: TypeSyntax,
+    owner: TypeParameterOwner,
+    parameters: List[LocalTypeParameter]
+) -> List[LocalTypeParameter]:
+    match written:
+        TypeParameterSyntax(name):
+            match parameters.lookup_type_parameter(name.id):
+                Some(_):
+                    parameters
+                None:
+                    id = type_parameter_id(owner, parameters.length())
+                    parameters.append({ name = name, id = id })
+        AtomicType(_):
+            parameters
+        AppliedType(_, children, _) | QualifiedType(_, children, _) | TupleTypeSyntax(children, _):
+            children.collect_implicit_in_types(owner, parameters)
+        CallableTypeSyntax(_, inputs, result, _):
+            result.collect_implicit_type_parameters(
+                owner,
+                inputs.collect_implicit_in_types(owner, parameters)
+            )
+
+
+private pure func collect_implicit_in_types(
+    types: List[TypeSyntax],
+    owner: TypeParameterOwner,
+    parameters: List[LocalTypeParameter]
+) -> List[LocalTypeParameter]:
+    var gathered = parameters
+
+    for written in types:
+        gathered = written.collect_implicit_type_parameters(owner, gathered)
+
+    gathered
 
 
 -- Each parameter's bounds, in order, and the names they use.
@@ -605,12 +661,37 @@ pure func resolve_type(
     Ok(resolved)
 
 
+private pure func resolve_type_parameter(
+    scope: TypeScope,
+    name: WrittenName,
+    uses: List[NameUse]
+) -> Result[ResolvedType, CheckError]:
+    match scope.parameters.lookup_type_parameter(name.id):
+        Some(parameter):
+            Ok(
+                ResolvedTypeTerm(
+                    ParameterType(parameter.id),
+                    uses.append(name.name_use(TypeParameterReferent(parameter.id)))
+                )
+            )
+        None:
+            match scope.parameter_context:
+                TraitMethodSignature(method):
+                    Err(trait_error(name.span, GenericRequirement(method)))
+                ImplementationMethodSignature:
+                    Err(trait_error(name.span, IndependentImplementationParameters))
+                OrdinaryTypePosition:
+                    Err(type_term_error(name.span, UnknownTypeParameter(name.id)))
+
+
 private pure func resolve_written_type(
     scope: TypeScope,
     written: TypeSyntax,
     uses: List[NameUse]
 ) -> Result[ResolvedType, CheckError]:
     match written:
+        TypeParameterSyntax(name):
+            scope.resolve_type_parameter(name, uses)
         TupleTypeSyntax(elements, _):
             match scope.resolve_types(elements, [], uses):
                 Ok(ResolvedTypeTerms(values, recorded)):
@@ -761,7 +842,8 @@ private pure func declare_types(
                 namespace = namespace,
                 module = declaration.declared_module(),
                 access = access,
-                parameters = []
+                parameters = [],
+                parameter_context = OrdinaryTypePosition
             }
 
             declared: Result[ResolvedNominals, CheckError] = match declaration:

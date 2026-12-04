@@ -237,7 +237,8 @@ private pure func quoted_spelling(
 private record FailureContents {
     program: ParsedProgram,
     errors: CheckErrors,
-    functions: List[AcceptedFunction]
+    functions: List[AcceptedFunction],
+    namespace: Option[Namespace]
 }
 
 
@@ -283,8 +284,9 @@ private fixed record AnalysisOptions {
 }
 
 
--- Setting `collect_uses = False` leaves `Analysis.uses` empty and must only be
--- used by callers that discard `Analysis` (`check`, `analyze_completion`).
+-- Setting `collect_uses = False` leaves `Analysis.uses` and per-function
+-- `type_parameter_spans` empty and must only be used by callers that discard
+-- `Analysis` (`check`, `analyze_completion`).
 private pure func analyze_program(
     program: ParsedProgram,
     options: AnalysisOptions
@@ -295,33 +297,33 @@ private pure func analyze_program(
         Ok(accepted): Ok(accepted)
         Err(error): Err(builtin_error(error.span, BuiltinTypesRejected(error)))
 
-    foundation ?= foundation_result.map_err(pure func(error): failed(program, error, []))
+    foundation ?= foundation_result.map_err(pure func(error): failed(program, error, [], None))
 
     namespace_result: Result[Namespace, CheckError] = match program.build_namespace():
         Ok(accepted): Ok(accepted)
         Err(problem): Err(namespace_rejection(problem.namespace_problem_span(), problem))
 
-    namespace ?= namespace_result.map_err(pure func(error): failed(program, error, []))
+    namespace ?= namespace_result.map_err(pure func(error): failed(program, error, [], None))
 
     declared_types ?= parsed
         .validate_declarations(namespace)
-        .map_err(pure func(error): failed(program, error, []))
+        .map_err(pure func(error): failed(program, error, [], Some(namespace)))
 
     type_declarations = declared_types.declarations
 
     annotations ?= parsed
         .constant_annotations(namespace)
-        .map_err(pure func(error): failed(program, error, []))
+        .map_err(pure func(error): failed(program, error, [], Some(namespace)))
 
     trait_contracts ?= parsed
         .accept_trait_contracts(namespace, foundation.designated.boolean)
-        .map_err(pure func(error): failed(program, error, []))
+        .map_err(pure func(error): failed(program, error, [], Some(namespace)))
 
     contracts = trait_contracts.contracts
 
     signatures ?= parsed
         .validate_signatures(namespace, foundation.designated, contracts.declarations)
-        .map_err(pure func(error): failed(program, error, []))
+        .map_err(pure func(error): failed(program, error, [], Some(namespace)))
 
     authored ?= parsed
         .validate_implementations(
@@ -330,11 +332,11 @@ private pure func analyze_program(
             signatures.functions,
             contracts
         )
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     availability ?= parsed
         .prepare_equality_availability(authored, type_declarations, foundation.designated.boolean)
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     _: Void ?= parsed
         .validate_written_bounds(
@@ -344,7 +346,7 @@ private pure func analyze_program(
             signatures.implementation_headers,
             annotations.types
         )
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     traits = availability.accepted_traits()
 
@@ -356,11 +358,11 @@ private pure func analyze_program(
             parsed.implicit_sources,
             traits
         )
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     headers ?= parsed
         .constant_headers(annotations.types)
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     -- Assembly wrote a test entry itself; no source spells its names. The flag and
     -- this id agree by construction: assembly points `entrypoint` at that entry.
@@ -373,6 +375,7 @@ private pure func analyze_program(
         .resolve_functions(
             parsed.modules,
             options.whole_library,
+            options.collect_uses,
             type_declarations,
             parsed.declarations,
             namespace,
@@ -385,15 +388,15 @@ private pure func analyze_program(
             synthesized_entry,
             parsed.completion_body
         )
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     unavailable ?= functions.calls
         .validate_recursive_instantiation(traits)
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     final ?= functions.constants
         .finalize_trait_instances(functions.functions, functions.lambdas, traits, unavailable)
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     _: Void ?= parsed
         .validate_supertrait_implementations(
@@ -402,7 +405,7 @@ private pure func analyze_program(
             availability,
             final
         )
-        .map_err(pure func(error): failed(program, error, signatures.functions))
+        .map_err(pure func(error): failed(program, error, signatures.functions, Some(namespace)))
 
     uses: List[NameUse] = if options.collect_uses:
         functions.uses
@@ -440,12 +443,14 @@ private pure func analyze_program(
 private pure func failed(
     program: ParsedProgram,
     error: CheckError,
-    functions: List[AcceptedFunction]
+    functions: List[AcceptedFunction],
+    namespace: Option[Namespace]
 ) -> CheckFailure:
     CheckFailure.Underlying({
         program = program,
         errors = { first = error, remaining = [] },
-        functions = functions
+        functions = functions,
+        namespace = namespace
     })
 
 
@@ -467,7 +472,7 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
                 _: Err(failure)
         Ok(_):
             hole = checker_invariant(program.parsed_contents().end, CompletionHoleUnreached)
-            Err(failed(program, hole, []))
+            Err(failed(program, hole, [], None))
 
 
 -- An analysis that also checks every library body, reached or not, so a
@@ -588,7 +593,8 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
                         failed(
                             program,
                             signature_error(program.parsed_contents().end, MissingMain),
-                            []
+                            [],
+                            Some(contents.namespace)
                         )
                     )
 
@@ -598,6 +604,11 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
 pure func failure_functions(failure: CheckFailure) -> List[AcceptedFunction]:
     match failure:
         CheckFailure.Underlying(contents): contents.functions
+
+
+pure func failure_namespace(failure: CheckFailure) -> Option[Namespace]:
+    match failure:
+        CheckFailure.Underlying(contents): contents.namespace
 
 
 pure func check_errors(failure: CheckFailure) -> CheckErrors:

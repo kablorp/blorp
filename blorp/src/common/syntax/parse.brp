@@ -223,7 +223,14 @@ import:
         ),
         NameForm(CapitalizedCamel, LowerSnake, Malformed, SingleCapitalWord, UpperSnake),
         StringForm(QuotedStringForm, PipeStringForm),
-        TypeSyntax(AtomicType, AppliedType, QualifiedType, CallableTypeSyntax, TupleTypeSyntax),
+        TypeSyntax(
+            TypeParameterSyntax,
+            AtomicType,
+            AppliedType,
+            QualifiedType,
+            CallableTypeSyntax,
+            TupleTypeSyntax
+        ),
         UTF8_CONTINUATION_END,
         UTF8_CONTINUATION_START,
         ValueExpression,
@@ -3269,12 +3276,41 @@ private record ParsedTypes {
 }
 
 
+-- Rejects `a: Bound` where only a plain type is valid (parameters, type
+-- arguments, tuples, callables), without firing on `-> a:` or `func(x) -> a: x`.
+private pure func reject_inline_type_bound(
+    parsed: ParsedType,
+    location: String,
+    example: String
+) -> Result[Void, Diagnostic]:
+    if parsed.next.at_colon():
+        match parsed.written:
+            TypeParameterSyntax(_):
+                Err(
+                    diagnostic(
+                        parsed.next.parser_span(),
+                        "type parameter bounds do not belong inside ${location}",
+                        "declare the bound on the function header, such as ${example}"
+                    )
+                )
+            _:
+                Ok(void)
+    else:
+        Ok(void)
+
+
 private pure func consume_types(
     state: ParserState,
     types: List[TypeSyntax],
     message: String
 ) -> Result[ParsedTypes, Diagnostic]:
     argument ?= state.consume_type(message)
+
+    _: Void ?= argument.reject_inline_type_bound(
+        "type arguments",
+        "func name[t: Bound](values: List[t])"
+    )
+
     gathered = types.append(argument.written)
 
     match argument.next.list_separator():
@@ -3339,6 +3375,11 @@ private pure func consume_first_enclosed_type(
     state: ParserState
 ) -> Result[EnclosedTypes, Diagnostic]:
     first ?= state.consume_type("expected an enclosed type")
+
+    _: Void ?= first.reject_inline_type_bound(
+        "enclosed types",
+        "func name[t: Bound](values: List[t])"
+    )
 
     if (
         first.next
@@ -3510,6 +3551,19 @@ private pure func consume_named_type(
                         Err(error)
             Err(error):
                 Err(error)
+    else if name.form == LowerSnake:
+        if name.next.at_left_bracket():
+            spelling = state.input.lexed.names.spelling_of(name.name.id)
+
+            Err(
+                diagnostic(
+                    name.name.span,
+                    "type parameter `${spelling}` cannot take type arguments",
+                    "concrete types are CapitalizedCamelCase; ${DeclaredType.misnamed_help(spelling)}"
+                )
+            )
+        else:
+            Ok({ written = TypeParameterSyntax(name.name), next = name.next })
     else if (
         name.next
             .at_left_bracket()
@@ -3581,6 +3635,11 @@ private pure func consume_parameter(
         after_colon
 
     type_name ?= type_start.consume_type("expected a parameter type")
+
+    _: Void ?= type_name.reject_inline_type_bound(
+        "parameter types",
+        "func name[t: Bound](value: t)"
+    )
 
     Ok({
         parameter = {

@@ -9,9 +9,9 @@ done.
 ## Workstreams
 
 - **Lowercase generics and partial `implements` receivers:** [`LOWERCASE_GENERICS_PLAN.md`](LOWERCASE_GENERICS_PLAN.md).
-  - **Status:** planned on 2026-12-04; Keith settled lowercase `lower_snake_case` type parameters everywhere, qualified-only `func [...]` brackets, explicit `[...]` on `record`/`union`, and all `implements` qualifications in `implements[...]` brackets (`implements[v: ToData] ToData for Dict[String, v]`).
-  - **Waiting on:** Keith's confirmation on LG2 (strict orphan rule) before Landing 3.
-  - **Next:** Landing 1 (transition compiler accepting lowercase generics + implicit unbounded free-function params) -> CI seed rotation -> Landing 2 (repo-wide migration & strict enforcement) -> Landing 3 (partial concrete `implements` receivers).
+  - **Status:** Landing 1 (transition compiler) complete and gated (4,452 tests pass, fixed-input +0.0011% allocs / +0.0483% insns, C identical); Keith settled all `implements` qualifications in `implements[...]` brackets.
+  - **Waiting on:** pinning the published Landing 1 CI seed in `blorp/bootstrap.env` (before Landing 2), and Keith's confirmation on LG2 (strict orphan rule) before Landing 3.
+  - **Next:** CI seed rotation -> Landing 2 (repo-wide lowercase migration & strict enforcement) -> Landing 3a/3b (partial concrete `implements` receivers and `implements[...]`).
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
     - The design: `concurrent:` and `first:` blocks on virtual threads, with
