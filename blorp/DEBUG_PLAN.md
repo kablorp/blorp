@@ -187,6 +187,15 @@ And in `standard_library/prelude.brp`:
 - **Landing D2 (`standard_library/debug.brp` + `prelude.brp` after seed rotation)**:
   - Fixed-input self-compile allocations: at most +0.5%; retired instructions: at most +0.8%; fixed-input emitted C: **byte-identical** (the compiler itself does not call `debug`).
   - Trivial program (`hello.brp`) e2e allocation/instruction ceilings: measured and verified within existing ceilings.
+- **Landing D2 measured results (2026-12-03)**:
+  - Host: Darwin 25.6.0 arm64 (macOS 26.7.1), Apple clang 21.0.0 (`clang-2100.3.34.2`).
+  - Revisions: base `21030a980` vs candidate `185183773` (`debug-landing-2`), pinned seed `blorp-seed-5f88b74f6b3a`.
+  - Command: `blorp/scripts/self-compile-cost HEAD~1 HEAD --rounds 3` (default `-O2` link).
+  - Raw samples: `blorp/build/self-compile-cost/21030a980-185183773/run-9b625w6t`.
+  - Fixed input: allocations `13,862,762 -> 13,862,762` (**+0.0000%**, ceiling +0.5%), peak heap `206,214,570 -> 206,214,570` (+0.0000%), instructions median of 3 `13,681,736,775 -> 13,673,785,661` (**-0.0581%**, ceiling +0.8%).
+  - Own source: allocations `13,862,762 -> 13,863,479` (+0.0052%), peak heap `206,214,569 -> 206,223,829` (+0.0045%), instructions median of 3 `13,724,121,272 -> 13,714,710,665` (-0.0686%).
+  - Output identity: fixed-input C identical (`072da7d700074287`).
+  - Note: moved `implements Stringable for Bool` from `bool.brp` to `string.brp` so `_methods.brp` (`bool: Bool methods`) does not inject `Stringable.to_string` into every library module (which would otherwise reject `debug.to_string` via `FamilyFunctionConflict`). After rebasing onto `965a06d90`, `sorted_searches` compile allocations rose `85,203 -> 85,479` (`+276` from loading `debug.brp` via `prelude.brp`); every other e2e allocation ceiling (including `hello.brp`) passed unchanged.
 
 ## Testing
 

@@ -8,10 +8,6 @@ done.
 
 ## Workstreams
 
-- **Debug (`debug.log` and `debug.to_string`):** [`DEBUG_PLAN.md`](DEBUG_PLAN.md).
-  - **Status:** approved by Keith on 2026-12-03 (Elm-style pure `debug.log[T](value: T) -> T` and `debug.to_string[T](value: T) -> String`, D1a statement-position `debug.log`, pure-argument enforcement, dev by default with `--release` on `compile` and `run`, prelude `debug as debug`).
-  - **In progress (Landing D1):** compiler support, `--release` on `compile` and `run`, runtime string quoting, docs/grammar, and tests against a reduced library root.
-  - **Next:** publish and pin the D1 seed in `blorp/bootstrap.env`, then land D2 (`blorp/standard_library/debug.brp` and `debug as debug` in `blorp/standard_library/prelude.brp`).
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
     - The design: `concurrent:` and `first:` blocks on virtual threads, with

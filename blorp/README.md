@@ -1525,7 +1525,8 @@ The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
 selections: the base types (`MathError` by type name alone), `Bool`, `Option`
 and `Result` with their constructors, the operator traits, `Bitwise`,
-`Equatable`, `Hashable`, `Stringable`, `Dict`, the console functions `print`,
+`Equatable`, `Hashable`, `Stringable`, `Dict`, the module alias `debug`
+(`debug.log` and `debug.to_string`), the console functions `print`,
 `print_error`, `print_inline` and `print_error_inline`, the generic `max` and
 `min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`),
 UInt8, Float, String (including `parse_uint8`), List, Option and Result. So
@@ -1534,7 +1535,7 @@ UInt8, Float, String (including `parse_uint8`), List, Option and Result. So
 calls need named imports: console text output is in the prelude, while byte
 console I/O, files, processes, the environment, random seeds and the clock are
 explicit imports. A user
-module cannot declare `print`, `print_error`, `print_inline`,
+module cannot declare `debug`, `print`, `print_error`, `print_inline`,
 `print_error_inline`, `max` or `min` ("max is provided
 by the prelude", with the help "give this function another name"). Selecting
 what the prelude supplies, such as `print` from `console/output` or
@@ -1599,6 +1600,19 @@ goes out. `print_inline` shares standard output's buffer with `print` and
 once. Standard error is a separate stream: its order against standard output is
 the buffer's flush order, as for `print_error`. Each call copies the text to
 bytes first, one allocation. An empty text writes nothing.
+
+The prelude also provides the `debug` module alias without an import:
+
+- `debug.to_string[T](value: T) -> String` is pure and formats any value into a
+  readable debug String (`Void`, numbers, quoted/escaped `String`, `List`,
+  tuples, records, unions, and `<function>` for callables). It works in both
+  dev and `--release` builds and in compile-time constants.
+- `debug.log[T](value: T) -> T` is pure, writes `value` to stderr (Strings as
+  is; other types via `debug.to_string`) and returns `value` unchanged so it can
+  be placed inline or on its own statement line. Arguments to `debug.log` must
+  be pure even when called from an impure function, because `--release` elides
+  `debug.log` calls (erasing discarded calls and their arguments completely, and
+  reducing value-position `debug.log(expr)` to `expr`).
 
 #### Command-line input
 

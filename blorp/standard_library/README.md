@@ -17,6 +17,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure |
 | `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
 | `bytes`, `string` | byte sequences and text | pure |
+| `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
@@ -68,10 +69,10 @@ The library root contains three designated foundation modules:
 - `prelude.brp` imports the base types (including `MathError` by type name,
   without its constructors) and core traits, `dict: Dict`, `order: max, min`,
   the operation modules' methods, `parallel_list`'s `parallel` and `ParallelList`,
-  and `console/output`'s `print`, `print_error`, `print_inline` and
-  `print_error_inline`. It is the implicit import of user modules: application
-  roots and ordinary user helper modules receive its selections, and it cannot
-  be imported explicitly.
+  `debug as debug`, and `console/output`'s `print`, `print_error`, `print_inline`
+  and `print_error_inline`. It is the implicit import of user modules:
+  application roots and ordinary user helper modules receive its selections, and
+  it cannot be imported explicitly.
 - `_methods.brp` imports the methods of Option, Result and Bool. It is the
   implicit import of library modules: every library module except `option`,
   `result` and `bool`, which it imports, receives its `methods` selections,
@@ -102,8 +103,10 @@ implements Equatable, Orderable, Hashable, Stringable, Bitwise and six arithmeti
 traits (all but `Negatable`), `string.brp` implements Equatable, Hashable,
 Stringable and Addable, and `list.brp` implements Equatable and Orderable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
-interpolation hole that is not already a String calls. Int, UInt8, Float, String
-(as the identity) and Bool (`True` and `False`) implement it.
+interpolation hole that is not already a String calls. Int, UInt8, Float,
+String (as the identity) and Bool (`True` and `False`) implement it (`string.brp`
+implements `Stringable` for both `String` and `Bool` so `_methods.brp`'s
+`bool: Bool methods` does not inject `to_string` into every library module).
 Each arithmetic trait has one member: `add`, `subtract`, `multiply`, `divide` and
 `remainder` take `(left: Self, right: Self)`, `power` takes `(base: Self,
 exponent: Self)`, `negate` takes `(value: Self)`, and each returns `Self`. The
