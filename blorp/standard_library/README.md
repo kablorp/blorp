@@ -65,12 +65,13 @@ The library root contains three designated foundation modules:
   `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable`,
   `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
-- `prelude.brp` imports the base types and core traits (all of `_base` except `MathError`),
-  `dict: Dict`, `order: max, min`, the operation modules' methods,
-  `parallel_list`'s `parallel` and `ParallelList`, and `console/output`'s `print`,
-  `print_error`, `print_inline` and `print_error_inline`. It is the implicit
-  import of user modules: application roots and ordinary user helper modules
-  receive its selections, and it cannot be imported explicitly.
+- `prelude.brp` imports the base types (including `MathError` by type name,
+  without its constructors) and core traits, `dict: Dict`, `order: max, min`,
+  the operation modules' methods, `parallel_list`'s `parallel` and `ParallelList`,
+  and `console/output`'s `print`, `print_error`, `print_inline` and
+  `print_error_inline`. It is the implicit import of user modules: application
+  roots and ordinary user helper modules receive its selections, and it cannot
+  be imported explicitly.
 - `_methods.brp` imports the methods of Option, Result and Bool. It is the
   implicit import of library modules: every library module except `option`,
   `result` and `bool`, which it imports, receives its `methods` selections,
@@ -142,10 +143,12 @@ Its six `_checked` functions are ordinary pure functions returning
 `Result[Int, MathError]`. `add_checked` and `subtract_checked` compare the
 operands with `INT_MIN` and `INT_MAX` without wrapping; `multiply_checked`
 detects a wrapped product by dividing it back; `divide_checked`,
-`remainder_checked` and `negate_checked` test for 0, -1 and `INT_MIN`. The
-prelude selects neither MathError nor its cases, so `Overflow` and
-`DivisionByZero` stay free for user declarations; naming the type or a case
-requires `_base: MathError(DivisionByZero, Overflow)`.
+`remainder_checked` and `negate_checked` test for 0, -1 and `INT_MIN`.
+`MathError` is a fixed union and implements `Stringable` in `int.brp`
+(`"division by zero"`, `"integer overflow"`). The prelude selects `MathError`
+by type name alone, so `MathError.Overflow` and `MathError.DivisionByZero` work
+without an import while bare `Overflow` and `DivisionByZero` stay free for user
+declarations; bare cases require `_base: MathError(DivisionByZero, Overflow)`.
 The Float adapter implements the seven arithmetic traits for Float64
 (`Exponentiable` as C's `pow`, `negate` as `multiply(value, -1.0)` so that the
 sign of zero flips), `Equatable`, `Orderable` and `Stringable` (with a builtin
@@ -164,8 +167,13 @@ distinct values may collide. Hashable requires Equatable, written or
 automatic, so a hashed type also has `==`. A hash is never derived.
 String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
 unseeded), UInt8 in `uint8.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
-List in `dict.brp`, Bytes in `bytes.brp` and Path in `path.brp`. The compiler's
-`Dict[K, V]` (`K: Hashable`) uses this method
+Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
+List in `dict.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
+Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
+Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Color and Style in
+`style.brp`, Modifiers, Key, MouseButton, MouseAction and MouseReport in
+`keys.brp`, and MouseMode, ScreenModes and TerminalSize in `terminal.brp`. The
+compiler's `Dict[K, V]` (`K: Hashable`) uses this method
 for home slots and still compares keys by equality when probing collisions.
 
 `Int` and `Float` are declared once in `_base.brp`. Other
@@ -408,21 +416,22 @@ is imported by name too.
 | `to_list(sorted)` | O(1) | The elements in order, shared. |
 
 Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
-`==` compares its Lists. Incomparable elements such as Float NaN are placed at
-the end by `to_sorted_list` and `insert`, so ordered queries stay valid; a NaN
-query finds nothing.
+`==` and `Hashable` delegate to its underlying `List`. Incomparable elements
+such as Float NaN are placed at the end by `to_sorted_list` and `insert`, so
+ordered queries stay valid; a NaN query finds nothing.
 
 ### UInt8
 
-`UInt8` is declared by `_base.brp` and implemented in `uint8.brp`; the prelude
-selects `uint8: UInt8 methods, Int methods, String methods`, so these work
+`UInt8` is declared by `_base.brp` and implemented in `uint8.brp`. `to_uint8`
+lives on `Int` in `int.brp` and `parse_uint8` lives on `String` in `string.brp`;
+the prelude selects each module's own receiver methods, so all of these work
 everywhere:
 
-- `to_int(value: UInt8) -> Int` always succeeds.
-- `to_uint8(value: Int) -> Option[UInt8]` is `None` outside 0 to 255; there is
-  no wrapping or truncating conversion.
-- `parse_uint8(text: String) -> Option[UInt8]` is `parse_int` followed by
-  `to_uint8`, written in Blorp, with `parse_int`'s strictness.
+- `to_int(value: UInt8) -> Int` (in `uint8.brp`) always succeeds.
+- `to_uint8(value: Int) -> Option[UInt8]` (in `int.brp`) is `None` outside 0 to
+  255; there is no wrapping or truncating conversion.
+- `parse_uint8(text: String) -> Option[UInt8]` (in `string.brp`) is `parse_int`
+  followed by `to_uint8`, written in Blorp, with `parse_int`'s strictness.
 - `Equatable`, `Orderable`, `Hashable` (the value as an `Int`), `Stringable`
   (decimal digits), `Bitwise` (native 8-bit `bit_and`, `bit_or`, `bit_xor`,
   `bit_not`, `shift_left` and logical `shift_right`, returning `0` for shift
@@ -489,28 +498,32 @@ and all callers together.
 The base module provides the ordinary generic `Result[Value, Error]` union with
 `Ok` and `Err`; it has no compiler-specific behavior.
 
-Bool is a fixed union and Option and Result are ordinary unions, all owned by
-`_base.brp`; user modules receive their types and constructors through the
-prelude. `option.brp` provides `is_some`, `is_none`, eager `get_or`, eager
-`to_result` and `map`; `result.brp` provides `is_ok`, `map`, `map_err` and
-`and_then`. These are ordinary generic pure functions over the existing base
-unions. The prelude selects both modules' methods, so a user module calls them
-as methods, as in `args.get(1).get_or("none")`, without an import. A direct
+Bool and MathError are fixed unions and Option and Result are ordinary unions,
+all owned by `_base.brp`; user modules receive `Bool`, `Option` and `Result`
+with their constructors and `MathError` by type name through the prelude.
+`option.brp` provides `is_some`, `is_none`, eager `get_or`, eager `to_result`,
+`map` and `and_then`; `result.brp` provides `is_ok`, `is_err`, eager `get_or`,
+`to_option`, `map`, `map_err` and `and_then`, plus `Equatable` and `Hashable`
+for `Void` (unlocking equality on `Result[Void, E: Equatable]`, `Option[Void]`
+and `List[Void]`). These are ordinary generic pure functions over the existing
+base unions. The prelude selects both modules' methods, so a user module calls
+them as methods, as in `args.get(1).get_or("none")`, without an import. A direct
 call such as `is_some(value)` still needs the function imported by name. A
 library module receives no prelude, but it receives these methods and Bool's
 from `_methods.brp`, except in the three modules `_methods` imports.
 
-The four callback signatures keep their type parameters independent:
+The five callback signatures keep their type parameters independent:
 
 ```blorp
 pure func map[T, U](self: Option[T], callback: pure (T) -> U) -> Option[U]
+pure func and_then[T, U](self: Option[T], callback: pure (T) -> Option[U]) -> Option[U]
 pure func map[T, U, E](self: Result[T, E], callback: pure (T) -> U) -> Result[U, E]
 pure func map_err[T, E, F](self: Result[T, E], callback: pure (E) -> F) -> Result[T, F]
 pure func and_then[T, U, E](self: Result[T, E], callback: pure (T) -> Result[U, E]) -> Result[U, E]
 ```
 
 Pass a pure named function, a pure lambda with immutable data captures, or
-forward a callable parameter. Option.map invokes
+forward a callable parameter. Option.map and and_then invoke
 it once for Some; Result.map and and_then once for Ok; map_err once for Err.
 The other branch preserves its variant and payload without invoking the callback.
 Data arguments evaluate eagerly. Inputs are borrowed and returned managed values
@@ -595,10 +608,11 @@ accepts one complete JSON value with optional JSON whitespace. `Json` carries
 
 `number(text) -> Result[JsonNumber, ParseError]` validates an entire number
 lexeme without whitespace. `number_text(number) -> String` returns its exact
-spelling; `integer(Int) -> JsonNumber` constructs one infallibly. The
-number retains every decimal digit, exponent spelling and negative zero;
-parsing and rendering never convert it to Float. Thus `9007199254740993` and
-`1E400` survive unchanged.
+spelling; `integer(Int) -> JsonNumber` constructs one infallibly. `JsonNumber`
+implements `Equatable`, `Hashable` and `Stringable` on its exact spelling, which
+also gives `Json` structural equality. The number retains every decimal digit,
+exponent spelling and negative zero; parsing and rendering never convert it to
+Float. Thus `9007199254740993` and `1E400` survive unchanged.
 
 `render(value) -> String` produces compact JSON, preserving object insertion
 order and exact number spelling. It escapes quotation marks, backslashes and
@@ -745,9 +759,10 @@ A digest is built only by these functions, so its length holds by
 construction, and there is no way to make one from received bytes: compare a
 received MAC with `verify_hmac_sha256`, and a published checksum as hex text.
 A digest's `==` compares every byte whatever the first difference, by intent
-(a C compiler is not bound to keep it so). `==` on `Bytes` or `String` stops at
-the first difference, so it leaks where a guess went wrong: never compare a
-secret, such as a received MAC, with it.
+(a C compiler is not bound to keep it so); both digest types also implement
+`Hashable` (delegating to `to_bytes().hash()`). `==` on `Bytes` or `String`
+stops at the first difference, so it leaks where a guess went wrong: never
+compare a secret, such as a received MAC, with it.
 
 SHA-1 is broken for collision resistance. It is here for protocols that
 require it, such as the WebSocket handshake (RFC 6455); use SHA-256 for
@@ -984,9 +999,8 @@ Unicode normalization. A string literal never becomes a `Path`.
 
 Equality is byte-wise on the spelling, so `a//b` and `a/b` are different paths,
 and so are the NFC and NFD spellings of one name. `Path` is `Stringable` (its
-spelling), `Equatable` and `Hashable` (byte equality of the spelling), and
-`Addable`, where `+` concatenates the spellings exactly as String `+` does (`a`
-+ `b` is `ab`, never `a/b`). It is not `Orderable`. Its functions are lexical:
+spelling), `Equatable` and `Hashable` (byte equality of the spelling). It is not
+`Addable` (combine paths with `join`) or `Orderable`. Its functions are lexical:
 
 - `join(base, child)` puts `child` under `base`, even when `child` is absolute:
   `/a` and `/b` give `/a/b`. This is not Rust's or Python's join, where an

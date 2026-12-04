@@ -363,10 +363,11 @@ bases 1 and -1 give a nonzero result. There is no `power_checked`. When a
 wrapped result would be wrong, call `int`'s `add_checked`, `subtract_checked`,
 `multiply_checked`, `divide_checked`, `remainder_checked` or `negate_checked`,
 which return `Result[Int, MathError]` (see the
-[checked fixture](test/test_compile/fixtures/arithmetic/checked.brp)). Naming
-`MathError` or its cases `Overflow` and `DivisionByZero` needs
-`_base: MathError(DivisionByZero, Overflow)`; `int: INT_MIN, INT_MAX` imports
-the limits.
+[checked fixture](test/test_compile/fixtures/arithmetic/checked.brp)). The
+prelude selects `MathError` by type name (so `MathError.Overflow` and
+`MathError.DivisionByZero` work without an import, and `"${error}"` formats it);
+bare `Overflow` and `DivisionByZero` require `_base: MathError(DivisionByZero, Overflow)`.
+`int: INT_MIN, INT_MAX` imports the limits.
 
 Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
 including infinities and NaN. Both sides of a Float `^` are Floats, as they are
@@ -1520,13 +1521,13 @@ receiver type or import a function accepting it.
 
 The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
-selections: the base types, `Bool`, `Option` and `Result`
-with their constructors, the operator traits, `Bitwise`, `Equatable`, `Hashable`,
-`Stringable`, `Dict`, the console functions `print`, `print_error`,
-`print_inline` and `print_error_inline`, the generic `max` and `min` of any
-`Orderable`, the conversions
-`to_uint8` and `parse_uint8`, and the methods of Bool, Int, UInt8, Float,
-String, List, Option and Result. So `(42 + 1).to_string().length()`,
+selections: the base types (`MathError` by type name alone), `Bool`, `Option`
+and `Result` with their constructors, the operator traits, `Bitwise`,
+`Equatable`, `Hashable`, `Stringable`, `Dict`, the console functions `print`,
+`print_error`, `print_inline` and `print_error_inline`, the generic `max` and
+`min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`),
+UInt8, Float, String (including `parse_uint8`), List, Option and Result. So
+`(42 + 1).to_string().length()`,
 `args.get(1).get_or("none")` and `done.not()` need no import. Other direct
 calls need named imports: console text output is in the prelude, while byte
 console I/O, files, processes, the environment, random seeds and the clock are
@@ -1909,8 +1910,7 @@ swapped arguments no longer type-check. Notes:
   (`/a` and `/b` give `/a/b`), and cleans nothing. It is not the join of Rust or
   Python, where an absolute child replaces the base; ask `is_absolute` first for
   that.
-- `+` concatenates the two spellings as String `+` does, `a + b` is `ab`, never
-  `a/b`.
+- `Path` is not `Addable`; combine paths with `join`.
 - Equality is byte-wise on the spelling, so `a//b` differs from `a/b`, and the
   NFC and NFD spellings of one name are different paths.
 
