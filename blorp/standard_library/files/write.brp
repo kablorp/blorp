@@ -7,11 +7,14 @@ import:
     bytes: Bytes, to_list
     int: Int methods
     path: Path
-    string: String methods
 
 
--- Why a file could not be written. AlreadyExists and DirectoryNotEmpty can
--- only come from another process swapping a directory in during the call.
+---
+Why a file could not be written.
+
+`AlreadyExists` and `DirectoryNotEmpty` can only occur if another process swaps
+a directory into place concurrently.
+---
 fixed union WriteError:
     NotFound
     PermissionDenied
@@ -67,28 +70,25 @@ private func native_write_text(path: String, text: String) -> Result[Void, Int]:
     builtin("fs.write_text")
 
 
--- Replaces the file atomically: readers see the old contents or the new, never
--- a mix, even after a crash. A symlink is written through and stays a link; a
--- dangling link is NotFound and creates nothing. A new file gets mode 0666
--- narrowed by the umask, and a replaced file keeps its mode and, where the
--- operating system permits, its owner and group, or its group alone. An Err
--- before the rename leaves the target unchanged; an Err after it (only the
--- directory flush can fail there) means the target holds the old contents or
--- the new. A path ending in `/` names a directory, which is never written: it
--- is IsADirectory when it names one or a link to one, NotADirectory when it
--- names anything else, and NotFound when nothing is there; any other failure to look
--- it up is reported as for any path.
---
--- Limits: a hard link to the old file keeps the old contents; extended
--- attributes and ACLs are not copied; a link re-pointed between resolving it
--- and the rename is not detected. The new file is created beside the target,
--- so a writable file in a directory this process cannot write is
--- PermissionDenied, and a crash can leave a hidden `.blorp-tmp-*` file there.
--- A busy executable (ETXTBSY) or a bind-mounted target (EBUSY) is OtherOs. A
--- directory without read permission gives an Err after a rename that
--- succeeded. Writing past the file-size limit (RLIMIT_FSIZE) raises SIGXFSZ,
--- which ends the process unless the program ignores that signal; a library
--- does not change signal dispositions.
+---
+Atomically replaces `path` with UTF-8 `text` by writing a sibling temporary file,
+flushing, and renaming into place, so readers see the old contents or the new,
+never a mix, even after a crash.
+
+A symlink is written through and stays a symlink; a dangling symlink fails with
+`NotFound` without creating anything. New files use mode `0666` masked by umask,
+and replaced files preserve their mode (and owner/group where permitted). An
+`Err` before the rename leaves the target unchanged; an `Err` after it (from
+directory flush, e.g., on an unreadable parent directory) means the target holds
+either the old contents or the new. Trailing `/` paths fail rather than
+replacing directories.
+
+Limits: sibling creation requires write permission on the parent directory, and
+a crash can leave a hidden `.blorp-tmp-*` file there; hard links to the old file
+retain old contents; extended attributes and ACLs are not copied; a symlink
+re-pointed between resolution and rename is not detected; and writing past
+`RLIMIT_FSIZE` raises `SIGXFSZ` (ending the process unless ignored).
+---
 func write_text(path: Path, text: String) -> Result[Void, WriteError]:
     path
         .to_string()
@@ -100,8 +100,10 @@ private func native_write_bytes(path: String, data: List[UInt8]) -> Result[Void,
     builtin("fs.write_bytes")
 
 
--- Writes the bytes exactly, NUL and all, replacing the file as write_text does:
--- the same atomicity, modes, limits and errors.
+---
+Atomically replaces `path` with raw `data` (including NUL bytes), using the
+same atomicity, permissions, limits, and errors as `write_text`.
+---
 func write_bytes(path: Path, data: Bytes) -> Result[Void, WriteError]:
     path
         .to_string()
@@ -109,8 +111,10 @@ func write_bytes(path: Path, data: Bytes) -> Result[Void, WriteError]:
         .map_err(decode_write_error)
 
 
--- A synchronous loan of an atomic replacement transaction. The native handle
--- is private; only with_atomic_writer can finish or discard the transaction.
+---
+A scoped synchronous handle for an atomic file replacement transaction lent by
+`with_atomic_writer`.
+---
 resource union Writer:
     private Underlying(Int)
 
@@ -131,12 +135,16 @@ private func native_writer_discard(handle: Int) -> Result[Void, Int]:
     builtin("fs.writer_discard")
 
 
--- Opens an atomic replacement under write_text's path, mode and error rules.
--- Body Ok publishes only if every write, file flush and close succeeded.
--- A directory flush error can follow rename, after output was published.
--- Body Err discards all output and wins over cleanup errors. A caught write failure is
--- sticky: even a subsequent body Ok cannot publish. No application close is
--- needed or available; cleanup runs once after the synchronous body returns.
+---
+Opens an atomic file replacement transaction for `path` under `write_text`'s
+rules and lends a scoped `Writer` to `body`.
+
+Publishes on `Ok` only if every write, file flush, and close succeeded; a
+directory flush error can still follow the rename after output was published.
+Any caught write failure is sticky and prevents publication. Discards all
+temporary output on `Err`, with the body's error taking precedence over cleanup
+errors.
+---
 func with_atomic_writer[T, E](
     path: Path,
     body: scoped (Writer) -> Result[T, E],
@@ -160,9 +168,13 @@ func with_atomic_writer[T, E](
             Err(error)
 
 
--- Writes every byte before returning. Empty data succeeds on a healthy
--- writer. The first write failure is remembered through the scope's end,
--- including later empty writes, so catching it cannot publish partial output.
+---
+Writes all bytes of `data` to `writer` before returning.
+
+Empty data succeeds on a healthy writer. The first write failure is sticky for
+the remainder of the scope, including later empty writes, so catching it cannot
+publish partial output.
+---
 func write_all(writer: Writer, data: Bytes) -> Result[Void, WriteError]:
     match writer:
         Writer.Underlying(handle):

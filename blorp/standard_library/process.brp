@@ -6,15 +6,7 @@
 -- with no program or directory inside: the caller has its Command.
 -- src/common/codegen/runtime/process.brp owns the C side.
 import:
-    _base:
-        Int,
-        String,
-        Void,
-        List,
-        Bool(True, False),
-        Option(Some, None),
-        Result(Ok, Err),
-        Stringable
+    _base: Int, String, List, Bool(False), Option(Some, None), Result(Ok, Err), Stringable
     _launch:
         EXITED_KIND,
         SIGNALED_KIND,
@@ -41,7 +33,10 @@ import:
     time: Duration, to_nanoseconds
 
 
--- What to run. Build one with `command`, then change fields by record update.
+---
+A child process specification. Build one with `command`, then customize fields
+by record update.
+---
 record Command {
     -- The program's path; find_program searches PATH.
     program: Path,
@@ -60,7 +55,9 @@ record Command {
 }
 
 
--- How the child ended. Each is an outcome, not an error.
+---
+How a child process ended. Each variant is a process outcome, not a launch error.
+---
 fixed union Exit:
     -- Its status, 0 to 255.
     Exited(Int)
@@ -70,6 +67,9 @@ fixed union Exit:
     TimedOut
 
 
+---
+The exit outcome and captured UTF-8 standard streams from `capture`.
+---
 record Captured {
     exit: Exit,
     stdout: String,
@@ -77,7 +77,9 @@ record Captured {
 }
 
 
--- Why an exec, fork, pipe or chdir failed.
+---
+Why an underlying `exec`, `fork`, `pipe`, or `chdir` system call failed.
+---
 fixed union SystemCallError:
     NotFound
     PermissionDenied
@@ -86,12 +88,18 @@ fixed union SystemCallError:
     OtherOs(Int)
 
 
+---
+Why `find_program` did not locate an executable on `PATH`.
+---
 fixed union FindProgramError:
     -- No executable regular file of that name on an absolute PATH entry.
     NotOnPath
     NameContainsNul
 
 
+---
+Why `capture` failed to run a command or decode its output as UTF-8.
+---
 union CaptureError:
     -- Empty, or contains "="; before any system call.
     InvalidVariableName(String)
@@ -108,6 +116,9 @@ union CaptureError:
     StderrNotUtf8(Exit)
 
 
+---
+Why `output` failed: either `capture` failed or the child did not exit with status 0.
+---
 union OutputError:
     CaptureFailed(CaptureError)
     -- Anything but Exited(0), with everything the child printed.
@@ -137,6 +148,10 @@ private func native_find_program(name: String) -> Result[String, Int]:
     builtin("process.find_program")
 
 
+---
+Builds a default `Command` for `program` and `arguments`, inheriting the
+working directory and environment, with `/dev/null` stdin and no timeout.
+---
 pure func command(program: Path, arguments: List[String]) -> Command:
     {
         program = program,
@@ -148,6 +163,9 @@ pure func command(program: Path, arguments: List[String]) -> Command:
     }
 
 
+---
+Returns True only for `Exited(0)`.
+---
 pure func succeeded(exit: Exit) -> Bool:
     match exit:
         Exited(status): status == 0
@@ -248,16 +266,19 @@ pure func encode_timeout_ms(timeout: Option[Duration]) -> Int:
                 (total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1
 
 
--- Runs the program with no shell and no PATH search, writes `stdin`, and
--- returns when the child has ended: every Exit is Ok. When the child exits or
--- the deadline passes, its process group is killed and only what is already
--- buffered is read, so a grandchild that holds a pipe open cannot hang the
--- call. After Signaled or TimedOut, up to three bytes of a character cut off
--- at the end of either stream are dropped before the UTF-8 check.
---
--- With SIGCHLD not at its default, which only foreign code can change, the call is
--- LaunchFailed(OtherOs(ECHILD)) before anything starts: the system would reap
--- the child itself.
+---
+Runs `invocation` with no shell and no `PATH` search, writes `stdin`, waits for
+completion, and returns its exit outcome plus captured stdout and stderr.
+
+Every `Exit` is returned as `Ok`. When the child exits or its timeout passes,
+its process group is killed and only already-buffered output is read so a
+grandchild holding a pipe cannot hang the call. After `Signaled` or `TimedOut`,
+up to three trailing bytes of a cut-off UTF-8 character are dropped before
+UTF-8 validation.
+
+If `SIGCHLD` is not at its default (possible only via foreign code), returns
+`LaunchFailed(OtherOs(ECHILD))` before starting the child.
+---
 func capture(invocation: Command) -> Result[Captured, CaptureError]:
     match invocation.environment.invalid_variable_name():
         Some(name):
@@ -287,8 +308,10 @@ func capture(invocation: Command) -> Result[Captured, CaptureError]:
                         None: fault("process.capture replied with the error code ${code}")
 
 
--- capture that insists on success: stdout after Exited(0), and otherwise
--- Unsuccessful with everything the child printed.
+---
+Runs `capture` and returns stdout on `Exited(0)`, or `Unsuccessful` with the
+full `Captured` output for any other exit outcome.
+---
 func output(invocation: Command) -> Result[String, OutputError]:
     match capture(invocation):
         Ok(captured):
@@ -300,11 +323,14 @@ func output(invocation: Command) -> Result[String, OutputError]:
             Err(CaptureFailed(error))
 
 
--- The first absolute PATH entry holding a regular file of this name that the
--- process may execute, joined as "entry/name". Empty and relative entries
--- are skipped, so the current directory is never searched (Go's ErrDot), and
--- so are entries that are not UTF-8. A name that is empty or contains "/" is
--- NotOnPath without a search; one that contains NUL is NameContainsNul.
+---
+Finds the first absolute `PATH` entry holding an executable regular file named
+`name`, returned as `"entry/name"`.
+
+Empty, relative, and non-UTF-8 `PATH` entries are skipped so the current
+directory is never searched. An empty name or one containing `/` returns
+`NotOnPath` without searching; a name containing NUL returns `NameContainsNul`.
+---
 func find_program(name: String) -> Result[Path, FindProgramError]:
     match native_find_program(name):
         Ok(found):

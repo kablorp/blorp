@@ -18,7 +18,7 @@ import:
         String,
         Void,
         List,
-        Bool(True, False),
+        Bool(False),
         Option(Some, None),
         Result(Ok, Err),
         Hashable,
@@ -46,9 +46,13 @@ import:
     time: Duration, to_nanoseconds
 
 
--- What to run on this terminal. Build one with `terminal_command`, then change
--- fields by record update. There is no stdin text and no timeout: the child reads
--- the real stdin, and nothing ends it but itself or a signal.
+---
+A child process specification for `run` on this terminal.
+
+Build one with `terminal_command`, then customize fields by record update.
+There is no `stdin` text and no timeout: the child shares the real stdin and
+runs until it exits or receives a signal.
+---
 record TerminalCommand {
     -- The program's path; find_program searches PATH.
     program: Path,
@@ -61,12 +65,15 @@ record TerminalCommand {
 }
 
 
--- SIGINT, the signal Ctrl-C sends: 2 under XSI, which every supported platform
--- follows.
+---
+`SIGINT`, the signal sent by Ctrl-C (`2` on every supported platform).
+---
 INTERRUPT_SIGNAL: Int = 2
 
 
--- How the child ended. Each is an outcome, not an error.
+---
+How a child started with `run` ended. Each variant is an outcome, not an error.
+---
 fixed union RunExit:
     -- Its status, 0 to 255.
     Exited(Int)
@@ -74,8 +81,9 @@ fixed union RunExit:
     Signaled(Int)
 
 
--- Why the program did not start: the cases of process's CaptureError that need no
--- captured output.
+---
+Why `run` could not start a program on this terminal.
+---
 union RunError:
     -- Empty, or contains "="; before any system call.
     InvalidVariableName(String)
@@ -108,6 +116,10 @@ private func native_exit_interrupted() -> Result[Void, Int]:
     builtin("process.exit_interrupted")
 
 
+---
+Builds a default `TerminalCommand` for `program` and `arguments`, inheriting
+the working directory and environment.
+---
 pure func terminal_command(program: Path, arguments: List[String]) -> TerminalCommand:
     { program = program, arguments = arguments, directory = None, environment = {} }
 
@@ -147,20 +159,20 @@ pure func decode_run_error(code: Int) -> Option[RunError]:
         None
 
 
--- Runs the program with no shell and no PATH search, on this terminal, and returns when
--- the child has ended: every RunExit is Ok. What this process printed comes before
--- what the child prints; a stdout reader that has gone does not end this process.
--- SIGINT and SIGQUIT are ignored here until the child ends, so Ctrl-C ends the child
--- and not this process. Ctrl-C is then Ok(Signaled(INTERRUPT_SIGNAL)), and Ctrl-\
--- Signaled(3). It ends only the current child: a caller that runs programs in turn
--- must stop at Signaled(INTERRUPT_SIGNAL), as a shell does, and once it has cleaned up
--- end with exit_interrupted.
---
--- Nothing is killed afterwards: a process the child started and left running goes on.
--- With SIGCHLD not at its default, which only foreign code can change, the call is
--- LaunchFailed(OtherOs(ECHILD)) before anything starts: the system would reap the
--- child itself. Inside a terminal scope it is Err(TerminalHeld), before anything
--- starts, since the child would get the raw terminal.
+---
+Runs `invocation` directly on this terminal with no shell and no `PATH` search,
+returning when the child ends.
+
+Every `RunExit` is `Ok`. Output buffered by this process is flushed before the
+child runs, and a closed stdout pipe does not kill this process. `SIGINT` and
+`SIGQUIT` are ignored in the parent until the child ends so Ctrl-C interrupts
+the child (`Ok(Signaled(INTERRUPT_SIGNAL))`); callers running commands in a
+loop should stop and call `exit_interrupted`.
+
+Grandchildren left running by the child are not killed. Fails with
+`TerminalHeld` inside a terminal scope, or `LaunchFailed(OtherOs(ECHILD))` if
+foreign code altered `SIGCHLD`.
+---
 func run(invocation: TerminalCommand) -> Result[RunExit, RunError]:
     match invocation.environment.invalid_variable_name():
         Some(name):
@@ -184,12 +196,14 @@ func run(invocation: TerminalCommand) -> Result[RunExit, RunError]:
                         None: fault("process.run replied with the error code ${code}")
 
 
--- Ends this process by SIGINT, as Ctrl-C would have, so that a shell running it in a
--- loop stops too: flushes stdout and stderr, resets SIGINT to its default and raises
--- it. For a caller whose child run reported Signaled(INTERRUPT_SIGNAL). It returns
--- only if SIGINT cannot end the process, as when a parent left SIGINT blocked across
--- exec; the caller then returns 130. Inside a terminal scope it gives the
--- terminal back first, the main screen and the cursor included.
+---
+Terminates this process with `SIGINT`, as Ctrl-C would, after flushing stdout
+and stderr and restoring any active terminal scope.
+
+Use after `run` reports `Signaled(INTERRUPT_SIGNAL)` so an enclosing shell loop
+stops cleanly. Returns only if `SIGINT` cannot end the process (for example,
+when blocked across `exec`), in which case the caller should exit with status 130.
+---
 func exit_interrupted() -> Void:
     ignored = native_exit_interrupted()
     void
@@ -214,13 +228,20 @@ implements Stringable for RunError:
                 "a terminal scope holds the terminal; leave with_raw_mode, with_alternate_screen or with_screen_modes before run"
 
 
--- The terminal while a scope holds it. Only this module builds one. A body
--- cannot keep it past its scope, and a concurrent task cannot use it.
+---
+A scoped handle representing ownership of the terminal while a terminal scope
+is active.
+
+A scope body cannot keep a `Terminal` past its scope, and concurrent tasks
+cannot use it.
+---
 resource union Terminal:
     private Held(Void)
 
 
--- Why a scope could not take the terminal.
+---
+Why a terminal scope could not take control of the terminal.
+---
 fixed union TerminalError:
     -- Standard input is a pipe or a file, not a terminal.
     InputNotATerminal
@@ -233,8 +254,11 @@ fixed union TerminalError:
     OtherOs(Int)
 
 
--- Mouse reporting for with_screen_modes, always as SGR (1006). Off by default,
--- since mouse reporting takes over the terminal's text selection.
+---
+Mouse reporting mode for `with_screen_modes`, always using SGR (1006).
+
+`Off` by default, since mouse reporting takes over the terminal's text selection.
+---
 fixed union MouseMode:
     Off
     Clicks
@@ -251,8 +275,10 @@ implements Hashable for MouseMode:
             Motion: 3
 
 
--- Modes enabled for a with_screen_modes scope and turned off on every restore
--- path. Start from PLAIN_SCREEN_MODES by record update.
+---
+Optional terminal modes enabled for a `with_screen_modes` scope and disabled on
+every restore path. Start from `PLAIN_SCREEN_MODES` by record update.
+---
 fixed record ScreenModes {
     mouse: MouseMode,
     bracketed_paste: Bool,
@@ -265,10 +291,15 @@ implements Hashable for ScreenModes:
         value.mouse.hash() * 4 + value.bracketed_paste.hash() * 2 + value.focus.hash()
 
 
+---
+Default `ScreenModes` with mouse reporting, bracketed paste, and focus reports off.
+---
 PLAIN_SCREEN_MODES: ScreenModes = { mouse = Off, bracketed_paste = False, focus = False }
 
 
--- What read_input found.
+---
+What `read_input` found.
+---
 union TerminalInput:
     -- The bytes the terminal sent, at least one, not decoded keys: a letter
     -- is its UTF-8, Enter is 13, and an arrow key is an escape sequence that
@@ -287,7 +318,9 @@ union TerminalInput:
     EndOfInput
 
 
--- A window's size in character cells.
+---
+A terminal window's dimensions in character cells.
+---
 fixed record TerminalSize {
     columns: Int,
     rows: Int
@@ -429,14 +462,16 @@ implements Stringable for TerminalError:
                 "operating system error ${number} while taking the terminal"
 
 
--- Takes the terminal for body: keys arrive as they are typed, unseen, and
--- Ctrl-C, Ctrl-\ and Ctrl-Z still work. It comes back when body returns and
--- on every exit except SIGKILL and SIGSTOP, after which `reset` restores it.
--- Leaving discards keys typed and not yet read. Started in the background
--- (`./game &`), it waits stopped until `fg`; continued in the background
--- (`bg`), the program stops again until `fg`. terminal.run refuses to start
--- inside it. A game usually wants with_alternate_screen instead. One scope
--- cannot start inside another.
+---
+Takes the terminal in raw mode for `body`: keys arrive immediately without echo
+while Ctrl-C, Ctrl-\ and Ctrl-Z still work.
+
+The terminal is restored when `body` returns and on every exit except `SIGKILL`
+and `SIGSTOP` (after which `reset` restores it). Leaving discards unread input.
+Started in the background (`./game &`) or continued with `bg`, the process
+stops until `fg`. Cannot nest inside another terminal scope, and `terminal.run`
+fails with `TerminalHeld` while active.
+---
 func with_raw_mode[T, E](
     body: scoped (Terminal) -> Result[T, E],
     on_error: pure (TerminalError) -> E
@@ -444,10 +479,13 @@ func with_raw_mode[T, E](
     native_enter_raw_mode().run_held(body, on_error)
 
 
--- with_raw_mode's terminal on the alternate screen, with the cursor hidden and
--- auto-wrap off. The main screen, auto-wrap and the cursor come back with the
--- terminal, on every exit and around Ctrl-Z and fg. Standard output must be a
--- terminal too, or entry is OutputNotATerminal.
+---
+Enters raw mode on the alternate screen with the cursor hidden and auto-wrap
+disabled for `body`.
+
+Restores the main screen, auto-wrap, cursor, and terminal modes on every exit
+and across Ctrl-Z/`fg`. Fails with `OutputNotATerminal` if stdout is redirected.
+---
 func with_alternate_screen[T, E](
     body: scoped (Terminal) -> Result[T, E],
     on_error: pure (TerminalError) -> E
@@ -455,11 +493,14 @@ func with_alternate_screen[T, E](
     native_enter_alternate_screen().run_held(body, on_error)
 
 
--- with_alternate_screen's scope with optional SGR mouse reporting, bracketed
--- paste and focus reports. Every enabled mode is disabled on every restore
--- path and re-enabled after Ctrl-Z and fg. On a normal exit with mouse or
--- focus reporting on, leave waits until 50 ms pass with no new input so
--- reports already in flight do not reach the shell.
+---
+Enters `with_alternate_screen` with optional SGR mouse reporting, bracketed
+paste, and focus reports from `modes`.
+
+Every enabled mode is disabled on every restore path and re-enabled after
+Ctrl-Z/`fg`. On normal exit with mouse or focus reporting enabled, waits for
+50 ms of quiet input so in-flight reports do not leak to the shell.
+---
 func with_screen_modes[T, E](
     modes: ScreenModes,
     body: scoped (Terminal) -> Result[T, E],
@@ -485,11 +526,13 @@ private func run_held[T, E](
     outcome
 
 
--- Waits up to `timeout` for input. A zero Duration only looks, and the timeout
--- has no cap. Enter arrives as 13. Resumed comes first after Ctrl-Z and fg. It
--- flushes standard output first, so what the program drew shows before it
--- waits, and reads through the buffer read_line and read_exact share, so bytes
--- they left come first.
+---
+Waits up to `timeout` for raw terminal input.
+
+A zero `Duration` polls without blocking. Flushes stdout before waiting so
+drawn frames appear first, and shares the stdin buffer with `read_line` and
+`read_exact`. Enter arrives as byte 13; `Resumed` arrives first after Ctrl-Z/`fg`.
+---
 func read_input(terminal: Terminal, timeout: Duration) -> TerminalInput:
     match native_read_input(timeout.to_nanoseconds()):
         Ok(reply):
@@ -504,9 +547,10 @@ func read_input(terminal: Terminal, timeout: Duration) -> TerminalInput:
             )
 
 
--- Standard output's window, read each call, so a resized window shows at once.
--- None when standard output is not a terminal, or the terminal does not know
--- its size.
+---
+Returns stdout's current terminal window size in cells, or None when stdout is
+not a terminal or its size is unknown.
+---
 func terminal_size() -> Option[TerminalSize]:
     match native_terminal_size():
         Ok(code): decode_terminal_size(code)

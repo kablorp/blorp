@@ -85,7 +85,10 @@ counts, but the embedded library records only `.brp` files, so a folder with non
 
 Library modules receive no prelude. Apart from the methods of Option, Result
 and Bool, which `_methods.brp` supplies, each one imports what it uses,
-including base types, for example `_base: Int, Bool(True, False)` in `int.brp`.
+including base types, for example `_base: Int, Bool` in `int.brp`.
+Public types, traits, constants and functions in user-facing library modules
+use `---` documentation blocks; `--` comments stay for file headers, internal
+helpers, `implements` blocks and test-only protocol decoders/encoders.
 `_base.brp` owns canonical Equatable beside the other core traits. The prelude
 selects that trait; operation modules provide written
 Int/Float/String/List implementations. Equality imports name this one family,

@@ -16,11 +16,13 @@ import:
     int: Int methods
     list: List methods
     path: Path
-    string: String methods
 
 
--- Why a file could not be read. OtherOs keeps the operating system's own
--- number, which differs between macOS and Linux.
+---
+Why a file could not be opened or read.
+
+`OtherOs` keeps the platform's own errno number.
+---
 fixed union ReadError:
     NotFound
     PermissionDenied
@@ -72,8 +74,9 @@ private func native_read_bytes(path: String) -> Result[List[UInt8], Int]:
     builtin("fs.read_bytes")
 
 
--- A synchronous loan. Only this module constructs or projects a Reader;
--- callers can read it during with_reader and cannot retain it afterward.
+---
+A scoped synchronous file reader handle lent to the body of `with_reader`.
+---
 resource union Reader:
     private Underlying(Int)
 
@@ -90,10 +93,13 @@ private func native_close(descriptor: Int) -> Result[Void, Int]:
     builtin("fs.close")
 
 
--- Reads to end of file, so a file that changes size is read as it is, then
--- validates UTF-8. A directory is IsADirectory. A FIFO blocks until its writer
--- closes. There is no size limit: a file or device that never ends, such as
--- /dev/zero, exhausts memory and the allocation aborts.
+---
+Reads `path` to EOF and validates its contents as UTF-8.
+
+Fails with `IsADirectory` on directories and `InvalidUtf8` on non-UTF-8 bytes.
+A FIFO blocks until its writer closes. There is no size limit: an unbounded
+file or device such as `/dev/zero` exhausts memory and aborts.
+---
 func read_text(path: Path) -> Result[String, ReadError]:
     path
         .to_string()
@@ -101,9 +107,12 @@ func read_text(path: Path) -> Result[String, ReadError]:
         .map_err(decode_read_error)
 
 
--- The file's bytes as they are, under read_text's open and read rules: it never
--- fails on content, so InvalidUtf8 is not an outcome, and a directory is
--- IsADirectory.
+---
+Reads `path` to EOF as raw `Bytes` under `read_text`'s open and read rules
+(including FIFO blocking and no size limit), without UTF-8 validation.
+
+Fails with `IsADirectory` on directories and never returns `InvalidUtf8`.
+---
 func read_bytes(path: Path) -> Result[Bytes, ReadError]:
     path
         .to_string()
@@ -112,10 +121,12 @@ func read_bytes(path: Path) -> Result[Bytes, ReadError]:
         .map_err(decode_read_error)
 
 
--- The only place a descriptor is opened and closed. Once the open succeeds,
--- nothing can leave before the close: Blorp has no return or exception, and
--- `body` cannot run this function's `?=`. A failed close is ignored (D38): the
--- descriptor was only read, so nothing is lost.
+---
+Opens `path` for reading, runs `body` with a scoped `Reader`, and always closes
+the descriptor before returning (ignoring read-only close failures).
+
+Open failures are mapped through `on_error`.
+---
 func with_reader[T, E](
     path: Path,
     body: scoped (Reader) -> Result[T, E],
@@ -137,8 +148,11 @@ private func native_read_chunk(descriptor: Int) -> Result[List[UInt8], Int]:
     builtin("fs.read_chunk")
 
 
--- None means EOF. Some contains a nonempty byte chunk of at most 64 KiB;
--- chunks can be shorter and have no character or line boundaries.
+---
+Reads the next nonempty chunk of up to 64 KiB from `reader`, or `Ok(None)` at EOF.
+
+Chunks may be shorter than 64 KiB and do not align to character or line boundaries.
+---
 func read_chunk(reader: Reader) -> Result[Option[Bytes], ReadError]:
     handle = match reader:
         Reader.Underlying(handle): handle
@@ -203,24 +217,20 @@ private func fold_reader[T, E](
     folded
 
 
--- Folds `step` over the file's lines in order, a block at a time, so memory
--- follows the longest line, never the file. A line ends at LF, and a CR just
--- before the LF is removed; a last line without LF counts, and an empty file
--- has no lines. The file is opened as read_text opens it, and is closed before
--- fold_lines returns on every path the program controls.
---
--- The first Err from `step` stops reading and is the result, so a fold that
--- needs only the start of a file reads only that much. A failure to open or
--- read is the result, converted by `on_error` to the fold's error type E; a
--- program that keeps ReadError passes `pure func(error: ReadError) -> ReadError: error`.
--- A line that is not UTF-8 is InvalidUtf8, and a directory is IsADirectory. A
--- failed read returns none of its block's lines, but the steps already taken
--- stay taken: an impure `step` that printed has printed. A FIFO blocks until a
--- line arrives or its writer closes.
---
--- `step` borrows its accumulator, so appending to a List in `step` copies that
--- List on every line, which is quadratic overall. To collect every line, read
--- the file with read_text.
+---
+Streams `path` line by line, folding `step` over each UTF-8 line with memory
+proportional to the longest line rather than the whole file.
+
+Lines end at LF with an optional preceding CR stripped; a final line without LF
+is included, and an empty file yields no lines. Stops on the first `Err` from
+`step` or I/O (mapped via `on_error`) and always closes the file before
+returning. A failed read delivers none of its block's lines, while earlier
+`step` side effects remain; a FIFO blocks until a line arrives or its writer
+closes.
+
+Note: `step` borrows its accumulator, so appending to a `List` inside `step`
+copies on each line (quadratic overall); use `read_text` when collecting all lines.
+---
 func fold_lines[T, E](
     path: Path,
     initial: T,
