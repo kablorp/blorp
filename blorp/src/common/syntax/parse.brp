@@ -20,6 +20,15 @@ import:
         accepts,
         misnamed_help,
         misnamed_message
+    ./permissions:
+        ALL_PERMISSIONS,
+        EMPTY_PERMISSIONS,
+        Permission,
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_from_name,
+        permission_name
     ./source: ModuleId
     ./syntax:
         Diagnostic,
@@ -48,6 +57,7 @@ import:
             ArithmeticExpression,
             NegationExpression,
             LambdaExpression,
+            PermissionExpression,
             IfExpression,
             MatchExpression,
             CompletionNameHole
@@ -101,6 +111,9 @@ import:
             ImplementsKeyword,
             BuiltinKeyword,
             AsKeyword,
+            AllowKeyword,
+            DisallowKeyword,
+            ForeignKeyword,
             ResourceKeyword,
             ScopedKeyword
         ),
@@ -108,6 +121,11 @@ import:
         ParsedBinding,
         ParsedBlock,
         ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
+        ParsedBuiltin,
+        ParsedBuiltinAuthority(DeclaredPermissions, DeclaredLentResource, DeclaredRuntimeFault),
+        ParsedPermissionBlock,
+        PermissionScopeKind(AllowScope, DisallowScope),
+        WrittenPermission,
         ParsedBuiltinTypeDeclaration,
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
@@ -250,6 +268,7 @@ import:
 private fixed union StatementContext:
     FunctionBody
     FunctionBlock
+    NestedValue
     InsideLambda
     LoopBody
     ValueInLoop
@@ -396,8 +415,11 @@ private ZERO_BYTE: UInt8 = 48
 private NINE_BYTE: UInt8 = 57
 private UPPER_A_BYTE: UInt8 = 65
 private UPPER_F_BYTE: UInt8 = 70
+private UPPER_Z_BYTE: UInt8 = 90
+private UNDERSCORE_BYTE: UInt8 = 95
 private LOWER_A_BYTE: UInt8 = 97
 private LOWER_F_BYTE: UInt8 = 102
+private ASCII_CASE_OFFSET: UInt8 = 32
 private LOWER_N_BYTE: UInt8 = 110
 private LOWER_R_BYTE: UInt8 = 114
 private LOWER_T_BYTE: UInt8 = 116
@@ -2647,6 +2669,11 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                     start.consume_lambda()
                 KeywordToken(PureKeyword):
                     start.consume_lambda()
+                KeywordToken(AllowKeyword) | KeywordToken(DisallowKeyword):
+                    start
+                        .as_nested_value()
+                        .consume_permission_block()
+                        .resume_context(start.context)
                 _:
                     match start.consume_base(token):
                         Ok(base):
@@ -2675,15 +2702,334 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
 private pure func as_function_block(state: ParserState) -> ParserState:
     match state.context:
         FunctionBody: state.with_context(FunctionBlock)
-        FunctionBlock | InsideLambda | LoopBody | ValueInLoop | ConcurrentTask: state
+        FunctionBlock | NestedValue | InsideLambda | LoopBody | ValueInLoop | ConcurrentTask: state
 
 
--- An `if` or `match` operand is a value wherever its line stands: in a
--- loop its blocks admit no loop control (owner rule).
+-- An `if`, `match`, `allow`, or `disallow` operand is a value wherever its
+-- line stands: in a loop its blocks admit no loop control (owner rule).
 private pure func as_value_position(state: ParserState) -> ParserState:
     match state.context:
+        LoopBody:
+            state.with_context(ValueInLoop)
+        FunctionBody | FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask:
+            state
+
+
+-- A nested `allow` or `disallow` operand rejects both `?=` and loop controls.
+private pure func as_nested_value(state: ParserState) -> ParserState:
+    match state.context:
+        FunctionBody: state.with_context(NestedValue)
         LoopBody: state.with_context(ValueInLoop)
-        FunctionBody | FunctionBlock | InsideLambda | ValueInLoop | ConcurrentTask: state
+        FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask: state
+
+
+private pure func at_permission_block(state: ParserState) -> Bool:
+    match state.current_keyword():
+        Some(AllowKeyword) | Some(DisallowKeyword): True
+        _: False
+
+
+private fixed union PermissionListSite:
+    PermissionBlockSite(PermissionScopeKind)
+    BuiltinAuthoritySite
+
+
+private record PermissionListResult {
+    permissions: List[WrittenPermission],
+    span: Span,
+    next: ParserState
+}
+
+
+private pure func lower_ascii(byte: UInt8) -> UInt8:
+    if (byte >= UPPER_A_BYTE).and(byte <= UPPER_Z_BYTE):
+        byte + ASCII_CASE_OFFSET
+    else:
+        byte
+
+
+private pure func matches_permission_key(written: String, canonical: String) -> Bool:
+    var i = 0
+    var j = 0
+    var matched: Bool = True
+
+    while and(matched, i < written.length()):
+        match written.byte_at(i):
+            Some(byte):
+                if byte == UNDERSCORE_BYTE:
+                    i = i + 1
+                else:
+                    match canonical.byte_at(j):
+                        Some(expected):
+                            if lower_ascii(byte) == lower_ascii(expected):
+                                i = i + 1
+                                j = j + 1
+                            else:
+                                matched = False
+                        None:
+                            matched = False
+            None:
+                matched = False
+
+    and(matched, j == canonical.length())
+
+
+private pure func suggested_permission(spelling: String) -> Option[Permission]:
+    var found: Option[Permission] = None
+
+    for permission in ALL_PERMISSIONS:
+        if matches_permission_key(spelling, permission.permission_name()):
+            found = Some(permission)
+            break
+
+    found
+
+
+private pure func scope_word(kind: PermissionScopeKind) -> String:
+    match kind:
+        AllowScope: "allow"
+        DisallowScope: "disallow"
+
+
+private pure func permission_bracket_error(span: Span, site: PermissionListSite) -> Diagnostic:
+    help = match site:
+        PermissionBlockSite(kind):
+            "write `${kind.scope_word()} Console, FileRead:` without `[` and `]`"
+        BuiltinAuthoritySite:
+            "write `builtin(\"fs.read_text\", FileRead)` without `[` and `]`"
+
+    diagnostic(span, "permission lists do not use brackets", help)
+
+
+private pure func permission_plus_error(span: Span, site: PermissionListSite) -> Diagnostic:
+    help = match site:
+        PermissionBlockSite(kind): "write `${kind.scope_word()} Console, FileRead:`"
+        BuiltinAuthoritySite: "write `builtin(\"fs.read_text\", FileRead, FileWrite)`"
+
+    diagnostic(span, "separate permissions with `,`, not `+`", help)
+
+
+private pure func permission_marker_error(
+    span: Span,
+    marker: String,
+    site: PermissionListSite
+) -> Diagnostic:
+    match site:
+        PermissionBlockSite(_):
+            diagnostic(
+                span,
+                "`${marker}` is only valid in `builtin(...)` declarations",
+                "list user permissions such as `Console` or `FileRead`"
+            )
+        BuiltinAuthoritySite:
+            diagnostic(
+                span,
+                "`${marker}` cannot be mixed with permissions in `builtin(...)`",
+                "write either `builtin(..., ${marker})` or a list of permissions"
+            )
+
+
+private pure func unknown_permission_error(span: Span, spelling: String) -> Diagnostic:
+    match suggested_permission(spelling):
+        Some(suggested):
+            diagnostic(
+                span,
+                "unknown permission `${spelling}`; permissions are written in CapitalizedCamelCase",
+                "write `${suggested.permission_name()}`"
+            )
+        None:
+            diagnostic(
+                span,
+                "unknown permission `${spelling}`",
+                "valid permissions are Console, Terminal, FileRead, FileWrite, Network, Process, Environment, Clock, Random, Foreign"
+            )
+
+
+private pure func consume_permission_name(
+    state: ParserState,
+    site: PermissionListSite
+) -> Result[ParsedItem[WrittenPermission], Diagnostic]:
+    missing = expected_syntax(
+        state,
+        "expected a permission name",
+        "list permissions such as `Console` or `FileRead`"
+    )
+
+    match state.current_token():
+        Some(token):
+            match token.kind:
+                IdentifierToken(id, _):
+                    spelling = state.input.lexed.source_text
+                        .slice(token.span.start, token.span.end)
+                        .get_or("")
+
+                    match permission_from_name(spelling):
+                        Some(permission):
+                            Ok({
+                                item = { permission = permission, span = token.span },
+                                next = state.shifted(1)
+                            })
+                        None:
+                            if id == state.recognized_words().fault_word:
+                                Err(permission_marker_error(token.span, "fault", site))
+                            else:
+                                Err(unknown_permission_error(token.span, spelling))
+                KeywordToken(ForeignKeyword):
+                    Err(unknown_permission_error(token.span, "foreign"))
+                KeywordToken(ResourceKeyword):
+                    Err(permission_marker_error(token.span, "resource", site))
+                SymbolToken(LeftBracket):
+                    Err(permission_bracket_error(token.span, site))
+                _:
+                    Err(missing)
+        None:
+            Err(missing)
+
+
+private pure func consume_permission_list(
+    start: ParserState,
+    site: PermissionListSite
+) -> Result[PermissionListResult, Diagnostic]:
+    first ?= start.consume_permission_name(site)
+    var items: List[WrittenPermission] = [first.item]
+    var seen: PermissionSet = EMPTY_PERMISSIONS.add_permission(first.item.permission)
+    var cursor = first.next
+    var end = first.item.span.end
+    var failure: Option[Diagnostic] = None
+
+    while failure.is_none():
+        if cursor.at_comma():
+            comma_span = cursor.parser_span()
+            after_comma = cursor.shifted(1)
+
+            at_trailing = match site:
+                PermissionBlockSite(_):
+                    after_comma
+                        .at_colon()
+                        .or(after_comma.at_newline())
+                BuiltinAuthoritySite:
+                    after_comma
+                        .at_right_paren()
+                        .or(after_comma.at_newline())
+
+            if at_trailing:
+                failure = Some(
+                    diagnostic(
+                        comma_span,
+                        "trailing comma in permission list",
+                        "remove the trailing `,`"
+                    )
+                )
+            else:
+                match after_comma.consume_permission_name(site):
+                    Err(error):
+                        failure = Some(error)
+                    Ok(parsed):
+                        if seen.has_permission(parsed.item.permission):
+                            name = parsed.item.permission.permission_name()
+
+                            failure = Some(
+                                diagnostic(
+                                    parsed.item.span,
+                                    "duplicate permission `${name}`",
+                                    "remove the repeated `${name}`"
+                                )
+                            )
+                        else:
+                            seen = seen.add_permission(parsed.item.permission)
+                            items = items.append(parsed.item)
+                            end = parsed.item.span.end
+                            cursor = parsed.next
+        else if cursor.at_symbol(Plus):
+            failure = Some(permission_plus_error(cursor.parser_span(), site))
+        else:
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ permissions = items, span = { first.item.span | end = end }, next = cursor })
+
+
+-- `start` is at `allow` or `disallow`: `<kw> Perm, ...:\n<INDENT>block<DEDENT>`.
+-- Preserves `FunctionBody` (so top-level `allow`/`disallow` admit `?=`); callers
+-- in nested value positions enter via `as_nested_value` or `as_value_position`.
+private pure func consume_permission_block(start: ParserState) -> Result[ParsedValue, Diagnostic]:
+    keyword = start.parser_span()
+
+    kind: PermissionScopeKind = match start.current_keyword():
+        Some(DisallowKeyword): DisallowScope
+        _: AllowScope
+
+    word = kind.scope_word()
+    after_keyword = start.shifted(1)
+
+    _: Void ?= if after_keyword.at_left_paren():
+        Err(
+            diagnostic(
+                after_keyword.parser_span(),
+                "permission blocks do not use parentheses",
+                "write `${word} Console:` without `(` and `)`"
+            )
+        )
+    else if (
+        after_keyword
+            .at_colon()
+            .or(after_keyword.at_newline())
+    ):
+        Err(
+            diagnostic(
+                keyword,
+                "`${word}` requires at least one permission",
+                "list one or more permissions, such as `${word} Console:`"
+            )
+        )
+    else:
+        Ok(void)
+
+    listed ?= after_keyword.consume_permission_list(PermissionBlockSite(kind))
+    header_end = listed.next.parser_span().end
+
+    after_colon ?= listed.next.expect(
+        listed.next.at_colon(),
+        "expected `:` after permissions",
+        "separate multiple permissions with `,` and end the header with `:`"
+    )
+
+    after_newline ?= after_colon.expect(
+        after_colon.at_newline(),
+        "`${word}` blocks must be indented on the next line",
+        "put the body on an indented line under `${word} ...:`"
+    )
+
+    opened ?= after_newline.expect(
+        after_newline.at_indent(),
+        INDENTED_BLOCK_MESSAGE,
+        INDENTED_BLOCK_HELP
+    )
+
+    body ?= opened.consume_block()
+    span = { keyword | end = body.block.span.end }
+
+    form: ParsedPermissionBlock = {
+        kind = kind,
+        permissions = listed.permissions,
+        body = body.block,
+        header_end = header_end,
+        span = span
+    }
+
+    Ok({
+        body = {
+            base = PermissionExpression(form),
+            base_span = span,
+            applications = [],
+            parentheses = [],
+            span = span
+        },
+        next = body.next,
+        ending = BlockEnding,
+        owed = 0
+    })
 
 
 -- The operand's caller's context returns once its value is read.
@@ -4224,12 +4570,22 @@ private pure func consume_initializer(
             .consume_indented_initializer(operator)
 
 
+private pure func consume_initializer_value(state: ParserState) -> Result[ParsedValue, Diagnostic]:
+    if state.at_permission_block():
+        state
+            .as_value_position()
+            .consume_permission_block()
+            .resume_context(state.context)
+    else:
+        state.consume_value()
+
+
 private pure func consume_inline_initializer(
     state: ParserState,
     line_message: String,
     line_help: String
 ) -> Result[ParsedValue, Diagnostic]:
-    value ?= state.consume_value()
+    value ?= state.consume_initializer_value()
     next ?= value.end_value(line_message, line_help)
     Ok({ value | next = next })
 
@@ -4252,7 +4608,7 @@ private pure func consume_indented_initializer(
         help
     )
 
-    value ?= opened.consume_value()
+    value ?= opened.consume_initializer_value()
     ended ?= value.end_value(one_expression, help)
     closed ?= ended.expect(ended.at_dedent(), one_expression, help)
     Ok({ value | next = closed })
@@ -4331,6 +4687,14 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                         annotation.next,
                         "`?=` cannot be used inside an `if` or `match` block",
                         "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+                    )
+                )
+            NestedValue:
+                Err(
+                    expected_syntax(
+                        annotation.next,
+                        "`?=` can only be used at the top level of a function body",
+                        "match on the Result or Option in place, or move the `?=` binding to a top-level statement"
                     )
                 )
             LoopBody | ValueInLoop:
@@ -4693,6 +5057,8 @@ private pure func consume_loop_control_or_value_line(
                 state.consume_if()
             else if state.at_keyword(MatchKeyword):
                 state.consume_match_value()
+            else if state.at_permission_block():
+                state.consume_permission_block()
             else:
                 state.consume_value()
 
@@ -4880,7 +5246,7 @@ private pure func consume_loop_control(
     _: Void ?= match state.context:
         LoopBody:
             Ok(void)
-        FunctionBody | FunctionBlock | InsideLambda:
+        FunctionBody | FunctionBlock | NestedValue | InsideLambda:
             Err(
                 expected_syntax(
                     state,
@@ -4892,8 +5258,8 @@ private pure func consume_loop_control(
             Err(
                 expected_syntax(
                     state,
-                    "`${word}` cannot be used inside an `if` or `match` used as a value",
-                    "write the `if` or `match` as a statement on its own line, or move `${word}` out of it"
+                    "`${word}` cannot be used inside an `if`, `match`, `allow`, or `disallow` used as a value",
+                    "write the `if`, `match`, `allow`, or `disallow` as a statement on its own line, or move `${word}` out of it"
                 )
             )
         ConcurrentTask:
@@ -5180,7 +5546,121 @@ private pure func consume_builtin_operation(
         None: Err(expected_syntax(opened, "unknown builtin operation", BUILTIN_LABEL_HELP))
 
 
+private pure func finish_builtin_marker(
+    start: ParserState,
+    marker: String,
+    authority: ParsedBuiltinAuthority
+) -> Result[ParsedItem[ParsedBuiltinAuthority], Diagnostic]:
+    after = start.shifted(1)
+
+    if after.at_comma():
+        after_comma = after.shifted(1)
+
+        if (
+            after_comma
+                .at_right_paren()
+                .or(after_comma.at_newline())
+        ):
+            Err(
+                diagnostic(
+                    after.parser_span(),
+                    "trailing comma in builtin authority",
+                    "remove the trailing `,`"
+                )
+            )
+        else:
+            Err(permission_marker_error(after.parser_span(), marker, BuiltinAuthoritySite))
+    else:
+        Ok({ item = authority, next = after })
+
+
+private pure func consume_builtin_permissions(
+    start: ParserState
+) -> Result[ParsedItem[ParsedBuiltinAuthority], Diagnostic]:
+    listed ?= start.consume_permission_list(BuiltinAuthoritySite)
+
+    Ok({ item = DeclaredPermissions(listed.permissions, listed.span), next = listed.next })
+
+
+private pure func consume_builtin_authority(
+    start: ParserState
+) -> Result[ParsedItem[ParsedBuiltinAuthority], Diagnostic]:
+    empty_help = "write `builtin(\"fs.read_text\", FileRead)` or omit `,` for pure builtins"
+
+    match start.current_token():
+        None:
+            Err(
+                expected_syntax(
+                    start,
+                    "expected a permission, `resource`, or `fault` after `,`",
+                    empty_help
+                )
+            )
+        Some(token):
+            match token.kind:
+                SymbolToken(RightParen):
+                    Err(
+                        diagnostic(
+                            token.span,
+                            "expected a permission, `resource`, or `fault` after `,`",
+                            empty_help
+                        )
+                    )
+                KeywordToken(ResourceKeyword):
+                    start.finish_builtin_marker("resource", DeclaredLentResource(token.span))
+                IdentifierToken(id, _):
+                    if id == start.recognized_words().fault_word:
+                        start.finish_builtin_marker("fault", DeclaredRuntimeFault(token.span))
+                    else:
+                        start.consume_builtin_permissions()
+                _:
+                    start.consume_builtin_permissions()
+
+
+private pure func finish_builtin_body(
+    keyword: Span,
+    label_span: Span,
+    operation: ParsedRuntimeOperation,
+    authority: Option[ParsedBuiltinAuthority],
+    cursor: ParserState,
+    close_message: String,
+    close_help: String
+) -> Result[BodyResult, Diagnostic]:
+    right_paren = cursor.parser_span()
+    closed ?= cursor.expect(cursor.at_right_paren(), close_message, close_help)
+
+    parsed: ParsedBuiltin = {
+        operation = operation,
+        label = label_span,
+        authority = authority,
+        span = { keyword | end = right_paren.end }
+    }
+
+    Ok({ body = ParsedBuiltinBody(parsed), next = closed })
+
+
+private pure func finish_builtin_with_authority(
+    keyword: Span,
+    label_span: Span,
+    operation: BuiltinOperationResult
+) -> Result[BodyResult, Diagnostic]:
+    parsed_authority ?= operation.next
+        .shifted(1)
+        .consume_builtin_authority()
+
+    finish_builtin_body(
+        keyword,
+        label_span,
+        operation.operation,
+        Some(parsed_authority.item),
+        parsed_authority.next,
+        "expected ')' after builtin authority",
+        "close the builtin declaration with ')'"
+    )
+
+
 private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult, Diagnostic]:
+    keyword = start.parser_span()
     after_builtin ?= start.expect(start.at_builtin(), "expected 'builtin'", DECLARATION_WORD_HELP)
 
     opened ?= after_builtin.expect(
@@ -5188,6 +5668,8 @@ private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult,
         "expected '(' after builtin",
         "write builtin(\"int.add\") with one quoted operation label"
     )
+
+    label_span = opened.parser_span()
 
     operation ?= match opened.current_token():
         Some(label):
@@ -5219,13 +5701,18 @@ private pure func consume_builtin_body(start: ParserState) -> Result[BodyResult,
                 )
             )
 
-    closed ?= operation.next.expect(
-        operation.next.at_right_paren(),
-        "expected ')' after the builtin label",
-        "give the builtin one quoted label; Bool and Option results use the foundation's unions"
-    )
-
-    Ok({ body = ParsedBuiltinBody(operation.operation, opened.parser_span()), next = closed })
+    if operation.next.at_comma():
+        finish_builtin_with_authority(keyword, label_span, operation)
+    else:
+        finish_builtin_body(
+            keyword,
+            label_span,
+            operation.operation,
+            None,
+            operation.next,
+            "expected ')' after the builtin label",
+            "give the builtin one quoted label; Bool and Option results use the foundation's unions"
+        )
 
 
 private record StatementBlock {
@@ -7344,11 +7831,13 @@ private pure func consume_constant(
         "write NAME: Type = value"
     )
 
-    value ?= equals.consume_initializer(
-        Assign,
-        "expected a newline after the constant value",
-        "put each declaration on a new line"
-    )
+    value ?= equals
+        .with_context(NestedValue)
+        .consume_initializer(
+            Assign,
+            "expected a newline after the constant value",
+            "put each declaration on a new line"
+        )
 
     Ok({
         declaration = {
@@ -7359,7 +7848,7 @@ private pure func consume_constant(
             type_name = type_name.written,
             value = value.body
         },
-        next = value.next
+        next = value.next.with_context(start.context)
     })
 
 

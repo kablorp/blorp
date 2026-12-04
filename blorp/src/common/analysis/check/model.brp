@@ -6,6 +6,7 @@ import:
     dict: combine_hash
     list: repeat
     ../../syntax/names: NameId
+    ../../syntax/permissions: PermissionSet
     ../../syntax/source: FunctionLabel, ModuleId
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
@@ -13,10 +14,12 @@ import:
         Entrypoint,
         FunctionExecution,
         LiteralPattern,
+        PermissionScopeKind,
         Purity(Pure, Impure),
         Span,
         Visibility(Public, Private),
-        WrittenName
+        WrittenName,
+        WrittenPermission
     ../../utils/stack: push_at
     ../ids: TraitId, TraitMethodId, ConstantId, FunctionId, RecordId, UnionId, VariantId
     ../namespace/builtins:
@@ -1038,6 +1041,25 @@ record CheckedRecordUpdate {
 }
 
 
+-- Scope metadata retained across checking and erased before specialization.
+record PermissionScopeInfo {
+    kind: PermissionScopeKind,
+    permissions: List[WrittenPermission],
+    permission_set: PermissionSet,
+    header_span: Span,
+    span: Span
+}
+
+
+-- Boxed payload for `CheckedForm.PermissionScope` so adding permission scopes
+-- does not widen `CheckedForm` (and therefore every `CheckedExpr`) by 16 bytes.
+record CheckedPermissionScope {
+    info: PermissionScopeInfo,
+    statements: List[CheckedStatement],
+    value: CheckedExpr
+}
+
+
 -- What an expression computes. A payload-free variant has no arguments.
 union CheckedForm:
     MakeCallable(CallableChoice)
@@ -1055,6 +1077,8 @@ union CheckedForm:
     ConstructTuple(List[CheckedExpr])
     -- A value match, including an ordinary function's tail expression.
     Match(CheckedJoin)
+    -- Value-position `allow`/`disallow` block; erased at the end of checking.
+    PermissionScope(CheckedPermissionScope)
     UpdateRecord(RecordId, CheckedRecordUpdate)
     InvokeFunction(CheckedCall)
     ReadRecordField(CheckedExpr, FieldId)
@@ -1071,10 +1095,18 @@ record CheckedExpr {
 }
 
 
+record CheckedScopedStatements {
+    info: PermissionScopeInfo,
+    statements: List[CheckedStatement]
+}
+
+
 union CheckedStatement:
     InitializeBinding(BindingId, CheckedExpr)
     ReassignBinding(BindingId, CheckedExpr)
     DiscardExpression(CheckedExpr)
+    -- Statement-position `allow`/`disallow` block; erased at the end of checking.
+    ScopedStatements(CheckedScopedStatements)
     RunWhile(CheckedWhile)
     RunFor(CheckedFor)
     BreakSourceLoop(Span)
@@ -1292,7 +1324,9 @@ record PendingLambdaRow {
 
 union LambdaRow:
     CollectingLambda(PendingLambdaRow)
-    CheckedLambdaRow(CheckedLambda)
+    -- Carries whether the lambda body contains any `PermissionScope` or
+    -- `ScopedStatements`, so erasure touches only permission-scoped lambdas.
+    CheckedLambdaRow(CheckedLambda, Bool)
 
 
 -- What a constant's readers and its initializer need before any initializer
@@ -1432,6 +1466,10 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                     .append(arm.value)
 
             children
+        PermissionScope(scope):
+            scope.statements
+                .statement_expressions()
+                .append(scope.value)
         InvokeFunction(call):
             var children: List[CheckedExpr] = match call.target:
                 ValueCall(callee): [callee]
@@ -1464,6 +1502,8 @@ pure func statement_expressions(statements: List[CheckedStatement]) -> List[Chec
                 values = values.append(value)
             DiscardExpression(value):
                 values = values.append(value)
+            ScopedStatements(scope):
+                values = values.concat(scope.statements.statement_expressions())
             RunWhile(loop):
                 values = values
                     .append(loop.condition)
@@ -1551,6 +1591,10 @@ private pure func child_expressions_excluding(
                     .append(arm.value)
 
             children
+        PermissionScope(scope):
+            scope.statements
+                .statement_expressions_excluding(skip_discard)
+                .append(scope.value)
         _:
             form.child_expressions()
 
@@ -1568,6 +1612,10 @@ private pure func statement_expressions_excluding(
             DiscardExpression(value):
                 if skip_discard(value).not():
                     values = values.append(value)
+            ScopedStatements(scope):
+                values = values.concat(
+                    scope.statements.statement_expressions_excluding(skip_discard)
+                )
             RunWhile(loop):
                 values = values
                     .append(loop.condition)

@@ -1,0 +1,467 @@
+---
+Parsing of `allow`/`disallow` permission blocks, C4 `?=` propagation context
+rules, loop-control rules, optional `builtin(...)` authority declarations, and
+teaching parse diagnostics. Each rejection marks its expected span with `[[`
+and `]]`.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/permissions: Permission(Console, FileRead, FileWrite, Process)
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(PermissionExpression),
+        ParsedBody(ParsedBuiltinBody, ParsedValueBody),
+        ParsedBuiltinAuthority(DeclaredLentResource, DeclaredPermissions, DeclaredRuntimeFault),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding),
+        PermissionScopeKind(AllowScope, DisallowScope)
+    ./parse_rejection: parse_rejects, parsed
+
+
+pure func test_permission_blocks_parse_in_all_legal_positions() -> Bool:
+    source: String =
+        |func work() -> Int:
+        |    allow Console, FileRead:
+        |        disallow FileRead:
+        |            a = 1
+        |    b = allow FileWrite:
+        |        2
+        |    c =
+        |        allow Process:
+        |            3
+        |    (d, e) = allow Console:
+        |        (b, c)
+        |    if True:
+        |        allow Console:
+        |            d
+        |    else:
+        |        match e:
+        |            _:
+        |                allow Console:
+        |                    e
+        |
+        |func tail_allow() -> Int:
+        |    allow FileRead, Console:
+        |        42
+        |
+
+    match parsed(source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(work), FreeFunction(tail_allow)]:
+                    first_ok: Bool = match work.statements.get(0):
+                        Some(ExpressionStatement(value)):
+                            match value.base:
+                                PermissionExpression(block):
+                                    header_slice = source
+                                        .slice(block.span.start, block.header_end)
+                                        .get_or("")
+
+                                    perms_ok: Bool = match block.permissions:
+                                        [first, second]:
+                                            and(
+                                                first.permission == Console,
+                                                second.permission == FileRead
+                                            )
+                                        _:
+                                            False
+
+                                    and(
+                                        and(
+                                            block.kind == AllowScope,
+                                            header_slice == "allow Console, FileRead:"
+                                        ),
+                                        perms_ok
+                                    )
+                                _:
+                                    False
+                        _:
+                            False
+
+                    tail_ok: Bool = match tail_allow.body:
+                        ParsedValueBody(value):
+                            match value.base:
+                                PermissionExpression(block):
+                                    match block.permissions:
+                                        [first, second]:
+                                            and(
+                                                first.permission == FileRead,
+                                                second.permission == Console
+                                            )
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+
+                    and(first_ok, tail_ok)
+                _:
+                    False
+
+
+pure func test_propagation_parses_inside_top_level_permission_blocks() -> Bool:
+    source: String =
+        |func work() -> Result[Int, String]:
+        |    allow Console, FileRead:
+        |        a ?= step()
+        |        disallow Console:
+        |            b ?= step()
+        |            c = a + b
+        |    d = allow FileRead:
+        |        e ?= step()
+        |        e
+        |    f =
+        |        allow FileRead:
+        |            g ?= step()
+        |            g
+        |    (h, i) = allow FileRead:
+        |        j ?= step()
+        |        (j, j)
+        |    k ?= allow FileRead:
+        |        m ?= step()
+        |        Ok(m)
+        |    allow Console:
+        |        n ?= step()
+        |        Ok(d + f + h + i + k + n)
+        |
+
+    parsed(source).is_ok()
+
+
+pure func test_propagation_rejected_in_nested_and_constant_permission_blocks() -> Bool:
+    nested_msg = "`?=` can only be used at the top level of a function body"
+    nested_help = "match on the Result or Option in place, or move the `?=` binding to a top-level statement"
+    block_msg = "`?=` cannot be used inside an `if` or `match` block"
+    block_help = "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+    loop_msg = "`?=` cannot be used inside a loop body"
+    loop_help = "bind it before the loop, or use `match` inside the loop"
+    lambda_msg = "`?=` cannot be used inside a lambda body"
+    lambda_help = "match on the Result or Option inside the lambda, or bind the value before the lambda"
+    task_msg = "`?=` cannot leave a concurrent task"
+    task_help = "match the result inside the task, or use ?= after the block"
+
+    constant_case = parse_rejects(
+        "X: Int = allow Console:\n    y [[?=]] z\n    y\n",
+        nested_msg,
+        nested_help
+    )
+
+    arg_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    g(allow Console:\n        y [[?=]] z\n        y\n    )\n    Ok(0)\n",
+        nested_msg,
+        nested_help
+    )
+
+    paren_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    x = (allow Console:\n        y [[?=]] z\n        y\n    )\n    Ok(x)\n",
+        nested_msg,
+        nested_help
+    )
+
+    if_cond_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    if allow Console:\n        y [[?=]] z\n        True\n    :\n        Ok(0)\n",
+        nested_msg,
+        nested_help
+    )
+
+    if_body_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    if True:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        block_msg,
+        block_help
+    )
+
+    match_arm_case = parse_rejects(
+        "func f(v: Int) -> Result[Int, String]:\n    match v:\n        _:\n            allow Console:\n                y [[?=]] z\n                Ok(y)\n",
+        block_msg,
+        block_help
+    )
+
+    loop_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    while True:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        loop_msg,
+        loop_help
+    )
+
+    lambda_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    g = func() -> Int:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        lambda_msg,
+        lambda_help
+    )
+
+    task_case = parse_rejects(
+        "func f() -> Result[Int, String]:\n    concurrent:\n        allow Console:\n            y [[?=]] z\n            y\n    Ok(0)\n",
+        task_msg,
+        task_help
+    )
+
+    and(
+        and(and(constant_case, arg_case), and(paren_case, if_cond_case)),
+        and(and(if_body_case, match_arm_case), and(and(loop_case, lambda_case), task_case))
+    )
+
+
+pure func test_loop_control_inside_statement_and_value_permission_blocks() -> Bool:
+    statement_ok = parsed(
+        "func f() -> Int:\n    while True:\n        allow Console:\n            break\n    for x in [1, 2]:\n        allow Console:\n            continue\n    0\n"
+    ).is_ok()
+
+    value_break_rejected = parse_rejects(
+        "func f() -> Int:\n    while True:\n        x = allow Console:\n            [[break]]\n            1\n    0\n",
+        "`break` cannot be used inside an `if`, `match`, `allow`, or `disallow` used as a value",
+        "write the `if`, `match`, `allow`, or `disallow` as a statement on its own line, or move `break` out of it"
+    )
+
+    value_continue_rejected = parse_rejects(
+        "func f() -> Int:\n    for i in 0..3:\n        x = allow Console:\n            [[continue]]\n            1\n    0\n",
+        "`continue` cannot be used inside an `if`, `match`, `allow`, or `disallow` used as a value",
+        "write the `if`, `match`, `allow`, or `disallow` as a statement on its own line, or move `continue` out of it"
+    )
+
+    and(statement_ok, and(value_break_rejected, value_continue_rejected))
+
+
+pure func test_builtin_optional_authorities_and_contextual_fault_name() -> Bool:
+    source: String =
+        |pure func add(a: Int, b: Int) -> Int:
+        |    builtin("int.add")
+        |func read_text(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead)
+        |func read_both(path: String) -> Result[String, Int]:
+        |    builtin("fs.read_text", FileRead, FileWrite)
+        |func read_chunk(fd: Int) -> Result[List[UInt8], Int]:
+        |    builtin("fs.read_chunk", resource)
+        |func native_fault(message: String) -> Result[Void, Int]:
+        |    builtin("process.fault", fault)
+        |func fault(message: String) -> Void:
+        |    void
+        |
+
+    match parsed(source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(f0), FreeFunction(f1), FreeFunction(f2), FreeFunction(f3), FreeFunction(f4), FreeFunction(_)]:
+                    ok0: Bool = match f0.body:
+                        ParsedBuiltinBody(b): b.authority.is_none()
+                        _: False
+
+                    ok1: Bool = match f1.body:
+                        ParsedBuiltinBody(b):
+                            match b.authority:
+                                Some(DeclaredPermissions([one], _)): one.permission == FileRead
+                                _: False
+                        _:
+                            False
+
+                    ok2: Bool = match f2.body:
+                        ParsedBuiltinBody(b):
+                            match b.authority:
+                                Some(DeclaredPermissions([one, two], _)):
+                                    and(one.permission == FileRead, two.permission == FileWrite)
+                                _:
+                                    False
+                        _:
+                            False
+
+                    ok3: Bool = match f3.body:
+                        ParsedBuiltinBody(b):
+                            match b.authority:
+                                Some(DeclaredLentResource(_)): True
+                                _: False
+                        _:
+                            False
+
+                    ok4: Bool = match f4.body:
+                        ParsedBuiltinBody(b):
+                            match b.authority:
+                                Some(DeclaredRuntimeFault(_)): True
+                                _: False
+                        _:
+                            False
+
+                    and(and(ok0, ok1), and(ok2, and(ok3, ok4)))
+                _:
+                    False
+
+
+pure func test_teaching_parse_errors_for_permission_blocks() -> Bool:
+    brackets = parse_rejects(
+        "func f() -> Int:\n    allow [[[]]Console, FileRead]:\n        0\n",
+        "permission lists do not use brackets",
+        "write `allow Console, FileRead:` without `[` and `]`"
+    )
+
+    parens = parse_rejects(
+        "func f() -> Int:\n    allow[[(]]Console):\n        0\n",
+        "permission blocks do not use parentheses",
+        "write `allow Console:` without `(` and `)`"
+    )
+
+    empty_colon = parse_rejects(
+        "func f() -> Int:\n    [[allow]]:\n        0\n",
+        "`allow` requires at least one permission",
+        "list one or more permissions, such as `allow Console:`"
+    )
+
+    plus_sep = parse_rejects(
+        "func f() -> Int:\n    allow Console [[+]] FileRead:\n        0\n",
+        "separate permissions with `,`, not `+`",
+        "write `allow Console, FileRead:`"
+    )
+
+    trailing_comma = parse_rejects(
+        "func f() -> Int:\n    allow Console[[,]]:\n        0\n",
+        "trailing comma in permission list",
+        "remove the trailing `,`"
+    )
+
+    duplicate = parse_rejects(
+        "func f() -> Int:\n    allow Console, [[Console]]:\n        0\n",
+        "duplicate permission `Console`",
+        "remove the repeated `Console`"
+    )
+
+    wrong_case = parse_rejects(
+        "func f() -> Int:\n    allow [[file_read]]:\n        0\n",
+        "unknown permission `file_read`; permissions are written in CapitalizedCamelCase",
+        "write `FileRead`"
+    )
+
+    foreign_kw = parse_rejects(
+        "func f() -> Int:\n    allow [[foreign]]:\n        0\n",
+        "unknown permission `foreign`; permissions are written in CapitalizedCamelCase",
+        "write `Foreign`"
+    )
+
+    unknown = parse_rejects(
+        "func f() -> Int:\n    allow [[Bogus]]:\n        0\n",
+        "unknown permission `Bogus`",
+        "valid permissions are Console, Terminal, FileRead, FileWrite, Network, Process, Environment, Clock, Random, Foreign"
+    )
+
+    resource_in_allow = parse_rejects(
+        "func f() -> Int:\n    allow [[resource]]:\n        0\n",
+        "`resource` is only valid in `builtin(...)` declarations",
+        "list user permissions such as `Console` or `FileRead`"
+    )
+
+    fault_in_allow = parse_rejects(
+        "func f() -> Int:\n    allow [[fault]]:\n        0\n",
+        "`fault` is only valid in `builtin(...)` declarations",
+        "list user permissions such as `Console` or `FileRead`"
+    )
+
+    single_line = parse_rejects(
+        "func f() -> Int:\n    allow Console: [[0]]\n",
+        "`allow` blocks must be indented on the next line",
+        "put the body on an indented line under `allow ...:`"
+    )
+
+    and(
+        and(and(brackets, parens), and(empty_colon, plus_sep)),
+        and(
+            and(and(trailing_comma, duplicate), and(wrong_case, foreign_kw)),
+            and(and(unknown, resource_in_allow), and(fault_in_allow, single_line))
+        )
+    )
+
+
+pure func test_teaching_parse_errors_for_builtin_authorities() -> Bool:
+    mix_res_first = parse_rejects(
+        "func f(fd: Int) -> Result[List[UInt8], Int]:\n    builtin(\"fs.read_chunk\", resource[[,]] FileRead)\n",
+        "`resource` cannot be mixed with permissions in `builtin(...)`",
+        "write either `builtin(..., resource)` or a list of permissions"
+    )
+
+    mix_res_second = parse_rejects(
+        "func f(fd: Int) -> Result[List[UInt8], Int]:\n    builtin(\"fs.read_chunk\", FileRead, [[resource]])\n",
+        "`resource` cannot be mixed with permissions in `builtin(...)`",
+        "write either `builtin(..., resource)` or a list of permissions"
+    )
+
+    mix_fault_first = parse_rejects(
+        "func f(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", fault[[,]] Process)\n",
+        "`fault` cannot be mixed with permissions in `builtin(...)`",
+        "write either `builtin(..., fault)` or a list of permissions"
+    )
+
+    mix_fault_second = parse_rejects(
+        "func f(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", Process, [[fault]])\n",
+        "`fault` cannot be mixed with permissions in `builtin(...)`",
+        "write either `builtin(..., fault)` or a list of permissions"
+    )
+
+    brackets = parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", [[[]]FileRead])\n",
+        "permission lists do not use brackets",
+        "write `builtin(\"fs.read_text\", FileRead)` without `[` and `]`"
+    )
+
+    plus_sep = parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead [[+]] FileWrite)\n",
+        "separate permissions with `,`, not `+`",
+        "write `builtin(\"fs.read_text\", FileRead, FileWrite)`"
+    )
+
+    trailing = parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead[[,]])\n",
+        "trailing comma in permission list",
+        "remove the trailing `,`"
+    )
+
+    trailing_marker = parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", resource[[,]])\n",
+        "trailing comma in builtin authority",
+        "remove the trailing `,`"
+    )
+
+    empty_after_comma = parse_rejects(
+        "func f(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", [[)]]\n",
+        "expected a permission, `resource`, or `fault` after `,`",
+        "write `builtin(\"fs.read_text\", FileRead)` or omit `,` for pure builtins"
+    )
+
+    and(
+        and(and(mix_res_first, mix_res_second), and(mix_fault_first, mix_fault_second)),
+        and(and(brackets, plus_sep), and(and(trailing, trailing_marker), empty_after_comma))
+    )
+
+
+TESTS: TestSuite = {
+    description = "Blorp permission block and builtin authority parsing",
+    tests = [
+        (
+            "permission blocks parse in statement, binding, arm, and tail positions",
+            test_permission_blocks_parse_in_all_legal_positions
+        ),
+        (
+            "`?=` parses inside top-level permission blocks across statement, RHS, and tail positions",
+            test_propagation_parses_inside_top_level_permission_blocks
+        ),
+        (
+            "`?=` is rejected inside nested expressions, constants, if/match, loops, lambdas, and tasks",
+            test_propagation_rejected_in_nested_and_constant_permission_blocks
+        ),
+        (
+            "loop controls work in statement permission blocks and reject in value permission blocks",
+            test_loop_control_inside_statement_and_value_permission_blocks
+        ),
+        (
+            "builtin declarations accept optional permissions, resource, or fault while fault remains a name",
+            test_builtin_optional_authorities_and_contextual_fault_name
+        ),
+        (
+            "permission block syntax mistakes produce teaching errors",
+            test_teaching_parse_errors_for_permission_blocks
+        ),
+        (
+            "builtin authority syntax mistakes produce teaching errors",
+            test_teaching_parse_errors_for_builtin_authorities
+        )
+    ]
+}

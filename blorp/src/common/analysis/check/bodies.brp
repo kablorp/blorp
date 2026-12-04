@@ -3,9 +3,10 @@ Checks function bodies: parameter scope, ordered statements, match arms
 and patterns, and the canonical Void tail.
 ---
 import:
-    bool: and, not
+    bool: and, not, or
     list: repeat
     ../../syntax/names: NameId
+    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission
     ../../syntax/source: ModuleId, ModuleKind(UserModule)
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
@@ -13,10 +14,17 @@ import:
         binder_span,
         ParsedPropagation,
         compiler_span,
-        ExpressionBase(MatchExpression, IfExpression, VoidExpression, RangeExpression),
+        ExpressionBase(
+            MatchExpression,
+            IfExpression,
+            PermissionExpression,
+            VoidExpression,
+            RangeExpression
+        ),
         ForBinder(SingleForBinder, TupleForBinder),
         ParsedBlock,
         ParsedIf,
+        ParsedPermissionBlock,
         ParsedWhile,
         ParsedFor,
         ParsedConcurrentBlock,
@@ -52,6 +60,7 @@ import:
         WrittenName,
         TypeSyntax,
         Purity(Pure)
+    ../../utils/results: translated_list
     ../assemble: ParsedModuleRow
     ../ids:
         DeclarationInventory,
@@ -61,9 +70,11 @@ import:
         UnionId,
         VariantId,
         constant_number,
+        function_number,
         inventory_constants
     ../namespace/builtins: DesignatedResult, DesignatedBoolean, DesignatedOption, RuntimeOperation
     ../namespace/namespace: Namespace
+    ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./callables: ResolutionContext
     ./constructors: VariantContract, ConstructionContext, construction_context
     ./declarations:
@@ -85,7 +96,13 @@ import:
             PropagationTailRecursionUnsupported
         ),
         recursion_error,
-        ValueError(ExpressionTypeMismatch, MissingIfElse, IfBranchWithoutValue, UnknownValue),
+        ValueError(
+            ExpressionTypeMismatch,
+            MissingIfElse,
+            IfBranchWithoutValue,
+            PermissionBlockWithoutValue,
+            UnknownValue
+        ),
         value_error,
         CheckerInvariant(
             InvalidConstantDeclaration,
@@ -98,7 +115,8 @@ import:
             UnsupportedPatternReachedResolution,
             LoopControlOutsideLoop,
             NestedPropagation,
-            JoinWithoutArms
+            JoinWithoutArms,
+            UnerasedPermissionScope
         ),
         ExpectedTypeSite(
             FirstArmValue,
@@ -122,6 +140,8 @@ import:
             CallableAssignment,
             ImmutableAssignment,
             CapturedAssignment,
+            ImpureCallableVar,
+            PermissionInConstant,
             NonVoidMatchArm,
             NonVoidStatement,
             PropagationNeedsResultReturn,
@@ -138,7 +158,7 @@ import:
         ResourceError(ResourceMatchedOutsideModule),
         resource_error,
         Option methods,
-        UnsupportedForm(CharPattern, IfValue),
+        UnsupportedForm(CharPattern, IfValue, PermissionInExpression),
         unsupported_form
     ./expressions:
         CheckedValueResult,
@@ -209,6 +229,7 @@ import:
             LiteralInteger,
             LiteralVoid,
             Match,
+            PermissionScope,
             MakeCallable,
             ReadBinding,
             ConstructVariant,
@@ -226,15 +247,20 @@ import:
         DecisionNodeId,
         match_arm_id,
         decision_node_id,
+        CheckedPermissionScope,
+        PermissionScopeInfo,
         CheckedStatement(
             DiscardExpression,
             InitializeBinding,
             ReassignBinding,
+            ScopedStatements,
             RunWhile,
             RunFor,
             BreakSourceLoop,
             ContinueSourceLoop
         ),
+        CheckedWhile,
+        CheckedFor,
         CheckedIteration(ListIteration, AscendingIntRange),
         TypeRef(CallableType, VoidType, IntegerType, ListType, NominalType, TupleType),
         AggregateId(RecordAggregate, UnionAggregate),
@@ -278,7 +304,8 @@ private record ResolvedMatch {
     lambdas: List[LambdaRow],
     body: CheckedJoin,
     bindings: List[BindingDefinition],
-    uses: List[NameUse]
+    uses: List[NameUse],
+    has_permission_scope: Bool
 }
 
 
@@ -390,7 +417,8 @@ private pure func resolve_arm_prefix(
             scope = pattern.scope,
             statements = [],
             reassigned = [],
-            uses = pattern.uses
+            uses = pattern.uses,
+            has_permission_scope = False
         },
         context
     )
@@ -418,7 +446,8 @@ private pure func resolve_match(
             bindings = bindings,
             expectation = return_type.return_expectation(),
             reassigned = [],
-            uses = started.uses
+            uses = started.uses,
+            has_permission_scope = False
         },
         context
     )
@@ -430,6 +459,8 @@ private pure func resolve_match(
         context
     )
 
+    has_scope = resolved.has_permission_scope
+
     Ok({
         body = {
             scrutinee = started.scrutinee,
@@ -440,7 +471,8 @@ private pure func resolve_match(
         },
         lambdas = resolved.lambdas,
         bindings = resolved.bindings,
-        uses = resolved.uses
+        uses = resolved.uses,
+        has_permission_scope = has_scope
     })
 
 
@@ -481,7 +513,8 @@ private record ResolvedValue {
     bindings: List[BindingDefinition],
     reassigned: List[BindingId],
     -- The value's uses alone, not those of the block it follows.
-    uses: List[NameUse]
+    uses: List[NameUse],
+    has_permission_scope: Bool
 }
 
 
@@ -495,7 +528,8 @@ private record JoinProgress {
     expectation: ValueExpectation,
     reassigned: List[BindingId],
     -- The scrutinee's and the arms' uses so far.
-    uses: List[NameUse]
+    uses: List[NameUse],
+    has_permission_scope: Bool
 }
 
 
@@ -521,6 +555,80 @@ private pure func bare_match(written: ValueExpression) -> Option[ParsedMatch]:
             None
 
 
+private pure func bare_permission(written: ValueExpression) -> Option[ParsedPermissionBlock]:
+    match written.base:
+        PermissionExpression(block):
+            if written.applications.is_empty():
+                Some(block)
+            else:
+                None
+        _:
+            None
+
+
+private pure func permission_scope_info(written: ParsedPermissionBlock) -> PermissionScopeInfo:
+    var set: PermissionSet = EMPTY_PERMISSIONS
+
+    for item in written.permissions:
+        set = set.add_permission(item.permission)
+
+    {
+        kind = written.kind,
+        permissions = written.permissions,
+        permission_set = set,
+        header_span = { written.span | end = written.header_end },
+        span = written.span
+    }
+
+
+private pure func check_permission_owner(
+    written: ParsedPermissionBlock,
+    context: ResolutionContext
+) -> Result[Void, CheckError]:
+    match context.caller.body:
+        InitializerBody(_): Err(statement_error(written.span, PermissionInConstant(written.kind)))
+        _: Ok(void)
+
+
+private pure func resolve_permission_value(
+    written: ParsedPermissionBlock,
+    block: ResolvedStatements,
+    expectation: ValueExpectation,
+    context: ResolutionContext
+) -> Result[ResolvedValue, CheckError]:
+    _: Void ?= match expectation:
+        ConditionValue(_): Err(unsupported_form(written.span, PermissionInExpression))
+        _: written.check_permission_owner(context)
+
+    branch ?= written.body.resolve_block_branch(
+        block.enter_inner_block(),
+        expectation,
+        True,
+        PermissionBlockWithoutValue(written.kind),
+        written.span,
+        context
+    )
+
+    info = written.permission_scope_info()
+
+    Ok({
+        value = {
+            form = PermissionScope({
+                info = info,
+                statements = branch.block.statements,
+                value = branch.value
+            }),
+            value_type = branch.value.value_type,
+            span = written.span
+        },
+        lambdas = branch.block.lambdas,
+        bindings = branch.block.bindings,
+        reassigned = block.reassigned.concat(branch.block.reassigned),
+        uses = branch.block.uses,
+        has_permission_scope = True
+    })
+
+
 -- A block's final value, an initializer or an expression statement, in the
 -- scope after `block`'s statements.
 private pure func resolve_value(
@@ -535,6 +643,11 @@ private pure func resolve_value(
                 branch.resolve_if(block, expectation, context)
             else:
                 Err(unsupported_form(written.base_span, IfValue))
+        PermissionExpression(permission_block):
+            if written.applications.is_empty():
+                permission_block.resolve_permission_value(block, expectation, context)
+            else:
+                Err(unsupported_form(written.base_span, PermissionInExpression))
         _:
             match written.bare_match():
                 Some(matched):
@@ -614,7 +727,8 @@ private pure func resolve_value(
                                 lambdas = value.lambdas,
                                 bindings = block.bindings,
                                 reassigned = block.reassigned,
-                                uses = value.uses
+                                uses = value.uses,
+                                has_permission_scope = False
                             })
                         Err(error):
                             Err(error)
@@ -724,7 +838,8 @@ private pure func resolve_join(
             bindings = block.bindings,
             expectation = arm_expectation,
             reassigned = [],
-            uses = started.uses
+            uses = started.uses,
+            has_permission_scope = False
         },
         context
     )
@@ -754,6 +869,8 @@ private pure func resolve_join(
     else:
         block.carried_bindings(resolved.reassigned)
 
+    has_scope = resolved.has_permission_scope
+
     Ok({
         value = {
             form = Match({
@@ -768,7 +885,8 @@ private pure func resolve_join(
         lambdas = resolved.lambdas,
         bindings = resolved.bindings,
         reassigned = block.reassigned.concat(carried),
-        uses = resolved.uses
+        uses = resolved.uses,
+        has_permission_scope = has_scope
     })
 
 
@@ -807,7 +925,8 @@ private pure func resolve_join_arms(
                                         lambdas = prefix.block.lambdas,
                                         bindings = prefix.block.bindings,
                                         reassigned = prefix.block.reassigned,
-                                        uses = []
+                                        uses = [],
+                                        has_permission_scope = False
                                     })
                                 UntypedValue | ConditionValue(_) | CheckedAgainst(_, _) | VoidTail:
                                     Err(match_error(arm.span, ArmWithoutValue))
@@ -826,6 +945,11 @@ private pure func resolve_join_arms(
                                 context.signatures
                             )
 
+                            has_scope = or(
+                                progress.has_permission_scope,
+                                or(prefix.block.has_permission_scope, value.has_permission_scope)
+                            )
+
                             written.resolve_join_arms(
                                 match_context,
                                 {
@@ -842,7 +966,8 @@ private pure func resolve_join_arms(
                                     reassigned = progress.reassigned.concat(value.reassigned),
                                     uses = progress.uses
                                         .concat(prefix.block.uses)
-                                        .concat(value.uses)
+                                        .concat(value.uses),
+                                    has_permission_scope = has_scope
                                 },
                                 context
                             )
@@ -967,7 +1092,8 @@ private record ResolvedStatements {
     reassigned: List[BindingId],
     -- The uses of this block's statements so far. A nested block starts its
     -- own list, so no two live blocks share one.
-    uses: List[NameUse]
+    uses: List[NameUse],
+    has_permission_scope: Bool
 }
 
 
@@ -1085,19 +1211,56 @@ private pure func resolve_statement(
         ConcurrentBlock(written):
             written.resolve_concurrent_block(block, context)
         ExpressionStatement(expression):
-            match block.resolve_value(expression, StatementValue, context):
-                Ok(resolved):
-                    Ok(
-                        { block |
-                            lambdas = resolved.lambdas,
-                            bindings = resolved.bindings,
-                            statements = block.statements.append(DiscardExpression(resolved.value)),
-                            reassigned = resolved.reassigned,
-                            uses = block.uses.concat(resolved.uses)
-                        }
-                    )
-                Err(error):
-                    Err(error)
+            match expression.bare_permission():
+                Some(permission_block):
+                    permission_block.resolve_permission_statement(block, context)
+                None:
+                    match block.resolve_value(expression, StatementValue, context):
+                        Ok(resolved):
+                            has_scope = or(
+                                block.has_permission_scope,
+                                resolved.has_permission_scope
+                            )
+
+                            Ok(
+                                { block |
+                                    lambdas = resolved.lambdas,
+                                    bindings = resolved.bindings,
+                                    statements = block.statements.append(
+                                        DiscardExpression(resolved.value)
+                                    ),
+                                    reassigned = resolved.reassigned,
+                                    uses = block.uses.concat(resolved.uses),
+                                    has_permission_scope = has_scope
+                                }
+                            )
+                        Err(error):
+                            Err(error)
+
+
+private pure func resolve_permission_statement(
+    written: ParsedPermissionBlock,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    _: Void ?= written.check_permission_owner(context)
+    inner ?= written.body.resolve_statement_block(block.enter_inner_block(), context)
+
+    Ok(
+        { block |
+            lambdas = inner.lambdas,
+            bindings = inner.bindings,
+            statements = block.statements.append(
+                ScopedStatements({
+                    info = written.permission_scope_info(),
+                    statements = inner.statements
+                })
+            ),
+            reassigned = block.reassigned.concat(inner.reassigned),
+            uses = block.uses.concat(inner.uses),
+            has_permission_scope = True
+        }
+    )
 
 
 private pure func resolve_condition(
@@ -1133,10 +1296,24 @@ private record ResolvedIfBranch {
 }
 
 
-private pure func resolve_if_branch(
+private pure func void_block_value(prefix: ResolvedStatements, span: Span) -> ResolvedValue:
+    {
+        value = { form = LiteralVoid, value_type = VoidType, span = span },
+        bindings = prefix.bindings,
+        lambdas = prefix.lambdas,
+        reassigned = prefix.reassigned,
+        uses = [],
+        has_permission_scope = False
+    }
+
+
+private pure func resolve_block_branch(
     written: ParsedBlock,
     block: ResolvedStatements,
     expectation: ValueExpectation,
+    allow_void_tail: Bool,
+    missing_value: ValueError,
+    missing_span: Span,
     context: ResolutionContext
 ) -> Result[ResolvedIfBranch, CheckError]:
     prefix ?= match expectation:
@@ -1145,13 +1322,7 @@ private pure func resolve_if_branch(
 
     resolved: ResolvedValue ?= match expectation:
         StatementValue | StatementArm:
-            Ok({
-                value = { form = LiteralVoid, value_type = VoidType, span = written.span },
-                bindings = prefix.bindings,
-                lambdas = prefix.lambdas,
-                reassigned = prefix.reassigned,
-                uses = []
-            })
+            Ok(prefix.void_block_value(written.span))
         _:
             match written.value:
                 Some(body):
@@ -1159,19 +1330,14 @@ private pure func resolve_if_branch(
                 None:
                     match expectation:
                         AbsentElseBranch(_) | TaskStatementValue:
-                            Ok({
-                                value = {
-                                    form = LiteralVoid,
-                                    value_type = VoidType,
-                                    span = written.span
-                                },
-                                bindings = prefix.bindings,
-                                lambdas = prefix.lambdas,
-                                reassigned = prefix.reassigned,
-                                uses = []
-                            })
+                            Ok(prefix.void_block_value(written.span))
+                        VoidTail:
+                            if allow_void_tail:
+                                Ok(prefix.void_block_value(written.span))
+                            else:
+                                Err(value_error(missing_span, missing_value))
                         _:
-                            Err(value_error(written.span, IfBranchWithoutValue))
+                            Err(value_error(missing_span, missing_value))
 
     normalized = prefix.statements.normalize_statement_debug_log(
         resolved.value,
@@ -1179,16 +1345,35 @@ private pure func resolve_if_branch(
         context.signatures
     )
 
+    has_scope = or(prefix.has_permission_scope, resolved.has_permission_scope)
+
     Ok({
         block = { prefix |
             bindings = resolved.bindings,
             lambdas = resolved.lambdas,
             statements = normalized.statements,
             reassigned = resolved.reassigned,
-            uses = prefix.uses.concat(resolved.uses)
+            uses = prefix.uses.concat(resolved.uses),
+            has_permission_scope = has_scope
         },
         value = normalized.value
     })
+
+
+private pure func resolve_if_branch(
+    written: ParsedBlock,
+    block: ResolvedStatements,
+    expectation: ValueExpectation,
+    context: ResolutionContext
+) -> Result[ResolvedIfBranch, CheckError]:
+    written.resolve_block_branch(
+        block,
+        expectation,
+        False,
+        IfBranchWithoutValue,
+        written.span,
+        context
+    )
 
 
 private pure func resolve_if(
@@ -1205,7 +1390,8 @@ private pure func resolve_if(
         scope = block.scope,
         statements = [],
         reassigned = [],
-        uses = []
+        uses = [],
+        has_permission_scope = False
     }
 
     arm_expectation = match written.else_branch:
@@ -1240,7 +1426,8 @@ private pure func resolve_if(
                                     lambdas = resolved.lambdas,
                                     bindings = resolved.bindings,
                                     reassigned = resolved.reassigned,
-                                    uses = resolved.uses
+                                    uses = resolved.uses,
+                                    has_permission_scope = resolved.has_permission_scope
                                 },
                                 value = resolved.value
                             })
@@ -1307,6 +1494,11 @@ private pure func resolve_if(
         context
     )
 
+    has_scope = or(
+        condition.has_permission_scope,
+        or(selected.block.has_permission_scope, other.block.has_permission_scope)
+    )
+
     Ok({
         value = {
             form = Match({
@@ -1336,7 +1528,8 @@ private pure func resolve_if(
         reassigned = block.reassigned.concat(carried),
         uses = condition.uses
             .concat(selected.block.uses)
-            .concat(other.block.uses)
+            .concat(other.block.uses),
+        has_permission_scope = has_scope
     })
 
 
@@ -1355,12 +1548,18 @@ private pure func resolve_while(
             scope = block.scope,
             statements = [],
             reassigned = [],
-            uses = []
+            uses = [],
+            has_permission_scope = False
         },
         inside
     )
 
     carried = block.carried_bindings(condition.reassigned.concat(body.reassigned))
+
+    has_scope = or(
+        block.has_permission_scope,
+        or(condition.has_permission_scope, body.has_permission_scope)
+    )
 
     Ok(
         { block |
@@ -1378,7 +1577,8 @@ private pure func resolve_while(
             reassigned = block.reassigned.concat(carried),
             uses = block.uses
                 .concat(condition.uses)
-                .concat(body.uses)
+                .concat(body.uses),
+            has_permission_scope = has_scope
         }
     )
 
@@ -1409,23 +1609,37 @@ private pure func resolve_iteration(
             written.resolve_list_iteration(block, context)
 
 
+private pure func reject_permission_expression(
+    written: ValueExpression
+) -> Result[Void, CheckError]:
+    match written.base:
+        PermissionExpression(_): Err(unsupported_form(written.base_span, PermissionInExpression))
+        _: Ok(void)
+
+
 private pure func resolve_range_iteration(
     start: ValueExpression,
     end: ValueExpression,
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedIteration, CheckError]:
+    _: Void ?= start.reject_permission_expression()
+    _: Void ?= end.reject_permission_expression()
+
     first ?= block.resolve_value(
         start,
         CheckedAgainst(IntegerType(Int64Format), ForRangeBound),
         context
     )
 
+    first_scoped = or(block.has_permission_scope, first.has_permission_scope)
+
     previous = { block |
         lambdas = first.lambdas,
         bindings = first.bindings,
         reassigned = first.reassigned,
-        uses = []
+        uses = [],
+        has_permission_scope = first_scoped
     }
 
     last ?= previous.resolve_value(
@@ -1434,13 +1648,16 @@ private pure func resolve_range_iteration(
         context
     )
 
+    last_scoped = or(previous.has_permission_scope, last.has_permission_scope)
+
     Ok({
         iteration = AscendingIntRange(first.value, last.value, context.boolean),
         element = IntegerType(Int64Format),
         block = { previous |
             lambdas = last.lambdas,
             bindings = last.bindings,
-            reassigned = last.reassigned
+            reassigned = last.reassigned,
+            has_permission_scope = last_scoped
         },
         uses = first.uses.concat(last.uses)
     })
@@ -1451,10 +1668,13 @@ private pure func resolve_list_iteration(
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedIteration, CheckError]:
+    _: Void ?= written.reject_permission_expression()
     resolved ?= block.resolve_value(written, UntypedValue, context)
 
     match resolved.value.value_type:
         ListType(element):
+            has_scope = or(block.has_permission_scope, resolved.has_permission_scope)
+
             Ok({
                 iteration = ListIteration(resolved.value, element, context.option),
                 element = element,
@@ -1462,7 +1682,8 @@ private pure func resolve_list_iteration(
                     lambdas = resolved.lambdas,
                     bindings = resolved.bindings,
                     reassigned = resolved.reassigned,
-                    uses = []
+                    uses = [],
+                    has_permission_scope = has_scope
                 },
                 uses = resolved.uses
             })
@@ -1577,14 +1798,14 @@ private pure func bind_tuple_elements(
         None: Ok(resolved)
 
 
-private pure func resolve_tuple_binding(
+private pure func finish_tuple_binding(
     binders: List[ParsedBinder],
-    initializer: ValueExpression,
+    initializer_span: Span,
     span: Span,
+    resolved: ResolvedValue,
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    resolved ?= block.resolve_value(initializer, UntypedValue, context)
     fields ?= binders.tuple_binder_types(resolved.value.value_type, span)
     id = binding_id(resolved.bindings.length())
 
@@ -1593,14 +1814,16 @@ private pure func resolve_tuple_binding(
         mutable = False,
         named = False,
         value_type = resolved.value.value_type,
-        span = initializer.span
+        span = initializer_span
     }
 
     subject: CheckedExpr = {
         form = ReadBinding(id),
         value_type = resolved.value.value_type,
-        span = initializer.span
+        span = initializer_span
     }
+
+    has_scope = or(block.has_permission_scope, resolved.has_permission_scope)
 
     binders.bind_tuple_elements(
         fields,
@@ -1611,10 +1834,22 @@ private pure func resolve_tuple_binding(
             scope = block.scope,
             statements = block.statements.append(InitializeBinding(id, resolved.value)),
             reassigned = resolved.reassigned,
-            uses = block.uses.concat(resolved.uses)
+            uses = block.uses.concat(resolved.uses),
+            has_permission_scope = has_scope
         },
         context
     )
+
+
+private pure func resolve_tuple_binding(
+    binders: List[ParsedBinder],
+    initializer: ValueExpression,
+    span: Span,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    resolved ?= block.resolve_value(initializer, UntypedValue, context)
+    binders.finish_tuple_binding(initializer.span, span, resolved, block, context)
 
 
 -- A destructured name: a new immutable binding initialized with `projection`.
@@ -1708,6 +1943,7 @@ private pure func resolve_for(
 
     body ?= written.body.resolve_statement_block(item.block, { context | in_source_loop = True })
     carried = iterated.block.carried_bindings(body.reassigned)
+    has_scope = or(iterated.block.has_permission_scope, body.has_permission_scope)
 
     Ok(
         { block |
@@ -1725,7 +1961,8 @@ private pure func resolve_for(
             reassigned = iterated.block.reassigned.concat(carried),
             uses = block.uses
                 .concat(iterated.uses)
-                .concat(body.uses)
+                .concat(body.uses),
+            has_permission_scope = has_scope
         }
     )
 
@@ -1821,7 +2058,8 @@ private pure func finished_lambda(
         statements = prefix.statements,
         body = CheckedValueBody(ReturnExpression(value)),
         lambdas = prefix.lambdas,
-        uses = prefix.uses
+        uses = prefix.uses,
+        has_permission_scope = prefix.has_permission_scope
     }
 
     body = if result == VoidType:
@@ -1841,7 +2079,7 @@ private pure func finished_lambda(
         body = body.body
     }
 
-    rows = body.lambdas.set(id.lambda_number(), CheckedLambdaRow(row))
+    rows = body.lambdas.set(id.lambda_number(), CheckedLambdaRow(row, body.has_permission_scope))
     environment ?= capture_operands(id, parent, rows, span)
 
     Ok({
@@ -1880,7 +2118,8 @@ private pure func lambda_start(
         scope = site.scope,
         statements = [],
         reassigned = [],
-        uses = []
+        uses = [],
+        has_permission_scope = False
     }
 
 
@@ -1893,17 +2132,22 @@ private pure func task_statement(
 ) -> Result[ResolvedStatements, CheckError]:
     match task:
         ExpressionStatement(written):
-            start
-                .resolve_value(written, TaskStatementValue, task_context)
-                .map(
-                    pure func(resolved) -> ResolvedStatements: { start |
-                        lambdas = resolved.lambdas,
-                        bindings = resolved.bindings,
-                        statements = [DiscardExpression(resolved.value)],
-                        reassigned = resolved.reassigned,
-                        uses = resolved.uses
-                    }
-                )
+            match start.resolve_value(written, TaskStatementValue, task_context):
+                Err(error):
+                    Err(error)
+                Ok(resolved):
+                    has_scope = or(start.has_permission_scope, resolved.has_permission_scope)
+
+                    Ok(
+                        { start |
+                            lambdas = resolved.lambdas,
+                            bindings = resolved.bindings,
+                            statements = [DiscardExpression(resolved.value)],
+                            reassigned = resolved.reassigned,
+                            uses = resolved.uses,
+                            has_permission_scope = has_scope
+                        }
+                    )
         _:
             task.resolve_statement(start, task_context)
 
@@ -2283,14 +2527,12 @@ private pure func resolve_initializer(
                         Err(error): Err(error)
 
 
-private pure func resolve_assignment(
+private pure func assignment_decision(
     written: ParsedBinding,
     block: ResolvedStatements,
     context: ResolutionContext
-) -> Result[ResolvedStatements, CheckError]:
-    -- An annotation or explicit var declares a binding. Plain assignment keeps
-    -- its existing error priority before checking the RHS.
-    decision: Result[Option[LocalBinding], CheckError] = match written.annotation:
+) -> Result[Option[LocalBinding], CheckError]:
+    match written.annotation:
         Some(_):
             Ok(None)
         None:
@@ -2325,7 +2567,96 @@ private pure func resolve_assignment(
                                     )
                                 )
 
-    reassign ?= decision
+
+private pure func finish_reassignment(
+    written: ParsedBinding,
+    binding: LocalBinding,
+    resolved: ResolvedValue,
+    block: ResolvedStatements
+) -> ResolvedStatements:
+    has_scope = or(block.has_permission_scope, resolved.has_permission_scope)
+
+    { block |
+        lambdas = resolved.lambdas,
+        bindings = resolved.bindings,
+        statements = block.statements.append(
+            ReassignBinding(binding.local_binding_id(), resolved.value)
+        ),
+        reassigned = resolved.reassigned.append(binding.local_binding_id()),
+        uses = block.uses
+            .append(written.name.name_use(BindingReferent(binding.binding_site().binding)))
+            .concat(resolved.uses),
+        has_permission_scope = has_scope
+    }
+
+
+private pure func finish_new_binding(
+    written: ParsedBinding,
+    resolved: ResolvedValue,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    value = resolved.value
+
+    _: Void ?= if written.mutable.and(
+        context.callable_facts.type_contains_impure_callable(value.value_type)
+    ):
+        Err(statement_error(written.name.span, ImpureCallableVar))
+    else:
+        Ok(void)
+
+    definition: BindingDefinition = {
+        origin = BodyLocal,
+        mutable = written.mutable,
+        named = True,
+        value_type = value.value_type,
+        span = written.name.span
+    }
+
+    -- A match's arm captures and locals precede this binding's ordinal.
+    id = binding_id(resolved.bindings.length())
+
+    match block.scope.bind_local(
+        context.namespace,
+        context.module,
+        context.caller.body,
+        written.name,
+        id,
+        definition
+    ):
+        Err(error):
+            Err(error)
+        Ok(binding):
+            noted: ScopedValue = match value.form:
+                LiteralInteger(literal):
+                    if written.annotation.is_none():
+                        binding.with_literal(literal)
+                    else:
+                        binding
+                _:
+                    binding
+
+            has_scope = or(block.has_permission_scope, resolved.has_permission_scope)
+
+            Ok({
+                lambdas = resolved.lambdas,
+                bindings = resolved.bindings.append(definition),
+                scope = [noted].concat(block.scope),
+                statements = block.statements.append(InitializeBinding(id, value)),
+                reassigned = resolved.reassigned,
+                uses = block.uses.concat(resolved.uses),
+                has_permission_scope = has_scope
+            })
+
+
+private pure func resolve_assignment(
+    written: ParsedBinding,
+    block: ResolvedStatements,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    -- An annotation or explicit var declares a binding. Plain assignment keeps
+    -- its existing error priority before checking the RHS.
+    reassign ?= written.assignment_decision(block, context)
 
     match reassign:
         Some(binding):
@@ -2336,72 +2667,12 @@ private pure func resolve_assignment(
                 CheckedAgainst(binding.binding_definition().value_type, site),
                 context
             ):
-                Ok(resolved):
-                    Ok(
-                        { block |
-                            lambdas = resolved.lambdas,
-                            bindings = resolved.bindings,
-                            statements = block.statements.append(
-                                ReassignBinding(binding.local_binding_id(), resolved.value)
-                            ),
-                            reassigned = resolved.reassigned.append(binding.local_binding_id()),
-                            uses = block.uses
-                                .append(
-                                    written.name.name_use(
-                                        BindingReferent(binding.binding_site().binding)
-                                    )
-                                )
-                                .concat(resolved.uses)
-                        }
-                    )
-                Err(error):
-                    Err(error)
+                Ok(resolved): Ok(written.finish_reassignment(binding, resolved, block))
+                Err(error): Err(error)
         None:
             match written.resolve_initializer(block, context):
-                Ok(resolved):
-                    value = resolved.value
-
-                    definition: BindingDefinition = {
-                        origin = BodyLocal,
-                        mutable = written.mutable,
-                        named = True,
-                        value_type = value.value_type,
-                        span = written.name.span
-                    }
-
-                    -- A match's arm captures and locals precede this binding's ordinal.
-                    id = binding_id(resolved.bindings.length())
-
-                    match block.scope.bind_local(
-                        context.namespace,
-                        context.module,
-                        context.caller.body,
-                        written.name,
-                        id,
-                        definition
-                    ):
-                        Err(error):
-                            Err(error)
-                        Ok(binding):
-                            noted: ScopedValue = match value.form:
-                                LiteralInteger(literal):
-                                    if written.annotation.is_none():
-                                        binding.with_literal(literal)
-                                    else:
-                                        binding
-                                _:
-                                    binding
-
-                            Ok({
-                                lambdas = resolved.lambdas,
-                                bindings = resolved.bindings.append(definition),
-                                scope = [noted].concat(block.scope),
-                                statements = block.statements.append(InitializeBinding(id, value)),
-                                reassigned = resolved.reassigned,
-                                uses = block.uses.concat(resolved.uses)
-                            })
-                Err(error):
-                    Err(error)
+                Ok(resolved): written.finish_new_binding(resolved, block, context)
+                Err(error): Err(error)
 
 
 private pure func resolve_body(
@@ -2439,14 +2710,103 @@ private pure func resolve_body(
         scope = bound.scope,
         statements = [],
         reassigned = [],
-        uses = []
+        uses = [],
+        has_permission_scope = False
     }
 
     accepted.resolve_function_prefix(0, block, result, context)
 
 
+private pure func block_has_propagation(block: ParsedBlock) -> Bool:
+    var found: Bool = False
+
+    for statement in block.statements:
+        if statement.statement_has_propagation():
+            found = True
+            break
+
+    if found:
+        True
+    else:
+        match block.value:
+            Some(value): value.value_has_propagation()
+            None: False
+
+
+private pure func value_has_propagation(written: ValueExpression) -> Bool:
+    match written.bare_permission():
+        Some(permission_block): permission_block.body.block_has_propagation()
+        None: False
+
+
+private pure func statement_has_propagation(statement: ParsedStatement) -> Bool:
+    match statement:
+        PropagatingBinding(_): True
+        ExpressionStatement(value): value.value_has_propagation()
+        BindingStatement(binding): binding.initializer.value_has_propagation()
+        TupleBinding(_, initializer, _): initializer.value_has_propagation()
+        _: False
+
+
+private pure func check_propagation_tail_annotation(
+    accepted: AcceptedFunction,
+    propagation_span: Span
+) -> Result[Void, CheckError]:
+    match accepted.declaration.tail_annotation:
+        Some(annotation):
+            if accepted.signature.type_parameters.is_empty():
+                Err(recursion_error(propagation_span, PropagationTailRecursionUnsupported))
+            else:
+                Err(recursion_error(annotation, GenericTailRecursionUnsupported))
+        None:
+            Ok(void)
+
+
+private pure func propagating_permission(written: ValueExpression) -> Option[ParsedPermissionBlock]:
+    match written.bare_permission():
+        Some(permission_block):
+            if permission_block.body.block_has_propagation():
+                Some(permission_block)
+            else:
+                None
+        None:
+            None
+
+
+private pure func finish_propagating_function(
+    accepted: AcceptedFunction,
+    position: Int,
+    block: ResolvedStatements,
+    result: DesignatedResult[VariantId],
+    context: ResolutionContext
+) -> Result[ResolvedBody, CheckError]:
+    stream: ScopedStreamContext = { accepted = accepted, result = result, context = context }
+
+    value ?= stream.resolve_scoped_stream(
+        accepted.declaration.statements,
+        position,
+        None,
+        [],
+        block
+    )
+
+    _: Void ?= match value.propagation_span:
+        Some(span): accepted.check_propagation_tail_annotation(span)
+        None: Ok(void)
+
+    Ok({
+        lambdas = value.lambdas,
+        bindings = value.bindings,
+        statements = value.statements,
+        body = CheckedValueBody(ReturnExpression(value.value)),
+        uses = value.uses,
+        has_permission_scope = value.has_permission_scope
+    })
+
+
 -- Ordinary functions keep their existing tail-body form. Only a propagation
--- statement switches to a Result-valued suffix inside its successful arm.
+-- statement (directly or inside a top-level permission block) switches to a
+-- Result-valued suffix inside its successful arm.
 private pure func resolve_function_prefix(
     accepted: AcceptedFunction,
     position: Int,
@@ -2456,44 +2816,21 @@ private pure func resolve_function_prefix(
 ) -> Result[ResolvedBody, CheckError]:
     match accepted.declaration.statements.get(position):
         None:
-            accepted.finish_body(block, context)
-        Some(statement):
-            match statement:
-                PropagatingBinding(written):
-                    match accepted.resolve_propagation(position, block, written, result, context):
-                        Err(error):
-                            Err(error)
-                        Ok(value):
-                            match accepted.declaration.tail_annotation:
-                                Some(annotation):
-                                    if accepted.signature.type_parameters.is_empty():
-                                        Err(
-                                            recursion_error(
-                                                written.span,
-                                                PropagationTailRecursionUnsupported
-                                            )
-                                        )
-                                    else:
-                                        Err(
-                                            recursion_error(
-                                                annotation,
-                                                GenericTailRecursionUnsupported
-                                            )
-                                        )
-                                None:
-                                    Ok({
-                                        lambdas = value.lambdas,
-                                        bindings = value.bindings,
-                                        statements = value.statements,
-                                        body = CheckedValueBody(ReturnExpression(value.value)),
-                                        uses = value.uses
-                                    })
+            match accepted.body:
+                ValueBody(body):
+                    if body.value_has_propagation():
+                        accepted.finish_propagating_function(position, block, result, context)
+                    else:
+                        accepted.finish_body(block, context)
                 _:
-                    match statement.resolve_statement(block, context):
-                        Ok(next):
-                            accepted.resolve_function_prefix(position + 1, next, result, context)
-                        Err(error):
-                            Err(error)
+                    accepted.finish_body(block, context)
+        Some(statement):
+            if statement.statement_has_propagation():
+                accepted.finish_propagating_function(position, block, result, context)
+            else:
+                match statement.resolve_statement(block, context):
+                    Ok(next): accepted.resolve_function_prefix(position + 1, next, result, context)
+                    Err(error): Err(error)
 
 
 private pure func finish_body(
@@ -2512,17 +2849,21 @@ private pure func finish_body(
                 body = CheckedValueBody(
                     ReturnExpression(signature.builtin_value(prefix.bindings, operation, span))
                 ),
-                uses = prefix.uses
+                uses = prefix.uses,
+                has_permission_scope = prefix.has_permission_scope
             })
         ValueBody(body):
             match prefix.resolve_value(body, signature.return_type.return_expectation(), context):
                 Ok(value):
+                    has_scope = or(prefix.has_permission_scope, value.has_permission_scope)
+
                     Ok({
                         lambdas = value.lambdas,
                         bindings = value.bindings,
                         statements = prefix.statements,
                         body = CheckedValueBody(ReturnExpression(value.value)),
-                        uses = prefix.uses.concat(value.uses)
+                        uses = prefix.uses.concat(value.uses),
+                        has_permission_scope = has_scope
                     })
                 Err(error):
                     Err(error)
@@ -2561,12 +2902,15 @@ private pure func finish_body(
                                 arms = arms
                             })
 
+                    has_scope = or(prefix.has_permission_scope, matched.has_permission_scope)
+
                     Ok({
                         lambdas = matched.lambdas,
                         bindings = matched.bindings,
                         statements = prefix.statements,
                         body = checked_body,
-                        uses = prefix.uses.concat(matched.uses)
+                        uses = prefix.uses.concat(matched.uses),
+                        has_permission_scope = has_scope
                     })
                 Err(error):
                     Err(error)
@@ -2620,101 +2964,159 @@ private record ResolvedFunctionValue {
     statements: List[CheckedStatement],
     value: CheckedExpr,
     -- Every use from the block it continues to the function's end.
+    uses: List[NameUse],
+    has_permission_scope: Bool,
+    propagation_span: Option[Span]
+}
+
+
+-- Continuation stack for `?=` inside top-level `allow`/`disallow` blocks: each
+-- frame saves the outer scope and outer pre-block statements so every in-scope
+-- segment wraps independently and post-block statements stay unwrapped.
+private record ScopedStreamContext {
+    accepted: AcceptedFunction,
+    result: DesignatedResult[VariantId],
+    context: ResolutionContext
+}
+
+
+private record OuterScopeSave {
+    info: PermissionScopeInfo,
+    scope: List[ScopedValue],
+    statements: List[CheckedStatement],
     uses: List[NameUse]
 }
 
 
-private pure func resolve_result_prefix(
-    accepted: AcceptedFunction,
+private record StatementContinuation {
+    statements: List[ParsedStatement],
     position: Int,
-    block: ResolvedStatements,
-    result: DesignatedResult[VariantId],
-    context: ResolutionContext
-) -> Result[ResolvedFunctionValue, CheckError]:
-    match accepted.declaration.statements.get(position):
-        Some(statement):
-            match statement:
-                PropagatingBinding(written):
-                    accepted.resolve_propagation(position, block, written, result, context)
-                _:
-                    match statement.resolve_statement(block, context):
-                        Ok(next):
-                            accepted.resolve_result_prefix(position + 1, next, result, context)
-                        Err(error):
-                            Err(error)
-        None:
-            value: Result[ResolvedValue, CheckError] = match accepted.body:
-                ValueBody(body):
-                    block.resolve_value(
-                        body,
-                        accepted.signature.return_type.return_expectation(),
-                        context
-                    )
-                MatchBody(body):
-                    block.resolve_join(
-                        body,
-                        accepted.signature.return_type.return_expectation(),
-                        context
-                    )
-                BuiltinBody(operation, span):
-                    Ok({
-                        value = accepted.signature.builtin_value(block.bindings, operation, span),
-                        lambdas = block.lambdas,
-                        bindings = block.bindings,
-                        reassigned = block.reassigned,
-                        uses = []
-                    })
-
-            match value:
-                Ok(resolved):
-                    Ok({
-                        bindings = resolved.bindings,
-                        statements = block.statements,
-                        lambdas = resolved.lambdas,
-                        value = resolved.value,
-                        uses = block.uses.concat(resolved.uses)
-                    })
-                Err(error):
-                    Err(error)
-
-
--- Canonical Result's checked parameter order is Value, Error.
-private record ResultPayloads {
-    value: TypeRef,
-    error: TypeRef
+    tail: Option[ValueExpression]
 }
 
 
-private pure func result_payloads(
-    value: TypeRef,
-    result: DesignatedResult[VariantId]
-) -> Option[ResultPayloads]:
-    match value.union_occurrence():
-        Some(occurrence):
-            if occurrence.owner == result.ok.variant_owner():
-                match occurrence.arguments.get(0):
-                    Some(success_type):
-                        match occurrence.arguments.get(1):
-                            Some(error): Some({ value = success_type, error = error })
-                            None: None
-                    None:
-                        None
-            else:
-                None
+private record ScopeContinuation {
+    outer: OuterScopeSave,
+    kind: ScopeFrameKind
+}
+
+
+private union ScopeFrameKind:
+    AfterStatementScope(StatementContinuation)
+    AfterBindingScope(
+        ParsedBinding,
+        Option[LocalBinding],
+        List[NameUse],
+        ValueExpectation,
+        StatementContinuation
+    )
+    AfterTupleScope(List[ParsedBinder], Span, Span, StatementContinuation)
+    AfterPropagationScope(
+        ParsedPropagation,
+        List[NameUse],
+        TypeRef,
+        ValueExpectation,
+        StatementContinuation
+    )
+    AfterTailScope(ValueExpectation)
+    AfterInnerValueScope(ValueExpectation)
+
+
+private pure func clear_frame_outer(frame: ScopeContinuation) -> ScopeContinuation:
+    { frame | outer = { frame.outer | statements = [], uses = [] } }
+
+
+private record WrappedScopePrefix {
+    statements: List[CheckedStatement],
+    uses: List[NameUse]
+}
+
+
+private pure func wrap_scope_prefix(
+    frames: List[ScopeContinuation],
+    statements: List[CheckedStatement],
+    uses: List[NameUse]
+) -> WrappedScopePrefix:
+    var wrapped = statements
+    var total_uses = uses
+    var index = frames.length() - 1
+
+    while index >= 0:
+        match frames.get(index):
+            Some(frame):
+                outer = frame.outer
+
+                wrapped = outer.statements.append(
+                    ScopedStatements({ info = outer.info, statements = wrapped })
+                )
+
+                total_uses = outer.uses.concat(total_uses)
+            None:
+                void
+
+        index = index - 1
+
+    { statements = wrapped, uses = total_uses }
+
+
+private pure func enter_inner_block(block: ResolvedStatements) -> ResolvedStatements:
+    {
+        lambdas = block.lambdas,
+        bindings = block.bindings,
+        scope = block.scope,
+        statements = [],
+        reassigned = [],
+        uses = [],
+        has_permission_scope = True
+    }
+
+
+private record BindingExpectation {
+    expectation: ValueExpectation,
+    uses: List[NameUse]
+}
+
+
+private pure func binding_expectation(
+    written: ParsedBinding,
+    reassign: Option[LocalBinding],
+    context: ResolutionContext
+) -> Result[BindingExpectation, CheckError]:
+    match reassign:
+        Some(binding):
+            site: ExpectedTypeSite = InferredBindingDeclaration(binding.binding_site())
+
+            Ok({
+                expectation = CheckedAgainst(binding.binding_definition().value_type, site),
+                uses = []
+            })
         None:
-            None
+            match written.annotation:
+                None:
+                    Ok({ expectation = UntypedValue, uses = [] })
+                Some(annotation):
+                    match context.resolve_body_type(annotation, []):
+                        Err(error):
+                            Err(error)
+                        Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
+                            Ok({
+                                expectation = CheckedAgainst(
+                                    annotated_type,
+                                    SourceAnnotation(annotation.type_span())
+                                ),
+                                uses = annotation_uses
+                            })
 
 
-private pure func propagation_source(
+private pure func propagation_expectation(
     written: ParsedPropagation,
-    block: ResolvedStatements,
     error_type: TypeRef,
     result: DesignatedResult[VariantId],
     context: ResolutionContext
-) -> Result[ResolvedValue, CheckError]:
+) -> Result[BindingExpectation, CheckError]:
     match written.annotation:
         None:
-            block.resolve_value(written.value, UntypedValue, context)
+            Ok({ expectation = UntypedValue, uses = [] })
         Some(annotation):
             match context.resolve_body_type(annotation, []):
                 Err(error):
@@ -2725,30 +3127,526 @@ private pure func propagation_source(
                         error_type
                     ])
 
-                    match block.resolve_value(
-                        written.value,
-                        CheckedAgainst(expected, SourceAnnotation(annotation.type_span())),
-                        context
-                    ):
-                        Ok(value): Ok({ value | uses = annotation_uses.concat(value.uses) })
-                        Err(error): Err(error)
+                    Ok({
+                        expectation = CheckedAgainst(
+                            expected,
+                            SourceAnnotation(annotation.type_span())
+                        ),
+                        uses = annotation_uses
+                    })
 
 
-private pure func resolve_propagation(
-    accepted: AcceptedFunction,
-    position: Int,
-    block: ResolvedStatements,
-    written: ParsedPropagation,
-    result: DesignatedResult[VariantId],
-    context: ResolutionContext
+private pure func save_outer_scope(
+    permission_block: ParsedPermissionBlock,
+    block: ResolvedStatements
+) -> OuterScopeSave:
+    {
+        info = permission_block.permission_scope_info(),
+        scope = block.scope,
+        statements = block.statements,
+        uses = block.uses
+    }
+
+
+private pure func enter_permission_frame(
+    stream: ScopedStreamContext,
+    permission_block: ParsedPermissionBlock,
+    kind: ScopeFrameKind,
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    returned = accepted.signature.return_type
+    stream.resolve_scoped_stream(
+        permission_block.body.statements,
+        0,
+        permission_block.body.value,
+        frames.append({ outer = permission_block.save_outer_scope(block), kind = kind }),
+        block.enter_inner_block()
+    )
 
-    error_type: TypeRef ?= match returned.value_type.result_payloads(result):
+
+private pure func continue_scoped_stream(
+    stream: ScopedStreamContext,
+    next: StatementContinuation,
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    stream.resolve_scoped_stream(next.statements, next.position, next.tail, frames, block)
+
+
+private pure func resolve_scoped_propagation(
+    stream: ScopedStreamContext,
+    written: ParsedPropagation,
+    statements: List[ParsedStatement],
+    next_position: Int,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    returned = stream.accepted.signature.return_type
+
+    error_type: TypeRef ?= match returned.value_type.result_payloads(stream.result):
         Some(payloads): Ok(payloads.error)
         _: Err(statement_error(written.span, PropagationNeedsResultReturn(returned.value_type)))
 
-    source ?= written.propagation_source(block, error_type, result, context)
+    match written.value.propagating_permission():
+        Some(permission_block):
+            match written.propagation_expectation(error_type, stream.result, stream.context):
+                Err(error):
+                    Err(error)
+                Ok(prepared):
+                    next: StatementContinuation = {
+                        statements = statements,
+                        position = next_position,
+                        tail = tail
+                    }
+
+                    stream.enter_permission_frame(
+                        permission_block,
+                        AfterPropagationScope(
+                            written,
+                            prepared.uses,
+                            error_type,
+                            prepared.expectation,
+                            next
+                        ),
+                        frames,
+                        block
+                    )
+        None:
+            source_result: Result[ResolvedValue, CheckError] = match written.annotation:
+                None:
+                    block.resolve_value(written.value, UntypedValue, stream.context)
+                Some(annotation):
+                    match stream.context.resolve_body_type(annotation, []):
+                        Err(error):
+                            Err(error)
+                        Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
+                            expected: TypeRef = NominalType(
+                                UnionAggregate(stream.result.ok.variant_owner()),
+                                [annotated_type, error_type]
+                            )
+
+                            match block.resolve_value(
+                                written.value,
+                                CheckedAgainst(expected, SourceAnnotation(annotation.type_span())),
+                                stream.context
+                            ):
+                                Err(error):
+                                    Err(error)
+                                Ok(source):
+                                    Ok({ source | uses = annotation_uses.concat(source.uses) })
+
+            match source_result:
+                Err(error):
+                    Err(error)
+                Ok(source):
+                    stream.finish_propagation(
+                        written,
+                        source,
+                        error_type,
+                        block,
+                        frames,
+                        statements,
+                        next_position,
+                        tail
+                    )
+
+
+private pure func enter_scoped_binding(
+    stream: ScopedStreamContext,
+    written: ParsedBinding,
+    permission_block: ParsedPermissionBlock,
+    next: StatementContinuation,
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    reassign ?= written.assignment_decision(block, stream.context)
+    prepared ?= written.binding_expectation(reassign, stream.context)
+
+    stream.enter_permission_frame(
+        permission_block,
+        AfterBindingScope(written, reassign, prepared.uses, prepared.expectation, next),
+        frames,
+        block
+    )
+
+
+private pure func enter_scoped_statement(
+    stream: ScopedStreamContext,
+    statement: ParsedStatement,
+    next: StatementContinuation,
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    match statement:
+        ExpressionStatement(expression):
+            match expression.propagating_permission():
+                Some(permission_block):
+                    stream.enter_permission_frame(
+                        permission_block,
+                        AfterStatementScope(next),
+                        frames,
+                        block
+                    )
+                None:
+                    Err(checker_invariant(expression.span, InvalidInferenceWorklist))
+        BindingStatement(written):
+            match written.initializer.propagating_permission():
+                Some(permission_block):
+                    stream.enter_scoped_binding(written, permission_block, next, frames, block)
+                None:
+                    Err(checker_invariant(written.name.span, InvalidInferenceWorklist))
+        TupleBinding(binders, initializer, span):
+            match initializer.propagating_permission():
+                Some(permission_block):
+                    stream.enter_permission_frame(
+                        permission_block,
+                        AfterTupleScope(binders, initializer.span, span, next),
+                        frames,
+                        block
+                    )
+                None:
+                    Err(checker_invariant(span, InvalidInferenceWorklist))
+        _:
+            Err(checker_invariant(compiler_span(), InvalidInferenceWorklist))
+
+
+private pure func step_ordinary_statement(
+    stream: ScopedStreamContext,
+    statement: ParsedStatement,
+    statements: List[ParsedStatement],
+    next_position: Int,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    resolved ?= statement.resolve_statement(block, stream.context)
+    stream.resolve_scoped_stream(statements, next_position, tail, frames, resolved)
+
+
+private pure func resolve_scoped_stream(
+    stream: ScopedStreamContext,
+    statements: List[ParsedStatement],
+    position: Int,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    match statements.get(position):
+        None:
+            stream.finish_scoped_stream(tail, frames, block)
+        Some(statement):
+            next_position = position + 1
+
+            match statement:
+                PropagatingBinding(written):
+                    stream.resolve_scoped_propagation(
+                        written,
+                        statements,
+                        next_position,
+                        tail,
+                        frames,
+                        block
+                    )
+                _:
+                    if statement.statement_has_propagation():
+                        next: StatementContinuation = {
+                            statements = statements,
+                            position = next_position,
+                            tail = tail
+                        }
+
+                        stream.enter_scoped_statement(statement, next, frames, block)
+                    else:
+                        stream.step_ordinary_statement(
+                            statement,
+                            statements,
+                            next_position,
+                            tail,
+                            frames,
+                            block
+                        )
+
+
+private pure func tail_function_value(
+    block: ResolvedStatements,
+    resolved: ResolvedValue
+) -> ResolvedFunctionValue:
+    has_scope = or(block.has_permission_scope, resolved.has_permission_scope)
+
+    {
+        bindings = resolved.bindings,
+        statements = block.statements,
+        lambdas = resolved.lambdas,
+        value = resolved.value,
+        uses = block.uses.concat(resolved.uses),
+        has_permission_scope = has_scope,
+        propagation_span = None
+    }
+
+
+private pure func finish_outer_tail(
+    stream: ScopedStreamContext,
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    expectation = stream.accepted.signature.return_type.return_expectation()
+
+    match stream.accepted.body:
+        ValueBody(body):
+            match body.propagating_permission():
+                Some(permission_block):
+                    stream.enter_permission_frame(
+                        permission_block,
+                        AfterTailScope(expectation),
+                        [],
+                        block
+                    )
+                None:
+                    match block.resolve_value(body, expectation, stream.context):
+                        Ok(resolved): Ok(block.tail_function_value(resolved))
+                        Err(error): Err(error)
+        MatchBody(body):
+            match block.resolve_join(body, expectation, stream.context):
+                Ok(resolved): Ok(block.tail_function_value(resolved))
+                Err(error): Err(error)
+        BuiltinBody(operation, span):
+            Ok({
+                bindings = block.bindings,
+                statements = block.statements,
+                lambdas = block.lambdas,
+                value = stream.accepted.signature.builtin_value(block.bindings, operation, span),
+                uses = block.uses,
+                has_permission_scope = block.has_permission_scope,
+                propagation_span = None
+            })
+
+
+private pure func frame_value_expectation(kind: ScopeFrameKind) -> ValueExpectation:
+    match kind:
+        AfterBindingScope(_, _, _, expected, _) | AfterPropagationScope(_, _, _, expected, _) | AfterTailScope(expected) | AfterInnerValueScope(expected):
+            expected
+        AfterStatementScope(_) | AfterTupleScope(_, _, _, _):
+            UntypedValue
+
+
+private pure func finish_scoped_stream(
+    stream: ScopedStreamContext,
+    tail: Option[ValueExpression],
+    frames: List[ScopeContinuation],
+    block: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    match frames.last():
+        None:
+            stream.finish_outer_tail(block)
+        Some(frame):
+            remaining = frames.take(frames.length() - 1)
+
+            match frame.kind:
+                AfterStatementScope(next):
+                    match tail:
+                        None:
+                            stream.resume_after_statement_scope(frame.outer, next, remaining, block)
+                        Some(written):
+                            match written.propagating_permission():
+                                Some(inner_permission):
+                                    empty: StatementContinuation = {
+                                        statements = [],
+                                        position = 0,
+                                        tail = None
+                                    }
+
+                                    stream.enter_permission_frame(
+                                        inner_permission,
+                                        AfterStatementScope(empty),
+                                        frames,
+                                        block
+                                    )
+                                None:
+                                    match resolve_statement(
+                                        ExpressionStatement(written),
+                                        block,
+                                        stream.context
+                                    ):
+                                        Ok(after):
+                                            stream.resume_after_statement_scope(
+                                                frame.outer,
+                                                next,
+                                                remaining,
+                                                after
+                                            )
+                                        Err(error):
+                                            Err(error)
+                _:
+                    expectation = frame.kind.frame_value_expectation()
+
+                    match tail:
+                        None:
+                            Err(
+                                value_error(
+                                    frame.outer.info.span,
+                                    PermissionBlockWithoutValue(frame.outer.info.kind)
+                                )
+                            )
+                        Some(written):
+                            match written.propagating_permission():
+                                Some(inner_permission):
+                                    stream.enter_permission_frame(
+                                        inner_permission,
+                                        AfterInnerValueScope(expectation),
+                                        frames,
+                                        block
+                                    )
+                                None:
+                                    match block.resolve_value(written, expectation, stream.context):
+                                        Ok(resolved):
+                                            stream.complete_value_scope(
+                                                frame,
+                                                remaining,
+                                                block,
+                                                resolved
+                                            )
+                                        Err(error):
+                                            Err(error)
+
+
+private pure func resume_after_statement_scope(
+    stream: ScopedStreamContext,
+    outer: OuterScopeSave,
+    next: StatementContinuation,
+    remaining: List[ScopeContinuation],
+    inner: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    statements = if inner.statements.is_empty():
+        outer.statements
+    else:
+        outer.statements.append(
+            ScopedStatements({ info = outer.info, statements = inner.statements })
+        )
+
+    resumed: ResolvedStatements = {
+        lambdas = inner.lambdas,
+        bindings = inner.bindings,
+        scope = outer.scope,
+        statements = statements,
+        reassigned = inner.reassigned,
+        uses = outer.uses.concat(inner.uses),
+        has_permission_scope = True
+    }
+
+    stream.continue_scoped_stream(next, remaining, resumed)
+
+
+private pure func complete_value_scope(
+    stream: ScopedStreamContext,
+    frame: ScopeContinuation,
+    remaining: List[ScopeContinuation],
+    inner: ResolvedStatements,
+    resolved: ResolvedValue
+) -> Result[ResolvedFunctionValue, CheckError]:
+    outer = frame.outer
+
+    scoped_expr: CheckedExpr = {
+        form = PermissionScope({
+            info = outer.info,
+            statements = inner.statements,
+            value = resolved.value
+        }),
+        value_type = resolved.value.value_type,
+        span = outer.info.span
+    }
+
+    scoped_value: ResolvedValue = {
+        lambdas = resolved.lambdas,
+        value = scoped_expr,
+        bindings = resolved.bindings,
+        reassigned = resolved.reassigned,
+        uses = inner.uses.concat(resolved.uses),
+        has_permission_scope = True
+    }
+
+    restored: ResolvedStatements = {
+        lambdas = resolved.lambdas,
+        bindings = resolved.bindings,
+        scope = outer.scope,
+        statements = outer.statements,
+        reassigned = resolved.reassigned,
+        uses = outer.uses,
+        has_permission_scope = True
+    }
+
+    match frame.kind:
+        AfterInnerValueScope(_):
+            match remaining.last():
+                Some(parent):
+                    stream.complete_value_scope(
+                        parent,
+                        remaining.take(remaining.length() - 1),
+                        restored,
+                        scoped_value
+                    )
+                None:
+                    Err(checker_invariant(outer.info.span, InvalidInferenceWorklist))
+        AfterBindingScope(written, reassign, annotation_uses, _, next):
+            with_annotation = { scoped_value | uses = annotation_uses.concat(scoped_value.uses) }
+
+            bound_result: Result[ResolvedStatements, CheckError] = match reassign:
+                Some(binding): Ok(written.finish_reassignment(binding, with_annotation, restored))
+                None: written.finish_new_binding(with_annotation, restored, stream.context)
+
+            match bound_result:
+                Ok(bound): stream.continue_scoped_stream(next, remaining, bound)
+                Err(error): Err(error)
+        AfterTupleScope(binders, init_span, span, next):
+            match binders.finish_tuple_binding(
+                init_span,
+                span,
+                scoped_value,
+                restored,
+                stream.context
+            ):
+                Ok(bound): stream.continue_scoped_stream(next, remaining, bound)
+                Err(error): Err(error)
+        AfterPropagationScope(written, annotation_uses, error_type, _, next):
+            with_annotation = { scoped_value | uses = annotation_uses.concat(scoped_value.uses) }
+
+            stream.finish_propagation(
+                written,
+                with_annotation,
+                error_type,
+                restored,
+                remaining,
+                next.statements,
+                next.position,
+                next.tail
+            )
+        AfterTailScope(_):
+            Ok({
+                lambdas = scoped_value.lambdas,
+                bindings = scoped_value.bindings,
+                statements = outer.statements,
+                value = scoped_expr,
+                uses = outer.uses.concat(scoped_value.uses),
+                has_permission_scope = True,
+                propagation_span = None
+            })
+        AfterStatementScope(_):
+            Err(checker_invariant(outer.info.span, InvalidInferenceWorklist))
+
+
+private pure func finish_propagation(
+    stream: ScopedStreamContext,
+    written: ParsedPropagation,
+    source: ResolvedValue,
+    error_type: TypeRef,
+    block: ResolvedStatements,
+    frames: List[ScopeContinuation],
+    statements: List[ParsedStatement],
+    next_position: Int,
+    tail: Option[ValueExpression]
+) -> Result[ResolvedFunctionValue, CheckError]:
+    returned = stream.accepted.signature.return_type
+    result = stream.result
+    context = stream.context
 
     success_type: TypeRef ?= match source.value.value_type.result_payloads(result):
         Some(payloads):
@@ -2822,19 +3720,34 @@ private pure func resolve_propagation(
                 Ok(binding): Ok([binding].concat(block.scope))
                 Err(error): Err(error)
 
-    continuation ?= accepted.resolve_result_prefix(
-        position + 1,
-        {
-            lambdas = source.lambdas,
-            bindings = bindings.append(definition),
-            scope = scope,
-            statements = [],
-            reassigned = [],
-            uses = []
-        },
-        result,
-        context
-    )
+    has_frames = frames
+        .is_empty()
+        .not()
+
+    prefix_scoped = or(or(block.has_permission_scope, source.has_permission_scope), has_frames)
+    raw_pre_statements = block.statements.append(InitializeBinding(source_id, source.value))
+    raw_pre_uses = block.uses.concat(source.uses)
+
+    (pre_statements, pre_uses) = if frames.is_empty():
+        (raw_pre_statements, raw_pre_uses)
+    else:
+        wrapped = frames.wrap_scope_prefix(raw_pre_statements, raw_pre_uses)
+        (wrapped.statements, wrapped.uses)
+
+    cleared_frames = if frames.is_empty():
+        frames
+    else:
+        frames.map(clear_frame_outer)
+
+    continuation ?= stream.resolve_scoped_stream(statements, next_position, tail, cleared_frames, {
+        lambdas = source.lambdas,
+        bindings = bindings.append(definition),
+        scope = scope,
+        statements = [],
+        reassigned = [],
+        uses = [],
+        has_permission_scope = prefix_scoped
+    })
 
     failure = binding_id(continuation.bindings.length())
 
@@ -2884,15 +3797,17 @@ private pure func resolve_propagation(
         context
     )
 
+    continuation_scoped = or(prefix_scoped, continuation.has_permission_scope)
+
     -- The selected source Err and constructed return Err share a declaration,
     -- but their enclosing Result instantiations can differ after specialization.
     Ok({
         lambdas = continuation.lambdas,
         bindings = continuation.bindings.append(error_definition),
-        statements = block.statements.append(InitializeBinding(source_id, source.value)),
-        uses = block.uses
-            .concat(source.uses)
-            .concat(continuation.uses),
+        statements = pre_statements,
+        uses = pre_uses.concat(continuation.uses),
+        has_permission_scope = continuation_scoped,
+        propagation_span = Some(written.span),
         value = {
             form = Match({
                 scrutinee = {
@@ -2927,6 +3842,33 @@ private pure func resolve_propagation(
     })
 
 
+-- Canonical Result's checked parameter order is Value, Error.
+private record ResultPayloads {
+    value: TypeRef,
+    error: TypeRef
+}
+
+
+private pure func result_payloads(
+    value: TypeRef,
+    result: DesignatedResult[VariantId]
+) -> Option[ResultPayloads]:
+    match value.union_occurrence():
+        Some(occurrence):
+            if occurrence.owner == result.ok.variant_owner():
+                match occurrence.arguments.get(0):
+                    Some(success_type):
+                        match occurrence.arguments.get(1):
+                            Some(error): Some({ value = success_type, error = error })
+                            None: None
+                    None:
+                        None
+            else:
+                None
+        None:
+            None
+
+
 -- Every function, its body elaborated or not, and every checked lambda. It
 -- lives here, not in `model`, which cannot import `name_uses`.
 record CheckedBodies {
@@ -2939,7 +3881,11 @@ record CheckedBodies {
     -- What each function body, then each lambda, then each structural-equality
     -- template, then each initializer calls and creates, walked once for the
     -- reach; the recursion check reads it. Not published.
-    calls: List[BodyCalls]
+    calls: List[BodyCalls],
+    -- Only functions and lambdas holding permission scopes, so check-side
+    -- erasure touches ~2% of bodies and skips the rest.
+    permission_scoped_functions: List[FunctionId],
+    permission_scoped_lambdas: List[LambdaId]
 }
 
 
@@ -3106,6 +4052,7 @@ pure func resolve_functions(
     whole_library: Bool,
     collect_uses: Bool,
     declarations: CheckedDeclarations,
+    callable_facts: NominalCallableFacts,
     inventory: DeclarationInventory,
     namespace: Namespace,
     receivers: List[AdmittedReceiverScope],
@@ -3159,6 +4106,8 @@ pure func resolve_functions(
     no_origin: List[AggregateId] = []
     var lambdas: List[LambdaRow] = []
     var lambda_reach: List[BodyCalls] = []
+    var permission_scoped_functions: List[FunctionId] = []
+    var permission_scoped_lambdas: List[LambdaId] = []
     var uses: List[NameUse] = []
     var initializers: List[CheckedConstant] = []
     var initializer_reach: List[BodyCalls] = []
@@ -3200,6 +4149,7 @@ pure func resolve_functions(
                     signatures = functions,
                     unions = declarations.unions,
                     records = declarations.records,
+                    callable_facts = callable_facts,
                     constants = constants,
                     boolean = boolean,
                     option = option,
@@ -3212,7 +4162,8 @@ pure func resolve_functions(
                     scope = [],
                     statements = [],
                     reassigned = [],
-                    uses = []
+                    uses = [],
+                    has_permission_scope = False
                 }
 
                 annotation = header.annotation
@@ -3252,7 +4203,12 @@ pure func resolve_functions(
 
         for lambda_position in first_lambda..lambdas.length():
             match lambdas.get(lambda_position):
-                Some(CheckedLambdaRow(lambda)):
+                Some(CheckedLambdaRow(lambda, has_scope)):
+                    if has_scope:
+                        permission_scoped_lambdas = permission_scoped_lambdas.append(
+                            lambda_id(lambda_position)
+                        )
+
                     reached = calls_of(lambda.statements, lambda.body, no_origin)
                     lambda_reach = lambda_reach.append(reached)
                     pending = pending.reach_calls(reached, trait_table, members)
@@ -3320,6 +4276,7 @@ pure func resolve_functions(
                             signatures = functions,
                             unions = declarations.unions,
                             records = declarations.records,
+                            callable_facts = callable_facts,
                             constants = constants,
                             boolean = boolean,
                             option = option,
@@ -3380,6 +4337,11 @@ pure func resolve_functions(
 
                                         elaborations = elaborations.set(position, elaboration)
 
+                                        if published.has_permission_scope:
+                                            permission_scoped_functions = permission_scoped_functions.append(
+                                                id
+                                            )
+
                                         reached = calls_of(
                                             published.statements,
                                             published.body,
@@ -3400,7 +4362,12 @@ pure func resolve_functions(
         -- A body's lambdas are its own: what they call is reached through it.
         for lambda_position in first_lambda..lambdas.length():
             match lambdas.get(lambda_position):
-                Some(CheckedLambdaRow(lambda)):
+                Some(CheckedLambdaRow(lambda, has_scope)):
+                    if has_scope:
+                        permission_scoped_lambdas = permission_scoped_lambdas.append(
+                            lambda_id(lambda_position)
+                        )
+
                     reached = calls_of(lambda.statements, lambda.body, no_origin)
                     lambda_reach = lambda_reach.append(reached)
                     pending = pending.reach_calls(reached, trait_table, members)
@@ -3440,7 +4407,9 @@ pure func resolve_functions(
                         calls = function_reach
                             .concat(lambda_reach)
                             .concat(template_reach)
-                            .concat(initializer_reach)
+                            .concat(initializer_reach),
+                        permission_scoped_functions = permission_scoped_functions,
+                        permission_scoped_lambdas = permission_scoped_lambdas
                     })
                 Err(error):
                     Err(error)
@@ -3480,6 +4449,15 @@ private pure func discard_tail_value(
     match value.form:
         LiteralVoid:
             { statements = statements, value = value }
+        PermissionScope(scope):
+            discarded = scope.statements.discard_tail_value(scope.value)
+
+            {
+                statements = statements.append(
+                    ScopedStatements({ info = scope.info, statements = discarded.statements })
+                ),
+                value = { form = LiteralVoid, value_type = VoidType, span = value.span }
+            }
         _:
             {
                 statements = statements.append(DiscardExpression(value.discard_arm_values())),
@@ -3532,7 +4510,7 @@ private pure func seal_lambda_rows(
 
     for row in rows:
         match row:
-            CheckedLambdaRow(value):
+            CheckedLambdaRow(value, _):
                 complete = complete.append(value)
             CollectingLambda(_):
                 missing = True
@@ -3560,7 +4538,8 @@ pure func resolve_lambda_block(
             statements = [],
             reassigned = [],
             lambdas = lambdas,
-            uses = []
+            uses = [],
+            has_permission_scope = False
         },
         context
     )
@@ -3574,16 +4553,320 @@ pure func resolve_lambda_block(
     })
 
     value ?= prefix.resolve_value(written, result.return_expectation(), context)
+    has_scope = or(prefix.has_permission_scope, value.has_permission_scope)
 
     resolved: ResolvedBody = {
         bindings = value.bindings,
         statements = prefix.statements,
         body = CheckedValueBody(ReturnExpression(value.value)),
         lambdas = value.lambdas,
-        uses = prefix.uses.concat(value.uses)
+        uses = prefix.uses.concat(value.uses),
+        has_permission_scope = has_scope
     }
 
     if result.value_type == VoidType:
         Ok(resolved.normalize_void_body())
     else:
         Ok(resolved)
+
+
+private record FlattenedExpr {
+    prefix: List[CheckedStatement],
+    value: CheckedExpr
+}
+
+
+private record ErasedBody {
+    statements: List[CheckedStatement],
+    body: CheckedBody
+}
+
+
+private pure func erase_join_arm(arm: CheckedJoinArm) -> Result[CheckedJoinArm, CheckError]:
+    erased_statements ?= arm.statements.erase_statements()
+    flattened ?= arm.value.flatten_scoped_expr()
+
+    Ok({ arm | statements = erased_statements.concat(flattened.prefix), value = flattened.value })
+
+
+private pure func erase_join(join: CheckedJoin) -> Result[CheckedJoin, CheckError]:
+    scrutinee ?= join.scrutinee.erase_expr()
+    arms ?= join.arms.translated_list(erase_join_arm)
+    Ok({ join | scrutinee = scrutinee, arms = arms })
+
+
+private pure func erase_expr(value: CheckedExpr) -> Result[CheckedExpr, CheckError]:
+    match value.form:
+        Match(join):
+            match join.erase_join():
+                Ok(erased): Ok({ value | form = Match(erased) })
+                Err(error): Err(error)
+        PermissionScope(_):
+            Err(checker_invariant(value.span, UnerasedPermissionScope))
+        _:
+            Ok(value)
+
+
+private pure func flatten_permission_scope(
+    scope: CheckedPermissionScope
+) -> Result[FlattenedExpr, CheckError]:
+    outer_prefix ?= scope.statements.erase_statements()
+    flattened ?= scope.value.flatten_scoped_expr()
+    Ok({ prefix = outer_prefix.concat(flattened.prefix), value = flattened.value })
+
+
+private pure func flatten_scoped_expr(value: CheckedExpr) -> Result[FlattenedExpr, CheckError]:
+    match value.form:
+        PermissionScope(scope):
+            scope.flatten_permission_scope()
+        _:
+            match value.erase_expr():
+                Ok(erased): Ok({ prefix = [], value = erased })
+                Err(error): Err(error)
+
+
+private pure func erase_iteration(
+    iteration: CheckedIteration
+) -> Result[CheckedIteration, CheckError]:
+    match iteration:
+        ListIteration(iterable, element, option):
+            match iterable.erase_expr():
+                Ok(erased): Ok(ListIteration(erased, element, option))
+                Err(error): Err(error)
+        AscendingIntRange(start, end, boolean):
+            match start.erase_expr():
+                Err(error):
+                    Err(error)
+                Ok(erased_start):
+                    match end.erase_expr():
+                        Ok(erased_end): Ok(AscendingIntRange(erased_start, erased_end, boolean))
+                        Err(error): Err(error)
+
+
+private pure func erase_while(loop: CheckedWhile) -> Result[CheckedStatement, CheckError]:
+    condition ?= loop.condition.erase_expr()
+    body ?= loop.body.erase_statements()
+    Ok(RunWhile({ loop | condition = condition, body = body }))
+
+
+private pure func erase_for(loop: CheckedFor) -> Result[CheckedStatement, CheckError]:
+    iteration ?= loop.iteration.erase_iteration()
+    body ?= loop.body.erase_statements()
+    Ok(RunFor({ loop | iteration = iteration, body = body }))
+
+
+private pure func erase_statement(
+    statement: CheckedStatement
+) -> Result[List[CheckedStatement], CheckError]:
+    match statement:
+        ScopedStatements(scope):
+            scope.statements.erase_statements()
+        InitializeBinding(id, value):
+            match value.flatten_scoped_expr():
+                Ok(flattened): Ok(flattened.prefix.append(InitializeBinding(id, flattened.value)))
+                Err(error): Err(error)
+        ReassignBinding(id, value):
+            match value.flatten_scoped_expr():
+                Ok(flattened): Ok(flattened.prefix.append(ReassignBinding(id, flattened.value)))
+                Err(error): Err(error)
+        DiscardExpression(value):
+            match value.form:
+                PermissionScope(_):
+                    match value.flatten_scoped_expr():
+                        Err(error):
+                            Err(error)
+                        Ok(flattened):
+                            match flattened.value.form:
+                                LiteralVoid: Ok(flattened.prefix)
+                                _: Ok(flattened.prefix.append(DiscardExpression(flattened.value)))
+                _:
+                    match value.erase_expr():
+                        Ok(erased_value): Ok([DiscardExpression(erased_value)])
+                        Err(error): Err(error)
+        RunWhile(loop):
+            match loop.erase_while():
+                Ok(erased): Ok([erased])
+                Err(error): Err(error)
+        RunFor(loop):
+            match loop.erase_for():
+                Ok(erased): Ok([erased])
+                Err(error): Err(error)
+        BreakSourceLoop(_) | ContinueSourceLoop(_):
+            Ok([statement])
+
+
+private pure func erase_statements(
+    statements: List[CheckedStatement]
+) -> Result[List[CheckedStatement], CheckError]:
+    var erased: List[CheckedStatement] = []
+    var failure: Option[CheckError] = None
+
+    for statement in statements:
+        match statement.erase_statement():
+            Ok(flattened):
+                erased = erased.concat(flattened)
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(erased)
+
+
+private pure func erase_checked_arm(arm: CheckedArm) -> Result[CheckedArm, CheckError]:
+    arm_statements ?= arm.statements.erase_statements()
+
+    match arm.body:
+        ReturnExpression(value):
+            match value.flatten_scoped_expr():
+                Ok(flattened):
+                    Ok(
+                        { arm |
+                            statements = arm_statements.concat(flattened.prefix),
+                            body = ReturnExpression(flattened.value)
+                        }
+                    )
+                Err(error):
+                    Err(error)
+        RecurWith(arguments, span):
+            match arguments.translated_list(erase_expr):
+                Ok(erased_args):
+                    Ok({ arm | statements = arm_statements, body = RecurWith(erased_args, span) })
+                Err(error):
+                    Err(error)
+
+
+private pure func erase_checked_body(
+    statements: List[CheckedStatement],
+    body: CheckedBody
+) -> Result[ErasedBody, CheckError]:
+    erased_statements ?= statements.erase_statements()
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            match value.flatten_scoped_expr():
+                Ok(flattened):
+                    Ok({
+                        statements = erased_statements.concat(flattened.prefix),
+                        body = CheckedValueBody(ReturnExpression(flattened.value))
+                    })
+                Err(error):
+                    Err(error)
+        CheckedValueBody(RecurWith(arguments, span)):
+            match arguments.translated_list(erase_expr):
+                Ok(erased_args):
+                    Ok({
+                        statements = erased_statements,
+                        body = CheckedValueBody(RecurWith(erased_args, span))
+                    })
+                Err(error):
+                    Err(error)
+        CheckedMatchBody(matched):
+            match matched.scrutinee.erase_expr():
+                Err(error):
+                    Err(error)
+                Ok(scrutinee):
+                    match matched.arms.translated_list(erase_checked_arm):
+                        Err(error):
+                            Err(error)
+                        Ok(arms):
+                            Ok({
+                                statements = erased_statements,
+                                body = CheckedMatchBody(
+                                    { matched | scrutinee = scrutinee, arms = arms }
+                                )
+                            })
+
+
+private pure func erase_elaboration(
+    elaboration: FunctionElaboration
+) -> Result[FunctionElaboration, CheckError]:
+    match elaboration:
+        ElaboratedBody(elaborated):
+            match erase_checked_body(elaborated.statements, elaborated.body):
+                Ok(erased):
+                    Ok(
+                        ElaboratedBody(
+                            { elaborated | statements = erased.statements, body = erased.body }
+                        )
+                    )
+                Err(error):
+                    Err(error)
+        ElaboratedBuiltin(operation, elaborated):
+            match erase_checked_body(elaborated.statements, elaborated.body):
+                Ok(erased):
+                    Ok(
+                        ElaboratedBuiltin(
+                            operation,
+                            { elaborated | statements = erased.statements, body = erased.body }
+                        )
+                    )
+                Err(error):
+                    Err(error)
+        BodyNotReached:
+            Ok(BodyNotReached)
+
+
+-- Flattens `ScopedStatements` and `PermissionScope` in only the bodies that
+-- recorded them, so specialization and later phases never see permission scopes.
+pure func erase_permission_scopes(bodies: CheckedBodies) -> Result[CheckedBodies, CheckError]:
+    if and(
+        bodies.permission_scoped_functions.is_empty(),
+        bodies.permission_scoped_lambdas.is_empty()
+    ):
+        Ok(bodies)
+    else:
+        var functions = bodies.functions
+        var lambdas = bodies.lambdas
+        var failure: Option[CheckError] = None
+
+        for id in bodies.permission_scoped_functions:
+            position = id.function_number()
+
+            match functions.get(position):
+                Some(function):
+                    match function.elaboration.erase_elaboration():
+                        Ok(elaboration):
+                            functions = functions.set(
+                                position,
+                                { function | elaboration = elaboration }
+                            )
+                        Err(error):
+                            failure = Some(error)
+                            break
+                None:
+                    failure = Some(checker_invariant(compiler_span(), InvalidResolvedFunction(id)))
+                    break
+
+        if failure.is_none():
+            for id in bodies.permission_scoped_lambdas:
+                position = id.lambda_number()
+
+                match lambdas.get(position):
+                    Some(lambda):
+                        match erase_checked_body(lambda.statements, lambda.body):
+                            Ok(erased):
+                                lambdas = lambdas.set(
+                                    position,
+                                    { lambda | statements = erased.statements, body = erased.body }
+                                )
+                            Err(error):
+                                failure = Some(error)
+                                break
+                    None:
+                        failure = Some(checker_invariant(compiler_span(), InvalidInferenceWorklist))
+                        break
+
+        match failure:
+            Some(error):
+                Err(error)
+            None:
+                Ok(
+                    { bodies |
+                        functions = functions,
+                        lambdas = lambdas,
+                        permission_scoped_functions = [],
+                        permission_scoped_lambdas = []
+                    }
+                )

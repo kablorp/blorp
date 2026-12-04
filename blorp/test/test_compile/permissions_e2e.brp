@@ -1,0 +1,189 @@
+---
+Native end-to-end compile-and-run test for C1 erased `allow`/`disallow` blocks
+and C4 `?=` inside top-level permission blocks. Writes its source into the test
+work directory so the pinned bootstrap seed never compiles `allow`/`disallow`
+fixtures during fixpoint verification.
+---
+import:
+    test: TestSuite
+    ../driver/file_access: make_directories, write_file
+    ../driver/harness: COMPILATION_TIMEOUT_MS, isolated, reported, run_expecting, strict_leak_check
+    ../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private PERMISSION_PROGRAM: String =
+    |import:
+    |    int: to_string
+    |
+    |
+    |func step_ok(label: String, value: Int) -> Result[String, String]:
+    |    Ok(label + ":" + value.to_string())
+    |
+    |
+    |func step_err(tag: String) -> Result[String, String]:
+    |    Err("failed:" + tag)
+    |
+    |
+    |func flow_ok() -> Result[String, String]:
+    |    outer = "head"
+    |    var total = 0
+    |
+    |    allow Console, FileRead:
+    |        first ?= step_ok(outer, 1)
+    |
+    |        disallow Console:
+    |            second ?= step_ok(first, 2)
+    |            total = total + second.length()
+    |
+    |        total = total + first.length()
+    |
+    |    bound = allow FileRead:
+    |        third ?= step_ok("mid", 3)
+    |        third + "!"
+    |
+    |    (left, right) = allow Console:
+    |        fourth ?= step_ok("pair", 4)
+    |        (fourth, total)
+    |
+    |    propagated: String ?= allow FileRead:
+    |        fifth ?= step_ok(left, right)
+    |        Ok(bound + "|" + fifth)
+    |
+    |    allow FileRead:
+    |        tail ?= step_ok(propagated, 9)
+    |        Ok(tail)
+    |
+    |
+    |func flow_err() -> Result[String, String]:
+    |    owned = "keep-" + "alive"
+    |
+    |    allow FileRead:
+    |        _ ?= step_ok(owned, 1)
+    |        _ ?= step_err(owned)
+    |        print("unreachable")
+    |
+    |    Ok(owned)
+    |
+    |
+    |func loop_and_lambda() -> String:
+    |    var sum = 0
+    |    var i = 0
+    |
+    |    while i < 6:
+    |        i = i + 1
+    |
+    |        allow Console:
+    |            if i == 2:
+    |                continue
+    |            if i == 5:
+    |                break
+    |            sum = sum + i
+    |
+    |    apply = func(n: Int) -> Int:
+    |        allow FileRead:
+    |            n * 2
+    |
+    |    "sum=" + sum.to_string() + " lam=" + apply(sum).to_string()
+    |
+    |
+    |func main() -> Int:
+    |    ok_line = match flow_ok():
+    |        Ok(text): text
+    |        Err(msg): msg
+    |
+    |    err_line = match flow_err():
+    |        Ok(text): text
+    |        Err(msg): msg
+    |
+    |    allow Console:
+    |        print(ok_line)
+    |        print(err_line)
+    |        print(loop_and_lambda())
+    |
+    |    0
+    |
+
+
+private EXPECTED_STDOUT: String = "mid:3!|pair:4:14:9\n" + "failed:keep-alive\n" + "sum=8 lam=16\n"
+
+
+private pure func expect_equal(
+    actual: String,
+    expected: String,
+    label: String
+) -> Result[Void, String]:
+    if actual == expected:
+        Ok(void)
+    else:
+        Err("${label}: expected [${expected}], got [${actual}]")
+
+
+private func verify_permissions_e2e(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    directory = "${work_directory}/permissions_e2e"
+    _ ?= make_directories(directory)
+    source_path = "${directory}/main.brp"
+    c_path = "${directory}/main.c"
+    binary_path = "${directory}/main"
+    _ ?= write_file(source_path, PERMISSION_PROGRAM)
+
+    compile_cmd ?= isolated(
+        compiler,
+        ["compile", source_path, "-o", c_path],
+        COMPILATION_TIMEOUT_MS
+    )
+
+    compiled ?= run_expecting("permissions compile", compile_cmd, 0)
+    _ ?= expect_equal(compiled.stderr, "", "permissions compile stderr")
+
+    link_cmd ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-O0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1",
+            c_path,
+            "-o",
+            binary_path,
+            "-lm",
+            "-lpthread"
+        ],
+        COMPILATION_TIMEOUT_MS
+    )
+
+    linked ?= run_expecting("permissions link", link_cmd, 0)
+    _ ?= expect_equal(linked.stderr, "", "permissions link stderr")
+
+    run_cmd ?= isolated(binary_path, [], RUN_TIMEOUT_MS)
+
+    ran ?= run_expecting("permissions run", { run_cmd | environment = strict_leak_check() }, 0)
+
+    _ ?= expect_equal(ran.stdout, EXPECTED_STDOUT, "permissions stdout")
+
+    verify_accounting(ran.stderr, False).map_err(
+        pure func(message: String) -> String: "permissions: ${message}: ${ran.stderr}"
+    )
+
+
+func suite(compiler: String, c_compiler: String, work_directory: String) -> TestSuite:
+    {
+        description = "Blorp erased permission blocks and C4 propagation e2e",
+        tests = [
+            (
+                "erased allow/disallow, C4 ?=, loops, managed values, and lambdas compile and run cleanly",
+                func(): reported(verify_permissions_e2e(compiler, c_compiler, work_directory))
+            )
+        ]
+    }
