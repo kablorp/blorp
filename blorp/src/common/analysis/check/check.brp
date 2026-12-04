@@ -256,8 +256,8 @@ private record AnalysisContents {
     constants: List[CheckedConstant],
     designated: DesignatedUnions,
     entrypoint: Option[Entrypoint[FunctionId]],
-    -- Every name the program's source uses. `check` drops them: only an
-    -- analysis has them.
+    -- Every name the program's source uses. `check` and `analyze_completion`
+    -- discard `Analysis`, so they skip collecting uses.
     uses: List[NameUse],
     -- The parsed program's own declaration inventory, shared rather than
     -- copied, which joins a referent to its written name.
@@ -277,9 +277,17 @@ union Analysis:
     private Underlying(AnalysisContents)
 
 
+private fixed record AnalysisOptions {
+    whole_library: Bool,
+    collect_uses: Bool
+}
+
+
+-- Setting `collect_uses = False` leaves `Analysis.uses` empty and must only be
+-- used by callers that discard `Analysis` (`check`, `analyze_completion`).
 private pure func analyze_program(
     program: ParsedProgram,
-    whole_library: Bool
+    options: AnalysisOptions
 ) -> Result[Analysis, CheckFailure]:
     parsed = program.parsed_contents()
 
@@ -364,7 +372,7 @@ private pure func analyze_program(
     functions ?= signatures.functions
         .resolve_functions(
             parsed.modules,
-            whole_library,
+            options.whole_library,
             type_declarations,
             parsed.declarations,
             namespace,
@@ -396,6 +404,20 @@ private pure func analyze_program(
         )
         .map_err(pure func(error): failed(program, error, signatures.functions))
 
+    uses: List[NameUse] = if options.collect_uses:
+        functions.uses
+            .concat(
+                namespace
+                    .resolved_names()
+                    .map(resolved_name_use)
+            )
+            .concat(declared_types.uses)
+            .concat(annotations.uses)
+            .concat(trait_contracts.uses)
+            .concat(signatures.uses)
+    else:
+        []
+
     Ok(
         Analysis.Underlying({
             traits = final.final_traits(),
@@ -406,16 +428,7 @@ private pure func analyze_program(
             constants = functions.constants,
             designated = foundation.designated,
             entrypoint = signatures.entrypoint,
-            uses = functions.uses
-                .concat(
-                    namespace
-                        .resolved_names()
-                        .map(resolved_name_use)
-                )
-                .concat(declared_types.uses)
-                .concat(annotations.uses)
-                .concat(trait_contracts.uses)
-                .concat(signatures.uses),
+            uses = uses,
             declarations = parsed.declarations,
             builtin_types = parsed.builtin_types,
             namespace = namespace,
@@ -437,14 +450,14 @@ private pure func failed(
 
 
 pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program(False)
+    program.analyze_program({ whole_library = False, collect_uses = True })
 
 
 -- What checking knew at the completion hole of a probe's root. Every
 -- declaration is checked first, then the body that holds the hole, up to the
 -- hole. It fails as `analyze` does when checking stops before the hole.
 pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, CheckFailure]:
-    match program.analyze_program(False):
+    match program.analyze_program({ whole_library = False, collect_uses = False }):
         Err(failure):
             contents = match failure:
                 CheckFailure.Underlying(contents): contents
@@ -461,7 +474,7 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
 -- library error appears without a program that uses it. `make -C blorp test`
 -- runs it over the whole standard library.
 pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program(True)
+    program.analyze_program({ whole_library = True, collect_uses = True })
 
 
 -- Every name used in the analysed program's source, in no promised order. A
@@ -549,7 +562,7 @@ pure func binding_definition(analysis: Analysis, id: ScopedBindingId) -> Option[
 -- The seven checked facts move into the program, so no two values hold them,
 -- beside the parsed program they were checked from.
 pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
-    analysis ?= program.analyze()
+    analysis ?= program.analyze_program({ whole_library = False, collect_uses = False })
 
     match analysis:
         Analysis.Underlying(contents):

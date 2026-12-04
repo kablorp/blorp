@@ -1,9 +1,8 @@
 # Permissions
 
-Status: revision 4, 2026-12-03, written against origin/main `72e69277c`.
-- **Revision 1–2:** design, 47-module stdlib survey, and Keith's decisions C1–C5.
-- **Revision 3:** parser, soundness, and ergonomics reviews + second-round blocker checks ("Process").
-- **Revision 4:** renamed from Capabilities to Permissions (Keith) for one vocabulary: purity, permissions, and resources.
+Status: revision 5, 2026-12-03, written against origin/main `4a52c15d9`.
+- **Revision 1–4:** design, 47-module survey, C1–C5, parser/soundness/ergonomics reviews, rename to Permissions.
+- **Revision 5:** compiler-probe refinements (`ScopedStatements`, `check`-side erasure, `fixed union` authority/effect, `NominalCallableFacts`, `ParamPermissionFlow`, `render_permissions.brp`, `embed_library.brp` smoke check, `_`-module tests).
 
 ## Problem
 
@@ -82,9 +81,9 @@ Every impure builtin maps to one of three explicit authorities:
 
 ### 2. Forcing mechanisms
 
-1. **Self-consistent `RuntimeEffect` on `RuntimeContract` (`builtins.brp:330`):** keep `StringPrint`/`StringPrintError` as bare-`Void` `RuntimeOperation`s (avoiding `Result` ABI and `BUILTIN_LABEL_HELP` churn in C0), and replace `purity: Purity` with `effect: RuntimeEffect` (`PureEffect` | `ImpureEffect(OperationAuthority)`). `SystemCall(op, _)` uses `ImpureEffect(op.system_authority())` (exhaustive over `SystemOperation`); `StringPrint`/`StringPrintError` use `ImpureEffect(Requires(single_permission(Console)))`. No impure `RuntimeOperation` can exist without an authority.
-2. **Explicit stdlib `builtin(...)` contract:** every impure builtin declares its authority unbracketed (`builtin("fs.read_text", FileRead)`, `builtin("fs.read_chunk", resource)`, `builtin("process.fault", fault)`); pure builtins keep `builtin("int.add")`. `check/signatures.brp` verifies exact equality with `runtime_contract(op).effect`.
-3. **Sealing stdlib internals (LD9 + `_`-module guard):** LD9 rejects `builtin(...)` outside loader-designated library modules, and `load.brp:580-615` rejects `UserModule` imports of `_`-prefixed internal library modules other than `_base` (blocking direct user imports of `_native_errors: fault`).
+1. **Self-consistent `RuntimeEffect` on `RuntimeContract` (`builtins.brp:330`):** keep `StringPrint`/`StringPrintError` bare-`Void` (avoiding `Result` ABI and `BUILTIN_LABEL_HELP` churn in C0), replace `purity` with `effect: RuntimeEffect` (both `OperationAuthority` and `RuntimeEffect` are `fixed union`s), and expose zero-alloc `runtime_effect(op)` so `permissions.brp` never allocates parameter lists. `SystemCall(op, _)` uses `ImpureEffect(op.system_authority())` (exhaustive over `SystemOperation`); `StringPrint`/`StringPrintError` use `ImpureEffect(Requires(single_permission(Console)))`.
+2. **Explicit stdlib `builtin(...)` contract:** every impure builtin declares its authority unbracketed (`builtin("fs.read_text", FileRead)`, `builtin("fs.read_chunk", resource)`, `builtin("process.fault", fault)`); pure builtins keep `builtin("int.add")`. `signatures.brp` verifies exact equality with `runtime_effect(op)` (using `parsed_runtime_operation_label` in `syntax.brp` for diagnostics).
+3. **Sealing stdlib internals (LD9 + `_`-module guard):** `builtin(...)` is legal only in the standard library (and future core Blorp libraries), and `load.brp:580-640` sets `is_internal_library` on `_`-prefixed `LibraryModule` paths (other than `_base`), blocking `UserModule` imports of `_native_errors`, `_launch`, and `_sha_blocks`.
 4. **Whole-library permission audit test:** beside `test_whole_library.brp`, reads `Analysis`'s read-only permission accessor to assert exact computed permission sets for all 47 stdlib modules.
 5. **Defense-in-depth in `verify` (when manifest `restrict-to` lands):** independently asserts reached `SystemOperation`/`ForeignCall` ops lie within the manifest ceiling.
 
@@ -107,14 +106,14 @@ builtin_body         = "builtin" spaces "(" spaces builtin_label
 
 **Parsing & layout rules:**
 - **Whole-value expression:** `ExpressionBase.PermissionExpression(ParsedPermissionBlock)` is valid as a statement, binding/`tuple_binding`/`?=` RHS, function tail (`ParsedValueBody`), or `if`/`match` arm; rejected inside larger inline expressions and after postfix applications. Bindings inside the block stay block-local (unlike `concurrent:`).
-- **Closed permission namespace:** permission names resolve only in `allow`/`disallow` headers and `builtin(...)`, never colliding with types (`terminal.Terminal`). `consume_permission_list` handles `LeftBracket` (unbracketed hint), `KeywordToken(ForeignKeyword)` (suggest `Foreign`), `Plus` (suggest `,`), wrong case (suggest `CapitalizedCamelCase`), trailing comma (rejected in both `allow` and `builtin`), mixing `resource`/`fault` with permissions, empty list, and duplicates.
-- **C4 (`?=` context) without ICEs (`parse.brp:243-249`):** add `NestedValue` to `StatementContext`. `consume_constant` enters `NestedValue` (not `FunctionBody`). Line-leading `allow`/`disallow` (`consume_loop_control_or_value_line`) and whole `binding`/`tuple_binding`/`?=` RHS (`consume_inline_initializer`/`consume_indented_initializer`) preserve `FunctionBody` (allowing `?=` inside top-level `allow`/`disallow`) while mapping `LoopBody -> ValueInLoop` for value positions. `consume_operand` (sub-expressions, `(allow ...)`, `if`/`while`/`for`/`match` headers) maps `FunctionBody -> NestedValue` and `LoopBody -> ValueInLoop`. Generalize `ValueInLoop`'s message (`parse.brp:4828-4829`) to mention `allow` and `disallow`.
-- **Syntactic vs semantic split (Rule 8):** parser accepts nested `allow`/`disallow` uniformly; `check` enforces scope nesting, `pure` restrictions, and library/dependency bans.
-- **Formatter (`src/format/`):** unbracketed headers cannot break across lines in Blorp's lexer (`lex.brp:1810-1814, 2137-2158`). Format `allow ...:` / `disallow ...:` as single-line unbreakable `HeaderConstruct` (`refusing_comments(HeaderConstruct, span.start, header_end)` with `header_end` before `:`, preserving trailing comments after `:` and written permission order). Update `flat.brp` (`holds_block` → `True`, `base_text` → `Err(HoldsBlock)`), `layout.brp` (`ends_line` → `Some(True)`, `emit_base`), `format.brp` (print `ParsedBuiltin.authority` and use full `ParsedBuiltin.span.end` in `body_end`), and `test/test_format/syntax_nodes.brp`.
+- **Closed permission namespace:** permission names resolve only in `allow`/`disallow` headers and `builtin(...)`, never colliding with types (`terminal.Terminal`). `consume_permission_list` matches seeded `NameId`s or slices `source_text` (never calling copying `names.brp:name_spelling` on the happy path) and teaches on `[...]` brackets, `ForeignKeyword` (`Foreign`), `+` (`,`), wrong case, trailing comma, mixing `resource`/`fault`, empty lists, and duplicates.
+- **C4 (`?=` context) without ICEs (`parse.brp:243-249`):** add `NestedValue` to `StatementContext`; `consume_constant` enters `NestedValue`. Line-leading `allow`/`disallow` and whole `binding`/`tuple_binding`/`?=` RHS preserve `FunctionBody` (allowing `?=` inside top-level `allow`/`disallow`) while mapping `LoopBody -> ValueInLoop`; `consume_operand` maps `FunctionBody -> NestedValue` and `LoopBody -> ValueInLoop`. Generalize `ValueInLoop`'s message (`parse.brp:4828`) to mention `allow`/`disallow`.
+- **Syntactic vs semantic split (Rule 8):** parser accepts nested `allow`/`disallow`; `check` enforces nesting, `pure`, and library bans.
+- **Formatter (`src/format/`):** unbracketed headers cannot break across lines (`lex.brp:1810, 2137`). Format `allow`/`disallow` as single-line unbreakable `HeaderConstruct` (`refusing_comments(HeaderConstruct, span.start, header_end)` with `header_end = colon.span.start`, keeping trailing comments and written order). Update `flat.brp` (`holds_block` → `True`, `base_text` → `Err(HoldsBlock)`), `layout.brp` (`ends_line` reusing `holds_block`, `emit_base`), `format.brp` (print `authority`, use full `ParsedBuiltin.span` with `refusing_comments`), and `test/test_format/syntax_nodes.brp`.
 
 ### 4. Static checking (Model A) and `--test-suite`
 
-Checking runs in `check/permissions.brp` right after `validate_supertrait_implementations` (`check.brp:394`), in **two explicit passes**: Pass 1 iterates function, lambda, and constant summaries to a fixed point; Pass 2 validates all scopes and the entrypoint against converged summaries. `PermissionScope` is erased at the end of `check` (or flattened in `specialize.brp`), so `own`, `verify`, `evaluate`, and `emit` see no scope nodes and emit zero runtime overhead.
+Checking runs in `check/permissions.brp` right after `validate_supertrait_implementations` (`check.brp:394`), in **two passes**: Pass 1 iterates function, lambda, and constant summaries to a fixed point (skipping ~70–80% pure non-callable functions via shared `EMPTY_FUNCTION_PERMISSIONS`, walking AST nodes directly—never `model.child_expressions`); Pass 2 validates scopes and the entrypoint. Right after `permissions.brp`, `check` erases `ScopedStatements`/`PermissionScope` **only** in bodies listed in `CheckedBodies.permission_scoped_*` (~2% of bodies; zero work on ~98%), leaving `specialize` (4 unreachable arms: 2 empty in type-collection, 2 invariant errors in translation), `lower`, `own`, `verify`, `evaluate`, and `emit` untouched with zero runtime overhead. Reject `PermissionExpression` in `resolve_condition`, `resolve_iteration`, and `CheckedConstant` so every legal `PermissionScope` sits beside an enclosing `List[CheckedStatement]`. Put C3's permission error formatting in sibling `check/render_permissions.brp`.
 
 **Data model:**
 
@@ -135,13 +134,18 @@ fixed union ScopeBound:
     ScopedTo(PermissionSet)
 
 fixed record ValuePermissions {
-    -- Executed when this callable value is invoked (EMPTY for pure callables).
-    invoked: PermissionPair,
-    -- Transitively closed permissions of callables returned/nested by calling this value.
-    nested: PermissionPair,
-    -- Intersection of active scopes under which this callable (or a returned callable) invokes args.
-    arg_scope: ScopeBound,
+    invoked: PermissionPair,          -- when invoked (EMPTY for pure callables)
+    nested: PermissionPair,           -- transitively returned/nested callables
+    arg_scope: ScopeBound,            -- scope intersection when invoking args
     nested_arg_scope: ScopeBound
+}
+
+fixed record ParamPermissionFlow {
+    invoked_ambient: Bool,
+    invoked_in_scope: ScopeBound,
+    returned: Bool,
+    result_returned: Bool,
+    disallowed_note: PermissionSet
 }
 
 record GenericTraitCall {
@@ -155,35 +159,29 @@ record FunctionPermissions {
     direct: PermissionSet,
     internal_allows: PermissionSet,
     returned: ValuePermissions,
-    -- Per-parameter and per-capture (for lambdas) flow, for every param/capture
-    -- whose type can carry a callable (including pure callables and generic T):
-    param_invoked_ambient: List[Bool],
-    param_invoked_in_scope: List[ScopeBound],
-    param_returned: List[Bool],
-    param_result_returned: List[Bool],
-    param_disallowed_note: List[PermissionSet],
+    param_flows: List[ParamPermissionFlow],   -- empty [] when no callable-carrying params/captures
     direct_trait_calls: List[GenericTraitCall],
     returned_trait_calls: List[GenericTraitCall]
 }
 ```
 
 **Soundness rules:**
-1. **Concrete impure `var` ban (`bodies.brp`):** reject `var` whose resolved type contains `CallableType(Impure, _, _)` (walking nominal `CheckedRecord.fields` / `CheckedUnion.variants` with a visited `AggregateId` set). Keep `pure` callables and generic `ParameterType` valid in `var`, and track `ReassignBinding` in `permissions.brp` by unioning `value_permissions(rhs)` into `binding_permissions[id]` to a local fixed point (supporting `list.brp`/`dict.brp` generic `var`s soundly).
-2. **Scope tracking (`ScopeBound`):** `Unscoped` = outside `allow`; `ScopedTo(E)` = inside active `allow A` minus `disallow D` (distinguishing `Unscoped` from `ScopedTo(EMPTY)` for `allow X: disallow X:`).
-   - **Non-entrypoint function/lambda at `Unscoped`:** accumulate `effective_direct` into `f.direct` and `effective_internal_allows` into `f.internal_allows`.
-   - **Entrypoint (`main`, `--test-suite` callbacks) at `Unscoped`:** enforce `effective_direct == EMPTY`; `effective_internal_allows` is permitted.
-   - **Inside `ScopedTo(E)` in any body:** enforce `(effective_direct ∪ effective_internal_allows) ⊆ E`, and propagate `A` into the enclosing body's `internal_allows`.
-   - **Body-local nesting:** reject `allow` anywhere inside active `allow` in the same body (even inside `if`/`match`/loops); reject `disallow` outside `allow` or on an inactive permission; reject `allow`/`disallow` when `context.caller.purity == Pure` (immediate body—so `TESTS` constant lambdas in `UserModule`s may use `allow`, while `pure func`, pure lambdas, constant initializers, and pure `concurrent:` tasks cannot) or in any library/dependency module. Lambdas always start at `Unscoped`.
-3. **Complete value dataflow:** track `ValuePermissions` through **all** callables (pure and impure), `ReadCapture` (per-capture flow bound at `LambdaCallable`), `ReadConstant` (constants in the same fixed point), `RunFor(ListIteration)`, `Match`/`CheckedMatchBody` `arm.inputs`, `ReadRecordField`, `ReadTupleElement`, `UpdateRecord`, `RunTask`/`JoinTasks` (`concurrent:`), and container `RuntimeFunction` builtins (`ListRepeat`, `ListGet`, `ListAppend`, `ListSet`, `ListConcat`, `ConcurrencyParallelMap`, `ConcurrencyParallelFilter`).
-   - At direct calls: `param_returned[i]` unions `arg` into `result` preserving `invoked`/`nested`; `param_result_returned[i]` (when the result of calling param `i` flows to the return value, as in `list.map`/`option.map`/`apply`) shifts `arg.nested` into both `result.invoked` and `result.nested` (and `arg.nested_arg_scope` into `result.arg_scope` / `result.nested_arg_scope`).
-   - At indirect `ValueCall(callee)(args...)`: check `callee.invoked`, conservatively check `arg.invoked` (when `callee` is impure) and `callee.arg_scope` against each `arg`, and flatten `callee.nested` plus each `arg`'s `invoked ∪ nested` into both `result.invoked` and `result.nested` (propagating `callee.nested_arg_scope` and `arg.arg_scope ∩ arg.nested_arg_scope`).
-4. **Parameter calls inside `allow`/`disallow`:** invoking parameter `i` at `Unscoped` sets `param_invoked_ambient[i] = True`; invoking it inside `ScopedTo(S)` intersects `S` into `param_invoked_in_scope[i]` (height-11 finite lattice). At call sites, `param_invoked_ambient[i]` checks `arg.invoked` against caller's scope; `ScopedTo(S)` enforces `(arg.invoked.direct ∪ arg.invoked.internal_allows) ⊆ S`.
-5. **Traits & generics:** record both `direct_trait_calls` and `returned_trait_calls` (covering `MethodCallable` values, returned lambdas, compound receivers like `List[T]`, scoped calls `allow Console: s.send("hi")`, and `TraitDefault`). At instantiation, substitute type arguments and resolve via `FinalTraits.method_body` with a `(FunctionId, List[TypeRef])` visited set (finite by `recursion.brp`).
-6. **C4 `?=` desugaring & existing passes (`bodies.brp`, `resource_scopes.brp`, `recursion.brp`):**
-   - When desugaring `?=` inside top-level `allow`/`disallow`, wrap each **in-scope segment** independently (the `?=` RHS expression, the remaining statements/value of the `allow`/`disallow` block inside `Ok`, and any outer `allow` statements after an inner `disallow`), leaving statements after the block **unwrapped** inside `Ok`.
-   - Propagate `reassigned` bindings outward from `resolve_permission_block` for `carried` lists; walk `PermissionScope` in `resource_scopes.brp` (preserving `scoped` on inner value) and `normalize_void_body` (`discard_arm_values`); treat `CheckedExit.RecurWith` (`@tail_recursive`) as a self-call in `permissions.brp`.
-   - Skip `BodyNotReached` when `whole_library = False`; emit `checker_invariant` if an elaborated body queries a `BodyNotReached` callee.
-7. **`--test-suite` (`standard_library/test.brp`, `assemble.brp:400-445`):** add `func run_suite_with(suite: TestSuite, write_line: (String) -> Void) -> TestCounts` (`direct = EMPTY`) to `test.brp`. `assemble.brp`'s synthesized entry calls `run_suite_with(TESTS, func(line: String) -> Void: allow Console: print(line))` **outside** any `allow`. Every test callback therefore runs with zero ambient permissions (default-deny even for `Console`) and freely writes its own `allow ...:` blocks without Option 2 conflict; a missing `allow` reports at the offending test callback.
+1. **Concrete impure `var` ban (`bodies.brp` + `check/callable_types.brp`):** precompute dense `NominalCallableFacts { has_impure_callable, has_any_callable }` once over `CheckedDeclarations` (reused in C3). Reject `var` containing `CallableType(Impure, _, _)`. Keep `pure` and generic `ParameterType` `var`s valid, tracking `ReassignBinding` by unioning `value_permissions(rhs)` into `binding_permissions[id]` to a local fixed point.
+2. **Scope tracking (`ScopeBound`):** `Unscoped` = outside `allow`; `ScopedTo(E)` = `allow A` minus `disallow D` (distinguishing `Unscoped` from `ScopedTo(EMPTY)`).
+   - **Non-entrypoint at `Unscoped`:** accumulate `effective_direct` into `f.direct` and `effective_internal_allows` into `f.internal_allows`.
+   - **Entrypoint (`main`, `--test-suite` callbacks) at `Unscoped`:** enforce `effective_direct == EMPTY`; `effective_internal_allows` allowed.
+   - **Inside `ScopedTo(E)`:** enforce `(effective_direct ∪ effective_internal_allows) ⊆ E`, propagating `A` into enclosing `internal_allows`.
+   - **Body-local nesting:** reject nested `allow` in the same body (even inside `if`/`match`/loops); reject `disallow` outside `allow` or on inactive permissions; reject `allow`/`disallow` when immediate `context.caller.purity == Pure` (allowing `TESTS` constant lambdas in `UserModule`s while forbidding `pure func`, pure lambdas, constant initializers, and pure `concurrent:` tasks) or in libraries/dependencies. Lambdas start `Unscoped`.
+3. **Value dataflow:** track `ValuePermissions` through all callables (pure and impure), `ReadCapture`, `ReadConstant` (in the same fixed point), `RunFor(ListIteration)`, `Match`/`CheckedMatchBody` `arm.inputs`, `ReadRecordField`, `ReadTupleElement`, `UpdateRecord`, `RunTask`/`JoinTasks`, and container `RuntimeFunction`s (`ListRepeat`, `ListGet`, `ListAppend`, `ListSet`, `ListConcat`, `ConcurrencyParallelMap`, `ConcurrencyParallelFilter`).
+   - Direct calls: `param_flows[i].returned` unions `arg` preserving `invoked`/`nested`; `param_flows[i].result_returned` (as in `list.map`/`option.map`/`apply`) shifts `arg.nested` into both `result.invoked` and `result.nested` (and `arg.nested_arg_scope` into `result.arg_scope` / `result.nested_arg_scope`).
+   - Indirect `ValueCall(callee)(args...)`: check `callee.invoked`, conservatively check `arg.invoked` (for impure `callee`) and `callee.arg_scope` against each `arg`, and flatten `callee.nested` plus each `arg`'s `invoked ∪ nested` into both `result.invoked` and `result.nested` (propagating `callee.nested_arg_scope` and `arg.arg_scope ∩ arg.nested_arg_scope`).
+4. **Scoped parameter calls:** invoking param `i` at `Unscoped` sets `param_flows[i].invoked_ambient = True`; inside `ScopedTo(S)` intersects `S` into `param_flows[i].invoked_in_scope` (height-11 lattice). Call sites check `invoked_ambient` against caller scope and `ScopedTo(S)` against `(arg.invoked.direct ∪ arg.invoked.internal_allows) ⊆ S`.
+5. **Traits & generics:** record `direct_trait_calls` and `returned_trait_calls` (`MethodCallable`, returned lambdas, compound receivers like `List[T]`, scoped calls, `TraitDefault`). At instantiation, substitute type args and resolve via `FinalTraits.method_body` with a `(FunctionId, List[TypeRef])` visited set (finite by `recursion.brp`).
+6. **C4 `?=` & checked IR (`bodies.brp`, `resource_scopes.brp`, `recursion.brp`):**
+   - Represent statement-position scopes as `CheckedStatement.ScopedStatements(PermissionScopeInfo, List[CheckedStatement])` beside `CheckedForm.PermissionScope`. This prevents `resource_scopes.brp:295-298` (`DiscardExpression` drops `Facts`) from losing `scoped` facts between Segment 1 and `?=`, keeps `reassigned` and loop `break`/`continue` (`lower.brp:1555`) intact, and avoids dummy `LiteralVoid` wrappers.
+   - Use a continuation stack in `bodies.brp` for `?=` inside top-level `allow`/`disallow` so each in-scope segment (`?=` RHS, remaining block in `Ok`, outer `allow` after inner `disallow`) wraps independently while statements after the block stay unwrapped. Walk both forms in `resource_scopes.brp` and `normalize_void_body`; treat `RecurWith` as a self-call.
+   - Skip `BodyNotReached` when `whole_library = False`; `checker_invariant` if queried from an elaborated body.
+7. **`--test-suite` (`test.brp`, `assemble.brp:268-445`):** add `func run_suite_with(suite: TestSuite, write_line: (String) -> Void) -> TestCounts` (`direct = EMPTY`) and `func write_test_line(line: String) -> Void: print(line)` to `test.brp`. `assemble.brp` calls `run_suite_with` outside `allow` with an **inline** lambda calling `<test library>.write_test_line(line)` inside `allow Console:` (never a local binding, which allocates per call per `NEXT.md:518` and trips `control.brp:1818-1933`, and never a second top-level helper, since `synthesized_entry` suppresses `NameUse`s only for the single entry function). Test callbacks start default-deny and freely write `allow ...:`. Update `test_name_uses.brp:348` and `test_parse/test_grouped_suites.brp:138`.
 
 ### 5. Future manifest integration and `foreign func`
 
@@ -234,12 +232,12 @@ record ParsedBuiltin {
 **Forcing mechanism (`builtins.brp:330` and `syntax.brp:569`):**
 
 ```blorp
-union OperationAuthority:
+fixed union OperationAuthority:
     Requires(PermissionSet)
     LentResource
     RuntimeFault
 
-union RuntimeEffect:
+fixed union RuntimeEffect:
     PureEffect
     ImpureEffect(OperationAuthority)
 
@@ -355,13 +353,14 @@ help: write `FileRead`
 ## Risks and unknowns
 
 - **Seed rotation:** C1 must include C4 before C2 rotates the seed so C3 `blorp/src/` can use `?=` inside `allow`.
-- **Migrations:** C1 updates 4 impure-`var` tests (`string_suite.brp:217`, `test_resource_scopes.brp:406, 1296, 1321`); C3 updates ~700 e2e fixtures and component suites without weakening assertions or ceilings.
+- **Migrations & `_`-module tests:** C1 updates 4 impure-`var` tests (`string_suite.brp:217`, `test_resource_scopes.brp:406, 1296, 1321`). C3 updates 394/830 e2e fixtures, 72/277 component suites (0/37 e2e suites—covered by `driver.brp:main`), and 4 existing tests importing `_`-prefixed stdlib modules (`test_whole_library.brp:29-41`, `test_native_errors.brp:2`, `test_main/cli.brp:113`, `fixtures/constant/decoder.brp:5`) without weakening assertions or ceilings.
+- **Seed-built script blind spot:** `Makefile:62-67` compiles `scripts/embed_library.brp` only with the old pinned seed, and `test_embed_library.brp` never compiles `main`. C3 must add a smoke test compiling `scripts/embed_library.brp` as root with `BLORP_TEST_COMPILER` so missing `allow`s fail before seed rotation.
 - **Mixed-callback records:** one record mixing differently-privileged impure callbacks gets their union—sound, rare, and explained by a note.
-- **Self-compile cost:** `PermissionSet` is a `fixed record` (zero heap allocations); measure each landing with `blorp/scripts/self-compile-cost`.
+- **Self-compile cost:** `PermissionSet`, `OperationAuthority`, `RuntimeEffect`, `ScopeBound`, `ValuePermissions`, and `ParamPermissionFlow` are `fixed` (zero heap allocations); measure each landing with `blorp/scripts/self-compile-cost`.
 
 ## Dependencies
 
-- **LD9 (`LIBRARY_DOMAINS_PLAN.md:314-328`):** migrating the 9 compiler `builtin(...)` bodies (`evaluate.brp:578-606`, `emit.brp:439`) and banning user `builtin(...)` must land before or with C3.
+- **LD9 (`LIBRARY_DOMAINS_PLAN.md:314-328`):** `builtin(...)` is restricted to the standard library (and future core Blorp libraries). Nine pure compiler `builtin(...)` bodies remain (`evaluate.brp:578-606`, `emit.brp:439`: 2 ready in `bytes.brp`, 1 waiting on W5 L3's `uint8.wrapped_to_uint8`, 6 waiting on `STRING_PLAN.md` L3 across 5 `string.*` ops) alongside ~120 test files. For minimal ceremony (Keith, 2026-12-03), C3 bans all **impure** user `builtin(...)` immediately (closing the permission hole without blocking on `STRING_PLAN.md` L3), and LD9 bans the remaining pure user `builtin(...)` bodies once `STRING_PLAN.md` L3 and W5 L3 land.
 - **Seed rotation (C2):** between C1 and C3.
 
 ## Testing
@@ -384,36 +383,31 @@ help: write `FileRead`
 
 | Landing | Work | Est. prod lines | Fixed-input ceiling |
 |---|---|---|---|
-| **C0** | `Permission`, `PermissionSet`, `OperationAuthority`, `RuntimeEffect` on `RuntimeContract`, exhaustive `system_authority` (`StringPrint`/`StringPrintError` stay bare `Void`) | +240 | alloc +0%; instr +0.05% |
-| **C1** | Reserve `allow`/`disallow`, contextual `fault`; parse `permission_block` (`NestedValue` + C4 `?=`) and optional `builtin` authority (verified when written); AST, formatter, `grammar.ebnf`; ban concrete impure `var` (4 test updates); erase `PermissionScope` in `check`/`specialize`; `test.brp:run_suite_with`; LSP `NoCompletion` after `allow`/`disallow` | +850 | alloc +0.05%; instr +0.15% |
+| **C0** | `Permission`, `PermissionSet`, `fixed union OperationAuthority`/`RuntimeEffect`, zero-alloc `runtime_effect` + exhaustive `system_authority`, `parsed_runtime_operation_label` | +240 | alloc +0%; instr +0.05% |
+| **C1** | Reserve `allow`/`disallow`, contextual `fault`; parse `permission_block` (`NestedValue` + C4 `?=`) and optional `builtin` authority; AST, formatter (`HeaderConstruct`), `grammar.ebnf`; `NominalCallableFacts` + concrete impure `var` ban (4 tests); `ScopedStatements`/`PermissionScope` erased in `check`; `test.brp:run_suite_with`; LSP `NoCompletion` | +850 | alloc +0.05%; instr +0.15% |
 | **C2** | Seed rotation pinning C1 (`bootstrap.env`) | — | per rotation gates |
-| **C3** | Require authority on all impure stdlib `builtin(...)`; annotate `standard_library/`; block `_`-prefixed internal stdlib imports in `load.brp`; enable `check/permissions.brp` + `Analysis` accessor; switch `assemble.brp` to `run_suite_with`; migrate `blorp/src/`, `scripts/`, tests; whole-library audit test; update `README.md` and `standard_library/README.md` | +1,150 | alloc +0.15%; instr +0.35% |
-| **C4** | `blorp lsp` `PermissionReferent` tokens, `PermissionSite` completions, scope-aware filtering (keeping impure helpers offered outside `allow`), and hover | +240 | alloc +0%; instr +0.05% |
+| **C3** | Require authority on impure stdlib `builtin(...)` + ban impure user `builtin(...)` + annotate `standard_library/`; `_`-module import guard (`is_internal_library`); `check/permissions.brp` + `render_permissions.brp` + `Analysis` accessor; `assemble.brp` `run_suite_with`; migrate `src/`, `scripts/` (+ `embed_library.brp` compile smoke test), tests, `README.md`, `standard_library/README.md`; whole-library audit | +1,150 | alloc +0.15%; instr +0.35% |
+| **C4** | `blorp lsp` `PermissionReferent` tokens (`declaration_span == None`), `PermissionSite` header/indent completions, scope-aware `analyze_completion` filtering (keeping impure helpers offered), and hover | +240 | alloc +0%; instr +0.05% |
 
 *(Line ceilings are uncompiled estimates—growth-audit triggers per root `AGENTS.md`. Back-out: revert the landing commit.)*
 
 ## Acceptance criteria
 
 - [ ] Adding a `SystemOperation` without a `system_authority` arm fails compiler self-compilation.
-- [ ] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare `builtin(...)` or import `_native_errors`.
+- [ ] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare impure `builtin(...)` (pure ones wait on LD9/`STRING_PLAN.md` L3) or import `_native_errors`.
 - [ ] All soundness, parser, formatter, and diagnostic tests pass with exact message, help, span, and located notes.
 - [ ] Whole-library audit test passes for all 47 stdlib modules.
 - [ ] `make -C blorp test`, format check, self-compile ceilings, and CI fixpoint proof pass per landing.
 
 ## Process
 
-- **Parser review (2 blockers, 5 should-fixes, 4 nits; 2nd look: confirmed 0 blockers):** single-line `HeaderConstruct`; `permission_body` + `StatementContext.NestedValue`; explicit `ParsedPermissionBlock` / `ParsedBuiltin` AST and formatter hooks; contextual `fault` and `ForeignKeyword`; `ValueInLoop` wording; `PermissionReferent` + `OFFERED_KEYWORDS`.
-- **Soundness review (8 blockers, 6 should-fixes, 2 nits; 2nd look caught `nested → invoked` shifting on `param_result_returned`/`ValueCall` and `fixed union ScopeBound`, both taken—0 remaining blockers):** entrypoint vs non-entrypoint Rule 2 + `ScopeBound`; `test.brp:run_suite_with`; `ValuePermissions` + `param_result_returned`; full dataflow (`ValueCall`, container builtins, `ReassignBinding`, `ReadCapture`, `ReadConstant`, `RunFor`/`Match`, `concurrent:`); `param_invoked_ambient`/`param_invoked_in_scope`; `GenericTraitCall` (`TypeRef` + `scope`, direct/returned); per-segment C4 `?=` desugaring and `check`/`specialize` erasure; `RuntimeEffect`; 2-pass post-supertrait order, `RecurWith`, `resource_scopes`, `reassigned`, `_`-module guard, C4 in C1.
-- **Ergonomics review (2 blockers, 5 should-fixes, 3 nits; 2nd look: confirmed 0 blockers):** `--test-suite` and Rule 2 fixes; located `NoteLine` diagnostics, multi-permission/context-sensitive helps, teaching parse/check messages; `?=` RHS in C4; LSP impure helpers outside `allow`; `README.md` + `standard_library/README.md` scope.
+- **Reviews (rev 3, 2nd look: 0 blockers):** Parser (2 blockers, 5 should-fixes, 4 nits), Soundness (8 blockers, 6 should-fixes, 2 nits—plus 2nd-look `nested → invoked` shifting and `fixed union ScopeBound`), Ergonomics (2 blockers, 5 should-fixes, 3 nits).
+- **Compiler probes (rev 5, 4 parallel probes):** caught `resource_scopes.brp:295` `Facts` drop (`ScopedStatements`), `check`-side erasure, `fixed union` authority/effect, `NominalCallableFacts`, `ParamPermissionFlow`, `render_permissions.brp`, `embed_library.brp` seed-only blind spot, 4 `_`-module tests, and `assemble.brp` lambda-binding allocation (`NEXT.md:518`).
 
 ## Decisions recorded (Keith, 2026-12-03)
 
-- **Naming:** **Permissions** (keeping Blorp's three-way vocabulary distinct: purity, permissions, and resources).
-- **Scope & placement:** explicit app `allow` in any app module (Option 2, monotonic non-escalation; no root `allow:` in manifest); `disallow` only inside `allow`; libraries and dependencies cannot write `allow`.
-- **Checking & representation:** Model A (compiler-computed summaries, no `func` permission clauses); concrete impure `var` banned (`pure` and generic `var` allowed); `fixed record PermissionSet` of `Bool`s (no user-facing `bitmask` for now); warnings deferred; `debug` handled separately (pure body).
-- **Taxonomy & resources:** Policy 1 lent resources (ambient at acquisition, `LentResource` on handle-only ops); single `Console`; explicit unbracketed authority on stdlib `builtin(...)`; future manifest has optional app `restrict-to` and deny-by-default (`[]`) dependency ceilings that must be a subset of `restrict-to`.
-- **C1 (`terminal_size`):** `Terminal`.
-- **C2 (`process.find_program`):** `Process`.
-- **C3 (`allow` / `disallow`):** reserved keywords in `lex.brp` and `grammar.ebnf`.
-- **C4 (`?=` inside `allow`/`disallow`):** legal at function top level (statement, binding/`tuple_binding`/`?=` RHS, tail, or directly nested `disallow`), with per-segment desugaring so permissions never leak past the block.
-- **C5 (`foreign func` & core device libraries):** `foreign func` is application-only (forbidden in dependencies); first-party device libraries (windows, audio, etc.) will be core Blorp builtin libraries with narrow permissions and zero FFI copy overhead (amending LD8/LD9 in `LIBRARY_DOMAINS_PLAN.md` and narrowing `FFI_PLAN.md`).
+- **Naming:** **Permissions** (purity, permissions, resources).
+- **Scope & placement:** explicit app `allow` in any app module (Option 2, monotonic non-escalation; no manifest root `allow:`); `disallow` only inside `allow`; libraries/dependencies cannot write `allow`.
+- **Checking:** Model A (inferred summaries, no `func` clauses); concrete impure `var` banned (`pure`/generic `var` allowed); `fixed record PermissionSet` (no user `bitmask`); warnings deferred; `debug` pure and separate.
+- **Taxonomy & resources:** Policy 1 lent resources; single `Console`; explicit unbracketed stdlib `builtin(...)` authority; future manifest has optional app `restrict-to` and deny-by-default dependency ceilings (`⊆ restrict-to`).
+- **C1–C5:** `terminal_size` → `Terminal`; `process.find_program` → `Process`; `allow`/`disallow` reserved; `?=` legal inside top-level `allow`/`disallow` with non-leaking per-segment desugaring; `foreign func` app-only and first-party device libraries as core Blorp builtin libraries (amending LD8/LD9 and narrowing `FFI_PLAN.md`).
