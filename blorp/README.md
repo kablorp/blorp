@@ -1341,7 +1341,9 @@ func main() -> Int:
 This exits 6. An implementation defines every required method with the same
 parameter, result and purity contract and may override defaults; one that
 uses only defaults ends after its receiver, with no colon. A module may
-implement a trait only if it declares the trait or the receiver type. Traits
+implement a trait only if it declares the trait or the receiver's head type
+(a foreign trait cannot be implemented for a foreign container such as
+`List[LocalType]`). Traits
 have no type parameters, generic methods or callable parameters at the top
 level.
 
@@ -1370,11 +1372,33 @@ determines `Self`: with `int: hash` imported,
 `callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int: to_string`
 imported, `ratios.map(to_string)` converts a List of Float.
 
-A generic receiver takes fresh parameters, as in
-`implements Describe for Box[element: Describe]`; partial, concrete or nested
-receiver patterns are rejected, and bounds never choose between overlapping
-implementations. Checking proves that trait calls instantiate finitely many
-functions; when it cannot, it reports
+A generic implementation declares its bounded type parameters in
+`implements[...]` before the trait name; unbounded type parameters appear
+implicitly in the receiver. A receiver names a concrete head type and may use
+type parameters, concrete types, nested applications, tuples, or repeated type
+parameters:
+
+```blorp
+implements[t: Describe] Describe for Box[t]:
+    pure func code(value: Self) -> Int:
+        value.item.code()
+
+implements[v: Describe] Describe for Dict[String, v]:
+    pure func code(value: Self) -> Int:
+        value.length()
+
+implements[t: Equatable] SameCheck for Pair[t, t]:
+    pure func same(value: Self) -> Bool:
+        value.left == value.right
+```
+
+Disjoint implementations for the same trait and head type, such as
+`Dict[String, v]` and `Dict[Int, v]`, may coexist. Two implementations that
+could match the same concrete type are rejected as overlapping; bounds never
+disambiguate overlapping receivers. Receiver type arguments must satisfy the
+receiver type's own bounds, and any authored `Equatable` implementation for a
+head type suppresses automatic `Equatable` for that head. Checking proves that
+trait calls instantiate finitely many functions; when it cannot, it reports
 `cannot prove finite generic trait instantiation`.
 
 #### Supertraits
@@ -1397,7 +1421,7 @@ second colon. A trait with supertraits and no methods is a bundle, whose
 implementations have no body. A bound provides every trait above it, so
 `[t: Ordered]` allows `==`; the reverse does not hold. Implementing a trait
 requires an implementation, written or automatic, of each direct supertrait
-for the same receiver. A supertrait cycle and a public trait with a private
+matching the receiver whose required bounds the implementation's bounds entail. A supertrait cycle and a public trait with a private
 supertrait are rejected.
 
 #### Operators

@@ -8,10 +8,6 @@ done.
 
 ## Workstreams
 
-- **Lowercase generics and partial `implements` receivers:** [`LOWERCASE_GENERICS_PLAN.md`](LOWERCASE_GENERICS_PLAN.md).
-  - **Status:** Landing 1 (`65b8354a0`) and seed rotation (`581b5a82f`, `blorp-seed-a0d6d292d6f7`) landed; Landing 2 and Landing 3a (partial concrete `implements` receivers + `implements[...]` transition, 4,507 tests pass, fixpoint 831/831, bootstrap 38/38, fixed-input +0.1274% allocs / +0.2710% insns, pre-land CI `47482677166` passed 7/7) ready for `main`.
-  - **Waiting on:** Landing 3a seed publication on `main`.
-  - **Next:** rotate `blorp/bootstrap.env` to the Landing 3a seed, then Landing 3b (migrate existing `implements` headers, delete temporary legacy inline-bound support, update `README.md` + `grammar.ebnf`).
 - **Concurrency:** [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md).
   - **Status:** planned on 2026-11-24, after two rounds of review and Spike P.
     - The design: `concurrent:` and `first:` blocks on virtual threads, with

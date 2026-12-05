@@ -258,6 +258,7 @@ import:
         WrittenName,
         diagnostic,
         internal_error,
+        receiver_head_span,
         source_bundle_error
 
 
@@ -6522,184 +6523,68 @@ private pure func consume_receiver_head(
 
 private record ReceiverArgumentsResult {
     arguments: List[TypeSyntax],
-    legacy_parameters: List[ParsedTypeParameter],
-    legacy_inline_bounds: Bool,
+    end: Int,
     next: ParserState
 }
-
-
-private record ReceiverArgumentItem {
-    argument: TypeSyntax,
-    legacy_parameter: Option[ParsedTypeParameter],
-    legacy_colon: Option[Span],
-    is_bare_param: Bool,
-    next: ParserState
-}
-
-
-private pure func inline_bound_error(span: Span) -> Diagnostic:
-    diagnostic(
-        span,
-        "type parameter bounds do not belong inside type arguments",
-        "declare the bound on the implementation header, such as implements[t: Bound] Trait for Head[t]"
-    )
-
-
-private pure func consume_receiver_argument_item(
-    state: ParserState,
-    allow_legacy_bounds: Bool
-) -> Result[ReceiverArgumentItem, Diagnostic]:
-    argument ?= state.consume_type("expected a receiver type argument")
-
-    if argument.next.at_colon():
-        colon_span = argument.next.parser_span()
-
-        match argument.written:
-            TypeParameterSyntax(param_name):
-                if allow_legacy_bounds:
-                    match (
-                        argument.next
-                            .shifted(1)
-                            .consume_parameter_bounds([])
-                    ):
-                        Ok(bounds):
-                            Ok({
-                                argument = argument.written,
-                                legacy_parameter = Some({
-                                    name = param_name,
-                                    bounds = bounds.types
-                                }),
-                                legacy_colon = Some(colon_span),
-                                is_bare_param = True,
-                                next = bounds.next
-                            })
-                        Err(error):
-                            Err(error)
-                else:
-                    Err(inline_bound_error(colon_span))
-            AtomicType(atom):
-                if allow_legacy_bounds:
-                    spelling = state.input.lexed.names.spelling_of(atom.id)
-
-                    Err(
-                        diagnostic(
-                            atom.span,
-                            DeclaredTypeParameter.misnamed_message(),
-                            DeclaredTypeParameter.misnamed_help(spelling)
-                        )
-                    )
-                else:
-                    Err(inline_bound_error(colon_span))
-            _:
-                Err(inline_bound_error(colon_span))
-    else:
-        is_bare: Bool = match argument.written:
-            TypeParameterSyntax(_): True
-            _: False
-
-        Ok({
-            argument = argument.written,
-            legacy_parameter = None,
-            legacy_colon = None,
-            is_bare_param = is_bare,
-            next = argument.next
-        })
-
-
-private pure func has_duplicate_bare_param(arguments: List[TypeSyntax]) -> Bool:
-    var seen: List[NameId] = []
-    var duplicate: Bool = False
-
-    for argument in arguments:
-        match argument:
-            TypeParameterSyntax(name):
-                if seen.any(pure func(previous): previous == name.id):
-                    duplicate = True
-                    break
-
-                seen = seen.append(name.id)
-            _:
-                void
-
-    duplicate
 
 
 private pure func consume_receiver_argument_list(
     state: ParserState,
-    allow_legacy_bounds: Bool,
-    arguments: List[TypeSyntax],
-    legacy_parameters: List[ParsedTypeParameter],
-    all_bare_params: Bool,
-    first_legacy_colon: Option[Span]
+    arguments: List[TypeSyntax]
 ) -> Result[ReceiverArgumentsResult, Diagnostic]:
-    item ?= state.consume_receiver_argument_item(allow_legacy_bounds)
-    gathered_args = arguments.append(item.argument)
+    argument ?= state.consume_type("expected a receiver type argument")
+    after_colon = argument.next.shifted(1)
 
-    gathered_params = match item.legacy_parameter:
-        Some(parameter): legacy_parameters.append(parameter)
-        None: legacy_parameters
-
-    recorded_colon = match first_legacy_colon:
-        Some(_): first_legacy_colon
-        None: item.legacy_colon
-
-    still_bare = if all_bare_params:
-        item.is_bare_param
-    else:
-        False
-
-    match item.next.list_separator():
-        ListContinues(next):
-            next.consume_receiver_argument_list(
-                allow_legacy_bounds,
-                gathered_args,
-                gathered_params,
-                still_bare,
-                recorded_colon
+    if (
+        argument.next
+            .at_colon()
+            .and(
+                after_colon
+                    .at_newline()
+                    .or(after_colon.at_end())
+                    .not()
             )
-        ListEnds(next):
-            if next.at_right_bracket():
-                match recorded_colon:
-                    Some(colon_span):
-                        if still_bare:
-                            if has_duplicate_bare_param(gathered_args):
-                                Err(inline_bound_error(colon_span))
-                            else:
-                                Ok({
-                                    arguments = gathered_args,
-                                    legacy_parameters = gathered_params,
-                                    legacy_inline_bounds = True,
-                                    next = next.shifted(1)
-                                })
-                        else:
-                            Err(inline_bound_error(colon_span))
-                    None:
-                        Ok({
-                            arguments = gathered_args,
-                            legacy_parameters = [],
-                            legacy_inline_bounds = False,
-                            next = next.shifted(1)
-                        })
-            else:
-                Err(
-                    expected_syntax(
-                        next,
-                        "expected ']' after the receiver type arguments",
-                        "write comma-separated receiver type arguments, such as Dict[String, v]"
+    ):
+        Err(
+            diagnostic(
+                argument.next.parser_span(),
+                "type parameter bounds do not belong inside type arguments",
+                "declare the bound on the implementation header, such as implements[t: Bound] Trait for Head[t]"
+            )
+        )
+    else:
+        gathered = arguments.append(argument.written)
+
+        match argument.next.list_separator():
+            ListContinues(next):
+                next.consume_receiver_argument_list(gathered)
+            ListEnds(next):
+                if next.at_right_bracket():
+                    Ok({
+                        arguments = gathered,
+                        end = next.parser_span().end,
+                        next = next.shifted(1)
+                    })
+                else:
+                    Err(
+                        expected_syntax(
+                            next,
+                            "expected ']' after the receiver type arguments",
+                            "write comma-separated receiver type arguments, such as Dict[String, v]"
+                        )
                     )
-                )
 
 
 private pure func consume_receiver_arguments(
     state: ParserState,
-    allow_legacy_bounds: Bool
+    head_end: Int
 ) -> Result[ReceiverArgumentsResult, Diagnostic]:
     if state.at_left_bracket():
         state
             .shifted(1)
-            .consume_receiver_argument_list(allow_legacy_bounds, [], [], True, None)
+            .consume_receiver_argument_list([])
     else:
-        Ok({ arguments = [], legacy_parameters = [], legacy_inline_bounds = False, next = state })
+        Ok({ arguments = [], end = head_end, next = state })
 
 
 private pure func consume_authored_implementation(
@@ -6748,9 +6633,10 @@ private pure func consume_implementation(
     module: ModuleId,
     visibility: Visibility
 ) -> Result[ImplementationResult, Diagnostic]:
-    after_keyword = start.shifted(1)
-    has_header_brackets = after_keyword.at_left_bracket()
-    header_parameters ?= after_keyword.consume_type_parameters()
+    header_parameters ?= start
+        .shifted(1)
+        .consume_type_parameters()
+
     requirement ?= header_parameters.next.consume_type("expected the implemented trait name")
 
     after_for ?= requirement.next.expect(
@@ -6760,20 +6646,17 @@ private pure func consume_implementation(
     )
 
     receiver ?= after_for.consume_receiver_head()
-    receiver_args ?= receiver.next.consume_receiver_arguments(has_header_brackets.not())
+
+    receiver_args ?= receiver.next.consume_receiver_arguments(
+        receiver.head.receiver_head_span().end
+    )
+
     methods ?= receiver_args.next.consume_implementation_body(module, visibility)
 
     header_end = if receiver_args.next.at_colon():
-        receiver_args.next
-            .shifted(1)
-            .parser_span().start
+        receiver_args.next.parser_span().end
     else:
-        receiver_args.next.parser_span().start
-
-    parameters: List[ParsedTypeParameter] = if has_header_brackets:
-        header_parameters.parameters
-    else:
-        receiver_args.legacy_parameters
+        receiver_args.end
 
     Ok({
         header = {
@@ -6782,9 +6665,8 @@ private pure func consume_implementation(
             visibility = visibility,
             trait_name = requirement.written,
             receiver = receiver.head,
-            type_parameters = parameters,
+            type_parameters = header_parameters.parameters,
             receiver_arguments = receiver_args.arguments,
-            legacy_inline_bounds = receiver_args.legacy_inline_bounds,
             span = { start.parser_span() | end = header_end }
         },
         methods = methods.methods,

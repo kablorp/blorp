@@ -1,6 +1,6 @@
 # Lowercase Generics and Partial Concrete `implements` Receivers
 
-Status: Landings 1 (`65b8354a0`), seed rotation (`581b5a82f`, `blorp-seed-a0d6d292d6f7`), Landing 2, and Landing 3a complete (LG2 confirmed (a) on 2026-12-04; pre-land CI `47482677166` passed 7/7); landing 3a to `main` for seed publication before Landing 3b.
+Status: Complete — Landing 1 (`65b8354a0`), seed rotation 1 (`581b5a82f`, `blorp-seed-a0d6d292d6f7`), Landing 2 (`ed281fb41`), Landing 3a (`d4be7d40b`), seed rotation 2 (`23899c8c2`, `blorp-seed-d4be7d40b85f`), and Landing 3b all verified and ready to land on `main`.
 
 Decisions taken by Keith on 2026-12-04:
 - **Lowercase type parameters (`lower_snake_case`) everywhere:** `t`, `k`, `v`, `a`, `b`, `element`, `value`, `error`. Case unambiguously separates concrete types, traits, and variants (`CapitalizedCamelCase`) from type variables (`lower_snake_case`) across the whole language surface.
@@ -433,6 +433,27 @@ Bootstrap:   bash blorp/test/test_bootstrap/test_bootstrap.sh: 38/38 passed
 Review:      code-reviewer: 0 blockers, 5 should-fixes, 3 nits (all 8 applied and re-gated)
 ```
 
+### Landing 3b results (2026-12-04)
+
+```text
+Host:     Darwin 25.6.0 arm64, Apple clang 21.0.0 (-O2 default)
+Command:  blorp/scripts/self-compile-cost --rounds 3 --fixed-input candidate 23899c8c2 53c1a2ff4 --output blorp/build/landing3b-final-cost
+Samples:  fixed-input insns base [14254470649, 14240920956, 14240241726]
+                            cand [14261209111, 14246211823, 14251756214]
+          own-source  insns base [14255024321, 14268414925, 14267456153]
+                            cand [14242954562, 14246675082, 14265088509]
+Fixed-input: allocs 14,401,819 -> 14,401,812 (-0.0000%), peak heap 213,520,464 -> 213,519,736 (-0.0003%),
+             median insns 14,240,920,956 -> 14,251,756,214 (+0.0761%),
+             generated C identical (7f96552812d2c60b); input: candidate's migrated source
+Own-source:  allocs 14,423,031 -> 14,401,812 (-0.1471%), peak heap -0.1117%, median insns -0.1457%
+Lines:       3b: -141 net production (+63/-204 across 7 .brp files: -141 compiler, 0 stdlib), +15 net test (+58/-43 across 16 files), +49 docs (+79/-30 across 5 files)
+             3a+3b combined: +793 net production (ceiling <= +840), +1,323 net test (ceiling <= +1,350)
+Gates:       format-check clean; 3,005 component + 1,502 e2e (INSTRUCTION_CHECK=on) = 4,507 passes, 0 leaks
+Fixpoint:    scripts/blorp-fixpoint --prove: seed_c == a_c == b_c == c_c == 7f965528..., 831/831 fixture parity
+Bootstrap:   bash blorp/test/test_bootstrap/test_bootstrap.sh: 38/38 passed
+Review:      code-reviewer: 0 blockers, 3 should-fixes, 3 nits (all 6 applied and re-gated)
+```
+
 ## Risks and unknowns
 
 - **Transition shim leak:** Landing 2 must delete all Landing 1 shims and pass fixpoint built from the pinned Landing 1 seed.
@@ -461,7 +482,7 @@ Write failing tests first per landing and assert diagnostic text on error paths 
 - [x] **Landing 1:** lowercase generics, foundation `Option[t]`/`Result[ok, err]`, and implicit free-function parameters pass new tests while existing uppercase sources stay green under `make -C blorp test` (4,458 passes, 0 leaks; fixed-input C identical, +0.0002% allocs / +0.0215% insns). CI fixpoint/Seed workflow runs when pushed.
 - [x] **Seed rotation:** CI Seed workflow published `blorp-seed-a0d6d292d6f7` (`581b5a82f`, descending from Landing 1 `65b8354a0`); `blorp/bootstrap.env` pins its tag and SHA-256s.
 - [x] **Landing 2:** zero uppercase type parameters or unbounded `func [...]` brackets remain across `blorp/src/`, `blorp/standard_library/`, `blorp/test/`, `blorp/README.md`, and `blorp/grammar.ebnf`; strict rules reject old syntax; `make -C blorp test` (4,471 passes, 0 leaks), fixpoint (`3f5cb185...`, 830/830), bootstrap (38/38), and fixed-input `self-compile-cost` (+0.0000% allocs / +0.0063% insns, C identical) pass within ceilings.
-- [ ] **Landing 3:** all partial-receiver, resource, overlap, supertrait, well-formedness, recursion, LSP, and formatter tests pass; docs/grammar match parser; `make -C blorp test`, fixpoint, bootstrap, and matched `self-compile-cost` pass within ceilings.
+- [x] **Landing 3:** all partial-receiver, resource, overlap, supertrait, well-formedness, recursion, LSP, and formatter tests pass; legacy inline receiver bounds deleted and migrated; `README.md` and `grammar.ebnf` match parser; `make -C blorp test` (4,507 passes, 0 leaks), fixpoint (`7f965528...`, 831/831), bootstrap (38/38), and matched `self-compile-cost` (3a `+0.1274%` allocs / `+0.2710%` insns; 3b `-0.0000%` allocs / `+0.0761%` insns fixed-input, `-0.1471%` allocs / `-0.1457%` insns own-source, C identical) pass within ceilings (`+793` net prod <= `+840`, `+1,323` net test <= `+1,350`).
 
 ## Release strategy
 

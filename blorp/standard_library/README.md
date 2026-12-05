@@ -355,7 +355,7 @@ cost.
 | `keys(self) -> List[k]`, `values(self) -> List[v]`, `entries(self) -> List[(k, v)]` | Live entries in first-insertion order; a key removed and set again goes last. |
 | `length(self) -> Int`, `is_empty(self) -> Bool` | The live entry count, in O(1). |
 
-`Equatable` for `Dict[k: Hashable, v: Equatable]` compares lengths, then looks up
+`implements[k: Hashable, v: Equatable] Equatable for Dict[k, v]` compares lengths, then looks up
 each key of one Dict in the other, whatever the order. A Dict is not
 `Hashable`, and Float is not a key. An update to a uniquely owned
 Dict appends to or sets its field Lists in place; a shared Dict copies on write.
