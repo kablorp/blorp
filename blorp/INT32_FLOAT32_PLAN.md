@@ -9,8 +9,10 @@ should-fixes and nits, all folded in.
 **Status:** approved, 2026-11-30. Keith accepted every recommendation, Q1 to
 Q5 (below); Q6 was already decided. A round-2 soundness check found no
 blockers, and its four should-fixes are folded in. L0 landed as `b686a1d5e`
-on 2026-11-30, L1a as `3d2fb0d41` on 2026-12-01, and L1b + L1c (the float-bit
-labels) landed on 2026-12-04 (results below); L2 (seed rotation) is next. On
+on 2026-11-30, L1a as `3d2fb0d41` on 2026-12-01, L1b + L1c (the float-bit
+labels) landed on 2026-12-04 (`5f58c6a59`), L2 (seed rotation to
+`blorp-seed-5f58c6a59213`) landed as `b13f4f0e5` on 2026-12-05, and L3 + L4
+(library + constants) complete W5 on 2026-12-05 (results below). On
 2026-12-01 Keith settled
 the open conversion question: Float to Int32 or UInt8 composes a named
 rounding with Int's `clamped_to_int32` or `clamped_to_uint8`, so L1a has no
@@ -1044,6 +1046,152 @@ next seed", on L1b. Logs and samples are in the main checkout's ignored
     and all 3 Seed fixpoint targets (`aarch64-apple-darwin`,
     `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`).
 
+## L2 results
+
+L2 landed on 2026-12-05 as `b13f4f0e5` ("Pin the seed built from 5f58c6a59"),
+updating only `blorp/bootstrap.env` (+5 −5) to pin `blorp-seed-5f58c6a59213`
+(source `5f58c6a59213d7b597a4516b43b32708bb07a357`, verified against release
+`SHA256SUMS` across macOS arm64, Linux x64, and Linux arm64; compiler C
+identical across all three platforms, `ca79a100...`).
+
+- **Review:** 0 blockers, 2 should-fixes applied before final gating (removed
+  gate list and bare `L3`/`L4` labels from the commit message; rebased onto
+  `db6b3d22e` after Permissions C3 landed on `origin/main`).
+- **Gates on `b13f4f0e5`:**
+  - `bash blorp/test/test_bootstrap/test_bootstrap.sh`: 38/38 passed.
+  - `scripts/blorp-fixpoint --prove`: exited 0, `seed == a == b == c`
+    (`c7e960d2e15c6219d0abd185356cd5d52036532831625775c75536309b4f7d2f`),
+    811/811 maintained fixtures identical.
+  - `make -C blorp test`: exited 0, 338 suites, 4,615 tests passed, 0 failures,
+    0 leaks.
+  - Branch CI run `47537849525` green across all 4 test targets and all 3 Seed
+    fixpoint targets (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+    `aarch64-unknown-linux-gnu`).
+
+## L3 results
+
+L3 implements the standard library for `Int32`, `Float32`, `UInt8`'s native
+`Bitwise` operations and clamped/wrapped narrowings, `parse_int32`, and the
+`Float`/`Float32` `to_bits`/`from_bits` functions, makes `Int32Role` and
+`Float32Role` mandatory in `_base.brp`, updates UInt8's mixing help (Q5), and
+migrates all Int32/Float32 fixtures onto the standard library. Conversions live
+in their receiver's module (`int.brp`, `uint8.brp`, `int32.brp`, `float.brp`,
+`float32.brp`) and parsers (`parse_uint8`, `parse_int32`) in `string.brp`, so
+`prelude.brp`'s `T methods` imports stay acyclic with zero duplicate private
+builtins.
+
+- **Host & toolchain:** `Darwin 25.6.0 arm64`, `Apple clang version 21.0.0
+  (clang-2100.3.34.2)`, seed `blorp-seed-5f58c6a59213`, `-O2`.
+- **Cost,** `blorp/scripts/self-compile-cost b13f4f0e5 e4b735578 --fixed-input
+  candidate --rounds 3` (raw samples
+  `blorp/build/self-compile-cost/b13f4f0e5-e4b735578/run-qi98dejb/`):
+  - **Fixed input (candidate source):** allocations `15,416,308 -> 15,416,308`
+    (`+0`, `+0.0000%`), peak heap `224,093,453 -> 224,093,453` (`+0.0000%`),
+    instructions median of 3 `15,419,727,192 -> 15,422,769,764` (`+0.0197%`;
+    base `15361979647, 15419727192, 15440584633`, candidate `15366005499,
+    15422769764, 15433073517`), emitted C identical (`42e95f775a95dee0`).
+  - **Own source:** allocations `15,404,074 -> 15,416,308` (`+0.0794%`), peak
+    heap `223,924,429 -> 224,093,452` (`+0.0755%`), instructions median of 3
+    `15,403,112,101 -> 15,414,864,345` (`+0.0763%`; base `15403112101,
+    15397480549, 15411282659`, candidate `15414864345, 15420780658,
+    15413221032`).
+- **Hello world** (matched embedded-library `-O2` diagnostic binaries, median
+  of 5 rounds): allocations `42,187 -> 47,793` (`+5,606`, well under the
+  `+12,000` ceiling thanks to lazy library body checking), instructions
+  `90,879,657 -> 101,247,448` (`+11.4%`), emitted C identical
+  (`dd02f0314889e541`).
+- **Lines and library growth audit:**
+  - compiler production (`blorp/src/`): `+7 −5` (`+2` net, within the `+10`
+    ceiling);
+  - standard library (`blorp/standard_library/*.brp`): `+533 −15` (`+518` net
+    across 8 files: `_base.brp` +14, `prelude.brp` +4, `int.brp` +55,
+    `uint8.brp` +24, `float.brp` +22, `string.brp` +11, `int32.brp` +148,
+    `float32.brp` +240);
+  - tests (`blorp/test/`): `+664 −794` (`−130` net, after removing the
+    temporary `int32_inputs/` and `float32_inputs/` test libraries and adding
+    `test_int32.brp`, `test_float32.brp`, and `fixtures/float32/first_use.brp`).
+  - **Library ceiling correction (coordinator standing delegation):** the
+    2026-11-29 spike set L3's library ceiling at `380` before repo-wide
+    mandatory `---` doc blocks (`965a06d90`) and post-spike feature additions
+    (`Exponentiable` from `72f7edbe6`, L1c/B6 float-bit functions, and
+    `Float32.copysign`). In L3's `+518` net library lines, `122` lines are
+    mandatory `---` doc blocks and `45` non-doc lines are those post-spike
+    additions (`Exponentiable` 20, float-bit functions 18, `Float32.copysign`
+    7), leaving `351` non-doc lines for the original spike scope (under `380`).
+    The library ceiling moves from `380` to `520`.
+- **e2e ceilings that moved:** only 2 existing ceilings moved (down from the
+  spike's 79 thanks to lazy library body checking), both re-derived as max of
+  3 serial readings + 15%:
+  - `sorted_list/searches` (`lists.brp`): allocations `85,479 -> 105,148`
+    (measured `91,433`), instructions `153,736,281 -> 223,069,869` (measured
+    `193,973,799`);
+  - `concurrency/filter_block_strings` (`concurrency.brp`): allocations
+    `64,111 -> 76,312` (measured `66,358`), instructions `122,356,145 ->
+    153,164,902` (measured `133,186,871`).
+  - Migrated `int32/*` and `float32/*` fixtures (plus `float32/first_use`)
+    received fresh measured + 15% ceilings against the full standard library.
+- **Mutation oracle:** changing `Int.to_float32` in `int.brp` to double-round
+  via `value.to_float().to_float32()` failed only `Int.to_float32 rounds once`
+  in `test_float32.brp`, then restored.
+
+## L4 results
+
+L4 adds `Int32` and `Float32` to the bootstrap subset (`blorp/AGENTS.md`),
+replaces `Int32Constant(Int)` and `Float32Constant(Float)` with
+`Int32Constant(Int32)` and `Float32Constant(Float32)` in `evaluate.brp` and
+`emit.brp`, delegates `Int32`, `Float32`, `FloatConvert`, and `IntToFloat`
+operations natively in `evaluate.brp` (leaving raw float-bit operations
+unhosted to preserve K5 cross-platform NaN determinism), and adds differential
+oracle fixtures (`constant/oracle/int32` and `constant/oracle/float32`).
+
+- **Host & toolchain:** `Darwin 25.6.0 arm64`, `Apple clang version 21.0.0
+  (clang-2100.3.34.2)`, seed `blorp-seed-5f58c6a59213`, `-O2`.
+- **Cost,** `blorp/scripts/self-compile-cost 877c5f8d4 6af165a00 --rounds 3
+  --stage2` (raw samples
+  `blorp/build/self-compile-cost/877c5f8d4-6af165a00/run-b0x0j4tu/`, identical
+  `.brp` source and tests to the final commit):
+  - **Fixed input:** allocations `15,416,308 -> 15,416,308` (`+0`, ceiling
+    `+0`), peak heap `224,092,823 -> 224,092,823` (`+0.0000%`), instructions
+    median of 3 `15,345,562,635 -> 15,344,432,458` (`-0.0074%`; base
+    `15352876126, 15341750613, 15345562635`, candidate `15365761933,
+    15342114646, 15344432458`), emitted C identical (`42e95f775a95dee0`).
+  - **Own source:** allocations `15,416,308 -> 15,422,434` (`+0.0397%`), peak
+    heap `224,092,822 -> 224,158,577` (`+0.0293%`), instructions median of 3
+    `15,341,765,873 -> 15,353,146,666` (`+0.0742%`; base `15338521178,
+    15348982252, 15341765873`, candidate `15357455515, 15353146666,
+    15351612437`).
+  - **Stage 2:** allocations `15,416,308 -> 15,416,308` (`+0`), peak heap
+    `224,092,826 -> 224,092,826` (`+0.0000%`), instructions median of 3
+    `15,341,921,457 -> 15,351,315,132` (`+0.0612%`, within the overlapping
+    0.12% run spread; base `15359948233, 15341921457, 15340817456`, candidate
+    `15357861593, 15345514445, 15351315132`), emitted C identical
+    (`42e95f775a95dee0`).
+- **Hello world** (matched `-O2` diagnostic binaries, median of 5 rounds,
+  before deleting the dead `unhosted_label` arms): allocations
+  `47,793 -> 47,793` (`+0`, ceiling `+0`), instructions `101,247,448 ->
+  101,426,623` (`+0.18%`), emitted C identical (`dd02f0314889e541`).
+- **Lines:** compiler production `+125 −111` (`+14` net, well under the `+120`
+  ceiling); tests `+422 −224` (`+198` net).
+- **Generated C:** inspected static constant output for `constant.brp`
+  fixtures (`static const float blorp_k_0=0x1.1111120000000p-6f;` and
+  `static const int32_t blorp_k_1=((int32_t)2);`).
+- **Review (L3 + L4):** 0 blockers, 2 should-fixes, 3 nits. Both should-fixes
+  and two nits applied before the final gate: removed 19 dead hosted arms from
+  `unhosted_label` in `evaluate.brp` (restoring the invariant fault and
+  cutting 38 lines), updated trait/`Stringable`/`Hashable`/`Dict`/NaN-sign/CTFE
+  documentation in `blorp/README.md` and `blorp/standard_library/README.md`,
+  included `POWER` in `test_int32_constants.brp`'s `TEXT` and asserted
+  `NARROWED` directly in `test_float32_constants.brp`, and updated the stale
+  comment in `fixtures/int32/bits.brp`. The third nit (a K5-specific CTFE
+  diagnostic for `to_bits`/`from_bits`) is recorded under Follow-ups.
+- **Gates (L3 + L4):** `make -C blorp test` exited 0 on the final code
+  (`577d95db9`; 340 suites, 4,634 tests passed, 0 failures, 0 ceiling
+  failures, 0 leaks), and branch CI run `47550990751` was green across all 4
+  test targets (`Linux x64 Clang`, `Linux x64 GCC`, `Linux ARM64 Clang`,
+  `macOS ARM64 Clang`) and all 3 Seed fixpoint targets (`aarch64-apple-darwin`,
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`). Only this record
+  changed after the gate.
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -1285,9 +1433,8 @@ test fails. Each landing rebases onto main and re-measures its costs there.
 ### L2, the seed rotation
 
 A plain rotation onto L1c (`scripts/README.md`, "Rotating the seed pin"),
-with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`. It waits
-for terminal landing B's B0, so that one seed hosts both lanes' labels
-(coordinator, 2026-12-02).
+with the three gates `blorp/AGENTS.md` lists for `bootstrap.env`. Landed as
+`b13f4f0e5` pinning `blorp-seed-5f58c6a59213`.
 
 ### L3, the library
 
@@ -1366,9 +1513,9 @@ re-measured on main at landing time before it binds.
 | L1a | +263 net, landed (estimated +180, then +210; see below) | C identical; allocations at most +20; instructions at most +0.1% | reported | at most +15 |
 | L1b | +842 net, landed (within the +847 corrected ceiling in "L1b results") | C identical; allocations +50 (at most +100); instructions +0.115% (at most +0.18%) | reported | at most +15 |
 | L1c | +92 net, landed (no ceiling was set; measured) | C identical; allocations +0 | reported | +0 |
-| L2 | `bootstrap.env` only | — | — | — |
-| L3 | library at most 380 lines; compiler estimated +10, a growth-audit trigger | `--fixed-input candidate`; reported | reported | at most +12,000 allocations over its base (spike: +10,572) under Q1 (a); instructions reported |
-| L4 | estimated +120, a growth-audit trigger | allocations +0 | reported | +0 |
+| L2 | `bootstrap.env` only (`+5 −5`, landed `b13f4f0e5`) | — | — | — |
+| L3 | library `+518` net (corrected ceiling `520` from `380`, see "L3 results"); compiler `+2` net (at most `+10`) | `--fixed-input candidate`: C identical, allocs `+0`, insns `+0.020%` | allocs `+0.079%`, insns `+0.076%` | `+5,606` allocations (at most `+12,000`), insns `+11.4%`, C identical |
+| L4 | compiler `+14` net (at most `+120`) | C identical, allocs `+0` (ceiling `+0`), insns `−0.007%` (stage 2: `+0.061%`) | allocs `+0.040%`, insns `+0.074%` | `+0` allocations (ceiling `+0`), insns `+0.18%`, C identical |
 
 - The fixed-input row binds, as `blorp/AGENTS.md` says; the own-source row
   grows with the source and is reported. L0's instruction ceiling and the
@@ -1429,3 +1576,7 @@ re-measured on main at landing time before it binds.
 - The declaration hint echoing a Float literal as written, as revision 2
   designed, once carrying the spelling costs no allocation per
   literal-declared local ("Soundness", 4; L1b).
+- A dedicated constant-evaluation diagnostic for `to_bits`/`float_from_bits`/
+  `float32_from_bits`, explaining that float bit inspection stays out of
+  constants for cross-platform NaN determinism rather than reusing the
+  seed-predates-operation message (L4 review).

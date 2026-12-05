@@ -9,8 +9,8 @@ owns runnable commands; [grammar.ebnf](grammar.ebnf) is its grammar.
 The pinned Blorp seed builds the current compiler. All active Blorp tests
 are self-hosted, and every test file is selected and run. Compiler source
 stays within the eventual bootstrap subset: no concurrency, parallelism, tensors
-or dimension types, debug blocks, numeric widths other than Int64, UInt8 and
-Float64, doctests, channels or FFI. Tuples and static traits are supported by
+or dimension types, debug blocks, numeric widths other than Int64, UInt8, Int32,
+Float64 and Float32, doctests, channels or FFI. Tuples and static traits are supported by
 the current seed; their use in compiler implementation remains bounded by each
 reviewed task. A compiler module may declare a `builtin(...)` body to call a
 primitive no library function exposes, as `evaluate` does to delegate each

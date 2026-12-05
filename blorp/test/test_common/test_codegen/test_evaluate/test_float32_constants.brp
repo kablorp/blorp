@@ -1,10 +1,7 @@
 ---
-A constant can hold a Float32 literal and read another constant, but no
-operation runs on one until the seed hosts the type: each Float32 operation,
-and each conversion into or out of Float32, stops with the "not yet available"
-message that names its label, and never with the mismatch a wrong operand would
-give. The programs run over the Float32 fixture library, since the standard
-library does not declare Float32 yet.
+Float32 constant evaluation: literals, arithmetic, comparisons, formatting,
+and Float/Int conversions compute natively in `evaluate`, while raw float-bit
+operations remain unhosted so NaN sign bits stay unobservable (CTFE_PLAN.md K5).
 ---
 import:
     test: TestSuite
@@ -15,7 +12,7 @@ import:
         LibrarySource(LibraryDirectory),
         load_program_with_sources
     ../../../../src/common/codegen/evaluate/evaluate:
-        ConstantValue(Float32Constant),
+        ConstantValue(Float32Constant, FloatConstant, StringConstant),
         LANGUAGE_LIMITS,
         constant_values,
         evaluate,
@@ -37,8 +34,6 @@ private ROOT: String = "build/float32-constants/main.brp"
 private UNHOSTED_HELP: String = "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed"
 
 
--- One constant that uses a Float32 operation: its source, the text where the
--- failure is reported, and the label the message names.
 private record UnhostedCase {
     name: String,
     source: String,
@@ -61,35 +56,22 @@ private pure func operation_case(
     }
 
 
--- Each case declares `ONE: Float32 = 1.0`, which is a hosted literal.
-private pure func unhosted_cases() -> List[UnhostedCase]:
+private pure func bits_case(
+    name: String,
+    module: String,
+    declaration: String,
+    label: String
+) -> UnhostedCase:
+    {
+        name = name,
+        source = "import:\n    ${module}: ${module}_from_bits\n${declaration}\nfunc main() -> Int:\n    0\n",
+        at = "${module}_from_bits(",
+        label = label
+    }
+
+
+private pure func unhosted_bit_cases() -> List[UnhostedCase]:
     [
-        operation_case("equality", "SAME: Bool = ONE == ONE", "==", "float32.equals"),
-        operation_case("ordering", "LESS: Bool = ONE < ONE", "<", "float32.less_than"),
-        operation_case("addition", "TWO: Float32 = ONE + ONE", "+", "float32.add"),
-        operation_case("subtraction", "ZERO: Float32 = ONE - ONE", "-", "float32.subtract"),
-        operation_case("multiplication", "SQUARE: Float32 = ONE * ONE", "*", "float32.multiply"),
-        operation_case("division", "SAME: Float32 = ONE / ONE", "/", "float32.divide"),
-        operation_case("remainder", "NONE: Float32 = ONE % ONE", "%", "float32.remainder"),
-        operation_case(
-            "printing",
-            "TEXT: String = ONE.to_string()",
-            "to_string",
-            "float32.to_string"
-        ),
-        operation_case("widening", "WIDE: Float = ONE.to_float()", "to_float", "float32.to_float"),
-        operation_case(
-            "narrowing",
-            "NARROW: Float32 = (0.5).to_float32()",
-            "to_float32",
-            "float.to_float32"
-        ),
-        operation_case(
-            "rounding",
-            "ROUNDED: Float32 = (7).to_float32()",
-            "to_float32",
-            "int.to_float32"
-        ),
         operation_case("bits", "BITS: Int = ONE.to_bits()", "to_bits", "float32.to_bits"),
         operation_case(
             "float bits",
@@ -112,22 +94,6 @@ private pure func unhosted_cases() -> List[UnhostedCase]:
     ]
 
 
--- A constant that imports a bit function, which the prelude leaves out: its
--- first parameter is an Int.
-private pure func bits_case(
-    name: String,
-    module: String,
-    declaration: String,
-    label: String
-) -> UnhostedCase:
-    {
-        name = name,
-        source = "import:\n    ${module}: ${module}_from_bits\n${declaration}\nfunc main() -> Int:\n    0\n",
-        at = "${module}_from_bits(",
-        label = label
-    }
-
-
 private func loaded_program(source: String) -> Result[ParsedProgram, String]:
     allow FileRead, Environment:
         match load_program_with_sources(
@@ -140,8 +106,6 @@ private func loaded_program(source: String) -> Result[ParsedProgram, String]:
             Ok(loaded): Ok(loaded.program)
 
 
--- `source`'s first evaluation failure, rendered as the pipeline renders it, or
--- why there is none.
 private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
     program ?= loaded_program(source)
 
@@ -174,7 +138,6 @@ private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
                                     )
 
 
--- The values of every constant of `source`, or why there are none.
 private func computed_values(source: String) -> Result[List[ConstantValue], String]:
     program ?= loaded_program(source)
 
@@ -218,18 +181,16 @@ private func is_unhosted(found: UnhostedCase) -> Bool:
             matched
 
 
-func test_each_float32_operation_in_a_constant_is_not_yet_available() -> Bool:
+func test_float_bit_operations_remain_unhosted_in_constants() -> Bool:
     var all_unhosted: Bool = True
 
-    for found in unhosted_cases():
+    for found in unhosted_bit_cases():
         if is_unhosted(found).not():
             all_unhosted = False
 
     all_unhosted
 
 
--- A literal and a read of another constant host no operation, so they work,
--- and a literal holds its own nearest binary32.
 func test_a_float32_literal_and_a_read_of_it_are_hosted() -> Bool:
     source: String =
         |HALF: Float32 = 0.5
@@ -242,7 +203,8 @@ func test_a_float32_literal_and_a_read_of_it_are_hosted() -> Bool:
     match computed_values(source):
         Ok([Float32Constant(half), Float32Constant(tenth), Float32Constant(same)]):
             (half == 0.5)
-                .and(tenth == -0.10000000149011612)
+                .and(tenth == -0.1)
+                .and(tenth.to_float() == -0.10000000149011612)
                 .and(same == tenth)
         Ok(_):
             allow Console:
@@ -256,16 +218,87 @@ func test_a_float32_literal_and_a_read_of_it_are_hosted() -> Bool:
             False
 
 
+func test_float32_operations_and_conversions_are_hosted() -> Bool:
+    source: String =
+        raw
+            |FRAME: Float32 = 1.0 / 60.0
+            |BIG: Float32 = 16777216.0
+            |STUCK: Float32 = BIG + 1.0
+            |WIDENED: Float = FRAME.to_float()
+            |NARROWED: Float32 = (0.5).to_float32()
+            |FROM_INT: Float32 = (9007199791611905).to_float32()
+            |TEXT: String = "${FRAME} ${STUCK} ${NARROWED < BIG}"
+            |func main() -> Int:
+            |    0
+            |
+
+    match computed_values(source):
+        Ok(values):
+            has_frame = values.any(pure func(value) -> Bool:
+                match value:
+                    Float32Constant(found): found == 0.016666668
+                    _: False
+            )
+
+            has_stuck = values.any(pure func(value) -> Bool:
+                match value:
+                    Float32Constant(found): found == 16777216.0
+                    _: False
+            )
+
+            has_narrowed = values.any(pure func(value) -> Bool:
+                match value:
+                    Float32Constant(found): found == 0.5
+                    _: False
+            )
+
+            has_from_int = values.any(pure func(value) -> Bool:
+                match value:
+                    Float32Constant(found): found == 9007200328482816.0
+                    _: False
+            )
+
+            expected_frame: Float32 = 0.016666668
+
+            has_widened = values.any(pure func(value) -> Bool:
+                match value:
+                    FloatConstant(found): found == expected_frame.to_float()
+                    _: False
+            )
+
+            has_text = values.any(pure func(value) -> Bool:
+                match value:
+                    StringConstant(found): found == "0.016666668 16777216 True"
+                    _: False
+            )
+
+            has_frame
+                .and(has_stuck)
+                .and(has_narrowed)
+                .and(has_from_int)
+                .and(has_widened)
+                .and(has_text)
+        Err(reason):
+            allow Console:
+                print_error(reason)
+
+            False
+
+
 TESTS: TestSuite = {
     description = "Float32 constants",
     tests = [
         (
-            "each Float32 operation in a constant is not yet available",
-            test_each_float32_operation_in_a_constant_is_not_yet_available
+            "float bit operations remain unhosted in constants",
+            test_float_bit_operations_remain_unhosted_in_constants
         ),
         (
             "a Float32 literal and a read of it are hosted",
             test_a_float32_literal_and_a_read_of_it_are_hosted
+        ),
+        (
+            "Float32 operations and conversions are hosted",
+            test_float32_operations_and_conversions_are_hosted
         )
     ]
 }

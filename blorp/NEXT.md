@@ -276,13 +276,15 @@ done.
       landing B, the alternate screen, followed on Keith's go of 2026-12-02
       (`TERMINAL_INPUT_PLAN.md`);
     - W5, Int32 and Float32:
-      [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), approved
-      2026-11-30; L0, the float format, landed as `b686a1d5e`, and L1a, Int32
-      with UInt8's native bit operations, as `3d2fb0d41`. L1b, Float32 and the
-      deferred Float literal, and L1c, the four float-bit labels (W6's pair
-      and `BYTES_PLAN.md`'s B6), landed on 2026-12-04. L2's seed rotation is
-      next, then L3's library. Float's conversions to Int32 and UInt8
-      compose a rounding (Keith, 2026-12-01);
+      [`INT32_FLOAT32_PLAN.md`](INT32_FLOAT32_PLAN.md), **complete** on
+      2026-12-05: L0 (`b686a1d5e`), L1a (`3d2fb0d41`), L1b + L1c (`5f58c6a59`),
+      L2 seed rotation (`b13f4f0e5`, pinning `blorp-seed-5f58c6a59213`), and
+      L3 + L4 (standard library `Int32`/`Float32`, `UInt8` native `Bitwise`
+      and clamped/wrapped narrowings, `parse_int32`, W6/B6 `to_bits`/
+      `float_from_bits`/`float32_from_bits`, and hosted `Int32`/`Float32`
+      constant evaluation). Float's conversions to Int32 and UInt8 compose a
+      named rounding with `clamped_to_int32`/`clamped_to_uint8` (Keith,
+      2026-12-01);
     - W6's `print_inline` and `print_error_inline`, in `console/output` and
       the prelude, one copy per call, landed;
     - G1, the math functions' move into `float.brp` and `int.brp`, with
@@ -396,10 +398,9 @@ done.
     Bytes functions (`append_byte`, `index_of_byte`, `index_of`,
     `occurs_at`, `split`) and a `binary` module whose readers and writers
     name their encoding and byte order.
-  - **Next:** Keith's decisions B1 to B6. B6 adds two Float32 bit labels to
-    W5's L2 rotation, beside W6's pair, so it goes to W5's owner. Then the
-    toolkit and `binary`'s integers can land; its floats wait for the
-    labels and W5 L3.
+  - **Next:** Keith's decisions B1 to B6. B6's `to_bits`, `float_from_bits`,
+    and `float32_from_bits` landed with W5 L1c/L2/L3 (`blorp-seed-5f58c6a59213`
+    pinned), so the toolkit and `binary`'s integers and floats are unblocked.
 
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an

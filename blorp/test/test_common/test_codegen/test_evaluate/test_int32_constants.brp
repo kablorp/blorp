@@ -1,31 +1,32 @@
 ---
-A constant can hold an Int32 literal and read another constant, but no
-operation runs on one until the seed hosts the type: each Int32 operation, and
-the conversion into Int32, stops with the "not yet available" message that names
-its label, and never with the mismatch a wrong operand would give. The programs
-run over the Int32 fixture library, since the standard library does not declare
-Int32 yet.
+Int32 constant evaluation: literals, arithmetic, wrapping, division guards,
+comparisons, formatting, width conversions, and literal patterns all compute
+natively in `evaluate` using the compiler's own Int32 runtime.
 ---
 import:
     test: TestSuite
     ../../../../src/common/analysis/assemble: ParsedProgram
-    ../../../../src/common/analysis/check/check: check, checked_names
+    ../../../../src/common/analysis/check/check: check
     ../../../../src/common/analysis/check/render: render_failure
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         load_program_with_sources
     ../../../../src/common/codegen/evaluate/evaluate:
-        ConstantValue(Int32Constant, Int64Constant),
+        ConstantValue(
+            Float32Constant,
+            FloatConstant,
+            Int32Constant,
+            Int64Constant,
+            StringConstant,
+            UInt8Constant
+        ),
         LANGUAGE_LIMITS,
         constant_values,
-        evaluate,
-        render_evaluation_failure
+        evaluate
     ../../../../src/common/codegen/lower/lower: lower
     ../../../../src/common/codegen/own/own: own
     ../../../../src/common/codegen/specialize/specialize: specialize
     ../../../../src/common/codegen/verify/verify: verify
-    ../../../../src/common/syntax/syntax: Diagnostic, DiagnosticKind(ProgramProblem)
-    ../../../support/text_search: find_text
 
 
 private LIBRARY_ROOT: String = "blorp/standard_library"
@@ -34,104 +35,16 @@ private LIBRARY_ROOT: String = "blorp/standard_library"
 private ROOT: String = "build/int32-constants/main.brp"
 
 
-private UNHOSTED_HELP: String = "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed"
-
-
--- One constant that uses an Int32 operation: its source, the text where the
--- failure is reported, and the label the message names.
-private record UnhostedCase {
-    name: String,
-    source: String,
-    at: String,
-    label: String
-}
-
-
--- Each case declares `ONE: Int32 = 1`, which is a hosted literal.
-private pure func unhosted_cases() -> List[UnhostedCase]:
-    [
-        {
-            name = "equality",
-            source = "ONE: Int32 = 1\nSAME: Bool = ONE == ONE\nfunc main() -> Int:\n    0\n",
-            at = "==",
-            label = "int32.equals"
-        },
-        {
-            name = "ordering",
-            source = "ONE: Int32 = 1\nLESS: Bool = ONE < ONE\nfunc main() -> Int:\n    0\n",
-            at = "<",
-            label = "int32.less_than"
-        },
-        {
-            name = "addition",
-            source = "ONE: Int32 = 1\nTWO: Int32 = ONE + ONE\nfunc main() -> Int:\n    0\n",
-            at = "+",
-            label = "int32.add"
-        },
-        {
-            name = "printing",
-            source = "ONE: Int32 = 1\nTEXT: String = ONE.to_string()\nfunc main() -> Int:\n    0\n",
-            at = "to_string",
-            label = "int32.to_string"
-        },
-        {
-            name = "widening",
-            source = "ONE: Int32 = 1\nWIDE: Int = ONE.to_int()\nfunc main() -> Int:\n    0\n",
-            at = "to_int",
-            label = "int32.to_int"
-        },
-        {
-            name = "narrowing",
-            source = "WIDE: Int = 7\nONE: Int32 = WIDE.wrapped_to_int32()\nfunc main() -> Int:\n    0\n",
-            at = "wrapped_to_int32",
-            label = "int.wrap_to_int32"
-        }
-    ]
-
-
 private func loaded_program(source: String) -> Result[ParsedProgram, String]:
-    match load_program_with_sources(
-        ROOT,
-        LibraryDirectory(LIBRARY_ROOT),
-        [{ path = ROOT, contents = source }],
-        None
-    ):
-        Err(_): Err("the program does not load")
-        Ok(loaded): Ok(loaded.program)
-
-
--- `source`'s first evaluation failure, rendered as the pipeline renders it, or
--- why there is none.
-private func evaluation_failure(source: String) -> Result[Diagnostic, String]:
-    program ?= loaded_program(source)
-
-    match check(program):
-        Err(failure):
-            Err("check: ${render_failure(failure).first.message}")
-        Ok(checked):
-            match specialize(checked):
-                Err(error):
-                    Err("specialize: ${error.message}")
-                Ok(specialized):
-                    match (
-                        lower(specialized)
-                            .and_then(own)
-                            .and_then(verify)
-                    ):
-                        Err(error):
-                            Err("lower to verify: ${error.message}")
-                        Ok(verified):
-                            match verified.evaluate(LANGUAGE_LIMITS):
-                                Ok(_):
-                                    Err("no failure")
-                                Err(failure):
-                                    Ok(
-                                        failure.render_evaluation_failure(
-                                            LANGUAGE_LIMITS,
-                                            checked.checked_names(),
-                                            specialized
-                                        )
-                                    )
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            [{ path = ROOT, contents = source }],
+            None
+        ):
+            Err(_): Err("the program does not load")
+            Ok(loaded): Ok(loaded.program)
 
 
 -- The values of every constant of `source`, or why there are none.
@@ -156,37 +69,7 @@ private func computed_values(source: String) -> Result[List[ConstantValue], Stri
                         Err(_): Err("evaluation failed")
 
 
-private func is_unhosted(found: UnhostedCase) -> Bool:
-    match evaluation_failure(found.source):
-        Err(reason):
-            print_error("${found.name}: no expected failure: ${reason}")
-            False
-        Ok(failure):
-            matched = (failure.message == "`${found.label}` is not yet available while compiling a constant")
-                .and(failure.help == UNHOSTED_HELP)
-                .and(Some(failure.span.start) == found.source.find_text(found.at, 0))
-                .and(failure.kind == ProgramProblem)
-
-            if matched.not():
-                print_error(
-                    "${found.name}: got ${failure.span.start} ${failure.message} / ${failure.help}"
-                )
-
-            matched
-
-
-func test_each_int32_operation_in_a_constant_is_not_yet_available() -> Bool:
-    allow Console, FileRead, Environment:
-        var all_unhosted: Bool = True
-
-        for found in unhosted_cases():
-            if is_unhosted(found).not():
-                all_unhosted = False
-
-        all_unhosted
-
-
--- A literal and a read of another constant host no operation, so they work.
+-- A literal and a read of another constant compute exact Int32 values.
 func test_an_int32_literal_and_a_read_of_it_are_hosted() -> Bool:
     allow Console, FileRead, Environment:
         source: String =
@@ -198,11 +81,109 @@ func test_an_int32_literal_and_a_read_of_it_are_hosted() -> Bool:
             |
 
         match computed_values(source):
-            Ok([Int32Constant(1), Int32Constant(-2147483648), Int32Constant(-2147483648)]):
-                True
+            Ok([Int32Constant(one), Int32Constant(low), Int32Constant(same)]):
+                (one == 1)
+                    .and(low == -2147483648)
+                    .and(same == low)
             Ok(_):
                 print_error("wrong constants")
                 False
+            Err(reason):
+                print_error(reason)
+                False
+
+
+-- Arithmetic, wrapping, division guards, comparisons, formatting, and
+-- conversions all delegate to the host Int32 runtime.
+func test_int32_operations_and_conversions_are_hosted() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            raw
+                |import:
+                |    int32: INT32_MAX, INT32_MIN
+                |SUM: Int32 = INT32_MAX + 1
+                |QUOTIENT: Int32 = INT32_MIN / -1
+                |ZERO_DIV: Int32 = INT32_MAX / 0
+                |TWO: Int32 = 2
+                |POWER: Int32 = TWO ^ 31
+                |WIDE: Int = INT32_MIN.to_int()
+                |NARROWED: Int32 = (4294967297).wrapped_to_int32()
+                |BYTE: UInt8 = 200
+                |FROM_BYTE: Int32 = BYTE.to_int32()
+                |TO_BYTE: UInt8 = INT32_MAX.wrapped_to_uint8()
+                |AS_FLOAT: Float = INT32_MAX.to_float()
+                |ODD: Int32 = 16777219
+                |AS_FLOAT32: Float32 = ODD.to_float32()
+                |TEXT: String = "${SUM} ${QUOTIENT} ${POWER} ${INT32_MIN < INT32_MAX}"
+                |func main() -> Int:
+                |    0
+                |
+
+        match computed_values(source):
+            Ok(values):
+                has_sum = values.any(pure func(value) -> Bool:
+                    match value:
+                        Int32Constant(found): found == -2147483648
+                        _: False
+                )
+
+                has_zero = values.any(pure func(value) -> Bool:
+                    match value:
+                        Int32Constant(found): found == 0
+                        _: False
+                )
+
+                has_narrowed = values.any(pure func(value) -> Bool:
+                    match value:
+                        Int32Constant(found): found == 1
+                        _: False
+                )
+
+                has_byte_to_int32 = values.any(pure func(value) -> Bool:
+                    match value:
+                        Int32Constant(found): found == 200
+                        _: False
+                )
+
+                has_wide = values.any(pure func(value) -> Bool:
+                    match value:
+                        Int64Constant(found): found == -2147483648
+                        _: False
+                )
+
+                has_byte = values.any(pure func(value) -> Bool:
+                    match value:
+                        UInt8Constant(found): found == 255
+                        _: False
+                )
+
+                has_float = values.any(pure func(value) -> Bool:
+                    match value:
+                        FloatConstant(found): found == 2147483647.0
+                        _: False
+                )
+
+                has_float32 = values.any(pure func(value) -> Bool:
+                    match value:
+                        Float32Constant(found): found == 16777220.0
+                        _: False
+                )
+
+                has_text = values.any(pure func(value) -> Bool:
+                    match value:
+                        StringConstant(found): found == "-2147483648 -2147483648 -2147483648 True"
+                        _: False
+                )
+
+                has_sum
+                    .and(has_zero)
+                    .and(has_narrowed)
+                    .and(has_byte_to_int32)
+                    .and(has_wide)
+                    .and(has_byte)
+                    .and(has_float)
+                    .and(has_float32)
+                    .and(has_text)
             Err(reason):
                 print_error(reason)
                 False
@@ -216,7 +197,7 @@ private pure func holds(values: List[ConstantValue], number: Int) -> Bool:
     )
 
 
--- The literal pattern tests the Int32 constant without an operation.
+-- The literal pattern tests the Int32 constant directly.
 func test_a_literal_pattern_tests_an_int32_constant() -> Bool:
     allow Console, FileRead, Environment:
         source: String =
@@ -250,12 +231,12 @@ TESTS: TestSuite = {
     description = "Int32 constants",
     tests = [
         (
-            "each Int32 operation in a constant is not yet available",
-            test_each_int32_operation_in_a_constant_is_not_yet_available
-        ),
-        (
             "an Int32 literal and a read of it are hosted",
             test_an_int32_literal_and_a_read_of_it_are_hosted
+        ),
+        (
+            "Int32 operations and conversions are hosted",
+            test_int32_operations_and_conversions_are_hosted
         ),
         (
             "a literal pattern tests an Int32 constant",

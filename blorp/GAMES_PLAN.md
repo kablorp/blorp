@@ -2054,9 +2054,12 @@ module waits for W0.
 | `fault` | lives in `_native_errors` and prints "process runtime defect"; on the alternate screen its message is written there and leaves with it (terminal landing B, `TERMINAL_INPUT_PLAN.md`'s adjacent problems) | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take. Give the terminal back before a fault's message is written: a hook that `blorp_process_defect` and `blorp_memory_fail` call first, set by the terminal's setup, about 10 lines in three fragments. It is a new registration mechanism, so it needs Keith's approval (`blorp/AGENTS.md`) |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
-**W6 status: `print_inline` and `print_error_inline` landed.**
-- They are in `console/output` and the prelude, composing `native_write` and
-  `native_write_error`, so no builtin and no seed rotation.
+**W6 status: `print_inline`, `print_error_inline`, `UInt8.to_float`, `to_bits`, and `float_from_bits` landed.**
+- `print_inline` and `print_error_inline` are in `console/output` and the
+  prelude, composing `native_write` and `native_write_error`, so no builtin and
+  no seed rotation.
+- `UInt8.to_float`, `Float.to_bits`, and `float: float_from_bits` landed with
+  W5 L3 (`INT32_FLOAT32_PLAN.md`).
 - Each call copies the text to a `List[UInt8]`: one allocation. A zero-copy
   form is a native (`string.print_inline`, `string.print_error_inline`, beside
   `string.print`), which needs a seed rotation; propose it if a frame loop
