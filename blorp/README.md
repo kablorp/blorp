@@ -374,8 +374,9 @@ Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
 including infinities and NaN. Both sides of a Float `^` are Floats, as they are
 for `*`: write `x ^ 2.0`, not `x ^ 2`. Every ordering comparison with NaN is
 false, and NaN is unequal to itself. `float` also has `abs`, `copysign`,
-`is_nan` and `is_finite`. `copysign` counts a NaN sign as positive, so no
-program can read a NaN's sign, which differs between machines. `to_string`
+`is_nan` and `is_finite`. `copysign` counts a NaN sign as positive so portable
+arithmetic and constants never observe a NaN's sign bit, which differs between
+machines (`to_bits` exposes the raw bits at run time only). `to_string`
 spells non-finite values `nan`, `inf` and `-inf`, keeps `-0`, and uses the
 first precision from 6 to 17 significant digits that round-trips:
 `(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2` prints as
@@ -405,7 +406,9 @@ as `atan2(dy, dx)`, are imported from `float`, as in `float: E, PI, atan2`:
 correctly rounded, so every platform gives the same bits. The other functions
 and a Float `^` are the platform's libm, which may differ in the last bit between
 macOS and glibc, so a result that must replay bit for bit on every platform
-should not depend on them. A constant cannot yet compute a Float `^`.
+should not depend on them. A constant cannot yet compute a Float or Float32 `^`,
+nor call `to_bits`/`float_from_bits`/`float32_from_bits` (which expose
+platform-dependent NaN sign bits).
 
 `Int` and `UInt8` implement the prelude's `Bitwise` trait: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,
@@ -460,14 +463,64 @@ everywhere. Its operations wrap and never fail, like Int's:
   `200 + 100` is `44`. Division or remainder by zero gives 0.
 - There is no negation: `-byte` is an error that says to write `0 - byte`.
 - Nothing converts implicitly. `byte + count`, with `count` an `Int`, is a type
-  error whose help names `to_int()` and `to_uint8()`; for an `Int` local that
-  came from a lone literal it also suggests declaring `var total: UInt8 = 0`.
-- `byte.to_int()` always succeeds. `count.to_uint8()` is an `Option[UInt8]`,
-  `None` outside 0 to 255, and `text.parse_uint8()` is `parse_int` followed by
-  `to_uint8`. `byte.to_string()` and `"${byte}"` give decimal digits.
+  error whose help names `to_int()`, `to_uint8()` (an `Option`),
+  `clamped_to_uint8()` and `wrapped_to_uint8()`; for an `Int` local that came
+  from a lone literal it also suggests declaring `var total: UInt8 = 0`.
+- `byte.to_int()`, `byte.to_int32()`, `byte.to_float()` and `byte.to_float32()`
+  widen and always succeed. `count.to_uint8()` is an `Option[UInt8]`, `None`
+  outside 0 to 255, while `count.clamped_to_uint8()` saturates and
+  `count.wrapped_to_uint8()` wraps modulo 256; `text.parse_uint8()` is
+  `parse_int` followed by `to_uint8`. `byte.to_string()` and `"${byte}"` give
+  decimal digits.
 - `UInt8` is `Equatable`, `Orderable` (so `max` and `min` work), `Hashable` and
   `Bitwise`, and has every arithmetic trait but `Negatable`. A `fixed record`
   may hold one.
+
+`Int32` is a signed 32-bit integer (`-2147483648` to `2147483647`), declared by
+the base and available everywhere:
+
+- An integer literal takes `Int32` from context (`x: Int32 = 42`, `count + 1`,
+  `[1, 2]` as `List[Int32]`, and literal patterns). A literal bound to a name
+  without an annotation is an `Int`; annotate it to use another width. Out-of-range
+  literals are rejected at compile time.
+- `+`, `-`, `*`, `^` and unary `-` wrap modulo 2^32 (`-INT32_MIN` is
+  `INT32_MIN`). Division and remainder by zero give 0, `INT32_MIN / -1` wraps
+  to `INT32_MIN`, and `INT32_MIN % -1` is 0. `int32: INT32_MIN, INT32_MAX`
+  imports the limits.
+- `to_int32()` returns `Option[Int32]` on `Int` (where a value can be out of
+  range without a rounding question), and is total on `UInt8`; `Int` also has
+  total `clamped_to_int32()` and `wrapped_to_int32()`. On `Int32`, `to_int()`,
+  `to_float()` and `to_float32()` (one rounding) are total, and `to_uint8()`,
+  `clamped_to_uint8()` and `wrapped_to_uint8()` narrow to `UInt8`.
+  `text.parse_int32()` parses with `parse_int`'s strictness.
+- `Int32` implements `Equatable`, `Orderable`, `Hashable`, `Stringable` and all
+  seven arithmetic traits (not `Bitwise`), and fits in a `fixed record`.
+
+`Float32` is an IEEE 754 binary32 single-precision float, declared by the base
+and available everywhere:
+
+- A Float literal takes `Float32` from context (`x: Float32 = 0.1`,
+  `step * 0.5`, `[0.0, 0.5]` as `List[Float32]`), rounds once to the nearest
+  binary32, and is rejected if it would round to infinity. A literal bound to a
+  name without an annotation is a `Float`; annotate it to use `Float32`.
+- `+`, `-`, `*`, `/`, `%`, unary `-` and `^` work through the prelude; division
+  and remainder by zero give `0.0`. `Float32` implements `Equatable`,
+  `Orderable` (every comparison with NaN is false) and `Stringable` (printing
+  the shortest 6-to-9-digit text that reads back to the same 32 bits), and fits
+  in a `fixed record` (not `Hashable`).
+- `is_nan`, `is_finite`, `abs`, `copysign`, `square_root`, `sin`, `cos`, `tan`,
+  `atan2` and `log` compute in `Float` and round back. `truncate`, `floor`,
+  `ceiling` and `round` return `Int` (saturating, 0 for NaN), which composes
+  with integer clamping (`x.round().clamped_to_int32()`,
+  `x.round().clamped_to_uint8()`).
+- `x.to_float()` widens exactly; `d.to_float32()` rounds to nearest (overflow
+  gives infinity); `n.to_float32()` on `Int` rounds once. There is no
+  `parse_float32` yet; `text.parse_float()` followed by `to_float32()` rounds
+  twice in rare halfway cases.
+- `x.to_bits()` reads a `Float`'s or `Float32`'s IEEE bits as a signed `Int`
+  (preserving NaN sign and payload on x86-64 and arm64); `float: float_from_bits`
+  and `float32: float32_from_bits` reconstruct from an `Int` (using the low 32
+  bits for `Float32`).
 
 A sequence of bytes is `Bytes`, in the [`bytes` module](standard_library/README.md#bytes).
 
@@ -1444,13 +1497,13 @@ trait or function with the same spelling cannot redirect it.
 Both operands have the same type `Self` and are evaluated once, left then
 right; an arithmetic result is `Self`. No operator is rewritten into another:
 `!=` calls `not_equals`, `>=` is never a negated `<`, and `a - b` is never
-`a + -b`. Int and Float implement all of these traits, and UInt8 all but
+`a + -b`. Int, Int32, Float and Float32 implement all of these traits, and UInt8 all but
 `Negatable`. `power` is reserved like `add`, so a free function cannot be named
 `power`. String implements
 `Equatable` and `Addable`, and List implements `Equatable`. A type without an
 implementation reports, for example, "receiver does not implement Orderable".
 `Stringable` means only that a value can be converted to a String, with no
-rule about human or program text. Int, Float, String and Bool implement it,
+rule about human or program text. Int, UInt8, Int32, Float, Float32, String and Bool implement it,
 and nothing derives it, so a record is interpolated once its author writes
 the implementation.
 `Orderable` requires `less_than` and defaults the other three; it is never
@@ -1475,7 +1528,7 @@ and gets none.
 
 `Hashable: Equatable` requires `hash(value: Self) -> Int`, and equal values must
 hash equally, so implementing it needs an `Equatable` implementation, written or
-automatic. It is never derived; Int, String, Bool and List of Hashable implement it.
+automatic. It is never derived; Int, UInt8, Int32, String, Bool and List of Hashable implement it.
 
 ### Modules, imports and the prelude
 
@@ -1556,8 +1609,10 @@ and `Result` with their constructors, the operator traits, `Bitwise`,
 `Equatable`, `Hashable`, `Stringable`, `Dict`, the module alias `debug`
 (`debug.log` and `debug.to_string`), the console functions `print`,
 `print_error`, `print_inline` and `print_error_inline`, the generic `max` and
-`min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`),
-UInt8, Float, String (including `parse_uint8`), List, Option and Result. So
+`min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`,
+`to_int32`, `to_float`, `to_float32` and their clamped/wrapped forms), UInt8,
+Int32, Float, Float32, String (including `parse_uint8` and `parse_int32`), List,
+Option and Result. So
 `(42 + 1).to_string().length()`,
 `args.get(1).get_or("none")` and `done.not()` need no import. Other direct
 calls need named imports: console text output is in the prelude, while byte
@@ -1602,8 +1657,8 @@ func main() -> Int:
 
 This exits 194. `Dict[k: Hashable, v]` is an insertion-ordered map from the
 `dict` module; the prelude supplies the type and its methods, and `empty` and
-`dict` come through an import. Int, String, Bool and Lists of keys are keys and
-Float is not. A key type writes `Hashable` (and `Equatable` unless it is
+`dict` come through an import. Int, UInt8, Int32, String, Bool and Lists of keys are keys and
+Float and Float32 are not. A key type writes `Hashable` (and `Equatable` unless it is
 automatic); `Hashable` requires `Equatable`, so nothing else is needed.
 
 `{}` is an empty Dict whose types come from the expected type; without one it
@@ -2127,21 +2182,15 @@ The [`sha1` and `sha256` modules](standard_library/README.md#sha-1-sha-256-and-h
 hash `Bytes` and sign them with HMAC-SHA256, in Blorp.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
-`_base.brp` declares the builtin types `Int`, `UInt8`, `Float`, `String`, `Void` and
-`List`, the unions `Bool`, `Option`, `Result` and `MathError`, and the
-`Equatable`, `Orderable`, `Hashable`, `Stringable` and arithmetic traits; only
-it may declare builtin types. `prelude.brp` is the implicit import of user modules,
-`_methods.brp` that of library modules, and the operation modules
-implement the traits and provide functions, some with `builtin("label")` bodies
-that name a compiler-known operation. The compiler also accepts
-`type Int32 = builtin`, the `int32.*` labels, `type Float32 = builtin`, the
-`float32.*` labels, `float.to_float32`, `int.to_float32`, `float.to_bits` and
-`float.from_bits`, which the library does not declare yet. Where a `Float32` is
-declared, a Float literal takes its type from its context as an integer literal
-does, rounds once to the nearest
-`Float32`, and is an error if it would round to infinity; a Float literal that
-nothing constrains is still a `Float`. The
-[standard library README](standard_library/README.md) owns every contract.
+`_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,
+`Float32`, `String`, `Void` and `List`, the unions `Bool`, `Option`, `Result`
+and `MathError`, and the `Equatable`, `Orderable`, `Hashable`, `Stringable`,
+`Bitwise` and arithmetic traits; only it may declare builtin types.
+`prelude.brp` is the implicit import of user modules, `_methods.brp` that of
+library modules, and the operation modules implement the traits and provide
+functions, some with `builtin("label")` bodies that name a compiler-known
+operation. The [standard library README](standard_library/README.md) owns every
+contract.
 
 Impure `builtin("label", Authority)` declarations are restricted to library
 modules, where `Authority` is the exact permission name (`Console`, `FileRead`,

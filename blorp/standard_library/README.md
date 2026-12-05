@@ -15,7 +15,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure | none |
-| `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure | none |
+| `bool`, `float`, `float32`, `int`, `int32`, `uint8` | number, bit and Boolean operations | pure | none |
 | `bytes`, `string` | byte sequences and text | pure | none |
 | `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure | none |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure | none |
@@ -60,7 +60,7 @@ measurement provenance; current commands use `blorp/standard_library`.
 
 The library root contains three designated foundation modules:
 
-- `_base.brp` owns Int, UInt8, Float, String, Void, List, Bool, Option, Result, the
+- `_base.brp` owns Int, UInt8, Int32, Float, Float32, String, Void, List, Bool, Option, Result, the
   `Equatable`, `Orderable`, `Hashable`, `Stringable` and `Bitwise` traits and the arithmetic traits
   `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable`,
   `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
@@ -96,14 +96,16 @@ so aliases and contextual callable references dispatch by the actual receiver.
 `Orderable` requires `less_than` and defaults `greater_than`, `less_than_or_equal`
 and `greater_than_or_equal` from it; the defaults assume a total order. A library
 module may implement a trait declared in `_base`, or the canonical Equatable, for
-a type declared in `_base`: `int.brp` and `float.brp` implement Equatable,
-Orderable and the seven arithmetic traits (plus `Bitwise` on `Int`), `uint8.brp`
-implements Equatable, Orderable, Hashable, Stringable, Bitwise and six arithmetic
-traits (all but `Negatable`), `string.brp` implements Equatable, Hashable,
-Stringable and Addable, and `list.brp` implements Equatable and Orderable.
+a type declared in `_base`: `int.brp`, `int32.brp`, `float.brp` and
+`float32.brp` implement Equatable, Orderable, Stringable and the seven
+arithmetic traits (plus `Hashable` on `Int` and `Int32`, and `Bitwise` on
+`Int`), `uint8.brp` implements Equatable, Orderable, Hashable, Stringable,
+Bitwise and six arithmetic traits (all but `Negatable`), `string.brp`
+implements Equatable, Hashable, Stringable and Addable, and `list.brp`
+implements Equatable and Orderable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
-interpolation hole that is not already a String calls. Int, UInt8, Float,
-String (as the identity) and Bool (`True` and `False`) implement it (`string.brp`
+interpolation hole that is not already a String calls. Int, UInt8, Int32,
+Float, Float32, String (as the identity) and Bool (`True` and `False`) implement it (`string.brp`
 implements `Stringable` for both `String` and `Bool` so `_methods.brp`'s
 `bool: Bool methods` does not inject `to_string` into every library module).
 Each arithmetic trait has one member: `add`, `subtract`, `multiply`, `divide` and
@@ -157,8 +159,7 @@ declarations; bare cases require `_base: MathError(DivisionByZero, Overflow)`.
 The Float adapter implements the seven arithmetic traits for Float64
 (`Exponentiable` as C's `pow`, `negate` as `multiply(value, -1.0)` so that the
 sign of zero flips), `Equatable`, `Orderable` and `Stringable` (with a builtin
-`to_string`), plus concrete `copysign`, `is_nan`, `is_finite` and `abs`. `copysign` counts a NaN sign as positive, so a NaN's sign bit, which
-differs between x86-64 and arm64, is never observable. `is_nan`
+`to_string`), plus concrete `copysign`, `is_nan`, `is_finite` and `abs`. `copysign` counts a NaN sign as positive so portable arithmetic and constants never observe a NaN's sign bit, which differs between x86-64 and arm64 (`to_bits` exposes the raw bits at run time only). `is_nan`
 uses ordinary self-equality, and `is_finite` compares
 ordinary self-subtraction with zero; neither requires a builtin label.
 Float implements `Orderable`: every comparison with NaN is false, so
@@ -171,7 +172,7 @@ signed Int. For values compared by equality, equal values must have equal hashes
 distinct values may collide. Hashable requires Equatable, written or
 automatic, so a hashed type also has `==`. A hash is never derived.
 String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
-unseeded), UInt8 in `uint8.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
+unseeded), UInt8 in `uint8.brp`, Int32 in `int32.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
 Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
 List in `dict.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
 Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
@@ -427,25 +428,43 @@ Equality is the order's, which can be coarser than `==`. A `SortedList`'s own
 such as Float NaN are placed at the end by `to_sorted_list` and `insert`, so
 ordered queries stay valid; a NaN query finds nothing.
 
-### UInt8
+### UInt8, Int32 and Float32
 
-`UInt8` is declared by `_base.brp` and implemented in `uint8.brp`. `to_uint8`
-lives on `Int` in `int.brp` and `parse_uint8` lives on `String` in `string.brp`;
-the prelude selects each module's own receiver methods, so all of these work
+`UInt8`, `Int32` and `Float32` are declared by `_base.brp` and implemented in
+`uint8.brp`, `int32.brp` and `float32.brp`. Conversions live on their receiver's
+module (`int.brp`, `uint8.brp`, `int32.brp`, `float.brp`, `float32.brp`) and
+parsers (`parse_uint8`, `parse_int32`) live on `String` in `string.brp`; the
+prelude selects each module's own receiver methods, so all of these work
 everywhere:
 
-- `to_int(value: UInt8) -> Int` (in `uint8.brp`) always succeeds.
-- `to_uint8(value: Int) -> Option[UInt8]` (in `int.brp`) is `None` outside 0 to
-  255; there is no wrapping or truncating conversion.
-- `parse_uint8(text: String) -> Option[UInt8]` (in `string.brp`) is `parse_int`
-  followed by `to_uint8`, written in Blorp, with `parse_int`'s strictness.
-- `Equatable`, `Orderable`, `Hashable` (the value as an `Int`), `Stringable`
-  (decimal digits), `Bitwise` (native 8-bit `bit_and`, `bit_or`, `bit_xor`,
-  `bit_not`, `shift_left` and logical `shift_right`, returning `0` for shift
-  counts outside 0 to 7), `Addable`, `Subtractable`, `Multipliable`, `Divisible`,
-  `Modulable` and `Exponentiable`. Arithmetic wraps modulo 256 and division or
-  remainder by zero gives 0. There is no `Negatable`: write `0 - value` for the wrapping result.
-  `Stringable` is here because interpolating a byte needs it, as Int's does.
+- **UInt8 (`uint8.brp`):** `to_int`, `to_int32`, `to_float` and `to_float32`
+  widen infallibly. On `Int`, `to_uint8` returns `Option[UInt8]` (`None` outside
+  0 to 255), `clamped_to_uint8` saturates and `wrapped_to_uint8` wraps modulo
+  256. `parse_uint8` is `parse_int` followed by `to_uint8`. Implements
+  `Equatable`, `Orderable`, `Hashable`, `Stringable`, `Bitwise` (native 8-bit
+  operations; shift counts outside 0 to 7 give 0) and six arithmetic traits (all
+  but `Negatable`: write `0 - value` for the wrapping result).
+- **Int32 (`int32.brp`):** `INT32_MIN` and `INT32_MAX` (explicit import from
+  `int32`). `to_int`, `to_float` (exact) and `to_float32` (one rounding) widen;
+  `to_uint8` (`Option`), `clamped_to_uint8` and `wrapped_to_uint8` narrow via
+  `to_int`. On `Int`, `to_int32` (`Option`), `clamped_to_int32` and
+  `wrapped_to_int32` narrow; `parse_int32` is `parse_int` followed by
+  `to_int32`. Implements `Equatable`, `Orderable`, `Hashable` (`value.to_int()`),
+  `Stringable` and all seven arithmetic traits (`-INT32_MIN` wraps to
+  `INT32_MIN`; division/remainder by zero gives 0; `Exponentiable` wraps through
+  `Int`). Does not implement `Bitwise`.
+- **Float32 (`float32.brp`):** `to_float` widens exactly; `Float.to_float32`
+  rounds to nearest (overflow gives infinity); `Int.to_float32` rounds once.
+  Implements `Equatable`, `Orderable` (NaN comparisons are all false),
+  `Stringable` (6 to 9 significant digits that `strtof` reads back to the same
+  32 bits) and all seven arithmetic traits (`negate` flips `-0.0`; `^` computes
+  in `Float` and rounds back). `is_nan`, `is_finite`, `copysign`, `abs`,
+  `square_root`, `sin`, `cos`, `tan`, `atan2`, `log` and the `Int`-returning
+  roundings `truncate`, `floor`, `ceiling` and `round` delegate to `Float`.
+- **Float bits (`float.brp`, `float32.brp`):** `to_bits` reads IEEE bits as a
+  signed `Int` (preserving NaN sign and payload on x86-64 and arm64); explicit
+  imports `float: float_from_bits` and `float32: float32_from_bits` reconstruct
+  a value from an `Int` (low 32 bits for `Float32`).
 
 ### Bytes
 
@@ -479,7 +498,7 @@ compile-time evaluation. Iterating bytes uses `for byte in data.to_list()`;
 `max[t: Orderable](first, second) -> t` and `min[t: Orderable](first, second) -> t`
 are declared once, in `order.brp`, and the prelude selects them. `_base` cannot
 hold them, because it declares no functions. Both `max(a, b)` and `a.max(b)`
-work for Int, UInt8, Float, Duration, a List of Orderable and any user type that implements
+work for Int, UInt8, Int32, Float, Float32, Duration, a List of Orderable and any user type that implements
 `Orderable`. When neither argument is less, both return `first`. String has no
 `Orderable` yet, so `max` and `min` do not accept Strings.
 
