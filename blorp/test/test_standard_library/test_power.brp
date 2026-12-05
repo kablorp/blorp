@@ -1,12 +1,22 @@
 ---
-The `^` operator and the Exponentiable trait on Int, UInt8 and Float: wrapping
-and negative exponents for Int, the byte for UInt8, C's pow for Float, and code
-bounded by Exponentiable.
+The `^` operator and the Exponentiable trait on Int, UInt8, Int32 and Float:
+wrapping and negative exponents for Int, native wrapping repeated squaring for
+UInt8 and Int32, C's pow for Float, and code bounded by Exponentiable.
 ---
 import:
     float: E, is_nan, log
     int: INT_MAX, INT_MIN
     test: TestSuite
+    ../../src/common/analysis/check/check: check, checked_functions
+    ../../src/common/analysis/check/model:
+        CallTarget(TraitMethod),
+        CheckedCallOperand(ValueOperand),
+        FunctionElaboration(ElaboratedBody),
+        TypeRef(IntegerType),
+        function_calls
+    ../../src/common/analysis/load/load: LibrarySource(LibraryDirectory), load_program_with_sources
+    ../../src/common/syntax/source: label_text
+    ../../src/common/syntax/syntax: IntegerFormat(Int32Format, UInt8Format)
 
 
 private pure func infinity() -> Float:
@@ -47,18 +57,27 @@ private pure func test_power_groups_to_the_right() -> Bool:
         .and(2 ^ -1 + 1 == 1)
 
 
--- 256 divides 2^64, so Int's wrapped power wrapped again is the byte's.
+-- Native UInt8 repeated squaring wraps modulo 256.
 private pure func test_uint8_power_wraps_modulo_256() -> Bool:
-    three: UInt8 = 3
+    zero: UInt8 = 0
+    one: UInt8 = 1
     two: UInt8 = 2
-    top: UInt8 = 255
+    three: UInt8 = 3
     five: UInt8 = 5
     six: UInt8 = 6
+    seven: UInt8 = 7
     eight: UInt8 = 8
+    top: UInt8 = 255
 
-    (three ^ five == 243)
-        .and(three ^ six == 217)
+    (zero ^ zero == 1)
+        .and(three ^ zero == 1)
+        .and(top ^ zero == 1)
+        .and(zero ^ one == 0)
+        .and(two ^ seven == 128)
         .and(two ^ eight == 0)
+        .and(three ^ five == 243)
+        .and(three ^ six == 217)
+        .and(top ^ two == 1)
         .and(top ^ top == 255)
 
 
@@ -96,8 +115,96 @@ private pure func test_code_bounded_by_exponentiable_takes_each_type() -> Bool:
         .and(7.power(2) == 49)
 
 
+private ROOT: String = "build/native-power/main.brp"
+
+
+private func power_stays_in_format(source: String, label: String, expected: IntegerFormat) -> Bool:
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory("blorp/standard_library"),
+            [{ path = ROOT, contents = source }],
+            None
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match check(loaded.program):
+                    Err(_):
+                        False
+                    Ok(checked):
+                        var checked_power: Bool = False
+
+                        for function in checked_functions(checked).functions:
+                            if function.label.label_text() == label:
+                                match function.elaboration:
+                                    ElaboratedBody(body):
+                                        calls = function.function_calls()
+
+                                        all_bindings_native = body.bindings.all(
+                                            pure func(binding) -> Bool: (
+                                                binding.value_type
+                                                == IntegerType(expected)
+                                            )
+                                        )
+
+                                        all_calls_native = calls.all(pure func(call) -> Bool:
+                                            is_trait: Bool = match call.target:
+                                                TraitMethod(_): True
+                                                _: False
+
+                                            operands_native = call.operands.all(
+                                                pure func(operand) -> Bool:
+                                                    match operand:
+                                                        ValueOperand(value):
+                                                            (
+                                                                value.value_type
+                                                                == IntegerType(expected)
+                                                            )
+                                                        _:
+                                                            False
+                                            )
+
+                                            is_trait.and(operands_native)
+                                        )
+
+                                        checked_power = (calls.length() > 0)
+                                            .and(all_bindings_native)
+                                            .and(all_calls_native)
+                                    _:
+                                        void
+
+                        checked_power
+
+
+private func test_int32_and_uint8_power_stay_native() -> Bool:
+    int32_source: String =
+        |pure func raise(base: Int32, exponent: Int32) -> Int32:
+        |    base ^ exponent
+        |func main() -> Int:
+        |    if raise(2, 3) == 8:
+        |        0
+        |    else:
+        |        1
+        |
+
+    uint8_source: String =
+        |pure func raise(base: UInt8, exponent: UInt8) -> UInt8:
+        |    base ^ exponent
+        |func main() -> Int:
+        |    if raise(2, 3) == 8:
+        |        0
+        |    else:
+        |        1
+        |
+
+    power_stays_in_format(int32_source, "int32.power", Int32Format).and(
+        power_stays_in_format(uint8_source, "uint8.power", UInt8Format)
+    )
+
+
 TESTS: TestSuite = {
-    description = "power on Int, UInt8 and Float",
+    description = "power on Int, UInt8, Int32 and Float",
     tests = [
         ("Int power is exact until it wraps", test_int_power_is_exact_until_it_wraps),
         (
@@ -106,6 +213,10 @@ TESTS: TestSuite = {
         ),
         ("power groups to the right", test_power_groups_to_the_right),
         ("UInt8 power wraps modulo 256", test_uint8_power_wraps_modulo_256),
+        (
+            "Int32 and UInt8 power stay native without widening to Int",
+            test_int32_and_uint8_power_stay_native
+        ),
         (
             "Float power follows the IEEE special cases",
             test_float_power_follows_the_ieee_special_cases

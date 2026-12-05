@@ -451,8 +451,9 @@ everywhere:
   `wrapped_to_int32` narrow; `parse_int32` is `parse_int` followed by
   `to_int32`. Implements `Equatable`, `Orderable`, `Hashable` (`value.to_int()`),
   `Stringable` and all seven arithmetic traits (`-INT32_MIN` wraps to
-  `INT32_MIN`; division/remainder by zero gives 0; `Exponentiable` wraps through
-  `Int`). Does not implement `Bitwise`.
+  `INT32_MIN`; division/remainder by zero gives 0; `Exponentiable` uses native
+  32-bit repeated squaring wrapping modulo 2^32, with negative exponents
+  truncating like division). Does not implement `Bitwise`.
 - **Float32 (`float32.brp`):** `to_float` widens exactly; `Float.to_float32`
   rounds to nearest (overflow gives infinity); `Int.to_float32` rounds once.
   Implements `Equatable`, `Orderable` (NaN comparisons are all false),
