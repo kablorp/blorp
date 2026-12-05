@@ -2,11 +2,13 @@ import:
     bool: and
     test: TestSuite
     ../../../../src/common/analysis/check/check as check_phase: check
+    ../../../../src/common/analysis/check/render: render_failure
     ../../../support/input: checked_source, setup_diagnostic
     ../../../support/module_input:
         FOUNDATION_TYPES,
         ModuleInput,
         TestFoundation,
+        parse_modules,
         parse_modules_with_base
 
 
@@ -31,6 +33,22 @@ private pure func rejects_span(
                 and(diagnostic.span.start == start, diagnostic.span.end == end),
                 and(diagnostic.message == message, diagnostic.help == help)
             )
+
+
+private pure func rejects_at(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    rejects_span(
+        prefix + marked + suffix,
+        prefix.length(),
+        prefix.length() + marked.length(),
+        message,
+        help
+    )
 
 
 private pure func accepts(source: String) -> Bool:
@@ -426,20 +444,279 @@ pure func test_error_rendering_on_implicit_type_parameter() -> Bool:
         "`int` is a lowercase type parameter; if you meant concrete `Int`, capitalize it (or use a value typed as `int`)"
     )
 
-    uppercase_not_hinted_ok: Bool = rejects_with(
+    uppercase_rejected_ok: Bool = rejects_with(
         uppercase_param,
-        "expression does not match the expected type",
-        "use a value already typed as this declaration's type parameter"
+        "a type parameter is written in lower_snake_case",
+        "write `uint8`"
     )
 
     and(
         and(and(mismatch_ok, int_hint_ok), return_hint_ok),
-        and(conflict_hint_ok, uppercase_not_hinted_ok)
+        and(conflict_hint_ok, uppercase_rejected_ok)
+    )
+
+
+-- Uppercase type parameter names are rejected across func, record, union,
+-- and implements headers with a lower_snake_case suggestion at exact spans.
+pure func test_uppercase_type_parameters_rejected_in_headers() -> Bool:
+    impl_prefix: String =
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |record Box[t] {
+        |    value: t,
+        |}
+        |implements Tag for Box[
+
+    and(
+        and(
+            rejects_at(
+                "pure func id[",
+                "T",
+                "](x: T) -> T:\n    x\npure func main() -> Int:\n    id(0)\n",
+                "a type parameter is written in lower_snake_case",
+                "write `t`"
+            ),
+            rejects_at(
+                "record Box[",
+                "T",
+                "] {\n    value: T,\n}\npure func main() -> Int:\n    0\n",
+                "a type parameter is written in lower_snake_case",
+                "write `t`"
+            )
+        ),
+        and(
+            rejects_at(
+                "union Choice[",
+                "Value",
+                "]:\n    Pick(Value)\npure func main() -> Int:\n    0\n",
+                "a type parameter is written in lower_snake_case",
+                "write `value`"
+            ),
+            rejects_at(
+                impl_prefix,
+                "T",
+                ": Tag]:\n    pure func tag(self: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+                "a type parameter is written in lower_snake_case",
+                "write `t`"
+            )
+        )
+    )
+
+
+-- Unbounded type parameters in free-function `[...]` headers are rejected at
+-- the offending parameter's span, before later unknown-bound checks.
+pure func test_unbounded_free_function_brackets_rejected() -> Bool:
+    tag: String =
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |
+
+    and(
+        and(
+            rejects_at(
+                "pure func id[",
+                "a",
+                "](x: a) -> a:\n    x\npure func main() -> Int:\n    id(0)\n",
+                "unbounded type parameter `a` does not belong in `[...]`",
+                "remove `a` from `[...]`; only bounded type parameters are declared in brackets"
+            ),
+            rejects_at(
+                tag + "pure func pick[a: Tag, ",
+                "b",
+                "](x: a, y: b) -> a:\n    x\npure func main() -> Int:\n    0\n",
+                "unbounded type parameter `b` does not belong in `[...]`",
+                "remove `b` from `[...]`; only bounded type parameters are declared in brackets"
+            )
+        ),
+        rejects_at(
+            "pure func pick[",
+            "a",
+            ", b: Unknown](x: a, y: b) -> a:\n    x\npure func main() -> Int:\n    0\n",
+            "unbounded type parameter `a` does not belong in `[...]`",
+            "remove `a` from `[...]`; only bounded type parameters are declared in brackets"
+        )
+    )
+
+
+-- Bounded type parameters declared in `[...]` must appear in the function's
+-- parameter types or return type; return-only, callable, and tuple uses are accepted.
+pure func test_unreferenced_bounded_function_parameter_rejected() -> Bool:
+    tag: String =
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |
+
+    accepted_forms: String =
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |implements Tag for Int:
+        |    pure func tag(self: Self) -> Int:
+        |        self
+        |pure func make_empty[a: Tag]() -> List[a]:
+        |    []
+        |pure func call_input[a: Tag](f: pure (a) -> Int) -> Int:
+        |    0
+        |pure func call_result[a: Tag](f: pure (Int) -> a) -> Int:
+        |    0
+        |pure func tuple_input[a: Tag](pair: (Int, a)) -> Int:
+        |    0
+        |pure func tuple_return[a: Tag](x: Int) -> List[(Int, a)]:
+        |    []
+        |pure func main() -> Int:
+        |    items: List[Int] = make_empty()
+        |    pairs: List[(Int, Int)] = tuple_return(0)
+        |    0
+        |
+
+    and(
+        and(
+            rejects_at(
+                tag + "pure func bad[",
+                "a",
+                ": Tag](x: Int) -> Int:\n    x\npure func main() -> Int:\n    bad(0)\n",
+                "type parameter `a` is not used in the function signature",
+                "remove `a` from `[...]` or use it in a parameter or return type"
+            ),
+            rejects_at(
+                tag + "pure func bad[a: Tag, ",
+                "b",
+                ": Tag](x: a) -> a:\n    x\npure func main() -> Int:\n    0\n",
+                "type parameter `b` is not used in the function signature",
+                "remove `b` from `[...]` or use it in a parameter or return type"
+            )
+        ),
+        accepts(accepted_forms)
+    )
+
+
+-- In `alias.Type[args]`, the module alias does not count as mentioning a type
+-- parameter of the same name, while a type argument does.
+pure func test_qualified_type_mentions_type_parameter_only_in_arguments() -> Bool:
+    helper: String =
+        |record Foo {
+        |    value: Int,
+        |}
+        |record Box[t] {
+        |    value: t,
+        |}
+        |
+
+    accepted_root: String =
+        |import:
+        |    ./helper as a
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |pure func takes_box[a: Tag](box: a.Box[a]) -> Int:
+        |    0
+        |pure func main() -> Int:
+        |    0
+        |
+
+    rejected_prefix: String =
+        |import:
+        |    ./helper as a
+        |trait Tag:
+        |    pure func tag(self: Self) -> Int
+        |pure func takes_foo[
+
+    rejected_root: String = (
+        rejected_prefix
+        + "a: Tag](foo: a.Foo) -> Int:\n    0\npure func main() -> Int:\n    0\n"
+    )
+
+    accepted_ok: Bool = match parse_modules([
+        { source = accepted_root, targets = [1] },
+        { source = helper, targets = [] }
+    ]):
+        Ok(parsed): check(parsed).is_ok()
+        Err(_): False
+
+    rejected_ok: Bool = match parse_modules([
+        { source = rejected_root, targets = [1] },
+        { source = helper, targets = [] }
+    ]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    first = render_failure(failure).first
+
+                    and(
+                        and(
+                            first.span.start == rejected_prefix.length(),
+                            first.span.end == rejected_prefix.length() + 1
+                        ),
+                        and(
+                            (
+                                first.message
+                                == "type parameter `a` is not used in the function signature"
+                            ),
+                            (
+                                first.help
+                                == "remove `a` from `[...]` or use it in a parameter or return type"
+                            )
+                        )
+                    )
+
+    and(accepted_ok, rejected_ok)
+
+
+-- `GenericMain` takes precedence over free-function `[...]` and bound checks.
+pure func test_generic_main_precedes_bracket_and_bound_validation() -> Bool:
+    and(
+        rejects_at(
+            "func main[",
+            "a",
+            ": Unknown](x: a) -> Int:\n    0\n",
+            "main cannot be generic",
+            "declare main() -> Int: without type parameters"
+        ),
+        rejects_at(
+            "func main[",
+            "a",
+            "](x: a) -> Int:\n    0\n",
+            "main cannot be generic",
+            "declare main() -> Int: without type parameters"
+        )
+    )
+
+
+-- Trait and implementation methods declaring `[a]` keep their method-specific
+-- errors rather than free-function unbounded-bracket advice.
+pure func test_method_brackets_keep_method_specific_rejections() -> Bool:
+    trait_prefix: String =
+        |trait Peek:
+        |    pure func${" "}
+
+    impl_prefix: String =
+        |trait Peek:
+        |    pure func peek(self: Self) -> Int
+        |implements Peek for Int:
+        |    pure func peek[
+
+    and(
+        rejects_at(
+            trait_prefix,
+            "peek",
+            "[a](self: Self) -> a\npure func main() -> Int:\n    0\n",
+            "trait methods cannot declare type parameters",
+            "use Self and ordinary concrete parameter types"
+        ),
+        rejects_at(
+            impl_prefix,
+            "a",
+            "](self: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+            "implementation methods cannot introduce type parameters",
+            "declare all parameters on the implementation receiver and use them in each method"
+        )
     )
 
 
 TESTS: TestSuite = {
-    description = "Lowercase generics and implicit free-function type parameters (Landing 1)",
+    description = "Lowercase generics and implicit free-function type parameters",
     tests = [
         (
             "lowercase type parameters and foundation unions check",
@@ -484,6 +761,30 @@ TESTS: TestSuite = {
         (
             "error rendering on implicit type parameter",
             test_error_rendering_on_implicit_type_parameter
+        ),
+        (
+            "uppercase type parameters rejected in headers",
+            test_uppercase_type_parameters_rejected_in_headers
+        ),
+        (
+            "unbounded free-function brackets rejected",
+            test_unbounded_free_function_brackets_rejected
+        ),
+        (
+            "unreferenced bounded function parameter rejected",
+            test_unreferenced_bounded_function_parameter_rejected
+        ),
+        (
+            "qualified type mentions type parameter only in arguments",
+            test_qualified_type_mentions_type_parameter_only_in_arguments
+        ),
+        (
+            "generic main precedes bracket and bound validation",
+            test_generic_main_precedes_bracket_and_bound_validation
+        ),
+        (
+            "method brackets keep method-specific rejections",
+            test_method_brackets_keep_method_specific_rejections
         )
     ]
 }

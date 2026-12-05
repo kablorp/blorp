@@ -178,7 +178,7 @@ Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
 Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Color and Style in
 `style.brp`, Modifiers, Key, MouseButton, MouseAction and MouseReport in
 `keys.brp`, and MouseMode, ScreenModes and TerminalSize in `terminal.brp`. The
-compiler's `Dict[K, V]` (`K: Hashable`) uses this method
+compiler's `Dict[k, v]` (`k: Hashable`) uses this method
 for home slots and still compares keys by equality when probing collisions.
 
 `Int` and `Float` are declared once in `_base.brp`. Other
@@ -203,7 +203,7 @@ Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
 the width gives 0.
 
 `random.brp` has the pure SplitMix64 generator `Random`: `seeded`, `next_int`,
-`next_below`, `next_float` (each returning `RandomDraw[T] { value, next }`) and
+`next_below`, `next_float` (each returning `RandomDraw[t] { value, next }`) and
 `split` (returning `RandomSplit { parent, child }`, deriving a gamma for `child`
 as Java's `SplittableRandom` does).
 It matches that class draw for draw, and is not cryptographic. It also has the
@@ -294,8 +294,8 @@ These ordinary source helpers are loops. `map` and `filter` append to a local
 accumulator that each append consumes, so they visit every element once, grow
 the result in place and use constant C stack.
 
-`parallel_list.brp` declares `parallel(values: List[A], pipeline: pure
-(ParallelList[A]) -> ParallelList[B]) -> List[B]` and the `ParallelList`
+`parallel_list.brp` declares `parallel(values: List[a], pipeline: pure
+(ParallelList[a]) -> ParallelList[b]) -> List[b]` and the `ParallelList`
 operations `map` and `filter`, which the prelude selects. Each is a thin
 wrapper over a private native, `concurrency.parallel_map` or
 `concurrency.parallel_filter`, that applies its callback to each element,
@@ -304,8 +304,8 @@ allocates its result once, sized to the input. A `concurrent:` block calls no
 library function.
 
 List literals are supported. `set_index(values, index, value)` returns
-`Option[List[T]]`: `Some(updated)` for a valid index, or `None` for a negative
-or out-of-bounds index. `set(values, index, value)` returns `List[T]`:
+`Option[List[t]]`: `Some(updated)` for a valid index, or `None` for a negative
+or out-of-bounds index. `set(values, index, value)` returns `List[t]`:
 the updated value for a valid index, or the original value unchanged otherwise.
 Replacement arguments are evaluated eagerly in both APIs, including invalid
 indices. Updates have value semantics: an update does not change an earlier
@@ -321,7 +321,7 @@ work is linear in the output bytes and the C stack is constant.
 
 ### Dict
 
-`dict.brp` declares `Dict[K: Hashable, V]`, a union with one private variant:
+`dict.brp` declares `Dict[k: Hashable, v]`, a union with one private variant:
 an insertion-ordered map over parallel Lists and an open-addressing index. Int,
 String, Bool and Lists of keys are keys; a record or private-variant union key
 writes its own `Hashable` and
@@ -338,7 +338,7 @@ reached as `import: dict as dict_ops`. All functions are pure.
 
 Literals need no import. `{}` is `empty()` and takes its key and value types from
 the expected type; without one it is rejected with "an empty Dict needs its
-type", so write `name: Dict[K, V] = {}`. `{k1 => v1, k2 => v2}`, with an optional
+type", so write `name: Dict[k, v] = {}`. `{k1 => v1, k2 => v2}`, with an optional
 trailing comma, is `dict(2)` then `set(k1, v1)` and `set(k2, v2)`, left
 to right and each key before its value, so a repeated key keeps its first
 position and its last value. Checking calls these functions of this module by
@@ -347,15 +347,15 @@ cost.
 
 | Function | Contract |
 | --- | --- |
-| `empty[K: Hashable, V]() -> Dict[K, V]` | No entries. |
-| `dict[K: Hashable, V](initial_capacity) -> Dict[K, V]` | Room for `initial_capacity` entries before the index grows; at most 1,048,576 are reserved, a larger or negative count is only a hint. |
-| `get(self, key) -> Option[V]`, `get_or(self, key, default) -> V`, `contains(self, key) -> Bool` | O(1) average lookups; a missing key is `None` or the eagerly evaluated default. |
-| `set(self, key, value) -> Dict[K, V]` | Insert, or replace the value and keep the key's position. O(1) amortized. |
-| `remove(self, key) -> Dict[K, V]` | Without the key, order of the rest kept; unchanged when absent. O(1) amortized. |
-| `keys(self) -> List[K]`, `values(self) -> List[V]`, `entries(self) -> List[(K, V)]` | Live entries in first-insertion order; a key removed and set again goes last. |
+| `empty[k: Hashable]() -> Dict[k, v]` | No entries. |
+| `dict[k: Hashable](initial_capacity) -> Dict[k, v]` | Room for `initial_capacity` entries before the index grows; at most 1,048,576 are reserved, a larger or negative count is only a hint. |
+| `get(self, key) -> Option[v]`, `get_or(self, key, default) -> v`, `contains(self, key) -> Bool` | O(1) average lookups; a missing key is `None` or the eagerly evaluated default. |
+| `set(self, key, value) -> Dict[k, v]` | Insert, or replace the value and keep the key's position. O(1) amortized. |
+| `remove(self, key) -> Dict[k, v]` | Without the key, order of the rest kept; unchanged when absent. O(1) amortized. |
+| `keys(self) -> List[k]`, `values(self) -> List[v]`, `entries(self) -> List[(k, v)]` | Live entries in first-insertion order; a key removed and set again goes last. |
 | `length(self) -> Int`, `is_empty(self) -> Bool` | The live entry count, in O(1). |
 
-`Equatable` for `Dict[K: Hashable, V: Equatable]` compares lengths, then looks up
+`Equatable` for `Dict[k: Hashable, v: Equatable]` compares lengths, then looks up
 each key of one Dict in the other, whatever the order. A Dict is not
 `Hashable`, and Float is not a key. An update to a uniquely owned
 Dict appends to or sets its field Lists in place; a shared Dict copies on write.
@@ -369,20 +369,20 @@ The combined library also supplies these ordinary pure helpers:
 
 | Function | Contract |
 | --- | --- |
-| `get_or[T](values, index, default) -> T` | Return the indexed value or the eagerly evaluated default. |
-| `is_empty[T](values) -> Bool` | Test whether the length is zero. |
-| `last[T](values) -> Option[T]` | Return the last element, or None for an empty List. |
-| `take[T](values, count) -> List[T]` | Keep a prefix, clamping count to `0..length`. |
-| `drop[T](values, count) -> List[T]` | Remove a prefix with the same clamping. |
-| `remove[T](values, index) -> Option[List[T]]` | Remove exactly one valid element; invalid indexes return None. |
-| `slice[T](values, start, end) -> List[T]` | Keep `start` up to, not including, `end`. Both bounds clamp to `0..length` and an `end` before `start` gives an empty List, so it never fails. |
-| `starts_with[Element: Equatable](values, prefix) -> Bool` | Whether the leading elements equal `prefix`; every List starts with `[]`. |
-| `index_of[Element: Equatable](values, needle) -> Option[Int]` | The index of the first element equal to `needle`, or None. |
-| `reverse[T](values) -> List[T]` | Reverse element order. |
-| `find[T](values, predicate: pure (T) -> Bool) -> Option[T]` | Return the first match in input order and skip later elements. |
-| `all[T](values, predicate: pure (T) -> Bool) -> Bool` | Stop at the first False; empty input returns True. |
-| `sort[T: Orderable](values) -> List[T]` | Stable ascending order, each element its own key; `sort_by` with the element as the key. |
-| `sort_by[T, Key: Orderable](values, key: pure (T) -> Key) -> List[T]` | Stable ascending key order; equal keys retain input order. Keys not ordered with themselves, such as Float NaN, sort after all ordered keys in their input order. |
+| `get_or(values, index, default) -> t` | Return the indexed value or the eagerly evaluated default. |
+| `is_empty(values) -> Bool` | Test whether the length is zero. |
+| `last(values) -> Option[t]` | Return the last element, or None for an empty List. |
+| `take(values, count) -> List[t]` | Keep a prefix, clamping count to `0..length`. |
+| `drop(values, count) -> List[t]` | Remove a prefix with the same clamping. |
+| `remove(values, index) -> Option[List[t]]` | Remove exactly one valid element; invalid indexes return None. |
+| `slice(values, start, end) -> List[t]` | Keep `start` up to, not including, `end`. Both bounds clamp to `0..length` and an `end` before `start` gives an empty List, so it never fails. |
+| `starts_with[element: Equatable](values, prefix) -> Bool` | Whether the leading elements equal `prefix`; every List starts with `[]`. |
+| `index_of[element: Equatable](values, needle) -> Option[Int]` | The index of the first element equal to `needle`, or None. |
+| `reverse(values) -> List[t]` | Reverse element order. |
+| `find(values, predicate: pure (t) -> Bool) -> Option[t]` | Return the first match in input order and skip later elements. |
+| `all(values, predicate: pure (t) -> Bool) -> Bool` | Stop at the first False; empty input returns True. |
+| `sort[t: Orderable](values) -> List[t]` | Stable ascending order, each element its own key; `sort_by` with the element as the key. |
+| `sort_by[key: Orderable](values, key: pure (t) -> key) -> List[t]` | Stable ascending key order; equal keys retain input order. Keys not ordered with themselves, such as Float NaN, sort after all ordered keys in their input order. |
 
 Inputs are borrowed; returned managed values retain independent ownership and
 older aliases remain valid. Predicate/key callbacks may capture immutable data.
@@ -475,7 +475,7 @@ compile-time evaluation. Iterating bytes uses `for byte in data.to_list()`;
 
 ### Largest and smallest
 
-`max[T: Orderable](first, second) -> T` and `min[T: Orderable](first, second) -> T`
+`max[t: Orderable](first, second) -> t` and `min[t: Orderable](first, second) -> t`
 are declared once, in `order.brp`, and the prelude selects them. `_base` cannot
 hold them, because it declares no functions. Both `max(a, b)` and `a.max(b)`
 work for Int, UInt8, Float, Duration, a List of Orderable and any user type that implements
@@ -484,7 +484,7 @@ work for Int, UInt8, Float, Duration, a List of Orderable and any user type that
 
 ### List membership
 
-`contains[Element: Equatable](values: List[Element], needle: Element) -> Bool`
+`contains[element: Equatable](values: List[element], needle: element) -> Bool`
 compares each element with the needle using `==`, in element/needle order, and
 stops at the first match. It uses the selected equality implementation. String,
 named record and nested List elements work when they satisfy that bound;
@@ -501,7 +501,7 @@ built against both; that constraint is gone. The internal `list.set` builtin imp
 no-op-on-invalid update; checked `set_index` is an ordinary function. The desired
 later rename to checked `set` and no-op `set_or_keep` updates this library
 and all callers together.
-The base module provides the ordinary generic `Result[Value, Error]` union with
+The base module provides the ordinary generic `Result[value, error]` union with
 `Ok` and `Err`; it has no compiler-specific behavior.
 
 Bool and MathError are fixed unions and Option and Result are ordinary unions,
@@ -510,7 +510,7 @@ with their constructors and `MathError` by type name through the prelude.
 `option.brp` provides `is_some`, `is_none`, eager `get_or`, eager `to_result`,
 `map` and `and_then`; `result.brp` provides `is_ok`, `is_err`, eager `get_or`,
 `to_option`, `map`, `map_err` and `and_then`, plus `Equatable` and `Hashable`
-for `Void` (unlocking equality on `Result[Void, E: Equatable]`, `Option[Void]`
+for `Void` (unlocking equality on `Result[Void, e: Equatable]`, `Option[Void]`
 and `List[Void]`). These are ordinary generic pure functions over the existing
 base unions. The prelude selects both modules' methods, so a user module calls
 them as methods, as in `args.get(1).get_or("none")`, without an import. A direct
@@ -521,11 +521,11 @@ from `_methods.brp`, except in the three modules `_methods` imports.
 The five callback signatures keep their type parameters independent:
 
 ```blorp
-pure func map[T, U](self: Option[T], callback: pure (T) -> U) -> Option[U]
-pure func and_then[T, U](self: Option[T], callback: pure (T) -> Option[U]) -> Option[U]
-pure func map[T, U, E](self: Result[T, E], callback: pure (T) -> U) -> Result[U, E]
-pure func map_err[T, E, F](self: Result[T, E], callback: pure (E) -> F) -> Result[T, F]
-pure func and_then[T, U, E](self: Result[T, E], callback: pure (T) -> Result[U, E]) -> Result[U, E]
+pure func map(self: Option[t], callback: pure (t) -> u) -> Option[u]
+pure func and_then(self: Option[t], callback: pure (t) -> Option[u]) -> Option[u]
+pure func map(self: Result[t, e], callback: pure (t) -> u) -> Result[u, e]
+pure func map_err(self: Result[t, e], callback: pure (e) -> f) -> Result[t, f]
+pure func and_then(self: Result[t, e], callback: pure (t) -> Result[u, e]) -> Result[u, e]
 ```
 
 Pass a pure named function, a pure lambda with immutable data captures, or
@@ -921,9 +921,9 @@ A caller that mixes operations writes its own error union and wraps with a
   its path. A signal, `abort()` or a stack overflow can still leave the
   directory behind.
 - `with_reader(path, body, on_error)` opens a file under `read_bytes`'s rules,
-  lends a `Reader` synchronously to `body: scoped (Reader) -> Result[T, E]`,
+  lends a `Reader` synchronously to `body: scoped (Reader) -> Result[t, e]`,
   closes it once and returns the body's result. The pure `on_error` converts
-  an open `ReadError` into `E`. Read-only close failures are ignored. No public
+  an open `ReadError` into `e`. Read-only close failures are ignored. No public
   constructor, projection or close operation exists. Reader values cannot
   escape through results, storage, generic arguments or retained callbacks;
   owned data returned by the body remains valid after close.
@@ -935,10 +935,10 @@ A caller that mixes operations writes its own error union and wraps with a
   Chunks have no character or line boundaries, and invalid UTF-8 is ordinary
   byte data. EINTR retries; each short nonempty read is returned immediately.
 - `with_atomic_writer(path, body, on_error)` lends a `Writer` synchronously to
-  `body: scoped (Writer) -> Result[T, E]`, with the same path resolution,
+  `body: scoped (Writer) -> Result[t, e]`, with the same path resolution,
   symlink, mode, ownership, atomic replacement and durability limits as
   `write_bytes`. The pure `on_error` converts begin or finish `WriteError`
-  into `E`. Body `Err` discards output and preserves the body error even if
+  into `e`. Body `Err` discards output and preserves the body error even if
   cleanup fails. Body `Ok` publishes only after successful writes, file flush
   and close, then returns the body's value. A directory flush error may occur
   after the rename has published the replacement. Writer has the same loan
@@ -951,8 +951,8 @@ A caller that mixes operations writes its own error union and wraps with a
   scope publish a partial replacement.
 - `fold_lines(path, initial, step, on_error)` folds `step` over a file's lines
   in order, reading a block at a time, so memory follows the longest line and
-  never the file. It is generic in the fold's accumulator `T` and error `E`:
-  `step: scoped (T, String) -> Result[T, E]` takes the accumulator and the next line,
+  never the file. It is generic in the fold's accumulator `t` and error `e`:
+  `step: scoped (t, String) -> Result[t, e]` takes the accumulator and the next line,
   and `on_error` converts this library's own `ReadError`, as in
   `with_temporary_directory`. A line ends at LF and one CR just before it is
   removed; a last line without LF counts and an empty file has no lines. The

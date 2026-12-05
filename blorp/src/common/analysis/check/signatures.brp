@@ -134,6 +134,7 @@ import:
         type_access,
         local_type_parameters,
         collect_implicit_type_parameters,
+        mentions_type_parameter,
         parameter_requirements,
         resolve_bounds,
         annotated_types
@@ -145,11 +146,16 @@ import:
             InvalidResolvedParameter,
             UnlentRejection
         ),
-        SignatureError(GenericMain, MainHasParameters, MainParameterType, MainReturnType),
+        SignatureError(
+            GenericMain,
+            UnboundedFunctionTypeParameter,
+            UnusedFunctionTypeParameter,
+            MainHasParameters,
+            MainParameterType,
+            MainReturnType
+        ),
         checker_invariant,
         or_checker_invariant,
-        type_declaration_error,
-        TypeDeclarationError(TypeParameterTypeNameConflict),
         trait_error,
         TraitError(
             DuplicateReceiverParameter,
@@ -791,9 +797,7 @@ pure func validate_builtin_body(
 -- Families have no parameter identity domain. Validate their source names here;
 -- each actual body receives its own identities only during normalization.
 private pure func receiver_parameters(
-    parameters: List[ParsedTypeParameter],
-    scope: TypeScope,
-    self_name: NameId
+    parameters: List[ParsedTypeParameter]
 ) -> Result[Void, CheckError]:
     var seen: List[WrittenName] = []
     var failure: Option[CheckError] = None
@@ -806,26 +810,8 @@ private pure func receiver_parameters(
                 )
 
         if failure.is_none():
-            if parameter.name.id == self_name:
-                failure = Some(
-                    type_declaration_error(
-                        parameter.name.span,
-                        TypeParameterTypeNameConflict(parameter.name.id)
-                    )
-                )
-            else:
-                match scope.namespace.named_type(scope.module, parameter.name.id):
-                    Some(_):
-                        failure = Some(
-                            type_declaration_error(
-                                parameter.name.span,
-                                TypeParameterTypeNameConflict(parameter.name.id)
-                            )
-                        )
-                    None:
-                        seen = seen.append(parameter.name)
-
-        if failure.is_some():
+            seen = seen.append(parameter.name)
+        else:
             break
 
     match failure:
@@ -868,10 +854,7 @@ private pure func implementation_header(
             )
         )
 
-    fresh ?= row.header.type_parameters.receiver_parameters(
-        scope,
-        parsed.names.contextual_words().self_word
-    )
+    fresh ?= row.header.type_parameters.receiver_parameters()
 
     bounds ?= row.header.type_parameters.resolve_bounds(scope)
 
@@ -1253,7 +1236,6 @@ private pure func resolve_free_function(
     owner: TypeParameterOwner = FunctionDeclaration(row.id)
 
     explicit ?= row.declaration.type_parameters.local_type_parameters(owner, scope)
-    bounds ?= row.declaration.type_parameters.resolve_bounds(explicit)
     var gathered = explicit.parameters
 
     for parameter in row.declaration.parameters:
@@ -1274,6 +1256,9 @@ private pure func resolve_free_function(
         None:
             Ok(void)
 
+    _: Void ?= row.declaration.validate_explicit_function_parameters()
+    bounds ?= row.declaration.type_parameters.resolve_bounds(parameters)
+
     row.declaration.resolve_signature(
         row.id,
         label,
@@ -1284,3 +1269,45 @@ private pure func resolve_free_function(
         designated,
         bounds.uses
     )
+
+
+-- Free-function `[...]` headers declare only bounded type parameters that
+-- appear in the function's parameter types or return type.
+private pure func validate_explicit_function_parameters(
+    declaration: ParsedFunction
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for parameter in declaration.type_parameters:
+        if parameter.bounds.is_empty():
+            failure = Some(
+                signature_error(
+                    parameter.name.span,
+                    UnboundedFunctionTypeParameter(parameter.name.id)
+                )
+            )
+
+            break
+
+        in_parameters = declaration.parameters.any(pure func(formal) -> Bool:
+            formal.type_name.mentions_type_parameter(parameter.name.id)
+        )
+
+        if in_parameters.not():
+            in_return: Bool = match declaration.return_type:
+                Some(written): written.mentions_type_parameter(parameter.name.id)
+                None: False
+
+            if in_return.not():
+                failure = Some(
+                    signature_error(
+                        parameter.name.span,
+                        UnusedFunctionTypeParameter(parameter.name.id)
+                    )
+                )
+
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)

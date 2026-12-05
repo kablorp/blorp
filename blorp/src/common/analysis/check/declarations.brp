@@ -56,7 +56,6 @@ import:
         TypeDeclarationError(
             DuplicateRecordField,
             DuplicateTypeParameter,
-            TypeParameterTypeNameConflict,
             GrowingRecursiveType,
             NonFixedPayload,
             NonFixedField,
@@ -206,8 +205,8 @@ pure func local_type_parameters(
     written.declare_type_parameters(owner, { module_scope | parameters = [] })
 
 
--- Declares the type parameters in order; each name is new and is not already
--- a visible type.
+-- Declares the type parameters in order; each name is distinct (lowercase
+-- type parameters cannot collide with CapitalizedCamelCase concrete types).
 private pure func declare_type_parameters(
     written: List[ParsedTypeParameter],
     owner: TypeParameterOwner,
@@ -229,24 +228,10 @@ private pure func declare_type_parameters(
                         )
                     )
                 None:
-                    if (
-                        scope.namespace
-                            .named_type(scope.module, name.id)
-                            .is_none()
-                    ):
-                        written.declare_type_parameters(
-                            owner,
-                            { scope |
-                                parameters = scope.parameters.append({ name = name, id = id })
-                            }
-                        )
-                    else:
-                        Err(
-                            type_declaration_error(
-                                name.span,
-                                TypeParameterTypeNameConflict(name.id)
-                            )
-                        )
+                    written.declare_type_parameters(
+                        owner,
+                        { scope | parameters = scope.parameters.append({ name = name, id = id }) }
+                    )
 
 
 pure func declared_parameters(scope: TypeScope) -> List[TypeParameterId]:
@@ -290,6 +275,21 @@ private pure func collect_implicit_in_types(
         gathered = written.collect_implicit_type_parameters(owner, gathered)
 
     gathered
+
+
+-- Whether `written` references the lowercase type parameter `name`.
+pure func mentions_type_parameter(written: TypeSyntax, name: NameId) -> Bool:
+    match written:
+        TypeParameterSyntax(found):
+            found.id == name
+        AtomicType(_):
+            False
+        AppliedType(_, children, _) | QualifiedType(_, children, _) | TupleTypeSyntax(children, _):
+            children.any(pure func(child: TypeSyntax) -> Bool: child.mentions_type_parameter(name))
+        CallableTypeSyntax(_, inputs, result, _):
+            inputs
+                .any(pure func(child: TypeSyntax) -> Bool: child.mentions_type_parameter(name))
+                .or(result.mentions_type_parameter(name))
 
 
 -- Each parameter's bounds, in order, and the names they use.
@@ -495,29 +495,20 @@ private pure func resolve_atomic_type(
         Some(binding):
             Ok(ResolvedTypeTerm(binding.value_type, uses.append(name.name_use(binding.referent))))
         None:
-            match scope.parameters.lookup_type_parameter(name.id):
-                Some(parameter):
-                    Ok(
-                        ResolvedTypeTerm(
-                            ParameterType(parameter.id),
-                            uses.append(name.name_use(TypeParameterReferent(parameter.id)))
-                        )
-                    )
-                None:
-                    match scope.resolve_head(name, UnknownType(name.id)):
-                        Ok(head):
-                            match scope.resolve_atomic_head(head, name):
-                                Ok(value_type):
-                                    Ok(
-                                        ResolvedTypeTerm(
-                                            value_type,
-                                            uses.append(name.name_use(TypeReferent(head)))
-                                        )
-                                    )
-                                Err(error):
-                                    Err(error)
+            match scope.resolve_head(name, UnknownType(name.id)):
+                Ok(head):
+                    match scope.resolve_atomic_head(head, name):
+                        Ok(value_type):
+                            Ok(
+                                ResolvedTypeTerm(
+                                    value_type,
+                                    uses.append(name.name_use(TypeReferent(head)))
+                                )
+                            )
                         Err(error):
                             Err(error)
+                Err(error):
+                    Err(error)
 
 
 -- A head applied to written arguments; the head's own arity rules.

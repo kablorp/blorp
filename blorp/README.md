@@ -213,12 +213,12 @@ The case of a declared name says what it is, and the compiler enforces it:
 
 | Names | Form | Examples |
 | --- | --- | --- |
-| Types, variants, traits, type parameters | `CapitalizedCamelCase` | `ReadError`, `URLError`, `UInt8`, `T` |
+| Types, variants, traits | `CapitalizedCamelCase` | `ReadError`, `URLError`, `UInt8` |
 | Module constants | `UPPER_SNAKE_CASE` | `MAX_DEPTH`, `TESTS`, `MAX` |
-| Functions, methods, parameters, locals, captures, fields, import aliases | `lower_snake_case` | `read_text`, `utf8_valid`, `x1` |
+| Functions, methods, type parameters, parameters, locals, captures, fields, import aliases | `lower_snake_case` | `read_text`, `utf8_valid`, `x1`, `t`, `key` |
 
 Consecutive capitals are allowed, so `URLError` and `UInt8` stay valid. A single
-capital word such as `MAX` or `T` fits both the first two forms. `_` is the
+capital word such as `MAX` fits both the first two forms. `_` is the
 discard; no other name starts with an underscore, and underscores are never
 doubled or trailing. Module paths such as `_base` are paths, not names. A
 declared name in the wrong form is a parse error whose help gives the
@@ -409,7 +409,7 @@ should not depend on them. A constant cannot yet compute a Float `^`.
 `Int` and `UInt8` implement the prelude's `Bitwise` trait: `bit_and`,
 `bit_or`, `bit_xor`, `bit_not`, `shift_left` and the logical `shift_right`,
 which fills with zeros whatever the sign. They are methods, not operators, as
-in `state.bit_xor(state.shift_right(30))`, and code bounded by `T: Bitwise`
+in `state.bit_xor(state.shift_right(30))`, and code bounded by `t: Bitwise`
 takes either width. An Int works on its 64 two's-complement bits and a UInt8
 on its 8. Every operand is defined: a shift count outside 0 to 63 for an Int,
 or 0 to 7 for a UInt8, gives 0, as shifting every bit out would.
@@ -431,7 +431,7 @@ This exits 5, on every platform and every run. `seeded(seed)` makes a
 generator from any Int. `next_int` draws any Int,
 `next_below(bound)` an Int from 0 up to `bound` (0 when `bound` is 0 or less),
 unbiased by rejection, and `next_float` a Float in [0, 1) with 53 random bits;
-each returns a `RandomDraw[T]` record of `{ value, next }`.
+each returns a `RandomDraw[t]` record of `{ value, next }`.
 `split` returns a `RandomSplit` record of `{ parent, child }` for separate
 streams, as for parallel work: `child` has a gamma of its own, derived as Java's
 `SplittableRandom` derives it, so the streams are different sequences and not
@@ -560,7 +560,7 @@ This exits 10. Every element has one type, decided by the expected List type
 or by the first element ("list elements must have one type: element 2 is
 Float, element 1 is Int"). `[]` takes its element type from context: an
 annotation, a return type, a reassigned `var`, a List parameter (including
-`List[T]`, as in `append([], 7)`), a record or variant field, or a later
+`List[t]`, as in `append([], 7)`), a record or variant field, or a later
 element of a list whose type is already known. Without one it is rejected
 ("cannot infer the element type of an empty list literal").
 
@@ -667,7 +667,7 @@ once, then the fields the update reads are projected, then the replacements
 run in written order, then the record is built. An update needs at least one
 replacement; `{ first : 7 }` reports a missing update bar.
 
-`record Box[T] { value: T }` declares type parameters. A receiving `Box[T]`
+`record Box[t] { value: t }` declares type parameters. A receiving `Box[t]`
 annotation is enough context for `{ value = 7 }` to infer `Int`.
 
 A record is stored as a C struct passed by value when a copy of it costs no
@@ -786,7 +786,7 @@ declare a prelude constructor ("True is provided by the prelude"). Types have
 a separate namespace, so a function may share a type's name; a type name is
 unique and cannot replace a base type.
 
-`union Result[T, E]:` declares type parameters, and an application such as
+`union Result[t, e]:` declares type parameters, and an application such as
 `Result[Box[Int], Int]` supplies all of them in order. A union of bare
 variants compiles to a C enum. A union with one variant and one payload is
 stored as that payload, with no tag and no wrapper: `union Meters: Underlying(Int)`
@@ -797,11 +797,11 @@ its List but stays a tagged union. Any other union is a tagged C struct
 stored inline that owns only its active variant's payload.
 
 A union may contain itself: directly, as in `Succ(Nat)`, `Node(Tree, Int,
-Tree)` or a generic `Link(T, Chain[T])`; through other unions, as `Even` and
+Tree)` or a generic `Link(t, Chain[t])`; through other unions, as `Even` and
 `Odd` do through `EvenNext(Odd)` and `OddNext(Even)`, or `Node` does through
 `Next(Option[Node])`; or through a tuple or a record that does not contain
 itself, as `Tree` does through `Node(Box[Tree])` with
-`record Box[T] { value: T }`. A union that contains itself is stored on the
+`record Box[t] { value: t }`. A union that contains itself is stored on the
 heap: each value is one reference-counted node, and the union is passed as a
 pointer to it. Every other union is stored inline, so `Option[Node]` above is
 an inline union holding a pointer. A record that contains itself, a List
@@ -1032,8 +1032,8 @@ the ordinary stack, and the annotation does not prove termination. See the
 
 ### Option, Result and propagation
 
-`Option[A]` is `Some(A)` or `None`; `Result[Value, Error]` is `Ok(Value)` or
-`Err(Error)`. Both are ordinary unions in `_base.brp`. The prelude supplies
+`Option[a]` is `Some(a)` or `None`; `Result[value, error]` is `Ok(value)` or
+`Err(error)`. Both are ordinary unions in `_base.brp`. The prelude supplies
 their types and constructors, and the methods of the `option` and `result`
 modules, such as `map`, `and_then` and `get_or`. These are described in the
 [standard library README](standard_library/README.md).
@@ -1067,7 +1067,7 @@ functions; match in place, or move the nested block into its own function.
 ### Lambdas and callable values
 
 ```blorp
-pure func apply[T, U](value: T, callback: pure (T) -> U) -> U:
+pure func apply(value: t, callback: pure (t) -> u) -> u:
     callback(value)
 record Operation { run: () -> Int }
 pure func stored(value: Int) -> Operation:
@@ -1143,7 +1143,7 @@ func main() -> Int:
 
 This prints `14 52`. Each line of a `concurrent:` block is a task, and the
 tasks may run at once on a pool of threads. A task is
-a binding (`name = value`, `name: T = value`, `var name = value`, or a tuple
+a binding (`name = value`, `name: Type = value`, `var name = value`, or a tuple
 destructuring), an expression, a loop or another block, which binds
 what its own tasks bind. The block has no value, so a last line that is an
 expression is a task too, and its value must be Void ("this concurrent task's
@@ -1151,7 +1151,7 @@ value is unused").
 
 `concurrent` heads a block only alone on its line: `concurrent = 5` is a
 binding, and `concurrent: x = 1` is read as a binding of `concurrent` with the
-type `x`, which reports "unknown type".
+type `x`, which reports "unknown type parameter `x`".
 
 The block waits for all its tasks. Their bindings join the enclosing scope
 after the block, unlike an `if` block's, so the code after it reads each
@@ -1270,9 +1270,9 @@ copies it.
 ### Generics and declaration bounds
 
 ```blorp
-pure func second[A, B](first: A, second_value: B) -> B:
+pure func second(first: a, second_value: b) -> b:
     second_value
-pure func larger[Value: Orderable](left: Value, right: Value) -> Value:
+pure func larger[value: Orderable](left: value, right: value) -> value:
     if left < right:
         right
     else:
@@ -1281,9 +1281,12 @@ func main() -> Int:
     second("x", 3) + larger(4, 9)
 ```
 
-This exits 12. Type parameters start with a capital ASCII letter and contain
-only letters and digits. A generic body is checked once with its parameters
-rigid: a `T` cannot be returned as an Int literal or passed to an Int-only
+This exits 12. Type parameters are `lower_snake_case`, keeping them
+unambiguously distinct from `CapitalizedCamelCase` concrete types and traits.
+Free functions declare only bounded type parameters in `[...]` (each must appear
+in the signature); unbounded type parameters are introduced implicitly at their
+first appearance in the signature. A generic body is checked once with its parameters
+rigid: a `t` cannot be returned as an Int literal or passed to an Int-only
 function. Calls never write type arguments. They are inferred from the
 arguments, then from a known expected result, and every parameter must be
 determined ("cannot infer the type parameter from the argument"). Each set of
@@ -1292,25 +1295,25 @@ need unboundedly many instances, by nesting a parameter inside a type
 application on each call, is rejected. The same holds for each record and union,
 which compiles to one layout per set of type arguments: it may refer to
 itself, directly or through other types, with its parameters unchanged,
-permuted or replaced by concrete types, as in `Link(T, Chain[T])`, but
-`Nest(Nested[List[T]])` reports "recursive type grows its type arguments
+permuted or replaced by concrete types, as in `Link(t, Chain[t])`, but
+`Nest(Nested[List[t]])` reports "recursive type grows its type arguments
 without bound".
 
-`[T: Orderable + Hashable]` bounds a parameter with traits joined by `+`. A
+`[t: Orderable + Hashable]` bounds a parameter with traits joined by `+`. A
 record or union may bound its parameters too, and the bound is
 part of the type: every use of the type meets it under the bounds in scope.
 Nothing is implied, so each signature restates it:
 
 ```blorp
-record Keyed[K: Hashable] { key: K }
-pure func key_hash[K: Hashable](keyed: Keyed[K]) -> Int:
+record Keyed[k: Hashable] { key: k }
+pure func key_hash[k: Hashable](keyed: Keyed[k]) -> Int:
     keyed.key.hash()
 func main() -> Int:
     key_hash({ key = 5 })
 ```
 
-Without the bound on `key_hash`, checking reports "Keyed[K] requires K:
-Hashable" at the `K` in `Keyed[K]`, with the help "add Hashable to K's
+Without the bound on `key_hash`, checking reports "Keyed[k] requires k:
+Hashable" at the `k` in `Keyed[k]`, with the help "add Hashable to k's
 bounds". A concrete argument without an implementation is rejected the same
 way, with help to implement the trait or use a type that implements it.
 
@@ -1328,7 +1331,7 @@ record Point { x: Int, y: Int }
 implements Describe for Point:
     pure func code(value: Self) -> Int:
         value.x + value.y
-pure func total[T: Describe](value: T) -> Int:
+pure func total[t: Describe](value: t) -> Int:
     value.doubled()
 func main() -> Int:
     point: Point = { x = 1, y = 2 }
@@ -1368,7 +1371,7 @@ determines `Self`: with `int: hash` imported,
 imported, `ratios.map(to_string)` converts a List of Float.
 
 A generic receiver takes fresh parameters, as in
-`implements Describe for Box[Element: Describe]`; partial, concrete or nested
+`implements Describe for Box[element: Describe]`; partial, concrete or nested
 receiver patterns are rejected, and bounds never choose between overlapping
 implementations. Checking proves that trait calls instantiate finitely many
 functions; when it cannot, it reports
@@ -1385,14 +1388,14 @@ implements Ordered for Version:
     pure func before(left: Self, right: Self) -> Bool:
         left.major < right.major
 implements Ring for Int
-pure func same[T: Ordered](left: T, right: T) -> Bool:
+pure func same[t: Ordered](left: t, right: t) -> Bool:
     left == right
 ```
 
 Supertraits follow the trait's colon, joined by `+`, and its methods follow a
 second colon. A trait with supertraits and no methods is a bundle, whose
 implementations have no body. A bound provides every trait above it, so
-`[T: Ordered]` allows `==`; the reverse does not hold. Implementing a trait
+`[t: Ordered]` allows `==`; the reverse does not hold. Implementing a trait
 requires an implementation, written or automatic, of each direct supertrait
 for the same receiver. A supertrait cycle and a public trait with a private
 supertrait are rejected.
@@ -1543,7 +1546,7 @@ what the prelude supplies, such as `print` from `console/output` or
 in scope enters once. A function is rejected as well when its name is a method
 the prelude provides and its first parameter could be that method's receiver.
 Examples are `lines` or `parse_uint8` on a String, `not` on a Bool, `get_or`
-on an `Option[T]`, and a generic `is_ok[T](value: T)`, whose `T` could be a
+on an `Option[t]`, and a generic `is_ok(value: t)`, whose `t` could be a
 Result.
 The error is "two functions named lines can accept the same receiver"; give
 the function another name.
@@ -1572,7 +1575,7 @@ func main() -> Int:
     scores.get_or("alice", 0) + literal.get_or("alice", 0) + none.length()
 ```
 
-This exits 194. `Dict[K: Hashable, V]` is an insertion-ordered map from the
+This exits 194. `Dict[k: Hashable, v]` is an insertion-ordered map from the
 `dict` module; the prelude supplies the type and its methods, and `empty` and
 `dict` come through an import. Int, String, Bool and Lists of keys are keys and
 Float is not. A key type writes `Hashable` (and `Equatable` unless it is
@@ -1603,11 +1606,11 @@ bytes first, one allocation. An empty text writes nothing.
 
 The prelude also provides the `debug` module alias without an import:
 
-- `debug.to_string[T](value: T) -> String` is pure and formats any value into a
+- `debug.to_string(value: t) -> String` is pure and formats any value into a
   readable debug String (`Void`, numbers, quoted/escaped `String`, `List`,
   tuples, records, unions, and `<function>` for callables). It works in both
   dev and `--release` builds and in compile-time constants.
-- `debug.log[T](value: T) -> T` is pure, writes `value` to stderr (Strings as
+- `debug.log(value: t) -> t` is pure, writes `value` to stderr (Strings as
   is; other types via `debug.to_string`) and returns `value` unchanged so it can
   be placed inline or on its own statement line. Arguments to `debug.log` must
   be pure even when called from an impure function, because `--release` elides
