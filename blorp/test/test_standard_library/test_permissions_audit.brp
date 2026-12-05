@@ -1,0 +1,239 @@
+---
+Whole-library permission audit: loads all 47 standard library modules, runs
+`analyze_whole_library`, and asserts the exact computed `direct` and
+`internal_allows` permission sets for every public function in the library via
+`Analysis.function_permissions`.
+---
+import:
+    path: to_path
+    test: TestSuite
+    ../../build/generated/embedded_library: EMBEDDED_LIBRARY_PATHS
+    ../../src/common/analysis/assemble: parsed_contents
+    ../../src/common/analysis/check/check: analyze_whole_library, function_permissions
+    ../../src/common/analysis/check/render: render_failure
+    ../../src/common/analysis/ids: inventory_functions
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        library_layout,
+        load_program_with_sources,
+        module_role
+    ../../src/common/cli/report: render_diagnostics
+    ../../src/common/syntax/names: name_spelling
+    ../../src/common/syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission(Clock, Console, Environment, FileRead, FileWrite, Process, Random, Terminal),
+        PermissionSet,
+        permission_set_names,
+        single_permission
+    ../../src/common/syntax/source: ModuleKind(LibraryModule), is_standard_library, module_number
+    ../../src/common/syntax/syntax: Visibility(Public), singleton_diagnostic
+
+
+private ROOT: String = "blorp/build/permissions_audit/main.brp"
+
+
+private pure func importing_every_public_module() -> String:
+    layout = match "/".to_path():
+        Ok(root): library_layout(EmbeddedLibrary, root)
+        Err(error): Err(error)
+
+    var text = "import:\n"
+    var position = 0
+
+    for entry in EMBEDDED_LIBRARY_PATHS:
+        is_public: Bool = match (layout, "<standard library>/${entry}".to_path()):
+            (Ok(resolved), Ok(resolved_path)): resolved.module_role(resolved_path) == LibraryModule
+            _: False
+
+        if is_public:
+            stem = entry
+                .slice(0, entry.length() - 4)
+                .get_or(entry)
+
+            text = text + "    ${stem} as library_module_${position}\n"
+            position = position + 1
+
+    text + "\n\nfunc main() -> Int:\n    0\n"
+
+
+private pure func expected_public_permissions(
+    relative_path: String,
+    function_name: String
+) -> PermissionSet:
+    match (relative_path, function_name):
+        ("console/output.brp", "print" | "print_error" | "write" | "write_error" | "print_inline" | "print_error_inline" | "flush"):
+            single_permission(Console)
+        ("console/read_exact.brp", "read_exact") | ("console/read_line.brp", "read_line"):
+            single_permission(Console)
+        ("environment.brp", "get_current_directory"):
+            single_permission(Environment)
+        ("files/create_directory.brp", "create_directory" | "create_directories"):
+            single_permission(FileWrite)
+        ("files/entry.brp", "entry_kind") | ("files/list.brp", "list_directory"):
+            single_permission(FileRead)
+        ("files/read.brp", "read_text" | "read_bytes" | "with_reader" | "fold_lines"):
+            single_permission(FileRead)
+        ("files/remove_directory.brp", "remove_directory") | ("files/remove_file.brp", "remove_file") | ("files/remove_tree.brp", "remove_directory_tree") | ("files/rename.brp", "rename") | ("files/temporary_directory.brp", "with_temporary_directory"):
+            single_permission(FileWrite)
+        ("files/write.brp", "write_text" | "write_bytes" | "with_atomic_writer"):
+            single_permission(FileWrite)
+        ("process.brp", "capture" | "output" | "find_program"):
+            single_permission(Process)
+        ("random.brp", "random_seed" | "random_generator" | "random_below" | "random_float"):
+            single_permission(Random)
+        ("terminal.brp", "run" | "exit_interrupted"):
+            single_permission(Process)
+        ("terminal.brp", "with_raw_mode" | "with_alternate_screen" | "with_screen_modes" | "terminal_size"):
+            single_permission(Terminal)
+        ("test.brp", "write_test_line" | "run_suite_result" | "run_suite"):
+            single_permission(Console)
+        ("time.brp", "elapsed" | "sleep" | "sleep_until"):
+            single_permission(Clock)
+        _:
+            EMPTY_PERMISSIONS
+
+
+private pure func relative_library_path(full_path: String) -> String:
+    marker = "standard_library/"
+    var matched: Option[String] = None
+    var index = 0
+    limit = full_path.length() - marker.length()
+
+    while index <= limit:
+        slice = full_path
+            .slice(index, index + marker.length())
+            .get_or("")
+
+        if slice == marker:
+            matched = full_path.slice(index + marker.length(), full_path.length())
+            break
+
+        index = index + 1
+
+    matched.get_or(full_path)
+
+
+func test_whole_library_permissions_match_contract() -> Bool:
+    allow Console, FileRead, Environment:
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory("blorp/standard_library"),
+            [{ path = ROOT, contents = importing_every_public_module() }],
+            None
+        ):
+            Err(LoadingFailed(failure)):
+                print_error(
+                    failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+                )
+
+                False
+            Err(_):
+                print_error("failed to load whole standard library")
+                False
+            Ok(loaded):
+                expected_modules = EMBEDDED_LIBRARY_PATHS.length() + 1
+
+                if loaded.sources.modules.length() != expected_modules:
+                    print_error(
+                        "expected ${expected_modules} modules, got ${loaded.sources.modules.length()}"
+                    )
+
+                    False
+                else:
+                    match analyze_whole_library(loaded.program):
+                        Err(failure):
+                            print_error(loaded.sources.render_diagnostics(failure.render_failure()))
+
+                            False
+                        Ok(analysis):
+                            parsed = loaded.program.parsed_contents()
+                            var ok: Bool = True
+                            var non_empty_public_count = 0
+
+                            for row in parsed.declarations.inventory_functions():
+                                mod_num = row.declaration.module.module_number()
+
+                                is_lib: Bool = match parsed.modules.get(mod_num):
+                                    Some(module): module.role.is_standard_library()
+                                    None: False
+
+                                if is_lib:
+                                    summary_opt = analysis.function_permissions(row.id)
+
+                                    match summary_opt:
+                                        None:
+                                            print_error(
+                                                "missing permission summary for stdlib function"
+                                            )
+
+                                            ok = False
+                                        Some(summary):
+                                            if summary.internal_allows != EMPTY_PERMISSIONS:
+                                                print_error(
+                                                    "stdlib function unexpectedly has internal_allows"
+                                                )
+
+                                                ok = False
+
+                                            is_public: Bool = match row.declaration.visibility:
+                                                Public: True
+                                                _: False
+
+                                            if is_public:
+                                                full = match loaded.sources.modules.get(mod_num):
+                                                    Some(src): src.path
+                                                    None: ""
+
+                                                rel = relative_library_path(full)
+
+                                                fn_name = parsed.names
+                                                    .name_spelling(row.declaration.function_name.id)
+                                                    .get_or("")
+
+                                                expected = expected_public_permissions(rel, fn_name)
+
+                                                if expected != EMPTY_PERMISSIONS:
+                                                    non_empty_public_count = (
+                                                        non_empty_public_count
+                                                        + 1
+                                                    )
+
+                                                if summary.direct != expected:
+                                                    got_names = summary.direct
+                                                        .permission_set_names()
+                                                        .join(", ")
+
+                                                    exp_names = expected
+                                                        .permission_set_names()
+                                                        .join(", ")
+
+                                                    print_error(
+                                                        "${rel}:${fn_name}: expected [${exp_names}], got [${got_names}]"
+                                                    )
+
+                                                    ok = False
+
+                            -- Exact count of public stdlib functions with non-empty direct permissions:
+                            -- 7 console/output + 2 console/read_* + 1 environment + 2 create_directory
+                            -- + 2 entry/list + 4 files/read + 5 files/remove/rename/temp + 3 files/write
+                            -- + 3 process + 4 random + 6 terminal + 3 test + 3 time = 45.
+                            if non_empty_public_count != 45:
+                                print_error(
+                                    "expected 45 permission-bearing public stdlib functions, saw ${non_empty_public_count}"
+                                )
+
+                                ok = False
+
+                            ok
+
+
+TESTS: TestSuite = {
+    description = "Whole standard library permission audit",
+    tests = [
+        (
+            "all 47 standard library modules match exact expected permissions",
+            test_whole_library_permissions_match_contract
+        )
+    ]
+}

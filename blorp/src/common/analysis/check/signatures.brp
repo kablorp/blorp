@@ -7,6 +7,7 @@ unions, which the operation carries by constructor identity.
 ---
 import:
     ../../syntax/names: NameId, NameTable
+    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission
     ../../syntax/source: FunctionLabel, ModuleId, declared_label, is_library_module, root_module_id
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
@@ -26,6 +27,7 @@ import:
         EntryResult(IntegerExitStatus, SuccessfulExit),
         Entrypoint(NoArguments, WithArguments),
         ParsedBody(ParsedBuiltinBody, ParsedMatchBody, ParsedValueBody),
+        ParsedBuiltinAuthority(DeclaredPermissions, DeclaredLentResource, DeclaredRuntimeFault),
         ParsedFunction,
         ParsedReceiverHead,
         ParsedTypeParameter,
@@ -119,7 +121,10 @@ import:
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult),
         ParsedRuntimeOperation methods,
-        effect_purity
+        OperationAuthority(Requires, LentResource, RuntimeFault),
+        RuntimeEffect(PureEffect, ImpureEffect),
+        effect_purity,
+        parsed_runtime_effect
     ../namespace/namespace:
         Namespace,
         FunctionSource(DeclaredHere),
@@ -169,7 +174,13 @@ import:
             IndependentImplementationParameters
         ),
         signature_error,
-        BuiltinError(BuiltinContractMismatch, BuiltinTailAnnotation, BuiltinRestricted),
+        BuiltinError(
+            BuiltinContractMismatch,
+            BuiltinAuthorityMismatch,
+            ImpureBuiltinInUserModule,
+            BuiltinTailAnnotation,
+            BuiltinRestricted
+        ),
         RestrictedBuiltin(FilesystemHandle, ParallelMapNative, ParallelFilterNative),
         builtin_error
     ./model:
@@ -536,6 +547,8 @@ private pure func accept_body(
                 function = function,
                 signature = signature,
                 designated = designated,
+                authority = parsed.authority,
+                body_span = parsed.span,
                 span = parsed.label
             }):
                 Ok(runtime): Ok(BuiltinBody(runtime, parsed.label))
@@ -736,8 +749,32 @@ record BuiltinSite {
     function: ParsedFunction,
     signature: FunctionSignature,
     designated: DesignatedUnions,
+    authority: Option[ParsedBuiltinAuthority],
+    body_span: Span,
     span: Span
 }
+
+
+private pure func parsed_authority_matches(
+    written: Option[ParsedBuiltinAuthority],
+    effect: RuntimeEffect
+) -> Bool:
+    match (written, effect):
+        (None, PureEffect):
+            True
+        (Some(DeclaredPermissions(items, _)), ImpureEffect(Requires(expected))):
+            var declared: PermissionSet = EMPTY_PERMISSIONS
+
+            for item in items:
+                declared = declared.add_permission(item.permission)
+
+            declared == expected
+        (Some(DeclaredLentResource(_)), ImpureEffect(LentResource)):
+            True
+        (Some(DeclaredRuntimeFault(_)), ImpureEffect(RuntimeFault)):
+            True
+        _:
+            False
 
 
 -- The checked type a runtime result denotes. Designated Option and Bool are
@@ -802,7 +839,15 @@ pure func validate_builtin_body(
             False
 
     if matches_contract:
-        Ok(operation)
+        if parsed_authority_matches(site.authority, contract.effect):
+            Ok(operation)
+        else:
+            Err(
+                builtin_error(
+                    site.body_span,
+                    BuiltinAuthorityMismatch(parsed, contract.effect, site.authority)
+                )
+            )
     else:
         Err(builtin_error(site.span, BuiltinContractMismatch(parsed)))
 
@@ -1245,12 +1290,10 @@ private pure func resolve_function(
     -- the same admission rule as free functions; no permission survives Check.
     _: Void ?= match row.declaration.body:
         ParsedBuiltinBody(declaration):
-            match declaration.operation.restricted_builtin():
-                None:
-                    Ok(void)
-                Some(restriction):
-                    match parsed.modules.get(row.declaration.module.module_number()):
-                        Some(module):
+            match parsed.modules.get(row.declaration.module.module_number()):
+                Some(module):
+                    match declaration.operation.restricted_builtin():
+                        Some(restriction):
                             match restriction:
                                 FilesystemHandle | ParallelMapNative | ParallelFilterNative:
                                     if module.role.is_library_module():
@@ -1263,12 +1306,21 @@ private pure func resolve_function(
                                             )
                                         )
                         None:
-                            Err(
-                                checker_invariant(
-                                    declaration.label,
-                                    InvalidResolvedFunction(row.id)
-                                )
-                            )
+                            match declaration.operation.parsed_runtime_effect():
+                                ImpureEffect(_):
+                                    if module.role.is_library_module():
+                                        Ok(void)
+                                    else:
+                                        Err(
+                                            builtin_error(
+                                                declaration.label,
+                                                ImpureBuiltinInUserModule(declaration.operation)
+                                            )
+                                        )
+                                PureEffect:
+                                    Ok(void)
+                None:
+                    Err(checker_invariant(declaration.label, InvalidResolvedFunction(row.id)))
         _:
             Ok(void)
 

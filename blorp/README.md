@@ -162,7 +162,8 @@ The layout rules:
 
 ```blorp
 func main() -> Int:
-    print("Hello, World!")
+    allow Console:
+        print("Hello, World!")
     0
 ```
 
@@ -1589,6 +1590,50 @@ position and its last value. `set` keeps an existing key's position, and
 a Dict. The full contract is in the
 [standard library README](standard_library/README.md#dict).
 
+### Permissions
+
+Impure operations are denied by default. Calling an impure function that requires
+system permissions — directly, through a helper, through a trait method, or through
+a first-class callable — must happen inside an `allow` block that grants every
+required permission:
+
+```blorp
+func main() -> Int:
+    allow Console:
+        print("Hello, World!")
+    0
+```
+
+Blorp has ten permission names: `Console`, `FileRead`, `FileWrite`, `Network`,
+`Process`, `Environment`, `Clock`, `Random`, `Terminal`, and `Foreign` (`Network`
+and `Foreign` are reserved for future operations).
+
+- **`allow P1, P2:`** grants the listed permissions to its indented block. It may
+  appear as a statement, a binding or `?=` right-hand side, an `if` or `match`
+  branch, or a function body's final value. With `?=` propagation, the permission
+  applies only to the right-hand expression, not to the statements that follow it.
+- **`disallow P1:`** removes the listed permissions inside its block.
+- **No silent escalation**: `allow` blocks cannot be nested inside another `allow`
+  in the same body (use `disallow` to narrow permissions). Across calls, an
+  enclosing `allow` block cannot be escalated by calling a helper whose own body
+  uses `allow` for permissions the enclosing `allow` does not grant or has
+  `disallow`ed.
+- **Placement rules**: `allow` and `disallow` are rejected in standard library
+  modules, in `pure` functions and `pure` lambdas, in constant initializers, and
+  inside `concurrent:` tasks (an `allow` block may wrap a `concurrent:` block, or
+  a pure task needs none).
+- **Higher-order and trait propagation**: the checker tracks required permissions
+  through function values, closures, constants, records/unions carrying callables,
+  generic functions, and trait implementations, and reports the full call chain
+  on rejection.
+- **Lent resources**: scoped resource operations such as `with_reader`,
+  `with_writer`, and `with_raw_mode` require `FileRead`, `FileWrite`, or `Terminal`
+  when acquiring the resource; operations on the lent handle (`read_chunk`,
+  `write_all`, `read_input`, `read_events`) require no ambient permission of their
+  own.
+- **Zero runtime cost**: permission scopes are verified during type checking and
+  erased before specialization and C emission.
+
 ### Effects and I/O
 
 The prelude's `print` writes a String and LF to stdout, and `print_error` writes
@@ -1667,14 +1712,15 @@ frames:
 import:
     time: elapsed, milliseconds, sleep_until
 func main() -> Int:
-    var deadline = elapsed()
-    for _ in 0..3:
-        deadline = deadline + milliseconds(10)
-        sleep_until(deadline)
-    if elapsed() >= milliseconds(30):
-        0
-    else:
-        1
+    allow Clock:
+        var deadline = elapsed()
+        for _ in 0..3:
+            deadline = deadline + milliseconds(10)
+            sleep_until(deadline)
+        if elapsed() >= milliseconds(30):
+            0
+        else:
+            1
 ```
 
 This exits 0. `elapsed()` is the time since the program started, from the
@@ -2017,11 +2063,13 @@ blorp/build/blorp compile --test-suite blorp/test/test_common/test_utils/test_te
   [MORE_SUITES.brp ...] --library-root blorp/standard_library -o blorp/build/test_text.c
 ```
 
-The generated entry runs each file's suite with `run_suite_result` in
-command-line order and exits with `suites_exit_status`: 0 when no case failed,
-otherwise 1. Callbacks may be pure or impure. They run in registration order
+The generated entry runs each file's suite with `run_suite_with` (printing suite
+output via `write_test_line` inside `allow Console:`) in command-line order and
+exits with `suites_exit_status`: 0 when no case failed, otherwise 1. Test
+callbacks start default-deny and enclose any impure operations they need in their
+own `allow` blocks. Callbacks may be pure or impure. They run in registration order
 and continue after a failure, and an empty suite passes. A path may appear
-only once, and a `private tests` constant is accepted only in the first file.
+only once, and a `private TESTS` constant is accepted only in the first file.
 
 The component gate compiles each phase directory's suites into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
@@ -2071,12 +2119,18 @@ does, rounds once to the nearest
 nothing constrains is still a `Float`. The
 [standard library README](standard_library/README.md) owns every contract.
 
-Raw filesystem handle builtins are private library mechanisms: `fs.open_read`,
-`fs.next_lines`, `fs.close`, `fs.read_chunk`, `fs.writer_begin`,
-`fs.writer_write_all`, `fs.writer_finish` and `fs.writer_discard` may only be
-implemented by loader-designated library modules. Application declarations are
-rejected at the builtin label; use the `files` operations instead. Selecting a
-custom `--library-root` explicitly trusts that library implementation.
+Impure `builtin("label", Authority)` declarations are restricted to library
+modules, where `Authority` is the exact permission name (`Console`, `FileRead`,
+`FileWrite`, `Process`, `Environment`, `Clock`, `Random`, `Terminal`), `resource`
+(for operations on a lent resource handle), or `fault` (for `process.fault`).
+User modules cannot declare impure builtins, and cannot import internal
+`_`-prefixed library modules (except `_base`). Selecting a custom
+`--library-root` explicitly trusts that library implementation.
+
+Raw filesystem handle builtins (`fs.open_read`, `fs.next_lines`, `fs.close`,
+`fs.read_chunk`, `fs.writer_begin`, `fs.writer_write_all`, `fs.writer_finish`
+and `fs.writer_discard`) remain private library mechanisms; use the `files/`
+modules instead.
 
 The native chunk contract is `Int -> Result[List[UInt8], Int]`: it returns at
 most 64 KiB, a short nonempty read immediately, and an empty list only at EOF.
@@ -2087,8 +2141,8 @@ nongeneric, borrow their parameters, and produce fresh Result payloads. A
 writer remembers its first write error and cannot publish after that failure.
 
 The console builtins `console.write`, `console.write_error`, `console.flush`,
-`console.read_line` and `console.read_exact` carry standard streams as bytes,
-and any module may declare them: they take no handle. Each returns
+`console.read_line` and `console.read_exact` carry standard streams as bytes
+under `Console` authority in the standard library. Each returns
 `Result[_, Int]`, and its error is the `_native_errors` code (EISDIR is the
 `IsADirectory` kind, any other errno is sent negated), not a raw errno. Write
 takes a `List[UInt8]` and returns `Result[Void, Int]`, through the stdio buffer
@@ -2417,8 +2471,12 @@ the output may already be new.
    Every record and union declaration is published with whether it contains
    itself, records first.
    Operators become trait calls, Dict literals calls, and interpolation String
-   concatenation. [`render.brp`](src/common/analysis/check/render.brp) turns a failure into
-   diagnostics.
+   concatenation. [`permissions.brp`](src/common/analysis/check/permissions.brp)
+   enforces default-deny permissions, non-escalation, and placement rules over
+   checked bodies before permission scopes are erased for specialization.
+   [`render.brp`](src/common/analysis/check/render.brp) and
+   [`render_permissions.brp`](src/common/analysis/check/render_permissions.brp)
+   turn a failure into diagnostics.
 6. **Specialize** ([`specialize`](src/common/codegen/specialize/specialize.brp)) expands the
    call graph reachable from `main` and from every user module's constant into
    concrete instances, one per

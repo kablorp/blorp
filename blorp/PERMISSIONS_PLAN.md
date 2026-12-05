@@ -385,8 +385,8 @@ help: write `FileRead`
 |---|---|---|---|
 | **C0** | `Permission`, `PermissionSet`, `fixed union OperationAuthority`/`RuntimeEffect`, zero-alloc `runtime_effect` + exhaustive `system_authority`, `parsed_runtime_operation_label` | +265 *(was +240; actual +262)* | alloc +0%; instr +0.05% *(pass)* |
 | **C1** | Reserve `allow`/`disallow`, contextual `fault`; parse `permission_block` (`NestedValue` + C4 `?=`) and optional `builtin` authority; AST, formatter (`HeaderConstruct`), `grammar.ebnf`; `NominalCallableFacts` + concrete impure `var` ban (5 tests); `ScopedStatements`/`PermissionScope` erased in `check`; `test.brp:run_suite_with`; LSP `NoCompletion` | +2,275 *(was +850; actual +2,263, Keith 2026-12-04)* | alloc +0.05%; instr +0.15% *(pass)* |
-| **C2** | Seed rotation pinning C1 (`bootstrap.env`) | — | per rotation gates |
-| **C3** | Require authority on impure stdlib `builtin(...)` + ban impure user `builtin(...)` + annotate `standard_library/`; `_`-module import guard (`is_internal_library`); `check/permissions.brp` + `render_permissions.brp` + `Analysis` accessor; `assemble.brp` `run_suite_with`; migrate `src/`, `scripts/` (+ `embed_library.brp` compile smoke test), tests, `README.md`, `standard_library/README.md`; whole-library audit | +1,150 | alloc +0.15%; instr +0.35% |
+| **C2** | Seed rotation pinning C1 (`bootstrap.env`) | — | per rotation gates *(pass)* |
+| **C3** | Require authority on impure stdlib `builtin(...)` + ban impure user `builtin(...)` + annotate `standard_library/`; `_`-module import guard (`is_internal_library`); `check/permissions.brp` + `render_permissions.brp` + `Analysis` accessor; `assemble.brp` `run_suite_with`; migrate `src/`, `scripts/` (+ `embed_library.brp` compile smoke test), tests, `README.md`, `standard_library/README.md`; whole-library audit | +6,150 *(was +1,150 -> +5,400 Keith 2026-12-04 -> +5,875 soundness fixes -> +6,150 routine `-O0` iterative-walk correction; actual +6,132)* | alloc +0.15%; instr +0.35% *(pass)* |
 | **C4** | `blorp lsp` `PermissionReferent` tokens (`declaration_span == None`), `PermissionSite` header/indent completions, scope-aware `analyze_completion` filtering (keeping impure helpers offered), and hover | +240 | alloc +0%; instr +0.05% |
 
 *(Line ceilings are uncompiled estimates—growth-audit triggers per root `AGENTS.md`. Back-out: revert the landing commit.)*
@@ -394,9 +394,9 @@ help: write `FileRead`
 ## Acceptance criteria
 
 - [x] Adding a `SystemOperation` without a `system_authority` arm fails compiler self-compilation.
-- [ ] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare impure `builtin(...)` (pure ones wait on LD9/`STRING_PLAN.md` L3) or import `_native_errors`.
-- [ ] All soundness, parser, formatter, and diagnostic tests pass with exact message, help, span, and located notes.
-- [ ] Whole-library audit test passes for all 47 stdlib modules.
+- [x] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare impure `builtin(...)` (pure ones wait on LD9/`STRING_PLAN.md` L3) or import `_native_errors`.
+- [x] All soundness, parser, formatter, and diagnostic tests pass with exact message, help, span, and located notes.
+- [x] Whole-library audit test passes for all 47 stdlib modules.
 - [ ] `make -C blorp test`, format check, self-compile ceilings, and CI fixpoint proof pass per landing.
 
 ## C0 results (2026-12-04)
@@ -412,6 +412,14 @@ help: write `FileRead`
 - **Self-compile cost** (`Darwin arm64`, Apple clang 21.0.0, seed `blorp-seed-5f88b74f6b3a`, `-O2`, `blorp/scripts/self-compile-cost 82c1bb937 1d155682e --rounds 5`, raw samples `blorp/build/self-compile-cost/82c1bb937-1d155682e/run-0b3eqxgp`):
   - **Fixed input:** allocations `13,888,362 -> 13,889,036` (`+0.0049%`), peak heap `207,485,472 -> 207,717,759` (`+0.1120%`), instructions median of 5 `13,711,204,400 -> 13,730,269,665` (`+0.1390%`; base `13717975725, 13709084977, 13707735940, 13711204400, 13737435863`, candidate `13728435677, 13719353966, 13732278513, 13730269665, 13730796367`), emitted C identical (`f740e4c7e6c9ce75`). *(First draft regressed to `+0.0963%` allocs / `+1.1978%` instructions because `has_permission_scope` reads after `.append`/`.concat` broke COW `take_left` and inline `PermissionScopeInfo` widened `CheckedStatement` 4x; pre-reading `has_permission_scope` and boxing `CheckedPermissionScope` / `CheckedScopedStatements` brought both within ceiling.)*
   - **Own source:** allocations `13,888,362 -> 14,210,454` (`+2.3192%`), peak heap `207,485,471 -> 210,976,504` (`+1.6825%`), instructions median of 5 `13,722,845,261 -> 14,063,738,766` (`+2.4841%`; base `13722845261, 13711282070, 13720670860, 13767962850, 13774606006`, candidate `14059363228, 14051306886, 14063738766, 14078348530, 14090541306`).
+
+## C3 results (2026-12-05)
+
+- **Line audit, budget update & routine corrections:** `+1,150 -> +5,400` approved by Keith (2026-12-04), followed by routine coordinator budget corrections `+5,400 -> +5,875` (`+8.35%`) for soundness review blockers and `+5,875 -> +6,150` (`+4.68%`, actual `+6,132` prod across 33 files / `+4,013` tests across 539 files / `+44` benchmarks across 9 files / `+69` docs across 3 files) to convert the expression walkers in `permissions.brp` (`eval_call_chain`, `find_trace_in_stack`, `pinpoint_suite_callback_error`, `collect_expr_constants`) to iterative loops/stacks after `-O0` Seed qualification overflowed the host stack on `interpolation/two_thousand.brp`. Main components: `permissions.brp` `+5,361` (~1,000 lines from canonical `blorp format` wrapping), `render_permissions.brp` `+424`, and 31 other production files `+347` net (including `-57` in `callable_types.brp`).
+- **Self-compile cost** (`Darwin arm64`, Apple clang 21.0.0, seed `blorp-seed-a0d6d292d6f7`, `-O2`, `blorp/scripts/self-compile-cost d4be7d40b 4a3c42b43 --fixed-input candidate --rounds 5`, raw samples `blorp/build/self-compile-cost/d4be7d40b-4a3c42b43/run-q_1e8aq0`):
+  - **Fixed input (candidate's source):** allocations `15,293,167 -> 15,295,410` (`+0.0147%`, `+2,243`), peak heap `222,900,250 -> 222,900,250` (`+0.0000%`), instructions median of 5 `15,171,906,447 -> 15,188,129,798` (`+0.1069%`; base `15189134098, 15171342605, 15170243640, 15171906447, 15175247080`, candidate `15197473665, 15189105483, 15186130504, 15188129798, 15185320834`), emitted C identical (`84aa0bf6e383a4c6`). *(First draft cost ~`+0.31%` fixed-input allocations; demand-driven pure activation, impure-callable-only tracking, inline `EvalOutcome`/`RunOutcome`, COW-safe `env_opt`, and removing `text.slice(...)` in `load.brp:module_role` cut `permissions.*` allocations by ~95%, and walking call chains with `CheckedExpr` directly without a wrapper record kept `sorted_searches` at `85,468` under its `85,479` ceiling without raising any test ceiling.)*
+  - **Own source:** allocations `14,423,031 -> 15,295,410` (`+6.0485%`), peak heap `213,758,810 -> 222,900,249` (`+4.2765%`), instructions median of 5 `14,255,480,137 -> 15,187,372,224` (`+6.5371%`; base `14308042617, 14252521955, 14251569424, 14258572564, 14255480137`, candidate `15197616592, 15187372224, 15185921085, 15186832304, 15190179390`).
+- **Fixpoint proof:** `scripts/blorp-fixpoint --prove` passed locally (`a_equals_b_on_source=yes`, `b_equals_c_on_source=yes`, 811/811 maintained fixtures identical under `-O0` A and B).
 
 ## Process
 

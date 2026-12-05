@@ -1,0 +1,424 @@
+---
+Diagnostics for permission checking: default-deny, enclosing `allow`/`disallow`
+violations, Option 2 non-escalation, nesting, pure/library bans, and located
+call-chain notes.
+---
+import:
+    ../../syntax/names: NameId, NameTable
+    ../../syntax/permissions:
+        EMPTY_PERMISSIONS,
+        Permission,
+        PermissionSet,
+        permission_name,
+        permission_set_names
+    ../../syntax/syntax:
+        Diagnostic,
+        DiagnosticKind(ProgramProblem),
+        DiagnosticNote(NoteLines),
+        IntegerFormat(Int64Format, UInt8Format, Int32Format),
+        NoteLine,
+        PermissionScopeKind(AllowScope, DisallowScope),
+        Purity(Pure, Impure),
+        Span,
+        parsed_runtime_operation_label
+    ../assemble: ParsedContents
+    ../ids:
+        FunctionId,
+        TraitMethodId,
+        function_number,
+        inventory_functions,
+        inventory_records,
+        inventory_traits,
+        inventory_unions,
+        record_number,
+        trait_method_header,
+        trait_method_number,
+        trait_method_owner,
+        trait_number,
+        union_number
+    ./errors as errors:
+        PermissionCallee(
+            NamedPermissionCallee,
+            MethodPermissionCallee,
+            BuiltinPermissionCallee,
+            CallbackPermissionCallee
+        ),
+        PermissionError(
+            PermissionDeniedOutsideAllow,
+            PermissionDeniedInAllow,
+            PermissionDisallowed,
+            InternalAllowEscalation,
+            InternalAllowDisallowed,
+            CallbackScopeViolation,
+            NestedAllow,
+            DisallowOutsideAllow,
+            DisallowInactivePermission,
+            PermissionInPureBody,
+            PermissionInLibraryModule
+        ),
+        PermissionNote(
+            EnclosingAllowNote,
+            DisallowedHereNote,
+            CallStepNote,
+            BuiltinCallStepNote,
+            InternalAllowStepNote,
+            MixedCallbackRecordNote,
+            GenericTraitReceiverNote
+        ),
+        PureScopeContext(PureFunctionScope, PureLambdaScope, PureTaskScope)
+    ./model:
+        AggregateId(RecordAggregate, UnionAggregate),
+        TypeRef(
+            VoidType,
+            IntegerType,
+            FloatType,
+            StringType,
+            ListType,
+            TupleType,
+            NominalType,
+            ParameterType,
+            CallableType
+        )
+
+
+private pure func scope_keyword(kind: PermissionScopeKind) -> String:
+    match kind:
+        AllowScope: "allow"
+        DisallowScope: "disallow"
+
+
+private pure func name_text(names: NameTable, id: NameId) -> String:
+    names
+        .name_spelling(id)
+        .get_or("<unknown>")
+
+
+private pure func function_name(parsed: ParsedContents, id: FunctionId) -> String:
+    match (
+        parsed.declarations
+            .inventory_functions()
+            .get(id.function_number())
+    ):
+        Some(row): name_text(parsed.names, row.declaration.function_name.id)
+        None: "<unknown>"
+
+
+private pure func method_name(parsed: ParsedContents, method: TraitMethodId) -> String:
+    match (
+        parsed.declarations
+            .inventory_traits()
+            .get(
+                method
+                    .trait_method_owner()
+                    .trait_number()
+            )
+    ):
+        Some(row):
+            trait_label = name_text(parsed.names, row.type_name.id)
+
+            match row.methods.get(method.trait_method_number()):
+                Some(written):
+                    match written.trait_method_header(parsed.declarations):
+                        Some(header):
+                            "${trait_label}.${name_text(parsed.names, header.function_name.id)}"
+                        None:
+                            trait_label
+                None:
+                    trait_label
+        None:
+            "<method>"
+
+
+private pure func short_type_name(parsed: ParsedContents, value_type: TypeRef) -> String:
+    match value_type:
+        VoidType:
+            "Void"
+        IntegerType(Int64Format):
+            "Int"
+        IntegerType(UInt8Format):
+            "UInt8"
+        IntegerType(Int32Format):
+            "Int32"
+        FloatType(_):
+            "Float"
+        StringType:
+            "String"
+        ListType(element):
+            "List[${short_type_name(parsed, element)}]"
+        TupleType(elements):
+            (
+                "("
+                + elements
+                    .map(pure func(t: TypeRef) -> String: short_type_name(parsed, t))
+                    .join(", ")
+                + ")"
+            )
+        NominalType(owner, arguments):
+            base = match owner:
+                RecordAggregate(id):
+                    match (
+                        parsed.declarations
+                            .inventory_records()
+                            .get(id.record_number())
+                    ):
+                        Some(row): name_text(parsed.names, row.declaration.type_name.id)
+                        None: "<record>"
+                UnionAggregate(id):
+                    match (
+                        parsed.declarations
+                            .inventory_unions()
+                            .get(id.union_number())
+                    ):
+                        Some(row): name_text(parsed.names, row.type_name.id)
+                        None: "<union>"
+
+            if arguments.is_empty():
+                base
+            else:
+                args = arguments
+                    .map(pure func(t: TypeRef) -> String: short_type_name(parsed, t))
+                    .join(", ")
+
+                "${base}[${args}]"
+        ParameterType(_):
+            "<type parameter>"
+        CallableType(purity, parameters, returned):
+            prefix = match purity:
+                Pure: "pure "
+                Impure: ""
+
+            args = parameters
+                .map(pure func(t: TypeRef) -> String: short_type_name(parsed, t))
+                .join(", ")
+
+            "${prefix}(${args}) -> ${short_type_name(parsed, returned)}"
+
+
+private pure func callee_subject(parsed: ParsedContents, callee: PermissionCallee) -> String:
+    match callee:
+        NamedPermissionCallee(id):
+            "`${function_name(parsed, id)}`"
+        MethodPermissionCallee(method):
+            "`${method_name(parsed, method)}`"
+        BuiltinPermissionCallee(op):
+            "builtin \"${op.parsed_runtime_operation_label().get_or("<unknown>")}\""
+        CallbackPermissionCallee:
+            "callback"
+
+
+private pure func permission_list_text(set: PermissionSet) -> String:
+    set
+        .permission_set_names()
+        .join(", ")
+
+
+private pure func quoted_permissions(set: PermissionSet) -> String:
+    set
+        .permission_set_names()
+        .map(pure func(name: String) -> String: "`${name}`")
+        .join(", ")
+
+
+private pure func permission_phrase(set: PermissionSet) -> String:
+    names = set.permission_set_names()
+
+    quoted = names
+        .map(pure func(name: String) -> String: "`${name}`")
+        .join(", ")
+
+    if names.length() == 1:
+        "permission ${quoted}"
+    else:
+        "permissions ${quoted}"
+
+
+private pure func render_note(parsed: ParsedContents, note: PermissionNote) -> NoteLine:
+    match note:
+        EnclosingAllowNote(span, allowed):
+            { span = span, text = "enclosing `allow ${permission_list_text(allowed)}` starts here" }
+        DisallowedHereNote(span, denied):
+            names = denied.permission_set_names()
+
+            verb = if names.length() == 1:
+                "is"
+            else:
+                "are"
+
+            { span = span, text = "${quoted_permissions(denied)} ${verb} disallowed here" }
+        CallStepNote(span, caller, callee):
+            {
+                span = span,
+                text = "`${function_name(parsed, caller)}` calls `${function_name(parsed, callee)}`"
+            }
+        BuiltinCallStepNote(span, caller, operation, permission):
+            label = operation
+                .parsed_runtime_operation_label()
+                .get_or("<unknown>")
+
+            {
+                span = span,
+                text = "`${function_name(parsed, caller)}` calls builtin \"${label}\" (requires `${permission.permission_name()}`)"
+            }
+        InternalAllowStepNote(span, owner, allowed):
+            {
+                span = span,
+                text = "`${function_name(parsed, owner)}` uses `allow ${permission_list_text(allowed)}` here"
+            }
+        MixedCallbackRecordNote(span):
+            {
+                span = span,
+                text = "permissions of callbacks stored in the same record are combined"
+            }
+        GenericTraitReceiverNote(span, method, receiver):
+            {
+                span = span,
+                text = "for concrete receiver `${short_type_name(parsed, receiver)}` calling `${method_name(parsed, method)}`"
+            }
+
+
+private pure func with_notes(
+    parsed: ParsedContents,
+    span: Span,
+    message: String,
+    help: String,
+    notes: List[PermissionNote]
+) -> Diagnostic:
+    note: Option[DiagnosticNote] = if notes.is_empty():
+        None
+    else:
+        Some(
+            NoteLines(
+                notes.map(pure func(item: PermissionNote) -> NoteLine: render_note(parsed, item))
+            )
+        )
+
+    { span = span, message = message, help = help, kind = ProgramProblem, note = note }
+
+
+pure func render_permission_error(
+    parsed: ParsedContents,
+    span: Span,
+    rejection: PermissionError
+) -> Diagnostic:
+    match rejection:
+        PermissionDeniedOutsideAllow(callee, missing, notes):
+            with_notes(
+                parsed,
+                span,
+                "${callee_subject(parsed, callee)} requires ${permission_phrase(missing)}, which is not allowed here",
+                "wrap this call in `allow ${permission_list_text(missing)}:`",
+                notes
+            )
+        PermissionDeniedInAllow(callee, missing, allow_span, allowed, notes):
+            with_notes(
+                parsed,
+                span,
+                "${callee_subject(parsed, callee)} requires ${permission_phrase(missing)}, which is not allowed here",
+                "add ${quoted_permissions(missing)} to the enclosing `allow`, or move this call outside it",
+                [EnclosingAllowNote(allow_span, allowed)].concat(notes)
+            )
+        PermissionDisallowed(callee, missing, disallow_span, notes):
+            with_notes(
+                parsed,
+                span,
+                "${callee_subject(parsed, callee)} requires ${permission_phrase(missing)}, which is disallowed here",
+                "remove ${quoted_permissions(missing)} from `disallow`, or move this call outside it",
+                [DisallowedHereNote(disallow_span, missing)].concat(notes)
+            )
+        InternalAllowEscalation(callee, missing, allow_span, allowed, notes):
+            with_notes(
+                parsed,
+                span,
+                "${callee_subject(parsed, callee)} uses `allow ${permission_list_text(missing)}`, which is not allowed inside `allow ${permission_list_text(allowed)}`",
+                "move this call outside `allow ${permission_list_text(allowed)}`, or add ${quoted_permissions(missing)} to the enclosing `allow`",
+                notes.append(EnclosingAllowNote(allow_span, allowed))
+            )
+        InternalAllowDisallowed(callee, missing, disallow_span, notes):
+            with_notes(
+                parsed,
+                span,
+                "${callee_subject(parsed, callee)} uses `allow ${permission_list_text(missing)}`, which is disallowed here",
+                "remove ${quoted_permissions(missing)} from `disallow`, or move this call outside it",
+                [DisallowedHereNote(disallow_span, missing)].concat(notes)
+            )
+        CallbackScopeViolation(callee, missing, allowed, notes):
+            if allowed == EMPTY_PERMISSIONS:
+                with_notes(
+                    parsed,
+                    span,
+                    "${callee_subject(parsed, callee)} requires ${permission_phrase(missing)}, which is disallowed here",
+                    "pass a callback that does not require ${quoted_permissions(missing)}",
+                    notes
+                )
+            else:
+                with_notes(
+                    parsed,
+                    span,
+                    "${callee_subject(parsed, callee)} requires ${permission_phrase(missing)}, which is not allowed inside `allow ${permission_list_text(allowed)}`",
+                    "pass a callback that only uses `allow ${permission_list_text(allowed)}`, or widen the callee's `allow`",
+                    notes
+                )
+        NestedAllow(outer_span, outer_allowed):
+            with_notes(
+                parsed,
+                span,
+                "`allow` cannot be nested inside `allow`",
+                "add the permission to the enclosing `allow`, move this block outside it, or use `disallow` to narrow permissions",
+                [EnclosingAllowNote(outer_span, outer_allowed)]
+            )
+        DisallowOutsideAllow:
+            with_notes(
+                parsed,
+                span,
+                "`disallow` can only be used inside an `allow` block",
+                "remove `disallow`; permissions are denied by default outside `allow`",
+                []
+            )
+        DisallowInactivePermission(permission, outer_span, outer_allowed):
+            name = permission.permission_name()
+
+            with_notes(
+                parsed,
+                span,
+                "`${name}` is not allowed in the enclosing block, so it cannot be disallowed",
+                "remove `${name}` from `disallow`",
+                [EnclosingAllowNote(outer_span, outer_allowed)]
+            )
+        PermissionInPureBody(kind, context):
+            word = scope_keyword(kind)
+
+            match context:
+                PureFunctionScope:
+                    with_notes(
+                        parsed,
+                        span,
+                        "`${word}` cannot be used in a pure function",
+                        "remove `pure`, or remove `${word}`",
+                        []
+                    )
+                PureLambdaScope:
+                    with_notes(
+                        parsed,
+                        span,
+                        "`${word}` cannot be used in a pure lambda",
+                        "remove `pure`, or remove `${word}`",
+                        []
+                    )
+                PureTaskScope:
+                    with_notes(
+                        parsed,
+                        span,
+                        "`${word}` cannot be used in a `concurrent:` task",
+                        "move `${word}` outside the `concurrent:` block",
+                        []
+                    )
+        PermissionInLibraryModule(kind):
+            word = scope_keyword(kind)
+
+            with_notes(
+                parsed,
+                span,
+                "library modules cannot use `${word}`",
+                "remove `${word}`; callers choose which permissions to allow",
+                []
+            )
