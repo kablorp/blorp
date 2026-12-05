@@ -1192,6 +1192,60 @@ oracle fixtures (`constant/oracle/int32` and `constant/oracle/float32`).
   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`). Only this record
   changed after the gate.
 
+## Native numeric ops follow-up results
+
+Follow-up after W5 (`1096a64af`) eliminating non-conversion numeric widening:
+Commit 1 replaces `Int32.power` and `UInt8.power` in the standard library with
+native repeated squaring, and Commit 2 parameterizes `FloatCopySign`,
+`FloatUnary`, `FloatBinary`, and `FloatToInt` by `FloatFormat` across `syntax`,
+`namespace`, `check`, `specialize`, `evaluate`, `runtime/float`, and `emit`,
+adding the 12 `float32.*` builtin labels (`float32.copy_sign`, `float32.sqrt`,
+`float32.floor`, `float32.ceil`, `float32.round`, `float32.sin`, `float32.cos`,
+`float32.tan`, `float32.log`, `float32.atan2`, `float32.pow`, `float32.to_int`)
+with conditional `FLOAT32_COPY_SIGN_RUNTIME` and `FLOAT32_TO_INT_RUNTIME` C
+helpers.
+
+- **Host & toolchain:** `Darwin 25.6.0 arm64`, `Apple clang version 21.0.0
+  (clang-2100.3.34.2)`, seed `blorp-seed-5f58c6a59213`, `-O2` (normal and
+  `-DBLORP_MEMORY_DIAGNOSTICS=1` with `BLORP_LEAK_CHECK=strict`).
+- **Cost,** `blorp/scripts/self-compile-cost 1096a64af HEAD --rounds 3 --stage2`
+  measured on `1096a64af -> 9f542f1b9` (raw samples
+  `blorp/build/self-compile-cost/1096a64af-9f542f1b9/run-0_09o6vj/`; only
+  documentation, one emit comment, and test assertions changed after the run):
+  - **Fixed input:** allocations `15,422,434 -> 15,422,434` (`+0`, `+0.0000%`,
+    ceiling `+10`), peak heap `224,167,473 -> 224,167,473` (`+0.0000%`),
+    instructions median of 3 `15,366,724,138 -> 15,365,996,300` (`-0.0047%`,
+    ceiling `+0.10%`; base `15381051757, 15366724138, 15365980028`, candidate
+    `15374363902, 15361585510, 15365996300`), emitted C byte-identical
+    (`787a40fa1d7d09d1`).
+  - **Own source:** allocations `15,422,434 -> 15,447,116` (`+0.1600%`), peak
+    heap `224,167,472 -> 224,379,639` (`+0.0946%`), instructions median of 3
+    `15,366,638,413 -> 15,395,948,375` (`+0.1907%`; base `15408523367,
+    15366638413, 15364730680`, candidate `15397426068, 15395948375,
+    15388606894`).
+  - **Stage 2:** allocations `15,422,434 -> 15,422,434` (`+0`, `+0.0000%`),
+    peak heap `224,167,476 -> 224,167,476` (`+0.0000%`), instructions median of
+    3 `15,421,683,004 -> 15,435,090,765` (`+0.0869%`; base `15421683004,
+    15418482440, 15442640313`, candidate `15435090765, 15430180697,
+    15437958658`), emitted C byte-identical (`787a40fa1d7d09d1`).
+- **Lines:** Commit 1 library production (`int32.brp`, `uint8.brp`) `+41 -11`
+  (`+30` net, ceiling `+40`), Commit 1 tests `+131 -9` (`+122` net); Commit 2
+  compiler production (`blorp/src/`) `+168 -89` (`+79` net, ceiling `+150`),
+  Commit 2 tests `+596 -10` (`+586` net).
+- **Mutations:** (1) emitting `"pow"` instead of `"powf"` failed
+  `test_float32_values.brp`; (2) dropping the `isnan(sign)` guard in
+  `blorp_float32_copy_sign` failed `float32_test copy_sign` on negative NaN
+  sign; (3) dropping the `>= 0x1p63f` guard in `blorp_float32_to_int` failed
+  `float32_test to_int` under `-fsanitize=undefined,float-cast-overflow`.
+- **Review:** independent review returned 0 blockers, 2 should-fixes, 3 nits;
+  all 5 folded (updated `blorp/standard_library/README.md`, added boundary
+  `Int32` power assertions in `test_int32.brp` and `Int32` wording in
+  `test_power.brp`, reworded the `emit.brp` requirement comment, and added this
+  results record).
+- **Gates:** branch CI run `47582655736` (7/7 jobs green across all 4 test
+  targets and 3-platform Seed fixpoint proof on `90a55a81f`), plus local
+  `make -C blorp test` re-run after rebasing onto `f836be6ef`.
+
 ## Landings
 
 Each landing gets its own brief within `docs/HANDOFF_SPEC.md`. What follows
@@ -1580,3 +1634,10 @@ re-measured on main at landing time before it binds.
   `float32_from_bits`, explaining that float bit inspection stays out of
   constants for cross-platform NaN determinism rather than reusing the
   seed-predates-operation message (L4 review).
+- Switch `blorp/standard_library/float32.brp` (and its `standard_library/README.md`
+  summary) off its `.to_float()...to_float32()` round-trips onto the 12
+  compiler-supported `float32.*` builtin labels (`float32.copy_sign`,
+  `float32.sqrt`, `float32.floor`, `float32.ceil`, `float32.round`,
+  `float32.sin`, `float32.cos`, `float32.tan`, `float32.log`, `float32.atan2`,
+  `float32.pow`, `float32.to_int`) after the next seed rotation pins a compiler
+  that hosts them.

@@ -164,6 +164,44 @@ static int float32_bits_sign_extend_and_take_the_low_bits(void) {
     return 0;
 }
 
+/* A NaN sign always counts as positive, even for a negative NaN bit pattern. */
+static int copy_sign_treats_nan_sign_as_positive(void) {
+    const float pos_nan = blorp_float32_from_bits(2143289345);
+    const float neg_nan = blorp_float32_from_bits(-4194304);
+    assert(same_float(blorp_float32_copy_sign(3.5f, -1.0f), -3.5f));
+    assert(same_float(blorp_float32_copy_sign(-3.5f, 1.0f), 3.5f));
+    assert(same_float(blorp_float32_copy_sign(0.0f, -1.0f), -0.0f));
+    assert(same_float(blorp_float32_copy_sign(-0.0f, 1.0f), 0.0f));
+    assert(same_float(blorp_float32_copy_sign(1.0f, -0.0f), -1.0f));
+    assert(same_float(blorp_float32_copy_sign(-1.0f, 0.0f), 1.0f));
+    assert(same_float(blorp_float32_copy_sign(-3.5f, pos_nan), 3.5f));
+    assert(same_float(blorp_float32_copy_sign(-3.5f, neg_nan), 3.5f));
+    assert(same_float(blorp_float32_copy_sign(-0.0f, neg_nan), 0.0f));
+    assert(same_float(blorp_float32_copy_sign(-INFINITY, neg_nan), INFINITY));
+    assert(isnan(blorp_float32_copy_sign(pos_nan, -1.0f)));
+    return 0;
+}
+
+/* Saturates at INT64_MAX/INT64_MIN and maps NaN to 0 without float-cast-overflow UB. */
+static int to_int_saturates_and_handles_nan(void) {
+    const float neg_nan = blorp_float32_from_bits(-4194304);
+    assert(blorp_float32_to_int(0.0f) == 0);
+    assert(blorp_float32_to_int(-0.0f) == 0);
+    assert(blorp_float32_to_int(1.9f) == 1);
+    assert(blorp_float32_to_int(-1.9f) == -1);
+    assert(blorp_float32_to_int(0x1.fffffep62f) == INT64_C(9223371487098961920));
+    assert(blorp_float32_to_int(0x1p63f) == INT64_MAX);
+    assert(blorp_float32_to_int(INFINITY) == INT64_MAX);
+    assert(blorp_float32_to_int(FLT_MAX) == INT64_MAX);
+    assert(blorp_float32_to_int(-0x1p63f) == INT64_MIN);
+    assert(blorp_float32_to_int(-0x1.000002p63f) == INT64_MIN);
+    assert(blorp_float32_to_int(-INFINITY) == INT64_MIN);
+    assert(blorp_float32_to_int(-FLT_MAX) == INT64_MIN);
+    assert(blorp_float32_to_int(NAN) == 0);
+    assert(blorp_float32_to_int(neg_nan) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *name = argv[1];
@@ -181,6 +219,10 @@ int main(int argc, char **argv) {
         return float_bits_round_trip_exactly();
     } else if (strcmp(name, "float32_bits") == 0) {
         return float32_bits_sign_extend_and_take_the_low_bits();
+    } else if (strcmp(name, "copy_sign") == 0) {
+        return copy_sign_treats_nan_sign_as_positive();
+    } else if (strcmp(name, "to_int") == 0) {
+        return to_int_saturates_and_handles_nan();
     }
     return 1;
 }
