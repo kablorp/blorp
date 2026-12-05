@@ -6,11 +6,12 @@ import:
     bool: and, not, or
     list: repeat
     ../../syntax/names: NameId
-    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission
+    ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission, subtract_permissions
     ../../syntax/source: ModuleId, ModuleKind(UserModule)
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
         ParsedBinding,
+        PermissionScopeKind(AllowScope, DisallowScope),
         binder_span,
         ParsedPropagation,
         compiler_span,
@@ -77,6 +78,14 @@ import:
     ../namespace/namespace: Namespace
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./callables: ResolutionContext
+    ./completion_facts:
+        CompletionPermissionScope(
+            AllowCompletionScope,
+            LibraryCompletionScope,
+            NotCompletionProbe,
+            PureCompletionScope,
+            UnscopedCompletionScope
+        )
     ./constructors: VariantContract, ConstructionContext, construction_context
     ./declarations:
         CheckedDeclarations,
@@ -275,7 +284,7 @@ import:
         callable_parameter,
         binding_id,
         implementation_rows
-    ./name_uses: NameUse, Referent(BindingReferent), name_use, with_uses
+    ./name_uses: NameUse, Referent(BindingReferent, PermissionReferent), name_use, with_uses
     ./patterns as patterns: ParsedPattern methods, TypeRef methods
     ./recursion: BodyCalls, automatic_origin, check_execution
     ./resource_scopes: ResourceDefault, admit_resource_body, resource_defaults
@@ -593,6 +602,46 @@ private pure func check_permission_owner(
         _: Ok(void)
 
 
+private pure func append_permission_uses(
+    uses: List[NameUse],
+    written: ParsedPermissionBlock,
+    collect_uses: Bool
+) -> List[NameUse]:
+    if collect_uses:
+        var extended = uses
+
+        for item in written.permissions:
+            extended = extended.append({
+                span = item.span,
+                referent = PermissionReferent(item.permission)
+            })
+
+        extended
+    else:
+        uses
+
+
+private pure func with_completion_permission(
+    context: ResolutionContext,
+    written: ParsedPermissionBlock
+) -> ResolutionContext:
+    match context.completion_scope:
+        NotCompletionProbe:
+            context
+        _:
+            info = written.permission_scope_info()
+
+            next: CompletionPermissionScope = match (written.kind, context.completion_scope):
+                (AllowScope, UnscopedCompletionScope(_)):
+                    AllowCompletionScope(info.permission_set)
+                (DisallowScope, AllowCompletionScope(active)):
+                    AllowCompletionScope(subtract_permissions(active, info.permission_set))
+                _:
+                    context.completion_scope
+
+            { context | completion_scope = next }
+
+
 private pure func resolve_permission_value(
     written: ParsedPermissionBlock,
     block: ResolvedStatements,
@@ -609,7 +658,7 @@ private pure func resolve_permission_value(
         True,
         PermissionBlockWithoutValue(written.kind),
         written.span,
-        context
+        context.with_completion_permission(written)
     )
 
     info = written.permission_scope_info()
@@ -627,7 +676,7 @@ private pure func resolve_permission_value(
         lambdas = branch.block.lambdas,
         bindings = branch.block.bindings,
         reassigned = block.reassigned.concat(branch.block.reassigned),
-        uses = branch.block.uses,
+        uses = branch.block.uses.append_permission_uses(written, context.collect_uses),
         has_permission_scope = True
     })
 
@@ -1247,7 +1296,11 @@ private pure func resolve_permission_statement(
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     _: Void ?= written.check_permission_owner(context)
-    inner ?= written.body.resolve_statement_block(block.enter_inner_block(), context)
+
+    inner ?= written.body.resolve_statement_block(
+        block.enter_inner_block(),
+        context.with_completion_permission(written)
+    )
 
     Ok(
         { block |
@@ -1260,7 +1313,9 @@ private pure func resolve_permission_statement(
                 })
             ),
             reassigned = block.reassigned.concat(inner.reassigned),
-            uses = block.uses.concat(inner.uses),
+            uses = block.uses
+                .append_permission_uses(written, context.collect_uses)
+                .concat(inner.uses),
             has_permission_scope = True
         }
     )
@@ -2226,9 +2281,14 @@ private pure func task_lambda(
     id = lambda_id(lambdas.length())
     span = { site.keyword | start = task.statement_start(), end = task.statement_end() }
 
+    task_scope: CompletionPermissionScope = match site.context.completion_scope:
+        NotCompletionProbe: NotCompletionProbe
+        _: PureCompletionScope
+
     task_context = { site.context |
         caller = { body = LambdaBody(id), purity = Pure, concurrent_task = True },
-        in_source_loop = False
+        in_source_loop = False,
+        completion_scope = task_scope
     }
 
     resolved ?= task
@@ -2997,7 +3057,8 @@ private record OuterScopeSave {
     info: PermissionScopeInfo,
     scope: List[ScopedValue],
     statements: List[CheckedStatement],
-    uses: List[NameUse]
+    uses: List[NameUse],
+    previous_completion_scope: CompletionPermissionScope
 }
 
 
@@ -3151,14 +3212,26 @@ private pure func propagation_expectation(
 
 private pure func save_outer_scope(
     permission_block: ParsedPermissionBlock,
-    block: ResolvedStatements
+    block: ResolvedStatements,
+    collect_uses: Bool,
+    previous_completion_scope: CompletionPermissionScope
 ) -> OuterScopeSave:
     {
         info = permission_block.permission_scope_info(),
         scope = block.scope,
         statements = block.statements,
-        uses = block.uses
+        uses = block.uses.append_permission_uses(permission_block, collect_uses),
+        previous_completion_scope = previous_completion_scope
     }
+
+
+private pure func restore_stream_scope(
+    stream: ScopedStreamContext,
+    previous: CompletionPermissionScope
+) -> ScopedStreamContext:
+    match stream.context.completion_scope:
+        NotCompletionProbe: stream
+        _: { stream | context = { stream.context | completion_scope = previous } }
 
 
 private pure func enter_permission_frame(
@@ -3168,11 +3241,22 @@ private pure func enter_permission_frame(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    stream.resolve_scoped_stream(
+    inner_stream: ScopedStreamContext = match stream.context.completion_scope:
+        NotCompletionProbe: stream
+        _: { stream | context = stream.context.with_completion_permission(permission_block) }
+
+    inner_stream.resolve_scoped_stream(
         permission_block.body.statements,
         0,
         permission_block.body.value,
-        frames.append({ outer = permission_block.save_outer_scope(block), kind = kind }),
+        frames.append({
+            outer = permission_block.save_outer_scope(
+                block,
+                stream.context.collect_uses,
+                stream.context.completion_scope
+            ),
+            kind = kind
+        }),
         block.enter_inner_block()
     )
 
@@ -3546,7 +3630,9 @@ private pure func resume_after_statement_scope(
         has_permission_scope = True
     }
 
-    stream.continue_scoped_stream(next, remaining, resumed)
+    stream
+        .restore_stream_scope(outer.previous_completion_scope)
+        .continue_scoped_stream(next, remaining, resumed)
 
 
 private pure func complete_value_scope(
@@ -3557,6 +3643,7 @@ private pure func complete_value_scope(
     resolved: ResolvedValue
 ) -> Result[ResolvedFunctionValue, CheckError]:
     outer = frame.outer
+    outer_stream = stream.restore_stream_scope(outer.previous_completion_scope)
 
     scoped_expr: CheckedExpr = {
         form = PermissionScope({
@@ -3591,7 +3678,7 @@ private pure func complete_value_scope(
         AfterInnerValueScope(_):
             match remaining.last():
                 Some(parent):
-                    stream.complete_value_scope(
+                    outer_stream.complete_value_scope(
                         parent,
                         remaining.take(remaining.length() - 1),
                         restored,
@@ -3604,10 +3691,10 @@ private pure func complete_value_scope(
 
             bound_result: Result[ResolvedStatements, CheckError] = match reassign:
                 Some(binding): Ok(written.finish_reassignment(binding, with_annotation, restored))
-                None: written.finish_new_binding(with_annotation, restored, stream.context)
+                None: written.finish_new_binding(with_annotation, restored, outer_stream.context)
 
             match bound_result:
-                Ok(bound): stream.continue_scoped_stream(next, remaining, bound)
+                Ok(bound): outer_stream.continue_scoped_stream(next, remaining, bound)
                 Err(error): Err(error)
         AfterTupleScope(binders, init_span, span, next):
             match binders.finish_tuple_binding(
@@ -3615,14 +3702,14 @@ private pure func complete_value_scope(
                 span,
                 scoped_value,
                 restored,
-                stream.context
+                outer_stream.context
             ):
-                Ok(bound): stream.continue_scoped_stream(next, remaining, bound)
+                Ok(bound): outer_stream.continue_scoped_stream(next, remaining, bound)
                 Err(error): Err(error)
         AfterPropagationScope(written, annotation_uses, error_type, _, next):
             with_annotation = { scoped_value | uses = annotation_uses.concat(scoped_value.uses) }
 
-            stream.finish_propagation(
+            outer_stream.finish_propagation(
                 written,
                 with_annotation,
                 error_type,
@@ -4064,6 +4151,7 @@ pure func resolve_functions(
     modules: List[ParsedModuleRow],
     whole_library: Bool,
     collect_uses: Bool,
+    for_completion: Bool,
     declarations: CheckedDeclarations,
     callable_facts: NominalCallableFacts,
     inventory: DeclarationInventory,
@@ -4074,6 +4162,7 @@ pure func resolve_functions(
     result: DesignatedResult[VariantId],
     boolean: DesignatedBoolean[VariantId],
     option: DesignatedOption[VariantId],
+    entrypoint: Option[FunctionId],
     synthesized_entry: Option[FunctionId],
     completion_body: Option[FunctionId]
 ) -> Result[CheckedBodies, CheckError]:
@@ -4139,6 +4228,11 @@ pure func resolve_functions(
             receivers.get(declaration.module.module_number())
         ):
             (Some(header), Some(receiver_scope)):
+                const_completion_scope: CompletionPermissionScope = if for_completion:
+                    PureCompletionScope
+                else:
+                    NotCompletionProbe
+
                 context: ResolutionContext = {
                     traits = traits,
                     caller = {
@@ -4166,7 +4260,9 @@ pure func resolve_functions(
                     constants = constants,
                     boolean = boolean,
                     option = option,
-                    in_source_loop = False
+                    in_source_loop = False,
+                    collect_uses = collect_uses,
+                    completion_scope = const_completion_scope
                 }
 
                 empty: ResolvedStatements = {
@@ -4274,6 +4370,22 @@ pure func resolve_functions(
                     Some(receiver_scope):
                         id = accepted.id
 
+                        fn_completion_scope: CompletionPermissionScope = if for_completion.not():
+                            NotCompletionProbe
+                        else if accepted.signature.purity == Pure:
+                            PureCompletionScope
+                        else:
+                            in_user_module: Bool = match modules.get(
+                                accepted.body_types.module.module_number()
+                            ):
+                                Some(module): module.role == UserModule
+                                None: False
+
+                            if in_user_module:
+                                UnscopedCompletionScope(entrypoint == Some(id))
+                            else:
+                                LibraryCompletionScope
+
                         context: ResolutionContext = {
                             traits = traits,
                             caller = {
@@ -4293,7 +4405,9 @@ pure func resolve_functions(
                             constants = constants,
                             boolean = boolean,
                             option = option,
-                            in_source_loop = False
+                            in_source_loop = False,
+                            collect_uses = collect_uses,
+                            completion_scope = fn_completion_scope
                         }
 
                         signature = accepted.signature

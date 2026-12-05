@@ -11,7 +11,10 @@ import:
     ../../syntax/syntax:
         Diagnostic,
         Entrypoint,
+        ParsedBody(ParsedBuiltinBody),
+        ParsedBuiltinAuthority(DeclaredPermissions),
         ParsedConstant,
+        Purity(Pure),
         Span,
         WrittenName,
         compiler_span,
@@ -60,6 +63,7 @@ import:
         CheckedUnion,
         CheckedCapture,
         CheckedVariant,
+        FunctionElaboration(BodyNotReached),
         ImplementationHeader,
         BodyOwner(
             DeclaredBody,
@@ -75,7 +79,7 @@ import:
         visible_variants
     ./name_uses:
         NameUse,
-        Referent,
+        Referent(PermissionReferent),
         declared_referents,
         referent_declaration,
         resolved_name_use,
@@ -287,7 +291,8 @@ union Analysis:
 
 private fixed record AnalysisOptions {
     whole_library: Bool,
-    collect_uses: Bool
+    collect_uses: Bool,
+    for_completion: Bool
 }
 
 
@@ -380,10 +385,14 @@ private pure func analyze_program(
         .constant_headers(annotations.types)
         .map_err(fail_signed)
 
+    entrypoint_id: Option[FunctionId] = signatures.entrypoint.map(
+        pure func(entry) -> FunctionId: entry.entry_function()
+    )
+
     -- Assembly wrote a test entry itself; no source spells its names. The flag and
     -- this id agree by construction: assembly points `entrypoint` at that entry.
     synthesized_entry: Option[FunctionId] = if parsed.synthesized_entry:
-        signatures.entrypoint.map(pure func(entry) -> FunctionId: entry.entry_function())
+        entrypoint_id
     else:
         None
 
@@ -392,6 +401,7 @@ private pure func analyze_program(
             parsed.modules,
             options.whole_library,
             options.collect_uses,
+            options.for_completion,
             type_declarations,
             callable_facts,
             parsed.declarations,
@@ -402,6 +412,7 @@ private pure func analyze_program(
             foundation.designated.result,
             foundation.designated.boolean,
             foundation.designated.option,
+            entrypoint_id,
             synthesized_entry,
             parsed.completion_body
         )
@@ -424,10 +435,6 @@ private pure func analyze_program(
         )
         .map_err(fail_signed)
 
-    entrypoint_id: Option[FunctionId] = signatures.entrypoint.map(
-        pure func(entry) -> FunctionId: entry.entry_function()
-    )
-
     permission_summaries ?= parsed
         .check_permissions(
             final.final_traits(),
@@ -445,6 +452,7 @@ private pure func analyze_program(
 
     uses: List[NameUse] = if options.collect_uses:
         erased.uses
+            .concat(builtin_permission_uses(parsed.declarations, erased.functions))
             .concat(
                 namespace
                     .resolved_names()
@@ -495,14 +503,18 @@ private pure func failed(
 
 
 pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({ whole_library = False, collect_uses = True })
+    program.analyze_program({ whole_library = False, collect_uses = True, for_completion = False })
 
 
 -- What checking knew at the completion hole of a probe's root. Every
 -- declaration is checked first, then the body that holds the hole, up to the
 -- hole. It fails as `analyze` does when checking stops before the hole.
 pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, CheckFailure]:
-    match program.analyze_program({ whole_library = False, collect_uses = False }):
+    match program.analyze_program({
+        whole_library = False,
+        collect_uses = False,
+        for_completion = True
+    }):
         Err(failure):
             contents = match failure:
                 CheckFailure.Underlying(contents): contents
@@ -519,7 +531,7 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
 -- library error appears without a program that uses it. `make -C blorp test`
 -- runs it over the whole standard library.
 pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({ whole_library = True, collect_uses = True })
+    program.analyze_program({ whole_library = True, collect_uses = True, for_completion = False })
 
 
 -- Every name used in the analysed program's source, in no promised order. A
@@ -614,11 +626,87 @@ pure func function_permissions(
         Analysis.Underlying(contents): contents.permissions.get(id.function_number())
 
 
+-- What hover shows for a declared function: its name, purity, and inferred
+-- permissions (distinguishing an unreached impure library function from one
+-- inferred to require no permissions).
+union FunctionHover:
+    PureFunctionHover(String)
+    ImpureFunctionHover(String, FunctionPermissionSummary)
+    UnreachedImpureHover(String)
+
+
+private pure func builtin_permission_uses(
+    inventory: DeclarationInventory,
+    functions: List[CheckedFunction]
+) -> List[NameUse]:
+    var uses: List[NameUse] = []
+
+    for row in inventory.inventory_functions():
+        match (row.declaration.body, functions.get(row.id.function_number())):
+            (ParsedBuiltinBody(native), Some(checked)):
+                match (native.authority, checked.elaboration):
+                    (Some(DeclaredPermissions(items, _)), BodyNotReached):
+                        void
+                    (Some(DeclaredPermissions(items, _)), _):
+                        for item in items:
+                            uses = uses.append({
+                                span = item.span,
+                                referent = PermissionReferent(item.permission)
+                            })
+                    _:
+                        void
+            _:
+                void
+
+    uses
+
+
+pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionHover]:
+    match analysis:
+        Analysis.Underlying(contents):
+            index = id.function_number()
+
+            match (
+                contents.declarations
+                    .inventory_functions()
+                    .get(index),
+                contents.functions.get(index)
+            ):
+                (Some(row), Some(checked)):
+                    contents.names
+                        .name_spelling(row.declaration.function_name.id)
+                        .and_then(pure func(name: String) -> Option[FunctionHover]:
+                            if checked.signature.purity == Pure:
+                                Some(PureFunctionHover(name))
+                            else:
+                                match checked.elaboration:
+                                    BodyNotReached:
+                                        Some(UnreachedImpureHover(name))
+                                    _:
+                                        contents.permissions
+                                            .get(index)
+                                            .map(
+                                                pure func(
+                                                    summary: FunctionPermissionSummary
+                                                ) -> FunctionHover: ImpureFunctionHover(
+                                                    name,
+                                                    summary
+                                                )
+                                            )
+                        )
+                _:
+                    None
+
+
 -- What compilation needs: an analysis whose root declares the entry function.
 -- The seven checked facts move into the program, so no two values hold them,
 -- beside the parsed program they were checked from.
 pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
-    analysis ?= program.analyze_program({ whole_library = False, collect_uses = False })
+    analysis ?= program.analyze_program({
+        whole_library = False,
+        collect_uses = False,
+        for_completion = False
+    })
 
     match analysis:
         Analysis.Underlying(contents):

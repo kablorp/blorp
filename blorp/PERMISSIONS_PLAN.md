@@ -387,7 +387,7 @@ help: write `FileRead`
 | **C1** | Reserve `allow`/`disallow`, contextual `fault`; parse `permission_block` (`NestedValue` + C4 `?=`) and optional `builtin` authority; AST, formatter (`HeaderConstruct`), `grammar.ebnf`; `NominalCallableFacts` + concrete impure `var` ban (5 tests); `ScopedStatements`/`PermissionScope` erased in `check`; `test.brp:run_suite_with`; LSP `NoCompletion` | +2,275 *(was +850; actual +2,263, Keith 2026-12-04)* | alloc +0.05%; instr +0.15% *(pass)* |
 | **C2** | Seed rotation pinning C1 (`bootstrap.env`) | — | per rotation gates *(pass)* |
 | **C3** | Require authority on impure stdlib `builtin(...)` + ban impure user `builtin(...)` + annotate `standard_library/`; `_`-module import guard (`is_internal_library`); `check/permissions.brp` + `render_permissions.brp` + `Analysis` accessor; `assemble.brp` `run_suite_with`; migrate `src/`, `scripts/` (+ `embed_library.brp` compile smoke test), tests, `README.md`, `standard_library/README.md`; whole-library audit | +6,150 *(was +1,150 -> +5,400 Keith 2026-12-04 -> +5,875 soundness fixes -> +6,150 routine `-O0` iterative-walk correction; actual +6,132)* | alloc +0.15%; instr +0.35% *(pass)* |
-| **C4** | `blorp lsp` `PermissionReferent` tokens (`declaration_span == None`), `PermissionSite` header/indent completions, scope-aware `analyze_completion` filtering (keeping impure helpers offered), and hover | +240 | alloc +0%; instr +0.05% |
+| **C4** | `blorp lsp` `PermissionReferent` tokens (`declaration_span == None`), `PermissionSite` header completions, scope-aware `analyze_completion` filtering (keeping impure helpers offered), and hover | +525 *(was +240; actual +508, Keith 2026-12-05)* | alloc +0%; instr +0.05% *(pass)* |
 
 *(Line ceilings are uncompiled estimates—growth-audit triggers per root `AGENTS.md`. Back-out: revert the landing commit.)*
 
@@ -397,7 +397,7 @@ help: write `FileRead`
 - [x] Every impure `builtin(...)` in `standard_library/` declares authority matching `RuntimeContract.effect`; user modules cannot declare impure `builtin(...)` (pure ones wait on LD9/`STRING_PLAN.md` L3) or import `_native_errors`.
 - [x] All soundness, parser, formatter, and diagnostic tests pass with exact message, help, span, and located notes.
 - [x] Whole-library audit test passes for all 47 stdlib modules.
-- [ ] `make -C blorp test`, format check, self-compile ceilings, and CI fixpoint proof pass per landing.
+- [x] `make -C blorp test`, format check, self-compile ceilings, and CI fixpoint proof pass per landing.
 
 ## C0 results (2026-12-04)
 
@@ -420,6 +420,13 @@ help: write `FileRead`
   - **Fixed input (candidate's source):** allocations `15,293,167 -> 15,295,410` (`+0.0147%`, `+2,243`), peak heap `222,900,250 -> 222,900,250` (`+0.0000%`), instructions median of 5 `15,171,906,447 -> 15,188,129,798` (`+0.1069%`; base `15189134098, 15171342605, 15170243640, 15171906447, 15175247080`, candidate `15197473665, 15189105483, 15186130504, 15188129798, 15185320834`), emitted C identical (`84aa0bf6e383a4c6`). *(First draft cost ~`+0.31%` fixed-input allocations; demand-driven pure activation, impure-callable-only tracking, inline `EvalOutcome`/`RunOutcome`, COW-safe `env_opt`, and removing `text.slice(...)` in `load.brp:module_role` cut `permissions.*` allocations by ~95%, and walking call chains with `CheckedExpr` directly without a wrapper record kept `sorted_searches` at `85,468` under its `85,479` ceiling without raising any test ceiling.)*
   - **Own source:** allocations `14,423,031 -> 15,295,410` (`+6.0485%`), peak heap `213,758,810 -> 222,900,249` (`+4.2765%`), instructions median of 5 `14,255,480,137 -> 15,187,372,224` (`+6.5371%`; base `14308042617, 14252521955, 14251569424, 14258572564, 14255480137`, candidate `15197616592, 15187372224, 15185921085, 15186832304, 15190179390`).
 - **Fixpoint proof:** `scripts/blorp-fixpoint --prove` passed locally (`a_equals_b_on_source=yes`, `b_equals_c_on_source=yes`, 811/811 maintained fixtures identical under `-O0` A and B).
+
+## C4 results (2026-12-05)
+
+- **Line audit & budget update (approved by Keith, 2026-12-05):** `+240 -> +525` net production lines (actual `+508` prod across 10 files / `+601` tests across 8 files / `+16` `blorp/README.md`, after cutting 305 lines across `completion.brp`, `check.brp`, and `server.brp` by removing lexer indentation/`concurrent:` tracking, `TraitMethodHover`, and prose permission descriptions). Main components: first `textDocument/hover` pipeline `~+179` (`server.brp` `+91`, `check.brp` `+88`), `NotCompletionProbe`-gated `CompletionPermissionScope` tracking and builtin filtering `~+197` (`bodies.brp` `+114`, `inference.brp` `+36`, `expressions.brp` `+31`, `completion_facts.brp` `+13`, `callables.brp` `+3`), `PermissionSite` header completions and scope-filtered `allow`/`disallow` keywords `+121` (`completion.brp`), and `PermissionReferent` tokens `+11` (`tokens.brp` `+7`, `name_uses.brp` `+4`).
+- **Self-compile cost** (`Darwin arm64`, Apple clang 21.0.0, seed `blorp-seed-d4be7d40b85f`, `-O2`, `blorp/scripts/self-compile-cost db6b3d22e 8de070453 --rounds 5`, raw samples `blorp/build/self-compile-cost/db6b3d22e-8de070453/run-_xsr0rqt`):
+  - **Fixed input:** allocations `15,404,074 -> 15,404,074` (`+0.0000%`), peak heap `223,925,430 -> 223,925,430` (`+0.0000%`), instructions median of 5 `15,408,334,373 -> 15,396,715,087` (`-0.0754%`; base `15416738435, 15409621828, 15408334373, 15400388518, 15407535914`, candidate `15402520690, 15396715087, 15383918282, 15397894005, 15390927019`), emitted C identical (`c7e960d2e15c6219`).
+  - **Own source:** allocations `15,404,074 -> 15,472,745` (`+0.4458%`), peak heap `223,925,429 -> 224,710,820` (`+0.3507%`), instructions median of 5 `15,381,257,291 -> 15,451,141,322` (`+0.4543%`; base `15368365428, 15369640425, 15382336498, 15381257291, 15387121464`, candidate `15433764318, 15439029962, 15455428952, 15457835644, 15451141322`).
 
 ## Process
 

@@ -16,7 +16,9 @@ import:
         analysis_namespace,
         analyze_completion,
         variant_names
-    ../common/analysis/check/completion_facts: CompletionFacts(NameFacts, MemberFacts)
+    ../common/analysis/check/completion_facts:
+        CompletionFacts(NameFacts, MemberFacts),
+        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope)
     ../common/analysis/check/render: render_failure
     ../common/analysis/load/load: LoadedProgram, SourceLoadFailure(LoadingFailed)
     ../common/analysis/namespace/namespace:
@@ -32,6 +34,15 @@ import:
         offered_entries
     ../common/syntax/lex: lex, lex_with_completion_hole
     ../common/syntax/names: NameId, NameTable, PROGRAM_NAMES, name_number, name_spellings
+    ../common/syntax/permissions:
+        ALL_PERMISSIONS,
+        EMPTY_PERMISSIONS,
+        PermissionSet,
+        add_permission,
+        has_permission,
+        permission_from_name,
+        permission_name,
+        union_permissions
     ../common/syntax/source: module_source, root_module_id
     ../common/syntax/syntax:
         Comment,
@@ -54,7 +65,7 @@ import:
         LexedProgram,
         Span,
         Spacing(Adjacent),
-        Symbol(Colon, Dedent, Dot, Indent, LeftParen, Newline),
+        Symbol(Colon, Comma, Dedent, Dot, Indent, LeftParen, Newline),
         Token,
         TokenKind(
             IdentifierToken,
@@ -85,6 +96,14 @@ union CompletionSite:
     NameSite(Prefix)
     -- A member, after a `.`.
     MemberSite(MemberAt)
+    -- A permission name inside an `allow` or `disallow` header.
+    PermissionSite(PermissionAt)
+
+
+fixed record PermissionAt {
+    prefix: Prefix,
+    already_written: PermissionSet
+}
 
 
 -- The prefix an item replaces: the part before the cursor of the identifier
@@ -200,9 +219,11 @@ private pure func kind_number(kind: CompletionKind) -> Int:
 -- `methods` and `tail_recursive` are names the parser recognises by seeded id,
 -- not keywords, and are not offered.
 private OFFERED_KEYWORDS: List[String] = [
+    "allow",
     "as",
     "break",
     "continue",
+    "disallow",
     "else",
     "for",
     "func",
@@ -246,6 +267,10 @@ pure func completion_plan(text: String, offset: Int, analysis: Option[Analysis])
             match qualified:
                 Some(items): Answered(Some({ prefix = member.prefix.span, items = items }))
                 None: text.probing(names, ProbedMember(member))
+        PermissionSite(permission):
+            Answered(
+                Some({ prefix = permission.prefix.span, items = permission.permission_items() })
+            )
 
 
 -- A probe of `site`, where the lexer places its hole: it is the one judge of
@@ -343,6 +368,33 @@ private pure func stop_or_fault(diagnostic: Diagnostic) -> ProbeOutcome:
         _: Stopped
 
 
+private pure func permission_items(site: PermissionAt) -> List[Offered]:
+    var items: List[Offered] = []
+
+    for permission in ALL_PERMISSIONS:
+        if not(site.already_written.has_permission(permission)):
+            items = items.append({
+                label = permission.permission_name(),
+                kind = EnumMemberItem,
+                rank = ProvidedRank,
+                inserts_call = False
+            })
+
+    items
+
+
+private pure func keyword_allowed_in_scope(
+    word: String,
+    scope: Option[CompletionPermissionScope]
+) -> Bool:
+    match (word, scope):
+        ("allow", Some(UnscopedCompletionScope(_))): True
+        ("allow", Some(_)): False
+        ("disallow", Some(AllowCompletionScope(active))): active != EMPTY_PERMISSIONS
+        ("disallow", Some(_)): False
+        _: True
+
+
 -- The completion at a probed site from what the probe found and from
 -- `analysis`, the root's latest that checked: a name offers the locals first,
 -- then the module's names and the keywords; a member offers what follows the
@@ -363,27 +415,30 @@ pure func probed_completion(
         ProbedName(prefix):
             -- A probe at its hole has the module's names as the text has them;
             -- else they come from the last analysis that checked.
-            named: (List[Offered], List[Offered]) = match facts:
+            named: (List[Offered], List[Offered], Option[CompletionPermissionScope]) = match facts:
                 Some(NameFacts(found)):
                     (
                         found.locals.named_items(spellings, VariableItem, LocalRank, False),
                         found.namespace
                             .module_names(root_module_id())
-                            .scope_items(spellings)
+                            .scope_items(spellings),
+                        Some(found.permission_scope)
                     )
                 _:
-                    ([], analysis.checked_module_items())
+                    ([], analysis.checked_module_items(), None)
 
-            (locals, module_items) = named
+            (locals, module_items, scope) = named
 
-            keywords = OFFERED_KEYWORDS.map(
-                pure func(word: String) -> Offered: {
-                    label = word,
-                    kind = KeywordItem,
-                    rank = KeywordRank,
-                    inserts_call = False
-                }
-            )
+            keywords = OFFERED_KEYWORDS
+                .filter(pure func(word: String) -> Bool: keyword_allowed_in_scope(word, scope))
+                .map(
+                    pure func(word: String) -> Offered: {
+                        label = word,
+                        kind = KeywordItem,
+                        rank = KeywordRank,
+                        inserts_call = False
+                    }
+                )
 
             {
                 prefix = prefix.span,
@@ -504,12 +559,14 @@ pure func completion_site(text: String, names: NameTable, offset: Int) -> Comple
             Some(last):
                 if last.span.end < offset:
                     -- A space or a line break separates the cursor from `last`.
-                    tokens.site_after(reached - 1, at_cursor, called)
+                    tokens.site_after(text, reached - 1, after, at_cursor, called)
                 else:
                     match last.kind:
                         IdentifierToken(_, _) | KeywordToken(_):
                             tokens.site_after(
+                                text,
                                 reached - 2,
+                                after,
                                 { span = { last.span | end = offset }, word_end = word_end },
                                 called
                             )
@@ -521,58 +578,102 @@ pure func completion_site(text: String, names: NameTable, offset: Int) -> Comple
                             else:
                                 -- A symbol, such as `.`, `..` or `${`, or a closing
                                 -- quote, ends at the cursor.
-                                tokens.site_after(reached - 1, at_cursor, called)
+                                tokens.site_after(text, reached - 1, after, at_cursor, called)
 
 
 -- The site whose prefix is `prefix`, when `tokens[index]` is written right
--- before it: a member after a dot, nothing after a word that declares a new
--- name, else a name. Newline, Indent and Dedent are tokens, so a dot that ends
--- the line above is not right before the prefix.
+-- before it: a permission name inside an `allow`/`disallow` header, a member
+-- after a dot, nothing after a word that declares a new name, else a name.
+-- Newline, Indent and Dedent are tokens, so a dot that ends the line above is
+-- not right before the prefix.
 private pure func site_after(
     tokens: List[Token],
+    text: String,
     index: Int,
+    after: Int,
     prefix: Prefix,
     called: Bool
 ) -> CompletionSite:
-    if tokens.in_permission_header(index):
-        NoCompletion
-    else:
-        match tokens.get(index):
-            None:
-                NameSite(prefix)
-            Some(written):
-                match written.kind:
-                    SymbolToken(Dot):
-                        qualifier: Option[WrittenName] = match tokens.get(index - 1):
-                            Some(left):
-                                match (left.kind, written.spacing):
-                                    (IdentifierToken(id, _), Adjacent):
-                                        Some({ id = id, span = left.span })
-                                    _:
-                                        None
+    match tokens.permission_header_site(text, index, after, prefix):
+        Some(site):
+            site
+        None:
+            match tokens.get(index):
+                None:
+                    NameSite(prefix)
+                Some(written):
+                    match written.kind:
+                        SymbolToken(Dot):
+                            qualifier: Option[WrittenName] = match tokens.get(index - 1):
+                                Some(left):
+                                    match (left.kind, written.spacing):
+                                        (IdentifierToken(id, _), Adjacent):
+                                            Some({ id = id, span = left.span })
+                                        _:
+                                            None
+                                None:
+                                    None
+
+                            MemberSite({ qualifier = qualifier, prefix = prefix, called = called })
+                        KeywordToken(FunctionKeyword | VarKeyword | ForKeyword | RecordKeyword | UnionKeyword | TraitKeyword | TypeKeyword | AsKeyword):
+                            NoCompletion
+                        _:
+                            NameSite(prefix)
+
+
+private pure func token_permission_set(
+    tokens: List[Token],
+    text: String,
+    start: Int,
+    end: Int
+) -> PermissionSet:
+    var set = EMPTY_PERMISSIONS
+
+    for position in start..end:
+        match tokens.get(position):
+            Some(token):
+                match token.kind:
+                    IdentifierToken(_, _):
+                        match text.slice(token.span.start, token.span.end):
+                            Some(spelling):
+                                match permission_from_name(spelling):
+                                    Some(permission): set = set.add_permission(permission)
+                                    None: void
                             None:
-                                None
-
-                        MemberSite({ qualifier = qualifier, prefix = prefix, called = called })
-                    KeywordToken(FunctionKeyword | VarKeyword | ForKeyword | RecordKeyword | UnionKeyword | TraitKeyword | TypeKeyword | AsKeyword):
-                        NoCompletion
+                                void
+                    SymbolToken(Colon | Newline | Indent | Dedent):
+                        break
                     _:
-                        NameSite(prefix)
+                        void
+            None:
+                break
+
+    set
 
 
--- Whether `tokens[index]` lies inside an `allow`/`disallow` header before `:`.
-private pure func in_permission_header(tokens: List[Token], index: Int) -> Bool:
+-- If `tokens[index]` lies on an `allow`/`disallow` header line, returns either
+-- `PermissionSite` (after the keyword or a comma before `:`) or `NoCompletion`.
+private pure func permission_header_site(
+    tokens: List[Token],
+    text: String,
+    index: Int,
+    after: Int,
+    prefix: Prefix
+) -> Option[CompletionSite]:
     var position = index
-    var found: Bool = False
+    var saw_colon: Bool = False
+    var header_start: Option[Int] = None
 
     while position >= 0:
         match tokens.get(position):
             Some(token):
                 match token.kind:
                     KeywordToken(AllowKeyword | DisallowKeyword):
-                        found = True
+                        header_start = Some(position)
                         break
-                    SymbolToken(Newline | Indent | Dedent | Colon):
+                    SymbolToken(Colon):
+                        saw_colon = True
+                    SymbolToken(Newline | Indent | Dedent):
                         break
                     _:
                         void
@@ -581,7 +682,27 @@ private pure func in_permission_header(tokens: List[Token], index: Int) -> Bool:
 
         position = position - 1
 
-    found
+    match header_start:
+        None:
+            None
+        Some(start):
+            expects_permission: Bool = match tokens.get(index):
+                Some(previous):
+                    match previous.kind:
+                        KeywordToken(AllowKeyword | DisallowKeyword) | SymbolToken(Comma): True
+                        _: False
+                None:
+                    False
+
+            if or(saw_colon, not(expects_permission)):
+                Some(NoCompletion)
+            else:
+                already = union_permissions(
+                    tokens.token_permission_set(text, start + 1, index),
+                    tokens.token_permission_set(text, after, tokens.length())
+                )
+
+                Some(PermissionSite({ prefix = prefix, already_written = already }))
 
 
 private pure func is_word(kind: TokenKind) -> Bool:

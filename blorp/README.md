@@ -2334,8 +2334,16 @@ to load or check, it is served from the last analysis of that program that
 checked, as described below; a program that never checked has no
 definitions (`null`) and no references (`[]`). A
 library file the editor opens, after a definition led there, is not the root of a
-program: it gets the lexer's tokens and no diagnostics, no definitions and no
-references.
+program: it gets the lexer's tokens and no diagnostics, no definitions, no
+references and no hover. Built-in permission names in `allow` and `disallow`
+headers have no declaration, so definition is `null` and references are `[]`.
+
+`textDocument/hover` shows markdown summaries for declared functions (purity,
+inferred required ambient permissions, and internal `allow` permissions) and
+built-in permission names (`Console`, `FileRead`, and so on). Unreached impure
+library imports report that their permissions are inferred when called rather
+than claiming none are required. On other names or whitespace, hover answers
+`null`.
 
 `initialize` announces `textDocument/completion` with `.` as its trigger
 character. The answer is one complete list that the editor filters as the word
@@ -2353,10 +2361,13 @@ grows, and each item replaces the word before the cursor. It holds:
 - after `alias.`, the names that module offers, its types and traits among
   them;
 - after `Union.`, the variants the module may name: all of its own, and
-  another module's public ones.
+  another module's public ones;
+- inside an `allow` or `disallow` header (before `:`), all built-in permission
+  names not already written in that header.
 
-The keyword list omits the foundation-only `type` declaration and the native-body
-marker `builtin`.
+The keyword list includes `allow` and `disallow` (filtered to valid scopes when
+a probe succeeds) and omits the foundation-only `type` declaration and the
+native-body marker `builtin`.
 
 A completion does not wait for the program to be analysed. The locals, a
 value's members and the module's names come from a probe: the open file's
@@ -2378,6 +2389,10 @@ cannot read it. Inside a pure lambda or a concurrent task, an enclosing
 function's resource, or in a task a scoped callable, may be offered, with
 its members, although capturing it is an error that compiling reports. In a
 pure function or a pure lambda, no impure function or trait method is
+offered. In an impure body, direct impure builtins whose ambient permissions are
+unavailable in the enclosing permission scope (such as `print` in `main` outside
+`allow`, or inside an unrelated `allow` or `disallow`) are omitted from value
+member completions, while impure helper functions and trait methods stay
 offered. A member is offered by the rule a call uses: a
 function whose receiver or bounds cannot fit the value is left out. A lambda
 in the value, such as `map`'s, is checked first, since it fixes the value's
@@ -2394,7 +2409,8 @@ only the protocol's standard token types and modifiers. Keywords, comments,
 strings, numbers and operators are coloured by the lexer. A name is coloured
 by what it resolved to: a `function`; a `method`, of a trait or an
 implementation; a `type`; a trait, as an `interface`; a field, as a
-`property`; a variant, as an `enumMember`; a `typeParameter`; a `parameter`;
+`property`; a variant or built-in permission name, as an `enumMember`; a
+`typeParameter`; a `parameter`;
 a local or a constant, as a `variable`; or a module alias, as a `namespace`.
 A declaration has the modifier `declaration`, an immutable binding or a
 constant `readonly`, anything the standard library declares or the language

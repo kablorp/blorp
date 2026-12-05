@@ -16,7 +16,7 @@ import:
     ../../src/lsp/completion:
         CompletionPlan(Answered, Probing),
         ProbedSite(ProbedName, ProbedMember),
-        CompletionSite(NoCompletion, NameSite, MemberSite),
+        CompletionSite(NoCompletion, NameSite, MemberSite, PermissionSite),
         Completion,
         Offered,
         completion_plan,
@@ -64,6 +64,8 @@ private pure func site_of(marked: String) -> String:
                 None: "-"
 
             "member ${qualifier}:${text.spelled(member.prefix.span)}"
+        PermissionSite(permission):
+            "permission:${text.spelled(permission.prefix.span)}"
 
 
 private pure func site_is(marked: String, expected: String) -> Bool:
@@ -190,23 +192,109 @@ pure func test_a_word_that_does_not_declare_is_followed_by_a_name_site() -> Bool
     "func f() -> Int:\n    for x in ¦\n".site_is("name:")
 
 
-pure func test_permission_headers_offer_no_completion() -> Bool:
+pure func test_permission_headers_classify_permission_and_non_completion_sites() -> Bool:
     and(
         and(
             and(
-                "func f() -> Int:\n    allow ¦\n".site_is("none"),
-                "func f() -> Int:\n    allow Co¦\n".site_is("none")
+                "func f() -> Int:\n    allow ¦\n".site_is("permission:"),
+                "func f() -> Int:\n    allow Co¦\n".site_is("permission:Co")
             ),
             and(
-                "func f() -> Int:\n    disallow ¦\n".site_is("none"),
-                "func f() -> Int:\n    allow Console, ¦\n".site_is("none")
+                "func f() -> Int:\n    disallow ¦\n".site_is("permission:"),
+                "func f() -> Int:\n    allow Console, ¦\n".site_is("permission:")
             )
         ),
         and(
-            "func f() -> Int:\n    allow Console, Fi¦\n".site_is("none"),
-            "func f() -> Int:\n    allow Console:\n        ¦\n".site_is("name:")
+            and(
+                "func f() -> Int:\n    allow Console, Fi¦\n".site_is("permission:Fi"),
+                "func f() -> Int:\n    allow Console ¦\n".site_is("none")
+            ),
+            and(
+                "func f() -> Int:\n    allow Console:¦\n".site_is("none"),
+                "func f() -> Int:\n    allow Console:\n        ¦\n".site_is("name:")
+            )
         )
     )
+
+
+func test_permission_header_completions_offer_and_deduplicate_permissions() -> Bool:
+    allow FileRead, Environment:
+        all_ten = [
+            "Console 20 3Console",
+            "Terminal 20 3Terminal",
+            "FileRead 20 3FileRead",
+            "FileWrite 20 3FileWrite",
+            "Network 20 3Network",
+            "Process 20 3Process",
+            "Environment 20 3Environment",
+            "Clock 20 3Clock",
+            "Random 20 3Random",
+            "Foreign 20 3Foreign"
+        ]
+
+        fresh_allow = "func main() -> Int:\n    allow ¦\n".rows_at()
+        second_allow = "func main() -> Int:\n    allow Console, ¦\n".rows_at()
+        editing_first = "func main() -> Int:\n    allow Co¦nsole, FileRead:\n".rows_at()
+
+        fresh_disallow = ("func main() -> Int:\n" + "    allow Console, FileRead:\n" + "        disallow ¦\n").rows_at()
+
+        second_disallow = ("func main() -> Int:\n" + "    allow Console, FileRead:\n" + "        disallow Console, ¦\n").rows_at()
+
+        and(
+            and(
+                fresh_allow.holds_exactly(all_ten),
+                and(second_allow.length() == 9, not(second_allow.contains("Console 20 3Console")))
+            ),
+            and(
+                and(
+                    editing_first.contains("Console 20 3Console"),
+                    not(editing_first.contains("FileRead 20 3FileRead"))
+                ),
+                and(
+                    fresh_disallow.holds_exactly(all_ten),
+                    and(
+                        second_disallow.length() == 9,
+                        not(second_disallow.contains("Console 20 3Console"))
+                    )
+                )
+            )
+        )
+
+
+func test_allow_and_disallow_keywords_follow_enclosing_permission_scope() -> Bool:
+    allow FileRead, Environment:
+        unscoped_words = ROOT_TEXT
+            .replace_first("func main() -> Int:\n", "func main() -> Int:\n    ¦\n")
+            .keywords_at()
+
+        in_allow_words = ROOT_TEXT
+            .replace_first("        print(\"hi\")\n", "        ¦\n        print(\"hi\")\n")
+            .keywords_at()
+
+        in_empty_disallow_words = ROOT_TEXT
+            .replace_first(
+                "        print(\"hi\")\n",
+                "        disallow Console:\n            ¦\n        print(\"hi\")\n"
+            )
+            .keywords_at()
+
+        in_pure_words = ROOT_TEXT
+            .replace_first("    match shape:\n", "    ¦\n    match shape:\n")
+            .keywords_at()
+
+        and(
+            and(
+                and(unscoped_words.contains("allow"), not(unscoped_words.contains("disallow"))),
+                and(in_allow_words.contains("disallow"), not(in_allow_words.contains("allow")))
+            ),
+            and(
+                and(
+                    not(in_empty_disallow_words.contains("allow")),
+                    not(in_empty_disallow_words.contains("disallow"))
+                ),
+                and(not(in_pure_words.contains("allow")), not(in_pure_words.contains("disallow")))
+            )
+        )
 
 
 -- The first error is at the `$` of line 2. Before it the tokens are read as
@@ -1002,7 +1090,18 @@ TESTS: TestSuite = {
             test_other_members_offer_nothing_when_no_value_is_known
         ),
         ("nowhere to complete gives none", test_nowhere_to_complete_gives_none),
-        ("permission headers offer no completion", test_permission_headers_offer_no_completion),
+        (
+            "permission headers classify permission and non-completion sites",
+            test_permission_headers_classify_permission_and_non_completion_sites
+        ),
+        (
+            "permission header completions offer and deduplicate permissions",
+            test_permission_header_completions_offer_and_deduplicate_permissions
+        ),
+        (
+            "allow and disallow keywords follow enclosing permission scope",
+            test_allow_and_disallow_keywords_follow_enclosing_permission_scope
+        ),
         (
             "the items replace the word before the cursor",
             test_the_items_replace_the_word_before_the_cursor

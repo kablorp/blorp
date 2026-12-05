@@ -4,7 +4,9 @@ admission and the pending value tree. Only complete types leave through
 publish_inference_type; temporary inference variables never become published TypeRefs.
 ---
 import:
+    bool: not, or
     ../../syntax/names: NameId
+    ../../syntax/permissions: EMPTY_PERMISSIONS, is_subset_permissions
     ../../syntax/source: ModuleId
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
@@ -17,7 +19,11 @@ import:
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../ids: ConstantId, TraitMethodId, FunctionId, RecordId, VariantId
-    ../namespace/builtins: RuntimeOperation(ListAppend, ListSet, ListConcat)
+    ../namespace/builtins:
+        OperationAuthority(LentResource, Requires, RuntimeFault),
+        RuntimeEffect(ImpureEffect, PureEffect),
+        RuntimeOperation(ListAppend, ListSet, ListConcat),
+        runtime_effect
     ../namespace/namespace: OfferedValue(OfferedFunction), TypeHead(ListHead), offered_value
     ./callables:
         CallbackOwner,
@@ -32,7 +38,9 @@ import:
         receiver_head,
         Caller,
         TraitAvailability methods
-    ./completion_facts: ReceiverMembers
+    ./completion_facts:
+        CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope),
+        ReceiverMembers
     ./errors:
         CheckError,
         CheckErrorKind(InternalInvariant),
@@ -102,6 +110,7 @@ import:
         aggregate_head,
         CallTarget(RuntimeFunction, TraitMethod, UserFunction, CallableParameter, ValueCall)
     ./name_uses: NameUse, Referent(FunctionReferent), name_use
+    ./signatures: AcceptedBody(BuiltinBody), AcceptedFunction
     ./traits: TraitAvailability
 
 
@@ -2691,6 +2700,26 @@ private pure func accepts(checked: Result[t, CheckError]) -> Result[Bool, CheckE
                 _: Ok(False)
 
 
+-- Filters direct impure builtins whose required ambient permissions are
+-- unavailable in `scope`, while keeping impure helper functions offered.
+private pure func scope_allows_function(
+    scope: CompletionPermissionScope,
+    accepted: AcceptedFunction
+) -> Bool:
+    match accepted.body:
+        BuiltinBody(operation, _):
+            match operation.runtime_effect():
+                PureEffect | ImpureEffect(LentResource | RuntimeFault):
+                    True
+                ImpureEffect(Requires(required)):
+                    match scope:
+                        UnscopedCompletionScope(True): required == EMPTY_PERMISSIONS
+                        AllowCompletionScope(active): required.is_subset_permissions(active)
+                        _: True
+        _:
+            True
+
+
 -- What may follow the dot after a receiver of type `actual`, each by the rule
 -- checking accepts it with:
 -- - a record's fields;
@@ -2744,7 +2773,14 @@ pure func receiver_members(
                         Ok(accepted):
                             match accepted.signature.receiver_trial(actual, slots):
                                 Ok(Some(trial)):
-                                    if context.caller.calls_impure_from_pure(accepted.signature):
+                                    if or(
+                                        context.caller.calls_impure_from_pure(accepted.signature),
+                                        not(
+                                            context.completion_scope.scope_allows_function(
+                                                accepted
+                                            )
+                                        )
+                                    ):
                                         Ok(False)
                                     else:
                                         accepted.signature.bounds_can_hold(

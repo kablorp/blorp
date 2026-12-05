@@ -12,6 +12,7 @@ import:
         SourceLoadFailure(LoadingFailed),
         load_program_with_sources
     ../../../../src/common/syntax/names: NameId, NameTable, name_spelling
+    ../../../../src/common/syntax/source: SourceFile
     ../../../../src/common/syntax/syntax: DiagnosticKind(CompilerFault), compiler_span
 
 
@@ -44,7 +45,7 @@ private pure func spelled(names: NameTable, id: NameId) -> String:
 -- What the probe of `marked` found: the visible locals as `locals: a, b`, the
 -- receiver's members one per entry (`length` or `field x`), or
 -- the first diagnostic that stopped it.
-private func probe(marked: String) -> List[String]:
+private func probe_with_overrides(marked: String, extra: List[SourceFile]) -> List[String]:
     var cursor = 0
 
     while (
@@ -77,7 +78,7 @@ private func probe(marked: String) -> List[String]:
     match load_program_with_sources(
         ROOT,
         LibraryDirectory(LIBRARY_ROOT),
-        [{ path = ROOT, contents = text }],
+        [{ path = ROOT, contents = text }].concat(extra),
         Some({ start = start, end = cursor })
     ):
         Err(LoadingFailed(failure)):
@@ -103,6 +104,10 @@ private func probe(marked: String) -> List[String]:
                     members.fields
                         .map(pure func(name): "field ${names.spelled(name)}")
                         .concat(members.calls.map(pure func(name): names.spelled(name)))
+
+
+private func probe(marked: String) -> List[String]:
+    probe_with_overrides(marked, [])
 
 
 func test_a_dot_on_a_line_in_the_middle_of_a_body_offers_the_receiver_members() -> Bool:
@@ -516,6 +521,160 @@ func test_rendering_a_reached_hole_is_a_compiler_fault() -> Bool:
                 False
 
 
+-- Scope-aware filtering: direct impure builtins (print) follow the enclosing
+-- permission scope (filtered out in main outside allow, inside unrelated allow,
+-- and inside disallow), while impure helpers and trait methods stay offered.
+func test_permission_scopes_filter_direct_builtins_while_keeping_impure_helpers() -> Bool:
+    allow FileRead, Environment:
+        helper =
+            |func custom_echo(value: String) -> Void:
+            |    print(value)
+            |
+            |
+
+        main_unscoped = probe(SHOUT + helper + "func main():\n    name = \"abc\"\n    name.@\n")
+
+        in_console = probe(
+            (
+                SHOUT
+                + helper
+                + "func main():\n    name = \"abc\"\n    allow Console:\n        name.@\n"
+            )
+        )
+
+        in_file_read = probe(
+            (
+                SHOUT
+                + helper
+                + "func main():\n    name = \"abc\"\n    allow FileRead:\n        name.@\n"
+            )
+        )
+
+        in_disallowed = probe(
+            (
+                SHOUT
+                + helper
+                + "func main():\n    name = \"abc\"\n    allow Console:\n        disallow Console:\n            name.@\n"
+            )
+        )
+
+        in_lambda = probe(
+            helper + "func main():\n    allow FileRead:\n        f = func() -> Void: \"abc\".@\n"
+        )
+
+        with_propagation_ok = probe(
+            |func step() -> Result[Int, String]:
+            |    Ok(1)
+            |
+            |func run() -> Result[Int, String]:
+            |    allow Console:
+            |        n ?= step()
+            |        "abc".@
+            |        Ok(n)
+            |
+            |func main() -> Int:
+            |    0
+            |
+        )
+
+        with_propagation_blocked = probe(
+            |func step() -> Result[Int, String]:
+            |    Ok(1)
+            |
+            |func run() -> Result[Int, String]:
+            |    allow FileRead:
+            |        n ?= step()
+            |        "abc".@
+            |        Ok(n)
+            |
+            |func main() -> Int:
+            |    0
+            |
+        )
+
+        after_propagation_scope = probe(
+            |func step() -> Result[Int, String]:
+            |    Ok(1)
+            |
+            |func main() -> Result[Int, String]:
+            |    allow Console:
+            |        n ?= step()
+            |        void
+            |    "abc".@
+            |    Ok(0)
+            |
+        )
+
+        lent_lib: SourceFile = {
+            path = "${LIBRARY_ROOT}/files/read.brp",
+            contents = "import:\n    _base: Int, Result, Void\n\nfunc close_handle(descriptor: Int) -> Result[Void, Int]:\n    builtin(\"fs.close\", resource)\n"
+        }
+
+        lent_unscoped = probe_with_overrides(
+            "import:\n    files/read: close_handle\n\nfunc main():\n    fd = 1\n    fd.@\n",
+            [lent_lib]
+        )
+
+        lent_disallowed = probe_with_overrides(
+            "import:\n    files/read: close_handle\n\nfunc main():\n    fd = 1\n    allow FileRead:\n        disallow FileRead:\n            fd.@\n",
+            [lent_lib]
+        )
+
+        and(
+            and(
+                and(
+                    main_unscoped
+                        .contains("print")
+                        .not(),
+                    and(
+                        main_unscoped.contains("custom_echo"),
+                        and(main_unscoped.contains("shout"), main_unscoped.contains("length"))
+                    )
+                ),
+                and(
+                    in_console.contains("print"),
+                    and(in_console.contains("custom_echo"), in_console.contains("shout"))
+                )
+            ),
+            and(
+                and(
+                    and(
+                        in_file_read
+                            .contains("print")
+                            .not(),
+                        and(in_file_read.contains("custom_echo"), in_file_read.contains("shout"))
+                    ),
+                    and(
+                        in_disallowed
+                            .contains("print")
+                            .not(),
+                        and(in_disallowed.contains("custom_echo"), in_disallowed.contains("shout"))
+                    )
+                ),
+                and(
+                    and(
+                        in_lambda.contains("print"),
+                        and(
+                            with_propagation_ok.contains("print"),
+                            with_propagation_blocked
+                                .contains("print")
+                                .not()
+                        )
+                    ),
+                    and(
+                        after_propagation_scope
+                            .contains("print")
+                            .not(),
+                        and(
+                            lent_unscoped.contains("close_handle"),
+                            lent_disallowed.contains("close_handle")
+                        )
+                    )
+                )
+            )
+        )
+
+
 TESTS: TestSuite = {
     description = "completion probes",
     tests = [
@@ -594,6 +753,10 @@ TESTS: TestSuite = {
         (
             "rendering a reached hole is a compiler fault",
             test_rendering_a_reached_hole_is_a_compiler_fault
+        ),
+        (
+            "permission scopes filter direct builtins while keeping impure helpers",
+            test_permission_scopes_filter_direct_builtins_while_keeping_impure_helpers
         )
     ]
 }

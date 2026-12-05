@@ -206,8 +206,13 @@ done.
   - **Landed:** landing 17b: a value's members after `.` and the locals at
     the cursor, through a completion hole that Keith chose on 2026-11-23.
     Its limits are in `LSP_PLAN.md`.
-  - **Next:** one of the later candidates: formatting, hover, project-wide
-    references, or a simplification audit of `src/lsp/`.
+  - **Landed:** `PERMISSIONS_PLAN.md` C4 (2026-12-05): `PermissionReferent`
+    semantic tokens, `PermissionSite` `allow`/`disallow` header completions,
+    scope-aware completion filtering, and `textDocument/hover` for
+    permissions and function permission summaries.
+  - **Next:** one of the later candidates: formatting, richer hover (types and
+    signatures), project-wide references, or a simplification audit of
+    `src/lsp/`.
 - **String code points:** [`STRING_PLAN.md`](STRING_PLAN.md).
   - **Status:** approved on 2026-11-10: `length` counts code points, from a
     count stored in each String, and byte work uses `byte_*` functions. L1
@@ -300,33 +305,28 @@ done.
     are ready to brief.
 
 - **Permissions:** [`PERMISSIONS_PLAN.md`](PERMISSIONS_PLAN.md).
-  - **Status:** revision 4 on 2026-12-03, after parser, soundness, and
-    ergonomics reviews plus second-round blocker checks (all blockers and
-    should-fixes closed). Keith settled the design, naming ("Permissions"),
-    and decisions C1 to C5:
-    - default-deny OS access; explicit unbracketed `allow` (reserved
-      keywords `allow`/`disallow`) in any application module (Option 2,
-      monotonic non-escalation; `disallow` only inside `allow`; libraries
-      and dependencies cannot write `allow`);
-    - Model A compiler-computed permission summaries over a `fixed record
-      PermissionSet` of `Bool`s, with concrete impure `var` forbidden and
-      full callable/trait/closure/constant dataflow;
-    - 10 permissions (`Console`, `Terminal`, `FileRead`, `FileWrite`,
-      `Process`, `Environment`, `Clock`, `Random`, plus planned `Network`
-      and `Foreign`), with `terminal_size` in `Terminal` (C1) and
-      `process.find_program` in `Process` (C2);
-    - Policy 1 lent resources (`OperationAuthority`: `Requires`,
-      `LentResource`, `RuntimeFault`) enforced exhaustively on
-      `SystemOperation` / `RuntimeContract.effect` and verified against
-      explicit stdlib `builtin("label", ...)` declarations;
-    - `?=` permitted inside top-level `allow`/`disallow` with per-segment
-      desugaring (C4);
-    - `foreign func` restricted to application code (forbidden in
-      dependencies), with first-party device support moving to core Blorp
-      builtin libraries (C5, amending LD8/LD9 and `FFI_PLAN.md`);
-    - future manifests: optional app `restrict-to` and deny-by-default
-      dependency ceilings required to be a subset of `restrict-to`.
-  - **Next:** landing C0 (with LD9 as a prerequisite before C3).
+  - **Status:** **landed (C0–C4 complete, 2026-12-05)** after parser,
+    soundness, and ergonomics reviews plus Keith's design decisions C1 to C5:
+    - C0 (`82c1bb937`): 10-permission `fixed record PermissionSet`,
+      `OperationAuthority`/`RuntimeEffect`, and exhaustive `system_authority`
+      (`terminal_size` in `Terminal`, `process.find_program` in `Process`);
+    - C1 (`a0d6d292d`): `allow`/`disallow` keywords and blocks, top-level
+      `?=` inside `allow`/`disallow` (C4), `builtin` authority syntax,
+      formatter, `grammar.ebnf`, concrete impure `var` ban, and
+      `test.run_suite_with`;
+    - C2 (`581b5a82f`): seed rotation pinning C1 syntax;
+    - C3 (`db6b3d22e`): Model A static permission checking (`permissions.brp`,
+      `render_permissions.brp`) with iterative `-O0`-safe expression walkers,
+      impure user `builtin(...)` ban, `_`-module import guard, Policy 1 lent
+      resources, whole-library audit across all 47 stdlib modules, and full
+      codebase/docs migration;
+    - C4 (2026-12-05): `blorp lsp` `PermissionReferent` semantic tokens,
+      `PermissionSite` header completions, scope-aware `analyze_completion`
+      filtering, and `textDocument/hover`.
+  - **Later (separate plans):** manifests/packages (optional app `restrict-to`
+    and deny-by-default dependency ceilings), LD9 pure user `builtin(...)` ban
+    once `STRING_PLAN.md` L3 and W5 L3 land, core device builtin libraries
+    (C5, amending LD8/LD9 and `FFI_PLAN.md`), and scoped path/host resources.
 
 - **Library domains: web services, games, TUIs and audio:**
   [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md).

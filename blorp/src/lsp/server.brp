@@ -9,8 +9,16 @@ import:
     bytes: Bytes
     json: Json(Null, Boolean, Number, Text, Array, Object), as_int, integer, parse
     path: Path, to_path
-    ../common/analysis/check/check: Analysis, analyze, declaration_span, declarations, name_uses
-    ../common/analysis/check/name_uses: NameUse, Referent
+    ../common/analysis/check/check:
+        Analysis,
+        FunctionHover(ImpureFunctionHover, PureFunctionHover, UnreachedImpureHover),
+        analyze,
+        declaration_span,
+        declarations,
+        function_hover,
+        name_uses
+    ../common/analysis/check/name_uses: NameUse, Referent(FunctionReferent, PermissionReferent)
+    ../common/analysis/check/permissions: FunctionPermissionSummary
     ../common/analysis/check/render: render_failure
     ../common/analysis/load/load:
         LibraryLayout,
@@ -23,6 +31,7 @@ import:
         ),
         embedded_library_text,
         library_relative_path
+    ../common/syntax/permissions: permission_name, permission_set_names
     ../common/syntax/source:
         ModuleSource,
         SourceFile,
@@ -222,6 +231,8 @@ union DocumentQuery:
     DefinitionQuery(Position)
     -- Every use of the name at the position.
     ReferencesQuery(ReferencesAt)
+    -- Inferred permissions and summary at the position.
+    HoverQuery(Position)
 
 
 fixed record ReferencesAt {
@@ -451,6 +462,14 @@ pure func receive(server: Server, message: Json) -> Step:
                             )
                         "textDocument/completion":
                             session.completion_requested(id, call.params)
+                        "textDocument/hover":
+                            session.document_requested(
+                                id,
+                                call.params,
+                                call.params
+                                    .requested_position()
+                                    .map(pure func(at: Position) -> DocumentQuery: HoverQuery(at))
+                            )
                         "initialize":
                             lifecycle.replying([
                                 error_response(
@@ -598,7 +617,8 @@ private pure func initialize_result(encoding: PositionEncoding, serves_library: 
         "semanticTokensProvider" => Object({ "legend" => TOKEN_LEGEND, "full" => Boolean(True) }),
         "definitionProvider" => Boolean(True),
         "referencesProvider" => Boolean(True),
-        "completionProvider" => Object({ "triggerCharacters" => Array([Text(MEMBER_TRIGGER)]) })
+        "completionProvider" => Object({ "triggerCharacters" => Array([Text(MEMBER_TRIGGER)]) }),
+        "hoverProvider" => Boolean(True)
     }
 
     capabilities = if serves_library:
@@ -904,6 +924,37 @@ private pure func served(
                     )
                 None:
                     Array([])
+        HoverQuery(at):
+            match named_at(at):
+                Some(name):
+                    match analysis.hover_markdown(name.referent):
+                        Some(markdown):
+                            shown: Option[Span] = match root.map:
+                                Some(map): map.current_span(name.span)
+                                None: Some(name.span)
+
+                            match shown:
+                                Some(span):
+                                    Object(
+                                        {
+                                            "contents" => Object(
+                                                {
+                                                    "kind" => Text("markdown"),
+                                                    "value" => Text(markdown)
+                                                }
+                                            ),
+                                            "range" => root.index.range_json(
+                                                span,
+                                                session.encoding
+                                            )
+                                        }
+                                    )
+                                None:
+                                    Null
+                        None:
+                            Null
+                None:
+                    Null
 
 
 -- The `textDocument/completion` result for the editor's `text`: a complete
@@ -1014,6 +1065,46 @@ private pure func unanalysed_answer(
         TokensQuery: text.tokens_json({}, encoding)
         DefinitionQuery(_): Null
         ReferencesQuery(_): Array([])
+        HoverQuery(_): Null
+
+
+private pure func format_permission_list(names: List[String]) -> String:
+    names
+        .map(pure func(name: String) -> String: "`${name}`")
+        .join(", ")
+
+
+private pure func hover_markdown(analysis: Analysis, referent: Referent) -> Option[String]:
+    match referent:
+        FunctionReferent(id):
+            analysis
+                .function_hover(id)
+                .map(pure func(info: FunctionHover) -> String:
+                    match info:
+                        PureFunctionHover(name):
+                            "`pure func ${name}`\n\nPure — requires no permissions."
+                        UnreachedImpureHover(name):
+                            "`func ${name}`\n\nImpure function (permissions inferred when called)."
+                        ImpureFunctionHover(name, summary):
+                            direct_names = summary.direct.permission_set_names()
+                            allow_names = summary.internal_allows.permission_set_names()
+
+                            direct_line: String = if direct_names.is_empty():
+                                "Requires no ambient permissions."
+                            else if direct_names.length() == 1:
+                                "Requires permission: ${direct_names.format_permission_list()}"
+                            else:
+                                "Requires permissions: ${direct_names.format_permission_list()}"
+
+                            if allow_names.is_empty():
+                                "`func ${name}`\n\n${direct_line}"
+                            else:
+                                "`func ${name}`\n\n${direct_line}\n\nUses `allow`: ${allow_names.format_permission_list()}"
+                )
+        PermissionReferent(permission):
+            Some("Permission `${permission.permission_name()}`")
+        _:
+            None
 
 
 -- The `semanticTokens/full` result for a document's text.

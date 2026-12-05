@@ -42,7 +42,7 @@ import:
         start_server
     ../driver/file_access: read_file
     ../driver/harness: LIBRARY_ROOT
-    ../support/text_search: has_text
+    ../support/text_search: has_text, replace_first
 
 
 private pure func json(text: String) -> Json:
@@ -189,7 +189,7 @@ private pure func initialized_reply(encoding: String) -> String:
 
 -- The reply with `extra` capabilities after the references provider.
 private pure func initialized_reply_with(encoding: String, extra: String) -> String:
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}${extra}}}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"${encoding}\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true${extra}}}}"
 
 
 private pure func error_reply(id: String, code: Int, message: String) -> String:
@@ -345,9 +345,9 @@ pure func test_an_unknown_request_gets_32601() -> Bool:
         server
             .after([
                 INITIALIZE,
-                "{\"jsonrpc\":\"2.0\",\"id\":\"h\",\"method\":\"textDocument/hover\"}"
+                "{\"jsonrpc\":\"2.0\",\"id\":\"h\",\"method\":\"textDocument/codeLens\"}"
             ])
-            .answers([error_reply("\"h\"", -32601, "unknown method `textDocument/hover`")])
+            .answers([error_reply("\"h\"", -32601, "unknown method `textDocument/codeLens`")])
     )
 
 
@@ -3212,6 +3212,188 @@ func test_a_library_file_gets_an_empty_list_and_a_closed_document_null() -> Bool
                 False
 
 
+private pure func hover_request(id: Int, uri: String, line: Int, character: Int) -> String:
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"textDocument/hover\",\"params\":{${position_params(uri, line, character)}}}"
+
+
+private func hover_at(server: Server, line: Int, character: Int) -> String:
+    server
+        .receive(json(hover_request(9, ROOT_URI, line, character))).replies
+        .map(render)
+        .join("")
+
+
+private HOVER_PROGRAM: String =
+    |import:
+    |    console/output: print_error
+    |    environment: get_current_directory
+    |    files/read: read_text
+    |
+    |
+    |trait Emitter:
+    |    func emit(value: Self) -> Void
+    |    pure func tag_size(value: Self) -> Int
+    |
+    |
+    |record Tag {
+    |    label: String
+    |}
+    |
+    |
+    |implements Emitter for Tag:
+    |    func emit(value: Self) -> Void:
+    |        print(value.label)
+    |    pure func tag_size(value: Self) -> Int:
+    |        1
+    |
+    |
+    |pure func twice(n: Int) -> Int:
+    |    n * 2
+    |
+    |
+    |func multi() -> Void:
+    |    print("a")
+    |    ignored = get_current_directory()
+    |    void
+    |
+    |
+    |func mixed() -> Void:
+    |    ignored = get_current_directory()
+    |    allow Console:
+    |        print("ok")
+    |
+    |
+    |func main() -> Int:
+    |    tag: Tag = { label = "x" }
+    |    n = twice(tag.tag_size())
+    |    allow Console, Environment:
+    |        print("hi")
+    |        tag.emit()
+    |        multi()
+    |        mixed()
+    |    n
+    |
+
+
+func test_hover_reports_function_trait_method_and_permission_info() -> Bool:
+    allow FileRead, Environment:
+        loading(func(server: Server) -> Bool:
+            ready = server.navigating(HOVER_PROGRAM)
+            on_print = ready.hover_at(43, 10)
+            on_multi = ready.hover_at(45, 10)
+            on_mixed = ready.hover_at(46, 10)
+            on_main = ready.hover_at(39, 6)
+            on_pure = ready.hover_at(41, 10)
+            on_unreached = ready.hover_at(3, 18)
+            on_unreached_builtin = ready.hover_at(1, 22)
+            on_trait_call = ready.hover_at(44, 13)
+            on_pure_trait_call = ready.hover_at(41, 20)
+            on_impl_decl = ready.hover_at(17, 10)
+            on_permission = ready.hover_at(42, 12)
+            on_local = ready.hover_at(41, 4)
+
+            expected_print_json = result_reply(
+                9,
+                "{\"contents\":{\"kind\":\"markdown\",\"value\":\"`func print`\\n\\nRequires permission: `Console`\"},\"range\":{\"start\":{\"line\":43,\"character\":8},\"end\":{\"line\":43,\"character\":13}}}"
+            )
+
+            no_def = ready.definition_at(42, 12) == [result_reply(7, "null")]
+            no_refs = ready.references_at(42, 12, True) == [result_reply(8, "[]")]
+
+            and(
+                and(
+                    and(
+                        on_print == expected_print_json,
+                        on_multi.has_text(
+                            "`func multi`\\n\\nRequires permissions: `Console`, `Environment`"
+                        )
+                    ),
+                    and(
+                        on_mixed.has_text(
+                            "`func mixed`\\n\\nRequires permission: `Environment`\\n\\nUses `allow`: `Console`"
+                        ),
+                        on_main.has_text(
+                            "`func main`\\n\\nRequires no ambient permissions.\\n\\nUses `allow`: `Console`, `Environment`"
+                        )
+                    )
+                ),
+                and(
+                    and(
+                        on_pure.has_text("`pure func twice`\\n\\nPure — requires no permissions."),
+                        and(
+                            on_unreached.has_text(
+                                "`func read_text`\\n\\nImpure function (permissions inferred when called)."
+                            ),
+                            on_unreached_builtin.has_text(
+                                "`func print_error`\\n\\nImpure function (permissions inferred when called)."
+                            )
+                        )
+                    ),
+                    and(
+                        and(
+                            on_trait_call == result_reply(9, "null"),
+                            and(
+                                on_pure_trait_call == result_reply(9, "null"),
+                                on_impl_decl.has_text(
+                                    "`func emit`\\n\\nRequires permission: `Console`"
+                                )
+                            )
+                        ),
+                        and(
+                            on_permission.has_text("Permission `Console`"),
+                            and(on_local == result_reply(9, "null"), and(no_def, no_refs))
+                        )
+                    )
+                )
+            )
+        )
+
+
+func test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_files() -> Bool:
+    allow FileRead, Environment:
+        loading(func(server: Server) -> Bool:
+            edited = HOVER_PROGRAM.replace_first(
+                "    n = twice(tag.tag_size())\n",
+                "    n = broken()\n"
+            )
+
+            ready = server.navigating(HOVER_PROGRAM)
+
+            broken = ready.failing([did_change(ROOT_URI, edited.escaped())], navigated(edited))
+
+            unchanged_line = broken.hover_at(43, 10)
+            changed_line = broken.hover_at(41, 10)
+
+            on_library = ready
+                .receive(json(hover_request(9, "blorp-library:///console/output.brp", 16, 6))).replies
+                .map(render)
+                .join("")
+
+            on_closed = ready
+                .after([did_close(ROOT_URI)]).server
+                .hover_at(43, 10)
+
+            never_checked = server
+                .after([INITIALIZE, did_open(ROOT_URI, BROKEN_TEXT)]).server
+                .analysed_root(analysis_of(BROKEN_TEXT)).server
+                .hover_at(0, 1)
+
+            and(
+                and(
+                    unchanged_line.has_text("`func print`\\n\\nRequires permission: `Console`"),
+                    changed_line == result_reply(9, "null")
+                ),
+                and(
+                    never_checked == result_reply(9, "null"),
+                    and(
+                        on_library == result_reply(9, "null"),
+                        on_closed == result_reply(9, "null")
+                    )
+                )
+            )
+        )
+
+
 TESTS: TestSuite = {
     description = "LSP server",
     tests = [
@@ -3599,6 +3781,14 @@ TESTS: TestSuite = {
         (
             "references and definition resolve partial and default-only implementation parameters",
             test_references_and_definition_for_partial_and_default_only_implements
+        ),
+        (
+            "hover reports function, trait method, and permission info",
+            test_hover_reports_function_trait_method_and_permission_info
+        ),
+        (
+            "hover maps through a sealed analysis and returns null for unanalysed files",
+            test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_files
         )
     ]
 }
