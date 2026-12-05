@@ -7,12 +7,13 @@ import:
     ../../../../src/common/analysis/ids: union_number, variant_owner
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/syntax/permissions: Permission(Environment), single_permission
-    ../../../../src/common/syntax/source: module_source, root_module_id
+    ../../../../src/common/syntax/source: module_id, module_source, root_module_id
     ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format)
     ../../../../src/common/utils/text: concat
     ../../../support/current_directory_inputs: checked_current_directory
+    ../../../support/fs_native_inputs: LIBRARY_IMPORT, library_and_root_program, library_program
     ../../../support/input: elaborated_bodies
-    ../../../support/module_input: parse_modules, test_base
+    ../../../support/module_input: test_base
     ../../../support/text_search: find_text
 
 
@@ -20,24 +21,25 @@ private HELP: String = "declare an impure nongeneric function with no parameters
 
 
 func test_current_directory_checks_as_designated_result() -> Bool:
-    match checked_current_directory(test_base()):
-        Err(error):
-            print_error(error.message)
-            print_error(error.help)
+    allow Console:
+        match checked_current_directory(test_base()):
+            Err(error):
+                print_error(error.message)
+                print_error(error.help)
 
-            print_error(
-                int_ops.to_string(error.span.start)
-                    .concat("..")
-                    .concat(int_ops.to_string(error.span.end))
-            )
+                print_error(
+                    int_ops.to_string(error.span.start)
+                        .concat("..")
+                        .concat(int_ops.to_string(error.span.end))
+                )
 
-            False
-        Ok(_):
-            True
+                False
+            Ok(_):
+                True
 
 
 private BODY: String =
-    |    builtin("system.current_directory")
+    |    builtin("system.current_directory", Environment)
     |func main() -> Int:
     |    0
     |
@@ -48,10 +50,10 @@ pure func test_current_directory_contract_keeps_string_success_and_code_error() 
         Err(_):
             False
         Ok(program):
-            match (
-                checked_functions(program).functions.get(0),
-                elaborated_bodies(checked_functions(program).functions).get(0)
-            ):
+            functions = checked_functions(program).functions
+            bodies = elaborated_bodies(functions)
+
+            match (functions.get(2), bodies.get(2)):
                 (Some(function), Some(elaborated)):
                     match elaborated.body:
                         model.CheckedValueBody(model.ReturnExpression(value)):
@@ -123,7 +125,7 @@ private pure func diagnostic_is(
     start: Int,
     end: Int
 ) -> Bool:
-    match parse_modules([{ source = source, targets = [] }]):
+    match library_program(source):
         Err(_):
             False
         Ok(parsed):
@@ -139,9 +141,14 @@ private pure func diagnostic_is(
                         .and(error.note.is_none())
                         .and(error.message == message)
                         .and(error.help == help)
-                        .and(error.span.source == module_source(root_module_id()))
-                        .and(error.span.start == start)
-                        .and(error.span.end == end)
+                        .and(
+                            (
+                                Some(error.span.source)
+                                == module_id(1).map(pure func(module): module_source(module))
+                            )
+                        )
+                        .and(error.span.start == LIBRARY_IMPORT.length() + start)
+                        .and(error.span.end == LIBRARY_IMPORT.length() + end)
 
 
 private pure func header_rejected(header: String) -> Bool:
@@ -187,35 +194,57 @@ pure func test_current_directory_rejects_ordinary_result() -> Bool:
 
 
 pure func test_current_directory_rejects_pure_caller() -> Bool:
-    source: String =
+    library: String =
         |func query() -> Result[String, Int]:
-        |    builtin("system.current_directory")
+        |    builtin("system.current_directory", Environment)
+        |
+
+    root: String =
+        |import:
+        |    native: query
         |pure func illegal() -> Result[String, Int]:
         |    query()
         |func main() -> Int:
         |    0
         |
 
-    match find_text(source, "    query()", 0):
+    match find_text(root, "    query()", 0):
         None:
             False
         Some(line):
             start = line + "    ".length()
 
-            diagnostic_is(
-                source,
-                "pure functions cannot call impure functions",
-                "mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)",
-                start,
-                start + "query".length()
-            )
+            match library_and_root_program(library, root):
+                Err(_):
+                    False
+                Ok(parsed):
+                    match check(parsed):
+                        Ok(_):
+                            False
+                        Err(failure):
+                            diagnostics = render_failure(failure)
+                            error = diagnostics.first
+
+                            diagnostics.remaining
+                                .is_empty()
+                                .and(error.note.is_none())
+                                .and(error.message == "pure functions cannot call impure functions")
+                                .and(
+                                    (
+                                        error.help
+                                        == "mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)"
+                                    )
+                                )
+                                .and(error.span.source == module_source(root_module_id()))
+                                .and(error.span.start == start)
+                                .and(error.span.end == start + "query".length())
 
 
 pure func test_current_directory_rejects_tail_annotation() -> Bool:
     source: String =
         |@tail_recursive
         |func query() -> Result[String, Int]:
-        |    builtin("system.current_directory")
+        |    builtin("system.current_directory", Environment)
         |func main() -> Int:
         |    0
         |

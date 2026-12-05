@@ -1,8 +1,8 @@
 ---
-Precomputed nominal reachability of callable types across checked records and
-unions, indexed densely by `RecordId` and `UnionId`. Used by body checking to
-reject concrete impure `var` bindings and reused by permission checking to
-classify callable-carrying parameters and values.
+Precomputed nominal reachability of impure callable types across checked
+records and unions, indexed densely by `RecordId` and `UnionId`. Used by body
+checking to reject concrete impure `var` bindings and reused by permission
+checking to classify callable-carrying parameters and values.
 ---
 import:
     bool: or
@@ -27,49 +27,48 @@ import:
 
 record NominalCallableFacts {
     record_has_impure_callable: List[Bool],
-    union_has_impure_callable: List[Bool],
-    record_has_callable: List[Bool],
-    union_has_callable: List[Bool]
+    union_has_impure_callable: List[Bool]
 }
 
 
-private pure func any_ref_contains_callable(
+private EMPTY_CALLABLE_FACTS: NominalCallableFacts = {
+    record_has_impure_callable = [],
+    union_has_impure_callable = []
+}
+
+
+private pure func any_ref_contains_impure(
     types: List[TypeRef],
     record_flags: List[Bool],
-    union_flags: List[Bool],
-    impure_only: Bool
+    union_flags: List[Bool]
 ) -> Bool:
     var found: Bool = False
 
     for value_type in types:
-        if ref_contains_callable(value_type, record_flags, union_flags, impure_only):
+        if ref_contains_impure(value_type, record_flags, union_flags):
             found = True
             break
 
     found
 
 
-private pure func ref_contains_callable(
+private pure func ref_contains_impure(
     value_type: TypeRef,
     record_flags: List[Bool],
-    union_flags: List[Bool],
-    impure_only: Bool
+    union_flags: List[Bool]
 ) -> Bool:
     match value_type:
         CallableType(Impure, _, _):
             True
         CallableType(Pure, parameters, returned):
-            if impure_only:
-                or(
-                    any_ref_contains_callable(parameters, record_flags, union_flags, True),
-                    ref_contains_callable(returned, record_flags, union_flags, True)
-                )
-            else:
-                True
+            or(
+                any_ref_contains_impure(parameters, record_flags, union_flags),
+                ref_contains_impure(returned, record_flags, union_flags)
+            )
         ListType(element):
-            ref_contains_callable(element, record_flags, union_flags, impure_only)
+            ref_contains_impure(element, record_flags, union_flags)
         TupleType(elements):
-            any_ref_contains_callable(elements, record_flags, union_flags, impure_only)
+            any_ref_contains_impure(elements, record_flags, union_flags)
         NominalType(owner, arguments):
             flagged = match owner:
                 RecordAggregate(id):
@@ -81,19 +80,14 @@ private pure func ref_contains_callable(
                         .get(id.union_number())
                         .get_or(False)
 
-            or(
-                flagged,
-                any_ref_contains_callable(arguments, record_flags, union_flags, impure_only)
-            )
+            or(flagged, any_ref_contains_impure(arguments, record_flags, union_flags))
         VoidType | IntegerType(_) | FloatType(_) | StringType | ParameterType(_):
             False
 
 
 pure func nominal_callable_facts(declarations: CheckedDeclarations) -> NominalCallableFacts:
-    var record_impure: List[Bool] = repeat(False, declarations.records.length())
-    var union_impure: List[Bool] = repeat(False, declarations.unions.length())
-    var record_callable: List[Bool] = repeat(False, declarations.records.length())
-    var union_callable: List[Bool] = repeat(False, declarations.unions.length())
+    var record_impure: List[Bool] = []
+    var union_impure: List[Bool] = []
     var changed: Bool = True
 
     while changed:
@@ -101,42 +95,22 @@ pure func nominal_callable_facts(declarations: CheckedDeclarations) -> NominalCa
         var index = 0
 
         for declared_record in declarations.records:
-            var need_impure: Bool = record_impure
-                .get(index)
-                .get_or(False)
-                .not()
-
-            var need_callable: Bool = record_callable
-                .get(index)
-                .get_or(False)
-                .not()
-
-            if or(need_impure, need_callable):
+            if (
+                record_impure
+                    .get_or(index, False)
+                    .not()
+            ):
                 for field in declared_record.fields:
-                    field_type = field.value_type.value_type
-
-                    if need_impure:
-                        if ref_contains_callable(field_type, record_impure, union_impure, True):
-                            record_impure = record_impure.set(index, True)
-                            need_impure = False
-                            changed = True
-
-                    if need_callable:
-                        if ref_contains_callable(
-                            field_type,
-                            record_callable,
-                            union_callable,
-                            False
-                        ):
-                            record_callable = record_callable.set(index, True)
-                            need_callable = False
-                            changed = True
-
-                    if (
-                        need_impure
-                            .not()
-                            .and(need_callable.not())
+                    if ref_contains_impure(
+                        field.value_type.value_type,
+                        record_impure,
+                        union_impure
                     ):
+                        if record_impure.is_empty():
+                            record_impure = repeat(False, declarations.records.length())
+
+                        record_impure = record_impure.set(index, True)
+                        changed = True
                         break
 
             index = index + 1
@@ -144,73 +118,42 @@ pure func nominal_callable_facts(declarations: CheckedDeclarations) -> NominalCa
         index = 0
 
         for declared_union in declarations.unions:
-            var need_impure: Bool = union_impure
-                .get(index)
-                .get_or(False)
-                .not()
+            if (
+                union_impure
+                    .get_or(index, False)
+                    .not()
+            ):
+                var found: Bool = False
 
-            var need_callable: Bool = union_callable
-                .get(index)
-                .get_or(False)
-                .not()
-
-            if or(need_impure, need_callable):
                 for variant in declared_union.variants:
                     for field in variant.fields:
-                        if need_impure:
-                            if ref_contains_callable(
-                                field.value_type,
-                                record_impure,
-                                union_impure,
-                                True
-                            ):
-                                union_impure = union_impure.set(index, True)
-                                need_impure = False
-                                changed = True
+                        if ref_contains_impure(field.value_type, record_impure, union_impure):
+                            if union_impure.is_empty():
+                                union_impure = repeat(False, declarations.unions.length())
 
-                        if need_callable:
-                            if ref_contains_callable(
-                                field.value_type,
-                                record_callable,
-                                union_callable,
-                                False
-                            ):
-                                union_callable = union_callable.set(index, True)
-                                need_callable = False
-                                changed = True
-
-                        if (
-                            need_impure
-                                .not()
-                                .and(need_callable.not())
-                        ):
+                            union_impure = union_impure.set(index, True)
+                            changed = True
+                            found = True
                             break
 
-                    if (
-                        need_impure
-                            .not()
-                            .and(need_callable.not())
-                    ):
+                    if found:
                         break
 
             index = index + 1
 
-    {
-        record_has_impure_callable = record_impure,
-        union_has_impure_callable = union_impure,
-        record_has_callable = record_callable,
-        union_has_callable = union_callable
-    }
+    if (
+        record_impure
+            .is_empty()
+            .and(union_impure.is_empty())
+    ):
+        EMPTY_CALLABLE_FACTS
+    else:
+        { record_has_impure_callable = record_impure, union_has_impure_callable = union_impure }
 
 
 pure func type_contains_impure_callable(facts: NominalCallableFacts, value_type: TypeRef) -> Bool:
-    ref_contains_callable(
+    ref_contains_impure(
         value_type,
         facts.record_has_impure_callable,
-        facts.union_has_impure_callable,
-        True
+        facts.union_has_impure_callable
     )
-
-
-pure func type_contains_any_callable(facts: NominalCallableFacts, value_type: TypeRef) -> Bool:
-    ref_contains_callable(value_type, facts.record_has_callable, facts.union_has_callable, False)

@@ -4,6 +4,7 @@ import:
     files/entry: EntryKind(File, Directory), entry_kind
     files/read: ReadError, read_text
     path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, to_path
+    uint8: to_int
     -- The one import that leaves src/: the module is generated into the build
     -- directory by Make and never tracked, so a library edit shows once in a diff.
     -- Build it first with `make -C blorp compiler`.
@@ -20,6 +21,7 @@ import:
         ModuleKind(
             UserModule,
             LibraryModule,
+            InternalLibraryModule,
             FoundationTypesModule,
             FoundationPreludeModule,
             FoundationMethodsModule
@@ -224,6 +226,37 @@ pure func library_layout(
     Ok(LibraryLayout.Underlying(choice))
 
 
+private UNDERSCORE_BYTE: Int = 95
+
+private SLASH_BYTE: Int = 47
+
+
+-- Whether any path component from `start` onward starts with `_`, marking
+-- an internal standard library module that user modules may not import.
+private pure func has_internal_segment(path_text: String, start: Int) -> Bool:
+    var at_segment_start: Bool = True
+    var found: Bool = False
+    var index = start
+    limit = path_text.length()
+
+    while index < limit:
+        match path_text.byte_at(index):
+            Some(byte):
+                code = byte.to_int()
+
+                if at_segment_start.and(code == UNDERSCORE_BYTE):
+                    found = True
+                    break
+                else:
+                    at_segment_start = code == SLASH_BYTE
+            None:
+                break
+
+        index = index + 1
+
+    found
+
+
 -- Decides the role of a normalized path, whether it was queued by an import or
 -- named on the command line. The application root is the caller's concern: it
 -- is a user module wherever it lives, and only foundation roles are rejected.
@@ -236,14 +269,16 @@ pure func module_role(layout: LibraryLayout, path: Path) -> ModuleKind:
         FoundationPreludeModule
     else if path == contents.methods_path:
         FoundationMethodsModule
-    else if (
-        path
-            .to_string()
-            .starts_with(contents.prefix)
-    ):
-        LibraryModule
     else:
-        UserModule
+        text = path.to_string()
+
+        if text.starts_with(contents.prefix):
+            if has_internal_segment(text, contents.prefix.length()):
+                InternalLibraryModule
+            else:
+                LibraryModule
+        else:
+            UserModule
 
 
 -- A library file's path below the layout's root, by `module_role`'s prefix:
@@ -591,6 +626,17 @@ private pure func import_diagnostic(
             )
         FoundationTypesModule | LibraryModule:
             None
+        InternalLibraryModule:
+            if importer.is_standard_library():
+                None
+            else:
+                Some(
+                    diagnostic(
+                        span,
+                        "internal standard library modules cannot be imported",
+                        "use a public standard library module instead"
+                    )
+                )
         UserModule:
             if importer.is_standard_library():
                 Some(
@@ -1031,7 +1077,7 @@ private func load_input(
                     )
                 )
             )
-        LibraryModule | UserModule:
+        LibraryModule | InternalLibraryModule | UserModule:
             Ok(void)
 
     designated_inputs = [

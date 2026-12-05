@@ -8,6 +8,7 @@ import:
         ModulePath,
         ParsedModule,
         ParsedModuleContents
+    ../syntax/permissions: Permission(Console)
     ../syntax/source:
         ModuleId,
         ModuleKind(
@@ -15,6 +16,7 @@ import:
             FoundationPreludeModule,
             FoundationMethodsModule,
             LibraryModule,
+            InternalLibraryModule,
             UserModule
         ),
         ModuleStem,
@@ -23,7 +25,16 @@ import:
     ../syntax/syntax:
         Diagnostic,
         DiagnosticNote(PreviousDeclaration),
-        ExpressionBase(ListExpression, NameExpression, QualifiedApplication, QualifiedName),
+        ExpressionBase(
+            LambdaExpression,
+            ListExpression,
+            NameExpression,
+            PermissionExpression,
+            QualifiedApplication,
+            QualifiedName
+        ),
+        LambdaBody(BlockBody),
+        ParsedBinder(NamedBinder),
         ParsedBody(ParsedValueBody),
         ParsedBuiltinType,
         ParsedConstant,
@@ -32,6 +43,7 @@ import:
         ParsedUnion,
         ParsedTrait,
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        PermissionScopeKind(AllowScope),
         Purity(Impure),
         Span,
         TypeSyntax(QualifiedType),
@@ -201,11 +213,16 @@ private pure func entry_alias(
 
 -- The CLI has no written call token: each implicit suite operand points to its
 -- own root's real EOF, so ordinary suite diagnostics name the declaring file.
+-- The writer lambda is inlined directly (no local binding) so test callbacks
+-- start default-deny while suite output runs inside `allow Console:`.
 private pure func suite_run(
     library: WrittenName,
     runner: NameId,
+    write_line: NameId,
+    line_param: NameId,
     suite: ExpressionBase,
-    end: Span
+    end: Span,
+    internal: Span
 ) -> ValueExpression:
     operand: ValueExpression = {
         base = suite,
@@ -215,9 +232,59 @@ private pure func suite_run(
         span = end
     }
 
+    line_ref: ValueExpression = {
+        base = NameExpression({ id = line_param, span = internal }),
+        base_span = internal,
+        applications = [],
+        parentheses = [],
+        span = internal
+    }
+
+    write_call: ValueExpression = {
+        base = QualifiedApplication(
+            { module = library, name = { id = write_line, span = internal } },
+            [line_ref]
+        ),
+        base_span = internal,
+        applications = [],
+        parentheses = [],
+        span = internal
+    }
+
+    scoped_write: ValueExpression = {
+        base = PermissionExpression({
+            kind = AllowScope,
+            permissions = [{ permission = Console, span = internal }],
+            body = { statements = [], value = Some(write_call), span = internal },
+            header_end = internal.start,
+            span = internal
+        }),
+        base_span = internal,
+        applications = [],
+        parentheses = [],
+        span = internal
+    }
+
+    writer: ValueExpression = {
+        base = LambdaExpression({
+            purity = Impure,
+            parameters = [
+                { binder = NamedBinder({ id = line_param, span = internal }), annotation = None }
+            ],
+            return_type = None,
+            body = BlockBody({ statements = [], value = Some(scoped_write), span = internal }),
+            span = internal
+        }),
+        base_span = internal,
+        applications = [],
+        parentheses = [],
+        span = internal
+    }
+
     {
         base = QualifiedApplication({ module = library, name = { id = runner, span = end } }, [
-            operand
+            operand,
+            writer
         ]),
         base_span = end,
         applications = [],
@@ -264,7 +331,9 @@ pure func prepare_test_entry(
         "<test library>",
         "TESTS",
         "test",
-        "run_suite_result",
+        "run_suite_with",
+        "write_test_line",
+        "<line>",
         "suites_exit_status",
         "Int",
         "<test types>",
@@ -272,7 +341,7 @@ pure func prepare_test_entry(
     ])
 
     match words.ids:
-        [entry_id, alias_id, suite_id, library_name, runner_id, status_id, integer_id, types_alias_id, types_name]:
+        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name]:
             internal: Span = compiler_span()
             library_alias = root.imports.entry_alias(library, { id = alias_id, span = internal })
             types_alias = root.imports.entry_alias(types, { id = types_alias_id, span = internal })
@@ -300,8 +369,11 @@ pure func prepare_test_entry(
                 suite_run(
                     library_alias,
                     runner_id,
+                    write_line_id,
+                    line_param_id,
                     NameExpression({ id = suite_id, span = root.end }),
-                    root.end
+                    root.end,
+                    internal
                 )
             ]
 
@@ -339,11 +411,14 @@ pure func prepare_test_entry(
                             suite_run(
                                 library_alias,
                                 runner_id,
+                                write_line_id,
+                                line_param_id,
                                 QualifiedName({
                                     module = suite_alias,
                                     name = { id = suite_id, span = row.end }
                                 }),
-                                row.end
+                                row.end,
+                                internal
                             )
                         )
                     _:
@@ -704,7 +779,7 @@ private pure func implicit_sources(
         source: ImplicitSource = match row.role:
             UserModule:
                 PreludeSource
-            LibraryModule:
+            LibraryModule | InternalLibraryModule:
                 if members.contains(row.module):
                     NoSource
                 else:

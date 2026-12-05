@@ -7,41 +7,41 @@ functions; the signature says which is which: `pure func` against `func`. Each
 line names a root module or folder, its topic, and whether it is pure, mixed
 (naming the impure part) or impure.
 
-| Module | Topic | Purity |
-| --- | --- | --- |
-| `_base` | the builtin types and the core traits | pure |
-| `prelude` | the implicit import of user modules | pure |
-| `_methods` | the implicit import of library modules | pure |
-| `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure |
-| `_launch` | what `process` and `terminal` share to start a program | internal, pure |
-| `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure |
-| `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure |
-| `bytes`, `string` | byte sequences and text | pure |
-| `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure |
-| `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure |
-| `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure |
-| `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure |
-| `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` |
-| `json` | RFC 8259 JSON | pure |
-| `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure |
-| `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure |
-| `path` | logical paths | pure |
-| `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure |
-| `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS |
-| `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` |
-| `test` | `TestSuite` and its runner | mixed: `run_suite` and `run_suite_result` |
-| `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering |
-| `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure |
-| `environment` | the current directory | mixed: `get_current_directory` |
-| `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` |
-| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` |
+| Module | Topic | Purity | Permissions |
+| --- | --- | --- | --- |
+| `_base` | the builtin types and the core traits | pure | none |
+| `prelude` | the implicit import of user modules | pure (re-exports `console/output` print functions) | `Console` (for re-exported `print*`) |
+| `_methods` | the implicit import of library modules | pure | none |
+| `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
+| `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
+| `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure | none |
+| `bool`, `float`, `int`, `uint8` | number, bit and Boolean operations | pure | none |
+| `bytes`, `string` | byte sequences and text | pure | none |
+| `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure | none |
+| `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure | none |
+| `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure | none |
+| `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
+| `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
+| `json` | RFC 8259 JSON | pure | none |
+| `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
+| `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
+| `path` | logical paths | pure | none |
+| `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
+| `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
+| `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
+| `test` | `TestSuite` and its runner | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |
+| `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
+| `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
+| `environment` | the current directory | mixed: `get_current_directory` | `Environment` |
+| `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` | `Process` |
+| `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` | `Process` (`run`, `exit_interrupted`), `Terminal` (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `terminal_size`), none (`read_input` uses lent `Terminal`) |
 
 Three things the table does not say:
 
 - `_base` is importable: any module may import it. `_launch`,
-  `_native_errors` and `_sha_blocks` are internal and not API. Blorp has no
-  module-internal visibility, so their names are public, and only convention
-  keeps programs from importing them.
+  `_native_errors` and `_sha_blocks` (and any library module with a
+  `_`-prefixed path segment) are internal: the loader rejects imports of them
+  from user modules (`internal standard library modules cannot be imported`).
 - `console/` is the standard streams of the program, piped or not.
   `terminal` is the terminal the program runs in.
 - `process` captures a program's output. `terminal.run` hands the program the
@@ -224,10 +224,11 @@ lend a `Terminal`, which `read_input(terminal, timeout)` takes and answers with 
 `TerminalInput`, and `terminal_size()` reads the window as a `TerminalSize`;
 entry's failure is a `TerminalError`. `ScreenModes` (`PLAIN_SCREEN_MODES`)
 selects `MouseMode` (`Off`, `Clicks`, `Drags`, `Motion`), `bracketed_paste` and
-`focus`. See [Terminal input](../README.md#terminal-input). Its natives take
-no handle: `terminal.enter_raw_mode`, `terminal.enter_alternate_screen`,
-`terminal.enter_screen_modes` (taking an `Int` mode mask) and `terminal.leave`
-return Void, entry failing with terminal's own codes (1 for `InputNotATerminal`,
+`focus`. See [Terminal input](../README.md#terminal-input). Its entry and query
+natives declare `Terminal` authority (`terminal.enter_raw_mode`,
+`terminal.enter_alternate_screen`, `terminal.enter_screen_modes`, `terminal.size`),
+while `terminal.leave` and `terminal.read_input` declare `resource` authority
+behind the lent `Terminal` handle: entry fails with terminal's own codes (1 for `InputNotATerminal`,
 2 for `InUse`, 3 for `OutputNotATerminal`) or an errno negated; `terminal.read_input`
 takes nanoseconds and returns the bytes typed and then one tag byte (0 `Typed`,
 1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`, 4 `Resized`); and `terminal.size`
@@ -1041,12 +1042,15 @@ spelling), `Equatable` and `Hashable` (byte equality of the spelling). It is not
 `tests: List[(String, () -> Bool)]`. Declare a `TESTS: TestSuite` constant with
 named callback entries in each suite file itself; a `TESTS()` function or an
 imported `TESTS` is rejected. `blorp compile --test-suite` accepts one or more such files: its
-entry passes each file's constant to `run_suite_result` in command-line order
-and returns `suites_exit_status` of the counts. Both pure and impure callbacks
+entry passes each file's constant to `run_suite_with` (passing a line writer that
+calls `write_test_line` inside `allow Console:`) in command-line order
+and returns `suites_exit_status` of the counts, so test callbacks start
+default-deny. Both pure and impure callbacks
 run in registration order, including entries after a False result. Empty suites
-pass. `run_suite_result` prints results and returns `TestCounts { passed, failed }`;
-`suites_exit_status` returns 0 when no suite failed and 1 otherwise, and
-`run_suite` does the same for one suite. See the
+pass. `run_suite_with(suite, write_line)` requires no permissions of its own and
+returns `TestCounts { passed, failed }`; `run_suite_result` and `run_suite`
+require `Console` and print via `write_test_line`;
+`suites_exit_status` returns 0 when no suite failed and 1 otherwise. See the
 [text suite](../test/test_common/test_utils/test_text.brp).
 
 ## Process execution

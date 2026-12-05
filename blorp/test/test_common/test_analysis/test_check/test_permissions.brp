@@ -1,0 +1,1822 @@
+---
+Comprehensive permission checking soundness and diagnostic tests (Landing C3):
+- builtin authority validation & LD9 impure user builtin ban
+- default-deny for all 8 active permissions & multi-permission errors
+- allow in all 6 positions & C4 ?= non-leaking continuation
+- disallow narrowing, nesting, outside allow, inactive, ScopedTo(EMPTY) vs Unscoped
+- syntactic nested allow (direct, if, loop, disallow, after ?=)
+- Option 2 non-escalation & located call-chain notes
+- dataflow: pure-returning-impure, list.map, curried factories, stored HOF,
+  generic id[T] & var x: T, ReadCapture, ReadConstant, RunFor, Match,
+  ConstructRecord/ReadRecordField/UpdateRecord + mixed-callback record note,
+  concurrent: RunTask/JoinTasks, lent resources, RuntimeFault,
+  param invoked inside allow, --test-suite callbacks, @tail_recursive RecurWith,
+  reassigned carried loop, scoped resource inside allow
+- traits & generics: ConsoleSink vs FileSink, MethodCallable, returned lambdas,
+  List[T] receiver, scoped trait calls + GenericTraitReceiverNote, TraitDefault,
+  mutual recursion
+- placement bans: library modules, pure func, pure lambda, concurrent: task
+---
+import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
+    list as lists
+    path: Path, join, to_path
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources,
+        load_test_program
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/permission_tests/main.brp"
+
+
+private func check_with_overrides(source: String, extra: List[SourceFile]) -> Result[Void, String]:
+    allow FileRead, Environment:
+        overrides = [{ path = ROOT, contents = source }].concat(extra)
+
+        match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY_ROOT), overrides, None):
+            Err(LoadingFailed(failure)):
+                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+            Err(_):
+                Err("source load rejected")
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): Ok(void)
+                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func accepts(source: String) -> Bool:
+    match check_with_overrides(source, []):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func rejects_containing(
+    source: String,
+    extra: List[SourceFile],
+    expected_parts: List[String]
+) -> Bool:
+    match check_with_overrides(source, extra):
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted:\n${source}")
+
+            False
+        Err(rendered):
+            var ok: Bool = True
+
+            for part in expected_parts:
+                if find_text(rendered, part, 0).is_none():
+                    allow Console:
+                        print_error("missing [${part}] in:\n${rendered}")
+
+                    ok = False
+
+            ok
+
+
+private func rejects(source: String, expected_parts: List[String]) -> Bool:
+    rejects_containing(source, [], expected_parts)
+
+
+-- 1. Builtin authority & LD9 impure user builtin ban
+
+func test_stdlib_builtin_missing_authority_rejected() -> Bool:
+    lib_source = "import:\n    _base: Int, Result, String\nfunc bad(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\")\n"
+    -- Test via a non-underscore library module so the loader allows importing it.
+    root_public = "import:\n    test_missing: bad\nfunc main() -> Int:\n    0\n"
+
+    rejects_containing(
+        root_public,
+        [{ path = "${LIBRARY_ROOT}/test_missing.brp", contents = lib_source }],
+        [
+            "4:5: error: builtin \"fs.read_text\" requires `FileRead`, which must be declared explicitly",
+            "help: write `builtin(\"fs.read_text\", FileRead)`"
+        ]
+    )
+
+
+func test_stdlib_builtin_wrong_permission_rejected() -> Bool:
+    lib_source = "import:\n    _base: Int, Result, String\nfunc bad(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileWrite)\n"
+    root_source = "import:\n    test_wrong: bad\nfunc main() -> Int:\n    0\n"
+
+    rejects_containing(
+        root_source,
+        [{ path = "${LIBRARY_ROOT}/test_wrong.brp", contents = lib_source }],
+        [
+            "4:5: error: builtin \"fs.read_text\" requires `FileRead`, but this declaration specifies `FileWrite`",
+            "help: write `builtin(\"fs.read_text\", FileRead)`"
+        ]
+    )
+
+
+func test_stdlib_builtin_resource_and_fault_mismatches_rejected() -> Bool:
+    res_as_perm = "import:\n    _base: Int, List, Result, UInt8\nfunc bad(d: Int) -> Result[List[UInt8], Int]:\n    builtin(\"fs.read_chunk\", FileRead)\n"
+    fault_as_perm = "import:\n    _base: Int, Result, String, Void\nfunc bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", Process)\n"
+    pure_with_perm = "import:\n    _base: Int\npure func bad(a: Int, b: Int) -> Int:\n    builtin(\"int.add\", Console)\n"
+
+    (rejects_containing(
+        "import:\n    test_res: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_res.brp", contents = res_as_perm }],
+        [
+            "error: builtin \"fs.read_chunk\" operates on a lent `resource`, but this declaration specifies `FileRead`",
+            "help: write `builtin(\"fs.read_chunk\", resource)`"
+        ]
+    ))
+        .and(
+            rejects_containing(
+                "import:\n    test_flt: bad\nfunc main() -> Int:\n    0\n",
+                [{ path = "${LIBRARY_ROOT}/test_flt.brp", contents = fault_as_perm }],
+                [
+                    "error: builtin \"process.fault\" is an internal `fault`, but this declaration specifies `Process`",
+                    "help: write `builtin(\"process.fault\", fault)`"
+                ]
+            )
+        )
+        .and(
+            rejects_containing(
+                "import:\n    test_pure: bad\nfunc main() -> Int:\n    0\n",
+                [{ path = "${LIBRARY_ROOT}/test_pure.brp", contents = pure_with_perm }],
+                [
+                    "error: builtin \"int.add\" is pure and does not take a permission authority",
+                    "help: write `builtin(\"int.add\")`"
+                ]
+            )
+        )
+
+
+func test_user_module_cannot_declare_impure_builtin() -> Bool:
+    fs_user = "func bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead)\nfunc main() -> Int:\n    0\n"
+    print_user = "func bad(s: String) -> Void:\n    builtin(\"string.print\", Console)\nfunc main() -> Int:\n    0\n"
+    fault_user = "func bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", fault)\nfunc main() -> Int:\n    0\n"
+
+    (rejects(fs_user, [
+        "error: impure builtin \"fs.read_text\" can only be declared in the standard library",
+        "help: use the standard library instead of declaring an impure builtin directly"
+    ]))
+        .and(
+            rejects(print_user, [
+                "error: impure builtin \"string.print\" can only be declared in the standard library"
+            ])
+        )
+        .and(
+            rejects(fault_user, [
+                "error: impure builtin \"process.fault\" can only be declared in the standard library"
+            ])
+        )
+
+
+-- 2. Default-deny for all 8 active permissions & multi-permission error
+
+func test_default_deny_all_eight_active_permissions() -> Bool:
+    console_bad = "func main() -> Int:\n    print(\"hi\")\n    0\n"
+    console_ok = "func main() -> Int:\n    allow Console:\n        print(\"hi\")\n    0\n"
+    term_bad = "import:\n    terminal: terminal_size\nfunc main() -> Int:\n    ignored = terminal_size()\n    0\n"
+    term_ok = "import:\n    terminal: terminal_size\nfunc main() -> Int:\n    allow Terminal:\n        ignored = terminal_size()\n    0\n"
+    read_bad = "import:\n    files/entry: entry_kind\n    path: to_path\nfunc main() -> Int:\n    match \"/tmp\".to_path():\n        Ok(p):\n            ignored = entry_kind(p)\n            0\n        Err(_): 1\n"
+    read_ok = "import:\n    files/entry: entry_kind\n    path: to_path\nfunc main() -> Int:\n    allow FileRead:\n        match \"/tmp\".to_path():\n            Ok(p):\n                ignored = entry_kind(p)\n                0\n            Err(_): 1\n"
+    write_bad = "import:\n    files/remove_file: remove_file\n    path: to_path\nfunc main() -> Int:\n    match \"/tmp/nope\".to_path():\n        Ok(p):\n            ignored = remove_file(p)\n            0\n        Err(_): 1\n"
+    write_ok = "import:\n    files/remove_file: remove_file\n    path: to_path\nfunc main() -> Int:\n    allow FileWrite:\n        match \"/tmp/nope\".to_path():\n            Ok(p):\n                ignored = remove_file(p)\n                0\n            Err(_): 1\n"
+    proc_bad = "import:\n    process: find_program\nfunc main() -> Int:\n    ignored = find_program(\"sh\")\n    0\n"
+    proc_ok = "import:\n    process: find_program\nfunc main() -> Int:\n    allow Process:\n        ignored = find_program(\"sh\")\n    0\n"
+    env_bad = "import:\n    environment: get_current_directory\nfunc main() -> Int:\n    ignored = get_current_directory()\n    0\n"
+    env_ok = "import:\n    environment: get_current_directory\nfunc main() -> Int:\n    allow Environment:\n        ignored = get_current_directory()\n    0\n"
+    clock_bad = "import:\n    time: elapsed\nfunc main() -> Int:\n    ignored = elapsed()\n    0\n"
+    clock_ok = "import:\n    time: elapsed\nfunc main() -> Int:\n    allow Clock:\n        ignored = elapsed()\n    0\n"
+    rand_bad = "import:\n    random: random_seed\nfunc main() -> Int:\n    ignored = random_seed()\n    0\n"
+    rand_ok = "import:\n    random: random_seed\nfunc main() -> Int:\n    allow Random:\n        ignored = random_seed()\n    0\n"
+
+    (rejects(console_bad, [
+        "2:5: error: `print` requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ]))
+        .and(accepts(console_ok))
+        .and(
+            rejects(term_bad, [
+                "error: `terminal_size` requires permission `Terminal`, which is not allowed here",
+                "help: wrap this call in `allow Terminal:`"
+            ])
+        )
+        .and(accepts(term_ok))
+        .and(
+            rejects(read_bad, [
+                "error: `entry_kind` requires permission `FileRead`, which is not allowed here",
+                "help: wrap this call in `allow FileRead:`"
+            ])
+        )
+        .and(accepts(read_ok))
+        .and(
+            rejects(write_bad, [
+                "error: `remove_file` requires permission `FileWrite`, which is not allowed here",
+                "help: wrap this call in `allow FileWrite:`"
+            ])
+        )
+        .and(accepts(write_ok))
+        .and(
+            rejects(proc_bad, [
+                "error: `find_program` requires permission `Process`, which is not allowed here",
+                "help: wrap this call in `allow Process:`"
+            ])
+        )
+        .and(accepts(proc_ok))
+        .and(
+            rejects(env_bad, [
+                "error: `get_current_directory` requires permission `Environment`, which is not allowed here",
+                "help: wrap this call in `allow Environment:`"
+            ])
+        )
+        .and(accepts(env_ok))
+        .and(
+            rejects(clock_bad, [
+                "error: `elapsed` requires permission `Clock`, which is not allowed here",
+                "help: wrap this call in `allow Clock:`"
+            ])
+        )
+        .and(accepts(clock_ok))
+        .and(
+            rejects(rand_bad, [
+                "error: `random_seed` requires permission `Random`, which is not allowed here",
+                "help: wrap this call in `allow Random:`"
+            ])
+        )
+        .and(accepts(rand_ok))
+
+
+func test_multi_permission_error_lists_all_missing_permissions() -> Bool:
+    source =
+        |import:
+        |    environment: get_current_directory
+        |    files/entry: entry_kind
+        |    path: to_path
+        |
+        |func serve() -> Void:
+        |    print("serve")
+        |    ignored = get_current_directory()
+        |    match "/tmp".to_path():
+        |        Ok(p):
+        |            ignored2 = entry_kind(p)
+        |            void
+        |        Err(_): void
+        |
+        |func main() -> Int:
+        |    serve()
+        |    0
+        |
+
+    rejects(source, [
+        "16:5: error: `serve` requires permissions `Console`, `FileRead`, `Environment`, which is not allowed here",
+        "help: wrap this call in `allow Console, FileRead, Environment:`"
+    ])
+
+
+-- 3. All 6 allow positions & C4 ?= non-leaking continuation
+
+func test_allow_in_all_six_positions_and_c4_non_leaking() -> Bool:
+    all_six =
+        |func step() -> Result[Int, String]:
+        |    print("step")
+        |    Ok(1)
+        |
+        |func run_all() -> Result[Int, String]:
+        |    allow Console:
+        |        print("stmt")
+        |    a = allow Console:
+        |        print("bind")
+        |        2
+        |    (b, c) = allow Console:
+        |        print("tuple")
+        |        (3, 4)
+        |    d ?= allow Console:
+        |        print("prop_rhs")
+        |        step()
+        |    e = if True:
+        |        allow Console:
+        |            print("if_arm")
+        |            5
+        |    else:
+        |        0
+        |    allow Console:
+        |        x ?= step()
+        |        print("tail")
+        |        Ok(a + b + c + d + e + x)
+        |
+        |func main() -> Int:
+        |    match run_all():
+        |        Ok(_): 0
+        |        Err(_): 1
+        |
+
+    leaks_after_c4 =
+        |func step() -> Result[Int, String]:
+        |    print("step")
+        |    Ok(1)
+        |
+        |func run_leaky() -> Result[Int, String]:
+        |    allow Console:
+        |        x ?= step()
+        |        print("inside")
+        |    print("outside")
+        |    Ok(0)
+        |
+        |func main() -> Int:
+        |    match run_leaky():
+        |        Ok(_): 0
+        |        Err(_): 1
+        |
+
+    accepts(all_six).and(
+        rejects(leaks_after_c4, [
+            "error: `run_leaky` requires permission `Console`, which is not allowed here",
+            "9:5: note: `run_leaky` calls builtin \"string.print\" (requires `Console`)"
+        ])
+    )
+
+
+-- 4. Disallow & nesting rules
+
+func test_disallow_narrowing_nesting_and_errors() -> Bool:
+    narrow_ok =
+        |func main() -> Int:
+        |    allow Console, FileWrite:
+        |        disallow FileWrite:
+        |            print("ok")
+        |    0
+        |
+
+    narrow_bad =
+        |import:
+        |    files/remove_file: remove_file
+        |    path: to_path
+        |func main() -> Int:
+        |    allow Console, FileWrite:
+        |        disallow FileWrite:
+        |            match "/tmp/x".to_path():
+        |                Ok(p):
+        |                    ignored = remove_file(p)
+        |                    void
+        |                Err(_): void
+        |    0
+        |
+
+    outside =
+        |func main() -> Int:
+        |    disallow Console:
+        |        void
+        |    0
+        |
+
+    inactive =
+        |func main() -> Int:
+        |    allow Console:
+        |        disallow Network:
+        |            void
+        |    0
+        |
+
+    scoped_empty_vs_unscoped =
+        |func helper() -> Void:
+        |    allow Console:
+        |        print("hi")
+        |func main() -> Int:
+        |    allow Console:
+        |        disallow Console:
+        |            helper()
+        |    0
+        |
+
+    nested_direct =
+        |func main() -> Int:
+        |    allow Console:
+        |        allow FileRead:
+        |            print("no")
+        |    0
+        |
+
+    nested_in_if =
+        |func main() -> Int:
+        |    allow Console:
+        |        if True:
+        |            allow FileRead:
+        |                print("no")
+        |    0
+        |
+
+    nested_in_loop =
+        |func main() -> Int:
+        |    allow Console:
+        |        for i in 0..2:
+        |            allow FileRead:
+        |                print("no")
+        |    0
+        |
+
+    accepts(narrow_ok)
+        .and(
+            rejects(narrow_bad, [
+                "error: `remove_file` requires permission `FileWrite`, which is disallowed here",
+                "help: remove `FileWrite` from `disallow`, or move this call outside it",
+                "6:9: note: `FileWrite` is disallowed here"
+            ])
+        )
+        .and(
+            rejects(outside, [
+                "error: `disallow` can only be used inside an `allow` block",
+                "help: remove `disallow`; permissions are denied by default outside `allow`"
+            ])
+        )
+        .and(
+            rejects(inactive, [
+                "error: `Network` is not allowed in the enclosing block, so it cannot be disallowed",
+                "help: remove `Network` from `disallow`",
+                "2:5: note: enclosing `allow Console` starts here"
+            ])
+        )
+        .and(
+            rejects(scoped_empty_vs_unscoped, [
+                "error: `helper` uses `allow Console`, which is disallowed here",
+                "help: remove `Console` from `disallow`, or move this call outside it",
+                "6:9: note: `Console` is disallowed here",
+                "2:5: note: `helper` uses `allow Console` here"
+            ])
+        )
+        .and(
+            rejects(nested_direct, [
+                "error: `allow` cannot be nested inside `allow`",
+                "help: add the permission to the enclosing `allow`, move this block outside it, or use `disallow` to narrow permissions",
+                "2:5: note: enclosing `allow Console` starts here"
+            ])
+        )
+        .and(rejects(nested_in_if, ["error: `allow` cannot be nested inside `allow`"]))
+        .and(rejects(nested_in_loop, ["error: `allow` cannot be nested inside `allow`"]))
+
+
+-- 5. Option 2 non-escalation & located call-chain notes
+
+func test_option_2_non_escalation_and_call_chain_notes() -> Bool:
+    helper_def =
+        |import:
+        |    files/write: write_text
+        |    path: to_path
+        |
+        |func save_report() -> Void:
+        |    match "/tmp/r".to_path():
+        |        Ok(p):
+        |            ignored = write_text(p, "hi")
+        |            void
+        |        Err(_): void
+        |
+        |func compile_request() -> Void:
+        |    allow FileWrite:
+        |        save_report()
+        |
+
+    ok_unscoped = helper_def + "func main() -> Int:\n    compile_request()\n    0\n"
+
+    ok_superset = (
+        helper_def
+        + "func main() -> Int:\n    allow Console, FileWrite:\n        compile_request()\n    0\n"
+    )
+
+    bad_disjoint = (
+        helper_def
+        + "func main() -> Int:\n    allow Console:\n        compile_request()\n    0\n"
+    )
+
+    bad_chain = (
+        helper_def
+        + "func main() -> Int:\n    allow Console:\n        save_report()\n    0\n"
+    )
+
+    accepts(ok_unscoped)
+        .and(accepts(ok_superset))
+        .and(
+            rejects(bad_disjoint, [
+                "error: `compile_request` uses `allow FileWrite`, which is not allowed inside `allow Console`",
+                "help: move this call outside `allow Console`, or add `FileWrite` to the enclosing `allow`",
+                "13:5: note: `compile_request` uses `allow FileWrite` here",
+                "16:5: note: enclosing `allow Console` starts here"
+            ])
+        )
+        .and(
+            rejects(bad_chain, [
+                "error: `save_report` requires permission `FileWrite`, which is not allowed here",
+                "help: add `FileWrite` to the enclosing `allow`, or move this call outside it",
+                "16:5: note: enclosing `allow Console` starts here",
+                "8:23: note: `save_report` calls `write_text`",
+                "note: `write_text` calls builtin \"fs.write_text\" (requires `FileWrite`)"
+            ])
+        )
+
+
+-- 6. Dataflow soundness (factories, list.map, HOFs, captures, constants, loops, records)
+
+func test_dataflow_pure_returning_impure_and_list_map_and_currying() -> Bool:
+    pure_factory_bad =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    f = make_printer()
+        |    f()
+        |    0
+        |
+
+    pure_factory_ok =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    f = make_printer()
+        |    allow Console:
+        |        f()
+        |    0
+        |
+
+    list_map_bad =
+        |func main() -> Int:
+        |    fns = ["a", "b"].map(pure func(s: String) -> () -> Void: func(): print(s))
+        |    for f in fns:
+        |        f()
+        |    0
+        |
+
+    list_map_ok =
+        |func main() -> Int:
+        |    fns = ["a", "b"].map(pure func(s: String) -> () -> Void: func(): print(s))
+        |    allow Console:
+        |        for f in fns:
+        |            f()
+        |    0
+        |
+
+    curried_hof_bad =
+        |func run_factory(mk: () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |
+        |func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    run_factory(make_printer)
+        |    0
+        |
+
+    stored_hof_bad =
+        |import:
+        |    environment: get_current_directory
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    h = call_in_console
+        |    h(do_env)
+        |    0
+        |
+
+    accepts(pure_factory_ok)
+        .and(
+            rejects(pure_factory_bad, ["requires permission `Console`, which is not allowed here"])
+        )
+        .and(accepts(list_map_ok))
+        .and(rejects(list_map_bad, ["requires permission `Console`, which is not allowed here"]))
+        .and(rejects(curried_hof_bad, ["requires permission `Console`, which is not allowed here"]))
+        .and(
+            rejects(stored_hof_bad, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+
+
+func test_dataflow_generic_id_var_capture_constant_match_record_concurrent() -> Bool:
+    generic_id_and_var_bad =
+        |pure func id(x: t) -> t:
+        |    var box: t = x
+        |    for i in 0..2:
+        |        box = x
+        |    box
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    f = id(do_print)
+        |    f()
+        |    0
+        |
+
+    capture_scoped_bad =
+        |import:
+        |    environment: get_current_directory
+        |
+        |func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    g = make_scoped(do_env)
+        |    g()
+        |    0
+        |
+
+    constant_bad =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |ACTION: () -> Void = do_print
+        |
+        |func main() -> Int:
+        |    ACTION()
+        |    0
+        |
+
+    match_and_mixed_record_bad =
+        |import:
+        |    environment: get_current_directory
+        |
+        |record Hooks {
+        |    log: () -> Void,
+        |    env: () -> Void
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    hooks: Option[Hooks] = Some({ log = do_print, env = do_env })
+        |    match hooks:
+        |        Some(h):
+        |            allow Console:
+        |                fn = h.log
+        |                fn()
+        |        None:
+        |            void
+        |    0
+        |
+
+    concurrent_closure_bad =
+        |pure func make_printer() -> () -> Void:
+        |    func(): print("hi")
+        |
+        |func main() -> Int:
+        |    concurrent:
+        |        a = make_printer()
+        |        b = 1
+        |    a()
+        |    b - 1
+        |
+
+    reassigned_generic_var_bad =
+        |func pick_in_loop(first: t, second: t) -> t:
+        |    var box: t = first
+        |    for i in 0..2:
+        |        box = second
+        |    box
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func say_hi() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    f = pick_in_loop(noop, say_hi)
+        |    f()
+        |    0
+        |
+
+    rejects(generic_id_and_var_bad, ["requires permission `Console`, which is not allowed here"])
+        .and(
+            rejects(capture_scoped_bad, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(rejects(constant_bad, ["requires permission `Console`, which is not allowed here"]))
+        .and(
+            rejects(match_and_mixed_record_bad, [
+                "requires permission `Environment`, which is not allowed here",
+                "note: permissions of callbacks stored in the same record are combined"
+            ])
+        )
+        .and(
+            rejects(concurrent_closure_bad, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(reassigned_generic_var_bad, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+
+
+-- 7. Lent resources & RuntimeFault
+
+func test_lent_resources_and_runtime_fault() -> Bool:
+    -- read_chunk works without ambient FileRead and even inside disallow FileRead!
+    lent_reader_ok =
+        |import:
+        |    files/read: ReadError, Reader, read_chunk, with_reader
+        |    path: to_path
+        |
+        |func drain(reader: Reader) -> Result[Int, String]:
+        |    match read_chunk(reader):
+        |        Ok(_): Ok(0)
+        |        Err(_): Err("e")
+        |
+        |func drain_disallowed(reader: Reader) -> Result[Int, String]:
+        |    allow FileRead:
+        |        disallow FileRead:
+        |            drain(reader)
+        |
+        |func main() -> Int:
+        |    allow FileRead:
+        |        match "/tmp/x".to_path():
+        |            Ok(p):
+        |                ignored = with_reader(
+        |                    p,
+        |                    func(r: Reader) -> Result[Int, String]:
+        |                        drain_disallowed(r)
+        |                    ,
+        |                    pure func(_: ReadError) -> String: "err"
+        |                )
+        |                0
+        |            Err(_): 1
+        |
+
+    -- Lent resource operations remain impure: pure func cannot call read_chunk.
+    lent_in_pure_bad =
+        |import:
+        |    files/read: Reader, read_chunk
+        |
+        |pure func bad(reader: Reader) -> Int:
+        |    ignored = read_chunk(reader)
+        |    0
+        |
+        |func main() -> Int:
+        |    0
+        |
+
+    -- RuntimeFault: elapsed needs only Clock and random_seed needs only Random (never Process).
+    fault_no_process_ok =
+        |import:
+        |    random: random_seed
+        |    time: elapsed
+        |
+        |func main() -> Int:
+        |    allow Clock, Random:
+        |        t = elapsed()
+        |        s = random_seed()
+        |        0
+        |
+
+    accepts(lent_reader_ok)
+        .and(rejects(lent_in_pure_bad, ["pure"]))
+        .and(accepts(fault_no_process_ok))
+
+
+-- 8. Traits, generics, TraitDefault, MethodCallable, mutual recursion, @tail_recursive
+
+func test_traits_generics_method_callable_defaults_and_recursion() -> Bool:
+    trait_header =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |    func emit_twice(self: Self) -> Void:
+        |        self.emit()
+        |        self.emit()
+        |
+        |record ConsoleSink { tag: Int }
+        |record EnvSink { tag: Int }
+        |
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("ok")
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |implements[t: Sink] Sink for List[t]:
+        |    func emit(self: Self) -> Void:
+        |        for x in self:
+        |            x.emit()
+        |        void
+        |
+        |func run_sink[t: Sink](item: t) -> Void:
+        |    item.emit_twice()
+        |
+        |func run_via_method_callable[t: Sink](item: t) -> Void:
+        |    f: (t) -> Void = emit
+        |    f(item)
+        |
+        |func make_emitter[t: Sink](item: t) -> () -> Void:
+        |    func(): item.emit()
+        |
+        |func run_in_console[t: Sink](item: t) -> Void:
+        |    allow Console:
+        |        item.emit()
+        |
+
+    trait_ok = (
+        trait_header
+        + "func main() -> Int:\n    c: ConsoleSink = { tag = 1 }\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_sink(c)\n        run_via_method_callable([c])\n    f = make_emitter(e)\n    allow Environment:\n        f()\n    run_in_console(c)\n    0\n"
+    )
+
+    trait_wrong_perm = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_sink(e)\n    0\n"
+    )
+
+    trait_method_callable_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    allow Console:\n        run_via_method_callable([e])\n    0\n"
+    )
+
+    trait_returned_lambda_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    f = make_emitter(e)\n    f()\n    0\n"
+    )
+
+    trait_scoped_bad = (
+        trait_header
+        + "func main() -> Int:\n    e: EnvSink = { tag = 2 }\n    run_in_console(e)\n    0\n"
+    )
+
+    mutual_and_tailrec =
+        |func ping(n: Int) -> Void:
+        |    if n > 0:
+        |        pong(n - 1)
+        |
+        |func pong(n: Int) -> Void:
+        |    if n > 0:
+        |        print("pong")
+        |        ping(n - 1)
+        |
+        |@tail_recursive
+        |func countdown(n: Int) -> Int:
+        |    match n:
+        |        0: 0
+        |        _:
+        |            print("tick")
+        |            countdown(n - 1)
+        |
+        |func main() -> Int:
+        |    ping(2)
+        |    countdown(2)
+        |
+
+    accepts(trait_ok)
+        .and(
+            rejects(trait_wrong_perm, [
+                "requires permission `Environment`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(trait_method_callable_bad, [
+                "requires permission `Environment`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(trait_returned_lambda_bad, [
+                "requires permission `Environment`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(trait_scoped_bad, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`",
+                "for concrete receiver `EnvSink` calling `Sink.emit`"
+            ])
+        )
+        .and(
+            rejects(mutual_and_tailrec, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+
+
+-- 9. Placement bans (library, pure func, pure lambda, concurrent: task) & --test-suite
+
+func test_placement_bans_library_pure_and_concurrent_task() -> Bool:
+    lib_allow = "import:\n    _base: Void\nfunc helper() -> Void:\n    allow Console:\n        void\n"
+    root_uses_lib = "import:\n    test_lib_allow: helper\nfunc main() -> Int:\n    helper()\n    0\n"
+    pure_fn = "pure func bad() -> Int:\n    allow Console:\n        0\nfunc main() -> Int:\n    bad()\n"
+    pure_lam = "func main() -> Int:\n    f = pure func() -> Int:\n        allow Console:\n            0\n    f()\n"
+    task_allow = "func main() -> Int:\n    concurrent:\n        a = allow Console:\n            1\n        b = 2\n    a + b\n"
+
+    (rejects_containing(
+        root_uses_lib,
+        [{ path = "${LIBRARY_ROOT}/test_lib_allow.brp", contents = lib_allow }],
+        [
+            "error: library modules cannot use `allow`",
+            "help: remove `allow`; callers choose which permissions to allow"
+        ]
+    ))
+        .and(
+            rejects(pure_fn, [
+                "error: `allow` cannot be used in a pure function",
+                "help: remove `pure`, or remove `allow`"
+            ])
+        )
+        .and(
+            rejects(pure_lam, [
+                "error: `allow` cannot be used in a pure lambda",
+                "help: remove `pure`, or remove `allow`"
+            ])
+        )
+        .and(
+            rejects(task_allow, [
+                "error: `allow` cannot be used in a `concurrent:` task",
+                "help: move `allow` outside the `concurrent:` block"
+            ])
+        )
+
+
+func test_suite_callbacks_default_deny_and_non_console_allow() -> Bool:
+    -- TestSuite with a non-Console allow succeeds without Console, while a test
+    -- callback calling print outside allow Console fails with a pinpoint error.
+    ok_suite =
+        |import:
+        |    environment: get_current_directory
+        |    test: TestSuite, run_suite_with, write_test_line
+        |
+        |func check_env() -> Bool:
+        |    allow Environment:
+        |        ignored = get_current_directory()
+        |        True
+        |
+        |TESTS: TestSuite = {
+        |    description = "env suite",
+        |    tests = [
+        |        ("env check", check_env),
+        |        ("inline allow", func():
+        |            allow Environment:
+        |                ignored = get_current_directory()
+        |                True
+        |        )
+        |    ]
+        |}
+        |
+
+    bad_suite =
+        |import:
+        |    test: TestSuite, run_suite_with, write_test_line
+        |
+        |func bad_test() -> Bool:
+        |    print("unallowed")
+        |    True
+        |
+        |TESTS: TestSuite = {
+        |    description = "bad suite",
+        |    tests = [("bad", bad_test)]
+        |}
+        |
+
+    -- Verify both via explicit `run_suite_with` mirroring `assemble.brp`.
+    mirror_ok = (
+        ok_suite
+        + "\nfunc main() -> Int:\n    ignored = run_suite_with(TESTS, func(line: String) -> Void:\n        allow Console:\n            write_test_line(line)\n    )\n    0\n"
+    )
+
+    mirror_bad = (
+        bad_suite
+        + "\nfunc main() -> Int:\n    ignored = run_suite_with(TESTS, func(line: String) -> Void:\n        allow Console:\n            write_test_line(line)\n    )\n    0\n"
+    )
+
+    -- Also verify real `load_test_program` (`assemble.prepare_test_entry`) ignores
+    -- an earlier helper constant `HELPER` and blames the failing test in `TESTS`.
+    real_suite_ok: Bool = allow FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp_root):
+                outcome: Result[Bool, String] = with_temporary_directory(
+                    tmp_root,
+                    "blorp-perm-suite-",
+                    func(dir: Path) -> Result[Bool, String]:
+                        suite_path = match "c3_real_suite.brp".to_path():
+                            Ok(leaf): dir.join(leaf)
+                            Err(_): dir
+
+                        suite_src =
+                            |import:
+                            |    environment: get_current_directory
+                            |    test: TestSuite
+                            |
+                            |func helper_print() -> Void:
+                            |    print("from helper")
+                            |
+                            |HELPER: () -> Void = helper_print
+                            |
+                            |func bad_env_test() -> Bool:
+                            |    ignored = get_current_directory()
+                            |    True
+                            |
+                            |TESTS: TestSuite = {
+                            |    description = "real suite",
+                            |    tests = [("bad env", bad_env_test)]
+                            |}
+                            |
+
+                        match write_text(suite_path, suite_src):
+                            Err(_):
+                                Ok(False)
+                            Ok(_):
+                                match load_test_program(
+                                    suite_path.to_string(),
+                                    [],
+                                    LibraryDirectory(LIBRARY_ROOT)
+                                ):
+                                    Err(_):
+                                        Ok(False)
+                                    Ok(loaded):
+                                        match check(loaded.program):
+                                            Ok(_):
+                                                Ok(False)
+                                            Err(failure):
+                                                rendered = loaded.sources.render_diagnostics(
+                                                    failure.render_failure()
+                                                )
+
+                                                Ok(
+                                                    find_text(
+                                                        rendered,
+                                                        "`bad_env_test` requires permission `Environment`",
+                                                        0
+                                                    )
+                                                        .is_some()
+                                                        .and(
+                                                            find_text(rendered, "`helper_print`", 0).is_none()
+                                                        )
+                                                )
+                    ,
+                    pure func(err: TemporaryDirectoryError) -> String: "tmp"
+                )
+
+                outcome.get_or(False)
+
+    accepts(mirror_ok)
+        .and(rejects(mirror_bad, ["requires permission `Console`, which is not allowed here"]))
+        .and(real_suite_ok)
+
+
+-- 10. Soundness regression tests (review blockers B1-B7 & UpdateRecord / mixed record)
+
+func test_lazy_lambda_and_concurrent_generic_activation() -> Bool:
+    -- B1: pure generic lambda and concurrent: task when no initially-active lambda exists.
+    pure_generic_lambda =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func wrap(x: t) -> pure () -> t:
+        |    pure func() -> t:
+        |        x
+        |
+        |func main() -> Int:
+        |    f = wrap(do_print)
+        |    g = f()
+        |    g()
+        |    0
+        |
+
+    pure_generic_concurrent =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func run_par(x: t) -> t:
+        |    concurrent:
+        |        a = x
+        |        b = 1
+        |
+        |    a
+        |
+        |func main() -> Int:
+        |    g = run_par(do_print)
+        |    g()
+        |    0
+        |
+
+    rejects(pure_generic_lambda, ["requires permission `Console`, which is not allowed here"]).and(
+        rejects(pure_generic_concurrent, [
+            "requires permission `Console`, which is not allowed here"
+        ])
+    )
+
+
+func test_pure_generic_taking_impure_callable_and_closure_wrapping() -> Bool:
+    -- B2: pure generic function taking impure-callable-carrying parameter called with `id`.
+    feed_via_id =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func feed_printer(f: pure (() -> Void) -> r) -> r:
+        |    f(do_print)
+        |
+        |pure func id(x: x) -> x:
+        |    x
+        |
+        |func main() -> Int:
+        |    g = feed_printer(id)
+        |    g()
+        |    0
+        |
+
+    -- B3a: pure factory returning captured callback.
+    factory_returner =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func make_returner(cb: () -> Void) -> pure () -> (() -> Void):
+        |    pure func() -> () -> Void:
+        |        cb
+        |
+        |func main() -> Int:
+        |    mk = make_returner(do_print)
+        |    f = mk()
+        |    f()
+        |    0
+        |
+
+    -- B3b: wrapping callback into pure factory passed to HOF.
+    wrap_factory_hof =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func run_pure_factory(mk: pure () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |
+        |func wrap_and_run(cb: () -> Void) -> Void:
+        |    run_pure_factory(pure func() -> () -> Void: cb)
+        |
+        |func main() -> Int:
+        |    wrap_and_run(do_print)
+        |    0
+        |
+
+    -- B4: lambda capturing scoped HOF preserves arg_scope.
+    captured_scoped_hof =
+        |import:
+        |    environment: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func main() -> Int:
+        |    h = call_in_console
+        |    f = func(cb: () -> Void) -> Void: h(cb)
+        |
+        |    allow Console, Environment:
+        |        f(do_env)
+        |
+        |    0
+        |
+
+    -- R1 (B3 follow-up): indirect pure HOF unwrapping a closure-wrapped callback param.
+    indirect_unwrap_wrapped =
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |pure func unwrap(mk: pure () -> (() -> Void)) -> () -> Void:
+        |    mk()
+        |
+        |pure func outer(
+        |    f: pure (pure () -> (() -> Void)) -> (() -> Void),
+        |    cb: () -> Void
+        |) -> () -> Void:
+        |    f(pure func() -> () -> Void: cb)
+        |
+        |func main() -> Int:
+        |    g = outer(unwrap, do_print)
+        |    g()
+        |    0
+        |
+
+    rejects(feed_via_id, ["requires permission `Console`, which is not allowed here"])
+        .and(
+            rejects(factory_returner, ["requires permission `Console`, which is not allowed here"])
+        )
+        .and(
+            rejects(wrap_factory_hof, ["requires permission `Console`, which is not allowed here"])
+        )
+        .and(
+            rejects(indirect_unwrap_wrapped, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(captured_scoped_hof, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+
+
+func test_generic_trait_arguments_factory_returns_and_scope_narrowing() -> Bool:
+    -- B5a: generic trait method invoking callback-carrying value argument (direct + scoped impl).
+    trait_direct_arg =
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record Direct {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for Direct:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        fn = action.cb
+        |        fn()
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: Direct = { tag = 0 }
+        |    action: Action = { cb = do_print }
+        |    invoke_generic(runner, action)
+        |    0
+        |
+
+    trait_scoped_arg =
+        |import:
+        |    environment: get_current_directory
+        |
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record ConsoleRunner {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for ConsoleRunner:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        allow Console:
+        |            fn = action.cb
+        |            fn()
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: ConsoleRunner = { tag = 0 }
+        |    action: Action = { cb = do_env }
+        |
+        |    allow Console, Environment:
+        |        invoke_generic(runner, action)
+        |
+        |    0
+        |
+
+    -- B5b: generic trait method returning its argument or a newly created closure.
+    trait_factory =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Factory:
+        |    pure func make(self: Self) -> () -> Void
+        |
+        |record EnvFactory {
+        |    tag: Int
+        |}
+        |
+        |implements Factory for EnvFactory:
+        |    pure func make(self: Self) -> () -> Void:
+        |        func():
+        |            ignored = get_current_directory()
+        |            void
+        |
+        |func call_made[t: Factory](fac: t) -> Void:
+        |    f = fac.make()
+        |    f()
+        |
+        |func main() -> Int:
+        |    fac: EnvFactory = { tag = 0 }
+        |    call_made(fac)
+        |    0
+        |
+
+    trait_factory_returned =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Factory:
+        |    pure func make(self: Self) -> () -> Void
+        |
+        |record EnvFactory {
+        |    tag: Int
+        |}
+        |
+        |implements Factory for EnvFactory:
+        |    pure func make(self: Self) -> () -> Void:
+        |        func():
+        |            ignored = get_current_directory()
+        |            void
+        |
+        |func get_made[t: Factory](fac: t) -> () -> Void:
+        |    fac.make()
+        |
+        |func main() -> Int:
+        |    fac: EnvFactory = { tag = 0 }
+        |    f = get_made(fac)
+        |    f()
+        |    0
+        |
+
+    -- B6: scope narrowing across Pass 1 iterations updates direct_trait_calls.
+    narrowed_trait_scope =
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record ConsoleSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("hi")
+        |
+        |func run_it[t: Sink](x: t) -> Void:
+        |    helper(func(): x.emit())
+        |
+        |func helper(cb: () -> Void) -> Void:
+        |    allow Console, FileRead:
+        |        cb()
+        |
+        |    sub_helper(cb)
+        |
+        |func sub_helper(cb: () -> Void) -> Void:
+        |    allow FileRead:
+        |        cb()
+        |
+        |func main() -> Int:
+        |    sink: ConsoleSink = { tag = 0 }
+        |    run_it(sink)
+        |    0
+        |
+
+    -- R2 (B5 follow-up): compound generic trait impl (`List[T: Runner]`) forwarding callback arg.
+    compound_trait_scoped_arg =
+        |import:
+        |    environment: get_current_directory
+        |
+        |record Action {
+        |    cb: () -> Void
+        |}
+        |
+        |trait Runner:
+        |    func run_cb(self: Self, action: Action) -> Void
+        |
+        |record ConsoleRunner {
+        |    tag: Int
+        |}
+        |
+        |implements Runner for ConsoleRunner:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        allow Console:
+        |            fn = action.cb
+        |            fn()
+        |
+        |implements[t: Runner] Runner for List[t]:
+        |    func run_cb(self: Self, action: Action) -> Void:
+        |        for x in self:
+        |            x.run_cb(action)
+        |
+        |        void
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func invoke_generic[t: Runner](r: t, action: Action) -> Void:
+        |    r.run_cb(action)
+        |
+        |func main() -> Int:
+        |    runner: ConsoleRunner = { tag = 0 }
+        |    action: Action = { cb = do_env }
+        |
+        |    allow Console, Environment:
+        |        invoke_generic([runner], action)
+        |
+        |    0
+        |
+
+    rejects(trait_direct_arg, ["requires permission `Console`, which is not allowed here"])
+        .and(
+            rejects(trait_scoped_arg, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(compound_trait_scoped_arg, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(trait_factory, [
+                "requires permission `Environment`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(trait_factory_returned, [
+                "requires permission `Environment`, which is not allowed here"
+            ])
+        )
+        .and(
+            rejects(narrowed_trait_scope, [
+                "requires permission `Console`, which is not allowed inside `allow FileRead`"
+            ])
+        )
+
+
+func test_scoped_verification_paths_and_record_update() -> Bool:
+    -- B7a: eval_choice NamedCallable / MethodCallable scoped trait failure.
+    choice_scoped_trait =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |func run_in_console[t: Sink](x: t) -> Void:
+        |    allow Console:
+        |        x.emit()
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |    f: (EnvSink) -> Void = run_in_console
+        |    f(sink)
+        |    0
+        |
+
+    -- B7b: returned_trait_calls propagates nested scoped_failure on List[T: Sink].
+    returned_trait_scoped =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |implements[t: Sink] Sink for List[t]:
+        |    func emit(self: Self) -> Void:
+        |        allow Console:
+        |            for item in self:
+        |                item.emit()
+        |
+        |pure func make_emitter[t: Sink](x: t) -> () -> Void:
+        |    func():
+        |        x.emit()
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |    f = make_emitter([sink])
+        |    f()
+        |    0
+        |
+
+    -- B7c: check_indirect_args propagates trait_refs under ScopedTo.
+    indirect_trait_scope =
+        |import:
+        |    environment: get_current_directory
+        |
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |
+        |record EnvSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for EnvSink:
+        |    func emit(self: Self) -> Void:
+        |        ignored = get_current_directory()
+        |        void
+        |
+        |func call_in_console(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |
+        |func run_indirect[t: Sink](x: t) -> Void:
+        |    h = call_in_console
+        |    h(func(): x.emit())
+        |
+        |func main() -> Int:
+        |    sink: EnvSink = { tag = 0 }
+        |
+        |    allow Console, Environment:
+        |        run_indirect(sink)
+        |
+        |    0
+        |
+
+    -- B7d: Pass 2 verifies pure functions and constants when scoped flows exist.
+    const_scoped_smuggle =
+        |import:
+        |    environment: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |pure func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |BAD_ACTION: () -> Void = make_scoped(do_env)
+        |
+        |func main() -> Int:
+        |    BAD_ACTION()
+        |    0
+        |
+
+    pure_scoped_smuggle =
+        |import:
+        |    environment: get_current_directory
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |pure func make_scoped(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |
+        |pure func smuggle() -> () -> Void:
+        |    make_scoped(do_env)
+        |
+        |func main() -> Int:
+        |    f = smuggle()
+        |    f()
+        |    0
+        |
+
+    -- Nit #2 & #5: mixed noop+impure record note & UpdateRecord replaced vs inherited callable.
+    mixed_noop_record =
+        |import:
+        |    environment: get_current_directory
+        |
+        |record Hooks {
+        |    noop: () -> Void,
+        |    env: () -> Void
+        |}
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func do_env() -> Void:
+        |    ignored = get_current_directory()
+        |    void
+        |
+        |func main() -> Int:
+        |    h: Hooks = { noop = noop, env = do_env }
+        |    fn = h.noop
+        |    fn()
+        |    0
+        |
+
+    update_record_replaced_ok =
+        |record Box {
+        |    action: () -> Void,
+        |    label: String
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func noop() -> Void:
+        |    void
+        |
+        |func main() -> Int:
+        |    b1: Box = { action = do_print, label = "a" }
+        |    b2 = { b1 | action = noop }
+        |    fn = b2.action
+        |    fn()
+        |    0
+        |
+
+    update_record_inherited_bad =
+        |record Box {
+        |    action: () -> Void,
+        |    label: String
+        |}
+        |
+        |func do_print() -> Void:
+        |    print("hi")
+        |
+        |func main() -> Int:
+        |    b1: Box = { action = do_print, label = "a" }
+        |    b2 = { b1 | label = "b" }
+        |    fn = b2.action
+        |    fn()
+        |    0
+        |
+
+    rejects(choice_scoped_trait, [
+        "requires permission `Environment`, which is not allowed inside `allow Console`"
+    ])
+        .and(
+            rejects(returned_trait_scoped, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(indirect_trait_scope, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(const_scoped_smuggle, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(pure_scoped_smuggle, [
+                "requires permission `Environment`, which is not allowed inside `allow Console`"
+            ])
+        )
+        .and(
+            rejects(mixed_noop_record, [
+                "note: permissions of callbacks stored in the same record are combined"
+            ])
+        )
+        .and(accepts(update_record_replaced_ok))
+        .and(
+            rejects(update_record_inherited_bad, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+
+
+func test_deep_left_nested_call_chain_and_error_trace() -> Bool:
+    var parts: List[String] = ["\"x\""]
+
+    for _ in 0..2000:
+        parts = parts.append("\"x\"")
+
+    chain = lists.join(parts, " + ")
+
+    ok_source = "func main():\n    allow Console:\n        print(${chain})\n"
+
+    trace_source = "func emit() -> String:\n    print(\"hi\")\n    \"x\"\n\nfunc noisy_chain() -> String:\n    emit() + ${chain}\n\nfunc main():\n    noisy_chain()\n"
+
+    accepts(ok_source).and(
+        rejects(trace_source, [
+            "`noisy_chain` requires permission `Console`, which is not allowed here",
+            "note: `noisy_chain` calls `emit`"
+        ])
+    )
+
+
+TESTS: TestSuite = {
+    description = "Permission checking soundness and diagnostics",
+    tests = [
+        (
+            "stdlib builtin missing authority is rejected",
+            test_stdlib_builtin_missing_authority_rejected
+        ),
+        (
+            "stdlib builtin wrong permission is rejected",
+            test_stdlib_builtin_wrong_permission_rejected
+        ),
+        (
+            "stdlib builtin resource/fault/pure mismatches are rejected",
+            test_stdlib_builtin_resource_and_fault_mismatches_rejected
+        ),
+        (
+            "user module cannot declare impure builtin",
+            test_user_module_cannot_declare_impure_builtin
+        ),
+        (
+            "default-deny covers all eight active permissions",
+            test_default_deny_all_eight_active_permissions
+        ),
+        (
+            "multi-permission error lists all missing permissions",
+            test_multi_permission_error_lists_all_missing_permissions
+        ),
+        (
+            "allow works in all six positions and C4 ?= does not leak",
+            test_allow_in_all_six_positions_and_c4_non_leaking
+        ),
+        (
+            "disallow narrowing, nesting, outside, inactive, and nested allow",
+            test_disallow_narrowing_nesting_and_errors
+        ),
+        (
+            "Option 2 non-escalation and located call-chain notes",
+            test_option_2_non_escalation_and_call_chain_notes
+        ),
+        (
+            "dataflow tracks pure factories, list.map, currying, and stored HOFs",
+            test_dataflow_pure_returning_impure_and_list_map_and_currying
+        ),
+        (
+            "dataflow tracks generic id/var, captures, constants, records, concurrent, and reassigned loops",
+            test_dataflow_generic_id_var_capture_constant_match_record_concurrent
+        ),
+        ("lent resources and RuntimeFault permissions", test_lent_resources_and_runtime_fault),
+        (
+            "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and recursion",
+            test_traits_generics_method_callable_defaults_and_recursion
+        ),
+        (
+            "allow/disallow rejected in libraries, pure functions, pure lambdas, and concurrent tasks",
+            test_placement_bans_library_pure_and_concurrent_task
+        ),
+        (
+            "test suite callbacks start default-deny and allow non-Console permissions",
+            test_suite_callbacks_default_deny_and_non_console_allow
+        ),
+        (
+            "lazy pure generic lambdas and concurrent tasks activate on demand",
+            test_lazy_lambda_and_concurrent_generic_activation
+        ),
+        (
+            "pure generic HOFs, closure-wrapped callbacks, and captured scoped HOFs",
+            test_pure_generic_taking_impure_callable_and_closure_wrapping
+        ),
+        (
+            "generic trait callback args, factory returns, and fixpoint scope narrowing",
+            test_generic_trait_arguments_factory_returns_and_scope_narrowing
+        ),
+        (
+            "scoped verification through choices, indirect args, constants, pure funcs, and record update",
+            test_scoped_verification_paths_and_record_update
+        ),
+        (
+            "deep left-nested call chains check and trace without overflowing",
+            test_deep_left_nested_call_chain_and_error_trace
+        )
+    ]
+}
