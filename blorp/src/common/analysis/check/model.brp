@@ -21,7 +21,7 @@ import:
         WrittenName,
         WrittenPermission
     ../../utils/stack: push_at
-    ../ids: TraitId, TraitMethodId, ConstantId, FunctionId, RecordId, UnionId, VariantId
+    ../ids: ImplId, TraitId, TraitMethodId, ConstantId, FunctionId, RecordId, UnionId, VariantId
     ../namespace/builtins:
         integer_primitive,
         float_primitive,
@@ -96,6 +96,7 @@ record CheckedRecord {
 fixed union TypeParameterOwner:
     TraitDeclaration(TraitId)
     FunctionDeclaration(FunctionId)
+    ImplementationDeclaration(ImplId)
     UnionDeclaration(UnionId)
     RecordDeclaration(RecordId)
     -- The elements of every tuple of this arity: one structural template.
@@ -375,6 +376,9 @@ fixed record LocatedTrait {
 
 record ImplementationHeader {
     receiver_head: TypeHead,
+    pattern_owner: TypeParameterOwner,
+    receiver_pattern: TypeRef,
+    parameters: List[WrittenName],
     parameter_bounds: List[List[LocatedTrait]]
 }
 
@@ -420,6 +424,8 @@ record AcceptedImplementation {
     span: Span,
     trait_id: TraitId,
     receiver_head: ImplementationHead,
+    pattern_owner: TypeParameterOwner,
+    receiver_pattern: TypeRef,
     parameter_bounds: List[List[LocatedTrait]],
     methods: List[ImplementedMethod],
     -- Written name-publication authority; None supplies automatic capability
@@ -444,7 +450,8 @@ fixed union ImplementationHead:
     TupleHead(Int)
 
 
--- One trait implemented for one named receiver head: at most one accepted row.
+-- One trait implemented for one named receiver head: zero or more disjoint
+-- accepted rows keyed by receiver pattern.
 record ImplementationKey {
     trait_id: TraitId,
     head: TypeHead
@@ -456,13 +463,18 @@ implements Hashable for ImplementationKey:
         combine_hash(combine_hash(0, value.trait_id.trait_number()), value.head.hash())
 
 
--- Accepted implementations in acceptance order, with an index by trait and
--- named receiver head derived from them in the same step, and the few tuple
--- rows apart so a named lookup builds no wrapper. Only `implementation_table`
+-- Accepted implementations in acceptance order, indexed by trait and named
+-- receiver head (multiple disjoint patterns may share one head), plus tuple
+-- rows apart so named lookups build no wrapper. Only `implementation_table`
 -- builds one, so the indexes cannot disagree with the rows.
+private union ImplementationBucket:
+    SingleImplementation(AcceptedImplementation)
+    MultipleImplementations(List[AcceptedImplementation])
+
+
 private record ImplementationRows {
     ordered: List[AcceptedImplementation],
-    by_key: Dict[ImplementationKey, AcceptedImplementation],
+    by_key: Dict[ImplementationKey, ImplementationBucket],
     tuples: List[AcceptedImplementation]
 }
 
@@ -471,11 +483,316 @@ union ImplementationTable:
     private Underlying(ImplementationRows)
 
 
--- `rows` indexed, or None if two rows implement one trait for one head or a
--- row holds another trait's member. A method's body is then found in the one
--- family of its own trait for the receiver head.
+union ImplementationMatch:
+    NoImplementationMatch
+    MatchedImplementation(AcceptedImplementation, List[TypeRef])
+
+
+private pure func is_pattern_variable(
+    id: TypeParameterId,
+    left: TypeParameterOwner,
+    right: TypeParameterOwner
+) -> Bool:
+    owner = id.parameter_owner()
+    (owner == left).or(owner == right)
+
+
+private pure func deref_binding(subst: List[(TypeParameterId, TypeRef)], value: TypeRef) -> TypeRef:
+    var current = value
+    var stepped: Bool = True
+
+    while stepped:
+        stepped = False
+
+        match current:
+            ParameterType(id):
+                match (subst.find(pure func(entry) -> Bool:
+                    match entry:
+                        (parameter, _): parameter == id
+                )):
+                    Some((_, bound)):
+                        current = bound
+                        stepped = True
+                    None:
+                        void
+            _:
+                void
+
+    current
+
+
+private pure func occurs_in(
+    subst: List[(TypeParameterId, TypeRef)],
+    target: TypeParameterId,
+    value: TypeRef
+) -> Bool:
+    match subst.deref_binding(value):
+        ParameterType(id):
+            id == target
+        ListType(element):
+            subst.occurs_in(target, element)
+        NominalType(_, arguments) | TupleType(arguments):
+            arguments.any(pure func(arg): subst.occurs_in(target, arg))
+        CallableType(_, inputs, result):
+            inputs
+                .any(pure func(arg): subst.occurs_in(target, arg))
+                .or(subst.occurs_in(target, result))
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            False
+
+
+private pure func append_pairs(
+    work: List[(TypeRef, TypeRef)],
+    left: List[TypeRef],
+    right: List[TypeRef]
+) -> List[(TypeRef, TypeRef)]:
+    var out = work
+
+    for i in 0..left.length():
+        match (left.get(i), right.get(i)):
+            (Some(a), Some(b)): out = out.append((a, b))
+            _: void
+
+    out
+
+
+-- First-order structural unification with occurs check (ignoring bounds).
+-- Distinct `ImplementationDeclaration` owners keep variable domains disjoint.
+pure func patterns_overlap(
+    left_owner: TypeParameterOwner,
+    left_pattern: TypeRef,
+    right_owner: TypeParameterOwner,
+    right_pattern: TypeRef
+) -> Bool:
+    if left_pattern == right_pattern:
+        True
+    else:
+        var subst: List[(TypeParameterId, TypeRef)] = []
+        var work: List[(TypeRef, TypeRef)] = [(left_pattern, right_pattern)]
+        var index = 0
+        var unifiable: Bool = True
+
+        while unifiable.and(index < work.length()):
+            match work.get(index):
+                Some((raw_a, raw_b)):
+                    a = subst.deref_binding(raw_a)
+                    b = subst.deref_binding(raw_b)
+
+                    if a != b:
+                        a_var: Option[TypeParameterId] = match a:
+                            ParameterType(id):
+                                if id.is_pattern_variable(left_owner, right_owner):
+                                    Some(id)
+                                else:
+                                    None
+                            _:
+                                None
+
+                        b_var: Option[TypeParameterId] = match b:
+                            ParameterType(id):
+                                if id.is_pattern_variable(left_owner, right_owner):
+                                    Some(id)
+                                else:
+                                    None
+                            _:
+                                None
+
+                        match (a_var, b_var):
+                            (Some(id), _):
+                                if subst.occurs_in(id, b):
+                                    unifiable = False
+                                else:
+                                    subst = subst.append((id, b))
+                            (_, Some(id)):
+                                if subst.occurs_in(id, a):
+                                    unifiable = False
+                                else:
+                                    subst = subst.append((id, a))
+                            (None, None):
+                                match (a, b):
+                                    (ListType(la), ListType(lb)):
+                                        work = work.append((la, lb))
+                                    (NominalType(oa, aa), NominalType(ob, ab)):
+                                        if (oa == ob).and(aa.length() == ab.length()):
+                                            work = work.append_pairs(aa, ab)
+                                        else:
+                                            unifiable = False
+                                    (TupleType(aa), TupleType(ab)):
+                                        if aa.length() == ab.length():
+                                            work = work.append_pairs(aa, ab)
+                                        else:
+                                            unifiable = False
+                                    (CallableType(pa, ia, ra), CallableType(pb, ib, rb)):
+                                        if (pa == pb).and(ia.length() == ib.length()):
+                                            work = work
+                                                .append_pairs(ia, ib)
+                                                .append((ra, rb))
+                                        else:
+                                            unifiable = False
+                                    _:
+                                        unifiable = False
+                None:
+                    void
+
+            index = index + 1
+
+        unifiable
+
+
+private pure func bind_pattern(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    concrete: TypeRef,
+    bindings: List[Option[TypeRef]]
+) -> Option[List[Option[TypeRef]]]:
+    match pattern:
+        ParameterType(id):
+            if id.parameter_owner() == owner:
+                pos = id.parameter_position()
+
+                match bindings.get(pos):
+                    Some(None):
+                        Some(bindings.set(pos, Some(concrete)))
+                    Some(Some(existing)):
+                        if existing == concrete:
+                            Some(bindings)
+                        else:
+                            None
+                    None:
+                        None
+            else if pattern == concrete:
+                Some(bindings)
+            else:
+                None
+        ListType(pe):
+            match concrete:
+                ListType(ce): owner.bind_pattern(pe, ce, bindings)
+                _: None
+        NominalType(pa, pargs):
+            match concrete:
+                NominalType(ca, cargs):
+                    if (pa == ca).and(pargs.length() == cargs.length()):
+                        owner.bind_pattern_list(pargs, cargs, bindings)
+                    else:
+                        None
+                _:
+                    None
+        TupleType(pels):
+            match concrete:
+                TupleType(cels):
+                    if pels.length() == cels.length():
+                        owner.bind_pattern_list(pels, cels, bindings)
+                    else:
+                        None
+                _:
+                    None
+        CallableType(pp, pins, pret):
+            match concrete:
+                CallableType(cp, cins, cret):
+                    if (pp == cp).and(pins.length() == cins.length()):
+                        match owner.bind_pattern_list(pins, cins, bindings):
+                            Some(after): owner.bind_pattern(pret, cret, after)
+                            None: None
+                    else:
+                        None
+                _:
+                    None
+        VoidType | IntegerType(_) | FloatType(_) | StringType:
+            if pattern == concrete:
+                Some(bindings)
+            else:
+                None
+
+
+private pure func bind_pattern_list(
+    owner: TypeParameterOwner,
+    patterns: List[TypeRef],
+    concretes: List[TypeRef],
+    bindings: List[Option[TypeRef]]
+) -> Option[List[Option[TypeRef]]]:
+    var current: Option[List[Option[TypeRef]]] = Some(bindings)
+    var index = 0
+
+    for pattern in patterns:
+        match (current, concretes.get(index)):
+            (Some(held), Some(concrete)): current = owner.bind_pattern(pattern, concrete, held)
+            _: current = None
+
+        if current.is_none():
+            break
+
+        index = index + 1
+
+    current
+
+
+-- Matches `concrete` against `pattern` in `owner`'s parameter domain, enforcing
+-- structural equality and repeated-parameter agreement.
+pure func match_receiver(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    arity: Int,
+    concrete: TypeRef
+) -> Option[List[TypeRef]]:
+    if arity == 0:
+        if pattern == concrete:
+            Some([])
+        else:
+            None
+    else:
+        match (pattern, concrete):
+            (NominalType(pa, [ParameterType(p)]), NominalType(ca, cargs)):
+                if (
+                    (pa == ca)
+                        .and(arity == 1)
+                        .and(p == type_parameter_id(owner, 0))
+                        .and(cargs.length() == 1)
+                ):
+                    Some(cargs)
+                else:
+                    None
+            (ListType(ParameterType(p)), ListType(ce)):
+                if (arity == 1).and(p == type_parameter_id(owner, 0)):
+                    Some([ce])
+                else:
+                    None
+            _:
+                owner.match_receiver_pattern(pattern, arity, concrete)
+
+
+private pure func match_receiver_pattern(
+    owner: TypeParameterOwner,
+    pattern: TypeRef,
+    arity: Int,
+    concrete: TypeRef
+) -> Option[List[TypeRef]]:
+    empty: Option[TypeRef] = None
+
+    match owner.bind_pattern(pattern, concrete, repeat(empty, arity)):
+        None:
+            None
+        Some(bound):
+            var resolved: List[TypeRef] = []
+            var complete: Bool = True
+
+            for slot in bound:
+                match slot:
+                    Some(value):
+                        resolved = resolved.append(value)
+                    None:
+                        complete = False
+                        break
+
+            if complete:
+                Some(resolved)
+            else:
+                None
+
+
+-- `rows` indexed, or None if two rows for the same trait and head have
+-- overlapping patterns or a row holds another trait's member.
 pure func implementation_table(rows: List[AcceptedImplementation]) -> Option[ImplementationTable]:
-    var by_key: Dict[ImplementationKey, AcceptedImplementation] = {}
+    var by_key: Dict[ImplementationKey, ImplementationBucket] = {}
     var tuples: List[AcceptedImplementation] = []
     var valid: Bool = True
 
@@ -486,17 +803,41 @@ pure func implementation_table(rows: List[AcceptedImplementation]) -> Option[Imp
 
         match row.receiver_head:
             NamedHead(head):
-                key: ImplementationKey = { trait_id = row.trait_id, head = head }
-
-                if (
-                    by_key
-                        .contains(key)
-                        .not()
-                        .and(other_trait_member.not())
-                ):
-                    by_key = by_key.set(key, row)
-                else:
+                if other_trait_member:
                     valid = False
+                else:
+                    key: ImplementationKey = { trait_id = row.trait_id, head = head }
+
+                    match by_key.get(key):
+                        None:
+                            by_key = by_key.set(key, SingleImplementation(row))
+                        Some(SingleImplementation(first)):
+                            if patterns_overlap(
+                                first.pattern_owner,
+                                first.receiver_pattern,
+                                row.pattern_owner,
+                                row.receiver_pattern
+                            ):
+                                valid = False
+                            else:
+                                by_key = by_key.set(key, MultipleImplementations([first, row]))
+                        Some(MultipleImplementations(existing)):
+                            overlaps = existing.any(
+                                pure func(other): patterns_overlap(
+                                    other.pattern_owner,
+                                    other.receiver_pattern,
+                                    row.pattern_owner,
+                                    row.receiver_pattern
+                                )
+                            )
+
+                            if overlaps:
+                                valid = False
+                            else:
+                                by_key = by_key.set(
+                                    key,
+                                    MultipleImplementations(existing.append(row))
+                                )
             TupleHead(_):
                 repeated = tuples.any(pure func(other): other.receiver_head == row.receiver_head)
 
@@ -541,41 +882,111 @@ pure func implementation_rows(table: ImplementationTable) -> List[AcceptedImplem
         ImplementationTable.Underlying(contents): contents.ordered
 
 
--- The one accepted implementation of `required` for a named `head`.
-pure func family_for(
+-- All accepted implementations of `required` for a named `head`.
+pure func families_for(
     traits: AcceptedTraits,
     required: TraitId,
     head: TypeHead
-) -> Option[AcceptedImplementation]:
+) -> List[AcceptedImplementation]:
     key: ImplementationKey = { trait_id = required, head = head }
 
     match traits.implementations:
-        ImplementationTable.Underlying(contents): contents.by_key.get(key)
+        ImplementationTable.Underlying(contents):
+            match contents.by_key.get(key):
+                None: []
+                Some(SingleImplementation(single)): [single]
+                Some(MultipleImplementations(many)): many
 
 
--- The one accepted implementation of `required` for the type `receiver`, whose
--- head is a name's or a tuple's arity. A tuple of an arity has one row per trait.
-pure func family_for_receiver(
+pure func has_family_for(traits: AcceptedTraits, required: TraitId, head: TypeHead) -> Bool:
+    key: ImplementationKey = { trait_id = required, head = head }
+
+    match traits.implementations:
+        ImplementationTable.Underlying(contents): contents.by_key.contains(key)
+
+
+pure func any_family_for(
+    traits: AcceptedTraits,
+    required: TraitId,
+    head: TypeHead,
+    predicate: pure (AcceptedImplementation) -> Bool
+) -> Bool:
+    key: ImplementationKey = { trait_id = required, head = head }
+
+    match traits.implementations:
+        ImplementationTable.Underlying(contents):
+            match contents.by_key.get(key):
+                None: False
+                Some(SingleImplementation(single)): predicate(single)
+                Some(MultipleImplementations(many)): many.any(predicate)
+
+
+-- The unique accepted implementation of `required` matching `receiver`, with
+-- the concrete bindings for each of its pattern parameters.
+pure func match_implementation(
     traits: AcceptedTraits,
     required: TraitId,
     receiver: TypeRef
-) -> Option[AcceptedImplementation]:
+) -> ImplementationMatch:
+    contents = match traits.implementations:
+        ImplementationTable.Underlying(contents): contents
+
     match receiver:
         TupleType(elements):
             arity = elements.length()
 
-            contents = match traits.implementations:
-                ImplementationTable.Underlying(contents): contents
-
-            contents.tuples.find(
+            match (contents.tuples.find(
                 pure func(row): (row.trait_id == required).and(
                     row.receiver_head == TupleHead(arity)
                 )
-            )
+            )):
+                Some(row):
+                    match match_receiver(
+                        row.pattern_owner,
+                        row.receiver_pattern,
+                        row.parameter_bounds.length(),
+                        receiver
+                    ):
+                        Some(bindings): MatchedImplementation(row, bindings)
+                        None: NoImplementationMatch
+                None:
+                    NoImplementationMatch
         _:
             match receiver.type_head():
-                Some(head): traits.family_for(required, head)
-                None: None
+                None:
+                    NoImplementationMatch
+                Some(head):
+                    key: ImplementationKey = { trait_id = required, head = head }
+
+                    match contents.by_key.get(key):
+                        None:
+                            NoImplementationMatch
+                        Some(SingleImplementation(candidate)):
+                            match match_receiver(
+                                candidate.pattern_owner,
+                                candidate.receiver_pattern,
+                                candidate.parameter_bounds.length(),
+                                receiver
+                            ):
+                                Some(bindings): MatchedImplementation(candidate, bindings)
+                                None: NoImplementationMatch
+                        Some(MultipleImplementations(candidates)):
+                            var matched: ImplementationMatch = NoImplementationMatch
+
+                            for candidate in candidates:
+                                match match_receiver(
+                                    candidate.pattern_owner,
+                                    candidate.receiver_pattern,
+                                    candidate.parameter_bounds.length(),
+                                    receiver
+                                ):
+                                    Some(bindings):
+                                        matched = MatchedImplementation(candidate, bindings)
+                                        break
+                                    None:
+                                        void
+
+                            matched
 
 
 private record CanonicalEqualityContents {
@@ -760,31 +1171,27 @@ pure func method_body(
     var found: Option[SelectedMethodBody] = None
     receiver = call.method_receiver()
     method = call.method_identity()
-    family = traits.family_for_receiver(method.trait_method_owner(), receiver)
 
-    match family:
-        None:
+    match traits.match_implementation(method.trait_method_owner(), receiver):
+        NoImplementationMatch:
             void
-        Some(implementation):
+        MatchedImplementation(implementation, bindings):
             for member in implementation.methods:
                 if member.method == method:
                     match member.body:
                         AuthoredMethod(function):
-                            found = Some({
-                                body = DeclaredBody(function),
-                                arguments = receiver.receiver_arguments()
-                            })
+                            found = Some({ body = DeclaredBody(function), arguments = bindings })
                         TraitDefault(function):
                             found = Some({ body = DeclaredBody(function), arguments = [receiver] })
                         StructuralEquality(aggregate, _):
                             found = Some({
                                 body = DerivedEqualityBody(aggregate),
-                                arguments = receiver.receiver_arguments()
+                                arguments = bindings
                             })
                         TupleEquality(arity, _):
                             found = Some({
                                 body = DerivedTupleEquality(arity),
-                                arguments = receiver.receiver_arguments()
+                                arguments = bindings
                             })
 
                     break

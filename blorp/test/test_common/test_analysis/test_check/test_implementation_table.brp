@@ -25,7 +25,7 @@ import:
         compiler_source,
         module_id,
         module_source
-    ../../../../src/common/syntax/syntax: Diagnostic, diagnostic
+    ../../../../src/common/syntax/syntax: Diagnostic, IntegerFormat(Int64Format), diagnostic
     ../../../support/input: setup_diagnostic
     ../../../support/module_input: FOUNDATION_TYPES, sealed
 
@@ -96,7 +96,9 @@ private pure func append_source(
     append_module(assembly, parsed, targets, role, "module_".append_int(position))
 
 
-private pure func checked_traits() -> Result[model.AcceptedTraits, Diagnostic]:
+private pure func checked_traits_for(
+    root_source: String
+) -> Result[model.AcceptedTraits, Diagnostic]:
     base ?= module_id(BASE_POSITION).to_result(
         diagnostic(
             { source = compiler_source(), start = 0, end = 0 },
@@ -105,7 +107,7 @@ private pure func checked_traits() -> Result[model.AcceptedTraits, Diagnostic]:
         )
     )
 
-    root ?= append_source(EMPTY_ASSEMBLY, 0, ROOT, [], UserModule)
+    root ?= append_source(EMPTY_ASSEMBLY, 0, root_source, [], UserModule)
     library ?= append_source(root, 1, LIBRARY, [base], LibraryModule)
 
     types ?= append_source(
@@ -121,6 +123,10 @@ private pure func checked_traits() -> Result[model.AcceptedTraits, Diagnostic]:
     parsed ?= sealed(methods)
     program ?= check(parsed).map_err(setup_diagnostic)
     Ok(checked_functions(program).traits)
+
+
+private pure func checked_traits() -> Result[model.AcceptedTraits, Diagnostic]:
+    checked_traits_for(ROOT)
 
 
 private pure func is_record_row(row: model.AcceptedImplementation) -> Bool:
@@ -149,14 +155,16 @@ private pure func family_of(
 ) -> Option[model.AcceptedImplementation]:
     match head:
         model.NamedHead(named):
-            model.family_for(traits, equality, named)
+            model.families_for(traits, equality, named).get(0)
         model.TupleHead(arity):
             var elements: List[model.TypeRef] = []
 
             for position in 0..arity:
                 elements = elements.append(model.VoidType)
 
-            model.family_for_receiver(traits, equality, model.TupleType(elements))
+            match model.match_implementation(traits, equality, model.TupleType(elements)):
+                model.MatchedImplementation(implementation, _): Some(implementation)
+                model.NoImplementationMatch: None
 
 
 private pure func same_rows(
@@ -223,7 +231,7 @@ pure func test_a_head_without_the_trait_has_no_family() -> Bool:
                 (Some((named, _)), Some(automatic)):
                     family_of(traits, named.trait_id, automatic.receiver_head)
                         .is_none()
-                        .and(model.family_for(traits, named.trait_id, ListHead).is_none())
+                        .and(model.families_for(traits, named.trait_id, ListHead).is_empty())
                 _:
                     False
 
@@ -292,6 +300,95 @@ pure func test_a_member_of_another_trait_is_rejected() -> Bool:
                     False
 
 
+pure func test_disjoint_partial_rows_match_and_overlapping_rows_reject() -> Bool:
+    partial_root: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Tag for List[Int]:
+        |    pure func tag(value: Self) -> Int:
+        |        1
+        |implements Tag for List[String]:
+        |    pure func tag(value: Self) -> Int:
+        |        2
+        |implements Tag for Pair[a, a]:
+        |    pure func tag(value: Self) -> Int:
+        |        3
+        |implements Tag for Pair[List[a], a]:
+        |    pure func tag(value: Self) -> Int:
+        |        4
+        |func main() -> Int:
+        |    0
+        |
+
+    match checked_traits_for(partial_root):
+        Err(_):
+            False
+        Ok(traits):
+            rows = model.implementation_rows(traits.implementations)
+
+            match rows.find(pure func(row): row.receiver_head == model.NamedHead(ListHead)):
+                None:
+                    False
+                Some(list_int):
+                    tag_trait = list_int.trait_id
+                    list_rows = model.families_for(traits, tag_trait, ListHead)
+                    int_type = model.IntegerType(Int64Format)
+                    string_type = model.StringType
+
+                    int_matched: Bool = match model.match_implementation(
+                        traits,
+                        tag_trait,
+                        model.ListType(int_type)
+                    ):
+                        model.MatchedImplementation(_, _): True
+                        model.NoImplementationMatch: False
+
+                    string_matched: Bool = match model.match_implementation(
+                        traits,
+                        tag_trait,
+                        model.ListType(string_type)
+                    ):
+                        model.MatchedImplementation(_, _): True
+                        model.NoImplementationMatch: False
+
+                    void_unmatched: Bool = match model.match_implementation(
+                        traits,
+                        tag_trait,
+                        model.ListType(model.VoidType)
+                    ):
+                        model.NoImplementationMatch: True
+                        model.MatchedImplementation(_, _): False
+
+                    disjoint_ok = (list_rows.length() == 2)
+                        .and(int_matched)
+                        .and(string_matched)
+                        .and(void_unmatched)
+
+                    pair_rows = rows.filter(
+                        pure func(row): (row.trait_id == tag_trait).and(is_record_row(row))
+                    )
+
+                    match pair_rows:
+                        [same_pair, nested_pair]:
+                            overlap_rejected = model
+                                .implementation_table([same_pair, same_pair])
+                                .is_none()
+
+                            disjoint_rebuilt = model
+                                .implementation_table([same_pair, nested_pair])
+                                .is_some()
+
+                            disjoint_ok
+                                .and(overlap_rejected)
+                                .and(disjoint_rebuilt)
+                        _:
+                            False
+
+
 TESTS: TestSuite = {
     description = "accepted implementation table",
     tests = [
@@ -309,6 +406,10 @@ TESTS: TestSuite = {
             "a second family for one trait and head is rejected",
             test_a_second_family_for_one_trait_and_head_is_rejected
         ),
-        ("a member of another trait is rejected", test_a_member_of_another_trait_is_rejected)
+        ("a member of another trait is rejected", test_a_member_of_another_trait_is_rejected),
+        (
+            "disjoint partial rows match and overlapping rows reject",
+            test_disjoint_partial_rows_match_and_overlapping_rows_reject
+        )
     ]
 }

@@ -1,0 +1,932 @@
+---
+Partial concrete `implements` receivers and `implements[...]` headers:
+concrete, nested, tuple, and repeated receiver patterns; disjoint sibling
+implementations and overlap rejection (including occurs check); LG2 strict
+orphan rule; header validation (`implements[...]` bounded-and-referenced only,
+blanket/inline-bound rejections); default-only resource containment;
+well-formedness; finalized supertraits; automatic Equatable interaction;
+and finite generic instantiation.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/assemble:
+        ParsedAssembly,
+        ParsedProgram,
+        append_module,
+        assembly_names,
+        EMPTY_ASSEMBLY
+    ../../../../src/common/analysis/check/check as check_phase: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/parse: parse_module
+    ../../../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(
+            UserModule,
+            LibraryModule,
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule
+        ),
+        module_id,
+        module_source,
+        root_module_id
+    ../../../../src/common/syntax/syntax: Diagnostic, diagnostic
+    ../../../support/input: checked_source
+    ../../../support/module_input: FOUNDATION_TYPES, parse_modules, sealed
+
+
+private BASE_POSITION: Int = 2
+
+
+private EQ_TRAITS: String =
+    |trait Equatable:
+    |    pure func equals(left: Self, right: Self) -> Bool
+    |trait Hashable:
+    |    pure func hash(key: Self) -> Int
+    |
+
+
+private EQ_IMPL_LIBRARY: String =
+    |import:
+    |    _base: Int, String, Bool, Equatable, Hashable
+    |implements Equatable for Int:
+    |    pure func equals(left: Self, right: Self) -> Bool:
+    |        builtin("int.equals")
+    |implements Equatable for String:
+    |    pure func equals(left: Self, right: Self) -> Bool:
+    |        builtin("string.equals")
+    |implements Hashable for Int:
+    |    pure func hash(key: Self) -> Int:
+    |        key
+    |implements Hashable for String:
+    |    pure func hash(key: Self) -> Int:
+    |        0
+    |
+
+
+private EQ_PRELUDE: String = "import:\n    _base: Int, UInt8, Float, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err), Equatable, Hashable\n"
+
+
+private pure func append_eq_module(
+    assembly: ParsedAssembly,
+    position: Int,
+    source: String,
+    targets: List[ModuleId],
+    role: ModuleKind
+) -> Result[ParsedAssembly, Diagnostic]:
+    invalid = diagnostic(
+        { source = module_source(root_module_id()), start = 0, end = 0 },
+        "invalid partial implements fixture module",
+        "use the five fixture module positions"
+    )
+
+    module ?= module_id(position).to_result(invalid)
+
+    tokens ?= lex(module_source(module), source, assembly_names(assembly)).map_err(
+        pure func(failure): failure.error
+    )
+
+    parsed ?= parse_module(tokens, module)
+    append_module(assembly, parsed, targets, role, "module_".append_int(position))
+
+
+private pure func eq_program(root: String) -> Result[ParsedProgram, Diagnostic]:
+    invalid = diagnostic(
+        { source = module_source(root_module_id()), start = 0, end = 0 },
+        "invalid partial implements fixture module",
+        "use the five fixture module positions"
+    )
+
+    base ?= module_id(BASE_POSITION).to_result(invalid)
+    with_root ?= append_eq_module(EMPTY_ASSEMBLY, 0, root, [], UserModule)
+    with_lib ?= append_eq_module(with_root, 1, EQ_IMPL_LIBRARY, [base], LibraryModule)
+
+    with_types ?= append_eq_module(
+        with_lib,
+        BASE_POSITION,
+        FOUNDATION_TYPES + EQ_TRAITS,
+        [],
+        FoundationTypesModule
+    )
+
+    with_prelude ?= append_eq_module(with_types, 3, EQ_PRELUDE, [base], FoundationPreludeModule)
+    with_methods ?= append_eq_module(with_prelude, 4, "", [], FoundationMethodsModule)
+    sealed(with_methods)
+
+
+private pure func accepts(source: String) -> Bool:
+    match checked_source(source):
+        Ok(_): True
+        Err(_): False
+
+
+private pure func rejects_at(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    match checked_source(prefix + marked + suffix):
+        Ok(_):
+            False
+        Err(error):
+            and(
+                and(
+                    error.span.start == prefix.length(),
+                    error.span.end == prefix.length() + marked.length()
+                ),
+                and(error.message == message, error.help == help)
+            )
+
+
+private pure func rejects_noted_at(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    match checked_source(prefix + marked + suffix):
+        Ok(_):
+            False
+        Err(error):
+            and(
+                and(
+                    and(
+                        error.span.start == prefix.length(),
+                        error.span.end == prefix.length() + marked.length()
+                    ),
+                    error.note.is_some()
+                ),
+                and(error.message == message, error.help == help)
+            )
+
+
+private pure func accepts_with_eq(source: String) -> Bool:
+    match eq_program(source):
+        Err(_): False
+        Ok(parsed): check(parsed).is_ok()
+
+
+private pure func rejects_with_eq_at(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    match eq_program(prefix + marked + suffix):
+        Err(error):
+            and(
+                and(
+                    error.span.start == prefix.length(),
+                    error.span.end == prefix.length() + marked.length()
+                ),
+                and(error.message == message, error.help == help)
+            )
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    first = render_failure(failure).first
+
+                    and(
+                        and(
+                            first.span.source == module_source(root_module_id()),
+                            and(
+                                first.span.start == prefix.length(),
+                                first.span.end == prefix.length() + marked.length()
+                            )
+                        ),
+                        and(first.message == message, first.help == help)
+                    )
+
+
+-- Partial concrete, nested, fully concrete, tuple, and repeated receivers all
+-- type-check and dispatch, alongside disjoint sibling implementations and
+-- legacy 3a inline receiver bounds.
+pure func test_partial_nested_tuple_repeated_and_disjoint_receivers_check() -> Bool:
+    source: String =
+        |trait ToData:
+        |    pure func to_data(value: Self) -> String
+        |    pure func wrapped(value: Self) -> String:
+        |        value.to_data()
+        |record Dict[k, v] {
+        |    key: k,
+        |    value: v,
+        |}
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |record Box[t] {
+        |    item: t,
+        |}
+        |implements ToData for Int:
+        |    pure func to_data(value: Self) -> String:
+        |        "int"
+        |implements ToData for String:
+        |    pure func to_data(value: Self) -> String:
+        |        value
+        |implements[v: ToData] ToData for Dict[String, v]:
+        |    pure func to_data(value: Self) -> String:
+        |        value.value.to_data()
+        |implements[v: ToData] ToData for Dict[Int, v]:
+        |    pure func to_data(value: Self) -> String:
+        |        value.value.to_data()
+        |implements[v: ToData] ToData for List[(String, v)]:
+        |    pure func to_data(value: Self) -> String:
+        |        "pairs"
+        |implements ToData for Pair[Int, String]:
+        |    pure func to_data(value: Self) -> String:
+        |        value.right
+        |implements[t: ToData] ToData for Box[List[t]]:
+        |    pure func to_data(value: Self) -> String:
+        |        "box_list"
+        |trait Same:
+        |    pure func same(value: Self) -> Int
+        |implements Same for Pair[a, a]:
+        |    pure func same(value: Self) -> Int:
+        |        1
+        |implements Same for Pair[List[a], a]:
+        |    pure func same(value: Self) -> Int:
+        |        2
+        |trait SameCheck:
+        |    pure func same_check(value: Self) -> String
+        |implements[t: ToData] SameCheck for Pair[t, t]:
+        |    pure func same_check(value: Self) -> String:
+        |        value.left.to_data()
+        |trait Legacy:
+        |    pure func legacy(value: Self) -> Int
+        |implements Legacy for Int:
+        |    pure func legacy(value: Self) -> Int:
+        |        value
+        |implements Legacy for Box[t: Legacy]:
+        |    pure func legacy(value: Self) -> Int:
+        |        value.item.legacy()
+        |pure func rigid_same(pair: Pair[x, x]) -> Int:
+        |    pair.same()
+        |pure func main() -> Int:
+        |    d1: Dict[String, Int] = { key = "a", value = 1 }
+        |    d2: Dict[Int, String] = { key = 1, value = "b" }
+        |    pairs: List[(String, Int)] = [("k", 2)]
+        |    concrete: Pair[Int, String] = { left = 1, right = "ok" }
+        |    nested: Box[List[Int]] = { item = [1] }
+        |    same_ints: Pair[Int, Int] = { left = 1, right = 2 }
+        |    occurs_pair: Pair[List[Int], Int] = { left = [1], right = 2 }
+        |    legacy_box: Box[Int] = { item = 3 }
+        |    a = d1.wrapped()
+        |    b = d2.to_data()
+        |    c = pairs.to_data()
+        |    d = concrete.to_data()
+        |    e = nested.to_data()
+        |    f = rigid_same(same_ints)
+        |    g = occurs_pair.same()
+        |    h = same_ints.same_check()
+        |    legacy_box.legacy()
+        |
+
+    accepts(source)
+
+
+-- A repeated receiver parameter `Pair[a, a]` rejects mismatched concrete types
+-- and distinct rigid caller type parameters `Pair[x, y]`.
+pure func test_repeated_receiver_parameter_enforces_agreement() -> Bool:
+    header: String =
+        |trait Same:
+        |    pure func same(value: Self) -> Int
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Same for Pair[a, a]:
+        |    pure func same(value: Self) -> Int:
+        |        1
+        |
+
+    concrete_mismatch = rejects_at(
+        (
+            header
+            + "pure func main() -> Int:\n    pair: Pair[Int, String] = { left = 1, right = \"a\" }\n    pair."
+        ),
+        "same",
+        "()\n",
+        "receiver does not implement Same",
+        "declare a matching implementation; generic functions must declare their required trait bounds"
+    )
+
+    rigid_mismatch = rejects_at(
+        header + "pure func mismatch(pair: Pair[x, y]) -> Int:\n    pair.",
+        "same",
+        "()\npure func main() -> Int:\n    0\n",
+        "receiver does not implement Same",
+        "declare a matching implementation; generic functions must declare their required trait bounds"
+    )
+
+    and(concrete_mismatch, rigid_mismatch)
+
+
+-- Method imports (`provider_owns_method`) expose disjoint partial receivers for
+-- the same head across modules.
+pure func test_method_imports_expose_disjoint_partial_receivers() -> Bool:
+    provider: String =
+        |trait Describe:
+        |    pure func describe(value: Self) -> Int
+        |implements Describe for List[Int]:
+        |    pure func describe(value: Self) -> Int:
+        |        1
+        |implements Describe for List[String]:
+        |    pure func describe(value: Self) -> Int:
+        |        2
+        |
+
+    root: String =
+        |import:
+        |    ./provider: List methods
+        |pure func main() -> Int:
+        |    first = [1].describe()
+        |    second = ["a"].describe()
+        |    second
+        |
+
+    match parse_modules([{ source = root, targets = [1] }, { source = provider, targets = [] }]):
+        Ok(parsed): check(parsed).is_ok()
+        Err(_): False
+
+
+-- LG2 (a): strict trait-or-head orphan ownership accepts local trait + foreign
+-- container and foreign trait + local generic head, and rejects foreign trait +
+-- foreign container holding a local concrete type argument.
+pure func test_orphan_rule_requires_owning_trait_or_head() -> Bool:
+    foreign_trait: String =
+        |trait Show:
+        |    pure func show(value: Self) -> Int
+        |
+
+    local_head_root: String =
+        |import:
+        |    ./traits: Show
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Show for Pair[Int, String]:
+        |    pure func show(value: Self) -> Int:
+        |        value.left
+        |pure func main() -> Int:
+        |    p: Pair[Int, String] = { left = 4, right = "x" }
+        |    p.show()
+        |
+
+    orphan_prefix: String =
+        |import:
+        |    ./traits: Show
+        |record User {
+        |    id: Int,
+        |}
+        |
+
+    orphan_header = "implements Show for List[User]:"
+
+    orphan_root = (
+        orphan_prefix
+        + orphan_header
+        + "\n    pure func show(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n"
+    )
+
+    local_head_ok: Bool = match parse_modules([
+        { source = local_head_root, targets = [1] },
+        { source = foreign_trait, targets = [] }
+    ]):
+        Ok(parsed): check(parsed).is_ok()
+        Err(_): False
+
+    orphan_rejected: Bool = match parse_modules([
+        { source = orphan_root, targets = [1] },
+        { source = foreign_trait, targets = [] }
+    ]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    first = render_failure(failure).first
+
+                    and(
+                        and(
+                            first.span.start == orphan_prefix.length(),
+                            first.span.end == orphan_prefix.length() + orphan_header.length()
+                        ),
+                        and(
+                            (
+                                first.message
+                                == "implementation belongs to neither the trait nor receiver module"
+                            ),
+                            (
+                                first.help
+                                == "declare it beside the trait or receiver type; foundation types may be implemented by their library"
+                            )
+                        )
+                    )
+
+    and(local_head_ok, orphan_rejected)
+
+
+-- Overlapping implementations for the same trait and head are rejected by
+-- first-order structural unification (ignoring bounds), with a note on the
+-- earlier implementation.
+pure func test_overlapping_receivers_are_rejected() -> Bool:
+    overlap_msg = "this trait already has an overlapping implementation for the receiver"
+    overlap_help = "make the receiver patterns disjoint so no concrete type matches both"
+
+    dict_prefix: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Dict[k, v] {
+        |    key: k,
+        |    value: v,
+        |}
+        |implements Tag for Dict[String, v]:
+        |    pure func tag(value: Self) -> Int:
+        |        1
+        |
+
+    dict_overlap = rejects_noted_at(
+        dict_prefix,
+        "implements Tag for Dict[k, v]:",
+        "\n    pure func tag(value: Self) -> Int:\n        2\npure func main() -> Int:\n    0\n",
+        overlap_msg,
+        overlap_help
+    )
+
+    cross_prefix: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Tag for Pair[Int, a]:
+        |    pure func tag(value: Self) -> Int:
+        |        1
+        |
+
+    cross_overlap = rejects_noted_at(
+        cross_prefix,
+        "implements Tag for Pair[b, String]:",
+        "\n    pure func tag(value: Self) -> Int:\n        2\npure func main() -> Int:\n    0\n",
+        overlap_msg,
+        overlap_help
+    )
+
+    repeated_prefix: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |implements Tag for Pair[a, a]:
+        |    pure func tag(value: Self) -> Int:
+        |        1
+        |
+
+    repeated_overlap = rejects_noted_at(
+        repeated_prefix,
+        "implements Tag for Pair[Int, Int]:",
+        "\n    pure func tag(value: Self) -> Int:\n        2\npure func main() -> Int:\n    0\n",
+        overlap_msg,
+        overlap_help
+    )
+
+    bound_only_prefix: String =
+        |trait TagA:
+        |    pure func a(value: Self) -> Int
+        |trait TagB:
+        |    pure func b(value: Self) -> Int
+        |trait Run:
+        |    pure func run(value: Self) -> Int
+        |record Box[t] {
+        |    item: t,
+        |}
+        |implements[t: TagA] Run for Box[t]:
+        |    pure func run(value: Self) -> Int:
+        |        1
+        |
+
+    bound_only_overlap = rejects_noted_at(
+        bound_only_prefix,
+        "implements[t: TagB] Run for Box[t]:",
+        "\n    pure func run(value: Self) -> Int:\n        2\npure func main() -> Int:\n    0\n",
+        overlap_msg,
+        overlap_help
+    )
+
+    and(and(dict_overlap, cross_overlap), and(repeated_overlap, bound_only_overlap))
+
+
+-- Header validation rejects unbounded/unused/duplicate `implements[...]`,
+-- inline bounds on partial receivers, blanket receivers, `Self` receivers,
+-- qualified lowercase heads, and wrong receiver argument counts.
+pure func test_implementation_header_rejections() -> Bool:
+    base: String =
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int
+        |record Box[t] {
+        |    item: t,
+        |}
+        |record Dict[k, v] {
+        |    key: k,
+        |    value: v,
+        |}
+        |record Pair[a, b] {
+        |    left: a,
+        |    right: b,
+        |}
+        |
+
+    unbounded = rejects_at(
+        base + "implements[",
+        "a",
+        "] Tag for Box[a]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "unbounded type parameter `a` does not belong in `implements[...]`",
+        "remove `a` from `implements[...]`; only bounded type parameters are declared in brackets"
+    )
+
+    unused = rejects_at(
+        base + "implements[",
+        "a",
+        ": Tag] Tag for Box[Int]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "type parameter `a` is not used in the implementation receiver",
+        "remove `a` from `implements[...]` or use it in the receiver type"
+    )
+
+    duplicate_header = rejects_noted_at(
+        base + "implements[a: Tag, ",
+        "a",
+        ": Tag] Tag for Box[a]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "implementation header repeats a type parameter",
+        "declare each bounded type parameter once in implements[...]"
+    )
+
+    inline_partial = rejects_at(
+        base + "implements Tag for Dict[String, v",
+        ":",
+        " Tag]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "type parameter bounds do not belong inside type arguments",
+        "declare the bound on the implementation header, such as implements[t: Bound] Trait for Head[t]"
+    )
+
+    inline_with_header = rejects_at(
+        base + "implements[v: Tag] Tag for Box[v",
+        ":",
+        " Tag]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "type parameter bounds do not belong inside type arguments",
+        "declare the bound on the implementation header, such as implements[t: Bound] Trait for Head[t]"
+    )
+
+    inline_repeated = rejects_at(
+        base + "implements Tag for Pair[a",
+        ":",
+        " Tag, a]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "type parameter bounds do not belong inside type arguments",
+        "declare the bound on the implementation header, such as implements[t: Bound] Trait for Head[t]"
+    )
+
+    blanket = rejects_at(
+        base + "implements Tag for ",
+        "t",
+        ":\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "implementation receiver must name a concrete type",
+        "write a concrete type after 'for', such as Box[t]; blanket implementations are not supported"
+    )
+
+    qualified_lower = rejects_at(
+        base + "implements Tag for helpers.",
+        "t",
+        ":\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "implementation receiver must name a concrete type",
+        "concrete types are CapitalizedCamelCase; write `T`"
+    )
+
+    self_receiver = rejects_at(
+        base + "implements Tag for ",
+        "Self",
+        ":\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "unknown type",
+        "declare or import this type; builtin types and declared type parameters are also available"
+    )
+
+    self_in_arg = rejects_at(
+        base + "implements Tag for Box[",
+        "Self",
+        "]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "unknown type",
+        "declare or import this type; builtin types and declared type parameters are also available"
+    )
+
+    wrong_arity = rejects_at(
+        base + "implements Tag for ",
+        "Box",
+        "[Int, String]:\n    pure func tag(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "implementation receiver type argument count does not match its declaration",
+        "expected 1 type arguments, got 2; supply types in declaration order"
+    )
+
+    and(
+        and(
+            and(and(unbounded, unused), and(duplicate_header, inline_partial)),
+            and(and(inline_with_header, inline_repeated), and(blanket, qualified_lower))
+        ),
+        and(and(self_receiver, self_in_arg), wrong_arity)
+    )
+
+
+-- Default-only implementations cannot smuggle a resource inside a container
+-- or callable receiver argument (`Box[Reader]`, `List[(Reader) -> Int]`).
+pure func test_resource_containment_rejected_in_default_only_receiver() -> Bool:
+    header: String =
+        |resource union Reader:
+        |    private Handle(Int)
+        |trait Tag:
+        |    pure func tag(value: Self) -> Int:
+        |        0
+        |record Box[t] {
+        |    item: t,
+        |}
+        |
+
+    box_reader = rejects_at(
+        header + "implements Tag for ",
+        "Box",
+        "[Reader]\npure func main() -> Int:\n    0\n",
+        "the resource type Reader cannot be a type argument",
+        "use a whole Reader parameter on an impure function instead"
+    )
+
+    list_callable_reader = rejects_at(
+        header + "implements Tag for ",
+        "List",
+        "[(Reader) -> Int]\npure func main() -> Int:\n    0\n",
+        "the resource type Reader cannot be a type argument",
+        "use a whole Reader parameter on an impure function instead"
+    )
+
+    and(box_reader, list_callable_reader)
+
+
+-- Well-formedness proves declared bounds on concrete and nested receiver
+-- arguments (`Dict[String, v]` accepted; `Dict[NoHash, v]` and
+-- `Box[Dict[NoHash, v]]` rejected at `NoHash`).
+pure func test_receiver_well_formedness_checks_concrete_and_nested_arguments() -> Bool:
+    decls: String =
+        |trait Show:
+        |    pure func show(value: Self) -> Int
+        |record Dict[k: Hashable, v] {
+        |    key: k,
+        |    value: v,
+        |}
+        |record Box[t] {
+        |    item: t,
+        |}
+        |record NoHash {
+        |    n: Int,
+        |}
+        |
+
+    accepted = accepts_with_eq(
+        (
+            decls
+            + "implements Show for Dict[String, v]:\n    pure func show(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n"
+        )
+    )
+
+    direct_bad = rejects_with_eq_at(
+        decls + "implements Show for Dict[",
+        "NoHash",
+        ", v]:\n    pure func show(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "Dict[NoHash, v] requires NoHash: Hashable",
+        "implement Hashable for NoHash, or use a type that implements it"
+    )
+
+    nested_bad = rejects_with_eq_at(
+        decls + "implements Show for Box[Dict[",
+        "NoHash",
+        ", v]]:\n    pure func show(value: Self) -> Int:\n        0\npure func main() -> Int:\n    0\n",
+        "Dict[NoHash, v] requires NoHash: Hashable",
+        "implement Hashable for NoHash, or use a type that implements it"
+    )
+
+    and(and(accepted, direct_bad), nested_bad)
+
+
+-- Supertrait obligations prove each direct supertrait on the partial receiver
+-- pattern against finalized traits, accepting concrete proofs (`Box[Int]`) and
+-- rejecting missing concrete or parameter bounds (`Box[NoEq]`, `Box[v]`).
+pure func test_supertraits_checked_on_partial_receivers() -> Bool:
+    decls: String =
+        |trait Ordered: Equatable:
+        |    pure func before(left: Self, right: Self) -> Bool
+        |record Box[t] {
+        |    item: t,
+        |}
+        |record NoEq {
+        |    callback: pure () -> Int,
+        |}
+        |
+
+    concrete_ok = accepts_with_eq(
+        (
+            decls
+            + "implements Ordered for Box[Int]:\n    pure func before(left: Self, right: Self) -> Bool:\n        True\npure func main() -> Int:\n    0\n"
+        )
+    )
+
+    concrete_missing = rejects_with_eq_at(
+        decls + "implements ",
+        "Ordered",
+        " for Box[NoEq]:\n    pure func before(left: Self, right: Self) -> Bool:\n        True\npure func main() -> Int:\n    0\n",
+        "implementing Ordered for Box requires NoEq: Equatable",
+        "provide the member's required trait implementation, or write an Equatable implementation for the containing type"
+    )
+
+    param_missing = rejects_with_eq_at(
+        decls + "implements ",
+        "Ordered",
+        " for Box[v]:\n    pure func before(left: Self, right: Self) -> Bool:\n        True\npure func main() -> Int:\n    0\n",
+        "implementing Ordered for Box requires v: Equatable",
+        "add Equatable, or a trait that requires it, to v's bounds"
+    )
+
+    and(and(concrete_ok, concrete_missing), param_missing)
+
+
+-- Automatic Equatable derives through an authored partial Equatable field,
+-- and any authored partial Equatable on `Box[...]` suppresses automatic
+-- Equatable on other `Box[...]` instantiations.
+pure func test_auto_equatable_through_and_suppressed_by_partial_equatable() -> Bool:
+    decls: String =
+        |record Dict[k, v] {
+        |    key: k,
+        |    value: v,
+        |}
+        |implements[v: Equatable] Equatable for Dict[String, v]:
+        |    pure func equals(left: Self, right: Self) -> Bool:
+        |        left.value == right.value
+        |record Bag[t] {
+        |    items: Dict[String, t],
+        |}
+        |
+
+    derived_ok = accepts_with_eq(
+        (
+            decls
+            + "pure func main() -> Int:\n    a: Bag[Int] = { items = { key = \"x\", value = 1 } }\n    b: Bag[Int] = { items = { key = \"x\", value = 1 } }\n    match a == b:\n        True: 0\n        False: 1\n"
+        )
+    )
+
+    suppressed_prefix = (
+        decls
+        + "pure func main() -> Int:\n    a: Dict[Int, Int] = { key = 1, value = 2 }\n    b: Dict[Int, Int] = { key = 1, value = 2 }\n    match a "
+    )
+
+    suppressed_bad = rejects_with_eq_at(
+        suppressed_prefix,
+        "==",
+        " b:\n        True: 0\n        False: 1\n",
+        "receiver does not implement Equatable",
+        "declare a matching implementation; generic functions must declare their required trait bounds"
+    )
+
+    and(derived_ok, suppressed_bad)
+
+
+-- Finite instantiation allows bounded nested unwrapping (`Box[List[v]] -> v`)
+-- and rejects unbounded recursive growth through partial receivers.
+pure func test_finite_instantiation_on_nested_partial_receivers() -> Bool:
+    bounded: String =
+        |trait Walk:
+        |    pure func walk(value: Self) -> Int
+        |record Box[t] {
+        |    item: t,
+        |}
+        |implements Walk for Int:
+        |    pure func walk(value: Self) -> Int:
+        |        value
+        |implements[v: Walk] Walk for Box[List[v]]:
+        |    pure func walk(value: Self) -> Int:
+        |        match value.item:
+        |            [first, ..._]: first.walk()
+        |            []: 0
+        |pure func main() -> Int:
+        |    box: Box[List[Int]] = { item = [5] }
+        |    box.walk()
+        |
+
+    growing_prefix: String =
+        |trait Walk:
+        |    pure func walk(value: Self) -> Int
+        |record Box[t] {
+        |    item: t,
+        |}
+        |implements[v: Walk] Walk for Box[List[v]]:
+        |    pure func walk(value: Self) -> Int:
+        |        nested: Box[List[Box[List[v]]]] = { item = [value] }
+        |        nested.
+
+    growing_rejected = rejects_at(
+        growing_prefix,
+        "walk",
+        "()\npure func main() -> Int:\n    0\n",
+        "cannot prove finite generic trait instantiation",
+        "avoid recursively wrapping generic receivers through trait dispatch; this increment uses a conservative constructor-path proof"
+    )
+
+    indirect_authored_prefix: String =
+        |trait Walk:
+        |    pure func walk(value: Self) -> Int
+        |record Box[t] {
+        |    item: t,
+        |}
+        |pure func step[t: Walk](value: t) -> Int:
+        |    value.
+
+    indirect_authored_rejected = rejects_at(
+        indirect_authored_prefix,
+        "walk",
+        "()\nimplements[v: Walk] Walk for Box[List[v]]:\n    pure func walk(value: Self) -> Int:\n        nested: Box[List[Box[List[v]]]] = { item = [value] }\n        step(nested)\npure func main() -> Int:\n    0\n",
+        "cannot prove finite generic trait instantiation",
+        "avoid recursively wrapping generic receivers through trait dispatch; this increment uses a conservative constructor-path proof"
+    )
+
+    indirect_default_prefix: String =
+        |trait Walk:
+        |    pure func walk(value: Self) -> Int:
+        |        nested: Box[List[Self]] = { item = [value] }
+        |        step(nested)
+        |record Box[t] {
+        |    item: t,
+        |}
+        |pure func step[t: Walk](value: t) -> Int:
+        |    value.
+
+    indirect_default_rejected = rejects_at(
+        indirect_default_prefix,
+        "walk",
+        "()\nimplements[v: Walk] Walk for Box[List[v]]\npure func main() -> Int:\n    0\n",
+        "cannot prove finite generic trait instantiation",
+        "avoid recursively wrapping generic receivers through trait dispatch; this increment uses a conservative constructor-path proof"
+    )
+
+    and(
+        and(accepts(bounded), growing_rejected),
+        and(indirect_authored_rejected, indirect_default_rejected)
+    )
+
+
+TESTS: TestSuite = {
+    description = "Partial concrete implements receivers and implements[...] headers",
+    tests = [
+        (
+            "partial, nested, tuple, repeated, and disjoint receivers check",
+            test_partial_nested_tuple_repeated_and_disjoint_receivers_check
+        ),
+        (
+            "repeated receiver parameter enforces agreement",
+            test_repeated_receiver_parameter_enforces_agreement
+        ),
+        (
+            "method imports expose disjoint partial receivers",
+            test_method_imports_expose_disjoint_partial_receivers
+        ),
+        (
+            "orphan rule requires owning trait or head",
+            test_orphan_rule_requires_owning_trait_or_head
+        ),
+        ("overlapping receivers are rejected", test_overlapping_receivers_are_rejected),
+        ("implementation header rejections", test_implementation_header_rejections),
+        (
+            "resource containment rejected in default-only receiver",
+            test_resource_containment_rejected_in_default_only_receiver
+        ),
+        (
+            "receiver well-formedness checks concrete and nested arguments",
+            test_receiver_well_formedness_checks_concrete_and_nested_arguments
+        ),
+        ("supertraits checked on partial receivers", test_supertraits_checked_on_partial_receivers),
+        (
+            "auto Equatable through and suppressed by partial Equatable",
+            test_auto_equatable_through_and_suppressed_by_partial_equatable
+        ),
+        (
+            "finite instantiation on nested partial receivers",
+            test_finite_instantiation_on_nested_partial_receivers
+        )
+    ]
+}

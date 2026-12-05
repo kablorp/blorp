@@ -48,6 +48,8 @@ import:
         AcceptedTraits,
         AcceptedImplementation,
         ImplementationTable,
+        ImplementationMatch(NoImplementationMatch, MatchedImplementation),
+        match_implementation,
         AcceptedMethodCall,
         ImplementedBody(AuthoredMethod, TraitDefault, StructuralEquality, TupleEquality),
         CallTarget(
@@ -369,6 +371,29 @@ private record ParameterDependency {
 }
 
 
+private pure func child_types(value_type: TypeRef) -> List[TypeRef]:
+    match value_type:
+        CallableType(_, parameters, result): parameters.append(result)
+        TupleType(elements): elements
+        ListType(element): [element]
+        NominalType(_, arguments): arguments
+        _: []
+
+
+private pure func child_slot(value_type: TypeRef, position: Int) -> Option[ConstructorSlot]:
+    match value_type:
+        CallableType(purity, parameters, _):
+            Some(CallableElement(purity, parameters.length(), position))
+        TupleType(elements):
+            Some(TupleElement(elements.length(), position))
+        ListType(_):
+            Some(ListElement)
+        NominalType(owner, _):
+            Some(NominalArgument(owner, position))
+        _:
+            None
+
+
 private pure func append_dependencies(
     dependencies: List[ParameterDependency],
     argument: TypeRef,
@@ -391,29 +416,10 @@ private pure func append_dependencies(
                 span = span
             })
         _:
-            children: List[TypeRef] = match argument:
-                CallableType(_, parameters, result): parameters.append(result)
-                TupleType(elements): elements
-                ListType(element): [element]
-                NominalType(_, arguments): arguments
-                _: []
-
             var position = 0
 
-            for child in children:
-                slot: Option[ConstructorSlot] = match argument:
-                    CallableType(purity, parameters, _):
-                        Some(CallableElement(purity, parameters.length(), position))
-                    TupleType(elements):
-                        Some(TupleElement(elements.length(), position))
-                    ListType(_):
-                        Some(ListElement)
-                    NominalType(owner, _):
-                        Some(NominalArgument(owner, position))
-                    _:
-                        None
-
-                match slot:
+            for child in argument.child_types():
+                match argument.child_slot(position):
                     Some(constructor):
                         -- A top-first written path is pushed inside-out.
                         push: ConstructorOperation = PushConstructor(constructor)
@@ -469,13 +475,62 @@ private pure func with_origins(
     result
 
 
-private pure func receiver_slot(head: ImplementationHead, position: Int) -> Option[ConstructorSlot]:
-    match head:
-        NamedHead(ListHead): Some(ListElement)
-        NamedHead(RecordHead(owner)): Some(NominalArgument(RecordAggregate(owner), position))
-        NamedHead(UnionHead(owner)): Some(NominalArgument(UnionAggregate(owner), position))
-        NamedHead(PrimitiveHead(_)): None
-        TupleHead(arity): Some(TupleElement(arity, position))
+private union PatternSlotPath:
+    PatternSlotEntry(Int, List[ConstructorOperation])
+
+
+-- Collects outer-to-inner PopConstructor paths from `pattern` to every
+-- occurrence of a parameter owned by `owner`.
+private pure func collect_pattern_paths(
+    pattern: TypeRef,
+    owner: TypeParameterOwner,
+    pops: List[ConstructorOperation],
+    collected: List[PatternSlotPath]
+) -> List[PatternSlotPath]:
+    match pattern:
+        ParameterType(id):
+            if id.parameter_owner() == owner:
+                collected.append(PatternSlotEntry(id.parameter_position(), pops))
+            else:
+                collected
+        ListType(element):
+            element.collect_pattern_paths(
+                owner,
+                pops.append(PopConstructor(ListElement)),
+                collected
+            )
+        _:
+            var result = collected
+            var position = 0
+
+            for child in pattern.child_types():
+                match pattern.child_slot(position):
+                    Some(slot):
+                        result = child.collect_pattern_paths(
+                            owner,
+                            pops.append(PopConstructor(slot)),
+                            result
+                        )
+                    None:
+                        void
+
+                position = position + 1
+
+            result
+
+
+private pure func reverse_pushes(pops: List[ConstructorOperation]) -> List[ConstructorOperation]:
+    var pushes: List[ConstructorOperation] = []
+    var index = pops.length()
+
+    while index > 0:
+        index = index - 1
+
+        match pops.get(index):
+            Some(PopConstructor(slot)): pushes = pushes.append(PushConstructor(slot))
+            _: void
+
+    pushes
 
 
 private pure func append_method_dependencies(
@@ -491,14 +546,16 @@ private pure func append_method_dependencies(
         Some(selected):
             var origins = automatic
 
-            match traits.family_for_receiver(
+            match traits.match_implementation(
                 method
                     .method_identity()
                     .trait_method_owner(),
                 method.method_receiver()
             ):
-                Some(family): origins = origins.with_origins(family.automatic_origin())
-                None: void
+                MatchedImplementation(implementation, _):
+                    origins = origins.with_origins(implementation.automatic_origin())
+                NoImplementationMatch:
+                    void
 
             var position = 0
 
@@ -539,72 +596,85 @@ private pure func append_method_dependencies(
             match method.method_receiver():
                 ParameterType(_):
                     for implementation in traits.implementations.implementation_rows():
-                        origins = automatic.with_origins(implementation.automatic_origin())
+                        if (
+                            implementation.parameter_bounds
+                                .is_empty()
+                                .not()
+                        ):
+                            for member in implementation.methods:
+                                if member.method == method.method_identity():
+                                    origins = automatic.with_origins(
+                                        implementation.automatic_origin()
+                                    )
 
-                        for member in implementation.methods:
-                            if member.method == method.method_identity():
-                                for position in 0..implementation.parameter_bounds.length():
-                                    match implementation.receiver_head.receiver_slot(position):
-                                        Some(slot):
-                                            pop: ConstructorOperation = PopConstructor(slot)
+                                    paths = implementation.receiver_pattern.collect_pattern_paths(
+                                        implementation.pattern_owner,
+                                        [],
+                                        []
+                                    )
 
-                                            match member.body:
-                                                AuthoredMethod(function):
-                                                    dependencies = dependencies.append_dependencies(
-                                                        method.method_receiver(),
-                                                        type_parameter_id(
-                                                            FunctionDeclaration(function),
-                                                            position
-                                                        ),
-                                                        [pop],
-                                                        True,
-                                                        origins,
-                                                        span
-                                                    )
-                                                StructuralEquality(aggregate, _):
-                                                    dependencies = dependencies.append_dependencies(
-                                                        method.method_receiver(),
-                                                        type_parameter_id(
-                                                            aggregate.aggregate_owner(),
-                                                            position
-                                                        ),
-                                                        [pop],
-                                                        True,
-                                                        origins,
-                                                        span
-                                                    )
-                                                TupleEquality(arity, _):
-                                                    dependencies = dependencies.append_dependencies(
-                                                        method.method_receiver(),
-                                                        type_parameter_id(
-                                                            TupleDeclaration(arity),
-                                                            position
-                                                        ),
-                                                        [pop],
-                                                        True,
-                                                        origins,
-                                                        span
-                                                    )
-                                                TraitDefault(function):
-                                                    -- Keep the complete Self, including phantom arguments,
-                                                    -- but only after matching this exact head/slot.
-                                                    push: ConstructorOperation = PushConstructor(
-                                                        slot
-                                                    )
+                                    for entry in paths:
+                                        match entry:
+                                            PatternSlotEntry(entry_position, pops):
+                                                if (
+                                                    pops
+                                                        .is_empty()
+                                                        .not()
+                                                ):
+                                                    match member.body:
+                                                        AuthoredMethod(function):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    FunctionDeclaration(function),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        StructuralEquality(aggregate, _):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    aggregate.aggregate_owner(),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        TupleEquality(arity, _):
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    TupleDeclaration(arity),
+                                                                    entry_position
+                                                                ),
+                                                                pops,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
+                                                        TraitDefault(function):
+                                                            -- Keep complete Self after matching the nested pattern.
+                                                            round_trip = pops.concat(
+                                                                pops.reverse_pushes()
+                                                            )
 
-                                                    dependencies = dependencies.append_dependencies(
-                                                        method.method_receiver(),
-                                                        type_parameter_id(
-                                                            FunctionDeclaration(function),
-                                                            0
-                                                        ),
-                                                        [pop, push],
-                                                        True,
-                                                        origins,
-                                                        span
-                                                    )
-                                        None:
-                                            void
+                                                            dependencies = dependencies.append_dependencies(
+                                                                method.method_receiver(),
+                                                                type_parameter_id(
+                                                                    FunctionDeclaration(function),
+                                                                    0
+                                                                ),
+                                                                round_trip,
+                                                                True,
+                                                                origins,
+                                                                span
+                                                            )
                 _:
                     void
 
@@ -1029,14 +1099,13 @@ private pure func unavailable_goal(
             void
 
     if blocked.not():
-        match traits.family_for_receiver(required, receiver):
-            None:
+        match traits.match_implementation(required, receiver):
+            NoImplementationMatch:
                 void
-            Some(family):
-                arguments = receiver.receiver_arguments()
+            MatchedImplementation(implementation, arguments):
                 var position = 0
 
-                for bounds in family.parameter_bounds:
+                for bounds in implementation.parameter_bounds:
                     match arguments.get(position):
                         None:
                             invalid = Some(checker_invariant(span, InvalidFunctionContract))

@@ -1,6 +1,6 @@
 # Lowercase Generics and Partial Concrete `implements` Receivers
 
-Status: Landings 1 (`65b8354a0`), seed rotation (`581b5a82f`, `blorp-seed-a0d6d292d6f7`), and Landing 2 complete; waiting on Keith's LG2 decision before Landing 3a, 2026-12-04.
+Status: Landings 1 (`65b8354a0`), seed rotation (`581b5a82f`, `blorp-seed-a0d6d292d6f7`), Landing 2, and Landing 3a complete (LG2 confirmed (a) on 2026-12-04; pre-land CI `47482677166` passed 7/7); landing 3a to `main` for seed publication before Landing 3b.
 
 Decisions taken by Keith on 2026-12-04:
 - **Lowercase type parameters (`lower_snake_case`) everywhere:** `t`, `k`, `v`, `a`, `b`, `element`, `value`, `error`. Case unambiguously separates concrete types, traits, and variants (`CapitalizedCamelCase`) from type variables (`lower_snake_case`) across the whole language surface.
@@ -12,11 +12,10 @@ Decisions taken by Keith on 2026-12-04:
   - Repeated parameters must unify across all occurrences (`Pair[Int, Int]` matches `Pair[a, a]`; `Pair[Int, String]` does not).
 - **Bootstrap:** multi-step rollout with seed rotations is acceptable.
 
-## Open decisions
+## Decisions
 
-- **LG2 — Orphan rule for partial concrete receivers:**
-  - **(a) Recommended — keep strict trait-or-head ownership** (`traits.brp:691-705`): allowed only in the module defining the trait or receiver head (plus existing foundation rules). Covers `implements[v: ToData] ToData for Dict[String, v]` in `ToData`'s module and guarantees global coherence without cross-module overlap checking.
-  - **(b) Relax for local concrete arguments:** unsound without whole-program overlap rules, because two unrelated modules could author `Pair[LocalA, x]` and `Pair[y, LocalB]`, colliding on `Pair[LocalA, LocalB]`.
+- **LG2 — Orphan rule for partial concrete receivers (confirmed **(a)** by Keith on 2026-12-04):**
+  - Keep strict trait-or-head ownership (`traits.brp:705`): allowed only in the module defining the trait or receiver head (plus existing foundation rules). Covers `implements[v: ToData] ToData for Dict[String, v]` in `ToData`'s module and guarantees global coherence without cross-module overlap checking.
 
 ## Problem
 
@@ -371,7 +370,7 @@ Provisional ceilings (`AGENTS.md`); Landing 3 is a compiler data-model refactor 
 | --- | --- | --- | --- |
 | Landing 1 (transition) | ≤ +370 *(was +260; routine coordinator adjustment for `Namespace.module_names` visible-type lookup + `type_diagnostic` hint from code review)* | ≤ +570 *(was +450; added visible-type & `type_diagnostic` coverage)* | ≤ +1.0% / ≤ +1.0% |
 | Landing 2 (strict + migration) | net ≤ 0 *(was net ≤ −400; routine coordinator adjustment after growth audit: Landing 1's actual transition shims were ~10 lines and removed uppercase-conflict code ~50 lines, balanced by ~55 lines of new free-function `[...]` strict validation, giving −5 semantic / −16 total production lines)* | migration + ≤ +350 new *(was +300; routine adjustment for review-requested span, qualified-type, and `GenericMain` tests)* | ≤ +0.5% / ≤ +0.5% (expected ≤ 0%) |
-| Landing 3 (partial `implements`) | ≤ +550 *(reduced from +750 after dropping inline receiver bounds & `ParsedReceiverPattern`)* | ≤ +900 | ≤ +1.5% / ≤ +1.5% |
+| Landing 3 (partial `implements`) | ≤ +950 in 3a / ≤ +840 net after 3b *(was +550 uncompiled sketch; routine coordinator adjustment after growth audit: ~132 lines are temporary 3a legacy-inline-bound parse/format support deleted in 3b, +75 lines are stack-allocated `ImplementationBucket`/`ImplementationMatch`/`any_family_for` hot-path indexing that eliminated 4,112 allocs on `sorted_list/searches` and held self-compile to +0.13% allocs, and the remaining +170 lines are full Robinson unification with occurs check, `ImplementationDeclaration` + resource validation, recursive finalized supertrait proof, and multi-slot recursion paths)* | ≤ +1,350 *(was +900; routine adjustment for 11-test partial-implements suite, review-requested indirect recursion and header-rejection assertions, table, name-uses, LSP, formatter, and e2e runtime fixture)* | ≤ +1.5% / ≤ +1.5% |
 
 ### Landing 1 results (2026-12-04)
 
@@ -410,6 +409,28 @@ Gates:       format-check clean; 2,971 component + 1,500 e2e = 4,471 passes, 0 l
 Fixpoint:    scripts/blorp-fixpoint --prove: seed_c == a_c == b_c == c_c == 3f5cb185..., 830/830 fixture parity
 Bootstrap:   bash blorp/test/test_bootstrap/test_bootstrap.sh: 38/38 passed
 Review:      code-reviewer approved after 4 should-fixes + 2 nits (all applied and re-gated)
+```
+
+### Landing 3a results (2026-12-04)
+
+```text
+Host:     Darwin 25.6.0 arm64, Apple clang 21.0.0 (-O2 default)
+Command:  blorp/scripts/self-compile-cost --rounds 3 4ef4086d9 b3005886b --output blorp/build/landing3a-cost
+Samples:  fixed-input insns base [14102488115, 14085699853, 14086106563]
+                            cand [14138029336, 14118352660, 14124275660]
+          own-source  insns base [14084693872, 14092084626, 14086119014]
+                            cand [14241789312, 14253596936, 14249864975]
+Fixed-input: allocs 14,270,218 -> 14,288,405 (+0.1274%), peak heap 211,554,156 -> 211,556,732 (+0.0012%),
+             median insns 14,086,106,563 -> 14,124,275,660 (+0.2710%),
+             generated C identical (410d5068e3bd57e3)
+Own-source:  allocs 14,270,218 -> 14,416,761 (+1.0269%), peak heap +0.9955%, median insns +1.1625%
+Lines:       +934 net production (+1,446/-512 across 16 files; ~132 lines temporary 3a legacy-inline-bounds transition deleted in 3b),
+             +1,308 net test (+1,315/-7 across 7 files)
+Oracles:     3/3 broken-oracle checks verified (repeated-param agreement, unification occurs check, default-only resource containment)
+Gates:       format-check clean; 3,005 component + 1,502 e2e (INSTRUCTION_CHECK=on) = 4,507 passes, 0 leaks
+Fixpoint:    scripts/blorp-fixpoint --prove: seed_c == a_c == b_c == c_c == ba56b110..., 831/831 fixture parity
+Bootstrap:   bash blorp/test/test_bootstrap/test_bootstrap.sh: 38/38 passed
+Review:      code-reviewer: 0 blockers, 5 should-fixes, 3 nits (all 8 applied and re-gated)
 ```
 
 ## Risks and unknowns

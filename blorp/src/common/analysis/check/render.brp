@@ -22,7 +22,6 @@ import:
         ),
         Diagnostics,
         ParsedBuiltinType(IntegerBuiltin, FloatBuiltin, StringBuiltin, VoidBuiltin, ListBuiltin),
-        ParsedImplementationHeader,
         ParsedTypeParameter,
         PermissionScopeKind(AllowScope, DisallowScope),
         Span,
@@ -46,7 +45,8 @@ import:
         DeclarationInventory,
         FunctionId,
         RecordId,
-        UnionId
+        UnionId,
+        impl_number
     ../namespace/builtins:
         builtin_type_name,
         integer_fits,
@@ -103,6 +103,7 @@ import:
 private record RenderContext {
     parsed: ParsedContents,
     functions: List[AcceptedFunction],
+    implementation_headers: List[check.ImplementationHeader],
     namespace: Option[Namespace]
 }
 
@@ -112,6 +113,7 @@ pure func render_failure(failure: CheckFailure) -> Diagnostics:
         failure.failure_program(),
         failure.check_errors(),
         failure.failure_functions(),
+        failure.failure_implementation_headers(),
         failure.failure_namespace()
     )
 
@@ -120,11 +122,13 @@ private pure func render_errors(
     program: ParsedProgram,
     failures: errors.CheckErrors,
     functions: List[AcceptedFunction],
+    implementation_headers: List[check.ImplementationHeader],
     namespace: Option[Namespace]
 ) -> Diagnostics:
     context: RenderContext = {
         parsed = program.parsed_contents(),
         functions = functions,
+        implementation_headers = implementation_headers,
         namespace = namespace
     }
 
@@ -352,7 +356,12 @@ private pure func callee_label(
 
 pure func render_check_error(program: ParsedProgram, error: errors.CheckError) -> Diagnostic:
     render_context_error(
-        { parsed = program.parsed_contents(), functions = [], namespace = None },
+        {
+            parsed = program.parsed_contents(),
+            functions = [],
+            implementation_headers = [],
+            namespace = None
+        },
         error
     )
 
@@ -832,6 +841,7 @@ private pure func render_selection(
                                         .referent_declaration(
                                             context.parsed.declarations,
                                             context.parsed.builtin_types,
+                                            [],
                                             [],
                                             [],
                                             []
@@ -2813,34 +2823,54 @@ private pure func ordinary_parameter_spelling(
     context: RenderContext,
     span: Span
 ) -> Result[String, Diagnostic]:
-    found_parameters: Option[List[ParsedTypeParameter]] = match id.parameter_owner():
+    written: WrittenName ?= match id.parameter_owner():
         -- A tuple's elements are written nowhere, and a constant declares none.
         check.TraitDeclaration(_) | check.TupleDeclaration(_) | check.ConstantDeclaration(_):
-            None
-        check.FunctionDeclaration(owner):
-            context.parsed.declarations
-                .inventory_functions()
-                .get(owner.function_number())
-                .map(pure func(row): row.declaration.type_parameters)
-        check.UnionDeclaration(owner):
-            context.parsed.declarations
-                .inventory_unions()
-                .get(owner.union_number())
-                .map(pure func(declaration): declaration.type_parameters)
-
-        check.RecordDeclaration(owner):
-            context.parsed.declarations
-                .inventory_records()
-                .get(owner.record_number())
-                .map(pure func(row): row.declaration.type_parameters)
-
-    written: WrittenName ?= match found_parameters:
-        Some(parameters):
-            match parameters.get(id.parameter_position()):
-                Some(written): Ok(written.name)
-                None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
-        None:
             Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.ImplementationDeclaration(owner):
+            match context.implementation_headers.get(owner.impl_number()):
+                Some(header):
+                    match header.parameters.get(id.parameter_position()):
+                        Some(name): Ok(name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.FunctionDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_functions()
+                    .get(owner.function_number())
+            ):
+                Some(row):
+                    match row.declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.UnionDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_unions()
+                    .get(owner.union_number())
+            ):
+                Some(declaration):
+                    match declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
+        check.RecordDeclaration(owner):
+            match (
+                context.parsed.declarations
+                    .inventory_records()
+                    .get(owner.record_number())
+            ):
+                Some(row):
+                    match row.declaration.type_parameters.get(id.parameter_position()):
+                        Some(parameter): Ok(parameter.name)
+                        None: Err(render_fault(span, errors.ParameterOwnerWithoutParameter(id)))
+                None:
+                    Err(render_fault(span, errors.InvalidParameterDeclaration(id)))
 
     match context.parsed.names.name_spelling(written.id):
         Some(spelling): Ok(spelling)
@@ -3330,15 +3360,35 @@ private pure func render_trait_error(
         errors.DuplicateReceiverParameter(previous):
             noted(
                 span,
-                "implementation receiver repeats a type parameter",
-                "introduce a distinct fresh parameter for every receiver argument",
+                "implementation header repeats a type parameter",
+                "declare each bounded type parameter once in implements[...]",
                 PreviousDeclaration(previous.span)
             )
-        errors.ReceiverParameterCount(_, _):
+        errors.UnboundedImplementationTypeParameter(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Err(error):
+                    error
+                Ok(spelling):
+                    rendered(
+                        span,
+                        "unbounded type parameter `${spelling}` does not belong in `implements[...]`",
+                        "remove `${spelling}` from `implements[...]`; only bounded type parameters are declared in brackets"
+                    )
+        errors.UnusedImplementationTypeParameter(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Err(error):
+                    error
+                Ok(spelling):
+                    rendered(
+                        span,
+                        "type parameter `${spelling}` is not used in the implementation receiver",
+                        "remove `${spelling}` from `implements[...]` or use it in the receiver type"
+                    )
+        errors.ReceiverParameterCount(expected, actual):
             rendered(
                 span,
-                "implementation receiver must introduce its complete type parameter family",
-                "write one distinct fresh parameter for every receiver argument; specialized or nested receiver patterns are not supported"
+                "implementation receiver type argument count does not match its declaration",
+                "expected ${expected} type arguments, got ${actual}; supply types in declaration order"
             )
         errors.MissingTraitBound(_, receiver):
             match receiver.missing_trait_bound_help(context, span):
@@ -3353,8 +3403,8 @@ private pure func render_trait_error(
         errors.DuplicateImplementation(_, _, previous):
             noted(
                 span,
-                "this trait already has an implementation for the receiver",
-                "keep one implementation for each trait and receiver head",
+                "this trait already has an overlapping implementation for the receiver",
+                "make the receiver patterns disjoint so no concrete type matches both",
                 PreviousDeclaration(previous)
             )
         errors.MissingImplementationMethod(_):
@@ -3491,7 +3541,7 @@ private pure func render_trait_error(
             )
         errors.SupertraitCycle(path):
             cycle_diagnostic(span, path, context)
-        errors.SupertraitNotImplemented(_, _, _, _) | errors.SupertraitBoundNotEntailed(_, _, _, _) | errors.SupertraitMethodInImplementation(_, _, _):
+        errors.SupertraitNotImplemented(_, _, _, _) | errors.SupertraitBoundNotEntailed(_, _, _, _, _) | errors.SupertraitMethodInImplementation(_, _, _):
             match supertrait_diagnostic(span, rejection, context):
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
@@ -3503,10 +3553,6 @@ private pure func render_trait_error(
             )
         errors.DeclaredBoundUnsatisfied(applied, argument, required):
             match unsatisfied_bound_diagnostic(span, applied, argument, required, context):
-                Ok(diagnostic): diagnostic
-                Err(fault): fault
-        errors.ReceiverBoundUndeclared(required, position, header):
-            match undeclared_receiver_bound_diagnostic(span, required, position, header, context):
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
 
@@ -3562,7 +3608,7 @@ private pure func supertrait_diagnostic(
     named: (TraitId, TraitId, ParsedReceiverHead) ?= match rejection:
         errors.SupertraitNotImplemented(implemented, supertrait, receiver, _):
             Ok((implemented, supertrait, receiver))
-        errors.SupertraitBoundNotEntailed(implemented, bound, _, receiver):
+        errors.SupertraitBoundNotEntailed(implemented, bound, _, receiver, _):
             Ok((implemented, bound, receiver))
         errors.SupertraitMethodInImplementation(_, owner, receiver):
             Ok((owner, owner, receiver))
@@ -3594,15 +3640,37 @@ private pure func supertrait_diagnostic(
                     "${receiver}'s automatic equality cannot be proved finite; write implements ${second} for ${receiver}"
                 )
             )
-        errors.SupertraitBoundNotEntailed(_, _, parameter, _):
-            parameter.id
-                .parsed_spelling(context.parsed.names, span)
-                .map(
-                    pure func(name): rendered(
-                        span,
-                        "implementing ${first} for ${receiver} requires ${name}: ${second}",
-                        "add ${second}, or a trait that requires it, to ${name}'s bounds"
-                    )
+        errors.SupertraitBoundNotEntailed(_, _, target, _, cause):
+            target
+                .type_spelling(context, span)
+                .map(pure func(name):
+                    message = "implementing ${first} for ${receiver} requires ${name}: ${second}"
+
+                    match target:
+                        check.ParameterType(_):
+                            rendered(
+                                span,
+                                message,
+                                "add ${second}, or a trait that requires it, to ${name}'s bounds"
+                            )
+                        _:
+                            match cause:
+                                errors.NeverImplemented:
+                                    rendered(span, message, "add implements ${second} for ${name}")
+                                errors.AutomaticEqualityRejected(member):
+                                    equality_member_diagnostic(
+                                        span,
+                                        message,
+                                        EQUALITY_MEMBER_HELP,
+                                        member,
+                                        context
+                                    )
+                                errors.AutomaticEqualityNotFinite:
+                                    rendered(
+                                        span,
+                                        message,
+                                        "${name}'s automatic equality cannot be proved finite; write implements ${second} for ${name}"
+                                    )
                 )
         errors.SupertraitMethodInImplementation(method, _, _):
             method
@@ -3678,50 +3746,6 @@ private pure func self_trait(
                     None
         _:
             None
-
-
--- The receiver is spelled as written, with the header's own parameter names.
-private pure func undeclared_receiver_bound_diagnostic(
-    span: Span,
-    required: TraitId,
-    position: Int,
-    header: ParsedImplementationHeader,
-    context: RenderContext
-) -> Result[Diagnostic, Diagnostic]:
-    bound ?= required.trait_spelling(context, span)
-
-    receiver ?= match header.receiver:
-        ReceiverName(name):
-            name.id.parsed_spelling(context.parsed.names, span)
-        QualifiedReceiverName(qualified):
-            qualified.name.id.parsed_spelling(context.parsed.names, span)
-
-    var names: List[String] = []
-    var fault: Option[Diagnostic] = None
-
-    for parameter in header.type_parameters:
-        match parameter.name.id.parsed_spelling(context.parsed.names, span):
-            Ok(spelled):
-                names = names.append(spelled)
-            Err(error):
-                fault = Some(error)
-                break
-
-    _: Void ?= match fault:
-        Some(error): Err(error)
-        None: Ok(void)
-
-    parameter ?= names
-        .get(position)
-        .or_render_fault(span, errors.InvalidFunctionContract)
-
-    Ok(
-        rendered(
-            span,
-            "${receiver}[${names.comma_separated()}] requires ${parameter}: ${bound}",
-            "add ${bound} to ${parameter}'s bounds"
-        )
-    )
 
 
 private pure func equality_member_diagnostic(

@@ -126,6 +126,7 @@ import:
         ResolvedType(ResolvedTypeTerm),
         TypeParameterContext(OrdinaryTypePosition, ImplementationMethodSignature),
         TypeScope,
+        resolve_type,
         LocalTypeParameter,
         Substitution,
         substituted_fields,
@@ -159,6 +160,8 @@ import:
         trait_error,
         TraitError(
             DuplicateReceiverParameter,
+            UnboundedImplementationTypeParameter,
+            UnusedImplementationTypeParameter,
             ReceiverParameterCount,
             IndependentImplementationParameters
         ),
@@ -171,10 +174,11 @@ import:
         AcceptedTraitMethod,
         FunctionSignature,
         ImplementationHeader,
+        LocatedTrait,
         TraitRequirement,
         TypeParameterId,
         receiver_type,
-        TypeParameterOwner(FunctionDeclaration, TraitDeclaration),
+        TypeParameterOwner(FunctionDeclaration, ImplementationDeclaration, TraitDeclaration),
         TypeRef(
             ParameterType,
             CallableType,
@@ -794,8 +798,8 @@ pure func validate_builtin_body(
         Err(builtin_error(site.span, BuiltinContractMismatch(parsed)))
 
 
--- Families have no parameter identity domain. Validate their source names here;
--- each actual body receives its own identities only during normalization.
+-- Validate implementation header type parameter names are unique before
+-- resolving them into `ImplementationDeclaration(row.id)`.
 private pure func receiver_parameters(
     parameters: List[ParsedTypeParameter]
 ) -> Result[Void, CheckError]:
@@ -819,10 +823,45 @@ private pure func receiver_parameters(
         None: Ok(void)
 
 
+private pure func validate_explicit_implementation_parameters(
+    parameters: List[ParsedTypeParameter],
+    receiver_arguments: List[TypeSyntax]
+) -> Result[Void, CheckError]:
+    var failure: Option[CheckError] = None
+
+    for parameter in parameters:
+        if parameter.bounds.is_empty():
+            failure = Some(
+                trait_error(
+                    parameter.name.span,
+                    UnboundedImplementationTypeParameter(parameter.name.id)
+                )
+            )
+
+            break
+
+        used = receiver_arguments.any(pure func(argument: TypeSyntax) -> Bool:
+            argument.mentions_type_parameter(parameter.name.id)
+        )
+
+        if used.not():
+            failure = Some(
+                trait_error(
+                    parameter.name.span,
+                    UnusedImplementationTypeParameter(parameter.name.id)
+                )
+            )
+
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+
 private pure func implementation_header(
     row: ImplRow,
     scope: TypeScope,
-    parsed: ParsedContents,
     traits: List[AcceptedTrait]
 ) -> Result[AcceptedHeader, CheckError]:
     receiver ?= scope.resolve_receiver_head(row.header.receiver)
@@ -844,23 +883,75 @@ private pure func implementation_header(
 
     arity ?= scope.receiver_arity(head, receiver_span)
 
-    _: Void ?= if arity == row.header.type_parameters.length():
+    _: Void ?= if arity == row.header.receiver_arguments.length():
         Ok(void)
     else:
         Err(
             trait_error(
                 receiver_span,
-                ReceiverParameterCount(arity, row.header.type_parameters.length())
+                ReceiverParameterCount(arity, row.header.receiver_arguments.length())
             )
         )
 
-    fresh ?= row.header.type_parameters.receiver_parameters()
+    _: Void ?= row.header.type_parameters.receiver_parameters()
 
-    bounds ?= row.header.type_parameters.resolve_bounds(scope)
+    _: Void ?= validate_explicit_implementation_parameters(
+        row.header.type_parameters,
+        row.header.receiver_arguments
+    )
+
+    owner: TypeParameterOwner = ImplementationDeclaration(row.id)
+    explicit ?= row.header.type_parameters.local_type_parameters(owner, scope)
+    bounds ?= row.header.type_parameters.resolve_bounds(explicit)
+    var gathered = explicit.parameters
+
+    for argument in row.header.receiver_arguments:
+        gathered = argument.collect_implicit_type_parameters(owner, gathered)
+
+    var all_bounds = bounds.bounds
+    empty_bounds: List[LocatedTrait] = []
+
+    for _ in bounds.bounds.length()..gathered.length():
+        all_bounds = all_bounds.append(empty_bounds)
+
+    pattern_scope = { explicit | parameters = gathered }
+    var resolved_args: List[TypeRef] = []
+    var arg_uses: List[NameUse] = []
+    var arg_failure: Option[CheckError] = None
+
+    for argument in row.header.receiver_arguments:
+        match pattern_scope.resolve_type(argument, arg_uses):
+            Ok(ResolvedTypeTerm(value_type, recorded)):
+                resolved_args = resolved_args.append(value_type)
+                arg_uses = recorded
+            Err(error):
+                arg_failure = Some(error)
+                break
+
+    _: Void ?= match arg_failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    receiver_pattern ?= receiver_type(head, resolved_args).or_checker_invariant(
+        receiver_span,
+        InvalidFunctionContract
+    )
+
+    -- Reject resources stored inside generic or callable receiver patterns even
+    -- when the implementation is default-only (no authored method signatures).
+    _: Void ?= receiver_pattern.admit_resource_type(scope.inventory, receiver_span)
 
     Ok({
-        header = { receiver_head = head, parameter_bounds = bounds.bounds },
-        uses = receiver.uses.concat(bounds.uses)
+        header = {
+            receiver_head = head,
+            pattern_owner = owner,
+            receiver_pattern = receiver_pattern,
+            parameters = gathered.map(pure func(parameter: LocalTypeParameter): parameter.name),
+            parameter_bounds = all_bounds
+        },
+        uses = receiver.uses
+            .concat(bounds.uses)
+            .concat(arg_uses)
     })
 
 
@@ -981,7 +1072,7 @@ private pure func implementation_headers(
             self_binding = None
         }
 
-        match row.implementation_header(scope, parsed, traits):
+        match row.implementation_header(scope, traits):
             Ok(accepted):
                 headers = headers.append(accepted.header)
                 uses = uses.concat(accepted.uses)
@@ -1010,19 +1101,24 @@ private pure func resolve_implementation_function(
 
     var parameters: List[LocalTypeParameter] = []
 
-    for parameter in implementation.header.type_parameters:
+    for parameter in header.parameters:
         parameters = parameters.append({
-            name = parameter.name,
+            name = parameter,
             id = type_parameter_id(FunctionDeclaration(row.id), parameters.length())
         })
 
     body_scope = { scope | parameters = parameters }
     identities = body_scope.declared_parameters()
 
-    receiver ?= receiver_type(
-        header.receiver_head,
-        identities.map(pure func(id): ParameterType(id))
-    ).or_checker_invariant(implementation.header.span, InvalidFunctionContract)
+    receiver_substitution: Substitution = {
+        owner = header.pattern_owner,
+        values = identities.map(pure func(id): ParameterType(id))
+    }
+
+    receiver ?= header.receiver_pattern.substitute_type(
+        receiver_substitution,
+        implementation.header.span
+    )
 
     normalized = { body_scope |
         parameter_context = ImplementationMethodSignature,

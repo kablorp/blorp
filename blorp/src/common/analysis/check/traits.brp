@@ -103,6 +103,10 @@ import:
         DictLiteralFunctions,
         ImplementationTable,
         implementation_table,
+        patterns_overlap,
+        has_family_for,
+        ImplementationMatch(NoImplementationMatch, MatchedImplementation),
+        match_implementation,
         CanonicalEquality,
         canonical_equality,
         CanonicalOrdering,
@@ -122,7 +126,7 @@ import:
         FunctionSignature,
         TypeUse,
         TypeRef(ParameterType, VoidType, NominalType, StringType, TupleType),
-        TypeParameterOwner(TraitDeclaration),
+        TypeParameterOwner(TraitDeclaration, TupleDeclaration),
         type_parameter_id,
         direct_supertraits,
         entails
@@ -713,14 +717,20 @@ private pure func accept_implementation(
         if (existing.trait_id == owner).and(
             existing.receiver_head == NamedHead(header.receiver_head)
         ):
-            failure = Some(
-                trait_error(
-                    row.header.span,
-                    DuplicateImplementation(owner, header.receiver_head, existing.span)
+            if patterns_overlap(
+                existing.pattern_owner,
+                existing.receiver_pattern,
+                header.pattern_owner,
+                header.receiver_pattern
+            ):
+                failure = Some(
+                    trait_error(
+                        row.header.span,
+                        DuplicateImplementation(owner, header.receiver_head, existing.span)
+                    )
                 )
-            )
 
-            break
+                break
 
     var members: List[ImplementedMethod] = []
     var seen: List[AcceptedFunction] = []
@@ -840,6 +850,8 @@ private pure func accept_implementation(
             Ok({
                 trait_id = owner,
                 receiver_head = NamedHead(header.receiver_head),
+                pattern_owner = header.pattern_owner,
+                receiver_pattern = header.receiver_pattern,
                 parameter_bounds = header.parameter_bounds,
                 methods = members,
                 method_provider = Some(row.header.module),
@@ -874,10 +886,17 @@ private pure func member_contract(
     header: ImplementationHeader,
     function: AcceptedFunction
 ) -> Result[Void, CheckError]:
-    receiver ?= receiver_type(
-        header.receiver_head,
-        function.signature.type_parameters.map(pure func(parameter): ParameterType(parameter))
-    ).or_checker_invariant(function.declaration.function_name.span, InvalidFunctionContract)
+    receiver_substitution: Substitution = {
+        owner = header.pattern_owner,
+        values = function.signature.type_parameters.map(
+            pure func(parameter): ParameterType(parameter)
+        )
+    }
+
+    receiver ?= header.receiver_pattern.substitute_type(
+        receiver_substitution,
+        function.declaration.function_name.span
+    )
 
     substitution: Substitution = {
         owner = TraitDeclaration(required.id.trait_method_owner()),
@@ -1288,49 +1307,42 @@ private pure func prove_family(
     span: Span
 ) -> Result[Void, CheckError]:
     traits = availability.accepted_traits()
-    family = traits.family_for_receiver(required, receiver)
 
-    selected: Result[AcceptedImplementation, CheckError] = match family:
-        Some(implementation):
-            Ok(implementation)
-        None:
-            rejection: CheckError = match availability.equality_error(required, receiver, span):
-                Some(error): error
-                None: trait_error(span, MissingTraitBound(required, receiver))
+    match traits.match_implementation(required, receiver):
+        NoImplementationMatch:
+            match availability.equality_error(required, receiver, span):
+                Some(error): Err(error)
+                None: Err(trait_error(span, MissingTraitBound(required, receiver)))
+        MatchedImplementation(accepted, arguments):
+            var position = 0
+            var failure: Option[CheckError] = None
 
-            Err(rejection)
+            for bounds in accepted.parameter_bounds:
+                match arguments.get(position):
+                    None:
+                        failure = Some(checker_invariant(span, InvalidFunctionContract))
+                    Some(argument):
+                        for bound in bounds:
+                            match availability.prove_trait(
+                                bound.required_trait,
+                                argument,
+                                assumptions,
+                                span
+                            ):
+                                Ok(_):
+                                    void
+                                Err(error):
+                                    failure = Some(error)
+                                    break
 
-    accepted ?= selected
-    arguments = receiver.receiver_arguments()
-    var position = 0
-    var failure: Option[CheckError] = None
+                position = position + 1
 
-    for bounds in accepted.parameter_bounds:
-        match arguments.get(position):
-            None:
-                failure = Some(checker_invariant(span, InvalidFunctionContract))
-            Some(argument):
-                for bound in bounds:
-                    match availability.prove_trait(
-                        bound.required_trait,
-                        argument,
-                        assumptions,
-                        span
-                    ):
-                        Ok(_):
-                            void
-                        Err(error):
-                            failure = Some(error)
-                            break
+                if failure.is_some():
+                    break
 
-        position = position + 1
-
-        if failure.is_some():
-            break
-
-    match failure:
-        Some(error): Err(error)
-        None: Ok(void)
+            match failure:
+                Some(error): Err(error)
+                None: Ok(void)
 
 
 -- Source construction seals a callable's obligations. Invoking a stored or
@@ -1517,28 +1529,28 @@ private pure func summarize_family(
 
     -- A tuple's row is added with the derived ones, after this round, so its
     -- condition is read from the same bounds that row will carry.
-    declared: Option[List[List[LocatedTrait]]] = match traits.family_for_receiver(
+    declared: Option[(List[List[LocatedTrait]], List[TypeRef])] = match traits.match_implementation(
         required,
         receiver
     ):
-        Some(family):
-            Some(family.parameter_bounds)
-        None:
+        MatchedImplementation(implementation, bindings):
+            Some((implementation.parameter_bounds, bindings))
+        NoImplementationMatch:
             match receiver:
                 TupleType(elements):
                     if canonical:
-                        Some(tuple_element_bounds(elements.length(), required))
+                        Some((tuple_element_bounds(elements.length(), required), elements))
                     else:
                         None
                 _:
                     None
 
     match declared:
-        Some(declared_bounds):
+        Some((declared_bounds, bound_arguments)):
             var position = 0
 
             for bounds in declared_bounds:
-                match arguments.get(position):
+                match bound_arguments.get(position):
                     Some(argument):
                         for bound in bounds:
                             match traits.summarize_goal(
@@ -1769,8 +1781,8 @@ private pure func complete_equality_availability(
     for record_row in records:
         if (
             traits
-                .family_for(canonical, RecordHead(record_row.id))
-                .is_none()
+                .has_family_for(canonical, RecordHead(record_row.id))
+                .not()
         ):
             possible = possible.append(
                 equality_candidate(RecordAggregate(record_row.id), record_row.requirements)
@@ -1786,8 +1798,8 @@ private pure func complete_equality_availability(
             Ok(None):
                 if (
                     traits
-                        .family_for(canonical, UnionHead(union_row.id))
-                        .is_none()
+                        .has_family_for(canonical, UnionHead(union_row.id))
+                        .not()
                 ):
                     possible = possible.append(
                         equality_candidate(UnionAggregate(union_row.id), union_row.requirements)
@@ -1946,6 +1958,11 @@ private pure func supported_implementation(
     Ok({
         trait_id = canonical,
         receiver_head = NamedHead(aggregate.aggregate_head()),
+        pattern_owner = aggregate.aggregate_owner(),
+        receiver_pattern = NominalType(
+            aggregate,
+            parameters.map(pure func(parameter): ParameterType(parameter))
+        ),
         parameter_bounds = inferred_bounds(parameters, requirements),
         methods = methods,
         method_provider = None,
@@ -1984,9 +2001,18 @@ private pure func tuple_implementation(
                     body = TupleEquality(arity, { method = method, boolean = boolean })
                 })
 
+    var tuple_elements: List[TypeRef] = []
+
+    for position in 0..arity:
+        tuple_elements = tuple_elements.append(
+            ParameterType(type_parameter_id(TupleDeclaration(arity), position))
+        )
+
     {
         trait_id = canonical,
         receiver_head = TupleHead(arity),
+        pattern_owner = TupleDeclaration(arity),
+        receiver_pattern = TupleType(tuple_elements),
         parameter_bounds = tuple_element_bounds(arity, canonical),
         methods = methods,
         method_provider = None,

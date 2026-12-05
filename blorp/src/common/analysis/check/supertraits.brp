@@ -1,17 +1,18 @@
 ---
-Supertrait obligations. Every implementation of a trait comes with an
-implementation of each direct supertrait for the same receiver head, and its
-own receiver bounds entail the bounds that implementation requires. Specialize
-relies on this when it selects a supertrait method for a grounded receiver.
+Supertrait obligations. Every implementation of a trait must satisfy each direct
+supertrait for its receiver pattern, and its own header bounds must entail any
+bounds required by the matched supertrait implementations. Specialize relies on
+this when it selects a supertrait method for a grounded receiver.
 The check takes FinalTraits, so it reads the implementations that remain after
 finalization has removed any automatic equality it could not prove finite; a
 use through an entailed bound is invisible to that removal.
 ---
 import:
-    ../../syntax/syntax: ParsedImplementationHeader, TypeSyntax
+    ../../syntax/syntax: ParsedImplementationHeader, Span, TypeSyntax
     ../assemble: ParsedContents
     ../ids: TraitId, DeclarationInventory, ImplId
     ../namespace/namespace: Namespace, TypeHead
+    ./declarations: parameter_requirements
     ./errors:
         CheckError,
         checker_invariant,
@@ -20,7 +21,16 @@ import:
         trait_error,
         TraitError(SupertraitNotImplemented, SupertraitBoundNotEntailed),
         AbsentSupertrait(NeverImplemented, AutomaticEqualityRejected, AutomaticEqualityNotFinite)
-    ./model: AcceptedTraits, AggregateId, ImplementationHeader, CanonicalEquality, entails
+    ./model:
+        AcceptedTraits,
+        AggregateId,
+        ImplementationHeader,
+        CanonicalEquality,
+        TraitRequirement,
+        TypeRef(ParameterType),
+        entails,
+        ImplementationMatch(NoImplementationMatch, MatchedImplementation),
+        match_implementation
     ./recursion: FinalTraits
     ./traits: TraitAvailability
 
@@ -47,9 +57,123 @@ private pure func absent_cause(
             None: NeverImplemented
 
 
--- Receivers are complete families of fresh parameters, so comparing bounds
--- position by position decides what proving the supertrait on the receiver
--- would, without minting parameter identities.
+private pure func absent_cause_for_type(
+    traits: AcceptedTraits,
+    availability: TraitAvailability,
+    removed: List[AggregateId],
+    required: TraitId,
+    target: TypeRef
+) -> AbsentSupertrait:
+    match target.type_head():
+        Some(head): traits.absent_cause(availability, removed, required, head)
+        None: NeverImplemented
+
+
+-- Proves `required` on `target` under the implementation header's bounds
+-- against finalized traits. A top-level miss reports `SupertraitNotImplemented`;
+-- a missing parameter or nested concrete bound reports `SupertraitBoundNotEntailed`.
+private pure func prove_supertrait_goal(
+    traits: AcceptedTraits,
+    availability: TraitAvailability,
+    removed: List[AggregateId],
+    written: ParsedImplementationHeader,
+    implemented: TraitId,
+    required: TraitId,
+    target: TypeRef,
+    assumptions: List[TraitRequirement],
+    top_level: Bool,
+    span: Span
+) -> Result[Void, CheckError]:
+    match target:
+        ParameterType(parameter):
+            entailed = assumptions.any(
+                pure func(assumption): (assumption.parameter == parameter).and(
+                    traits.declarations.entails(assumption.required_trait, required)
+                )
+            )
+
+            if entailed:
+                Ok(void)
+            else:
+                Err(
+                    trait_error(
+                        span,
+                        SupertraitBoundNotEntailed(
+                            implemented,
+                            required,
+                            target,
+                            written.receiver,
+                            NeverImplemented
+                        )
+                    )
+                )
+        _:
+            match traits.match_implementation(required, target):
+                NoImplementationMatch:
+                    cause = traits.absent_cause_for_type(availability, removed, required, target)
+
+                    if top_level:
+                        Err(
+                            trait_error(
+                                span,
+                                SupertraitNotImplemented(
+                                    implemented,
+                                    required,
+                                    written.receiver,
+                                    cause
+                                )
+                            )
+                        )
+                    else:
+                        Err(
+                            trait_error(
+                                span,
+                                SupertraitBoundNotEntailed(
+                                    implemented,
+                                    required,
+                                    target,
+                                    written.receiver,
+                                    cause
+                                )
+                            )
+                        )
+                MatchedImplementation(implementation, bindings):
+                    var position = 0
+                    var failure: Option[CheckError] = None
+
+                    for bounds in implementation.parameter_bounds:
+                        match bindings.get(position):
+                            None:
+                                failure = Some(checker_invariant(span, InvalidFunctionContract))
+                            Some(argument):
+                                for bound in bounds:
+                                    match traits.prove_supertrait_goal(
+                                        availability,
+                                        removed,
+                                        written,
+                                        implemented,
+                                        bound.required_trait,
+                                        argument,
+                                        assumptions,
+                                        False,
+                                        span
+                                    ):
+                                        Ok(_):
+                                            void
+                                        Err(error):
+                                            failure = Some(error)
+                                            break
+
+                        if failure.is_some():
+                            break
+
+                        position = position + 1
+
+                    match failure:
+                        Some(error): Err(error)
+                        None: Ok(void)
+
+
 private pure func implementation_obligations(
     written: ParsedImplementationHeader,
     header: ImplementationHeader,
@@ -64,68 +188,24 @@ private pure func implementation_obligations(
         .get(implemented.trait_number())
         .or_checker_invariant(span, InvalidFunctionContract)
 
+    assumptions = header.parameter_bounds.parameter_requirements(header.pattern_owner)
     var failure: Option[CheckError] = None
 
     for supertrait in declaration.supertraits:
         if failure.is_none():
-            match traits.family_for(supertrait.required_trait, header.receiver_head):
-                None:
-                    cause = traits.absent_cause(
-                        availability,
-                        final.removed_equalities(),
-                        supertrait.required_trait,
-                        header.receiver_head
-                    )
-
-                    failure = Some(
-                        trait_error(
-                            span,
-                            SupertraitNotImplemented(
-                                implemented,
-                                supertrait.required_trait,
-                                written.receiver,
-                                cause
-                            )
-                        )
-                    )
-                Some(family):
-                    var position = 0
-
-                    for required in family.parameter_bounds:
-                        if failure.is_none():
-                            match (
-                                header.parameter_bounds.get(position),
-                                written.type_parameters.get(position)
-                            ):
-                                (Some(held), Some(parameter)):
-                                    for bound in required:
-                                        entailed = held.any(
-                                            pure func(declared): traits.declarations.entails(
-                                                declared.required_trait,
-                                                bound.required_trait
-                                            )
-                                        )
-
-                                        if (
-                                            failure
-                                                .is_none()
-                                                .and(entailed.not())
-                                        ):
-                                            failure = Some(
-                                                trait_error(
-                                                    span,
-                                                    SupertraitBoundNotEntailed(
-                                                        implemented,
-                                                        bound.required_trait,
-                                                        parameter.name,
-                                                        written.receiver
-                                                    )
-                                                )
-                                            )
-                                _:
-                                    failure = Some(checker_invariant(span, InvalidFunctionContract))
-
-                        position = position + 1
+            match traits.prove_supertrait_goal(
+                availability,
+                final.removed_equalities(),
+                written,
+                implemented,
+                supertrait.required_trait,
+                header.receiver_pattern,
+                assumptions,
+                True,
+                span
+            ):
+                Ok(_): void
+                Err(error): failure = Some(error)
 
     match failure:
         Some(error): Err(error)
