@@ -7,10 +7,17 @@ modifier missing from the legend fails its test.
 ---
 import:
     bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
     json: Json(Text, Array, Object), render
+    path: Path, join, to_path
     test: TestSuite
     ../../src/common/analysis/check/check: analyze
-    ../../src/common/analysis/load/load: LibrarySource(EmbeddedLibrary), load_program_with_sources
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        PackagesSource(EmbeddedPackages, PackagesDirectory),
+        load_program_with_sources
     ../../src/common/syntax/source: SourceFile, root_module_id
     ../../src/lsp/positions: PositionEncoding(Utf8, Utf16)
     ../../src/lsp/tokens: TOKEN_LEGEND, analysed_identifiers, semantic_tokens
@@ -122,7 +129,7 @@ private ROOT: String = "/work/shapes.brp"
 private func analysed(text: String, imported: List[SourceFile]) -> List[DecodedToken]:
     sources = [{ path = ROOT, contents = text }].concat(imported)
 
-    match load_program_with_sources(ROOT, EmbeddedLibrary, sources, None):
+    match load_program_with_sources(ROOT, EmbeddedLibrary, EmbeddedPackages, sources, None):
         Ok(loaded):
             match analyze(loaded.program):
                 Ok(analysis):
@@ -584,6 +591,76 @@ func test_permission_names_are_coloured_as_default_library_enum_members() -> Boo
         )
 
 
+private func run_package_tokens_in(dir: Path) -> Result[Bool, String]:
+    pkg_src = match "demo/src".to_path():
+        Ok(rel): dir.join(rel)
+        Err(_): dir
+
+    pkg_file = match "demo.brp".to_path():
+        Ok(rel): pkg_src.join(rel)
+        Err(_): pkg_src
+
+    _ ?= create_directories(pkg_src).map_err(pure func(_): "mkdir")
+
+    _ ?= write_text(
+        pkg_file,
+        "record Tone { hz: Int }\n\npure func pitch(tone: Tone) -> Int:\n    tone.hz\n"
+    ).map_err(pure func(_): "write")
+
+    text =
+        |import:
+        |    demo as demos: Tone, pitch
+        |
+        |pure func main_pitch(tone: demos.Tone) -> Int:
+        |    pitch(tone)
+        |
+
+    match load_program_with_sources(
+        ROOT,
+        EmbeddedLibrary,
+        PackagesDirectory(dir.to_string()),
+        [{ path = ROOT, contents = text }],
+        None
+    ):
+        Ok(loaded):
+            match analyze(loaded.program):
+                Ok(analysis):
+                    identifiers = analysis.analysed_identifiers(loaded.sources, root_module_id())
+
+                    shown_tokens = text
+                        .decoded(text.semantic_tokens(root_module_id(), identifiers, Utf8))
+                        .map(shown)
+
+                    Ok(
+                        shown_tokens
+                            .contains("3:27 demos namespace defaultLibrary")
+                            .and(shown_tokens.contains("3:33 Tone type defaultLibrary"))
+                            .and(shown_tokens.contains("4:4 pitch function defaultLibrary"))
+                    )
+                Err(_):
+                    Ok(False)
+        Err(_):
+            Ok(False)
+
+
+-- Declarations imported from a first-party package carry the `defaultLibrary`
+-- modifier just like standard library declarations.
+func test_package_declarations_are_coloured_with_default_library_modifier() -> Bool:
+    allow FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp_root):
+                outcome: Result[Bool, String] = with_temporary_directory(
+                    tmp_root,
+                    "blorp-lsp-pkg-tokens-",
+                    run_package_tokens_in,
+                    pure func(_: TemporaryDirectoryError) -> String: "tmp"
+                )
+
+                outcome.get_or(False)
+
+
 TESTS: TestSuite = {
     description = "LSP semantic tokens",
     tests = [
@@ -628,6 +705,10 @@ TESTS: TestSuite = {
         (
             "permission names are coloured as default-library enum members",
             test_permission_names_are_coloured_as_default_library_enum_members
+        ),
+        (
+            "package declarations are coloured with defaultLibrary modifier",
+            test_package_declarations_are_coloured_with_default_library_modifier
         )
     ]
 }

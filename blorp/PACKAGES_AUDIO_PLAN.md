@@ -723,7 +723,7 @@ branch CI including 3-platform Seed fixpoint proof.
 | Landing | Scope | Production line ceiling | Self-compile cost ceiling |
 | --- | --- | --- | --- |
 | **W0** *(done)* | `standard_library/wav.brp` + `test_wav.brp` + `wav/round_trip.brp` e2e + `standard_library/README.md` + `test_permissions_audit.brp` (49 -> 50) | library `<= +400` net (`+400`); compiler `+0` | fixed-input C identical, allocs `+0`, insns `+0.0592%`; `effects/hello.brp` `+0` allocs |
-| **P0** | Compiler `blorp/packages/` mechanism (`ModuleKind`, `is_readonly_module`, `load.brp`, `assemble.brp`, `signatures.brp`, `permissions.brp`, `render*.brp`, `embed_library.brp`, `test_embed_library.brp`, `test_bootstrap.sh`, CLI `--packages-root`, `harness.brp`, `scripts/blorp-fixpoint`, LSP `blorp-package:///` + `editor/vscode/extension.js`, `blorp/README.md`) | compiler `<= +450` net (estimate — growth-audit trigger) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
+| **P0** | Compiler `blorp/packages/` mechanism (`ModuleKind`, `is_readonly_module`, `load.brp`, `assemble.brp`, `signatures.brp`, `permissions.brp`, `render*.brp`, `embed_library.brp`, `test_embed_library.brp`, `test_bootstrap.sh`, CLI `--packages-root`, `harness.brp`, `scripts/blorp-fixpoint`, LSP `blorp-package:///` + `editor/vscode/extension.js`, `blorp/README.md`) | compiler `<= +960` net (`+940`; raised from `+450` estimate by Keith 2026-12-06) | fixed-input C identical, allocs `+0`, insns `+0.0439%`, stage-2 C identical & `+0` allocs; `effects/hello.brp` `+0` allocs |
 | **P1** | Compiler `AudioOutput`/`AudioInput` permissions + `parse.brp` hint, `AudioOperation` IR & 15 `audio.*` output builtins (`AudioNative` gated to package `"audio"`), modular `AUDIO_RING_RUNTIME` + `AUDIO_BACKEND_RUNTIME` + post-`aggregates` `audio_push_frames_runtime`, `LinkRequirements` + conditional `-framework AudioToolbox` / `-ldl` in `blorp run` & `harness.brp`, direct-C `audio_suite.brp`, `blorp/README.md` | compiler `<= +700` net (estimate — growth-audit trigger) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
 | **P2a** | Seed rotation (`blorp/bootstrap.env` onto P1; can bundle native `float32.*` math rotation if landed before P2a) | `bootstrap.env` only (`+5 −5`) | `test_bootstrap.sh` + `scripts/blorp-fixpoint --prove` + `make test` + 7-job CI |
 | **P2b** | Create `blorp/packages/README.md`, `blorp/packages/audio/README.md`, `blorp/packages/audio/src/{audio,_protocol}.brp`, `blorp/packages/audio/examples/{tone,streaming_arpeggio,play_wav}.brp`, `blorp/Makefile` (`--packages` + `find` prereqs + `FORMAT_ROOTS`), `test_packages/` + silent `audio` e2e + compile-only demo checks + `NEXT.md` | packages `<= +320` net (excluding `examples/`) | fixed-input C identical, hello world `+0` allocs (packages are not in prelude) |
@@ -866,3 +866,73 @@ branch CI including 3-platform Seed fixpoint proof.
 
 **Code review**
 - Independent review returned 0 blockers, 2 should-fixes (`TruncatedData.to_string()` wording, full W0 results provenance in this plan), and 3 nits (`encoding_of` container width before `valid > bits` check, short-circuit `size < 40` before reading `cbSize` in `parse_tag`, and documenting `mask = 2^29` in `duration`); all 5 folded into the landing commit and re-gated with `make -C blorp test`.
+
+---
+
+## P0 results
+
+**Approved production budget revision**
+- Original ceiling: `<= +450` net lines (uncompiled sketch estimate; growth-audit trigger).
+- Initial implementation reached `+1,040` net lines across `blorp/src/` + `blorp/scripts/` and triggered a growth audit.
+- Three clean cuts removed `-102` net lines (bringing production net growth to `+938`):
+  1. Shared `is_package_identifier` in `blorp/src/common/utils/text.brp` (removed duplication between `load.brp` and `embed_library.brp`).
+  2. Deduplicated `LibraryFile`/`PackageFile` virtual-document arms in `blorp/src/lsp/server.brp` (`ReadonlyFile(VirtualDocument)`) and inlined single-use `roots_overlap` in `load.brp`.
+  3. Removed unrequested runtime disk-time symlink walk (`check_package_no_symlinks` / `package_symlink_diagnostic`) from `load.brp` (symlink rejection belongs in `embed_library.brp`, matching `standard_library/`).
+- Revised ceiling: **`<= +960` net lines** (`blorp/src/` + `blorp/scripts/`), approved by Keith on 2026-12-06.
+
+**Provenance**
+- Host: `Darwin 25.6.0 arm64` (macOS 26.7.1, Build 25G241)
+- C compiler: `Apple clang version 21.0.0 (clang-2100.3.34.2)`
+- Pinned seed: `blorp-seed-5f58c6a59213` (`5f58c6a59213d7b597a4516b43b32708bb07a357`)
+- Base revision: `ce6c59de2` (`origin/main`, after W0)
+- Measured code revision: `5edd80a3a` (subsequent review polish added `+2` lines on the `pkg/src/pkg` diagnostic path in `load.brp`, `start > 0` in `embed_library.brp`, `LSP_HELP` wording, docs, and tests, with zero hot-path or runtime-allocation impact)
+- Self-compile command: `blorp/scripts/self-compile-cost ce6c59de2 HEAD --rounds 3 --stage2 --output blorp/build/p0-self-compile-cost`
+- Raw samples directory: `blorp/build/p0-self-compile-cost`
+
+**Self-compile cost (`--rounds 3 --stage2`, `-O2` default)**
+
+| Metric | Base (`ce6c59de2`) | Candidate (`5edd80a3a`) | Delta |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | `15,516,656` | `15,516,656` | `+0` (`+0.0000%`) |
+| Fixed-input peak heap (bytes) | `225,203,791` | `225,205,791` | `+2,000` (`+0.0009%`) |
+| Fixed-input instructions (median of 3) | `15,464,635,092` | `15,471,418,425` | `+0.0439%` |
+| Own-source allocations | `15,516,656` | `15,631,547` | `+114,891` (`+0.7404%`) |
+| Own-source peak heap (bytes) | `225,203,790` | `226,528,626` | `+1,324,836` (`+0.5883%`) |
+| Own-source instructions (median of 3) | `15,462,185,083` | `15,576,660,877` | `+0.7404%` |
+| Stage-2 allocations | `15,516,656` | `15,516,656` | `+0` (`+0.0000%`) |
+| Stage-2 peak heap (bytes) | `225,203,794` | `225,203,794` | `+0` (`+0.0000%`) |
+| Stage-2 instructions (median of 3) | `15,457,149,069` | `15,459,370,770` | `+0.0144%` |
+
+- Fixed-input C identity: **identical** (`base 5109f37e30a40b38`, `candidate 5109f37e30a40b38`).
+- Stage-2 fixed-input C identity: **identical** (`base 5109f37e30a40b38`, `candidate 5109f37e30a40b38`).
+- Raw instruction samples (`blorp/build/p0-self-compile-cost/fixed-input-instructions.txt`):
+  - base: `15,474,664,108`, `15,464,635,092`, `15,461,938,455`
+  - candidate: `15,485,527,765`, `15,471,418,425`, `15,467,091,550`
+- Raw instruction samples (`blorp/build/p0-self-compile-cost/own-source-instructions.txt`):
+  - base: `15,458,144,504`, `15,462,693,694`, `15,462,185,083`
+  - candidate: `15,572,254,853`, `15,587,877,483`, `15,576,660,877`
+- Raw instruction samples (`blorp/build/p0-self-compile-cost/stage-2-instructions.txt`):
+  - base: `15,485,701,173`, `15,457,024,695`, `15,457,149,069`
+  - candidate: `15,471,382,585`, `15,459,256,920`, `15,459,370,770`
+
+**Matched non-package fixture check (`blorp/test/test_compile/fixtures/effects/hello.brp`)**
+- Compilers linked identically with `clang -O1 -DBLORP_MEMORY_DIAGNOSTICS=1` from `own-source-base.c` (`ce6c59de2`) and `own-source-candidate.c` (`5edd80a3a`):
+  - Embedded default: base `48,131` allocs (`0` leaked, peak `1,758,448` B) -> candidate `48,131` allocs (`0` leaked, **`+0` allocs**, peak `1,758,784` B); C SHA-256 **identical** (`a174f9c7cbe4f1a65028bc1e24393165c64b582c9078967faf316caeb5048777`).
+  - `--library-root blorp/standard_library`: base `48,110` allocs (`0` leaked, peak `1,845,247` B) -> candidate `48,110` allocs (`0` leaked, **`+0` allocs**, peak `1,845,583` B); C SHA-256 **identical** (`a174f9c7cbe4f1a65028bc1e24393165c64b582c9078967faf316caeb5048777`).
+
+**Line counts**
+- Production (`blorp/src/` + `blorp/scripts/`): **`+1,228 / -288` (`+940` net**, ceiling `<= +960`):
+  - `load.brp` `+543`, `embed_library.brp` `+164`, `lsp/server.brp` `+57`, `compile_command.brp` `+39`, `utils/text.brp` `+27`, `run_command.brp` `+25`, `lsp/protocol.brp` `+22`, `syntax/source.brp` `+17`, `lsp/lsp_command.brp` `+14`, `assemble.brp` `+12`, `render_permissions.brp` `+11`, `permissions.brp` `+8`, `errors.brp` `+1`, `render.brp` `+0`, `lsp/tokens.brp` `+0`.
+- Tests (`blorp/test/`): `+2,276 / -158` (`+2,118` net), including new `blorp/test/test_common/test_analysis/test_load/test_packages.brp` (`+1,157`), expanded `test_server.brp`, `test_tokens.brp`, `test_protocol.brp`, `test_command_line.brp`, `cli.brp`, `test_embed_library.brp`, `test_source.brp`, `test_text.brp`, `test_bootstrap.sh`, `harness.brp`, and mechanical `append_module` / `load_program*` signature updates.
+- Docs, editor & tooling: `blorp/README.md` (`+63 / -43`), `editor/vscode/extension.js` (`+2`), `scripts/blorp-fixpoint` (`+8 / -2`), and this plan update.
+
+**Mutation oracle (verified failing before restoring)**
+- Removed `is_standard_library()` -> `PackageModule` rejection in `blorp/src/common/analysis/load/load.brp` (`import_diagnostic`): `test_packages.brp` failed `import admission matrix rejects every forbidden edge for bare and relative imports` (1 of 9 failed; both bare and relative stdlib-imports-package checks reported `expected load failure [the standard library cannot import from first-party packages], but succeeded`). Restored cleanly and verified 9/9 passing.
+
+**Code review**
+- Independent review returned 0 blockers, 2 should-fixes (`pkg/src/pkg` help suggesting `pkg` rather than redundant `pkg/pkg` + test case; mentioning first-party packages in Permissions/LSP README sentences and updating `load_program_with_sources` signature), and 3 nits (`has_library_suffix` `start > 0` for bare `.brp` + test case; mentioning embedded packages in `LSP_HELP` and `cli.brp`; `_ ?=` cleanup in `test_packages.brp`); all 5 folded into the landing commit and re-gated across all three local gates below.
+
+**Gates (final commit)**
+- `bash blorp/test/test_bootstrap/test_bootstrap.sh`: exit 0 (`39 tests passed`).
+- `scripts/blorp-fixpoint --prove`: exit 0 (`seed == a == b == c` SHA-256 `6f85e6a2d407ba20291ebe1bd31f47543ef5851dcd922591943198cd232169ca`, `831/831` maintained fixtures identical under A and B; log: `blorp/build/p0-fixpoint.log`).
+- `make -C blorp test`: exit 0 (`format-check` clean, `4,691` `[PASS]`, `0` `[FAIL]`, `0` ceiling failures, `0` leaks; log: `blorp/build/p0-final-review-test.log`).

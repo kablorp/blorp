@@ -5,8 +5,11 @@ literal byte for byte, whatever bytes the file holds.
 ---
 import:
     bool: and, or
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    path: Path, to_path
+    process: Exit(Exited), capture, command, find_program
     test: TestSuite
-    ../../scripts/embed_library: library_rows, render_embedded_library
+    ../../scripts/embed_library: library_rows, package_rows, render_embedded_library
     ../../src/common/analysis/assemble: parsed_contents
     ../../src/common/analysis/ids: inventory_constants, inventory_functions
     ../../src/common/syntax/lex: lex
@@ -19,6 +22,7 @@ import:
         ParsedMatchArm,
         ParsedPattern(PatternLiteral, PatternWildcard),
         ValueExpression
+    ../driver/file_access: make_directories, write_file
     ../support/input: parse
 
 
@@ -80,18 +84,41 @@ private pure func is_wildcard(arm: ParsedMatchArm) -> Bool:
         _: False
 
 
--- The module the generator rendered, read back through the production parser.
-private record Rendered {
+-- One rendered table (function arms + path list) read back through the parser.
+private record RenderedTable {
     files: List[(String, String)],
     wildcard_arms: Int,
     paths: List[String]
 }
 
 
-private pure func rendered_module(files: List[(String, String)]) -> Option[Rendered]:
-    match render_embedded_library(files):
+private record Rendered {
+    library: RenderedTable,
+    packages: RenderedTable
+}
+
+
+private pure func rendered_module(
+    library_files: List[(String, String)],
+    package_files: List[(String, String)]
+) -> Option[Rendered]:
+    match render_embedded_library(library_files, package_files):
         Err(_): None
         Ok(text): parsed_module(text)
+
+
+private pure func table_from(body: ParsedBody, value: ExpressionBase) -> Option[RenderedTable]:
+    match (body, value):
+        (ParsedMatchBody(match_body), ListExpression(elements)):
+            Some({
+                files = file_arms(match_body.arms),
+                wildcard_arms = match_body.arms
+                    .filter(is_wildcard)
+                    .length(),
+                paths = string_elements(elements)
+            })
+        _:
+            None
 
 
 private pure func parsed_module(text: String) -> Option[Rendered]:
@@ -108,16 +135,19 @@ private pure func parsed_module(text: String) -> Option[Rendered]:
                     declarations = parsed_contents(parsed).declarations
 
                     match (inventory_functions(declarations), inventory_constants(declarations)):
-                        ([function], [constant]):
-                            match (function.declaration.body, constant.declaration.value.base):
-                                (ParsedMatchBody(match_body), ListExpression(elements)):
-                                    Some({
-                                        files = file_arms(match_body.arms),
-                                        wildcard_arms = match_body.arms
-                                            .filter(is_wildcard)
-                                            .length(),
-                                        paths = string_elements(elements)
-                                    })
+                        ([lib_fn, pkg_fn], [lib_paths, pkg_paths]):
+                            match (
+                                table_from(
+                                    lib_fn.declaration.body,
+                                    lib_paths.declaration.value.base
+                                ),
+                                table_from(
+                                    pkg_fn.declaration.body,
+                                    pkg_paths.declaration.value.base
+                                )
+                            ):
+                                (Some(library), Some(packages)):
+                                    Some({ library = library, packages = packages })
                                 _:
                                     None
                         _:
@@ -138,29 +168,72 @@ private pure func same_files(left: List[(String, String)], right: List[(String, 
     same
 
 
+private pure func package_sample() -> List[(String, String)]:
+    [("demo/src/_priv.brp", "x = 1\n"), ("demo/src/demo.brp", TRICKY)]
+
+
 pure func test_every_file_decodes_to_its_exact_text() -> Bool:
-    match rendered_module(sample()):
-        Some(rendered): same_files(rendered.files, sample())
-        None: False
+    match rendered_module(sample(), package_sample()):
+        Some(rendered):
+            and(
+                same_files(rendered.library.files, sample()),
+                same_files(rendered.packages.files, package_sample())
+            )
+        None:
+            False
 
 
 pure func test_the_module_ends_in_a_wildcard_arm_and_lists_every_path() -> Bool:
-    match rendered_module(sample()):
+    match rendered_module(sample(), package_sample()):
         Some(rendered):
-            and(rendered.wildcard_arms == 1, rendered.paths == ["a.brp", "b.brp", "c.brp"])
+            and(
+                and(
+                    rendered.library.wildcard_arms == 1,
+                    rendered.library.paths == ["a.brp", "b.brp", "c.brp"]
+                ),
+                and(
+                    rendered.packages.wildcard_arms == 1,
+                    rendered.packages.paths == ["demo/src/_priv.brp", "demo/src/demo.brp"]
+                )
+            )
         None:
             False
 
 
 pure func test_no_files_render_a_module_with_only_the_wildcard_arm() -> Bool:
-    match rendered_module([]):
+    match rendered_module([], []):
         Some(rendered):
             and(
-                rendered.files.is_empty(),
-                and(rendered.wildcard_arms == 1, rendered.paths.is_empty())
+                and(
+                    rendered.library.files.is_empty(),
+                    and(rendered.library.wildcard_arms == 1, rendered.library.paths.is_empty())
+                ),
+                and(
+                    rendered.packages.files.is_empty(),
+                    and(rendered.packages.wildcard_arms == 1, rendered.packages.paths.is_empty())
+                )
             )
         None:
             False
+
+
+pure func test_top_level_name_collision_with_library_is_rejected() -> Bool:
+    file_collision = render_embedded_library([("time.brp", "")], [("time/src/time.brp", "")])
+
+    folder_collision = render_embedded_library([("files/read.brp", "")], [
+        ("files/src/files.brp", "")
+    ])
+
+    and(
+        (
+            file_collision
+            == Err("module name `time` exists in both the standard library and packages")
+        ),
+        (
+            folder_collision
+            == Err("module name `files` exists in both the standard library and packages")
+        )
+    )
 
 
 private FIRST_PRINTABLE_BYTE: UInt8 = 32
@@ -177,7 +250,7 @@ private pure func is_allowed_byte(byte: UInt8) -> Bool:
 -- The rendered text, or the empty String when rendering failed; the other tests
 -- fail on that, since an empty text has no generated notice.
 private pure func rendered_text() -> String:
-    match render_embedded_library(sample()):
+    match render_embedded_library(sample(), package_sample()):
         Ok(text): text
         Err(_): ""
 
@@ -219,6 +292,93 @@ func test_a_nested_library_is_listed_by_relative_path_in_byte_order() -> Bool:
             Err(_): False
 
 
+private func make_symlink(target: String, link: String) -> Result[Void, String]:
+    ln ?= find_program("ln").map_err(pure func(error): "ln: ${error}")
+    captured ?= capture(command(ln, ["-s", target, link])).map_err(pure func(error): "ln: ${error}")
+
+    if captured.exit == Exited(0):
+        Ok(void)
+    else:
+        Err("ln failed: ${captured.stderr}")
+
+
+private func with_temp_root(body: (String) -> Result[Bool, String]) -> Bool:
+    allow FileRead, FileWrite, Process:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(parent):
+                match with_temporary_directory(
+                    parent,
+                    "blorp-embed-test-",
+                    func(directory: Path): body(directory.to_string()),
+                    pure func(error: TemporaryDirectoryError) -> String: "${error}"
+                ):
+                    Ok(passed): passed
+                    Err(_): False
+
+
+private func check_package_rows_walks_only_src(root: String) -> Result[Bool, String]:
+    _ ?= make_directories("${root}/demo/src/sub")
+    _ ?= make_directories("${root}/demo/examples")
+    _ ?= write_file("${root}/README.md", "# packages\n")
+    _ ?= write_file("${root}/demo/README.md", "# demo\n")
+    _ ?= write_file("${root}/demo/src/demo.brp", "VALUE: Int = 1\n")
+    _ ?= write_file("${root}/demo/src/_priv.brp", "PRIV: Int = 2\n")
+    _ ?= write_file("${root}/demo/src/sub/extra.brp", "EXTRA: Int = 3\n")
+    _ ?= write_file("${root}/demo/src/notes.txt", "ignore\n")
+    _ ?= write_file("${root}/demo/src/.brp", "ignore\n")
+    _ ?= write_file("${root}/demo/examples/run.brp", "func main() -> Int:\n    0\n")
+
+    match package_rows(root):
+        Ok(rows):
+            Ok(
+                (
+                    rows.map(row_path)
+                    == ["demo/src/_priv.brp", "demo/src/demo.brp", "demo/src/sub/extra.brp"]
+                )
+            )
+        Err(_):
+            Ok(False)
+
+
+func test_package_rows_walks_only_src_and_skips_examples_and_readme() -> Bool:
+    with_temp_root(check_package_rows_walks_only_src)
+
+
+private func check_package_rows_rejects_symlinks(root: String) -> Result[Bool, String]:
+    outside = "${root}/outside"
+    pkgs_file = "${root}/pkgs_file"
+    pkgs_dir = "${root}/pkgs_dir"
+    pkgs_src = "${root}/pkgs_src"
+    _ ?= make_directories(outside)
+    _ ?= write_file("${outside}/secret.brp", "SECRET: Int = 1\n")
+    _ ?= make_directories("${pkgs_file}/demo/src")
+    _ ?= make_symlink("${outside}/secret.brp", "${pkgs_file}/demo/src/link.brp")
+    _ ?= make_directories("${pkgs_dir}/demo/src")
+    _ ?= make_symlink(outside, "${pkgs_dir}/demo/src/sub")
+    _ ?= make_directories("${pkgs_src}/demo")
+    _ ?= make_symlink(outside, "${pkgs_src}/demo/src")
+
+    file_rejected = match package_rows(pkgs_file):
+        Err(message): message == "${pkgs_file}/demo/src/link.brp is a symbolic link"
+        Ok(_): False
+
+    dir_rejected = match package_rows(pkgs_dir):
+        Err(message): message == "${pkgs_dir}/demo/src/sub is a symbolic link"
+        Ok(_): False
+
+    src_rejected = match package_rows(pkgs_src):
+        Err(message): message == "${pkgs_src}/demo/src is a symbolic link"
+        Ok(_): False
+
+    Ok(and(file_rejected, and(dir_rejected, src_rejected)))
+
+
+func test_package_rows_rejects_file_and_directory_symlinks_under_src() -> Bool:
+    with_temp_root(check_package_rows_rejects_symlinks)
+
+
 TESTS: TestSuite = {
     description = "Blorp embedded library generator",
     tests = [
@@ -235,10 +395,22 @@ TESTS: TestSuite = {
             "no files render a module with only the wildcard arm",
             test_no_files_render_a_module_with_only_the_wildcard_arm
         ),
+        (
+            "top-level bare name collision with library is rejected",
+            test_top_level_name_collision_with_library_is_rejected
+        ),
         ("the module holds no raw control bytes", test_the_module_holds_no_raw_control_bytes),
         (
             "the module starts with its generated notice",
             test_the_module_starts_with_its_generated_notice
+        ),
+        (
+            "package rows walks only src and skips examples and README",
+            test_package_rows_walks_only_src_and_skips_examples_and_readme
+        ),
+        (
+            "package rows rejects file and directory symlinks under src",
+            test_package_rows_rejects_file_and_directory_symlinks_under_src
         )
     ]
 }

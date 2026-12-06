@@ -38,7 +38,7 @@ clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 output.c -o program -lm -lpth
 Without `-o` the C goes to the input's name with `.c` in the current directory.
 Pass `--release` to elide `debug.log` calls.
 
-`blorp run [--cc PATH] [--release] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
+`blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
 compiles the program, links it at `-O0` (or `-O2` with `--release`, which also
 elides `debug.log` calls) with `cc` (found on `PATH`, or `--cc`) in
 a temporary directory under `/tmp`, runs it on the terminal and removes the
@@ -50,9 +50,13 @@ compiler that cannot start is 3, and C that fails to compile or link is 4.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
-embedded copy, as the tests and the compiler's own build do. The embedded copy
-is the text of `blorp/standard_library` at the last `make -C blorp compiler`;
-diagnostics name its files `<standard library>/list.brp`.
+embedded copy, as the tests and the compiler's own build do; passing `--library-root`
+alone disables packages unless `--packages-root DIRECTORY` is also given.
+`--packages-root DIRECTORY` compiles against first-party packages in that directory
+instead of the embedded copy; the library and packages roots must not overlap.
+The embedded copies are the text of `blorp/standard_library` (and any embedded
+first-party packages) at the last `make -C blorp compiler`; diagnostics name their
+files `<standard library>/list.brp` and `<packages>/<pkg>/src/<pkg>.brp`.
 The exit status is 0 on success, 1 when the code needs fixing (a diagnostic, a
 file that does not parse, a file `--check` would reformat), 2 for bad usage, 3
 when a path could not be read or written, and 4 for a fault in blorp itself.
@@ -1631,15 +1635,27 @@ Result.
 The error is "two functions named lines can accept the same receiver"; give
 the function another name.
 
-Library modules receive no prelude, and cannot import user modules. Instead,
-every library module receives the `methods` selections of
-[`_methods`](standard_library/_methods.brp): the methods of Option, Result and
-Bool, without their names. The modules `_methods` imports (`option`, `result`
-and `bool`) do not receive it, since it is built from them. If one of them
-imported another library module, it would close a cycle through `_methods`,
-which is rejected like any other. No module may import `_methods` ("_methods cannot be
-imported explicitly"), and it cannot be an application root. Any module may
-import the foundation module as `_base`.
+Library modules receive no prelude, and cannot import user modules or
+first-party packages. Instead, every library module receives the `methods`
+selections of [`_methods`](standard_library/_methods.brp): the methods of
+Option, Result and Bool, without their names. The modules `_methods` imports
+(`option`, `result` and `bool`) do not receive it, since it is built from them.
+If one of them imported another library module, it would close a cycle through
+`_methods`, which is rejected like any other. No module may import `_methods`
+("_methods cannot be imported explicitly"), and it cannot be an application
+root. User and standard library modules may import the foundation module as
+`_base`.
+
+First-party packages live under `blorp/packages/<pkg>/src/` and share the bare
+import namespace (`import: <pkg>` resolves `<pkg>/src/<pkg>.brp` and
+`import: <pkg>/<sub>` resolves `<pkg>/src/<sub>.brp`, omitting `src/` and
+forbidding redundant `<pkg>/<pkg>` or top-level name collisions with
+`standard_library/`). Package modules receive the prelude automatically and
+cannot import `_base`, `_`-prefixed internal standard-library modules, user
+modules, or another package's `_`-prefixed internal modules; they also cannot
+use `allow` or `disallow`, nor declare standard-library OS builtins. Any file
+outside `<pkg>/src/` (such as `<pkg>/examples/*.brp`) is an ordinary user
+module and is excluded from compiler embedding.
 
 ### Dict
 
@@ -1698,9 +1714,9 @@ and `Foreign` are reserved for future operations).
   uses `allow` for permissions the enclosing `allow` does not grant or has
   `disallow`ed.
 - **Placement rules**: `allow` and `disallow` are rejected in standard library
-  modules, in `pure` functions and `pure` lambdas, in constant initializers, and
-  inside `concurrent:` tasks (an `allow` block may wrap a `concurrent:` block, or
-  a pure task needs none).
+  and first-party package modules, in `pure` functions and `pure` lambdas, in
+  constant initializers, and inside `concurrent:` tasks (an `allow` block may
+  wrap a `concurrent:` block, or a pure task needs none).
 - **Higher-order and trait propagation**: the checker tracks required permissions
   through function values, closures, constants, records/unions carrying callables,
   generic functions, and trait implementations, and reports the full call chain
@@ -2270,21 +2286,24 @@ Header field names are case-insensitive; repeating `Content-Length` ends the
 session with a framing error even when its spellings differ in case.
 
 Each open file is the root of its own program: the file, the modules it
-imports and the standard library built into blorp, which every analysis reads,
-as `blorp compile` does. A library declaration is a `blorp-library:` location,
-such as `blorp-library:///console/output.brp`: the file's path below the
-library root, percent-encoded, with no host. A client may leave out the empty
-authority, as in `blorp-library:/console/output.brp`, which names the same
-file. The server serves these files with
-LSP 3.18's `workspace/textDocumentContent`, so it needs a client that sends the
-`workspace.textDocumentContent` capability in `initialize`; it then answers
-`capabilities.workspace.textDocumentContent` with the scheme `blorp-library`.
+imports, the standard library and any embedded first-party packages built into
+blorp, which every analysis reads, as `blorp compile` does. A library
+declaration is a `blorp-library:` location, such as
+`blorp-library:///console/output.brp`, and a first-party package declaration is
+a `blorp-package:` location, such as `blorp-package:///audio/src/audio.brp`:
+each holds the file's path below its root, percent-encoded, with no host. A
+client may leave out the empty authority (`blorp-library:/console/output.brp`,
+`blorp-package:/audio/src/audio.brp`), which names the same file. The server
+serves these files with LSP 3.18's `workspace/textDocumentContent`, so it needs
+a client that sends the `workspace.textDocumentContent` capability in
+`initialize`; it then answers `capabilities.workspace.textDocumentContent` with
+the schemes `blorp-library` and `blorp-package`.
 The text never changes, so the server sends no refresh. A request for a URI
-that is not a library file, or names none, gets error -32602 saying why. With a
-client that lacks the capability, definitions into the library are `null` and
-references leave out the library's uses; nothing else changes. The server
-writes no files. If the working directory cannot be read, it says so on standard
-error and ends with status 3.
+that is neither a library nor a package file, or names none, gets error -32602
+saying why. With a client that lacks the capability, definitions into libraries
+or packages are `null` and references leave out their uses; nothing else
+changes. The server writes no files. If the working directory cannot be read,
+it says so on standard error and ends with status 3.
 A file is analysed when it is opened, with the other open files' unsaved text
 in place of their saved text. Edits are not analysed as they are typed.
 Editing a file makes every program that read it stale. Opening or closing a
@@ -2309,8 +2328,9 @@ when the editor supports it, so that the importer's colours and errors update
 without an edit of its own; the server ignores the editor's answer. A file
 that several open programs report in shows the diagnostics of the one analysed
 last; when that program stops reporting there, or its file is closed, the file
-shows what the others last reported. An error inside the standard library is
-shown at the start of the open file, led by the file's path below the library root.
+shows what the others last reported. An error inside the standard library or a
+first-party package is shown at the start of the open file, led by the file's
+path below its root.
 Modules that import the open file are not part of its program, so their errors
 show only when they are opened themselves.
 The server ends with status 0 after `shutdown` then `exit`, and 1 for an
@@ -2332,10 +2352,10 @@ in a module that imports the file are not found, nor are uses in library code
 the program does not call, which is not checked. While a file's program fails
 to load or check, it is served from the last analysis of that program that
 checked, as described below; a program that never checked has no
-definitions (`null`) and no references (`[]`). A
-library file the editor opens, after a definition led there, is not the root of a
-program: it gets the lexer's tokens and no diagnostics, no definitions, no
-references and no hover. Built-in permission names in `allow` and `disallow`
+definitions (`null`) and no references (`[]`). A standard library or
+first-party package file the editor opens, after a definition led there, is not
+the root of a program: it gets the lexer's tokens and no diagnostics, no
+definitions, no references and no hover. Built-in permission names in `allow` and `disallow`
 headers have no declaration, so definition is `null` and references are `[]`.
 
 `textDocument/hover` shows markdown summaries for declared functions (purity,
@@ -2413,8 +2433,8 @@ implementation; a `type`; a trait, as an `interface`; a field, as a
 `typeParameter`; a `parameter`;
 a local or a constant, as a `variable`; or a module alias, as a `namespace`.
 A declaration has the modifier `declaration`, an immutable binding or a
-constant `readonly`, anything the standard library declares or the language
-builds in `defaultLibrary`, and a `---` block `documentation`. A string with
+constant `readonly`, anything the standard library or a first-party package
+declares or the language builds in `defaultLibrary`, and a `---` block `documentation`. A string with
 values in it is coloured in pieces around each `${…}`, and a token that spans
 lines is sent once per line. A file whose program never checked gets only the lexer's tokens, and a file
 that does not lex gets those before its first error. The names in an import path (its `..` and `/` are
@@ -2495,10 +2515,10 @@ keeps the open documents and answers one message at a time, joining a name's
 use to its declaration for definitions and references, and when a document
 needs analysing it asks the transport, `lsp_command.brp`. For each request the
 transport loads that root with the open documents as snapshots and the
-embedded library, runs `analyze` and hands the files read and the analysis or
-its diagnostics back as data. The server names a library location by the
-loader's `library_relative_path`, and answers a content request from the
-embedded library's table.
+embedded library and packages, runs `analyze` and hands the files read and the
+analysis or its diagnostics back as data. The server names library and package
+locations by the loader's `library_relative_path` and `package_relative_path`,
+and answers content requests from the embedded library and package tables.
 
 The output is replaced atomically, as by
 [`write_text`](standard_library/README.md#the-file-modules): a symlinked output
@@ -2525,7 +2545,7 @@ the output may already be new.
    prelude, `_methods.brp` and every imported module once per logically normalized path
    (symlinks are not resolved), lexes and parses each, and publishes the
    `ParsedProgram` with the source inventory diagnostics render from.
-   `load_program_with_sources(root_path, library, sources)` accepts frozen
+   `load_program_with_sources(root_path, library, packages, sources, probe)` accepts frozen
    `SourceFile` contents for file-backed modules, including unsaved files.
    Paths use the same working directory and lexical normalization as loading;
    duplicate normalized paths and NUL-containing caller paths reject through

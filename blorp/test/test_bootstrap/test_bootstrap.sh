@@ -97,8 +97,11 @@ SEED
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'built\n' >>"$TEST_CC_LOG"
-if [ "$#" = 2 ] && [ -d "$1" ]; then
-	# The generator: embed_library LIBRARY_ROOT OUTPUT.
+if [ "$#" -ge 2 ] && [ -d "$1" ]; then
+	# The generator: embed_library LIBRARY_ROOT OUTPUT [--packages PACKAGES_ROOT].
+	if [ "$#" -gt 2 ]; then
+		[ "$#" = 4 ] && [ "$3" = --packages ] && [ -d "$4" ] || exit 2
+	fi
 	printf '%s\n' '-- fake embedded library' >"$2"
 fi
 if [ "${1:-}" = compile ]; then
@@ -379,6 +382,14 @@ rm "$fixture/blorp/standard_library/nested/deep.brp"
 make -s -C "$fixture/blorp" BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'build after a nested library file was deleted'; }
 cmp -s "$TEST_CC_LOG" "$scratch/expected" || { cat "$TEST_CC_LOG" >&2; fail 'a deleted nested library file must regenerate the module'; }
 pass 'the embedded library module is regenerated only when its inputs change'
+
+mkdir -p "$scratch/packages/demo/src"
+"$generated/embed_library" "$fixture/blorp/standard_library" "$scratch/with_packages.brp" --packages "$scratch/packages"
+[ -s "$scratch/with_packages.brp" ] || fail 'generator with --packages did not write output'
+if "$generated/embed_library" "$fixture/blorp/standard_library" "$scratch/bad_packages.brp" --packages "$scratch/missing_packages"; then
+	fail 'generator accepted missing --packages directory'
+fi
+pass 'the embedded library generator accepts optional --packages'
 
 : >"$TEST_CC_LOG"
 make -s -C "$fixture/blorp" link-test-compiler BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'standalone diagnostic link'; }

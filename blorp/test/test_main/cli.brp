@@ -69,20 +69,22 @@ private FORMAT_HELP: String =
 
 
 private COMPILE_HELP: String =
-    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--library-root DIRECTORY]
-    |       blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c [--release] [--library-root DIRECTORY]
+    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
+    |       blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
     |
     |Writes the C for INPUT.brp and the modules it imports. Without -o the C goes
     |to the input's name with .c, in the current directory: blorp compile
     |src/main.brp writes ./main.c.
     |
     |options:
-    |  -o OUTPUT.c              where to write the C (required with --test-suite)
-    |  --release                elide debug.log calls
-    |  --library-root DIRECTORY use this standard library directory instead of the one
-    |                           built into blorp
-    |  --test-suite             compile the listed test suite files into one program
-    |  -h, --help               show this help
+    |  -o OUTPUT.c               where to write the C (required with --test-suite)
+    |  --release                 elide debug.log calls
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --packages-root DIRECTORY use this first-party packages directory instead of the
+    |                            ones built into blorp
+    |  --test-suite              compile the listed test suite files into one program
+    |  -h, --help                show this help
 
 
 private LSP_HELP: String =
@@ -90,7 +92,7 @@ private LSP_HELP: String =
     |
     |Serves the Language Server Protocol on standard input and output, for an
     |editor to start. Each open .brp file is the root of its own program: the
-    |file, the modules it imports and the standard library.
+    |file, the modules it imports, the standard library and embedded packages.
     |
     |options:
     |  -h, --help  show this help
@@ -406,6 +408,60 @@ private func a_library_root_wins_over_the_embedded_library(
     )
 
     expect_output(embedded, "", "")
+
+
+private func compile_with_packages_root_and_missing_hint(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_packages"
+    pkgs = "${prefix}_pkgs"
+    _ ?= make_directories("${pkgs}/demo/src")
+    _ ?= written("${pkgs}/demo/src/_helper.brp", "pure func secret() -> Int:\n    40\n")
+
+    _ ?= written(
+        "${pkgs}/demo/src/demo.brp",
+        "import:\n    ./_helper: secret\n\npure func answer() -> Int:\n    secret() + 2\n"
+    )
+
+    source = prefix + ".brp"
+    _ ?= written(source, "import:\n    demo: answer\n\nfunc main() -> Int:\n    answer()\n")
+
+    output ?= run(
+        compiler,
+        [
+            "compile",
+            source,
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            pkgs,
+            "-o",
+            prefix + ".c"
+        ],
+        prefix + "_ok",
+        0
+    )
+
+    _ ?= expect_output(output, "", "")
+    generated ?= read_file(prefix + ".c")
+
+    _: Void ?= if generated.has_text("demo.answer"):
+        Ok(void)
+    else:
+        Err("compiled package C did not include demo.answer")
+
+    missing ?= run(
+        compiler,
+        ["compile", source, "--library-root", LIBRARY_ROOT, "-o", prefix + "_missing.c"],
+        prefix + "_missing",
+        EXIT_REJECTED
+    )
+
+    if missing.stderr.has_text("--packages-root DIRECTORY"):
+        Ok(void)
+    else:
+        Err("expected --packages-root DIRECTORY hint, got stderr: ${missing.stderr}")
 
 
 -- format on a file
@@ -1197,7 +1253,7 @@ private func lsp_keeps_an_analysis_across_an_unchanged_open_and_close(
 private LSP_INITIALIZE_FETCHING: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]},\"workspace\":{\"textDocumentContent\":{}}}}}"
 
 
-private LSP_FETCHING_REPLY: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"blorp-library\"]}}}}}"
+private LSP_FETCHING_REPLY: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":1},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"interface\",\"enumMember\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"function\",\"method\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"documentation\"]},\"full\":true},\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"blorp-library\",\"blorp-package\"]}}}}}"
 
 
 -- The editor goes to the definition of a local call, then of `print`, which
@@ -2015,6 +2071,12 @@ func suite(compiler: String, work_directory: String) -> TestSuite:
             (
                 "compile succeeds on scripts/embed_library.brp with the compiler under test",
                 func(): reported(compile_embed_library_succeeds(compiler, work_directory))
+            ),
+            (
+                "compile supports --packages-root and hints when --library-root disables packages",
+                func(): reported(
+                    compile_with_packages_root_and_missing_hint(compiler, work_directory)
+                )
             )
         ]
     }

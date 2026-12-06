@@ -1,0 +1,1157 @@
+---
+Tests for first-party package loading, strict trust roots, import admission,
+bare-import resolution, collision rejection, `ParsedModuleRow.package_name`,
+and checker boundaries (`allow`/`disallow`, stdlib builtins, orphan traits).
+---
+import:
+    bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
+    path: Path, join, parent, to_path
+    test: TestSuite
+    ../../../../src/common/analysis/assemble:
+        EMPTY_ASSEMBLY,
+        ParsedModuleRow,
+        append_module,
+        assembly_names,
+        parsed_contents
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LayoutError(OverlappingRoots),
+        LibraryLayout,
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        embedded_package_stem_ambiguity,
+        library_layout,
+        load_program,
+        load_program_with_sources,
+        module_role,
+        package_name,
+        package_relative_path
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/parse: parse_module
+    ../../../../src/common/syntax/source:
+        ModuleKind(UserModule, PackageModule, InternalPackageModule),
+        SourceFile,
+        is_standard_library,
+        module_source,
+        root_module_id
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private WORK: String = "/work"
+
+
+private pure func make_layout(
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LibraryLayout, String]:
+    match WORK.to_path():
+        Err(_):
+            Err("invalid working directory")
+        Ok(dir):
+            match library_layout(library, packages, dir):
+                Ok(layout): Ok(layout)
+                Err(OverlappingRoots(_, _)): Err("overlapping")
+                Err(_): Err("other layout error")
+
+
+private pure func is_overlapping(library: LibrarySource, packages: PackagesSource) -> Bool:
+    make_layout(library, packages) == Err("overlapping")
+
+
+private pure func path_under(base: Path, relative: String) -> Path:
+    match relative.to_path():
+        Ok(rel): base.join(rel)
+        Err(_): base
+
+
+private func write_tree_file(
+    base: Path,
+    relative: String,
+    contents: String
+) -> Result[Path, String]:
+    full = base.path_under(relative)
+    _ ?= create_directories(full.parent()).map_err(pure func(_): "mkdir failed")
+    _ ?= write_text(full, contents).map_err(pure func(_): "write failed")
+    Ok(full)
+
+
+private func in_temp_dir(prefix: String, body: (Path) -> Result[Bool, String]) -> Bool:
+    allow Console, FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp):
+                match with_temporary_directory(
+                    tmp,
+                    prefix,
+                    body,
+                    pure func(_: TemporaryDirectoryError) -> String: "tmp failed"
+                ):
+                    Ok(passed):
+                        passed
+                    Err(message):
+                        print_error(message)
+                        False
+
+
+private func load_expecting_diagnostic(
+    root: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    overrides: List[SourceFile],
+    expected_message: String,
+    expected_help: String
+) -> Bool:
+    match load_program_with_sources(root, library, packages, overrides, None):
+        Ok(_):
+            allow Console:
+                print_error("expected load failure [${expected_message}], but succeeded")
+
+            False
+        Err(LoadingFailed(failure)):
+            ok = (failure.diagnostic.message == expected_message).and(
+                failure.diagnostic.help == expected_help
+            )
+
+            if not(ok):
+                allow Console:
+                    print_error(
+                        "unexpected diagnostic:\n  got msg:  ${failure.diagnostic.message}\n  exp msg:  ${expected_message}\n  got help: ${failure.diagnostic.help}\n  exp help: ${expected_help}"
+                    )
+
+            ok
+        Err(_):
+            allow Console:
+                print_error("expected LoadingFailed for [${expected_message}]")
+
+            False
+
+
+private func check_expecting_fragments(
+    root: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    overrides: List[SourceFile],
+    fragments: List[String]
+) -> Bool:
+    match load_program_with_sources(root, library, packages, overrides, None):
+        Err(LoadingFailed(failure)):
+            allow Console:
+                print_error(
+                    (
+                        "expected check failure, got load failure:\n"
+                        + failure.sources.render_diagnostics(
+                            failure.diagnostic.singleton_diagnostic()
+                        )
+                    )
+                )
+
+            False
+        Err(_):
+            False
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_):
+                    allow Console:
+                        print_error("expected check failure, but succeeded")
+
+                    False
+                Err(failure):
+                    rendered = loaded.sources.render_diagnostics(failure.render_failure())
+                    var ok: Bool = True
+
+                    for fragment in fragments:
+                        if find_text(rendered, fragment, 0).is_none():
+                            allow Console:
+                                print_error("missing [${fragment}] in:\n${rendered}")
+
+                            ok = False
+
+                    ok
+
+
+-- 1. Overlapping roots rejection
+
+private func run_overlapping_in(dir: Path) -> Result[Bool, String]:
+    root_file ?= dir.write_tree_file("main.brp", "func main() -> Int:\n    0\n")
+    lib_dir = dir.path_under("lib")
+    pkg_dir = dir.path_under("lib/pkgs")
+
+    match load_program(
+        root_file.to_string(),
+        LibraryDirectory(lib_dir.to_string()),
+        PackagesDirectory(pkg_dir.to_string())
+    ):
+        Ok(_):
+            Ok(False)
+        Err(failure):
+            Ok(
+                find_text(failure.diagnostic.message, "must not overlap", 0)
+                    .is_some()
+                    .and(
+                        find_text(
+                            failure.diagnostic.help,
+                            "pass separate --library-root and --packages-root directories that are not nested inside each other",
+                            0
+                        ).is_some()
+                    )
+            )
+
+
+func test_overlapping_library_and_packages_roots_rejected() -> Bool:
+    pure_checks = is_overlapping(LibraryDirectory("/work/same"), PackagesDirectory("/work/same"))
+        .and(is_overlapping(LibraryDirectory("/work/lib"), PackagesDirectory("/work/lib/pkgs")))
+        .and(is_overlapping(LibraryDirectory("/work/pkgs/lib"), PackagesDirectory("/work/pkgs")))
+        .and(is_overlapping(LibraryDirectory("/"), PackagesDirectory("/pkgs")))
+        .and(is_overlapping(LibraryDirectory("/lib"), PackagesDirectory("/")))
+        .and(is_overlapping(LibraryDirectory("./a/../lib"), PackagesDirectory("lib/sub")))
+        .and(make_layout(LibraryDirectory("/work/lib"), PackagesDirectory("/work/library")).is_ok())
+        .and(make_layout(LibraryDirectory("lib"), PackagesDirectory("pkgs")).is_ok())
+        .and(make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs")).is_ok())
+        .and(make_layout(LibraryDirectory("/work/lib"), EmbeddedPackages).is_ok())
+        .and(make_layout(LibraryDirectory("/work/lib"), NoPackages).is_ok())
+
+    pure_checks.and(in_temp_dir("blorp-pkg-overlap-", run_overlapping_in))
+
+
+-- 2. Strict trust root (`module_role`, `package_name`, `package_relative_path`)
+
+private pure func check_trust_root(layout: LibraryLayout, root_prefix: String) -> Bool:
+    role_of = pure func(rel: String) -> Option[ModuleKind]:
+        match "${root_prefix}${rel}".to_path():
+            Ok(p): Some(layout.module_role(p))
+            Err(_): None
+
+    pkg_of = pure func(rel: String) -> Option[String]:
+        match "${root_prefix}${rel}".to_path():
+            Ok(p): layout.package_name(p)
+            Err(_): None
+
+    rel_of = pure func(rel: String) -> Option[String]:
+        match "${root_prefix}${rel}".to_path():
+            Ok(p):
+                layout
+                    .package_relative_path(p)
+                    .map(pure func(q: Path) -> String: q.to_string())
+            Err(_):
+                None
+
+    trusted = (role_of("audio/src/audio.brp") == Some(PackageModule))
+        .and(pkg_of("audio/src/audio.brp") == Some("audio"))
+        .and(rel_of("audio/src/audio.brp") == Some("audio/src/audio.brp"))
+        .and(role_of("audio/src/sub/util.brp") == Some(PackageModule))
+        .and(pkg_of("audio/src/sub/util.brp") == Some("audio"))
+        .and(rel_of("audio/src/sub/util.brp") == Some("audio/src/sub/util.brp"))
+        .and(role_of("audio/src/_native.brp") == Some(InternalPackageModule))
+        .and(pkg_of("audio/src/_native.brp") == Some("audio"))
+        .and(rel_of("audio/src/_native.brp") == Some("audio/src/_native.brp"))
+        .and(role_of("audio/src/_internal/bridge.brp") == Some(InternalPackageModule))
+        .and(pkg_of("audio/src/_internal/bridge.brp") == Some("audio"))
+        .and(role_of("audio_2/src/a_b.brp") == Some(PackageModule))
+        .and(pkg_of("audio_2/src/a_b.brp") == Some("audio_2"))
+
+    untrusted_paths = [
+        "audio/examples/demo.brp",
+        "audio/tests/test_audio.brp",
+        "audio/audio.brp",
+        "audio/src/.brp",
+        "audio/src/notes.txt",
+        "audio/src",
+        "_bad/src/a.brp",
+        "Audio/src/a.brp",
+        "1pkg/src/a.brp",
+        "audio-1/src/a.brp"
+    ]
+
+    untrusted = untrusted_paths.all(pure func(rel: String) -> Bool:
+        (role_of(rel) == Some(UserModule))
+            .and(pkg_of(rel) == None)
+            .and(rel_of(rel) == None)
+    )
+
+    trusted.and(untrusted)
+
+
+pure func test_strict_trust_root_roles_package_name_and_relative_path() -> Bool:
+    match (
+        make_layout(EmbeddedLibrary, EmbeddedPackages),
+        make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs")),
+        make_layout(EmbeddedLibrary, NoPackages)
+    ):
+        (Ok(embedded), Ok(disk), Ok(none_layout)):
+            match (
+                "/work/pkgs_copy/audio/src/audio.brp".to_path(),
+                "<packages>/audio/src/audio.brp".to_path()
+            ):
+                (Ok(sibling), Ok(emb_path)):
+                    check_trust_root(embedded, "<packages>/")
+                        .and(check_trust_root(disk, "/work/pkgs/"))
+                        .and(disk.module_role(sibling) == UserModule)
+                        .and(disk.package_name(sibling) == None)
+                        .and(none_layout.module_role(emb_path) == UserModule)
+                        .and(none_layout.package_name(emb_path) == None)
+                        .and(none_layout.package_relative_path(emb_path) == None)
+                _:
+                    False
+        _:
+            False
+
+
+-- 3. Embedded package stem ambiguity
+
+pure func test_embedded_package_stem_ambiguity() -> Bool:
+    paths = ["audio/src/audio.brp", "audio/src/audio/mix.brp", "audio/src/dsp.brp"]
+
+    match (
+        make_layout(EmbeddedLibrary, EmbeddedPackages),
+        make_layout(EmbeddedLibrary, PackagesDirectory("/work/pkgs")),
+        make_layout(EmbeddedLibrary, NoPackages)
+    ):
+        (Ok(embedded), Ok(disk), Ok(none_layout)):
+            (embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/audio") == Some(
+                True
+            ))
+                .and(
+                    (
+                        embedded_package_stem_ambiguity(embedded, paths, "<packages>/audio/src/dsp")
+                        == Some(False)
+                    )
+                )
+                .and(
+                    embedded_package_stem_ambiguity(embedded, paths, "<standard library>/audio").is_none()
+                )
+                .and(
+                    embedded_package_stem_ambiguity(disk, paths, "/work/pkgs/audio/src/audio").is_none()
+                )
+                .and(
+                    embedded_package_stem_ambiguity(
+                        none_layout,
+                        paths,
+                        "<packages>/audio/src/audio"
+                    ).is_none()
+                )
+        _:
+            False
+
+
+-- 4. Package loading, implicit prelude, and ParsedModuleRow.package_name
+
+private func run_package_loading_in(dir: Path) -> Result[Bool, String]:
+    pkgs = dir.path_under("pkgs")
+
+    _ ?= pkgs.write_tree_file("alpha/src/_priv.brp", "pure func base_offset() -> Int:\n    10\n")
+
+    _ ?= pkgs.write_tree_file("alpha/src/_dir/inner.brp", "pure func extra() -> Int:\n    5\n")
+
+    _ ?= pkgs.write_tree_file("beta/src/beta.brp", "pure func scale(x: Int) -> Int:\n    x * 2\n")
+
+    -- Uses prelude (`Int`, `Option`, `Some`, `List`) and public stdlib (`int`) without `_base`.
+    _ ?= pkgs.write_tree_file(
+        "alpha/src/sub.brp",
+        "import:\n    ./_priv: base_offset\n    alpha/_dir/inner: extra\n    beta: scale\n\npure func compute(x: Option[Int]) -> Int:\n    match x:\n        Some(v): scale(v + base_offset() + extra())\n        None: 0\n"
+    )
+
+    _ ?= pkgs.write_tree_file(
+        "alpha/src/alpha.brp",
+        "import:\n    ./sub: compute\n\npure func run(n: Int) -> Int:\n    compute(Some(n))\n"
+    )
+
+    main_file ?= dir.write_tree_file(
+        "main.brp",
+        "import:\n    alpha: run\n    alpha/sub: compute\n    beta: scale\n\nfunc main() -> Int:\n    run(1) + compute(Some(2)) + scale(3)\n"
+    )
+
+    match load_program(
+        main_file.to_string(),
+        LibraryDirectory(LIBRARY_ROOT),
+        PackagesDirectory(pkgs.to_string())
+    ):
+        Err(_):
+            Ok(False)
+        Ok(loaded):
+            match check(loaded.program):
+                Err(_):
+                    Ok(False)
+                Ok(_):
+                    rows = loaded.program.parsed_contents().modules
+                    var ok: Bool = True
+                    var saw_alpha_pub: Bool = False
+                    var saw_alpha_priv: Bool = False
+                    var saw_beta_pub: Bool = False
+
+                    for i in 0..rows.length():
+                        match (rows.get(i), loaded.sources.modules.get(i)):
+                            (Some(row), Some(src)):
+                                if row.role == UserModule:
+                                    ok = ok.and(row.package_name == None)
+                                else if row.role.is_standard_library():
+                                    ok = ok.and(row.package_name == None)
+                                else if row.role == PackageModule:
+                                    if find_text(src.path, "/alpha/src/", 0).is_some():
+                                        ok = ok.and(row.package_name == Some("alpha"))
+                                        saw_alpha_pub = True
+                                    else if find_text(src.path, "/beta/src/", 0).is_some():
+                                        ok = ok.and(row.package_name == Some("beta"))
+                                        saw_beta_pub = True
+                                else if row.role == InternalPackageModule:
+                                    ok = ok.and(row.package_name == Some("alpha"))
+                                    saw_alpha_priv = True
+                            _:
+                                ok = False
+
+                    Ok(
+                        ok
+                            .and(saw_alpha_pub)
+                            .and(saw_alpha_priv)
+                            .and(saw_beta_pub)
+                    )
+
+
+func test_package_loading_implicit_prelude_and_parsed_module_row_ownership() -> Bool:
+    in_temp_dir("blorp-pkg-load-", run_package_loading_in)
+
+
+-- 5. Complete import admission matrix (bare and relative)
+
+private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
+    pkgs = dir.path_under("pkgs")
+    _ ?= pkgs.write_tree_file("alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n")
+    _ ?= pkgs.write_tree_file("alpha/src/_priv.brp", "pure func secret() -> Int:\n    2\n")
+    _ ?= pkgs.write_tree_file("alpha/src/_dir/deep.brp", "pure func deep() -> Int:\n    3\n")
+    _ ?= pkgs.write_tree_file("alpha/examples/demo.brp", "pure func ex() -> Int:\n    4\n")
+    _ ?= pkgs.write_tree_file("beta/src/beta.brp", "pure func b() -> Int:\n    5\n")
+    _ ?= dir.write_tree_file("helper.brp", "pure func h() -> Int:\n    6\n")
+
+    root_file = dir
+        .path_under("main.brp")
+        .to_string()
+
+    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
+
+    -- (a) stdlib -> PackageModule (bare)
+    std_bare = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    test_std_bare: f\nfunc main() -> Int:\n    f()\n"
+            },
+            {
+                path = "${LIBRARY_ROOT}/test_std_bare.brp",
+                contents = "import:\n    _base: Int\n    alpha: a\npure func f() -> Int:\n    a()\n"
+            }
+        ],
+        "the standard library cannot import from first-party packages",
+        "move shared pure logic into standard_library/ instead"
+    )
+
+    -- (b) stdlib -> InternalPackageModule (bare)
+    std_internal = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    test_std_int: f\nfunc main() -> Int:\n    f()\n"
+            },
+            {
+                path = "${LIBRARY_ROOT}/test_std_int.brp",
+                contents = "import:\n    _base: Int\n    alpha/_priv: secret\npure func f() -> Int:\n    secret()\n"
+            }
+        ],
+        "the standard library cannot import from first-party packages",
+        "move shared pure logic into standard_library/ instead"
+    )
+
+    -- (c) stdlib -> PackageModule (relative path via synthetic stdlib dir beside pkgs)
+    rel_lib_dir = dir.path_under("stdlib")
+    _ ?= rel_lib_dir.write_tree_file("_base.brp", "")
+    _ ?= rel_lib_dir.write_tree_file("prelude.brp", "")
+    _ ?= rel_lib_dir.write_tree_file("_methods.brp", "")
+
+    std_rel = load_expecting_diagnostic(
+        root_file,
+        LibraryDirectory(rel_lib_dir.to_string()),
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    test_rel: f\nfunc main() -> Int:\n    f()\n"
+            },
+            {
+                path = rel_lib_dir
+                    .path_under("test_rel.brp")
+                    .to_string(),
+                contents = "import:\n    ../pkgs/alpha/src/alpha: a\npure func f() -> Int:\n    a()\n"
+            }
+        ],
+        "the standard library cannot import from first-party packages",
+        "move shared pure logic into standard_library/ instead"
+    )
+
+    -- (d) package -> _base
+    pkg_base = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
+            },
+            {
+                path = pkgs
+                    .path_under("alpha/src/alpha.brp")
+                    .to_string(),
+                contents = "import:\n    _base: Int\npure func a() -> Int:\n    1\n"
+            }
+        ],
+        "package modules cannot import _base",
+        "remove this import; package modules receive the prelude automatically"
+    )
+
+    -- (e) package -> InternalLibraryModule
+    pkg_int_lib = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
+            },
+            {
+                path = pkgs
+                    .path_under("alpha/src/alpha.brp")
+                    .to_string(),
+                contents = "import:\n    _native_errors: native_error\npure func a() -> Int:\n    1\n"
+            }
+        ],
+        "internal standard library modules cannot be imported",
+        "use a public standard library module instead"
+    )
+
+    -- (f) package -> UserModule (both external user file and own examples/ file)
+    pkg_user_ext = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
+            },
+            {
+                path = pkgs
+                    .path_under("alpha/src/alpha.brp")
+                    .to_string(),
+                contents = "import:\n    ../../../helper: h\npure func a() -> Int:\n    h()\n"
+            }
+        ],
+        "package modules cannot import user modules",
+        "move shared code into the package or pass it as a function argument"
+    )
+
+    pkg_user_ex = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
+            },
+            {
+                path = pkgs
+                    .path_under("alpha/src/alpha.brp")
+                    .to_string(),
+                contents = "import:\n    ../examples/demo: ex\npure func a() -> Int:\n    ex()\n"
+            }
+        ],
+        "package modules cannot import user modules",
+        "move shared code into the package or pass it as a function argument"
+    )
+
+    -- (g) user -> InternalPackageModule (bare, nested internal dir, and relative)
+    user_int_bare = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/_priv: secret\nfunc main() -> Int:\n    secret()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `alpha` instead"
+    )
+
+    user_int_dir = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/_dir/deep: deep\nfunc main() -> Int:\n    deep()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `alpha` instead"
+    )
+
+    user_int_rel = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    ./pkgs/alpha/src/_priv: secret\nfunc main() -> Int:\n    secret()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `alpha` instead"
+    )
+
+    -- (h) package beta -> package alpha's InternalPackageModule (bare and relative)
+    cross_pkg_bare = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            { path = root_file, contents = "import:\n    beta: b\nfunc main() -> Int:\n    b()\n" },
+            {
+                path = pkgs
+                    .path_under("beta/src/beta.brp")
+                    .to_string(),
+                contents = "import:\n    alpha/_priv: secret\npure func b() -> Int:\n    secret()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `alpha` instead"
+    )
+
+    cross_pkg_rel = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            { path = root_file, contents = "import:\n    beta: b\nfunc main() -> Int:\n    b()\n" },
+            {
+                path = pkgs
+                    .path_under("beta/src/beta.brp")
+                    .to_string(),
+                contents = "import:\n    ../../alpha/src/_priv: secret\npure func b() -> Int:\n    secret()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `alpha` instead"
+    )
+
+    Ok(
+        std_bare
+            .and(std_internal)
+            .and(std_rel)
+            .and(pkg_base)
+            .and(pkg_int_lib)
+            .and(pkg_user_ext)
+            .and(pkg_user_ex)
+            .and(user_int_bare)
+            .and(user_int_dir)
+            .and(user_int_rel)
+            .and(cross_pkg_bare)
+            .and(cross_pkg_rel)
+    )
+
+
+func test_import_admission_matrix_rejects_forbidden_edges_bare_and_relative() -> Bool:
+    in_temp_dir("blorp-pkg-matrix-", run_import_matrix_in)
+
+
+-- 6. Bare import collisions, src/ omission, redundant entry, ambiguity, and NoPackages hint
+
+private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
+    pkgs = dir.path_under("pkgs")
+    _ ?= pkgs.write_tree_file("alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n")
+    _ ?= pkgs.write_tree_file("alpha/src/sub.brp", "pure func s() -> Int:\n    2\n")
+    _ ?= pkgs.write_tree_file("time/src/time.brp", "pure func t() -> Int:\n    3\n")
+    _ ?= pkgs.write_tree_file("files/src/files.brp", "pure func f() -> Int:\n    4\n")
+    _ ?= pkgs.write_tree_file("ambig/src/ambig.brp", "pure func x() -> Int:\n    5\n")
+    _ ?= pkgs.write_tree_file("ambig/src/ambig/nested.brp", "pure func y() -> Int:\n    6\n")
+
+    root_file = dir
+        .path_under("main.brp")
+        .to_string()
+
+    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
+
+    -- Collision with stdlib file (`time.brp`)
+    collide_file = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [{ path = root_file, contents = "import:\n    time: t\nfunc main() -> Int:\n    t()\n" }],
+        "module name `time` exists in both the standard library and packages",
+        "rename the package or standard library module so bare imports are unambiguous"
+    )
+
+    -- Collision with stdlib folder (`files/`)
+    collide_dir = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [{ path = root_file, contents = "import:\n    files: f\nfunc main() -> Int:\n    f()\n" }],
+        "module name `files` exists in both the standard library and packages",
+        "rename the package or standard library module so bare imports are unambiguous"
+    )
+
+    -- `pkg/src/sub` rejected
+    omit_src_sub = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/src/sub: s\nfunc main() -> Int:\n    s()\n"
+            }
+        ],
+        "package imports omit `src/`",
+        "write `alpha/sub` instead of `alpha/src/sub`"
+    )
+
+    -- `pkg/src` rejected
+    omit_src_bare = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/src: a\nfunc main() -> Int:\n    a()\n"
+            }
+        ],
+        "package imports omit `src/`",
+        "write `alpha` or `alpha/<module>` instead of `alpha/src`"
+    )
+
+    -- `pkg/src/pkg` rejected (suggests `pkg`, not `pkg/pkg`)
+    omit_src_entry = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/src/alpha: a\nfunc main() -> Int:\n    a()\n"
+            }
+        ],
+        "package imports omit `src/`",
+        "write `alpha` instead of `alpha/src/alpha`"
+    )
+
+    -- `pkg/pkg` rejected
+    redundant_entry = load_expecting_diagnostic(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    alpha/alpha: a\nfunc main() -> Int:\n    a()\n"
+            }
+        ],
+        "redundant package entry import alpha/alpha",
+        "import alpha directly instead of alpha/alpha"
+    )
+
+    -- Ambiguous package entry stem (`ambig/src/ambig.brp` beside `ambig/src/ambig/`)
+    ambig_entry: Bool = match load_program_with_sources(
+        root_file,
+        lib_src,
+        pkg_src,
+        [{ path = root_file, contents = "import:\n    ambig: x\nfunc main() -> Int:\n    x()\n" }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            find_text(failure.diagnostic.message, "sits beside the folder", 0).is_some()
+        _:
+            False
+
+    -- NoPackages with `--library-root` includes `--packages-root DIRECTORY` help
+    no_pkg_hint: Bool = match load_program_with_sources(
+        root_file,
+        lib_src,
+        NoPackages,
+        [{ path = root_file, contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n" }],
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            find_text(failure.diagnostic.message, "could not read module", 0)
+                .is_some()
+                .and(
+                    find_text(
+                        failure.diagnostic.help,
+                        "pass --packages-root DIRECTORY to enable packages alongside --library-root",
+                        0
+                    ).is_some()
+                )
+        _:
+            False
+
+    Ok(
+        collide_file
+            .and(collide_dir)
+            .and(omit_src_sub)
+            .and(omit_src_bare)
+            .and(omit_src_entry)
+            .and(redundant_entry)
+            .and(ambig_entry)
+            .and(no_pkg_hint)
+    )
+
+
+func test_bare_import_collisions_and_package_import_diagnostics() -> Bool:
+    in_temp_dir("blorp-pkg-bare-", run_bare_import_diagnostics_in)
+
+
+-- 7. Examples under `<pkg>/examples/` are UserModule
+
+private func run_package_examples_in(dir: Path) -> Result[Bool, String]:
+    pkgs = dir.path_under("pkgs")
+    _ ?= pkgs.write_tree_file("demo/src/_priv.brp", "pure func secret() -> Int:\n    7\n")
+
+    _ ?= pkgs.write_tree_file(
+        "demo/src/demo.brp",
+        "import:\n    ./_priv: secret\n\npure func tone() -> Int:\n    secret()\n"
+    )
+
+    good_example ?= pkgs.write_tree_file(
+        "demo/examples/ok.brp",
+        "import:\n    demo: tone\n\nfunc main() -> Int:\n    tone()\n"
+    )
+
+    bad_internal = pkgs
+        .path_under("demo/examples/bad_internal.brp")
+        .to_string()
+
+    bad_builtin = pkgs
+        .path_under("demo/examples/bad_builtin.brp")
+        .to_string()
+
+    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
+
+    good_ok: Bool = match load_program(good_example.to_string(), lib_src, pkg_src):
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_):
+                    match (
+                        loaded.program
+                            .parsed_contents().modules
+                            .get(0)
+                    ):
+                        Some(row): (row.role == UserModule).and(row.package_name == None)
+                        None: False
+                Err(_):
+                    False
+        Err(_):
+            False
+
+    internal_rejected = load_expecting_diagnostic(
+        bad_internal,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = bad_internal,
+                contents = "import:\n    ../src/_priv: secret\nfunc main() -> Int:\n    secret()\n"
+            }
+        ],
+        "internal package modules cannot be imported",
+        "use a public module of package `demo` instead"
+    )
+
+    builtin_rejected = check_expecting_fragments(
+        bad_builtin,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = bad_builtin,
+                contents = "func bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead)\nfunc main() -> Int:\n    0\n"
+            }
+        ],
+        [
+            "error: impure builtin \"fs.read_text\" can only be declared in the standard library",
+            "help: use the standard library or its owning first-party package instead of declaring an impure builtin directly"
+        ]
+    )
+
+    Ok(
+        good_ok
+            .and(internal_rejected)
+            .and(builtin_rejected)
+    )
+
+
+func test_package_examples_are_user_modules() -> Bool:
+    in_temp_dir("blorp-pkg-examples-", run_package_examples_in)
+
+
+-- 8. Checker boundaries: allow/disallow, stdlib builtins, restricted builtins, orphan traits
+
+private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
+    pkgs = dir.path_under("pkgs")
+    _ ?= pkgs.write_tree_file("demo/src/demo.brp", "pure func ok() -> Int:\n    0\n")
+
+    pkg_file = pkgs
+        .path_under("demo/src/demo.brp")
+        .to_string()
+
+    root_file = dir
+        .path_under("main.brp")
+        .to_string()
+
+    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
+
+    -- allow in package module
+    pkg_allow = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    demo: helper\nfunc main() -> Int:\n    helper()\n    0\n"
+            },
+            {
+                path = pkg_file,
+                contents = "func helper() -> Void:\n    allow Console:\n        print(\"no\")\n"
+            }
+        ],
+        [
+            "error: package modules cannot use `allow`",
+            "help: move `allow` to application code; packages declare their operations and callers grant permissions"
+        ]
+    )
+
+    -- disallow in package module
+    pkg_disallow = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    demo: helper\nfunc main() -> Int:\n    helper()\n    0\n"
+            },
+            {
+                path = pkg_file,
+                contents = "func helper() -> Void:\n    disallow Console:\n        void\n"
+            }
+        ],
+        [
+            "error: package modules cannot use `disallow`",
+            "help: move `disallow` to application code; packages declare their operations and callers grant permissions"
+        ]
+    )
+
+    -- stdlib OS builtins remain banned in packages
+    pkg_fs_builtin = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            { path = root_file, contents = "import:\n    demo: bad\nfunc main() -> Int:\n    0\n" },
+            {
+                path = pkg_file,
+                contents = "func bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead)\n"
+            }
+        ],
+        [
+            "error: impure builtin \"fs.read_text\" can only be declared in the standard library",
+            "help: use the standard library or its owning first-party package instead of declaring an impure builtin directly"
+        ]
+    )
+
+    pkg_print_builtin = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            { path = root_file, contents = "import:\n    demo: bad\nfunc main() -> Int:\n    0\n" },
+            {
+                path = pkg_file,
+                contents = "func bad(s: String) -> Void:\n    builtin(\"string.print\", Console)\n"
+            }
+        ],
+        ["error: impure builtin \"string.print\" can only be declared in the standard library"]
+    )
+
+    -- restricted filesystem handle builtin remains banned in packages
+    pkg_restricted = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            { path = root_file, contents = "import:\n    demo: bad\nfunc main() -> Int:\n    0\n" },
+            {
+                path = pkg_file,
+                contents = "func bad(p: String) -> Result[Int, Int]:\n    builtin(\"fs.open_read\", FileRead)\n"
+            }
+        ],
+        ["error: raw filesystem builtin is restricted to library modules"]
+    )
+
+    -- foundation orphan trait exemption remains strictly stdlib-only
+    pkg_orphan = check_expecting_fragments(
+        root_file,
+        lib_src,
+        pkg_src,
+        [
+            {
+                path = root_file,
+                contents = "import:\n    demo: ok\nfunc main() -> Int:\n    ok()\n"
+            },
+            {
+                path = pkg_file,
+                contents = "implements Hashable for Option[Int]:\n    pure func hash(self: Self) -> Int:\n        0\n\npure func ok() -> Int:\n    0\n"
+            }
+        ],
+        ["error: implementation belongs to neither the trait nor receiver module"]
+    )
+
+    Ok(
+        pkg_allow
+            .and(pkg_disallow)
+            .and(pkg_fs_builtin)
+            .and(pkg_print_builtin)
+            .and(pkg_restricted)
+            .and(pkg_orphan)
+    )
+
+
+func test_package_check_boundaries_permissions_builtins_and_orphan_traits() -> Bool:
+    in_temp_dir("blorp-pkg-check-", run_package_check_boundaries_in)
+
+
+-- 9. `append_module` package_name <-> role invariant
+
+pure func test_append_module_enforces_package_name_role_invariant() -> Bool:
+    lexed = lex(
+        module_source(root_module_id()),
+        "pure func f() -> Int:\n    1\n",
+        assembly_names(EMPTY_ASSEMBLY)
+    )
+
+    match lexed:
+        Err(_):
+            False
+        Ok(tokens):
+            match parse_module(tokens, root_module_id()):
+                Err(_):
+                    False
+                Ok(parsed):
+                    missing_pkg: Bool = match EMPTY_ASSEMBLY.append_module(
+                        parsed,
+                        [],
+                        PackageModule,
+                        None,
+                        "<packages>/demo/src/demo.brp"
+                    ):
+                        Err(error):
+                            find_text(
+                                error.message,
+                                "package name must be present if and only if module role is a package module",
+                                0
+                            ).is_some()
+                        Ok(_):
+                            False
+
+                    extra_pkg: Bool = match EMPTY_ASSEMBLY.append_module(
+                        parsed,
+                        [],
+                        UserModule,
+                        Some("demo"),
+                        "/work/main.brp"
+                    ):
+                        Err(error):
+                            find_text(
+                                error.message,
+                                "package name must be present if and only if module role is a package module",
+                                0
+                            ).is_some()
+                        Ok(_):
+                            False
+
+                    valid_pkg: Bool = EMPTY_ASSEMBLY
+                        .append_module(
+                            parsed,
+                            [],
+                            PackageModule,
+                            Some("demo"),
+                            "<packages>/demo/src/demo.brp"
+                        )
+                        .is_ok()
+
+                    missing_pkg
+                        .and(extra_pkg)
+                        .and(valid_pkg)
+
+
+TESTS: TestSuite = {
+    description = "First-party package loading, trust roots, import matrix, and checker boundaries",
+    tests = [
+        (
+            "overlapping library and packages roots are rejected",
+            test_overlapping_library_and_packages_roots_rejected
+        ),
+        (
+            "strict trust root classifies roles, package names, and relative paths",
+            test_strict_trust_root_roles_package_name_and_relative_path
+        ),
+        (
+            "embedded package stem ambiguity checks only embedded packages",
+            test_embedded_package_stem_ambiguity
+        ),
+        (
+            "package loading applies implicit prelude and records ParsedModuleRow.package_name",
+            test_package_loading_implicit_prelude_and_parsed_module_row_ownership
+        ),
+        (
+            "import admission matrix rejects every forbidden edge for bare and relative imports",
+            test_import_admission_matrix_rejects_forbidden_edges_bare_and_relative
+        ),
+        (
+            "bare import collisions, src/ omission, redundant entry, ambiguity, and NoPackages hint",
+            test_bare_import_collisions_and_package_import_diagnostics
+        ),
+        ("package examples are classified as user modules", test_package_examples_are_user_modules),
+        (
+            "package checker boundaries reject allow/disallow, stdlib builtins, and orphan traits",
+            test_package_check_boundaries_permissions_builtins_and_orphan_traits
+        ),
+        (
+            "append_module enforces package_name <-> role invariant",
+            test_append_module_enforces_package_name_role_invariant
+        )
+    ]
+}

@@ -1,8 +1,9 @@
 ---
-Writes the module that holds the text of every standard library file, so the
-`blorp` binary can compile without a library directory.
+Writes the module that holds the text of every standard library file and every
+embedded first-party package file, so the `blorp` binary can compile without a
+library or packages directory.
 
-usage: embed_library LIBRARY_ROOT OUTPUT
+usage: embed_library LIBRARY_ROOT OUTPUT [--packages PACKAGES_ROOT]
 
 The pinned seed compiler builds this program during `make -C blorp compiler`,
 so it uses only what the seed supports. Make runs it again whenever a library
@@ -10,13 +11,13 @@ file or this program changes. Make generates the module and it is never
 tracked, so a library edit shows once in a diff.
 ---
 import:
-    bool: and, or
+    bool: and, not, or
     files/entry: Entry, EntryKind(File, Directory, Symlink, Other)
     files/list: ListError, list_directory
     files/read: ReadError, read_text
     files/write: WriteError, write_text
     path: Path, PathError, join, to_path
-    ../src/common/utils/text: byte_order_before
+    ../src/common/utils/text: byte_order_before, is_package_identifier
 
 
 private LIBRARY_SUFFIX: String = ".brp"
@@ -34,6 +35,8 @@ private ASCII_SPACE: UInt8 = 32
 private ASCII_QUOTE: UInt8 = 34
 
 private ASCII_DOLLAR: UInt8 = 36
+
+private ASCII_SLASH: UInt8 = 47
 
 private ASCII_BACKSLASH: UInt8 = 92
 
@@ -142,10 +145,52 @@ private pure func file_arm(path: String, contents: String) -> String:
     "${INDENT}${INDENT}${path}:\n${INDENT}${INDENT}${INDENT}Some(\n${INDENT}${INDENT}${INDENT}${INDENT}${contents},\n${INDENT}${INDENT}${INDENT})\n"
 
 
--- The generated module for `files`, which are (path, text) rows in the order
--- the paths are listed, or why a row cannot be written. Pure, so the escaping
--- is tested without a file system.
-pure func render_embedded_library(files: List[(String, String)]) -> Result[String, String]:
+private pure func top_level_name(path: String) -> String:
+    var end = if has_library_suffix(path):
+        path.length() - LIBRARY_SUFFIX.length()
+    else:
+        path.length()
+
+    for position in 0..path.length():
+        if path.byte_at(position) == Some(ASCII_SLASH):
+            end = position
+            break
+
+    path
+        .slice(0, end)
+        .get_or(path)
+
+
+private pure func find_collision(
+    library_files: List[(String, String)],
+    package_files: List[(String, String)]
+) -> Option[String]:
+    if package_files.is_empty():
+        None
+    else:
+        library_names = library_files.map(pure func(row: (String, String)) -> String:
+            (path, _) = row
+            top_level_name(path)
+        )
+
+        var found: Option[String] = None
+
+        for row in package_files:
+            (path, _) = row
+            name = top_level_name(path)
+
+            if library_names.contains(name):
+                found = Some(name)
+                break
+
+        found
+
+
+private pure func render_table(
+    files: List[(String, String)],
+    function_name: String,
+    paths_name: String
+) -> Result[String, String]:
     var arms: List[String] = []
     var paths: List[String] = []
     var failure: Option[String] = None
@@ -157,10 +202,7 @@ pure func render_embedded_library(files: List[(String, String)]) -> Result[Strin
             (Ok(quoted_path), Ok(quoted_text)):
                 arms = arms.append(file_arm(quoted_path, quoted_text))
                 paths = paths.append("${INDENT}${quoted_path},\n")
-            (Err(message), _):
-                failure = Some("${path}: ${message}")
-                break
-            (_, Err(message)):
+            (Err(message), _) | (_, Err(message)):
                 failure = Some("${path}: ${message}")
                 break
 
@@ -170,51 +212,72 @@ pure func render_embedded_library(files: List[(String, String)]) -> Result[Strin
         None:
             Ok(
                 [
-                    "-- Generated from blorp/standard_library by blorp/scripts/embed_library.brp\n",
-                    "-- during `make -C blorp compiler`. Do not edit; it is rewritten when the\n",
-                    "-- library changes.\n",
-                    "\n",
-                    "\n",
-                    "-- The text of the library file at `path`, relative to the library root.\n",
-                    "pure func embedded_library_file(path: String) -> Option[String]:\n",
+                    "pure func ${function_name}(path: String) -> Option[String]:\n",
                     "${INDENT}match path:\n",
                     arms.join(""),
                     "${INDENT}${INDENT}_:\n",
                     "${INDENT}${INDENT}${INDENT}None\n",
                     "\n",
                     "\n",
-                    "-- Every embedded file's path, in byte order.\n",
-                    "EMBEDDED_LIBRARY_PATHS: List[String] = [\n",
+                    "${paths_name}: List[String] = [\n",
                     paths.join(""),
                     "]\n"
                 ].join("")
             )
 
 
+-- The generated module for `library_files` and `package_files`, in byte order.
+pure func render_embedded_library(
+    library_files: List[(String, String)],
+    package_files: List[(String, String)]
+) -> Result[String, String]:
+    _: Void ?= match find_collision(library_files, package_files):
+        Some(name): Err("module name `${name}` exists in both the standard library and packages")
+        None: Ok(void)
+
+    library_table ?= render_table(library_files, "embedded_library_file", "EMBEDDED_LIBRARY_PATHS")
+
+    package_table ?= render_table(package_files, "embedded_package_file", "EMBEDDED_PACKAGE_PATHS")
+
+    Ok(
+        [
+            "-- Generated from blorp/standard_library by blorp/scripts/embed_library.brp\n",
+            "-- during `make -C blorp compiler`. Do not edit; it is rewritten when the\n",
+            "-- library changes.\n",
+            "\n",
+            "\n",
+            library_table,
+            "\n",
+            "\n",
+            package_table
+        ].join("")
+    )
+
+
 private pure func has_library_suffix(name: String) -> Bool:
     start = name.length() - LIBRARY_SUFFIX.length()
-    and(start >= 0, name.slice(start, name.length()) == Some(LIBRARY_SUFFIX))
+    and(start > 0, name.slice(start, name.length()) == Some(LIBRARY_SUFFIX))
 
 
--- The rows of the folder `directory`, which is `relative` below the library
--- root ("" for the root), in discovery order.
+-- The rows of the folder `directory`, which is `relative` below its root
+-- ("" for the root), in discovery order. When `reject_symlinks` is True, any
+-- symlink (file or directory) stops the walk.
 private func folder_rows(
     directory: Path,
-    relative: String
+    relative: String,
+    reject_symlinks: Bool
 ) -> Result[List[(String, String)], String]:
     entries ?= list_directory(directory).map_err(
         pure func(error: ListError) -> String: "${directory}: ${error}"
     )
 
-    read_entries(directory, relative, entries, [])
+    read_entries(directory, relative, reject_symlinks, entries, [])
 
 
--- The (relative path, text) rows of `entries`, the entries of the folder
--- `directory`, and of every folder beneath it, in discovery order. Recursion
--- depth is the depth of the folders plus the file count of the library.
 private func read_entries(
     directory: Path,
     relative: String,
+    reject_symlinks: Bool,
     entries: List[Entry],
     files: List[(String, String)]
 ) -> Result[List[(String, String)], String]:
@@ -223,13 +286,14 @@ private func read_entries(
             Ok(files)
         [entry, ...later]:
             match entry.name.to_path():
-                Ok(name): directory.read_entry(relative, entry, name, later, files)
+                Ok(name): directory.read_entry(relative, reject_symlinks, entry, name, later, files)
                 Err(error): Err("${error}")
 
 
 private func read_entry(
     directory: Path,
     relative: String,
+    reject_symlinks: Bool,
     entry: Entry,
     name: Path,
     later: List[Entry],
@@ -239,9 +303,11 @@ private func read_entry(
 
     match entry.kind:
         Directory:
-            match folder_rows(path, "${relative}${entry.name}/"):
-                Err(message): Err(message)
-                Ok(nested): read_entries(directory, relative, later, files.concat(nested))
+            match folder_rows(path, "${relative}${entry.name}/", reject_symlinks):
+                Err(message):
+                    Err(message)
+                Ok(nested):
+                    read_entries(directory, relative, reject_symlinks, later, files.concat(nested))
         File:
             if has_library_suffix(entry.name):
                 match read_text(path).map_err(
@@ -253,16 +319,22 @@ private func read_entry(
                         read_entries(
                             directory,
                             relative,
+                            reject_symlinks,
                             later,
                             files.append(("${relative}${entry.name}", contents))
                         )
             else:
-                read_entries(directory, relative, later, files)
-        Symlink | Other:
+                read_entries(directory, relative, reject_symlinks, later, files)
+        Symlink:
+            if or(reject_symlinks, has_library_suffix(entry.name)):
+                Err("${path} is a symbolic link")
+            else:
+                read_entries(directory, relative, reject_symlinks, later, files)
+        Other:
             if has_library_suffix(entry.name):
                 Err("${path} is not a regular file")
             else:
-                read_entries(directory, relative, later, files)
+                read_entries(directory, relative, reject_symlinks, later, files)
 
 
 private pure func path_before(left: (String, String), right: (String, String)) -> Bool:
@@ -305,13 +377,98 @@ func library_rows(root: String) -> Result[List[(String, String)], String]:
         .to_path()
         .map_err(pure func(error: PathError) -> String: "${error}")
 
-    files ?= folder_rows(directory, "")
+    files ?= folder_rows(directory, "", False)
     Ok(sorted_by_path(files))
 
 
-private func write_module(root: String, output: String) -> Result[Void, String]:
+private func single_package_rows(
+    package_directory: Path,
+    package_name: String
+) -> Result[List[(String, String)], String]:
+    entries ?= list_directory(package_directory).map_err(
+        pure func(error: ListError) -> String: "${package_directory}: ${error}"
+    )
+
+    src_name ?= "src"
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    var result: Result[List[(String, String)], String] = Ok([])
+
+    for entry in entries:
+        if entry.name == "src":
+            src_path = package_directory.join(src_name)
+
+            result = match entry.kind:
+                Directory: folder_rows(src_path, "${package_name}/src/", True)
+                Symlink: Err("${src_path} is a symbolic link")
+                File | Other: Err("${src_path} is not a directory")
+
+            break
+
+    result
+
+
+-- The (relative path, text) rows of every `<pkg>/src/**/*.brp` file under
+-- `root`, in path byte order. Ignores README/examples and rejects symlinks.
+func package_rows(root: String) -> Result[List[(String, String)], String]:
+    directory ?= root
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${error}")
+
+    entries ?= list_directory(directory).map_err(
+        pure func(error: ListError) -> String: "${directory}: ${error}"
+    )
+
+    var files: List[(String, String)] = []
+    var failure: Option[String] = None
+
+    for entry in entries:
+        match entry.name.to_path():
+            Err(error):
+                failure = Some("${error}")
+                break
+            Ok(name):
+                path = directory.join(name)
+
+                match entry.kind:
+                    Symlink:
+                        failure = Some("${path} is a symbolic link")
+                        break
+                    Directory:
+                        if not(is_package_identifier(entry.name)):
+                            failure = Some(
+                                "${path}: package directory name must be a lowercase ASCII identifier"
+                            )
+
+                            break
+                        else:
+                            match single_package_rows(path, entry.name):
+                                Ok(nested):
+                                    files = files.concat(nested)
+                                Err(message):
+                                    failure = Some(message)
+                                    break
+                    File | Other:
+                        void
+
+    match failure:
+        Some(message): Err(message)
+        None: Ok(sorted_by_path(files))
+
+
+private func write_module(
+    root: String,
+    output: String,
+    packages_root: Option[String]
+) -> Result[Void, String]:
     files ?= library_rows(root)
-    text ?= render_embedded_library(files)
+
+    packages: List[(String, String)] ?= match packages_root:
+        Some(directory): package_rows(directory)
+        None: Ok([])
+
+    text ?= render_embedded_library(files, packages)
 
     destination ?= output
         .to_path()
@@ -322,18 +479,25 @@ private func write_module(root: String, output: String) -> Result[Void, String]:
     )
 
 
+private func run_write(root: String, output: String, packages_root: Option[String]) -> Int:
+    match write_module(root, output, packages_root):
+        Ok(_):
+            0
+        Err(message):
+            print_error("embed_library: error: ${message}")
+            EXIT_FAILED
+
+
 func main(args: List[String]) -> Int:
     match args.drop(1):
         [root, output]:
             allow Console, FileRead, FileWrite:
-                match write_module(root, output):
-                    Ok(_):
-                        0
-                    Err(message):
-                        print_error("embed_library: error: ${message}")
-                        EXIT_FAILED
+                run_write(root, output, None)
+        [root, output, "--packages", packages_root]:
+            allow Console, FileRead, FileWrite:
+                run_write(root, output, Some(packages_root))
         _:
             allow Console:
-                print_error("usage: embed_library LIBRARY_ROOT OUTPUT")
+                print_error("usage: embed_library LIBRARY_ROOT OUTPUT [--packages PACKAGES_ROOT]")
 
             EXIT_USAGE

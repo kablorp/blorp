@@ -8,22 +8,32 @@ import:
     bool: and, not, or
     bytes: Bytes, String methods, from_list
     environment: get_current_directory
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
     json: Json(Null, Text, Array, Object), parse, render
     path: Path, join, normalize, parent, to_path
     test: TestSuite
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary),
+        PackagesSource(EmbeddedPackages, PackagesDirectory),
         library_layout,
         load_program_with_sources
     ../../src/common/syntax/source:
-        ModuleKind(UserModule, LibraryModule, FoundationTypesModule, FoundationPreludeModule),
+        ModuleKind(
+            UserModule,
+            LibraryModule,
+            PackageModule,
+            FoundationTypesModule,
+            FoundationPreludeModule
+        ),
         ModuleSource,
         SourceFile,
         module_id,
         module_source
     ../../src/common/syntax/syntax: Diagnostic, Span, compiler_span, diagnostic, internal_error
     ../../src/lsp/completion: probe_hole, probe_outcome
-    ../../src/lsp/protocol: file_uri, library_uri
+    ../../src/lsp/protocol: file_uri, library_uri, package_uri
     ../../src/lsp/server:
         AnalysisOutcome(LoadFailed, CheckFailed, Analysed),
         AnalysisRequest,
@@ -98,7 +108,7 @@ private WORKING_DIRECTORY: String = "/work"
 private pure func new_server() -> Option[Server]:
     match WORKING_DIRECTORY.to_path():
         Ok(directory):
-            match library_layout(EmbeddedLibrary, directory):
+            match library_layout(EmbeddedLibrary, EmbeddedPackages, directory):
                 Ok(layout): Some(start_server(layout))
                 Err(_): None
         Err(_):
@@ -214,7 +224,7 @@ pure func test_initialize_chooses_utf16_otherwise() -> Bool:
     )
 
 
-private FETCHES_LIBRARY: String = ",\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"blorp-library\"]}}"
+private FETCHES_LIBRARY: String = ",\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"blorp-library\",\"blorp-package\"]}}"
 
 
 -- Fetching library files is offered exactly when the client has the
@@ -264,7 +274,7 @@ func test_the_content_request_answers_the_embedded_file_text() -> Bool:
 
 
 private pure func not_a_library_uri(id: Int, uri: String) -> String:
-    invalid_params(id, "${uri} is not a blorp-library: URI")
+    invalid_params(id, "${uri} is not a blorp-library: or blorp-package: URI")
 
 
 pure func test_the_content_request_rejects_a_uri_that_is_not_a_library_uri() -> Bool:
@@ -637,7 +647,13 @@ private BROKEN_TEXT: String = "ONE: Int = 1.5"
 
 private func analysis_at(root: String, text: String) -> DocumentAnalysis:
     document_analysis(
-        load_program_with_sources(root, EmbeddedLibrary, [snapshot(root, text)], None)
+        load_program_with_sources(
+            root,
+            EmbeddedLibrary,
+            EmbeddedPackages,
+            [snapshot(root, text)],
+            None
+        )
     )
 
 
@@ -1653,6 +1669,7 @@ private func navigated(text: String) -> DocumentAnalysis:
         load_program_with_sources(
             ROOT,
             EmbeddedLibrary,
+            EmbeddedPackages,
             [snapshot(ROOT, text), snapshot(HELPERS, HELPERS_TEXT)],
             None
         )
@@ -2669,6 +2686,7 @@ private func analysis_with_helpers(root_text: String, helpers_text: String) -> D
         load_program_with_sources(
             ROOT,
             EmbeddedLibrary,
+            EmbeddedPackages,
             [snapshot(ROOT, root_text), snapshot(HELPERS, helpers_text)],
             None
         )
@@ -2888,7 +2906,12 @@ private func after_probe(step: Step) -> Step:
 
             loaded = asked.root
                 .to_string()
-                .load_program_with_sources(EmbeddedLibrary, read, Some(asked.site.probe_hole()))
+                .load_program_with_sources(
+                    EmbeddedLibrary,
+                    EmbeddedPackages,
+                    read,
+                    Some(asked.site.probe_hole())
+                )
 
             step.server.probed(asked, loaded.probe_outcome())
         _:
@@ -3394,6 +3417,164 @@ func test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_f
         )
 
 
+pure func test_the_content_request_routes_package_uris() -> Bool:
+    serving(pure func(server: Server) -> Bool:
+        ready = server.after([INITIALIZE_FETCHING]).server
+
+        and(
+            ready
+                .receive(json(content_request(3, "blorp-package:///demo/src/demo.brp")))
+                .answers([
+                    invalid_params(3, "first-party packages have no file demo/src/demo.brp")
+                ]),
+            ready
+                .receive(json(content_request(4, "blorp-package://host/demo/src/demo.brp")))
+                .answers([not_a_library_uri(4, "blorp-package://host/demo/src/demo.brp")])
+        )
+    )
+
+
+func test_a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only() -> Bool:
+    allow FileRead, Environment:
+        match (new_server(), "demo/src/demo.brp".to_path()):
+            (Some(server), Ok(rel)):
+                uri = rel.package_uri()
+                ready = server.navigating(navigated_text())
+                opened = ready.receive(json(did_open(uri, "x = 1")))
+                pkg = opened.server
+                edited = pkg.receive(json(did_change(uri, "y = 2")))
+                closed = edited.server.received(did_close(uri))
+
+                checks = [
+                    opened.answers([]),
+                    pkg.snapshots() == [snapshot(ROOT, navigated_text())],
+                    pkg
+                        .receive(json(tokens_request(9, uri)))
+                        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
+                    pkg
+                        .receive(json(definition_request(7, uri, 0, 0)))
+                        .answers([result_reply(7, "null")]),
+                    pkg
+                        .receive(json(references_request(8, uri, 0, 0, True)))
+                        .answers([result_reply(8, "[]")]),
+                    pkg
+                        .receive(json(completion_request(10, uri, 0, 0)))
+                        .answers([result_reply(10, "{\"isIncomplete\":false,\"items\":[]}")]),
+                    pkg
+                        .receive(json(hover_request(11, uri, 0, 0)))
+                        .answers([result_reply(11, "null")]),
+                    edited.answers([]),
+                    edited.server
+                        .receive(json(tokens_request(9, uri)))
+                        .answers([tokens_reply(9, "0,2,1,14,0,0,2,1,13,0")]),
+                    not(edited.server.stale(ROOT_URI)),
+                    closed.answers([]),
+                    not(closed.server.stale(ROOT_URI)),
+                    closed.server
+                        .receive(json(tokens_request(9, uri)))
+                        .answers([result_reply(9, "null")])
+                ]
+
+                checks.all(pure func(check: Bool) -> Bool: check)
+            _:
+                False
+
+
+pure func test_package_diagnostics_publish_at_root_with_relative_path() -> Bool:
+    serving(pure func(server: Server) -> Bool:
+        pkg_sources: List[ModuleSource] = [
+            { path = ROOT, contents = ROOT_TEXT, role = UserModule },
+            { path = "<packages>/demo/src/demo.brp", contents = "a\nbc\n", role = PackageModule }
+        ]
+
+        failure: DocumentAnalysis = {
+            sources = { modules = pkg_sources },
+            outcome = CheckFailed({
+                first = diagnostic(in_module(1, 2, 4), "in the package", "fix it"),
+                remaining = []
+            })
+        }
+
+        server
+            .with_root_open(INITIALIZE)
+            .analysed_root(failure)
+            .answers([
+                published(ROOT_URI, [
+                    reported(0, 0, 0, 0, "demo/src/demo.brp:2:1: in the package\\nhelp: fix it")
+                ])
+            ])
+    )
+
+
+private func run_package_definition_in(dir: Path) -> Result[Bool, String]:
+    pkg_src = match "demo/src".to_path():
+        Ok(rel): dir.join(rel)
+        Err(_): dir
+
+    pkg_file = match "demo.brp".to_path():
+        Ok(rel): pkg_src.join(rel)
+        Err(_): pkg_src
+
+    _ ?= create_directories(pkg_src).map_err(pure func(_): "mkdir")
+    _ ?= write_text(pkg_file, "pure func chime() -> Int:\n    7\n").map_err(pure func(_): "write")
+    user_text = "import:\n    demo: chime\n\npure func run() -> Int:\n    chime()\n"
+
+    match (WORKING_DIRECTORY.to_path(), "demo/src/demo.brp".to_path()):
+        (Ok(work_dir), Ok(pkg_rel)):
+            match library_layout(EmbeddedLibrary, PackagesDirectory(dir.to_string()), work_dir):
+                Err(_):
+                    Ok(False)
+                Ok(layout):
+                    analysis = document_analysis(
+                        load_program_with_sources(
+                            ROOT,
+                            EmbeddedLibrary,
+                            PackagesDirectory(dir.to_string()),
+                            [snapshot(ROOT, user_text)],
+                            None
+                        )
+                    )
+
+                    fetching_server = start_server(layout)
+                        .after([INITIALIZE_FETCHING, did_open(ROOT_URI, user_text.escaped())]).server
+                        .analysed_root(analysis).server
+
+                    plain_server = start_server(layout)
+                        .after([INITIALIZE, did_open(ROOT_URI, user_text.escaped())]).server
+                        .analysed_root(analysis).server
+
+                    expected_loc = "{\"uri\":\"${pkg_rel.package_uri()}\",\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":15}}}"
+
+                    Ok(
+                        and(
+                            fetching_server
+                                .receive(json(definition_request(7, ROOT_URI, 4, 6)))
+                                .answers([result_reply(7, expected_loc)]),
+                            plain_server
+                                .receive(json(definition_request(7, ROOT_URI, 4, 6)))
+                                .answers([result_reply(7, "null")])
+                        )
+                    )
+        _:
+            Ok(False)
+
+
+func test_definition_of_a_package_function_uses_package_uri_when_client_fetches() -> Bool:
+    allow FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp_root):
+                outcome: Result[Bool, String] = with_temporary_directory(
+                    tmp_root,
+                    "blorp-lsp-pkg-def-",
+                    run_package_definition_in,
+                    pure func(_: TemporaryDirectoryError) -> String: "tmp"
+                )
+
+                outcome.get_or(False)
+
+
 TESTS: TestSuite = {
     description = "LSP server",
     tests = [
@@ -3789,6 +3970,22 @@ TESTS: TestSuite = {
         (
             "hover maps through a sealed analysis and returns null for unanalysed files",
             test_hover_maps_through_a_sealed_analysis_and_returns_null_for_unanalysed_files
+        ),
+        (
+            "the content request routes blorp-package URIs",
+            test_the_content_request_routes_package_uris
+        ),
+        (
+            "a package file the client opens is readonly with lexer tokens only",
+            test_a_package_file_the_client_opens_is_readonly_with_lexer_tokens_only
+        ),
+        (
+            "package diagnostics publish at root with relative path",
+            test_package_diagnostics_publish_at_root_with_relative_path
+        ),
+        (
+            "definition of a package function uses blorp-package URI when client fetches",
+            test_definition_of_a_package_function_uses_package_uri_when_client_fetches
         )
     ]
 }

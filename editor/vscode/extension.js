@@ -18,6 +18,7 @@ const PATH_BINARY_NAME = 'blorp';
 // fetches such a document's text from the server and opens it read-only; the
 // selector below gives it the server's features too.
 const LIBRARY_SCHEME = 'blorp-library';
+const PACKAGE_SCHEME = 'blorp-package';
 const SERVER_PATH_SETTING = 'server.path';
 
 let client;
@@ -63,6 +64,7 @@ function newClient() {
             documentSelector: [
                 { scheme: 'file', language: 'blorp' },
                 { scheme: LIBRARY_SCHEME, language: 'blorp' },
+                { scheme: PACKAGE_SCHEME, language: 'blorp' },
             ],
         },
     );

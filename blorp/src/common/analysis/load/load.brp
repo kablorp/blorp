@@ -3,12 +3,16 @@ import:
     environment: get_current_directory, CurrentDirectoryError
     files/entry: EntryKind(File, Directory), entry_kind
     files/read: ReadError, read_text
-    path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, to_path
+    path as path_ops: Path, PathError(Empty, ContainsNul), is_absolute, is_within, to_path
     uint8: to_int
     -- The one import that leaves src/: the module is generated into the build
     -- directory by Make and never tracked, so a library edit shows once in a diff.
     -- Build it first with `make -C blorp compiler`.
-    ../../../../build/generated/embedded_library: EMBEDDED_LIBRARY_PATHS, embedded_library_file
+    ../../../../build/generated/embedded_library:
+        EMBEDDED_LIBRARY_PATHS,
+        EMBEDDED_PACKAGE_PATHS,
+        embedded_library_file,
+        embedded_package_file
     ../../syntax/lex: lex, lex_with_completion_hole
     ../../syntax/names: NameId, NameTable
     ../../syntax/parse:
@@ -22,6 +26,8 @@ import:
             UserModule,
             LibraryModule,
             InternalLibraryModule,
+            PackageModule,
+            InternalPackageModule,
             FoundationTypesModule,
             FoundationPreludeModule,
             FoundationMethodsModule
@@ -32,6 +38,7 @@ import:
         foundation_prelude_module_id,
         foundation_methods_module_id,
         foundation_types_module_id,
+        is_package_module,
         is_standard_library,
         module_id,
         root_module_id
@@ -45,6 +52,7 @@ import:
         or_internal_error,
         path_error
     ../../utils/results: translated_list
+    ../../utils/text: is_package_identifier
     ../assemble:
         ParsedAssembly,
         ParsedProgram,
@@ -64,6 +72,10 @@ private FOUNDATION_METHODS_PATH: String = "_methods.brp"
 private LIBRARY_TEST_PATH: String = "test.brp"
 
 private LIBRARY_ROOT_NAME: String = "the library root"
+
+private PACKAGES_ROOT_NAME: String = "the packages root"
+
+private PACKAGE_SRC_SEGMENT: String = "src"
 
 
 record LoadedProgram {
@@ -109,6 +121,23 @@ union LibrarySource:
     LibraryDirectory(String)
 
 
+-- Where first-party packages come from, as the command line wrote it.
+union PackagesSource:
+    -- The copy built into the compiler.
+    EmbeddedPackages
+    -- A directory, absolute or relative to the working directory.
+    PackagesDirectory(String)
+    -- No packages root is active (for example when --library-root is passed alone).
+    NoPackages
+
+
+-- Why the configured library and packages roots could not form a layout.
+union LayoutError:
+    InvalidLibraryRoot(PathError)
+    InvalidPackagesRoot(PathError)
+    OverlappingRoots(Path, Path)
+
+
 -- Each file of the library built into blorp, by its path below the library
 -- root, so that `blorp lsp` can write the library where an editor can open it.
 -- The generated module gives every path it lists a text, so the Err names a
@@ -127,9 +156,19 @@ pure func embedded_library_text(relative: String) -> Option[String]:
     embedded_library_file(relative)
 
 
--- The root of embedded library paths in diagnostics. A relative name in angle
--- brackets cannot equal a path Load builds, which are absolute.
+-- The text of the embedded package file at `relative` below the packages root,
+-- None for a path the embedded packages do not list.
+pure func embedded_package_text(relative: String) -> Option[String]:
+    embedded_package_file(relative)
+
+
+-- The root of embedded library and package paths in diagnostics. Angle-bracket
+-- names cannot equal absolute paths Load resolves on disk.
 private EMBEDDED_LIBRARY_ROOT: String = "<standard library>"
+
+private EMBEDDED_PACKAGES_ROOT: String = "<packages>"
+
+private EMBEDDED_PACKAGES_PREFIX: String = "<packages>/"
 
 
 private record LibraryContents {
@@ -143,6 +182,12 @@ private record LibraryContents {
 }
 
 
+private record PackagesContents {
+    root: Path,
+    prefix: String
+}
+
+
 -- The variants differ in where the text is read from. Both hold their paths:
 -- the embedded one is rooted at EMBEDDED_LIBRARY_ROOT, so its modules get paths
 -- under it.
@@ -153,11 +198,18 @@ private union LibraryChoice:
     ReadFromEmbedded(LibraryContents)
 
 
--- The configured library is the only authority for module roles: the
--- foundation inputs are its three designated files, and every other file under
--- it is library code. Only library_layout builds one, so these paths always agree.
+-- Keeping `NoPackagesLayout` and `EmbeddedPackagesLayout` fieldless avoids
+-- allocating package paths when no package is imported.
+private union PackagesChoice:
+    NoPackagesLayout
+    EmbeddedPackagesLayout
+    PackagesDirectoryLayout(PackagesContents)
+
+
+-- The configured library and packages roots are the only authority for module
+-- roles. Only library_layout builds one, so roots never overlap and paths agree.
 union LibraryLayout:
-    private Underlying(LibraryChoice)
+    private Underlying(LibraryChoice, PackagesChoice)
 
 
 private ROOT_DIRECTORY: String = "/"
@@ -172,21 +224,24 @@ private pure func resolved_path(working_directory: Path, written: Path) -> Path:
         path_ops.normalize(path_ops.join(working_directory, written))
 
 
+private pure func directory_prefix(root: Path) -> String:
+    root_text = root.to_string()
+
+    if root_text == ROOT_DIRECTORY:
+        root_text
+    else:
+        root_text + ROOT_DIRECTORY
+
+
 private pure func root_contents(root: Path) -> Result[LibraryContents, PathError]:
     types_file ?= FOUNDATION_TYPES_PATH.to_path()
     prelude_file ?= FOUNDATION_PRELUDE_PATH.to_path()
     methods_file ?= FOUNDATION_METHODS_PATH.to_path()
     test_file ?= LIBRARY_TEST_PATH.to_path()
-    root_text = root.to_string()
-
-    prefix = if root_text == ROOT_DIRECTORY:
-        root_text
-    else:
-        root_text + ROOT_DIRECTORY
 
     Ok({
         root = root,
-        prefix = prefix,
+        prefix = directory_prefix(root),
         types_path = path_ops.join(root, types_file),
         prelude_path = path_ops.join(root, prelude_file),
         methods_path = path_ops.join(root, methods_file),
@@ -195,51 +250,92 @@ private pure func root_contents(root: Path) -> Result[LibraryContents, PathError
 
 
 private pure func layout_contents(layout: LibraryLayout) -> LibraryContents:
-    choice = match layout:
-        LibraryLayout.Underlying(choice): choice
-
-    match choice:
-        ReadFromDirectory(contents) | ReadFromEmbedded(contents): contents
+    match layout:
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _) | LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+            contents
 
 
--- A directory root is joined to the working directory and normalized here,
--- like every path passed to module_role. The root a caller wrote may not be a
--- Path.
+private pure func layout_packages(layout: LibraryLayout) -> PackagesChoice:
+    match layout:
+        LibraryLayout.Underlying(_, packages): packages
+
+
+-- Directory roots are joined to the working directory and normalized here, like
+-- every path passed to module_role. Overlapping roots are rejected up front.
 pure func library_layout(
     source: LibrarySource,
+    packages: PackagesSource,
     working_directory: Path
-) -> Result[LibraryLayout, PathError]:
-    root ?= match source:
+) -> Result[LibraryLayout, LayoutError]:
+    root: Path ?= match source:
         EmbeddedLibrary:
-            EMBEDDED_LIBRARY_ROOT.to_path()
+            match EMBEDDED_LIBRARY_ROOT.to_path():
+                Ok(path): Ok(path)
+                Err(error): Err(InvalidLibraryRoot(error))
         LibraryDirectory(written):
-            written
-                .to_path()
-                .map(pure func(path: Path) -> Path: working_directory.resolved_path(path))
+            match written.to_path():
+                Ok(path): Ok(working_directory.resolved_path(path))
+                Err(error): Err(InvalidLibraryRoot(error))
 
-    contents ?= root_contents(root)
+    contents: LibraryContents ?= match root_contents(root):
+        Ok(present): Ok(present)
+        Err(error): Err(InvalidLibraryRoot(error))
 
-    choice: LibraryChoice = match source:
+    library_choice: LibraryChoice = match source:
         EmbeddedLibrary: ReadFromEmbedded(contents)
         LibraryDirectory(_): ReadFromDirectory(contents)
 
-    Ok(LibraryLayout.Underlying(choice))
+    match packages:
+        NoPackages:
+            Ok(LibraryLayout.Underlying(library_choice, NoPackagesLayout))
+        EmbeddedPackages:
+            if (contents.root.to_string() == EMBEDDED_PACKAGES_ROOT).or(
+                contents.root
+                    .to_string()
+                    .starts_with(EMBEDDED_PACKAGES_PREFIX)
+            ):
+                match EMBEDDED_PACKAGES_ROOT.to_path():
+                    Ok(pkg_root): Err(OverlappingRoots(contents.root, pkg_root))
+                    Err(error): Err(InvalidPackagesRoot(error))
+            else:
+                Ok(LibraryLayout.Underlying(library_choice, EmbeddedPackagesLayout))
+        PackagesDirectory(written):
+            match written.to_path():
+                Err(error):
+                    Err(InvalidPackagesRoot(error))
+                Ok(parsed):
+                    pkg_root = working_directory.resolved_path(parsed)
 
+                    if (
+                        contents.root
+                            .is_within(pkg_root)
+                            .or(pkg_root.is_within(contents.root))
+                    ):
+                        Err(OverlappingRoots(contents.root, pkg_root))
+                    else:
+                        Ok(
+                            LibraryLayout.Underlying(
+                                library_choice,
+                                PackagesDirectoryLayout({
+                                    root = pkg_root,
+                                    prefix = directory_prefix(pkg_root)
+                                })
+                            )
+                        )
 
-private UNDERSCORE_BYTE: Int = 95
 
 private SLASH_BYTE: Int = 47
+private UNDERSCORE_BYTE: Int = 95
 
 
 -- Whether any path component from `start` onward starts with `_`, marking
--- an internal standard library module that user modules may not import.
+-- an internal module.
 private pure func has_internal_segment(path_text: String, start: Int) -> Bool:
     var at_segment_start: Bool = True
     var found: Bool = False
     var index = start
-    limit = path_text.length()
 
-    while index < limit:
+    while index < path_text.length():
         match path_text.byte_at(index):
             Some(byte):
                 code = byte.to_int()
@@ -255,6 +351,73 @@ private pure func has_internal_segment(path_text: String, start: Int) -> Bool:
         index = index + 1
 
     found
+
+
+private pure func split_slash(text: String, start: Int) -> List[String]:
+    var parts: List[String] = []
+    var seg_start = start
+
+    for index in start..text.length():
+        match text.byte_at(index):
+            Some(byte):
+                if byte.to_int() == SLASH_BYTE:
+                    parts = parts.append(
+                        text
+                            .slice(seg_start, index)
+                            .get_or("")
+                    )
+
+                    seg_start = index + 1
+            None:
+                break
+
+    parts.append(
+        text
+            .slice(seg_start, text.length())
+            .get_or("")
+    )
+
+
+-- Checks `<pkg>/src/<rest>.brp` beginning at `start`, returning `Some((pkg, is_internal))`.
+private pure func package_path_info(text: String, start: Int) -> Option[(String, Bool)]:
+    match split_slash(text, start):
+        [pkg, "src", first_rest, ...tail]:
+            rest = [first_rest].concat(tail)
+
+            last = tail
+                .last()
+                .get_or(first_rest)
+
+            suffix_start = last.length() - LIBRARY_SUFFIX.length()
+
+            ends_brp = (suffix_start > 0).and(
+                last.slice(suffix_start, last.length()) == Some(LIBRARY_SUFFIX)
+            )
+
+            clean = rest.all(
+                pure func(seg: String): (seg.length() > 0)
+                    .and(seg != ".")
+                    .and(seg != "..")
+            )
+
+            if (
+                is_package_identifier(pkg)
+                    .and(ends_brp)
+                    .and(clean)
+            ):
+                is_internal = rest.any(pure func(seg: String): seg.starts_with("_"))
+                Some((pkg, is_internal))
+            else:
+                None
+        _:
+            None
+
+
+private pure func packages_prefix(packages: PackagesChoice) -> Option[String]:
+    match packages:
+        NoPackagesLayout: None
+        EmbeddedPackagesLayout: Some(EMBEDDED_PACKAGES_PREFIX)
+        PackagesDirectoryLayout(contents): Some(contents.prefix)
 
 
 -- Decides the role of a normalized path, whether it was queued by an import or
@@ -278,7 +441,34 @@ pure func module_role(layout: LibraryLayout, path: Path) -> ModuleKind:
             else:
                 LibraryModule
         else:
-            UserModule
+            match packages_prefix(layout_packages(layout)):
+                Some(prefix):
+                    if text.starts_with(prefix):
+                        match package_path_info(text, prefix.length()):
+                            Some((_, True)): InternalPackageModule
+                            Some((_, False)): PackageModule
+                            None: UserModule
+                    else:
+                        UserModule
+                None:
+                    UserModule
+
+
+-- The owning package name of a normalized path under `<packages_root>/<pkg>/src/`,
+-- or None for standard library and user modules (including `<pkg>/examples/`).
+pure func package_name(layout: LibraryLayout, path: Path) -> Option[String]:
+    match packages_prefix(layout_packages(layout)):
+        None:
+            None
+        Some(prefix):
+            text = path.to_string()
+
+            if text.starts_with(prefix):
+                match package_path_info(text, prefix.length()):
+                    Some((pkg, _)): Some(pkg)
+                    None: None
+            else:
+                None
 
 
 -- A library file's path below the layout's root, by `module_role`'s prefix:
@@ -296,6 +486,31 @@ pure func library_relative_path(layout: LibraryLayout, path: Path) -> Option[Pat
     match relative.map(to_path):
         Some(Ok(inside)): Some(inside)
         Some(Err(_)) | None: None
+
+
+-- A package module's path below the packages root (`<pkg>/src/...`), or None
+-- outside the strict package trust root.
+pure func package_relative_path(layout: LibraryLayout, path: Path) -> Option[Path]:
+    match packages_prefix(layout_packages(layout)):
+        None:
+            None
+        Some(prefix):
+            text = path.to_string()
+
+            if (
+                text
+                    .starts_with(prefix)
+                    .and(package_path_info(text, prefix.length()).is_some())
+            ):
+                match (
+                    text
+                        .slice(prefix.length(), text.length())
+                        .map(to_path)
+                ):
+                    Some(Ok(inside)): Some(inside)
+                    Some(Err(_)) | None: None
+            else:
+                None
 
 
 private func join_parts(
@@ -360,6 +575,19 @@ pure func embedded_stem_is_ambiguous(paths: List[String], stem: String) -> Bool:
         .and(paths.any(pure func(path): path.starts_with(folder)))
 
 
+private pure func check_embedded_prefix_ambiguity(
+    prefix: String,
+    paths: List[String],
+    stem: String
+) -> Option[Bool]:
+    if stem.starts_with(prefix):
+        stem
+            .slice(prefix.length(), stem.length())
+            .map(pure func(relative): embedded_stem_is_ambiguous(paths, relative))
+    else:
+        None
+
+
 -- The embedded library's answer for `stem`, which is None when the layout does
 -- not embed it: a directory layout, or a user module's path.
 pure func embedded_stem_ambiguity(
@@ -367,49 +595,217 @@ pure func embedded_stem_ambiguity(
     paths: List[String],
     stem: String
 ) -> Option[Bool]:
-    choice = match layout:
-        LibraryLayout.Underlying(choice): choice
-
-    match choice:
-        ReadFromDirectory(_):
+    match layout:
+        LibraryLayout.Underlying(ReadFromDirectory(_), _):
             None
-        ReadFromEmbedded(contents):
-            prefix = contents.prefix
+        LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+            check_embedded_prefix_ambiguity(contents.prefix, paths, stem)
 
-            if stem.starts_with(prefix):
-                stem
-                    .slice(prefix.length(), stem.length())
-                    .map(pure func(relative): embedded_stem_is_ambiguous(paths, relative))
-            else:
-                None
+
+-- The embedded packages' answer for `stem`, or None outside embedded packages.
+pure func embedded_package_stem_ambiguity(
+    layout: LibraryLayout,
+    paths: List[String],
+    stem: String
+) -> Option[Bool]:
+    match layout_packages(layout):
+        EmbeddedPackagesLayout:
+            check_embedded_prefix_ambiguity(EMBEDDED_PACKAGES_PREFIX, paths, stem)
+        NoPackagesLayout | PackagesDirectoryLayout(_):
+            None
 
 
 -- Whether `stem` names both a module file and a folder, which would make an
 -- import path through it (`a`, `a/b`) read two ways. On disk a folder counts
--- even if it holds no module; the embedded library records only library files,
--- so there a folder counts only when it holds one. A stem whose kind cannot be
--- read counts as absent: reading the module reports that failure.
+-- even if it holds no module; the embedded copies record only files, so there
+-- a folder counts only when it holds one.
 private func stem_is_ambiguous(layout: LibraryLayout, stem: Path) -> Bool:
-    match embedded_stem_ambiguity(layout, EMBEDDED_LIBRARY_PATHS, stem.to_string()):
+    stem_text = stem.to_string()
+
+    match embedded_stem_ambiguity(layout, EMBEDDED_LIBRARY_PATHS, stem_text):
         Some(ambiguous):
             ambiguous
         None:
-            match module_file(stem):
-                Ok(file):
-                    match file.entry_kind():
-                        Ok(Some(File)):
-                            match stem.entry_kind():
-                                Ok(Some(Directory)): True
-                                _: False
-                        _:
+            match embedded_package_stem_ambiguity(layout, EMBEDDED_PACKAGE_PATHS, stem_text):
+                Some(ambiguous):
+                    ambiguous
+                None:
+                    match module_file(stem):
+                        Ok(file):
+                            match file.entry_kind():
+                                Ok(Some(File)):
+                                    match stem.entry_kind():
+                                        Ok(Some(Directory)): True
+                                        _: False
+                                _:
+                                    False
+                        Err(_):
                             False
-                Err(_):
-                    False
 
 
 -- The module file beside the folder `stem`.
 private pure func module_file(stem: Path) -> Result[Path, PathError]:
     "${stem}${LIBRARY_SUFFIX}".to_path()
+
+
+private func library_has_name(layout: LibraryLayout, name: String) -> Bool:
+    match layout:
+        LibraryLayout.Underlying(ReadFromEmbedded(_), _):
+            folder = "${name}/"
+
+            EMBEDDED_LIBRARY_PATHS
+                .contains("${name}${LIBRARY_SUFFIX}")
+                .or(EMBEDDED_LIBRARY_PATHS.any(pure func(path): path.starts_with(folder)))
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _):
+            match name.to_path():
+                Err(_):
+                    False
+                Ok(component):
+                    stem = path_ops.join(contents.root, component)
+
+                    has_file = match module_file(stem):
+                        Ok(file): file.entry_kind() == Ok(Some(File))
+                        Err(_): False
+
+                    has_file.or(stem.entry_kind() == Ok(Some(Directory)))
+
+
+private func package_src_directory(layout: LibraryLayout, name: String) -> Option[Path]:
+    if is_package_identifier(name).not():
+        None
+    else:
+        match layout_packages(layout):
+            NoPackagesLayout:
+                None
+            EmbeddedPackagesLayout:
+                prefix = "${name}/src/"
+
+                if EMBEDDED_PACKAGE_PATHS.any(pure func(path): path.starts_with(prefix)):
+                    match "${EMBEDDED_PACKAGES_ROOT}/${name}/src".to_path():
+                        Ok(dir): Some(dir)
+                        Err(_): None
+                else:
+                    None
+            PackagesDirectoryLayout(contents):
+                match "${name}/${PACKAGE_SRC_SEGMENT}".to_path():
+                    Err(_):
+                        None
+                    Ok(subpath):
+                        src_dir = path_ops.join(contents.root, subpath)
+
+                        if src_dir.entry_kind() == Ok(Some(Directory)):
+                            Some(src_dir)
+                        else:
+                            None
+
+
+private pure func part_spelling(names: NameTable, id: NameId) -> Result[String, Diagnostic]:
+    names
+        .name_spelling(id)
+        .or_internal_error(compiler_span(), "import path references an invalid spelling identity")
+
+
+private func package_import_stem(
+    src_dir: Path,
+    first_id: NameId,
+    first: String,
+    parts: List[NameId],
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    match parts.get(1):
+        None:
+            src_dir.join_parts([first_id], 0, names, layout, site)
+        Some(second_id):
+            match names.part_spelling(second_id):
+                Err(error):
+                    Err(error)
+                Ok(second):
+                    if second == PACKAGE_SRC_SEGMENT:
+                        match (
+                            parts
+                                .drop(2)
+                                .translated_list(pure func(id: NameId): names.part_spelling(id))
+                        ):
+                            Err(error):
+                                Err(error)
+                            Ok(tail_spellings):
+                                help = if tail_spellings.is_empty():
+                                    "write `${first}` or `${first}/<module>` instead of `${first}/src`"
+                                else if tail_spellings == [first]:
+                                    "write `${first}` instead of `${first}/src/${first}`"
+                                else:
+                                    joined = tail_spellings.join("/")
+                                    "write `${first}/${joined}` instead of `${first}/src/${joined}`"
+
+                                Err(diagnostic(site, "package imports omit `src/`", help))
+                    else if (parts.length() == 2).and(second == first):
+                        Err(
+                            diagnostic(
+                                site,
+                                "redundant package entry import ${first}/${first}",
+                                "import ${first} directly instead of ${first}/${first}"
+                            )
+                        )
+                    else:
+                        src_dir.join_parts(parts, 1, names, layout, site)
+
+
+private func bare_import_stem(
+    parts: List[NameId],
+    names: NameTable,
+    layout: LibraryLayout,
+    site: Span
+) -> Result[Path, Diagnostic]:
+    packages_active: Bool = match layout_packages(layout):
+        NoPackagesLayout:
+            False
+        EmbeddedPackagesLayout:
+            EMBEDDED_PACKAGE_PATHS
+                .is_empty()
+                .not()
+        PackagesDirectoryLayout(_):
+            True
+
+    if packages_active.not():
+        layout_contents(layout).root.join_parts(parts, 0, names, layout, site)
+    else:
+        match parts.get(0):
+            None:
+                Err(internal_error(compiler_span(), "bare import path has no segments"))
+            Some(first_id):
+                match names.part_spelling(first_id):
+                    Err(error):
+                        Err(error)
+                    Ok(first):
+                        match layout.package_src_directory(first):
+                            None:
+                                layout_contents(layout).root.join_parts(
+                                    parts,
+                                    0,
+                                    names,
+                                    layout,
+                                    site
+                                )
+                            Some(src_dir):
+                                if layout.library_has_name(first):
+                                    Err(
+                                        diagnostic(
+                                            site,
+                                            "module name `${first}` exists in both the standard library and packages",
+                                            "rename the package or standard library module so bare imports are unambiguous"
+                                        )
+                                    )
+                                else:
+                                    src_dir.package_import_stem(
+                                        first_id,
+                                        first,
+                                        parts,
+                                        names,
+                                        layout,
+                                        site
+                                    )
 
 
 -- This projection belongs to source loading, where filesystem paths are needed.
@@ -420,32 +816,29 @@ func import_path(
     names: NameTable,
     layout: LibraryLayout
 ) -> Result[Path, Diagnostic]:
-    base = match request.path.origin:
+    directory ?= match request.path.origin:
         LibraryImport:
-            layout_contents(layout).root
+            bare_import_stem(request.path.parts, names, layout, request.span)
         RelativeImport(parents):
-            var directory = path_ops.parent(importer)
+            var base = path_ops.parent(importer)
             var remaining = parents
 
             while remaining > 0:
-                directory = path_ops.parent(directory)
+                base = path_ops.parent(base)
                 remaining = remaining - 1
 
-            directory
+            base.join_parts(request.path.parts, 0, names, layout, request.span)
 
-    directory ?= base.join_parts(request.path.parts, 0, names, layout, request.span)
-
-    -- Already normal: the importer and library root are normalized, relative parents
+    -- Already normal: the importer and roots are normalized, relative parents
     -- are resolved with parent on that normal path, and the parser admits only
-    -- identifier parts ("interior dot segments are rejected" in
-    -- test_grammar/test_imports.brp), so normalizing again would only reallocate.
+    -- identifier parts, so normalizing again would only reallocate.
     match module_file(directory):
         Ok(file): Ok(file)
         Err(error): Err(internal_error(compiler_span(), "import path is not a path: ${error}"))
 
 
 -- The site is the import that discovered the file; designated inputs have none.
--- The role is fixed when the module is queued and is its only role authority.
+-- The role is fixed when queued and is its only authority.
 private record RequestedModule {
     id: ModuleId,
     path: Path,
@@ -473,12 +866,12 @@ private pure func known_module(
     known
 
 
--- Where a module's text comes from. Only library and foundation modules of
--- an embedded layout are embedded; every other module is a file.
+-- Where a module's text comes from. Only library/foundation modules of an
+-- embedded library and package modules of embedded packages are embedded.
 private union ModuleStore:
     DiskFile
-    -- The path relative to the library root.
-    EmbeddedFile(String)
+    EmbeddedLibraryFile(String)
+    EmbeddedPackageFile(String)
 
 
 private pure func module_store(
@@ -486,17 +879,14 @@ private pure func module_store(
     role: ModuleKind,
     path: Path
 ) -> Result[ModuleStore, Diagnostic]:
-    choice = match layout:
-        LibraryLayout.Underlying(choice): choice
-
-    match choice:
-        ReadFromDirectory(_):
-            Ok(DiskFile)
-        ReadFromEmbedded(_):
-            if role.is_standard_library():
+    if role.is_standard_library():
+        match layout:
+            LibraryLayout.Underlying(ReadFromDirectory(_), _):
+                Ok(DiskFile)
+            LibraryLayout.Underlying(ReadFromEmbedded(_), _):
                 match layout.library_relative_path(path):
                     Some(inside):
-                        Ok(EmbeddedFile(inside.to_string()))
+                        Ok(EmbeddedLibraryFile(inside.to_string()))
                     None:
                         Err(
                             internal_error(
@@ -504,24 +894,58 @@ private pure func module_store(
                                 "a library module of the embedded layout has a path outside the embedded root"
                             )
                         )
-            else:
+    else if role.is_package_module():
+        match layout_packages(layout):
+            PackagesDirectoryLayout(_):
                 Ok(DiskFile)
+            EmbeddedPackagesLayout:
+                match layout.package_relative_path(path):
+                    Some(inside):
+                        Ok(EmbeddedPackageFile(inside.to_string()))
+                    None:
+                        Err(
+                            internal_error(
+                                compiler_span(),
+                                "a package module of the embedded layout has a path outside the embedded root"
+                            )
+                        )
+            NoPackagesLayout:
+                Err(
+                    internal_error(
+                        compiler_span(),
+                        "a package module cannot exist without a packages layout"
+                    )
+                )
+    else:
+        Ok(DiskFile)
 
 
 -- The failure to read a module. `reason` is the file system's description of
--- the path, or "path: no such file" for an embedded file. A module with no
--- import site was named by the command line, or is a foundation input; the
--- advice differs, since only the second depends on the library source.
-private pure func unreadable(reason: String, site: Option[Span], role: ModuleKind) -> Diagnostic:
+-- the path, or "path: no such file" for an embedded file.
+private pure func unreadable(
+    layout: LibraryLayout,
+    reason: String,
+    site: Option[Span],
+    role: ModuleKind
+) -> Diagnostic:
     message = "could not read module ${reason}"
 
     match site:
         Some(import_site):
-            diagnostic(
-                import_site,
-                message,
+            no_packages: Bool = match layout_packages(layout):
+                NoPackagesLayout: True
+                EmbeddedPackagesLayout | PackagesDirectoryLayout(_): False
+
+            help = if (
+                role
+                    .is_standard_library()
+                    .and(no_packages)
+            ):
+                "check the import path and provide a readable .brp file under its source root, or pass --packages-root DIRECTORY to enable packages alongside --library-root"
+            else:
                 "check the import path and provide a readable .brp file under its source root"
-            )
+
+            diagnostic(import_site, message, help)
         None:
             help = if role.is_standard_library():
                 "check that --library-root names a directory that holds the standard library"
@@ -533,6 +957,7 @@ private pure func unreadable(reason: String, site: Option[Span], role: ModuleKin
 
 -- Supplied contents win over the disk, including empty or malformed ones.
 private func read_override_or_disk(
+    layout: LibraryLayout,
     current: RequestedModule,
     overrides: SourceOverrides
 ) -> Result[String, Diagnostic]:
@@ -546,7 +971,14 @@ private func read_override_or_disk(
                         Ok(contents):
                             Ok(contents)
                         Err(error):
-                            Err(unreadable("${current.path}: ${error}", current.site, current.role))
+                            Err(
+                                unreadable(
+                                    layout,
+                                    "${current.path}: ${error}",
+                                    current.site,
+                                    current.role
+                                )
+                            )
 
 
 private func read_module(
@@ -558,14 +990,20 @@ private func read_module(
 
     match store:
         DiskFile:
-            current.read_override_or_disk(overrides)
-        EmbeddedFile(relative):
-            match embedded_library_file(relative):
+            layout.read_override_or_disk(current, overrides)
+        EmbeddedLibraryFile(relative) | EmbeddedPackageFile(relative):
+            found = match store:
+                EmbeddedLibraryFile(_): embedded_library_file(relative)
+                EmbeddedPackageFile(_): embedded_package_file(relative)
+                DiskFile: None
+
+            match found:
                 Some(contents):
                     Ok(contents)
                 None:
                     Err(
                         unreadable(
+                            layout,
                             "${current.path}: ${ReadError.NotFound}",
                             current.site,
                             current.role
@@ -599,12 +1037,12 @@ private record ImportCursor {
 }
 
 
--- User modules receive the prelude implicitly and library modules the
--- foundation methods, so both are reserved, and a module under the library root
--- importing a user module would close a cycle through the prelude.
+-- Enforces the module import admission matrix uniformly for bare and relative imports.
 private pure func import_diagnostic(
     importer: ModuleKind,
+    importer_package: Option[String],
     target: ModuleKind,
+    target_package: Option[String],
     span: Span
 ) -> Option[Diagnostic]:
     match target:
@@ -624,7 +1062,18 @@ private pure func import_diagnostic(
                     "remove this import; library modules receive its methods automatically"
                 )
             )
-        FoundationTypesModule | LibraryModule:
+        FoundationTypesModule:
+            if importer.is_package_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "package modules cannot import _base",
+                        "remove this import; package modules receive the prelude automatically"
+                    )
+                )
+            else:
+                None
+        LibraryModule:
             None
         InternalLibraryModule:
             if importer.is_standard_library():
@@ -637,6 +1086,43 @@ private pure func import_diagnostic(
                         "use a public standard library module instead"
                     )
                 )
+        PackageModule:
+            if importer.is_standard_library():
+                Some(
+                    diagnostic(
+                        span,
+                        "the standard library cannot import from first-party packages",
+                        "move shared pure logic into standard_library/ instead"
+                    )
+                )
+            else:
+                None
+        InternalPackageModule:
+            if importer.is_standard_library():
+                Some(
+                    diagnostic(
+                        span,
+                        "the standard library cannot import from first-party packages",
+                        "move shared pure logic into standard_library/ instead"
+                    )
+                )
+            else if (
+                importer
+                    .is_package_module()
+                    .and(importer_package == target_package)
+                    .and(target_package.is_some())
+            ):
+                None
+            else:
+                pkg = target_package.get_or("<unknown>")
+
+                Some(
+                    diagnostic(
+                        span,
+                        "internal package modules cannot be imported",
+                        "use a public module of package `${pkg}` instead"
+                    )
+                )
         UserModule:
             if importer.is_standard_library():
                 Some(
@@ -644,6 +1130,14 @@ private pure func import_diagnostic(
                         span,
                         "a library module cannot import a user module",
                         "library modules may import only other library modules and _base"
+                    )
+                )
+            else if importer.is_package_module():
+                Some(
+                    diagnostic(
+                        span,
+                        "package modules cannot import user modules",
+                        "move shared code into the package or pass it as a function argument"
                     )
                 )
             else:
@@ -662,7 +1156,17 @@ private pure func import_allowed(
         Some(queued): queued.role
         None: cursor.layout.module_role(path)
 
-    match cursor.importer.role.import_diagnostic(role, span):
+    importer_package: Option[String] = if cursor.importer.role.is_package_module():
+        cursor.layout.package_name(cursor.importer.path)
+    else:
+        None
+
+    target_package: Option[String] = if role.is_package_module():
+        cursor.layout.package_name(path)
+    else:
+        None
+
+    match import_diagnostic(cursor.importer.role, importer_package, role, target_package, span):
         Some(error):
             Err(error)
         None:
@@ -731,10 +1235,16 @@ private func link_module(
         targets = []
     })
 
+    owner_package: Option[String] = if current.role.is_package_module():
+        state.layout.package_name(current.path)
+    else:
+        None
+
     assembly ?= state.assembly.append_module(
         parsed,
         resolved.targets,
         current.role,
+        owner_package,
         current.path.to_string()
     )
 
@@ -875,16 +1385,10 @@ pure func working_directory_result(
 
 
 -- Every queued path has one identity, role, read, and parse in this invocation.
-func load_program(root_path: String, library: LibrarySource) -> Result[LoadedProgram, LoadFailure]:
-    root ?= usable_root(root_path)
-    directory ?= get_current_directory().working_directory_result()
-    root_path.load_input(root, library, ApplicationInput, directory, no_source_overrides(), None)
-
-
-func load_test_program(
+func load_program(
     root_path: String,
-    grouped_paths: List[String],
-    library: LibrarySource
+    library: LibrarySource,
+    packages: PackagesSource
 ) -> Result[LoadedProgram, LoadFailure]:
     root ?= usable_root(root_path)
     directory ?= get_current_directory().working_directory_result()
@@ -892,6 +1396,27 @@ func load_test_program(
     root_path.load_input(
         root,
         library,
+        packages,
+        ApplicationInput,
+        directory,
+        no_source_overrides(),
+        None
+    )
+
+
+func load_test_program(
+    root_path: String,
+    grouped_paths: List[String],
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    root ?= usable_root(root_path)
+    directory ?= get_current_directory().working_directory_result()
+
+    root_path.load_input(
+        root,
+        library,
+        packages,
         TestSuiteInput(grouped_paths),
         directory,
         no_source_overrides(),
@@ -982,6 +1507,7 @@ private pure func source_overrides(
 func load_program_with_sources(
     root_path: String,
     library: LibrarySource,
+    packages: PackagesSource,
     sources: List[SourceFile],
     completion_hole: Option[CompletionHole]
 ) -> Result[LoadedProgram, SourceLoadFailure]:
@@ -996,6 +1522,7 @@ func load_program_with_sources(
     match root_path.load_input(
         root,
         library,
+        packages,
         ApplicationInput,
         directory,
         overrides,
@@ -1048,18 +1575,34 @@ private pure func queue_roots(
                     )
 
 
+private pure func layout_failure(error: LayoutError) -> LoadFailure:
+    match error:
+        InvalidLibraryRoot(path_err):
+            unusable_path(LIBRARY_ROOT_NAME, path_err)
+        InvalidPackagesRoot(path_err):
+            unusable_path(PACKAGES_ROOT_NAME, path_err)
+        OverlappingRoots(library_root, packages_root):
+            failure(
+                [],
+                path_error(
+                    compiler_span(),
+                    "library root `${library_root}` and packages root `${packages_root}` must not overlap",
+                    "pass separate --library-root and --packages-root directories that are not nested inside each other"
+                )
+            )
+
+
 private func load_input(
     root_path: String,
     root: Path,
     library: LibrarySource,
+    packages: PackagesSource,
     mode: LoadMode,
     working_directory: Path,
     overrides: SourceOverrides,
     completion_hole: Option[CompletionHole]
 ) -> Result[LoadedProgram, LoadFailure]:
-    layout ?= library_layout(library, working_directory).map_err(
-        pure func(error: PathError) -> LoadFailure: unusable_path(LIBRARY_ROOT_NAME, error)
-    )
+    layout ?= library_layout(library, packages, working_directory).map_err(layout_failure)
 
     foundation = layout_contents(layout)
     root_file = working_directory.resolved_path(root)
@@ -1077,7 +1620,7 @@ private func load_input(
                     )
                 )
             )
-        LibraryModule | InternalLibraryModule | UserModule:
+        LibraryModule | InternalLibraryModule | PackageModule | InternalPackageModule | UserModule:
             Ok(void)
 
     designated_inputs = [

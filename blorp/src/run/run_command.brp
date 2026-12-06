@@ -15,7 +15,10 @@ import:
         exit_interrupted,
         run,
         terminal_command
-    ../common/analysis/load/load: LibrarySource(EmbeddedLibrary, LibraryDirectory), load_program
+    ../common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages),
+        load_program
     ../common/cli/report: report_failure
     ../common/cli/usage:
         EXIT_INTERNAL,
@@ -36,6 +39,7 @@ record RunRequest {
     arguments: List[String],
     c_compiler: Option[Path],
     library: LibrarySource,
+    packages: PackagesSource,
     release: Bool
 }
 
@@ -48,7 +52,7 @@ union RunCommand:
 
 
 RUN_HELP: String =
-    |usage: blorp run [--cc PATH] [--release] [--library-root DIRECTORY] INPUT.brp [ARGUMENT ...]
+    |usage: blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] INPUT.brp [ARGUMENT ...]
     |
     |Compiles INPUT.brp and the modules it imports, links the C with the C compiler
     |at -O0 (or -O2 with --release) in a temporary directory, runs the program on
@@ -56,11 +60,13 @@ RUN_HELP: String =
     |Every word after INPUT.brp goes to the program as written, including --help.
     |
     |options, before INPUT.brp:
-    |  --cc PATH                the C compiler to link with (default: cc on PATH)
-    |  --release                elide debug.log calls and link at -O2
-    |  --library-root DIRECTORY use this standard library directory instead of the one
-    |                           built into blorp
-    |  -h, --help               show this help
+    |  --cc PATH                 the C compiler to link with (default: cc on PATH)
+    |  --release                 elide debug.log calls and link at -O2
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --packages-root DIRECTORY use this first-party packages directory instead of the
+    |                            ones built into blorp
+    |  -h, --help                show this help
     |
     |exit status: the program's; but 1 to 4 also mean blorp itself failed, as for
     |blorp compile, and a program ended by signal S gives 128 + S, except Ctrl-C,
@@ -89,6 +95,7 @@ private pure func read_run_options(
     words: List[String],
     c_compiler: Option[Path],
     library_root: Option[String],
+    packages_root: Option[String],
     release: Bool
 ) -> Result[RunCommand, String]:
     match words:
@@ -107,7 +114,7 @@ private pure func read_run_options(
                     .and_then(
                         pure func(path: Path): following
                             .drop(1)
-                            .read_run_options(Some(path), library_root, release)
+                            .read_run_options(Some(path), library_root, packages_root, release)
                     )
         ["--library-root", ...following]:
             if library_root.is_some():
@@ -116,13 +123,22 @@ private pure func read_run_options(
                 option_value("--library-root", "DIRECTORY", following).and_then(
                     pure func(root: String): following
                         .drop(1)
-                        .read_run_options(c_compiler, Some(root), release)
+                        .read_run_options(c_compiler, Some(root), packages_root, release)
+                )
+        ["--packages-root", ...following]:
+            if packages_root.is_some():
+                Err(given_twice("--packages-root"))
+            else:
+                option_value("--packages-root", "DIRECTORY", following).and_then(
+                    pure func(root: String): following
+                        .drop(1)
+                        .read_run_options(c_compiler, library_root, Some(root), release)
                 )
         ["--release", ...following]:
             if release:
                 Err(given_twice("--release"))
             else:
-                following.read_run_options(c_compiler, library_root, True)
+                following.read_run_options(c_compiler, library_root, packages_root, True)
         [word, ...arguments]:
             if word.starts_with("-"):
                 Err(unknown_option(word, "run"))
@@ -130,6 +146,14 @@ private pure func read_run_options(
                 library: LibrarySource = match library_root:
                     Some(root): LibraryDirectory(root)
                     None: EmbeddedLibrary
+
+                packages: PackagesSource = match packages_root:
+                    Some(root):
+                        PackagesDirectory(root)
+                    None:
+                        match library_root:
+                            Some(_): NoPackages
+                            None: EmbeddedPackages
 
                 word
                     .source_input()
@@ -139,13 +163,14 @@ private pure func read_run_options(
                             arguments = arguments,
                             c_compiler = c_compiler,
                             library = library,
+                            packages = packages,
                             release = release
                         })
                     )
 
 
 pure func parse_run(words: List[String]) -> Result[RunCommand, String]:
-    words.read_run_options(None, None, False)
+    words.read_run_options(None, None, None, False)
 
 
 -- Where blorp ended up: with the status of the program, or interrupted as it
@@ -378,7 +403,7 @@ private func run_in_temporary_directory(request: RunRequest, generated_c: String
 
 
 func run_request(request: RunRequest) -> Int:
-    match request.input.load_program(request.library):
+    match request.input.load_program(request.library, request.packages):
         Err(failure):
             failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
         Ok(program):

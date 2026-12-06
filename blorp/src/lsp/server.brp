@@ -30,12 +30,16 @@ import:
             LoadingFailed
         ),
         embedded_library_text,
-        library_relative_path
+        embedded_package_text,
+        library_relative_path,
+        package_relative_path
     ../common/syntax/permissions: permission_name, permission_set_names
     ../common/syntax/source:
         ModuleSource,
         SourceFile,
         SourceInputs,
+        is_package_module,
+        is_readonly_module,
         is_standard_library,
         module_number,
         module_source,
@@ -65,6 +69,7 @@ import:
         ClientMessage(Request, Notification, ClientResponse, InvalidMessage),
         ErrorCode(ParseError, InvalidRequest, MethodNotFound, InvalidParams, ServerNotInitialized),
         LIBRARY_SCHEME_NAME,
+        PACKAGE_SCHEME_NAME,
         RequestId(NumberId),
         client_message,
         error_response,
@@ -73,6 +78,8 @@ import:
         library_uri,
         library_uri_file,
         notification,
+        package_uri,
+        package_uri_file,
         request,
         response,
         text_field,
@@ -185,6 +192,7 @@ private record Session {
     -- lexer's tokens, no definition and no references. Edits to them, saved or
     -- not, are never read.
     library_documents: Dict[String, String],
+    package_documents: Dict[String, String],
     -- Each root's last analysis, current or stale, and what it published, in
     -- the order the roots were last analysed, so that a file several roots
     -- report in shows the latest analysis's diagnostics. Requests are answered
@@ -393,6 +401,7 @@ pure func receive(server: Server, message: Json) -> Step:
                             library = library,
                             documents = {},
                             library_documents = {},
+                            package_documents = {},
                             roots = {},
                             registers_watchers = call.params.watches_files(),
                             refreshes_tokens = call.params.refreshes_tokens(),
@@ -599,11 +608,23 @@ private pure func content_response(id: RequestId, params: Option[Json]) -> Json:
                                 "the standard library has no file ${relative}"
                             )
                 None:
-                    error_response(
-                        Some(id),
-                        InvalidParams,
-                        "${named} is not a ${LIBRARY_SCHEME_NAME}: URI"
-                    )
+                    match named.package_uri_file():
+                        Some(relative):
+                            match embedded_package_text(relative):
+                                Some(text):
+                                    response(id, Object({ "text" => Text(text) }))
+                                None:
+                                    error_response(
+                                        Some(id),
+                                        InvalidParams,
+                                        "first-party packages have no file ${relative}"
+                                    )
+                        None:
+                            error_response(
+                                Some(id),
+                                InvalidParams,
+                                "${named} is not a ${LIBRARY_SCHEME_NAME}: or ${PACKAGE_SCHEME_NAME}: URI"
+                            )
 
 
 -- What the server serves: the encoding chosen, the whole text on every
@@ -627,7 +648,12 @@ private pure func initialize_result(encoding: PositionEncoding, serves_library: 
             Object(
                 {
                     "textDocumentContent" => Object(
-                        { "schemes" => Array([Text(LIBRARY_SCHEME_NAME)]) }
+                        {
+                            "schemes" => Array([
+                                Text(LIBRARY_SCHEME_NAME),
+                                Text(PACKAGE_SCHEME_NAME)
+                            ])
+                        }
                     )
                 }
             )
@@ -1007,8 +1033,12 @@ private pure func completion_requested(
                             }
                 None:
                     replying(Serving(session), [response(id, Null)])
-        (Some(LibraryFile(relative)), Some(_)):
-            answered: Json = if session.library_documents.contains(relative):
+        (Some(ReadonlyFile(doc)), Some(_)):
+            answered: Json = if (
+                session
+                    .readonly_text(doc)
+                    .is_some()
+            ):
                 "".completion_json(None, session)
             else:
                 Null
@@ -1208,6 +1238,10 @@ private pure func span_file(
                         match library.library_relative_path(path):
                             Some(relative): Some((relative, file))
                             None: None
+                    else if file.role.is_package_module():
+                        match library.package_relative_path(path):
+                            Some(relative): Some((relative, file))
+                            None: None
                     else:
                         Some((path, file))
                 Err(_):
@@ -1248,7 +1282,7 @@ private pure func file_view(
     path: Path,
     file: ModuleSource
 ) -> Option[FileView]:
-    match (latest_sources, file.role.is_standard_library()):
+    match (latest_sources, file.role.is_readonly_module()):
         (Some(read), False):
             shown: Option[String] = match (
                 session.documents.get(path),
@@ -1308,12 +1342,14 @@ private pure func targets(
                             Some(at):
                                 range = seen.index.range_json(at, session.encoding)
 
-                                if file.role.is_standard_library():
+                                if file.role.is_readonly_module():
                                     if session.serves_library_documents:
-                                        found = found.append({
-                                            uri = path.library_uri(),
-                                            range = range
-                                        })
+                                        uri = if file.role.is_package_module():
+                                            path.package_uri()
+                                        else:
+                                            path.library_uri()
+
+                                        found = found.append({ uri = uri, range = range })
                                 else:
                                     uri = match session.documents.get(path):
                                         Some(open): open.uri
@@ -1340,8 +1376,8 @@ private pure func document_requested(
     query: Option[DocumentQuery]
 ) -> Step:
     match (params.requested_document(), query):
-        (Some(LibraryFile(relative)), Some(asked)):
-            match session.library_documents.get(relative):
+        (Some(ReadonlyFile(doc)), Some(asked)):
+            match session.readonly_text(doc):
                 Some(text):
                     replying(Serving(session), [
                         response(id, text.unanalysed_answer(asked, session.encoding))
@@ -1372,14 +1408,43 @@ private pure func document_requested(
             replying(Serving(session), [response(id, Null)])
 
 
--- A document a client names, by the scheme of its URI. Open library files and
--- open user files are kept apart, so a library path, which is relative, is
--- never looked up among the user's absolute ones.
+private record VirtualDocument {
+    is_package: Bool,
+    relative: String
+}
+
+
+private pure func readonly_text(session: Session, doc: VirtualDocument) -> Option[String]:
+    if doc.is_package:
+        session.package_documents.get(doc.relative)
+    else:
+        session.library_documents.get(doc.relative)
+
+
+private pure func set_readonly_document(
+    session: Session,
+    doc: VirtualDocument,
+    text: Option[String]
+) -> Session:
+    match (doc.is_package, text):
+        (True, Some(body)):
+            { session | package_documents = session.package_documents.set(doc.relative, body) }
+        (True, None):
+            { session | package_documents = session.package_documents.remove(doc.relative) }
+        (False, Some(body)):
+            { session | library_documents = session.library_documents.set(doc.relative, body) }
+        (False, None):
+            { session | library_documents = session.library_documents.remove(doc.relative) }
+
+
+-- A document a client names, by the scheme of its URI. Open library/package
+-- files and open user files are kept apart, so relative paths never collide
+-- with user absolute paths.
 private union DocumentUri:
     -- A `file:` URI's normalized absolute path.
     UserFile(Path)
-    -- A `blorp-library:` URI's file path below the library root, as text.
-    LibraryFile(String)
+    -- A `blorp-library:` or `blorp-package:` virtual document.
+    ReadonlyFile(VirtualDocument)
 
 
 -- The document a request's params name, if the server reads its URI's scheme.
@@ -1395,11 +1460,15 @@ private pure func requested_document(params: Option[Json]) -> Option[DocumentUri
 private pure func document_uri(uri: String) -> Option[DocumentUri]:
     match uri.library_uri_file():
         Some(relative):
-            Some(LibraryFile(relative))
+            Some(ReadonlyFile({ is_package = False, relative = relative }))
         None:
-            uri
-                .uri_path()
-                .map(pure func(path: Path) -> DocumentUri: UserFile(path))
+            match uri.package_uri_file():
+                Some(relative):
+                    Some(ReadonlyFile({ is_package = True, relative = relative }))
+                None:
+                    uri
+                        .uri_path()
+                        .map(pure func(path: Path) -> DocumentUri: UserFile(path))
 
 
 -- Notifications the server does not serve, `$/cancelRequest` among them, are
@@ -1429,15 +1498,8 @@ private pure func notified(session: Session, call: Call) -> Step:
             session.watched(call.params)
         ("textDocument/didOpen", Some(named)):
             match (uri, document.text_field("text"), named):
-                (Some(_), Some(text), LibraryFile(relative)):
-                    replying(
-                        Serving(
-                            { session |
-                                library_documents = session.library_documents.set(relative, text)
-                            }
-                        ),
-                        []
-                    )
+                (Some(_), Some(text), ReadonlyFile(doc)):
+                    replying(Serving(session.set_readonly_document(doc, Some(text))), [])
                 (Some(written), Some(text), UserFile(path)):
                     opened = { session |
                         documents = session.documents.set(path, { uri = written, text = text }),
@@ -1477,13 +1539,8 @@ private pure func notified(session: Session, call: Call) -> Step:
                 }
             else:
                 replying(Serving(session), [])
-        ("textDocument/didClose", Some(LibraryFile(relative))):
-            replying(
-                Serving(
-                    { session | library_documents = session.library_documents.remove(relative) }
-                ),
-                []
-            )
+        ("textDocument/didClose", Some(ReadonlyFile(doc))):
+            replying(Serving(session.set_readonly_document(doc, None)), [])
         (_, _):
             replying(Serving(session), [])
 
@@ -1745,7 +1802,7 @@ private pure func publications(
 
         (path, text, shown) = match result.sources.span_file(library, error.span):
             Some((path, file)):
-                if file.role.is_standard_library():
+                if file.role.is_readonly_module():
                     -- Lines and columns count from 1, as `blorp compile` reports them.
                     at = line_index(file.contents).position_of(error.span.start, Utf8)
                     location = "${path}:${at.line + 1}:${at.character + 1}"

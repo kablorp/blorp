@@ -7,7 +7,9 @@ import:
     path: Path
     terminal: RunExit(Exited, Signaled)
     test: TestSuite
-    ../../src/common/analysis/load/load: LibrarySource(EmbeddedLibrary, LibraryDirectory)
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
     ../../src/common/cli/usage: path_argument
     ../../src/common/utils/results: translated_list
     ../../src/compile/compile_command: CompileInputs(ProgramInput, SuiteInputs)
@@ -20,13 +22,19 @@ private pure func usage(message: String, help: String) -> String:
     "blorp: error: ${message}\nhelp: ${help}"
 
 
+private pure func default_packages(library: LibrarySource) -> PackagesSource:
+    match library:
+        EmbeddedLibrary: EmbeddedPackages
+        LibraryDirectory(_): NoPackages
+
+
 -- The paths a request holds are Paths; a text that is no path fails the case.
 private pure func compile_request(
     inputs: CompileInputs,
     output: String,
     library: LibrarySource
 ) -> Result[Command, String]:
-    compile_request_with_release(inputs, output, library, False)
+    compile_request_full(inputs, output, library, default_packages(library), False)
 
 
 private pure func compile_request_with_release(
@@ -35,8 +43,27 @@ private pure func compile_request_with_release(
     library: LibrarySource,
     release: Bool
 ) -> Result[Command, String]:
+    compile_request_full(inputs, output, library, default_packages(library), release)
+
+
+private pure func compile_request_full(
+    inputs: CompileInputs,
+    output: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+) -> Result[Command, String]:
     written ?= path_argument(output)
-    Ok(Compile({ inputs = inputs, output = written, library = library, release = release }))
+
+    Ok(
+        Compile({
+            inputs = inputs,
+            output = written,
+            library = library,
+            packages = packages,
+            release = release
+        })
+    )
 
 
 private pure func format_request(
@@ -55,7 +82,7 @@ private pure func run_request(
     c_compiler: Option[String],
     library: LibrarySource
 ) -> Result[Command, String]:
-    run_request_with_release(input, arguments, c_compiler, library, False)
+    run_request_full(input, arguments, c_compiler, library, default_packages(library), False)
 
 
 private pure func run_request_with_release(
@@ -63,6 +90,17 @@ private pure func run_request_with_release(
     arguments: List[String],
     c_compiler: Option[String],
     library: LibrarySource,
+    release: Bool
+) -> Result[Command, String]:
+    run_request_full(input, arguments, c_compiler, library, default_packages(library), release)
+
+
+private pure func run_request_full(
+    input: String,
+    arguments: List[String],
+    c_compiler: Option[String],
+    library: LibrarySource,
+    packages: PackagesSource,
     release: Bool
 ) -> Result[Command, String]:
     compiler: Option[Path] ?= match c_compiler:
@@ -75,6 +113,7 @@ private pure func run_request_with_release(
             arguments = arguments,
             c_compiler = compiler,
             library = library,
+            packages = packages,
             release = release
         })
     )
@@ -585,6 +624,89 @@ pure func test_run_rejects_an_input_that_is_not_a_source_file() -> Bool:
     )
 
 
+pure func test_packages_root_parses_for_compile_and_run() -> Bool:
+    (parse_command(["compile", "a.brp", "--packages-root", "pkgs"]) == compile_request_full(
+        ProgramInput("a.brp"),
+        "a.c",
+        EmbeddedLibrary,
+        PackagesDirectory("pkgs"),
+        False
+    ))
+        .and(
+            (
+                parse_command([
+                    "compile",
+                    "a.brp",
+                    "--library-root",
+                    "lib",
+                    "--packages-root",
+                    "pkgs"
+                ])
+                == compile_request_full(
+                    ProgramInput("a.brp"),
+                    "a.c",
+                    LibraryDirectory("lib"),
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            (
+                parse_command(["run", "--packages-root", "pkgs", "a.brp", "--packages-root", "arg"])
+                == run_request_full(
+                    "a.brp",
+                    ["--packages-root", "arg"],
+                    None,
+                    EmbeddedLibrary,
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            (
+                parse_command(["run", "--library-root", "lib", "--packages-root", "pkgs", "a.brp"])
+                == run_request_full(
+                    "a.brp",
+                    [],
+                    None,
+                    LibraryDirectory("lib"),
+                    PackagesDirectory("pkgs"),
+                    False
+                )
+            )
+        )
+        .and(
+            rejected(
+                ["compile", "a.brp", "--packages-root"],
+                "`--packages-root` needs a value",
+                "write --packages-root DIRECTORY"
+            )
+        )
+        .and(
+            rejected(
+                ["compile", "a.brp", "--packages-root", "x", "--packages-root", "y"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+        .and(
+            rejected(
+                ["run", "--packages-root"],
+                "`--packages-root` needs a value",
+                "write --packages-root DIRECTORY"
+            )
+        )
+        .and(
+            rejected(
+                ["run", "--packages-root", "x", "--packages-root", "y", "a.brp"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+
+
 pure func test_run_status_passes_the_exit_status_through() -> Bool:
     (run_status(Exited(0)) == ExitWith(0)).and(run_status(Exited(3)) == ExitWith(3))
 
@@ -675,6 +797,10 @@ TESTS: TestSuite = {
         (
             "compile and run parse --release and reject it twice",
             test_release_flag_parses_for_compile_and_run
+        ),
+        (
+            "compile and run parse --packages-root and validate usage",
+            test_packages_root_parses_for_compile_and_run
         ),
         (
             "run rejects an input that is not a source file",

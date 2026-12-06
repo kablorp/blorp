@@ -7,6 +7,7 @@ import:
     path: Path, normalize
     ../common/analysis/load/load:
         LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages),
         load_program,
         load_test_program
     ../common/cli/report: report_failure
@@ -27,6 +28,7 @@ record CompileRequest {
     inputs: CompileInputs,
     output: Path,
     library: LibrarySource,
+    packages: PackagesSource,
     release: Bool
 }
 
@@ -39,20 +41,22 @@ union CompileInputs:
 
 
 COMPILE_HELP: String =
-    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--library-root DIRECTORY]
-    |       blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c [--release] [--library-root DIRECTORY]
+    |usage: blorp compile INPUT.brp [-o OUTPUT.c] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
+    |       blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY]
     |
     |Writes the C for INPUT.brp and the modules it imports. Without -o the C goes
     |to the input's name with .c, in the current directory: blorp compile
     |src/main.brp writes ./main.c.
     |
     |options:
-    |  -o OUTPUT.c              where to write the C (required with --test-suite)
-    |  --release                elide debug.log calls
-    |  --library-root DIRECTORY use this standard library directory instead of the one
-    |                           built into blorp
-    |  --test-suite             compile the listed test suite files into one program
-    |  -h, --help               show this help
+    |  -o OUTPUT.c               where to write the C (required with --test-suite)
+    |  --release                 elide debug.log calls
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --packages-root DIRECTORY use this first-party packages directory instead of the
+    |                            ones built into blorp
+    |  --test-suite              compile the listed test suite files into one program
+    |  -h, --help                show this help
 
 
 -- What `blorp compile` read from its words, before the rules that join them.
@@ -60,6 +64,7 @@ private record CompileOptions {
     paths: List[String],
     output: Option[String],
     library_root: Option[String],
+    packages_root: Option[String],
     test_suite: Bool,
     release: Bool
 }
@@ -89,6 +94,15 @@ private pure func read_compile_options(
                     pure func(root: String): following
                         .drop(1)
                         .read_compile_options({ options | library_root = Some(root) })
+                )
+        ["--packages-root", ...following]:
+            if options.packages_root.is_some():
+                Err(given_twice("--packages-root"))
+            else:
+                option_value("--packages-root", "DIRECTORY", following).and_then(
+                    pure func(root: String): following
+                        .drop(1)
+                        .read_compile_options({ options | packages_root = Some(root) })
                 )
         ["--test-suite", ...following]:
             if options.test_suite:
@@ -136,6 +150,7 @@ private pure func suite_request(
     suites: List[String],
     output: Option[String],
     library: LibrarySource,
+    packages: PackagesSource,
     release: Bool
 ) -> Result[CompileRequest, String]:
     written ?= output.to_result(
@@ -150,7 +165,14 @@ private pure func suite_request(
     _ ?= sources.translated_list(source_name)
     _ ?= output_path.output_is_input(sources)
     inputs ?= suite_inputs(suites)
-    Ok({ inputs = inputs, output = output_path, library = library, release = release })
+
+    Ok({
+        inputs = inputs,
+        output = output_path,
+        library = library,
+        packages = packages,
+        release = release
+    })
 
 
 private pure func single_input(inputs: List[String]) -> Result[String, String]:
@@ -177,6 +199,7 @@ private pure func program_request(
     paths: List[String],
     output: Option[String],
     library: LibrarySource,
+    packages: PackagesSource,
     release: Bool
 ) -> Result[CompileRequest, String]:
     input ?= single_input(paths)
@@ -188,7 +211,14 @@ private pure func program_request(
         .path_argument()
 
     _ ?= written.output_is_input([source])
-    Ok({ inputs = ProgramInput(input), output = written, library = library, release = release })
+
+    Ok({
+        inputs = ProgramInput(input),
+        output = written,
+        library = library,
+        packages = packages,
+        release = release
+    })
 
 
 pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
@@ -196,6 +226,7 @@ pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
         paths = [],
         output = None,
         library_root = None,
+        packages_root = None,
         test_suite = False,
         release = False
     })
@@ -204,10 +235,18 @@ pure func parse_compile(words: List[String]) -> Result[CompileRequest, String]:
         Some(root): LibraryDirectory(root)
         None: EmbeddedLibrary
 
+    packages: PackagesSource = match options.packages_root:
+        Some(root):
+            PackagesDirectory(root)
+        None:
+            match options.library_root:
+                Some(_): NoPackages
+                None: EmbeddedPackages
+
     if options.test_suite:
-        suite_request(options.paths, options.output, library, options.release)
+        suite_request(options.paths, options.output, library, packages, options.release)
     else:
-        program_request(options.paths, options.output, library, options.release)
+        program_request(options.paths, options.output, library, packages, options.release)
 
 
 private OBJECT_SUFFIX: String = ".c"
@@ -232,8 +271,8 @@ private func publish(path: Path, generated_c: String) -> Int:
 
 func compile_request(request: CompileRequest) -> Int:
     loaded = match request.inputs:
-        ProgramInput(input): input.load_program(request.library)
-        SuiteInputs(first, later): first.load_test_program(later, request.library)
+        ProgramInput(input): input.load_program(request.library, request.packages)
+        SuiteInputs(first, later): first.load_test_program(later, request.library, request.packages)
 
     match loaded:
         Err(failure):

@@ -17,7 +17,11 @@ import:
         single_permission,
         subtract_permissions,
         union_permissions
-    ../../syntax/source: is_standard_library, module_number
+    ../../syntax/source:
+        ModuleKind(UserModule),
+        is_package_module,
+        is_readonly_module,
+        module_number
     ../../syntax/syntax:
         ParsedRuntimeOperation(StringPrintBuiltin, StringPrintErrorBuiltin, SystemBuiltin),
         PermissionScopeKind(AllowScope, DisallowScope),
@@ -78,6 +82,7 @@ import:
             PermissionDeniedOutsideAllow,
             PermissionDisallowed,
             PermissionInLibraryModule,
+            PermissionInPackageModule,
             PermissionInPureBody
         ),
         PermissionNote(
@@ -304,7 +309,7 @@ private record BodyContext {
     capture_base: Int,
     track_params: Bool,
     is_entrypoint: Bool,
-    is_library: Bool,
+    module_role: ModuleKind,
     pure_context: Option[PureScopeContext],
     mode: WalkMode,
     definitions: List[BindingDefinition]
@@ -1523,8 +1528,11 @@ private pure func enter_scope(
     context: BodyContext
 ) -> Result[ActiveScope, CheckError]:
     if context.mode == CheckScopeStructure:
-        if context.is_library:
-            Err(permission_error(info.span, PermissionInLibraryModule(info.kind)))
+        if context.module_role.is_readonly_module():
+            if context.module_role.is_package_module():
+                Err(permission_error(info.span, PermissionInPackageModule(info.kind)))
+            else:
+                Err(permission_error(info.span, PermissionInLibraryModule(info.kind)))
         else:
             match context.pure_context:
                 Some(pure_ctx):
@@ -4179,7 +4187,7 @@ private pure func run_body(
     capture_count: Int,
     current_function: Option[FunctionId],
     is_entrypoint: Bool,
-    is_library: Bool,
+    module_role: ModuleKind,
     pure_context: Option[PureScopeContext],
     existing: FunctionPermissions,
     mode: WalkMode,
@@ -4214,7 +4222,7 @@ private pure func run_body(
         capture_base = param_count,
         track_params = track_params,
         is_entrypoint = is_entrypoint,
-        is_library = is_library,
+        module_role = module_role,
         pure_context = pure_context,
         mode = mode,
         definitions = definitions
@@ -4337,7 +4345,7 @@ private pure func run_body(
 
 -- Module role lookups and synthesized `--test-suite` callback pinpointing.
 
-private pure func function_is_library(parsed: ParsedContents, id: FunctionId) -> Bool:
+private pure func function_module_role(parsed: ParsedContents, id: FunctionId) -> ModuleKind:
     match (
         parsed.declarations
             .inventory_functions()
@@ -4345,16 +4353,16 @@ private pure func function_is_library(parsed: ParsedContents, id: FunctionId) ->
     ):
         Some(row):
             match parsed.modules.get(row.declaration.module.module_number()):
-                Some(module): module.role.is_standard_library()
-                None: False
+                Some(module): module.role
+                None: UserModule
         None:
-            False
+            UserModule
 
 
-private pure func lambda_is_library(parsed: ParsedContents, root: BodyRoot) -> Bool:
+private pure func lambda_module_role(parsed: ParsedContents, root: BodyRoot) -> ModuleKind:
     match root:
         FunctionRoot(id):
-            function_is_library(parsed, id)
+            function_module_role(parsed, id)
         InitializerRoot(id):
             match (
                 parsed.declarations
@@ -4363,10 +4371,10 @@ private pure func lambda_is_library(parsed: ParsedContents, root: BodyRoot) -> B
             ):
                 Some(row):
                     match parsed.modules.get(row.declaration.module.module_number()):
-                        Some(module): module.role.is_standard_library()
-                        None: False
+                        Some(module): module.role
+                        None: UserModule
                 None:
-                    False
+                    UserModule
 
 
 private pure func pinpoint_suite_callback_error(
@@ -4425,7 +4433,7 @@ private pure func pinpoint_suite_callback_error(
                                         lambda.captures.length(),
                                         None,
                                         True,
-                                        False,
+                                        UserModule,
                                         None,
                                         EMPTY_FUNCTION_PERMISSIONS,
                                         VerifyPermissions,
@@ -4593,10 +4601,10 @@ private pure func run_function(
 ) -> RunOutcome:
     match function.elaboration:
         ElaboratedBody(body):
-            is_library = if mode == CheckScopeStructure:
-                function_is_library(env.parsed, function.id)
+            module_role = if mode == CheckScopeStructure:
+                function_module_role(env.parsed, function.id)
             else:
-                False
+                UserModule
 
             pure_ctx: Option[PureScopeContext] = match (mode, function.signature.purity):
                 (CheckScopeStructure, Pure): Some(PureFunctionScope)
@@ -4615,7 +4623,7 @@ private pure func run_function(
                 0,
                 Some(function.id),
                 is_entry,
-                is_library,
+                module_role,
                 pure_ctx,
                 existing,
                 mode,
@@ -4640,10 +4648,10 @@ private pure func run_lambda(
     mode: WalkMode,
     env: ProgramEnv
 ) -> RunOutcome:
-    is_library = if mode == CheckScopeStructure:
-        lambda_is_library(env.parsed, lambda.root)
+    module_role = if mode == CheckScopeStructure:
+        lambda_module_role(env.parsed, lambda.root)
     else:
-        False
+        UserModule
 
     pure_ctx: Option[PureScopeContext] = match (mode, lambda.purity):
         (CheckScopeStructure, Pure):
@@ -4661,7 +4669,7 @@ private pure func run_lambda(
         lambda.captures.length(),
         None,
         False,
-        is_library,
+        module_role,
         pure_ctx,
         existing,
         mode,
@@ -5173,7 +5181,7 @@ pure func check_permissions(
                                 capture_base = 0,
                                 track_params = False,
                                 is_entrypoint = False,
-                                is_library = False,
+                                module_role = UserModule,
                                 pure_context = None,
                                 mode = InferSummaries,
                                 definitions = constant.bindings
@@ -5289,7 +5297,7 @@ pure func check_permissions(
                     capture_base = 0,
                     track_params = False,
                     is_entrypoint = False,
-                    is_library = False,
+                    module_role = UserModule,
                     pure_context = None,
                     mode = VerifyPermissions,
                     definitions = constant.bindings
