@@ -51,6 +51,10 @@ import:
             StringToBytes,
             BytesToText,
             SystemCall,
+            AudioOpenOutput,
+            AudioIsConnected,
+            AudioWaitOutput,
+            AudioCall,
             ListConcat,
             StringEquals,
             IntegerEquals,
@@ -83,7 +87,8 @@ import:
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span,
-        SystemOperation(ClockElapsed)
+        SystemOperation(ClockElapsed),
+        AudioDirectOperation(AudioPushFrames)
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
@@ -146,6 +151,12 @@ import:
         ConstructionCell(FreshCell, ReusedCell),
         parameter_type,
         reuse_cell_number
+    ../runtime/audio:
+        AUDIO_BACKEND_RUNTIME,
+        AUDIO_LINK_HEADER,
+        AUDIO_RING_RUNTIME,
+        audio_direct_symbol,
+        audio_push_frames_runtime
     ../runtime/float:
         FLOAT_BITS_RUNTIME,
         FLOAT_PARSE_RUNTIME,
@@ -462,8 +473,10 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                     Some(SetUpdate.list_update_name(element.list_element_key()))
                 ListConcat(element):
                     Some(ConcatUpdate.list_update_name(element.list_element_key()))
+                AudioCall(audio):
+                    Some(audio.audio_direct_symbol())
                 -- append_operation writes a conversion as a C cast.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -2004,20 +2017,21 @@ private pure func payload_use(
             { previous | value = "(uint8_t)0" }
 
 
--- Every system call has one C shape: its borrowed arguments, then the address
--- of one local per non-Void payload, success first, and a status choosing the
--- constructor. Each constructor takes its own fresh payload, and the other
--- local stays unowned.
-private pure func append_system_call(
+-- Every Result-returning native call has one C shape: its borrowed arguments,
+-- then the address of one local per non-Void payload, success first, and a
+-- status choosing the constructor. Each constructor takes its own fresh
+-- payload, and the other local stays unowned.
+private pure func append_result_call(
     output: String,
     id: ValueId,
-    operation: SystemOperation,
+    callee: String,
+    success_payload: SystemPayload,
+    error_payload: SystemPayload,
     result: DesignatedResult[VariantInstanceId],
     arguments: List[OwnedArgument],
     unions: List[ConcreteUnion],
     span: Span
 ) -> Result[String, Diagnostic]:
-    signature = operation.system_signature()
     scratch = "blorp_runtime_".append_int(id.value_number())
 
     values = arguments.map(
@@ -2026,14 +2040,14 @@ private pure func append_system_call(
         )
     )
 
-    success = signature.success.payload_use("${scratch}_value", {
+    success = success_payload.payload_use("${scratch}_value", {
         addresses = values,
         declarations = "",
         value = ""
     })
 
-    failure = signature.error.payload_use("${scratch}_error", success)
-    call = "${output}${failure.declarations}const uint8_t ${scratch}_ok=${operation.system_symbol()}(${failure.addresses.join(",")});"
+    failure = error_payload.payload_use("${scratch}_error", success)
+    call = "${output}${failure.declarations}const uint8_t ${scratch}_ok=${callee}(${failure.addresses.join(",")});"
 
     declared ?= call.append_local_declaration(
         UnionType(result.ok.variant_owner()),
@@ -2612,7 +2626,47 @@ private pure func append_value(
                 RuntimeFunction(StringSlice(option)) | RuntimeFunction(StringByteSlice(option)):
                     output.append_string_slice(id, option, arguments, unions, span)
                 RuntimeFunction(SystemCall(system, result)):
-                    output.append_system_call(id, system, result, arguments, unions, span)
+                    signature = system.system_signature()
+
+                    output.append_result_call(
+                        id,
+                        system.system_symbol(),
+                        signature.success,
+                        signature.error,
+                        result,
+                        arguments,
+                        unions,
+                        span
+                    )
+                RuntimeFunction(AudioOpenOutput(result)):
+                    output.append_result_call(
+                        id,
+                        "blorp_audio_open_output",
+                        IntPayload,
+                        IntPayload,
+                        result,
+                        arguments,
+                        unions,
+                        span
+                    )
+                RuntimeFunction(AudioIsConnected(boolean)):
+                    output.append_unary_boolean(
+                        id,
+                        boolean,
+                        arguments,
+                        unions,
+                        "blorp_audio_is_connected",
+                        span
+                    )
+                RuntimeFunction(AudioWaitOutput(boolean)):
+                    output.append_unary_boolean(
+                        id,
+                        boolean,
+                        arguments,
+                        unions,
+                        "blorp_audio_wait_output",
+                        span
+                    )
                 RuntimeFunction(StringEquals(boolean)):
                     output.append_comparison(id, boolean, arguments, unions, StringEquality, span)
                 -- C compares every integer format's values exactly after promotion.
@@ -2705,6 +2759,24 @@ private pure func append_comparison(
         StringEquality: "blorp_string_equals(${left_value},${right_value})"
         ScalarEquality: "(${left_value}==${right_value})"
         ScalarLessThan: "(${left_value}<${right_value})"
+
+    output.append_boolean(id, boolean, condition, unions, span)
+
+
+private pure func append_unary_boolean(
+    output: String,
+    id: ValueId,
+    boolean: DesignatedBoolean[VariantInstanceId],
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    callee: String,
+    span: Span
+) -> Result[String, Diagnostic]:
+    operand ?= arguments.runtime_argument(0, id, span)
+
+    condition = "${callee}("
+        .append_local_name(operand.argument_value())
+        .concat(")")
 
     output.append_boolean(id, boolean, condition, unions, span)
 
@@ -4210,7 +4282,9 @@ private fixed record RuntimeRequirements {
     float_parsing: Bool,
     thread_pool: Bool,
     clock_origin: Bool,
-    range_splitter: Bool
+    range_splitter: Bool,
+    audio_output: Bool,
+    audio_push_frames: Bool
 }
 
 
@@ -4250,7 +4324,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             match job:
                 MapJob(_) | FilterJob(_, _): True
                 JoinJob(_): False
-        )
+        ),
+        audio_output = False,
+        audio_push_frames = False
     }
 
     for value_type in inventory.types:
@@ -4333,6 +4409,12 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             -- operation has only Int or byte-list parameters and results.
             SystemCall(_, _):
                 requirements = { requirements | string_types = True }
+            AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_):
+                requirements = { requirements | audio_output = True }
+            AudioCall(AudioPushFrames):
+                requirements = { requirements | audio_output = True, audio_push_frames = True }
+            AudioCall(_):
+                requirements = { requirements | audio_output = True }
 
     requirements
 
@@ -5526,8 +5608,23 @@ private pure func program_finish_definition(list_types: Bool) -> String:
     "static int blorp_program_finish(int status){return blorp_memory_finish(${finished_status});}\n"
 
 
+record EmittedProgram {
+    c_source: String,
+    uses_audio: Bool
+}
+
+
 -- `constants` is evaluation's table of every constant's value.
 pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[String, Diagnostic]:
+    program
+        .emit_program(constants)
+        .map(pure func(emitted: EmittedProgram) -> String: emitted.c_source)
+
+
+pure func emit_program(
+    program: VerifiedProgram,
+    constants: ConstantTable
+) -> Result[EmittedProgram, Diagnostic]:
     checked = program.verified_contents()
     records = checked.records
     inventory = checked.program_inventory()
@@ -5577,8 +5674,11 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
         .or(requirements.thread_pool)
         .or(requirements.string_output)
         .or(requirements.string_error_output)
+        .or(requirements.audio_output)
 
-    var fragments: List[String] = if needs_posix:
+    var fragments: List[String] = if requirements.audio_output:
+        [AUDIO_LINK_HEADER, PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
+    else if needs_posix:
         [PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
     else:
         [MEMORY_RUNTIME, prelude]
@@ -5681,6 +5781,20 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
 
     if requirements.bytes_to_text:
         fragments = fragments.append(bytes_to_text_runtime(native_lists.bytes))
+
+    if requirements.audio_output:
+        fragments = fragments
+            .append(AUDIO_RING_RUNTIME)
+            .append(AUDIO_BACKEND_RUNTIME)
+
+    if requirements.audio_push_frames:
+        fragments = fragments.append(
+            audio_push_frames_runtime(
+                FloatType(Float32Format)
+                    .list_element_key()
+                    .list_c_type()
+            )
+        )
 
     for shared in SHARED_FRAGMENTS:
         requested: Bool = match shared:
@@ -5859,4 +5973,4 @@ pure func emit(program: VerifiedProgram, constants: ConstantTable) -> Result[Str
                         SuccessfulExit:
                             "${prefix}(void)${name}(blorp_arguments);blorp_list_drop_${suffix}(blorp_arguments);return blorp_program_finish(0);}\n"
 
-            Ok(wrapper)
+            Ok({ c_source = wrapper, uses_audio = requirements.audio_output })

@@ -724,7 +724,7 @@ branch CI including 3-platform Seed fixpoint proof.
 | --- | --- | --- | --- |
 | **W0** *(done)* | `standard_library/wav.brp` + `test_wav.brp` + `wav/round_trip.brp` e2e + `standard_library/README.md` + `test_permissions_audit.brp` (49 -> 50) | library `<= +400` net (`+400`); compiler `+0` | fixed-input C identical, allocs `+0`, insns `+0.0592%`; `effects/hello.brp` `+0` allocs |
 | **P0** | Compiler `blorp/packages/` mechanism (`ModuleKind`, `is_readonly_module`, `load.brp`, `assemble.brp`, `signatures.brp`, `permissions.brp`, `render*.brp`, `embed_library.brp`, `test_embed_library.brp`, `test_bootstrap.sh`, CLI `--packages-root`, `harness.brp`, `scripts/blorp-fixpoint`, LSP `blorp-package:///` + `editor/vscode/extension.js`, `blorp/README.md`) | compiler `<= +960` net (`+940`; raised from `+450` estimate by Keith 2026-12-06) | fixed-input C identical, allocs `+0`, insns `+0.0439%`, stage-2 C identical & `+0` allocs; `effects/hello.brp` `+0` allocs |
-| **P1** | Compiler `AudioOutput`/`AudioInput` permissions + `parse.brp` hint, `AudioOperation` IR & 15 `audio.*` output builtins (`AudioNative` gated to package `"audio"`), modular `AUDIO_RING_RUNTIME` + `AUDIO_BACKEND_RUNTIME` + post-`aggregates` `audio_push_frames_runtime`, `LinkRequirements` + conditional `-framework AudioToolbox` / `-ldl` in `blorp run` & `harness.brp`, direct-C `audio_suite.brp`, `blorp/README.md` | compiler `<= +700` net (estimate — growth-audit trigger) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
+| **P1** | Compiler `AudioOutput`/`AudioInput` permissions + `parse.brp` hint, `AudioOperation` IR & 15 `audio.*` output builtins (`AudioNative` gated to package `"audio"`), modular `AUDIO_RING_RUNTIME` + `AUDIO_BACKEND_RUNTIME` + post-`aggregates` `audio_push_frames_runtime`, `LinkRequirements` + conditional `-framework AudioToolbox` / `-ldl` in `blorp run` & `harness.brp`, direct-C `audio_suite.brp`, `blorp/README.md` | compiler `<= +980` net (revised from `+700` after growth audit, Keith 2026-12-06) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
 | **P2a** | Seed rotation (`blorp/bootstrap.env` onto P1; can bundle native `float32.*` math rotation if landed before P2a) | `bootstrap.env` only (`+5 −5`) | `test_bootstrap.sh` + `scripts/blorp-fixpoint --prove` + `make test` + 7-job CI |
 | **P2b** | Create `blorp/packages/README.md`, `blorp/packages/audio/README.md`, `blorp/packages/audio/src/{audio,_protocol}.brp`, `blorp/packages/audio/examples/{tone,streaming_arpeggio,play_wav}.brp`, `blorp/Makefile` (`--packages` + `find` prereqs + `FORMAT_ROOTS`), `test_packages/` + silent `audio` e2e + compile-only demo checks + `NEXT.md` | packages `<= +320` net (excluding `examples/`) | fixed-input C identical, hello world `+0` allocs (packages are not in prelude) |
 | **P3** | Incremental `AudioInput` capture (`audio.*` input builtins + `AudioQueueNewInput` / ALSA capture + seed rotation + `blorp/packages/audio/src/input.brp` + `examples/record_playback.brp`) | compiler `<= +400` net; package `<= +220` net | fixed-input C identical, hello world `+0` allocs |
@@ -936,3 +936,71 @@ branch CI including 3-platform Seed fixpoint proof.
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh`: exit 0 (`39 tests passed`).
 - `scripts/blorp-fixpoint --prove`: exit 0 (`seed == a == b == c` SHA-256 `6f85e6a2d407ba20291ebe1bd31f47543ef5851dcd922591943198cd232169ca`, `831/831` maintained fixtures identical under A and B; log: `blorp/build/p0-fixpoint.log`).
 - `make -C blorp test`: exit 0 (`format-check` clean, `4,691` `[PASS]`, `0` `[FAIL]`, `0` ceiling failures, `0` leaks; log: `blorp/build/p0-final-review-test.log`).
+
+---
+
+## P1 results
+
+**Approved production budget revision**
+- Original ceiling: `<= +700` net lines in `blorp/src/` (uncompiled sketch estimate; growth-audit trigger).
+- Initial compiled, canonically formatted implementation reached `+997` net lines (`+500` in `runtime/audio.brp` for the 3-platform C11/CoreAudio/ALSA runtime plus `+497` across 14 compiler files for `AudioOutput`/`AudioInput` permissions, 15 `audio.*` builtins, and `LinkRequirements`) and stopped for a growth audit.
+- Clean cuts (`-30` net lines after adding named `<alsa/pcm.h>` ABI constants, `-(int64_t)ENOMEM` OOM errors, `uint8_t` Void C ABI, and leading newline for `#include` in `AUDIO_RING_RUNTIME`) brought production net growth to **`+967` net lines**:
+  1. Collapsed repeated macOS and Linux `blorp_audio_open_output` cleanup paths into single `goto fail;` blocks and unified handle lookup/detach into `blorp_audio_slot_get` in `blorp/src/common/codegen/runtime/audio.brp`.
+  2. Unified `append_system_call` and `AudioOpenOutput` emission into shared `append_result_call` in `blorp/src/common/codegen/emit/emit.brp`.
+- Revised ceiling: **`<= +980` net lines** in `blorp/src/`, approved by Keith on 2026-12-06.
+
+**Provenance**
+- Host: `Darwin 25.6.0 arm64` (macOS 26.7.1, Build 25G241)
+- C compiler: `Apple clang version 21.0.0 (clang-2100.3.34.2)`
+- Pinned seed: `blorp-seed-5f58c6a59213` (`5f58c6a59213d7b597a4516b43b32708bb07a357`)
+- Base revision: `c84a3d245` (`origin/main`, after `toml` and `private_create`)
+- Measured code revision: `d115d7fc6` (subsequent commit amendment updates only this plan results section; `blorp/src/`, `blorp/standard_library/`, `blorp/test/`, `blorp/README.md`, and `blorp/grammar.ebnf` are byte-identical to `d115d7fc6`)
+- Self-compile command: `blorp/scripts/self-compile-cost c84a3d245 HEAD --rounds 3 --stage2 --output blorp/build/p1-self-compile-cost`
+- Raw samples directory: `blorp/build/p1-self-compile-cost`
+
+**Self-compile cost (`--rounds 3 --stage2`, `-O2` default)**
+
+| Metric | Base (`c84a3d245`) | Candidate (`d115d7fc6`) | Delta |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | `15,661,523` | `15,661,523` | `+0` (`+0.0000%`) |
+| Fixed-input peak heap (bytes) | `227,052,134` | `227,052,134` | `+0` (`+0.0000%`) |
+| Fixed-input instructions (median of 3) | `15,636,274,209` | `15,630,273,858` | `-0.0384%` |
+| Own-source allocations | `15,661,523` | `15,752,342` | `+90,819` (`+0.5799%`) |
+| Own-source peak heap (bytes) | `227,052,133` | `228,203,686` | `+1,151,553` (`+0.5072%`) |
+| Own-source instructions (median of 3) | `15,679,442,519` | `15,729,591,607` | `+0.3198%` |
+| Stage-2 allocations | `15,661,523` | `15,661,523` | `+0` (`+0.0000%`) |
+| Stage-2 peak heap (bytes) | `227,052,137` | `227,052,137` | `+0` (`+0.0000%`) |
+| Stage-2 instructions (median of 3) | `15,626,971,220` | `15,631,443,014` | `+0.0286%` |
+
+- Fixed-input C identity: **identical** (`base a6372cbb4b7c4892`, `candidate a6372cbb4b7c4892`).
+- Stage-2 fixed-input C identity: **identical** (`base a6372cbb4b7c4892`, `candidate a6372cbb4b7c4892`).
+- Raw instruction samples (`blorp/build/p1-self-compile-cost/fixed-input-instructions.txt`):
+  - base: `15,664,043,321`, `15,636,274,209`, `15,631,338,016`
+  - candidate: `15,641,071,739`, `15,628,365,904`, `15,630,273,858`
+- Raw instruction samples (`blorp/build/p1-self-compile-cost/own-source-instructions.txt`):
+  - base: `15,626,178,421`, `15,679,574,940`, `15,679,442,519`
+  - candidate: `15,724,401,156`, `15,729,591,607`, `15,782,173,043`
+- Raw instruction samples (`blorp/build/p1-self-compile-cost/stage-2-instructions.txt`):
+  - base: `15,635,052,330`, `15,626,971,220`, `15,625,508,907`
+  - candidate: `15,638,815,144`, `15,630,268,223`, `15,631,443,014`
+
+**Matched non-audio fixture check (`blorp/test/test_compile/fixtures/effects/hello.brp`)**
+- Compilers linked identically with `clang -O1 -DBLORP_MEMORY_DIAGNOSTICS=1` from `own-source-base.c` (`c84a3d245`) and `own-source-candidate.c` (`d115d7fc6`):
+  - Embedded default: base `48,131` allocs (`0` leaked, peak `1,758,837` B) -> candidate `48,131` allocs (`0` leaked, **`+0` allocs**, peak `1,758,845` B); C SHA-256 **identical** (`a174f9c7cbe4f1a65028bc1e24393165c64b582c9078967faf316caeb5048777`).
+  - `--library-root blorp/standard_library`: base `48,110` allocs (`0` leaked, peak `1,845,525` B) -> candidate `48,110` allocs (`0` leaked, **`+0` allocs**, peak `1,845,533` B); C SHA-256 **identical** (`a174f9c7cbe4f1a65028bc1e24393165c64b582c9078967faf316caeb5048777`).
+
+**Line counts**
+- Production (`blorp/src/`): **`+1,016 / -49` (`+967` net**, ceiling `<= +980`):
+  - `runtime/audio.brp` `+495`, `emit.brp` `+114`, `builtins.brp` `+101`, `syntax.brp` `+67`, `signatures.brp` `+36`, `parse.brp` `+31`, `run_command.brp` `+29`, `generate_c.brp` `+26`, `permissions.brp` (syntax) `+22`, `specialize.brp` `+21`, `permissions.brp` (check) `+14`, `render.brp` `+7`, `errors.brp` `+2`, `compile_command.brp` `+2`, `evaluate.brp` `+0`.
+- Tests (`blorp/test/`): **`+1,629 / -51` (`+1,578` net)**, including new `test_audio_builtins.brp` (`+676`), `fixtures/audio_test.c` (`+418`), `audio_suite.brp` (`+300`), `fixtures/audio_backend_probe.c` (`+33`), `harness.brp` (`+29`), `test_runtime_effects.brp` (`+44`), permission/LSP/CLI/grammar updates.
+- Documentation & grammar: `blorp/README.md` (`+16 / -10`), `blorp/grammar.ebnf` (`+11 / -2`), and this plan update.
+
+**Mutation oracles (both verified failing before restoring)**
+1. Dropped `clear_target` handling in `blorp_audio_ring_fill` (`runtime/audio.brp`): direct-C `audio_test` failed `clear_target_is_race_free_and_skips_cleared_frames` (`Assertion failed: (dest[i] == 2.0f), file audio_test.c, line 179`, exit `134`). Restored cleanly.
+2. Relaxed `AudioNative(_)` in `signatures.brp` to allow `module.role.is_library_module()`: `test_audio_builtins.brp` failed `all 15 audio.* builtins are rejected in UserModule, standard_library, and non-audio packages` (`expected check rejection [audio builtin "audio.open_output" is private to first-party package \`audio\`], but succeeded`, 1 of 6 failed). Restored cleanly.
+
+**Code review**
+- Independent review returned 0 blockers, 2 should-fixes (`blorp/README.md` builtin authority list / `audio` package note, `blorp/grammar.ebnf` 15 `audio.*` labels + comment), and 3 nits (NaN-safe + PCM/float/32-bit CoreAudio format check, unsigned cast on Linux ALSA rate bounds, commit-message wording); all 5 folded in and re-gated.
+
+**Gate (final commit)**
+- `make -C blorp test`: exit 0 (`format-check` clean, `4,749` `[PASS]`, `0` `[FAIL]`, `0` ceiling failures, `0` leaks; log: `blorp/build/p1-rebase-test.log`).

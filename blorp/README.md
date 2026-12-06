@@ -64,7 +64,10 @@ Every error has a
 source location, an explanation and a help line. A rejected program writes no
 C and leaves an existing output file as it was. Programs that use Float need
 `-lm`, and programs that use `print`, `print_error`, console, process,
-terminal, filesystem or concurrency natives need `-lpthread`. `BLORP_CC` selects
+terminal, filesystem, audio or concurrency natives need `-lpthread`. When
+linking `blorp compile` output manually for a program that uses audio, also
+pass `-framework AudioToolbox` on macOS (or `-ldl` on older Linux); `blorp run`
+passes platform link flags automatically. `BLORP_CC` selects
 the C compiler `make` uses (default `clang`).
 
 ```sh
@@ -1720,9 +1723,10 @@ func main() -> Int:
     0
 ```
 
-Blorp has ten permission names: `Console`, `FileRead`, `FileWrite`, `Network`,
-`Process`, `Environment`, `Clock`, `Random`, `Terminal`, and `Foreign` (`Network`
-and `Foreign` are reserved for future operations).
+Blorp has twelve permission names: `Console`, `Terminal`, `FileRead`,
+`FileWrite`, `Network`, `Process`, `Environment`, `Clock`, `Random`,
+`AudioOutput`, `AudioInput`, and `Foreign` (`Network`, `AudioInput`, and
+`Foreign` are reserved for future operations).
 
 - **`allow P1, P2:`** grants the listed permissions to its indented block. It may
   appear as a statement, a binding or `?=` right-hand side, an `if` or `match`
@@ -2232,12 +2236,14 @@ operation. The [standard library README](standard_library/README.md) owns every
 contract.
 
 Impure `builtin("label", Authority)` declarations are restricted to library
-modules, where `Authority` is the exact permission name (`Console`, `FileRead`,
-`FileWrite`, `Process`, `Environment`, `Clock`, `Random`, `Terminal`), `resource`
-(for operations on a lent resource handle), or `fault` (for `process.fault`).
-User modules cannot declare impure builtins, and cannot import internal
-`_`-prefixed library modules (except `_base`). Selecting a custom
-`--library-root` explicitly trusts that library implementation.
+modules (or their owning first-party package: `audio.*` builtins are private to
+first-party package `audio`), where `Authority` is the exact permission name
+(`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
+`Random`, `Terminal`, `AudioOutput`), `resource` (for operations on a lent
+resource handle), or `fault` (for `process.fault`). User modules cannot declare
+impure builtins, and cannot import internal `_`-prefixed library modules
+(except `_base`). Selecting a custom `--library-root` explicitly trusts that
+library implementation.
 
 Raw filesystem handle builtins (`fs.open_read`, `fs.next_lines`, `fs.close`,
 `fs.read_chunk`, `fs.writer_begin`, `fs.writer_write_all`, `fs.writer_finish`

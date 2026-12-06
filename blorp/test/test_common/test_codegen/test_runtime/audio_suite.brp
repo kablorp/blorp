@@ -1,0 +1,300 @@
+---
+Direct C11 unit tests of AUDIO_RING_RUNTIME (zero framework flags), silent
+compile+link probe of AUDIO_BACKEND_RUNTIME, and silent end-to-end compile/run
+verification of open_output-only C emission and automatic blorp run linking.
+---
+import:
+    bool: not
+    files/create_directory: create_directories
+    files/write: write_text
+    path: Path, join, parent, to_path
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/audio:
+        AUDIO_BACKEND_RUNTIME,
+        AUDIO_LINK_HEADER,
+        AUDIO_RING_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
+    ../../../driver/file_access: read_file, write_file
+    ../../../driver/harness:
+        LIBRARY_ROOT,
+        isolated,
+        platform_audio_link_flags,
+        run_expecting,
+        strict_leak_check
+    ../../../driver/reports: verify_accounting
+    ../../../support/text_search: has_text
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+private C11_SANITIZER_FLAGS: List[String] = [
+    "-std=c11",
+    "-O0",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private func build_ring_probe(c_compiler: String, directory: String) -> Result[String, String]:
+    _ ?= write_file(directory + "/audio_ring_runtime.c", PROCESS_POSIX_PRELUDE + AUDIO_RING_RUNTIME)
+    executable = directory + "/audio_ring_test"
+
+    build ?= isolated(
+        c_compiler,
+        C11_SANITIZER_FLAGS.concat([
+            "-I",
+            directory,
+            "blorp/test/test_common/test_codegen/test_runtime/fixtures/audio_test.c",
+            "-o",
+            executable,
+            "-lpthread"
+        ]),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("audio ring build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("audio ring build: " + built.stderr)
+
+
+private func run_ring_case(executable: String, name: String) -> Result[Void, String]:
+    invocation ?= isolated(executable, [name], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, invocation, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else if ran.stderr != "":
+        Err(name + ": wrote stderr: " + ran.stderr)
+    else:
+        Ok(void)
+
+
+private pure func ensure(condition: Bool, message: String) -> Result[Void, String]:
+    if condition:
+        Ok(void)
+    else:
+        Err(message)
+
+
+private func check_backend_probe(c_compiler: String, directory: String) -> Result[Void, String]:
+    _ ?= write_file(
+        directory + "/audio_backend_runtime.c",
+        PROCESS_POSIX_PRELUDE + AUDIO_RING_RUNTIME + AUDIO_BACKEND_RUNTIME
+    )
+
+    extra_links ?= platform_audio_link_flags()
+    executable = directory + "/audio_backend_probe"
+
+    build ?= isolated(
+        c_compiler,
+        C11_SANITIZER_FLAGS
+            .concat([
+                "-I",
+                directory,
+                "blorp/test/test_common/test_codegen/test_runtime/fixtures/audio_backend_probe.c",
+                "-o",
+                executable,
+                "-lpthread"
+            ])
+            .concat(extra_links),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("audio backend probe build", build, 0)
+    _ ?= ensure(built.stderr == "", "audio backend probe build: " + built.stderr)
+    invocation ?= isolated(executable, [], CASE_TIMEOUT_MS)
+    ran ?= run_expecting("audio backend probe run", invocation, 0)
+    _ ?= ensure(ran.stdout == "", "audio backend probe wrote stdout: " + ran.stdout)
+    ensure(ran.stderr == "", "audio backend probe wrote stderr: " + ran.stderr)
+
+
+private func write_nested(base: Path, relative: String, contents: String) -> Result[Path, String]:
+    rel ?= relative
+        .to_path()
+        .map_err(pure func(_): "bad relative path")
+
+    full = base.join(rel)
+    _ ?= create_directories(full.parent()).map_err(pure func(_): "mkdir failed")
+    _ ?= write_text(full, contents).map_err(pure func(_): "write failed")
+    Ok(full)
+
+
+-- Verifies a Blorp program calling ONLY audio.open_output (without push_frames)
+-- compiles to C without struct blorp_l_0_f32, links cleanly under strict C11 +
+-- ASan/UBSan + platform audio flags, exits 0 with 0 leaks, and runs directly
+-- through `blorp run` (proving LinkRequirements passes -framework AudioToolbox / -ldl).
+private func check_open_output_e2e_and_blorp_run(
+    compiler: String,
+    c_compiler: String,
+    directory: String
+) -> Result[Void, String]:
+    base ?= directory
+        .to_path()
+        .map_err(pure func(_): "bad work directory")
+
+    pkgs_rel ?= "audio_e2e_pkgs"
+        .to_path()
+        .map_err(pure func(_): "bad packages subdir")
+
+    pkgs_dir = base.join(pkgs_rel)
+
+    _ ?= write_nested(
+        pkgs_dir,
+        "audio/src/audio.brp",
+        "func open_output(rate: Int, ch: Int, buf: Int) -> Result[Int, Int]:\n    builtin(\"audio.open_output\", AudioOutput)\n"
+    )
+
+    main_path ?= write_nested(
+        base,
+        "audio_open_only_main.brp",
+        "import:\n    audio: open_output\n\nfunc main() -> Int:\n    allow AudioOutput:\n        match open_output(0, 2, 2048):\n            Err(3): 0\n            _: 1\n"
+    )
+
+    c_path = directory + "/audio_open_only.c"
+
+    compile ?= isolated(
+        compiler,
+        [
+            "compile",
+            "${main_path}",
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            "${pkgs_dir}",
+            "-o",
+            c_path
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    _ ?= run_expecting(
+        "audio open_only compile",
+        { compile | environment = strict_leak_check() },
+        0
+    )
+
+    emitted ?= read_file(c_path)
+
+    _ ?= ensure(
+        emitted.starts_with(AUDIO_LINK_HEADER),
+        "audio open_only C missing line-1 link header"
+    )
+
+    _ ?= ensure(
+        not(has_text(emitted, "blorp_l_0_f32").or(has_text(emitted, "blorp_audio_push_frames("))),
+        "audio open_only C unexpectedly mentioned blorp_l_0_f32 or blorp_audio_push_frames"
+    )
+
+    extra_links ?= platform_audio_link_flags()
+    binary = directory + "/audio_open_only"
+
+    link ?= isolated(
+        c_compiler,
+        C11_SANITIZER_FLAGS
+            .append("-DBLORP_MEMORY_DIAGNOSTICS=1")
+            .concat([c_path, "-o", binary, "-lm", "-lpthread"])
+            .concat(extra_links),
+        COMPILE_TIMEOUT_MS
+    )
+
+    linked ?= run_expecting("audio open_only link", link, 0)
+    _ ?= ensure(linked.stderr == "", "audio open_only link stderr: " + linked.stderr)
+    run_bin ?= isolated(binary, [], CASE_TIMEOUT_MS)
+    ran ?= run_expecting("audio open_only run", { run_bin | environment = strict_leak_check() }, 0)
+    _ ?= verify_accounting(ran.stderr, False)
+
+    blorp_run ?= isolated(
+        compiler,
+        [
+            "run",
+            "--cc",
+            c_compiler,
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            "${pkgs_dir}",
+            "${main_path}"
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    ran_cmd ?= run_expecting("blorp run audio open_only", blorp_run, 0)
+    ensure(ran_cmd.stdout == "", "blorp run audio wrote stdout: " + ran_cmd.stdout)
+
+
+private func reported(result: Result[Void, String]) -> Bool:
+    match result:
+        Ok(_):
+            True
+        Err(error):
+            print_error(error)
+            False
+
+
+private func ring_tests(executable: String) -> List[(String, () -> Bool)]:
+    [
+        (
+            "config bounds and power-of-two buffer rounding",
+            func(): reported(run_ring_case(executable, "config_bounds_and_power_of_two"))
+        ),
+        (
+            "push, fill, wrap-around, and stream queries",
+            func(): reported(run_ring_case(executable, "push_fill_wrap_around_and_queries"))
+        ),
+        (
+            "frame_offset streaming and partial trailing frames",
+            func(): reported(run_ring_case(executable, "frame_offset_and_partial_trailing_frames"))
+        ),
+        (
+            "clear_target is race-free and skips cleared frames",
+            func(): reported(
+                run_ring_case(executable, "clear_target_is_race_free_and_skips_cleared_frames")
+            )
+        ),
+        (
+            "pause, resume, clear-while-paused, and underrun zero-fill",
+            func(): reported(run_ring_case(executable, "pause_resume_and_underrun_zero_fill"))
+        ),
+        (
+            "disconnect and wait_output semantics",
+            func(): reported(run_ring_case(executable, "disconnect_and_wait_output"))
+        ),
+        (
+            "generation-tagged stale handles and full handle table DeviceBusy",
+            func(): reported(
+                run_ring_case(executable, "generation_tagged_stale_handles_and_device_busy")
+            )
+        ),
+        (
+            "2-thread SPSC ring stress test under ASan/UBSan",
+            func(): reported(run_ring_case(executable, "spsc_two_thread_stress"))
+        )
+    ]
+
+
+func suite(compiler: String, c_compiler: String, directory: String) -> TestSuite:
+    ring: List[(String, () -> Bool)] = match build_ring_probe(c_compiler, directory):
+        Err(error): [("the audio ring probe builds", func(): reported(Err(error)))]
+        Ok(executable): ring_tests(executable)
+
+    extra: List[(String, () -> Bool)] = [
+        (
+            "AUDIO_BACKEND_RUNTIME compiles under strict C11+ASan/UBSan and rejects invalid configs silently",
+            func(): reported(check_backend_probe(c_compiler, directory))
+        ),
+        (
+            "open_output-only program compiles without blorp_l_0_f32 and links via blorp run",
+            func(): reported(check_open_output_e2e_and_blorp_run(compiler, c_compiler, directory))
+        )
+    ]
+
+    { description = "audio runtime", tests = ring.concat(extra) }

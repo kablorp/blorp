@@ -29,7 +29,7 @@ import:
         path_argument,
         source_name,
         unknown_option
-    ../common/codegen/generate_c: generate_c_with_release
+    ../common/codegen/generate_c: GeneratedProgram, LinkRequirements, generate_program_with_release
     ../common/syntax/syntax: singleton_diagnostic
 
 
@@ -269,9 +269,36 @@ private func c_compiler_path(request: RunRequest) -> Result[Path, RunFailure]:
             )
 
 
+private func platform_link_arguments(links: LinkRequirements) -> List[String]:
+    if links.audio.not():
+        []
+    else:
+        match find_program("uname"):
+            Err(_):
+                []
+            Ok(uname):
+                match capture(command(uname, ["-s"])):
+                    Ok(captured):
+                        if captured.exit != Exit.Exited(0):
+                            []
+                        else if captured.stdout.starts_with("Darwin"):
+                            ["-framework", "AudioToolbox"]
+                        else if captured.stdout.starts_with("Linux"):
+                            ["-ldl"]
+                        else:
+                            []
+                    Err(_):
+                        []
+
+
 -- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
 -- sanitizers, which are the repository's checks and not a user's.
-private pure func link_arguments(c_file: Path, binary: Path, release: Bool) -> List[String]:
+private pure func link_arguments(
+    c_file: Path,
+    binary: Path,
+    release: Bool,
+    extra: List[String]
+) -> List[String]:
     optimization = if release:
         "-O2"
     else:
@@ -286,16 +313,18 @@ private pure func link_arguments(c_file: Path, binary: Path, release: Bool) -> L
         "${binary}",
         "-lm",
         "-lpthread"
-    ]
+    ].concat(extra)
 
 
 private func link(
     c_compiler: Path,
     c_file: Path,
     binary: Path,
-    release: Bool
+    release: Bool,
+    links: LinkRequirements
 ) -> Result[Void, RunFailure]:
-    linked = capture(command(c_compiler, link_arguments(c_file, binary, release)))
+    extra = platform_link_arguments(links)
+    linked = capture(command(c_compiler, link_arguments(c_file, binary, release, extra)))
 
     match linked:
         Err(error):
@@ -339,14 +368,14 @@ private func link_and_run(
     c_compiler: Path,
     arguments: List[String],
     release: Bool,
-    generated_c: String,
+    generated: GeneratedProgram,
     directory: Path
 ) -> Result[RunOutcome, RunFailure]:
     c_file ?= file_in(directory, C_FILE)
     binary ?= file_in(directory, BINARY_FILE)
 
     _ ?= c_file
-        .write_text(generated_c)
+        .write_text(generated.c_source)
         .map_err(
             pure func(error: WriteError) -> RunFailure: {
                 status = EXIT_PATH,
@@ -357,7 +386,7 @@ private func link_and_run(
             }
         )
 
-    _ ?= link(c_compiler, c_file, binary, release)
+    _ ?= link(c_compiler, c_file, binary, release, generated.links)
 
     match run(terminal_command(binary, arguments)):
         Ok(exit): Ok(exit.run_status())
@@ -367,7 +396,7 @@ private func link_and_run(
 -- Finds the C compiler first, so that a missing one makes no directory.
 private func linked_and_run(
     request: RunRequest,
-    generated_c: String
+    generated: GeneratedProgram
 ) -> Result[RunOutcome, RunFailure]:
     c_compiler ?= c_compiler_path(request)
 
@@ -382,7 +411,7 @@ private func linked_and_run(
             c_compiler,
             request.arguments,
             request.release,
-            generated_c,
+            generated,
             directory
         ),
         directory_failure
@@ -390,8 +419,8 @@ private func linked_and_run(
 
 
 -- The outcome acts only after the directory is gone: Ctrl-C ends blorp last.
-private func run_in_temporary_directory(request: RunRequest, generated_c: String) -> Int:
-    match request.linked_and_run(generated_c):
+private func run_in_temporary_directory(request: RunRequest, generated: GeneratedProgram) -> Int:
+    match request.linked_and_run(generated):
         Err(failure):
             print_error(failure.message)
             failure.status
@@ -407,6 +436,6 @@ func run_request(request: RunRequest) -> Int:
         Err(failure):
             failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
         Ok(program):
-            match program.program.generate_c_with_release(request.release):
+            match program.program.generate_program_with_release(request.release):
                 Err(errors): program.sources.report_failure(errors)
-                Ok(generated_c): request.run_in_temporary_directory(generated_c)
+                Ok(generated): request.run_in_temporary_directory(generated)
