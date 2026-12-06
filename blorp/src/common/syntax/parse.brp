@@ -255,6 +255,7 @@ import:
         UTF8_CONTINUATION_START,
         ValueExpression,
         Visibility(Public, Private),
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
         WrittenName,
         diagnostic,
         internal_error,
@@ -6681,15 +6682,52 @@ private record VariantResult {
 }
 
 
--- A variant may start with `private`, which keeps its span for the
--- redundant-mark error.
+-- A variant may start with `private` or `private_create`, keeping the
+-- modifier's span for redundant-mark errors.
 private pure func consume_variant(state: ParserState) -> Result[VariantResult, Diagnostic]:
-    marked: (Visibility, ParserState) = if state.at_private():
-        (Private(state.parser_span()), state.shifted(1))
+    marked: (VariantVisibility, ParserState) = if state.at_private():
+        (HiddenVariant(state.parser_span()), state.shifted(1))
+    else if state.at_word(state.recognized_words().private_create_word):
+        (PrivateCreateVariant(state.parser_span()), state.shifted(1))
     else:
-        (Public, state)
+        (PublicVariant, state)
 
     (visibility, named) = marked
+
+    _: Void ?= match visibility:
+        HiddenVariant(_):
+            if named.at_word(named.recognized_words().private_create_word):
+                Err(
+                    diagnostic(
+                        named.parser_span(),
+                        "a variant cannot be both private and private_create",
+                        "use private to hide the variant completely, or private_create to allow matching elsewhere"
+                    )
+                )
+            else:
+                Ok(void)
+        PrivateCreateVariant(_):
+            if named.at_private():
+                Err(
+                    diagnostic(
+                        named.parser_span(),
+                        "a variant cannot be both private and private_create",
+                        "use private to hide the variant completely, or private_create to allow matching elsewhere"
+                    )
+                )
+            else if named.at_word(named.recognized_words().private_create_word):
+                Err(
+                    diagnostic(
+                        named.parser_span(),
+                        "duplicate private_create on variant",
+                        "remove the extra private_create"
+                    )
+                )
+            else:
+                Ok(void)
+        PublicVariant:
+            Ok(void)
+
     name ?= named.consume_declared_name(DeclaredVariant, "expected a union variant name")
 
     if name.next.at_left_paren():
@@ -6795,12 +6833,20 @@ private pure func reject_in_union(
                 )
             else:
                 match (visibility, variant.visibility):
-                    (Private(_), Private(mark)):
+                    (Private(_), HiddenVariant(mark)):
                         Err(
                             diagnostic(
                                 mark,
                                 "${names.spelling_of(owner.id)} is private, so its variants already are",
                                 "remove private from ${names.spelling_of(variant.name.id)}"
+                            )
+                        )
+                    (Private(_), PrivateCreateVariant(mark)):
+                        Err(
+                            diagnostic(
+                                mark,
+                                "${names.spelling_of(owner.id)} is private, so its variants already are",
+                                "remove private_create from ${names.spelling_of(variant.name.id)}"
                             )
                         )
                     _:
@@ -6946,10 +6992,11 @@ private pure func check_resource_shape(
 ) -> Result[Void, Diagnostic]:
     shaped = match declaration.variants:
         [variant]:
-            and(
-                variant.fields.length() == 1,
-                variant.effective_visibility(declaration.visibility) != Public
-            )
+            hidden: Bool = match variant.effective_visibility(declaration.visibility):
+                HiddenVariant(_): True
+                PublicVariant | PrivateCreateVariant(_): False
+
+            and(variant.fields.length() == 1, hidden)
         _:
             False
 
@@ -8142,7 +8189,7 @@ private pure func consume_visible_declaration(
                 state.consume_remaining_declaration(declaration_start, module, visibility)
 
 
--- The `resource` and `fixed` errors, or else a function.
+-- The `resource`, `fixed` and `private_create` errors, or else a function.
 private pure func consume_remaining_declaration(
     state: ParserState,
     declaration_start: Span,
@@ -8163,6 +8210,14 @@ private pure func consume_remaining_declaration(
                 state.shifted(1),
                 "expected 'record' or 'union' after 'fixed'",
                 "write fixed record Name { field: Int } or fixed union Choice:"
+            )
+        )
+    else if state.at_word(state.recognized_words().private_create_word):
+        Err(
+            diagnostic(
+                state.parser_span(),
+                "private_create applies only to union variants",
+                "move private_create onto the variant lines inside the union"
             )
         )
     else:

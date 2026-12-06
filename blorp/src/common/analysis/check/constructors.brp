@@ -8,6 +8,7 @@ import:
     ../../syntax/source: ModuleId
     ../../syntax/syntax:
         Span,
+        VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
         ValueExpression,
         WrittenFloat,
         WrittenName,
@@ -43,6 +44,7 @@ import:
             UnknownUnion,
             UnionHasNoVariant,
             ForeignPrivateVariant,
+            ForeignPrivateCreateVariant,
             VariantNotInExpectedType,
             PayloadFreeVariantCalled,
             ConstructorFieldCountMismatch
@@ -323,28 +325,111 @@ private pure func union_in_scope(context: ConstructionContext, declaration: Chec
         Err(_): False
 
 
--- The rejection of a bare name that no value answers to. A variant of that name
--- in a union `Union.Variant` reaches, whether or not the variant itself was
--- imported, is written through its union; only this error path asks, and it
--- offers only variants this module may name.
-pure func unknown_value_error(context: ConstructionContext, name: WrittenName) -> CheckError:
-    var reached: List[VariantId] = []
+-- Whether a variant is marked `private_create` in another module, so `caller`
+-- may match on it but not construct it.
+private pure func is_foreign_private_create(
+    caller: ModuleId,
+    declared_in: ModuleId,
+    visibility: VariantVisibility
+) -> Bool:
+    if declared_in == caller:
+        False
+    else:
+        match visibility:
+            PrivateCreateVariant(_): True
+            PublicVariant | HiddenVariant(_): False
+
+
+-- Rejects constructing a `private_create` variant outside its declaring module.
+private pure func refuse_foreign_private_create(
+    context: ConstructionContext,
+    variant: VariantId,
+    span: Span
+) -> Result[Void, CheckError]:
+    owner = variant.variant_owner()
+
+    declaration ?= context.unions
+        .get(owner.union_number())
+        .or_checker_invariant(span, InvalidCheckedUnion(owner))
+
+    match declaration.variants.get(variant.variant_number()):
+        Some(declared):
+            if is_foreign_private_create(context.module, declaration.module, declared.visibility):
+                Err(constructor_error(span, ForeignPrivateCreateVariant(variant)))
+            else:
+                Ok(void)
+        None:
+            Err(checker_invariant(span, InvalidCheckedUnion(owner)))
+
+
+private record ReachedVariants {
+    constructible: List[VariantId],
+    restricted: List[VariantId]
+}
+
+
+private pure func reached_in_scope_variants(
+    context: ConstructionContext,
+    name: NameId
+) -> ReachedVariants:
+    var constructible: List[VariantId] = []
+    var restricted: List[VariantId] = []
 
     for declaration in context.unions:
         match (
             declaration
                 .visible_variants(context.module)
-                .variant_named(name.id)
+                .variant_named(name)
         ):
             Some(variant):
                 if context.union_in_scope(declaration):
-                    reached = reached.append(variant.id)
+                    if is_foreign_private_create(
+                        context.module,
+                        declaration.module,
+                        variant.visibility
+                    ):
+                        restricted = restricted.append(variant.id)
+                    else:
+                        constructible = constructible.append(variant.id)
             None:
                 void
 
-    match reached:
-        [first, ...rest]: value_error(name.span, VariantNeedsUnion(first, rest))
-        []: value_error(name.span, UnknownValue(name.id))
+    { constructible = constructible, restricted = restricted }
+
+
+-- The rejection of a bare name that no value answers to. A variant of that name
+-- in a union `Union.Variant` reaches, whether or not the variant itself was
+-- imported, is written through its union; only this error path asks, and it
+-- offers only variants this module may construct. When the name matches only a
+-- single foreign `private_create` variant, report that directly instead of
+-- suggesting `Union.Variant` (which would also fail to construct).
+pure func unknown_value_error(context: ConstructionContext, name: WrittenName) -> CheckError:
+    reached = context.reached_in_scope_variants(name.id)
+
+    match reached.constructible:
+        [first, ...rest]:
+            value_error(name.span, VariantNeedsUnion(first, rest))
+        []:
+            match reached.restricted:
+                [only]: constructor_error(name.span, ForeignPrivateCreateVariant(only))
+                _: value_error(name.span, UnknownValue(name.id))
+
+
+-- For a bare call `Valid(1)` where `Valid` is not imported: if it uniquely
+-- names a foreign `private_create` variant of an in-scope union, report that
+-- directly instead of "unknown function".
+pure func unimported_private_create_call(
+    context: ConstructionContext,
+    name: WrittenName
+) -> Option[CheckError]:
+    reached = context.reached_in_scope_variants(name.id)
+
+    if reached.constructible.is_empty():
+        match reached.restricted:
+            [only]: Some(constructor_error(name.span, ForeignPrivateCreateVariant(only)))
+            _: None
+    else:
+        None
 
 
 private pure func variant_of_union(
@@ -1014,6 +1099,7 @@ pure func plan_qualified_variant(
     context: ConstructionContext,
     slots: List[InferenceSlot]
 ) -> Result[PlannedBase, CheckError]:
+    _: Void ?= context.refuse_foreign_private_create(variant, name.span)
     contract ?= context.declared_variant_contract(owner, variant, name.span)
     declared ?= contract.or_checker_invariant(name.span, InvalidCheckedUnion(owner))
 
@@ -1085,6 +1171,8 @@ pure func plan_variant(
     slots: List[InferenceSlot],
     context: ConstructionContext
 ) -> Result[PlannedBase, CheckError]:
+    _: Void ?= context.refuse_foreign_private_create(variant, name.span)
+
     term: InferenceType ?= match expected:
         Some(present): Ok(present)
         None: Err(constructor_error(name.span, ConstructorNeedsExpectedType(variant)))

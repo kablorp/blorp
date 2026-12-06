@@ -209,8 +209,9 @@ list admits a trailing comma.
 Identifiers are ASCII letters, digits and `_`, not starting with a digit.
 [`grammar.ebnf`](grammar.ebnf) lists the reserved words; declaring one reports
 "`match` is a reserved keyword and cannot be used as a name". `fixed`,
-`methods`, `tail_recursive`, `concurrent`, `and`, `or` and `not` are ordinary
-names; `concurrent` heads a block only before `:` and a line end.
+`methods`, `tail_recursive`, `concurrent`, `private_create`, `and`, `or` and
+`not` are ordinary names; `concurrent` heads a block only before `:` and a line
+end.
 
 ### Naming
 
@@ -904,6 +905,26 @@ cannot name a private variant to build it, match it or import it. Their
 `match` covers the private variants with `_`, as in the [two-file
 example](test/test_compile/fixtures/variants/signup.brp); without one it is
 not exhaustive, and the diagnostic names no private variant.
+
+A variant marked `private_create` restricts construction to its declaring module
+while keeping matching open:
+
+```blorp
+union Validated[a]:
+    private_create Valid(a)
+    Invalid(String)
+```
+
+Other modules may import `Valid`, write `Valid(...)` or `Validated.Valid(...)`
+in patterns, and match exhaustively without `_`, as in the [two-file
+example](test/test_compile/fixtures/variants/validate_use.brp), while any
+attempt to construct `Valid` outside its declaring module is a compile error.
+Because callers bind its payloads in `match`, a `private_create` variant's
+payloads must be public types. Like `private`, `private_create` is rejected
+inside a `private union`, cannot be combined with `private`, and applies only
+to union variants (not to unions, records, or `resource union` variants, which
+must be `private`). A single-variant `private_create` union with one payload
+still erases to that payload at runtime.
 
 ### Resources and private declarations
 
