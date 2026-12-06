@@ -2094,7 +2094,7 @@ func settings(path: Path) -> Result[String, ReadError]:
 ```
 
 An error implements `Stringable` with fixed text: write `"${path}: ${error}"`
-to read `settings.conf: no such file`. `json.ParseError` and the `process`
+to read `settings.conf: no such file`. `json.ParseError`, `toml.ParseError` and the `process`
 errors do the same; match on the variant, never on the text.
 
 The library reads and atomically writes UTF-8 text files (`read_text`,
@@ -2191,6 +2191,8 @@ before suspecting a cost regression.
 The explicit [`json` module](standard_library/README.md#json) parses and
 renders pure JSON values, preserving exact numeric spelling and distinguishing
 absent object names from null. Parse errors report UTF-8 byte offsets.
+The explicit [`toml` module](standard_library/README.md#toml) parses and
+renders pure TOML v1.0.0 documents with validated RFC 3339 date/time types.
 The explicit [`base64` and `hex` modules](standard_library/README.md#base64-and-hex)
 write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
 union for each refusal.

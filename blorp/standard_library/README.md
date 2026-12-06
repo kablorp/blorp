@@ -23,6 +23,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
 | `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
 | `json` | RFC 8259 JSON | pure | none |
+| `toml` | TOML v1.0.0 with RFC 3339 date/time types | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
@@ -177,7 +178,8 @@ unseeded), UInt8 in `uint8.brp`, Int32 in `int32.brp`, Bool in `bool.brp` (`Fals
 Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
 List in `dict.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
 Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
-Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Color and Style in
+Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Date, Time and
+TimeOffset in `toml.brp`, Color and Style in
 `style.brp`, Modifiers, Key, MouseButton, MouseAction and MouseReport in
 `keys.brp`, and MouseMode, ScreenModes and TerminalSize in `terminal.brp`. The
 compiler's `Dict[k, v]` (`k: Hashable`) uses this method
@@ -687,6 +689,85 @@ Parsing rendered values reconstructs their scalar contents, container members
 and exact numeric lexemes. Source whitespace and escape spelling normalize.
 There is no library size or digit-count limit. Memory follows the input and
 result, and parsing and rendering cost time linear in them.
+
+### TOML
+
+Explicitly import `toml` for a pure TOML v1.0.0 codec:
+
+```blorp
+import:
+    toml: Toml(Integer, Table, Text), parse, render
+
+pure func config_text() -> String:
+    render({
+        "package" => Table({ "name" => Text("blorp"), "edition" => Integer(1) })
+    })
+```
+
+`parse(text) -> Result[Dict[String, Toml], ParseError]` parses a TOML v1.0.0
+document into its top-level table. `Toml` carries `Boolean(Bool)`,
+`Integer(Int)`, `Floating(Float)`, `Text(String)`,
+`OffsetDateTime(Date, Time, TimeOffset)`, `LocalDateTime(Date, Time)`,
+`LocalDate(Date)`, `LocalTime(Time)`, `Array(List[Toml])` or
+`Table(Dict[String, Toml])`. Automatic `Equatable` gives `Toml` structural
+equality with IEEE 754 `Float` comparison (`nan != nan`, `-0.0 == 0.0`),
+component equality on `OffsetDateTime`, and unordered `Dict` equality on
+`Table`.
+
+Three validated `fixed union` temporal types back the RFC 3339 date/time
+variants so every constructible `Toml` value renders infallibly:
+
+- `Date`: `date(year, month, day) -> Option[Date]` validates proleptic Gregorian
+  dates from `0000-01-01` to `9999-12-31` (including leap years). Accessors
+  `year`, `month`, `day`; implements `Equatable`, `Hashable`, `Orderable` and
+  `Stringable` (`YYYY-MM-DD`, zero-padded to 4 digits).
+- `Time`: `time(hour, minute, second, nanosecond) -> Option[Time]` validates
+  `00:00:00` to `23:59:59.999999999` (seconds `0..=59`; leap second `60` is
+  rejected for cross-parser RFC 3339 interoperability). Accessors `hour`,
+  `minute`, `second`, `nanosecond`; implements `Equatable`, `Hashable`,
+  `Orderable` and `Stringable` (`HH:MM:SS` or `HH:MM:SS.frac`, trimming trailing
+  fractional zeros). Parsing accepts arbitrary fractional digit counts and
+  truncates beyond 9 nanosecond digits without rounding.
+- `TimeOffset`: `offset_minutes(minutes) -> Option[TimeOffset]` validates signed
+  whole minutes in `-1439..=1439` (`-23:59` to `+23:59`); `UTC` is the constant
+  for `0` minutes, and `to_minutes` returns the signed minute count. Implements
+  `Equatable`, `Hashable` and `Stringable` (`Z`, `+HH:MM`, `-HH:MM`). Both
+  `+00:00` and RFC 3339 `-00:00` normalize to `UTC` (`Z`).
+
+Parsing enforces the full TOML v1.0.0 grammar and table rules: bare/basic/literal
+and dotted keys, all four string forms (basic, multiline basic with line-ending
+backslash trimming, literal, multiline literal, and 3..5 closing quotes),
+signed 64-bit decimal integers (`INT_MIN` to `INT_MAX`) and non-negative
+`0x`/`0o`/`0b` integers up to `INT_MAX`, binary64 floats including lowercase
+`inf`/`+inf`/`-inf`/`nan`/`+nan`/`-nan`, inline tables (forbidding newlines,
+trailing commas, comments, and post-close extension), arrays, standard `[table]`
+headers (including super-tables defined after sub-tables), and `[[array]]`
+arrays of tables. Physical CRLF inside multiline strings normalizes to LF while
+explicit `\r\n` escapes stay verbatim and bare CR is rejected everywhere.
+Unescaped control characters `< 0x20` (other than tab) and `0x7F` (DEL) are
+rejected in all strings and comments. Decimal floats that overflow binary64
+reject with `FloatOverflow`.
+
+`ParseError` carries a zero-based UTF-8 byte `offset` in the raw input and a
+`kind: ParseErrorKind`; both implement `Stringable`. The kinds are
+`ExpectedKey`, `ExpectedEquals`, `ExpectedValue`, `ExpectedNewline`,
+`ExpectedTableClose`, `ExpectedArrayDelimiter`, `ExpectedInlineTableDelimiter`,
+`DuplicateKey`, `DuplicateTable`, `InlineTableClosed`, `NotATable`,
+`StaticArrayClosed`, `UnclosedString`, `InvalidControlCharacter`,
+`ExpectedEscape`, `InvalidUnicodeScalar`, `InvalidInteger`, `IntegerOverflow`,
+`InvalidFloat`, `FloatOverflow`, `InvalidDateTime` and `TooDeep`.
+Cumulative nesting across table headers, arrays of tables (`[[...]]` counts as
+two container layers), dotted keys, inline arrays, and inline tables is bounded
+at `MAX_NESTING_DEPTH` (512).
+
+`render(table) -> String` produces sectioned TOML v1.0.0: empty tables render as
+`""`, and non-empty documents end with `"\n"`. Within each section, scalar and
+inline entries emit before `[section]` sub-tables and non-empty all-table
+`[[section]]` arrays of tables (preserving `Dict` insertion order within each
+group). Finite whole floats emit with `.0` so they round-trip as `Floating`, and
+`0x7F` escapes as `\u007f`. Like `json.render`, rendering uses one native stack
+frame per nesting level without bounding depth; every tree returned by `parse`
+stays within `MAX_NESTING_DEPTH`.
 
 ### base64 and hex
 

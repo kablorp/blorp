@@ -1,0 +1,2725 @@
+-- TOML v1.0.0 parser and renderer with RFC 3339 date/time types.
+import:
+    _base:
+        Int,
+        UInt8,
+        Float,
+        String,
+        Void,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Hashable,
+        Orderable,
+        Stringable
+    dict: Dict, empty
+    float: Float methods, float_from_bits
+    int: INT_MAX, Int methods
+    list: List methods
+    order: min
+    string: String methods, from_codepoint
+    uint8: UInt8 methods
+
+
+-- IEEE 754 binary64 bit patterns for special TOML float literals.
+private POS_INF_BITS: Int = 9218868437227405312
+private NEG_INF_BITS: Int = -4503599627370496
+private QUIET_NAN_BITS: Int = 9221120237041090560
+
+-- Temporal validation bounds.
+private MAX_YEAR: Int = 9999
+private MAX_NANOSECOND: Int = 999999999
+private MAX_OFFSET_MINUTES: Int = 1439
+private NANOSECOND_DIGITS: Int = 9
+
+-- ASCII bytes TOML v1.0.0 syntax inspects.
+private BACKSPACE: UInt8 = 8
+private TAB: UInt8 = 9
+private LINE_FEED: UInt8 = 10
+private FORM_FEED: UInt8 = 12
+private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
+private QUOTE: UInt8 = 34
+private HASH: UInt8 = 35
+private SINGLE_QUOTE: UInt8 = 39
+private PLUS: UInt8 = 43
+private COMMA: UInt8 = 44
+private MINUS: UInt8 = 45
+private DOT: UInt8 = 46
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_ONE: UInt8 = 49
+private DIGIT_SEVEN: UInt8 = 55
+private DIGIT_NINE: UInt8 = 57
+private COLON: UInt8 = 58
+private EQUALS: UInt8 = 61
+private UPPER_A: UInt8 = 65
+private UPPER_B: UInt8 = 66
+private UPPER_E: UInt8 = 69
+private UPPER_F: UInt8 = 70
+private UPPER_O: UInt8 = 79
+private UPPER_T: UInt8 = 84
+private UPPER_U: UInt8 = 85
+private UPPER_X: UInt8 = 88
+private UPPER_Z: UInt8 = 90
+private OPEN_BRACKET: UInt8 = 91
+private BACKSLASH: UInt8 = 92
+private CLOSE_BRACKET: UInt8 = 93
+private UNDERSCORE: UInt8 = 95
+private LOWER_A: UInt8 = 97
+private LOWER_B: UInt8 = 98
+private LOWER_E: UInt8 = 101
+private LOWER_F: UInt8 = 102
+private LOWER_I: UInt8 = 105
+private LOWER_N: UInt8 = 110
+private LOWER_O: UInt8 = 111
+private LOWER_R: UInt8 = 114
+private LOWER_T: UInt8 = 116
+private LOWER_U: UInt8 = 117
+private LOWER_X: UInt8 = 120
+private LOWER_Z: UInt8 = 122
+private OPEN_BRACE: UInt8 = 123
+private CLOSE_BRACE: UInt8 = 125
+private DEL: UInt8 = 127
+
+private HEX_DIGITS: String = "0123456789abcdef"
+
+
+---
+A validated proleptic Gregorian calendar date (`0000-01-01` to `9999-12-31`).
+---
+fixed union Date:
+    private DateParts(Int, Int, Int)
+
+
+---
+A validated wall-clock time (`00:00:00` to `23:59:59.999999999`).
+---
+fixed union Time:
+    private TimeParts(Int, Int, Int, Int)
+
+
+---
+A validated RFC 3339 UTC offset in whole minutes (`-23:59` to `+23:59`), with
+`UTC` (`0` minutes) rendering as `Z`.
+---
+fixed union TimeOffset:
+    private OffsetMinutes(Int)
+
+
+---
+Zero UTC offset, rendered as `Z`.
+---
+UTC: TimeOffset = OffsetMinutes(0)
+
+
+---
+A TOML v1.0.0 value: boolean, 64-bit signed integer, binary64 float, string,
+one of the four RFC 3339 date/time forms, array, or table.
+---
+union Toml:
+    Boolean(Bool)
+    Integer(Int)
+    Floating(Float)
+    Text(String)
+    OffsetDateTime(Date, Time, TimeOffset)
+    LocalDateTime(Date, Time)
+    LocalDate(Date)
+    LocalTime(Time)
+    Array(List[Toml])
+    Table(Dict[String, Toml])
+
+
+---
+The deepest cumulative container nesting `parse` accepts across table headers,
+arrays of tables, dotted keys, inline arrays, and inline tables.
+---
+MAX_NESTING_DEPTH: Int = 512
+
+
+---
+Why TOML parsing stopped. Its `to_string` owns the wording; callers match on the kind.
+---
+fixed union ParseErrorKind:
+    ExpectedKey
+    ExpectedEquals
+    ExpectedValue
+    ExpectedNewline
+    ExpectedTableClose
+    ExpectedArrayDelimiter
+    ExpectedInlineTableDelimiter
+    DuplicateKey
+    DuplicateTable
+    InlineTableClosed
+    NotATable
+    StaticArrayClosed
+    UnclosedString
+    InvalidControlCharacter
+    ExpectedEscape
+    InvalidUnicodeScalar
+    InvalidInteger
+    IntegerOverflow
+    InvalidFloat
+    FloatOverflow
+    InvalidDateTime
+    TooDeep
+
+
+---
+A TOML parse failure with its zero-based UTF-8 byte `offset` and `kind`.
+---
+fixed record ParseError {
+    offset: Int,
+    kind: ParseErrorKind
+}
+
+
+implements Stringable for ParseErrorKind:
+    pure func to_string(value: Self) -> String:
+        match value:
+            ExpectedKey: "expected a TOML key"
+            ExpectedEquals: "expected '=' after key"
+            ExpectedValue: "expected a TOML value"
+            ExpectedNewline: "expected a newline or comment after entry"
+            ExpectedTableClose: "expected ']' to close table header"
+            ExpectedArrayDelimiter: "expected ',' or ']' after array value"
+            ExpectedInlineTableDelimiter: "expected ',' or '}' after inline table entry"
+            DuplicateKey: "duplicate TOML key"
+            DuplicateTable: "cannot redefine TOML table"
+            InlineTableClosed: "cannot modify a closed inline table"
+            NotATable: "key path descends through a non-table value"
+            StaticArrayClosed: "cannot extend an inline array as an array of tables"
+            UnclosedString: "expected closing quote for TOML string"
+            InvalidControlCharacter: "invalid control character in TOML input"
+            ExpectedEscape: "invalid TOML string escape"
+            InvalidUnicodeScalar: "invalid Unicode scalar value in escape"
+            InvalidInteger: "invalid TOML integer literal"
+            IntegerOverflow: "TOML integer overflows 64-bit signed Int"
+            InvalidFloat: "invalid TOML float literal"
+            FloatOverflow: "TOML float overflows binary64 range"
+            InvalidDateTime: "invalid RFC 3339 date or time literal"
+            TooDeep: "TOML nesting is deeper than ${MAX_NESTING_DEPTH} levels"
+
+
+implements Stringable for ParseError:
+    pure func to_string(value: Self) -> String:
+        value.kind.to_string()
+
+
+private pure func is_leap_year(y: Int) -> Bool:
+    (y % 4 == 0).and((y % 100 != 0).or(y % 400 == 0))
+
+
+private pure func days_in_month(y: Int, m: Int) -> Int:
+    match m:
+        1 | 3 | 5 | 7 | 8 | 10 | 12:
+            31
+        4 | 6 | 9 | 11:
+            30
+        2:
+            if is_leap_year(y):
+                29
+            else:
+                28
+        _:
+            0
+
+
+---
+Constructs a validated `Date`, or `None` if `year_value`, `month_value`, or
+`day_value` is out of range for the proleptic Gregorian calendar.
+---
+pure func date(year_value: Int, month_value: Int, day_value: Int) -> Option[Date]:
+    if (
+        (year_value >= 0)
+            .and(year_value <= MAX_YEAR)
+            .and(month_value >= 1)
+            .and(month_value <= 12)
+    ):
+        if (day_value >= 1).and(day_value <= days_in_month(year_value, month_value)):
+            Some(DateParts(year_value, month_value, day_value))
+        else:
+            None
+    else:
+        None
+
+
+---
+Returns the four-digit year (`0` to `9999`) of `value`.
+---
+pure func year(value: Date) -> Int:
+    match value:
+        DateParts(y, _, _): y
+
+
+---
+Returns the month (`1` to `12`) of `value`.
+---
+pure func month(value: Date) -> Int:
+    match value:
+        DateParts(_, m, _): m
+
+
+---
+Returns the day of month (`1` to `31`) of `value`.
+---
+pure func day(value: Date) -> Int:
+    match value:
+        DateParts(_, _, d): d
+
+
+private pure func pad_digits(value: Int, width: Int) -> String:
+    digits = "".append_int(value)
+    var prefix = ""
+
+    for _ in digits.length()..width:
+        prefix = prefix + "0"
+
+    prefix + digits
+
+
+implements Equatable for Date:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (DateParts(y1, m1, d1), DateParts(y2, m2, d2)):
+                (y1 == y2)
+                    .and(m1 == m2)
+                    .and(d1 == d2)
+
+
+implements Hashable for Date:
+    pure func hash(value: Self) -> Int:
+        match value:
+            DateParts(y, m, d): y * 512 + m * 32 + d
+
+
+implements Orderable for Date:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (DateParts(y1, m1, d1), DateParts(y2, m2, d2)):
+                if y1 != y2:
+                    y1 < y2
+                else if m1 != m2:
+                    m1 < m2
+                else:
+                    d1 < d2
+
+
+implements Stringable for Date:
+    pure func to_string(value: Self) -> String:
+        match value:
+            DateParts(y, m, d): "${pad_digits(y, 4)}-${pad_digits(m, 2)}-${pad_digits(d, 2)}"
+
+
+---
+Constructs a validated `Time` (`00:00:00` to `23:59:59.999999999`), or `None`
+if any component is out of range.
+---
+pure func time(
+    hour_value: Int,
+    minute_value: Int,
+    second_value: Int,
+    nanosecond_value: Int
+) -> Option[Time]:
+    if (
+        (hour_value >= 0)
+            .and(hour_value <= 23)
+            .and(minute_value >= 0)
+            .and(minute_value <= 59)
+            .and(second_value >= 0)
+            .and(second_value <= 59)
+            .and(nanosecond_value >= 0)
+            .and(nanosecond_value <= MAX_NANOSECOND)
+    ):
+        Some(TimeParts(hour_value, minute_value, second_value, nanosecond_value))
+    else:
+        None
+
+
+---
+Returns the hour (`0` to `23`) of `value`.
+---
+pure func hour(value: Time) -> Int:
+    match value:
+        TimeParts(h, _, _, _): h
+
+
+---
+Returns the minute (`0` to `59`) of `value`.
+---
+pure func minute(value: Time) -> Int:
+    match value:
+        TimeParts(_, m, _, _): m
+
+
+---
+Returns the second (`0` to `59`) of `value`.
+---
+pure func second(value: Time) -> Int:
+    match value:
+        TimeParts(_, _, s, _): s
+
+
+---
+Returns the fractional nanoseconds (`0` to `999999999`) of `value`.
+---
+pure func nanosecond(value: Time) -> Int:
+    match value:
+        TimeParts(_, _, _, ns): ns
+
+
+implements Equatable for Time:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (TimeParts(h1, m1, s1, ns1), TimeParts(h2, m2, s2, ns2)):
+                (h1 == h2)
+                    .and(m1 == m2)
+                    .and(s1 == s2)
+                    .and(ns1 == ns2)
+
+
+implements Hashable for Time:
+    pure func hash(value: Self) -> Int:
+        match value:
+            TimeParts(h, m, s, ns): (h * 3600 + m * 60 + s) * 1000000000 + ns
+
+
+implements Orderable for Time:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (TimeParts(h1, m1, s1, ns1), TimeParts(h2, m2, s2, ns2)):
+                if h1 != h2:
+                    h1 < h2
+                else if m1 != m2:
+                    m1 < m2
+                else if s1 != s2:
+                    s1 < s2
+                else:
+                    ns1 < ns2
+
+
+implements Stringable for Time:
+    pure func to_string(value: Self) -> String:
+        match value:
+            TimeParts(h, m, s, ns):
+                base = "${pad_digits(h, 2)}:${pad_digits(m, 2)}:${pad_digits(s, 2)}"
+
+                if ns == 0:
+                    base
+                else:
+                    padded = pad_digits(ns, NANOSECOND_DIGITS)
+                    var end = NANOSECOND_DIGITS
+
+                    while (end > 1).and(padded.byte_at(end - 1) == Some(DIGIT_ZERO)):
+                        end = end - 1
+
+                    "${base}.${padded.slice(0, end).get_or(padded)}"
+
+
+---
+Constructs a `TimeOffset` from signed minutes (`-1439` to `1439`), returning
+`Some(UTC)` for `0` and `None` outside range.
+---
+pure func offset_minutes(minutes: Int) -> Option[TimeOffset]:
+    if (minutes >= -MAX_OFFSET_MINUTES).and(minutes <= MAX_OFFSET_MINUTES):
+        Some(OffsetMinutes(minutes))
+    else:
+        None
+
+
+---
+Returns the signed offset of `offset` in whole minutes (`-1439` to `1439`).
+---
+pure func to_minutes(offset: TimeOffset) -> Int:
+    match offset:
+        OffsetMinutes(minutes): minutes
+
+
+implements Equatable for TimeOffset:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (OffsetMinutes(a), OffsetMinutes(b)): a == b
+
+
+implements Hashable for TimeOffset:
+    pure func hash(value: Self) -> Int:
+        match value:
+            OffsetMinutes(minutes): minutes
+
+
+implements Stringable for TimeOffset:
+    pure func to_string(value: Self) -> String:
+        match value:
+            OffsetMinutes(minutes):
+                if minutes == 0:
+                    "Z"
+                else if minutes > 0:
+                    "+${pad_digits(minutes / 60, 2)}:${pad_digits(minutes % 60, 2)}"
+                else:
+                    magnitude = -minutes
+                    "-${pad_digits(magnitude / 60, 2)}:${pad_digits(magnitude % 60, 2)}"
+
+
+-- Byte scanning helpers. Every slice cuts at ASCII boundaries, so the fallback
+-- empty string in `segment` is unreachable.
+private pure func within(value: UInt8, first: UInt8, last: UInt8) -> Bool:
+    (value >= first).and(value <= last)
+
+
+private pure func byte_is(text: String, offset: Int, expected: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte == expected
+        None: False
+
+
+private pure func byte_within(text: String, offset: Int, first: UInt8, last: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte.within(first, last)
+        None: False
+
+
+private pure func segment(text: String, start: Int, end: Int) -> String:
+    text
+        .slice(start, end)
+        .get_or("")
+
+
+private pure func is_ws_byte(byte: UInt8) -> Bool:
+    (byte == SPACE).or(byte == TAB)
+
+
+private pure func is_bare_key_byte(byte: UInt8) -> Bool:
+    byte
+        .within(UPPER_A, UPPER_Z)
+        .or(byte.within(LOWER_A, LOWER_Z))
+        .or(byte.within(DIGIT_ZERO, DIGIT_NINE))
+        .or(byte == UNDERSCORE)
+        .or(byte == MINUS)
+
+
+private pure func is_digit_byte(byte: UInt8) -> Bool:
+    byte.within(DIGIT_ZERO, DIGIT_NINE)
+
+
+-- Controls forbidden unescaped in comments and single-line strings (U+0000..U+0008,
+-- U+000A..U+001F, U+007F). Tab (U+0009) is permitted.
+private pure func is_forbidden_control(byte: UInt8) -> Bool:
+    (byte < TAB)
+        .or((byte > TAB).and(byte < SPACE))
+        .or(byte == DEL)
+
+
+private pure func skip_ws(text: String, start: Int) -> Int:
+    var position = start
+
+    while position < text.length():
+        match text.byte_at(position):
+            Some(byte):
+                if is_ws_byte(byte):
+                    position = position + 1
+                else:
+                    break
+            None:
+                break
+
+    position
+
+
+-- Skips from `#` to the line-ending LF, CRLF's CR, or EOF, rejecting invalid
+-- control characters and bare CR inside the comment.
+private pure func skip_comment(text: String, hash_offset: Int) -> Result[Int, ParseError]:
+    var position = hash_offset + 1
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == LINE_FEED:
+                    break
+                else if byte == CARRIAGE_RETURN:
+                    if text.byte_is(position + 1, LINE_FEED):
+                        break
+                    else:
+                        failure = Some({ offset = position, kind = InvalidControlCharacter })
+                        break
+                else if is_forbidden_control(byte):
+                    failure = Some({ offset = position, kind = InvalidControlCharacter })
+                    break
+                else:
+                    position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(position)
+
+
+-- Skips spaces, tabs, LF, CRLF, and comments; rejects bare CR and invalid
+-- control bytes inside comments.
+private pure func skip_ws_newlines_comments(text: String, start: Int) -> Result[Int, ParseError]:
+    var position = start
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if is_ws_byte(byte).or(byte == LINE_FEED):
+                    position = position + 1
+                else if byte == CARRIAGE_RETURN:
+                    if text.byte_is(position + 1, LINE_FEED):
+                        position = position + 2
+                    else:
+                        failure = Some({ offset = position, kind = InvalidControlCharacter })
+                        break
+                else if byte == HASH:
+                    match skip_comment(text, position):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok(comment_end):
+                            position = comment_end
+                else:
+                    break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(position)
+
+
+private record Parsed[t] {
+    value: t,
+    next: Int
+}
+
+
+private pure func hex_digit(text: String, offset: Int) -> Option[Int]:
+    match text.byte_at(offset):
+        None:
+            None
+        Some(byte):
+            if byte.within(DIGIT_ZERO, DIGIT_NINE):
+                Some((byte - DIGIT_ZERO).to_int())
+            else if byte.within(UPPER_A, UPPER_F):
+                Some((byte - UPPER_A).to_int() + 10)
+            else if byte.within(LOWER_A, LOWER_F):
+                Some((byte - LOWER_A).to_int() + 10)
+            else:
+                None
+
+
+private pure func parse_unicode_escape(
+    text: String,
+    slash: Int,
+    digits: Int
+) -> Result[Parsed[String], ParseError]:
+    var point = 0
+    var failure: Option[ParseError] = None
+
+    for i in 0..digits:
+        position = slash + 2 + i
+
+        match text.hex_digit(position):
+            Some(value):
+                point = point * 16 + value
+            None:
+                failure = Some({ offset = position.min(text.length()), kind = ExpectedEscape })
+                break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            match from_codepoint(point):
+                Some(scalar): Ok({ value = scalar, next = slash + 2 + digits })
+                None: Err({ offset = slash, kind = InvalidUnicodeScalar })
+
+
+private pure func parse_escape(text: String, slash: Int) -> Result[Parsed[String], ParseError]:
+    match text.byte_at(slash + 1):
+        None:
+            Err({ offset = text.length(), kind = ExpectedEscape })
+        Some(escape):
+            if escape == QUOTE:
+                Ok({ value = "\"", next = slash + 2 })
+            else if escape == BACKSLASH:
+                Ok({ value = "\\", next = slash + 2 })
+            else if escape == LOWER_B:
+                Ok({ value = "\u{8}", next = slash + 2 })
+            else if escape == LOWER_F:
+                Ok({ value = "\u{C}", next = slash + 2 })
+            else if escape == LOWER_N:
+                Ok({ value = "\n", next = slash + 2 })
+            else if escape == LOWER_R:
+                Ok({ value = "\r", next = slash + 2 })
+            else if escape == LOWER_T:
+                Ok({ value = "\t", next = slash + 2 })
+            else if escape == LOWER_U:
+                parse_unicode_escape(text, slash, 4)
+            else if escape == UPPER_U:
+                parse_unicode_escape(text, slash, 8)
+            else:
+                Err({ offset = slash, kind = ExpectedEscape })
+
+
+private pure func parse_basic_string(
+    text: String,
+    start: Int
+) -> Result[Parsed[String], ParseError]:
+    var position = start + 1
+    var literal_start = position
+    var decoded = ""
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == QUOTE:
+                    decoded = decoded + segment(text, literal_start, position)
+                    position = position + 1
+                    closed = True
+                    break
+                else if byte == BACKSLASH:
+                    decoded = decoded + segment(text, literal_start, position)
+
+                    match parse_escape(text, position):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok(escaped):
+                            decoded = decoded + escaped.value
+                            position = escaped.next
+                            literal_start = position
+                else if is_forbidden_control(byte):
+                    failure = Some({ offset = position, kind = InvalidControlCharacter })
+                    break
+                else:
+                    position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if closed:
+                Ok({ value = decoded, next = position })
+            else:
+                Err({ offset = text.length(), kind = UnclosedString })
+
+
+private pure func parse_literal_string(
+    text: String,
+    start: Int
+) -> Result[Parsed[String], ParseError]:
+    var position = start + 1
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == SINGLE_QUOTE:
+                    closed = True
+                    break
+                else if is_forbidden_control(byte):
+                    failure = Some({ offset = position, kind = InvalidControlCharacter })
+                    break
+                else:
+                    position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if closed:
+                Ok({ value = segment(text, start + 1, position), next = position + 1 })
+            else:
+                Err({ offset = text.length(), kind = UnclosedString })
+
+
+private pure func trim_leading_newline(text: String, start: Int) -> Int:
+    if text.byte_is(start, LINE_FEED):
+        start + 1
+    else if (
+        text
+            .byte_is(start, CARRIAGE_RETURN)
+            .and(text.byte_is(start + 1, LINE_FEED))
+    ):
+        start + 2
+    else:
+        start
+
+
+private pure func count_same_byte(text: String, start: Int, target: UInt8) -> Int:
+    var count = 0
+
+    while text.byte_is(start + count, target):
+        count = count + 1
+
+    count
+
+
+private pure func repeated_quotes(count: Int, quote_text: String) -> String:
+    var out = ""
+
+    for _ in 0..count:
+        out = out + quote_text
+
+    out
+
+
+-- Skips the whitespace and newlines trimmed by a multiline line-ending backslash.
+private pure func skip_line_ending_whitespace(text: String, start: Int) -> Result[Int, ParseError]:
+    var position = start
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if is_ws_byte(byte).or(byte == LINE_FEED):
+                    position = position + 1
+                else if byte == CARRIAGE_RETURN:
+                    if text.byte_is(position + 1, LINE_FEED):
+                        position = position + 2
+                    else:
+                        failure = Some({ offset = position, kind = InvalidControlCharacter })
+                        break
+                else:
+                    break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(position)
+
+
+private pure func parse_multiline_basic_string(
+    text: String,
+    start: Int
+) -> Result[Parsed[String], ParseError]:
+    var position = trim_leading_newline(text, start + 3)
+    var literal_start = position
+    var decoded = ""
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == QUOTE:
+                    run = count_same_byte(text, position, QUOTE)
+
+                    if run < 3:
+                        position = position + run
+                    else:
+                        -- 3..5 closing quotes contribute 0..2 literal quotes; 6+
+                        -- leaves a stray quote after close so the caller rejects it.
+                        taken = run.min(5)
+
+                        decoded = (
+                            decoded
+                            + segment(text, literal_start, position)
+                            + repeated_quotes(taken - 3, "\"")
+                        )
+
+                        position = position + taken
+                        closed = True
+                        break
+                else if byte == BACKSLASH:
+                    decoded = decoded + segment(text, literal_start, position)
+                    after_ws = skip_ws(text, position + 1)
+
+                    if text.byte_is(after_ws, LINE_FEED):
+                        match skip_line_ending_whitespace(text, after_ws + 1):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(next_pos):
+                                position = next_pos
+                                literal_start = position
+                    else if (
+                        text
+                            .byte_is(after_ws, CARRIAGE_RETURN)
+                            .and(text.byte_is(after_ws + 1, LINE_FEED))
+                    ):
+                        match skip_line_ending_whitespace(text, after_ws + 2):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(next_pos):
+                                position = next_pos
+                                literal_start = position
+                    else if text.byte_is(after_ws, CARRIAGE_RETURN):
+                        failure = Some({ offset = after_ws, kind = InvalidControlCharacter })
+                        break
+                    else if after_ws > position + 1:
+                        failure = Some({ offset = position, kind = ExpectedEscape })
+                        break
+                    else:
+                        match parse_escape(text, position):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(escaped):
+                                decoded = decoded + escaped.value
+                                position = escaped.next
+                                literal_start = position
+                else if byte == CARRIAGE_RETURN:
+                    if text.byte_is(position + 1, LINE_FEED):
+                        decoded = decoded + segment(text, literal_start, position) + "\n"
+                        position = position + 2
+                        literal_start = position
+                    else:
+                        failure = Some({ offset = position, kind = InvalidControlCharacter })
+                        break
+                else if byte == LINE_FEED:
+                    position = position + 1
+                else if is_forbidden_control(byte):
+                    failure = Some({ offset = position, kind = InvalidControlCharacter })
+                    break
+                else:
+                    position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if closed:
+                Ok({ value = decoded, next = position })
+            else:
+                Err({ offset = text.length(), kind = UnclosedString })
+
+
+private pure func parse_multiline_literal_string(
+    text: String,
+    start: Int
+) -> Result[Parsed[String], ParseError]:
+    var position = trim_leading_newline(text, start + 3)
+    var literal_start = position
+    var decoded = ""
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == SINGLE_QUOTE:
+                    run = count_same_byte(text, position, SINGLE_QUOTE)
+
+                    if run < 3:
+                        position = position + run
+                    else:
+                        taken = run.min(5)
+
+                        decoded = (
+                            decoded
+                            + segment(text, literal_start, position)
+                            + repeated_quotes(taken - 3, "'")
+                        )
+
+                        position = position + taken
+                        closed = True
+                        break
+                else if byte == CARRIAGE_RETURN:
+                    if text.byte_is(position + 1, LINE_FEED):
+                        decoded = decoded + segment(text, literal_start, position) + "\n"
+                        position = position + 2
+                        literal_start = position
+                    else:
+                        failure = Some({ offset = position, kind = InvalidControlCharacter })
+                        break
+                else if byte == LINE_FEED:
+                    position = position + 1
+                else if is_forbidden_control(byte):
+                    failure = Some({ offset = position, kind = InvalidControlCharacter })
+                    break
+                else:
+                    position = position + 1
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if closed:
+                Ok({ value = decoded, next = position })
+            else:
+                Err({ offset = text.length(), kind = UnclosedString })
+
+
+-- Keys: bare, single-line basic, or single-line literal (multiline forbidden).
+private pure func parse_simple_key(text: String, start: Int) -> Result[Parsed[String], ParseError]:
+    if text.byte_is(start, QUOTE):
+        if (
+            text
+                .byte_is(start + 1, QUOTE)
+                .and(text.byte_is(start + 2, QUOTE))
+        ):
+            Err({ offset = start, kind = ExpectedKey })
+        else:
+            parse_basic_string(text, start)
+    else if text.byte_is(start, SINGLE_QUOTE):
+        if (
+            text
+                .byte_is(start + 1, SINGLE_QUOTE)
+                .and(text.byte_is(start + 2, SINGLE_QUOTE))
+        ):
+            Err({ offset = start, kind = ExpectedKey })
+        else:
+            parse_literal_string(text, start)
+    else:
+        var position = start
+
+        while position < text.length():
+            match text.byte_at(position):
+                Some(byte):
+                    if is_bare_key_byte(byte):
+                        position = position + 1
+                    else:
+                        break
+                None:
+                    break
+
+        if position == start:
+            Err({ offset = start, kind = ExpectedKey })
+        else:
+            Ok({ value = segment(text, start, position), next = position })
+
+
+private record KeyPath {
+    segments: List[String],
+    next: Int
+}
+
+
+-- Parses a dotted key path (`k1.k2.k3`), checking cumulative depth against
+-- `MAX_NESTING_DEPTH`. `leaf_extra` is 0 for key-value pairs (last segment is a
+-- key inside a table), 1 for `[header]` (last segment creates a table), and 2
+-- for `[[header]]` (last segment creates an array + element table).
+private pure func parse_key_path(
+    text: String,
+    start: Int,
+    base_depth: Int,
+    leaf_extra: Int
+) -> Result[KeyPath, ParseError]:
+    first ?= parse_simple_key(text, start)
+    var segments: List[String] = [first.value]
+    var position = first.next
+    var failure: Option[ParseError] = None
+
+    if base_depth + leaf_extra > MAX_NESTING_DEPTH:
+        failure = Some({ offset = start, kind = TooDeep })
+
+    while failure.is_none():
+        after_ws = skip_ws(text, position)
+
+        if text.byte_is(after_ws, DOT):
+            next_start = skip_ws(text, after_ws + 1)
+
+            match parse_simple_key(text, next_start):
+                Err(error):
+                    failure = Some(error)
+                Ok(seg):
+                    segments = segments.append(seg.value)
+                    position = seg.next
+
+                    if base_depth + segments.length() - 1 + leaf_extra > MAX_NESTING_DEPTH:
+                        failure = Some({ offset = next_start, kind = TooDeep })
+        else:
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ segments = segments, next = position })
+
+
+-- Date and time parsing (RFC 3339).
+private pure func parse_fixed_digits(text: String, start: Int, count: Int) -> Option[Int]:
+    var acc = 0
+    var ok: Bool = True
+
+    for i in 0..count:
+        match text.byte_at(start + i):
+            Some(byte):
+                if is_digit_byte(byte):
+                    acc = acc * 10 + (byte - DIGIT_ZERO).to_int()
+                else:
+                    ok = False
+                    break
+            None:
+                ok = False
+                break
+
+    if ok:
+        Some(acc)
+    else:
+        None
+
+
+private pure func parse_time_part(
+    text: String,
+    start: Int,
+    error_offset: Int
+) -> Result[Parsed[Time], ParseError]:
+    hours = parse_fixed_digits(text, start, 2)
+    minutes = parse_fixed_digits(text, start + 3, 2)
+    seconds = parse_fixed_digits(text, start + 6, 2)
+
+    if (
+        text
+            .byte_is(start + 2, COLON)
+            .and(text.byte_is(start + 5, COLON))
+            .not()
+    ):
+        Err({ offset = error_offset, kind = InvalidDateTime })
+    else:
+        match (hours, minutes, seconds):
+            (Some(h), Some(m), Some(s)):
+                var position = start + 8
+                var nanos = 0
+                var frac_ok: Bool = True
+
+                if text.byte_is(position, DOT):
+                    position = position + 1
+                    var digit_count = 0
+                    var scale = 100000000
+
+                    while position < text.length():
+                        match text.byte_at(position):
+                            Some(byte):
+                                if is_digit_byte(byte):
+                                    -- Truncate beyond nanosecond precision, never round.
+                                    if scale > 0:
+                                        nanos = nanos + (byte - DIGIT_ZERO).to_int() * scale
+                                        scale = scale / 10
+
+                                    digit_count = digit_count + 1
+                                    position = position + 1
+                                else:
+                                    break
+                            None:
+                                break
+
+                    if digit_count == 0:
+                        frac_ok = False
+
+                if frac_ok.not():
+                    Err({ offset = error_offset, kind = InvalidDateTime })
+                else:
+                    match time(h, m, s, nanos):
+                        Some(parsed_time): Ok({ value = parsed_time, next = position })
+                        None: Err({ offset = error_offset, kind = InvalidDateTime })
+            _:
+                Err({ offset = error_offset, kind = InvalidDateTime })
+
+
+private pure func parse_date_or_datetime(
+    text: String,
+    start: Int
+) -> Result[Parsed[Toml], ParseError]:
+    years = parse_fixed_digits(text, start, 4)
+    months = parse_fixed_digits(text, start + 5, 2)
+    days = parse_fixed_digits(text, start + 8, 2)
+
+    if (
+        text
+            .byte_is(start + 4, MINUS)
+            .and(text.byte_is(start + 7, MINUS))
+            .not()
+    ):
+        Err({ offset = start, kind = InvalidDateTime })
+    else:
+        parsed_date: Option[Date] = match (years, months, days):
+            (Some(y), Some(m), Some(d)): date(y, m, d)
+            _: None
+
+        match parsed_date:
+            None:
+                Err({ offset = start, kind = InvalidDateTime })
+            Some(d):
+                after_date = start + 10
+
+                has_t = text
+                    .byte_is(after_date, UPPER_T)
+                    .or(text.byte_is(after_date, LOWER_T))
+
+                has_space_time = text
+                    .byte_is(after_date, SPACE)
+                    .and(text.byte_within(after_date + 1, DIGIT_ZERO, DIGIT_NINE))
+
+                if (
+                    has_t
+                        .or(has_space_time)
+                        .not()
+                ):
+                    Ok({ value = LocalDate(d), next = after_date })
+                else:
+                    match parse_time_part(text, after_date + 1, start):
+                        Err(error):
+                            Err(error)
+                        Ok(t_parsed):
+                            pos = t_parsed.next
+
+                            if (
+                                text
+                                    .byte_is(pos, UPPER_Z)
+                                    .or(text.byte_is(pos, LOWER_Z))
+                            ):
+                                Ok({
+                                    value = OffsetDateTime(d, t_parsed.value, UTC),
+                                    next = pos + 1
+                                })
+                            else if (
+                                text
+                                    .byte_is(pos, PLUS)
+                                    .or(text.byte_is(pos, MINUS))
+                            ):
+                                negative = text.byte_is(pos, MINUS)
+                                off_h = parse_fixed_digits(text, pos + 1, 2)
+                                off_m = parse_fixed_digits(text, pos + 4, 2)
+
+                                if (
+                                    text
+                                        .byte_is(pos + 3, COLON)
+                                        .not()
+                                ):
+                                    Err({ offset = start, kind = InvalidDateTime })
+                                else:
+                                    match (off_h, off_m):
+                                        (Some(oh), Some(om)):
+                                            if (oh <= 23).and(om <= 59):
+                                                total = oh * 60 + om
+
+                                                signed = if negative:
+                                                    -total
+                                                else:
+                                                    total
+
+                                                match offset_minutes(signed):
+                                                    Some(off):
+                                                        Ok({
+                                                            value = OffsetDateTime(
+                                                                d,
+                                                                t_parsed.value,
+                                                                off
+                                                            ),
+                                                            next = pos + 6
+                                                        })
+                                                    None:
+                                                        Err({
+                                                            offset = start,
+                                                            kind = InvalidDateTime
+                                                        })
+                                            else:
+                                                Err({ offset = start, kind = InvalidDateTime })
+                                        _:
+                                            Err({ offset = start, kind = InvalidDateTime })
+                            else:
+                                Ok({ value = LocalDateTime(d, t_parsed.value), next = pos })
+
+
+-- Numeric parsing: radix integers (`0x`/`0o`/`0b`), decimal integers, decimal
+-- floats, and lowercase `inf`/`nan`.
+private pure func is_number_terminator(text: String, offset: Int) -> Bool:
+    match text.byte_at(offset):
+        None:
+            True
+        Some(byte):
+            is_ws_byte(byte)
+                .or(byte == LINE_FEED)
+                .or(byte == CARRIAGE_RETURN)
+                .or(byte == HASH)
+                .or(byte == COMMA)
+                .or(byte == CLOSE_BRACKET)
+                .or(byte == CLOSE_BRACE)
+
+
+private pure func radix_digit_value(byte: UInt8, base: Int) -> Option[Int]:
+    if base == 16:
+        if byte.within(DIGIT_ZERO, DIGIT_NINE):
+            Some((byte - DIGIT_ZERO).to_int())
+        else if byte.within(UPPER_A, UPPER_F):
+            Some((byte - UPPER_A).to_int() + 10)
+        else if byte.within(LOWER_A, LOWER_F):
+            Some((byte - LOWER_A).to_int() + 10)
+        else:
+            None
+    else if base == 8:
+        if byte.within(DIGIT_ZERO, DIGIT_SEVEN):
+            Some((byte - DIGIT_ZERO).to_int())
+        else:
+            None
+    else:
+        if (byte == DIGIT_ZERO).or(byte == DIGIT_ONE):
+            Some((byte - DIGIT_ZERO).to_int())
+        else:
+            None
+
+
+private pure func parse_radix_integer(
+    text: String,
+    start: Int,
+    base: Int
+) -> Result[Parsed[Toml], ParseError]:
+    var position = start + 2
+    var acc = 0
+    var overflow: Bool = False
+    var expect_digit: Bool = True
+    var saw_digit: Bool = False
+    var syntax_ok: Bool = True
+
+    while is_number_terminator(text, position).not():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if byte == UNDERSCORE:
+                    if expect_digit:
+                        syntax_ok = False
+                        break
+                    else:
+                        expect_digit = True
+                        position = position + 1
+                else:
+                    match radix_digit_value(byte, base):
+                        Some(digit):
+                            if overflow.not():
+                                if acc > (INT_MAX - digit) / base:
+                                    overflow = True
+                                else:
+                                    acc = acc * base + digit
+
+                            saw_digit = True
+                            expect_digit = False
+                            position = position + 1
+                        None:
+                            syntax_ok = False
+                            break
+
+    if (
+        syntax_ok
+            .not()
+            .or(saw_digit.not())
+            .or(expect_digit)
+    ):
+        Err({ offset = start, kind = InvalidInteger })
+    else if overflow:
+        Err({ offset = start, kind = IntegerOverflow })
+    else:
+        Ok({ value = Integer(acc), next = position })
+
+
+private record DigitsScan {
+    cleaned: String,
+    next: Int,
+    valid: Bool
+}
+
+
+-- Scans digits with optional single `_` separators between digits. When
+-- `allow_leading_zero` is False, `0` must be the sole digit in this group.
+private pure func scan_decimal_group(
+    text: String,
+    start: Int,
+    allow_leading_zero: Bool
+) -> DigitsScan:
+    match text.byte_at(start):
+        None:
+            { cleaned = "", next = start, valid = False }
+        Some(first):
+            if is_digit_byte(first).not():
+                { cleaned = "", next = start, valid = False }
+            else if (first == DIGIT_ZERO).and(allow_leading_zero.not()):
+                next_pos = start + 1
+
+                if (
+                    text
+                        .byte_is(next_pos, UNDERSCORE)
+                        .or(text.byte_within(next_pos, DIGIT_ZERO, DIGIT_NINE))
+                ):
+                    { cleaned = "0", next = next_pos, valid = False }
+                else:
+                    { cleaned = "0", next = next_pos, valid = True }
+            else:
+                var position = start
+                var chunk_start = start
+                var cleaned = ""
+                var expect_digit: Bool = False
+                var ok: Bool = True
+
+                while position < text.length():
+                    match text.byte_at(position):
+                        None:
+                            break
+                        Some(byte):
+                            if is_digit_byte(byte):
+                                expect_digit = False
+                                position = position + 1
+                            else if byte == UNDERSCORE:
+                                if expect_digit:
+                                    ok = False
+                                    break
+                                else:
+                                    cleaned = cleaned + segment(text, chunk_start, position)
+                                    position = position + 1
+                                    chunk_start = position
+                                    expect_digit = True
+                            else:
+                                break
+
+                cleaned = cleaned + segment(text, chunk_start, position)
+
+                if ok.and(expect_digit.not()):
+                    { cleaned = cleaned, next = position, valid = True }
+                else:
+                    { cleaned = cleaned, next = position, valid = False }
+
+
+private pure func token_looks_like_float(text: String, start: Int) -> Bool:
+    var position = start
+    var saw_float_marker: Bool = False
+
+    while is_number_terminator(text, position).not():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                if (
+                    (byte == DOT)
+                        .or(byte == LOWER_E)
+                        .or(byte == UPPER_E)
+                ):
+                    saw_float_marker = True
+                    break
+
+                position = position + 1
+
+    saw_float_marker
+
+
+private pure func matches_ascii(text: String, start: Int, literal: String) -> Bool:
+    if start + literal.length() > text.length():
+        False
+    else:
+        var matched: Bool = True
+
+        for i in 0..literal.length():
+            if text.byte_at(start + i) != literal.byte_at(i):
+                matched = False
+                break
+
+        matched
+
+
+private pure func parse_number(text: String, start: Int) -> Result[Parsed[Toml], ParseError]:
+    -- Signed `inf`/`nan` or signed number.
+    has_sign = text
+        .byte_is(start, PLUS)
+        .or(text.byte_is(start, MINUS))
+
+    negative = text.byte_is(start, MINUS)
+
+    body = if has_sign:
+        start + 1
+    else:
+        start
+
+    if (
+        has_sign
+            .and(text.byte_is(body, LOWER_I))
+            .and(matches_ascii(text, body, "inf"))
+    ):
+        if is_number_terminator(text, body + 3):
+            value = if negative:
+                float_from_bits(NEG_INF_BITS)
+            else:
+                float_from_bits(POS_INF_BITS)
+
+            Ok({ value = Floating(value), next = body + 3 })
+        else:
+            Err({ offset = start, kind = InvalidFloat })
+    else if (
+        has_sign
+            .and(text.byte_is(body, LOWER_N))
+            .and(matches_ascii(text, body, "nan"))
+    ):
+        if is_number_terminator(text, body + 3):
+            Ok({ value = Floating(float_from_bits(QUIET_NAN_BITS)), next = body + 3 })
+        else:
+            Err({ offset = start, kind = InvalidFloat })
+    else if (
+        has_sign
+            .not()
+            .and(text.byte_is(start, DIGIT_ZERO))
+            .and(text.byte_is(start + 1, LOWER_X))
+    ):
+        parse_radix_integer(text, start, 16)
+    else if (
+        has_sign
+            .not()
+            .and(text.byte_is(start, DIGIT_ZERO))
+            .and(text.byte_is(start + 1, LOWER_O))
+    ):
+        parse_radix_integer(text, start, 8)
+    else if (
+        has_sign
+            .not()
+            .and(text.byte_is(start, DIGIT_ZERO))
+            .and(text.byte_is(start + 1, LOWER_B))
+    ):
+        parse_radix_integer(text, start, 2)
+    else if (
+        text
+            .byte_is(body, DIGIT_ZERO)
+            .and(
+                text
+                    .byte_is(body + 1, LOWER_X)
+                    .or(text.byte_is(body + 1, LOWER_O))
+                    .or(text.byte_is(body + 1, LOWER_B))
+                    .or(text.byte_is(body + 1, UPPER_X))
+                    .or(text.byte_is(body + 1, UPPER_O))
+                    .or(text.byte_is(body + 1, UPPER_B))
+            )
+    ):
+        Err({ offset = start, kind = InvalidInteger })
+    else:
+        looks_float = token_looks_like_float(text, body)
+        int_part = scan_decimal_group(text, body, False)
+
+        if int_part.valid.not():
+            if looks_float:
+                Err({ offset = start, kind = InvalidFloat })
+            else:
+                Err({ offset = start, kind = InvalidInteger })
+        else:
+            sign_prefix = if negative:
+                "-"
+            else:
+                ""
+
+            pos = int_part.next
+            has_dot = text.byte_is(pos, DOT)
+
+            has_exp_only = text
+                .byte_is(pos, LOWER_E)
+                .or(text.byte_is(pos, UPPER_E))
+
+            if has_dot.or(has_exp_only):
+                var cleaned = sign_prefix + int_part.cleaned
+                var cursor = pos
+                var ok: Bool = True
+
+                if has_dot:
+                    frac = scan_decimal_group(text, cursor + 1, True)
+
+                    if frac.valid:
+                        cleaned = cleaned + "." + frac.cleaned
+                        cursor = frac.next
+                    else:
+                        ok = False
+
+                if ok.and(
+                    text
+                        .byte_is(cursor, LOWER_E)
+                        .or(text.byte_is(cursor, UPPER_E))
+                ):
+                    var exp_start = cursor + 1
+                    var exp_sign = ""
+
+                    if text.byte_is(exp_start, PLUS):
+                        exp_sign = "+"
+                        exp_start = exp_start + 1
+                    else if text.byte_is(exp_start, MINUS):
+                        exp_sign = "-"
+                        exp_start = exp_start + 1
+
+                    exp_digits = scan_decimal_group(text, exp_start, True)
+
+                    if exp_digits.valid:
+                        cleaned = cleaned + "e" + exp_sign + exp_digits.cleaned
+                        cursor = exp_digits.next
+                    else:
+                        ok = False
+
+                if (
+                    ok
+                        .not()
+                        .or(is_number_terminator(text, cursor).not())
+                ):
+                    Err({ offset = start, kind = InvalidFloat })
+                else:
+                    match cleaned.parse_float():
+                        Some(parsed_float): Ok({ value = Floating(parsed_float), next = cursor })
+                        None: Err({ offset = start, kind = FloatOverflow })
+            else if is_number_terminator(text, pos).not():
+                Err({ offset = start, kind = InvalidInteger })
+            else:
+                match (sign_prefix + int_part.cleaned).parse_int():
+                    Some(parsed_int): Ok({ value = Integer(parsed_int), next = pos })
+                    None: Err({ offset = start, kind = IntegerOverflow })
+
+
+-- Inline table local dotted-key builder (finalized into `Toml.Table` on `}`).
+private union InlineEntry:
+    InlineLeaf(Toml)
+    InlineDotted(Dict[String, InlineEntry])
+
+
+private pure func insert_inline_path(
+    entries: Dict[String, InlineEntry],
+    segments: List[String],
+    index: Int,
+    value: Toml,
+    error_offset: Int
+) -> Result[Dict[String, InlineEntry], ParseError]:
+    key = segments.get_or(index, "")
+
+    if index + 1 == segments.length():
+        if entries.contains(key):
+            Err({ offset = error_offset, kind = DuplicateKey })
+        else:
+            Ok(entries.set(key, InlineLeaf(value)))
+    else:
+        match entries.get(key):
+            None:
+                match insert_inline_path(empty(), segments, index + 1, value, error_offset):
+                    Err(error): Err(error)
+                    Ok(child): Ok(entries.set(key, InlineDotted(child)))
+            Some(InlineDotted(child_entries)):
+                -- Overwrite slot in place to drop the old `InlineDotted` ref before
+                -- recursing without creating a tombstone or changing insertion order.
+                cleared = entries.set(key, InlineLeaf(Boolean(False)))
+
+                match insert_inline_path(child_entries, segments, index + 1, value, error_offset):
+                    Err(error): Err(error)
+                    Ok(updated): Ok(cleared.set(key, InlineDotted(updated)))
+            Some(InlineLeaf(Table(_))):
+                Err({ offset = error_offset, kind = InlineTableClosed })
+            Some(InlineLeaf(_)):
+                Err({ offset = error_offset, kind = NotATable })
+
+
+private pure func materialize_inline(entries: Dict[String, InlineEntry]) -> Dict[String, Toml]:
+    var out: Dict[String, Toml] = empty()
+
+    for (key, entry) in entries.entries():
+        value: Toml = match entry:
+            InlineLeaf(leaf): leaf
+            InlineDotted(sub): Table(materialize_inline(sub))
+
+        out = out.set(key, value)
+
+    out
+
+
+-- Inline arrays and inline tables.
+private pure func parse_array(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Toml], ParseError]:
+    var position = start + 1
+    var items: List[Toml] = []
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    while failure.is_none():
+        match skip_ws_newlines_comments(text, position):
+            Err(error):
+                failure = Some(error)
+            Ok(after_ws):
+                position = after_ws
+
+                if text.byte_is(position, CLOSE_BRACKET):
+                    position = position + 1
+                    closed = True
+                    break
+                else:
+                    match parse_value(text, position, depth + 1):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(item):
+                            items = items.append(item.value)
+
+                            match skip_ws_newlines_comments(text, item.next):
+                                Err(error):
+                                    failure = Some(error)
+                                Ok(after_item):
+                                    position = after_item
+
+                                    if text.byte_is(position, CLOSE_BRACKET):
+                                        position = position + 1
+                                        closed = True
+                                        break
+                                    else if text.byte_is(position, COMMA):
+                                        position = position + 1
+                                    else:
+                                        failure = Some({
+                                            offset = position,
+                                            kind = ExpectedArrayDelimiter
+                                        })
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            if closed:
+                Ok({ value = Array(items), next = position })
+            else:
+                Err({ offset = position, kind = ExpectedArrayDelimiter })
+
+
+private pure func parse_inline_table(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Toml], ParseError]:
+    var position = skip_ws(text, start + 1)
+    var entries: Dict[String, InlineEntry] = empty()
+    var closed: Bool = False
+    var failure: Option[ParseError] = None
+
+    if text.byte_is(position, CLOSE_BRACE):
+        position = position + 1
+        closed = True
+
+    while (
+        closed
+            .not()
+            .and(failure.is_none())
+    ):
+        key_start = position
+
+        match parse_key_path(text, key_start, depth + 1, 0):
+            Err(error):
+                failure = Some(error)
+            Ok(path):
+                after_key = skip_ws(text, path.next)
+
+                if (
+                    text
+                        .byte_is(after_key, EQUALS)
+                        .not()
+                ):
+                    failure = Some({ offset = after_key, kind = ExpectedEquals })
+                else:
+                    value_start = skip_ws(text, after_key + 1)
+                    value_depth = depth + path.segments.length()
+
+                    match parse_value(text, value_start, value_depth):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(parsed_value):
+                            owned_entries = entries
+                            entries = empty()
+
+                            match insert_inline_path(
+                                owned_entries,
+                                path.segments,
+                                0,
+                                parsed_value.value,
+                                key_start
+                            ):
+                                Err(error):
+                                    failure = Some(error)
+                                Ok(updated):
+                                    entries = updated
+                                    after_value = skip_ws(text, parsed_value.next)
+
+                                    if text.byte_is(after_value, CLOSE_BRACE):
+                                        position = after_value + 1
+                                        closed = True
+                                    else if text.byte_is(after_value, COMMA):
+                                        -- TOML v1.0.0 forbids trailing commas in inline tables.
+                                        position = skip_ws(text, after_value + 1)
+                                    else:
+                                        failure = Some({
+                                            offset = after_value,
+                                            kind = ExpectedInlineTableDelimiter
+                                        })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ value = Table(materialize_inline(entries)), next = position })
+
+
+private pure func parse_value(
+    text: String,
+    start: Int,
+    depth: Int
+) -> Result[Parsed[Toml], ParseError]:
+    if text.byte_is(start, QUOTE):
+        if (
+            text
+                .byte_is(start + 1, QUOTE)
+                .and(text.byte_is(start + 2, QUOTE))
+        ):
+            match parse_multiline_basic_string(text, start):
+                Err(error): Err(error)
+                Ok(parsed): Ok({ value = Text(parsed.value), next = parsed.next })
+        else:
+            match parse_basic_string(text, start):
+                Err(error): Err(error)
+                Ok(parsed): Ok({ value = Text(parsed.value), next = parsed.next })
+    else if text.byte_is(start, SINGLE_QUOTE):
+        if (
+            text
+                .byte_is(start + 1, SINGLE_QUOTE)
+                .and(text.byte_is(start + 2, SINGLE_QUOTE))
+        ):
+            match parse_multiline_literal_string(text, start):
+                Err(error): Err(error)
+                Ok(parsed): Ok({ value = Text(parsed.value), next = parsed.next })
+        else:
+            match parse_literal_string(text, start):
+                Err(error): Err(error)
+                Ok(parsed): Ok({ value = Text(parsed.value), next = parsed.next })
+    else if text.byte_is(start, OPEN_BRACKET):
+        if depth >= MAX_NESTING_DEPTH:
+            Err({ offset = start, kind = TooDeep })
+        else:
+            parse_array(text, start, depth)
+    else if text.byte_is(start, OPEN_BRACE):
+        if depth >= MAX_NESTING_DEPTH:
+            Err({ offset = start, kind = TooDeep })
+        else:
+            parse_inline_table(text, start, depth)
+    else if (
+        text
+            .byte_is(start, LOWER_T)
+            .and(matches_ascii(text, start, "true"))
+    ):
+        Ok({ value = Boolean(True), next = start + 4 })
+    else if (
+        text
+            .byte_is(start, LOWER_F)
+            .and(matches_ascii(text, start, "false"))
+    ):
+        Ok({ value = Boolean(False), next = start + 5 })
+    else if (
+        text
+            .byte_is(start, LOWER_I)
+            .and(matches_ascii(text, start, "inf"))
+    ):
+        if is_number_terminator(text, start + 3):
+            Ok({ value = Floating(float_from_bits(POS_INF_BITS)), next = start + 3 })
+        else:
+            Err({ offset = start, kind = InvalidFloat })
+    else if (
+        text
+            .byte_is(start, LOWER_N)
+            .and(matches_ascii(text, start, "nan"))
+    ):
+        if is_number_terminator(text, start + 3):
+            Ok({ value = Floating(float_from_bits(QUIET_NAN_BITS)), next = start + 3 })
+        else:
+            Err({ offset = start, kind = InvalidFloat })
+    else if text.byte_within(start, DIGIT_ZERO, DIGIT_NINE):
+        -- Unambiguous lookahead: `DDDD-` is a date/datetime, `DD:` is a local time.
+        if (
+            text
+                .byte_within(start + 1, DIGIT_ZERO, DIGIT_NINE)
+                .and(text.byte_within(start + 2, DIGIT_ZERO, DIGIT_NINE))
+                .and(text.byte_within(start + 3, DIGIT_ZERO, DIGIT_NINE))
+                .and(text.byte_is(start + 4, MINUS))
+        ):
+            parse_date_or_datetime(text, start)
+        else if (
+            text
+                .byte_within(start + 1, DIGIT_ZERO, DIGIT_NINE)
+                .and(text.byte_is(start + 2, COLON))
+        ):
+            match parse_time_part(text, start, start):
+                Err(error): Err(error)
+                Ok(parsed): Ok({ value = LocalTime(parsed.value), next = parsed.next })
+        else:
+            parse_number(text, start)
+    else if (
+        text
+            .byte_is(start, PLUS)
+            .or(text.byte_is(start, MINUS))
+    ):
+        parse_number(text, start)
+    else:
+        Err({ offset = start, kind = ExpectedValue })
+
+
+-- Document arena builder. Inline tables and inline arrays are finalized eagerly
+-- as `BuilderValue.Value`, so the arena tracks only openable tables and `[[...]]`
+-- arrays of tables. Slots hold `Option[...]` so callers swap `None` into a slot
+-- before mutating its `Dict` or `List`, preserving COW uniqueness (O(1) per insert).
+private fixed union TableKind:
+    ExplicitTable
+    ImplicitTable
+    DottedTable(Int)
+
+
+private union BuilderValue:
+    Value(Toml)
+    TableRef(Int)
+    TableArrayRef(Int)
+
+
+private record BuilderTable {
+    kind: TableKind,
+    depth: Int,
+    entries: Dict[String, BuilderValue]
+}
+
+
+private record ArenaResult {
+    tables: List[Option[BuilderTable]],
+    arrays: List[Option[List[Int]]],
+    table_id: Int
+}
+
+
+private pure func table_depth(tables: List[Option[BuilderTable]], table_id: Int) -> Int:
+    match tables.get(table_id):
+        Some(Some(table)): table.depth
+        _: 0
+
+
+private record HeaderParentResult {
+    tables: List[Option[BuilderTable]],
+    table_id: Int
+}
+
+
+-- Descends one parent segment while resolving a `[header]` or `[[header]]` path.
+private pure func descend_header_parent(
+    tables_in: List[Option[BuilderTable]],
+    arrays: List[Option[List[Int]]],
+    parent_id: Int,
+    key: String,
+    error_offset: Int
+) -> Result[HeaderParentResult, ParseError]:
+    var tables = tables_in
+    slot = tables.get(parent_id)
+    tables = tables.set(parent_id, None)
+
+    match slot:
+        Some(Some(parent)):
+            existing = parent.entries.get(key)
+
+            match existing:
+                None:
+                    child_depth = parent.depth + 1
+
+                    if child_depth > MAX_NESTING_DEPTH:
+                        Err({ offset = error_offset, kind = TooDeep })
+                    else:
+                        child_id = tables.length()
+                        updated = { parent | entries = parent.entries.set(key, TableRef(child_id)) }
+                        tables = tables.set(parent_id, Some(updated))
+
+                        tables = tables.append(
+                            Some({ kind = ImplicitTable, depth = child_depth, entries = empty() })
+                        )
+
+                        Ok({ tables = tables, table_id = child_id })
+                Some(TableRef(child_id)):
+                    tables = tables.set(parent_id, Some(parent))
+                    Ok({ tables = tables, table_id = child_id })
+                Some(TableArrayRef(array_id)):
+                    tables = tables.set(parent_id, Some(parent))
+
+                    match arrays.get(array_id):
+                        Some(Some(elements)):
+                            match elements.last():
+                                Some(last_table): Ok({ tables = tables, table_id = last_table })
+                                None: Err({ offset = error_offset, kind = NotATable })
+                        _:
+                            Err({ offset = error_offset, kind = NotATable })
+                Some(Value(leaf)):
+                    Err(value_conflict_error(leaf, error_offset))
+        _:
+            Err({ offset = error_offset, kind = NotATable })
+
+
+private pure func value_conflict_error(value: Toml, error_offset: Int) -> ParseError:
+    match value:
+        Table(_): { offset = error_offset, kind = InlineTableClosed }
+        Array(_): { offset = error_offset, kind = StaticArrayClosed }
+        _: { offset = error_offset, kind = NotATable }
+
+
+private pure func open_array_leaf(
+    tables_in: List[Option[BuilderTable]],
+    arrays_in: List[Option[List[Int]]],
+    parent_id: Int,
+    parent: BuilderTable,
+    leaf_key: String,
+    error_offset: Int
+) -> Result[ArenaResult, ParseError]:
+    var tables = tables_in
+    var arrays = arrays_in
+    elem_depth = parent.depth + 2
+
+    match parent.entries.get(leaf_key):
+        None:
+            if elem_depth > MAX_NESTING_DEPTH:
+                Err({ offset = error_offset, kind = TooDeep })
+            else:
+                array_id = arrays.length()
+                elem_id = tables.length()
+
+                updated = { parent |
+                    entries = parent.entries.set(leaf_key, TableArrayRef(array_id))
+                }
+
+                tables = tables.set(parent_id, Some(updated))
+
+                tables = tables.append(
+                    Some({ kind = ExplicitTable, depth = elem_depth, entries = empty() })
+                )
+
+                arrays = arrays.append(Some([elem_id]))
+                Ok({ tables = tables, arrays = arrays, table_id = elem_id })
+        Some(TableArrayRef(array_id)):
+            if elem_depth > MAX_NESTING_DEPTH:
+                Err({ offset = error_offset, kind = TooDeep })
+            else:
+                tables = tables.set(parent_id, Some(parent))
+                elem_id = tables.length()
+
+                tables = tables.append(
+                    Some({ kind = ExplicitTable, depth = elem_depth, entries = empty() })
+                )
+
+                arr_slot = arrays.get(array_id)
+                arrays = arrays.set(array_id, None)
+
+                match arr_slot:
+                    Some(Some(elements)):
+                        arrays = arrays.set(array_id, Some(elements.append(elem_id)))
+                        Ok({ tables = tables, arrays = arrays, table_id = elem_id })
+                    _:
+                        Err({ offset = error_offset, kind = NotATable })
+        Some(TableRef(_)):
+            Err({ offset = error_offset, kind = DuplicateTable })
+        Some(Value(leaf)):
+            Err(value_conflict_error(leaf, error_offset))
+
+
+private pure func open_table_leaf(
+    tables_in: List[Option[BuilderTable]],
+    arrays_in: List[Option[List[Int]]],
+    parent_id: Int,
+    parent: BuilderTable,
+    leaf_key: String,
+    error_offset: Int
+) -> Result[ArenaResult, ParseError]:
+    var tables = tables_in
+
+    match parent.entries.get(leaf_key):
+        None:
+            child_depth = parent.depth + 1
+
+            if child_depth > MAX_NESTING_DEPTH:
+                Err({ offset = error_offset, kind = TooDeep })
+            else:
+                child_id = tables.length()
+                updated = { parent | entries = parent.entries.set(leaf_key, TableRef(child_id)) }
+                tables = tables.set(parent_id, Some(updated))
+
+                tables = tables.append(
+                    Some({ kind = ExplicitTable, depth = child_depth, entries = empty() })
+                )
+
+                Ok({ tables = tables, arrays = arrays_in, table_id = child_id })
+        Some(TableRef(child_id)):
+            tables = tables.set(parent_id, Some(parent))
+            child_slot = tables.get(child_id)
+            tables = tables.set(child_id, None)
+
+            match child_slot:
+                Some(Some(child)):
+                    match child.kind:
+                        ImplicitTable:
+                            tables = tables.set(child_id, Some({ child | kind = ExplicitTable }))
+                            Ok({ tables = tables, arrays = arrays_in, table_id = child_id })
+                        _:
+                            Err({ offset = error_offset, kind = DuplicateTable })
+                _:
+                    Err({ offset = error_offset, kind = DuplicateTable })
+        Some(TableArrayRef(_)):
+            Err({ offset = error_offset, kind = DuplicateTable })
+        Some(Value(Table(_))):
+            Err({ offset = error_offset, kind = InlineTableClosed })
+        Some(Value(_)):
+            Err({ offset = error_offset, kind = NotATable })
+
+
+-- Opens `[a.b.c]` or `[[a.b.c]]` starting from root (table 0).
+private pure func open_table_header(
+    tables_in: List[Option[BuilderTable]],
+    arrays_in: List[Option[List[Int]]],
+    segments: List[String],
+    is_array: Bool,
+    error_offset: Int
+) -> Result[ArenaResult, ParseError]:
+    var tables = tables_in
+    var parent_id = 0
+    var failure: Option[ParseError] = None
+    last_index = segments.length() - 1
+
+    for i in 0..last_index:
+        owned_tables = tables
+        tables = []
+
+        match descend_header_parent(
+            owned_tables,
+            arrays_in,
+            parent_id,
+            segments.get_or(i, ""),
+            error_offset
+        ):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(step):
+                tables = step.tables
+                parent_id = step.table_id
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            leaf_key = segments.get_or(last_index, "")
+            slot = tables.get(parent_id)
+            tables = tables.set(parent_id, None)
+
+            match slot:
+                Some(Some(parent)):
+                    if is_array:
+                        open_array_leaf(
+                            tables,
+                            arrays_in,
+                            parent_id,
+                            parent,
+                            leaf_key,
+                            error_offset
+                        )
+                    else:
+                        open_table_leaf(
+                            tables,
+                            arrays_in,
+                            parent_id,
+                            parent,
+                            leaf_key,
+                            error_offset
+                        )
+                _:
+                    Err({ offset = error_offset, kind = NotATable })
+
+
+-- Inserts `segments = value` into `table_id` inside `section_id`. Dotted-key
+-- parent traversal promotes `ImplicitTable` to `DottedTable(section_id)`, rejects
+-- `ExplicitTable`, `TableArrayRef`, `InlineTable`, and foreign `DottedTable`.
+private pure func insert_document_key(
+    tables_in: List[Option[BuilderTable]],
+    start_table_id: Int,
+    section_id: Int,
+    segments: List[String],
+    value: Toml,
+    error_offset: Int
+) -> Result[List[Option[BuilderTable]], ParseError]:
+    var tables = tables_in
+    var target_id = start_table_id
+    var failure: Option[ParseError] = None
+    last_index = segments.length() - 1
+
+    for i in 0..last_index:
+        key = segments.get_or(i, "")
+        slot = tables.get(target_id)
+        tables = tables.set(target_id, None)
+
+        match slot:
+            Some(Some(table)):
+                match table.entries.get(key):
+                    None:
+                        child_depth = table.depth + 1
+
+                        if child_depth > MAX_NESTING_DEPTH:
+                            failure = Some({ offset = error_offset, kind = TooDeep })
+                            break
+                        else:
+                            child_id = tables.length()
+
+                            updated = { table |
+                                entries = table.entries.set(key, TableRef(child_id))
+                            }
+
+                            tables = tables.set(target_id, Some(updated))
+
+                            tables = tables.append(
+                                Some({
+                                    kind = DottedTable(section_id),
+                                    depth = child_depth,
+                                    entries = empty()
+                                })
+                            )
+
+                            target_id = child_id
+                    Some(TableRef(child_id)):
+                        tables = tables.set(target_id, Some(table))
+                        child_slot = tables.get(child_id)
+                        tables = tables.set(child_id, None)
+
+                        match child_slot:
+                            Some(Some(child)):
+                                match child.kind:
+                                    ImplicitTable:
+                                        tables = tables.set(
+                                            child_id,
+                                            Some({ child | kind = DottedTable(section_id) })
+                                        )
+
+                                        target_id = child_id
+                                    DottedTable(owner):
+                                        if owner == section_id:
+                                            tables = tables.set(child_id, Some(child))
+                                            target_id = child_id
+                                        else:
+                                            failure = Some({
+                                                offset = error_offset,
+                                                kind = DuplicateTable
+                                            })
+
+                                            break
+                                    ExplicitTable:
+                                        failure = Some({
+                                            offset = error_offset,
+                                            kind = DuplicateTable
+                                        })
+
+                                        break
+                            _:
+                                failure = Some({ offset = error_offset, kind = NotATable })
+                                break
+                    Some(TableArrayRef(_)):
+                        failure = Some({ offset = error_offset, kind = NotATable })
+                        break
+                    Some(Value(Table(_))):
+                        failure = Some({ offset = error_offset, kind = InlineTableClosed })
+                        break
+                    Some(Value(_)):
+                        failure = Some({ offset = error_offset, kind = NotATable })
+                        break
+            _:
+                failure = Some({ offset = error_offset, kind = NotATable })
+                break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            leaf_key = segments.get_or(last_index, "")
+            slot = tables.get(target_id)
+            tables = tables.set(target_id, None)
+
+            match slot:
+                Some(Some(table)):
+                    if table.entries.contains(leaf_key):
+                        Err({ offset = error_offset, kind = DuplicateKey })
+                    else:
+                        updated = { table | entries = table.entries.set(leaf_key, Value(value)) }
+                        Ok(tables.set(target_id, Some(updated)))
+                _:
+                    Err({ offset = error_offset, kind = NotATable })
+
+
+private pure func expect_line_end(text: String, start: Int) -> Result[Int, ParseError]:
+    position = skip_ws(text, start)
+
+    match text.byte_at(position):
+        None:
+            Ok(position)
+        Some(byte):
+            if byte == LINE_FEED:
+                Ok(position + 1)
+            else if byte == CARRIAGE_RETURN:
+                if text.byte_is(position + 1, LINE_FEED):
+                    Ok(position + 2)
+                else:
+                    Err({ offset = position, kind = InvalidControlCharacter })
+            else if byte == HASH:
+                match skip_comment(text, position):
+                    Err(error):
+                        Err(error)
+                    Ok(comment_end):
+                        if text.byte_is(comment_end, LINE_FEED):
+                            Ok(comment_end + 1)
+                        else if (
+                            text
+                                .byte_is(comment_end, CARRIAGE_RETURN)
+                                .and(text.byte_is(comment_end + 1, LINE_FEED))
+                        ):
+                            Ok(comment_end + 2)
+                        else:
+                            Ok(comment_end)
+            else:
+                Err({ offset = position, kind = ExpectedNewline })
+
+
+private pure func materialize_table(
+    tables: List[Option[BuilderTable]],
+    arrays: List[Option[List[Int]]],
+    table_id: Int
+) -> Dict[String, Toml]:
+    var out: Dict[String, Toml] = empty()
+
+    match tables.get(table_id):
+        Some(Some(table)):
+            for (key, entry) in table.entries.entries():
+                materialized: Toml = match entry:
+                    Value(leaf):
+                        leaf
+                    TableRef(child_id):
+                        Table(materialize_table(tables, arrays, child_id))
+                    TableArrayRef(array_id):
+                        var elements: List[Toml] = []
+
+                        match arrays.get(array_id):
+                            Some(Some(ids)):
+                                for elem_id in ids:
+                                    elements = elements.append(
+                                        Table(materialize_table(tables, arrays, elem_id))
+                                    )
+                            _:
+                                void
+
+                        Array(elements)
+
+                out = out.set(key, materialized)
+        _:
+            void
+
+    out
+
+
+private record HeaderLineResult {
+    tables: List[Option[BuilderTable]],
+    arrays: List[Option[List[Int]]],
+    table_id: Int,
+    next: Int
+}
+
+
+private pure func parse_header_line(
+    text: String,
+    start: Int,
+    tables: List[Option[BuilderTable]],
+    arrays: List[Option[List[Int]]]
+) -> Result[HeaderLineResult, ParseError]:
+    is_array = text.byte_is(start + 1, OPEN_BRACKET)
+
+    prefix = if is_array:
+        2
+    else:
+        1
+
+    path ?= parse_key_path(text, skip_ws(text, start + prefix), 0, prefix)
+    after_key = skip_ws(text, path.next)
+
+    close_end: Result[Int, ParseError] = if is_array:
+        if (
+            text
+                .byte_is(after_key, CLOSE_BRACKET)
+                .and(text.byte_is(after_key + 1, CLOSE_BRACKET))
+        ):
+            Ok(after_key + 2)
+        else if text.byte_is(after_key, CLOSE_BRACKET):
+            Err({ offset = after_key + 1, kind = ExpectedTableClose })
+        else:
+            Err({ offset = after_key, kind = ExpectedTableClose })
+    else if text.byte_is(after_key, CLOSE_BRACKET):
+        Ok(after_key + 1)
+    else:
+        Err({ offset = after_key, kind = ExpectedTableClose })
+
+    after_close ?= close_end
+    next_line ?= expect_line_end(text, after_close)
+    opened ?= open_table_header(tables, arrays, path.segments, is_array, start)
+
+    Ok({
+        tables = opened.tables,
+        arrays = opened.arrays,
+        table_id = opened.table_id,
+        next = next_line
+    })
+
+
+private record KeyValueLineResult {
+    tables: List[Option[BuilderTable]],
+    next: Int
+}
+
+
+private pure func parse_keyval_line(
+    text: String,
+    start: Int,
+    tables: List[Option[BuilderTable]],
+    current_table: Int,
+    current_section: Int
+) -> Result[KeyValueLineResult, ParseError]:
+    base_depth = table_depth(tables, current_table)
+    path ?= parse_key_path(text, start, base_depth, 0)
+    after_key = skip_ws(text, path.next)
+
+    _: Void ?= if text.byte_is(after_key, EQUALS):
+        Ok(void)
+    else:
+        Err({ offset = after_key, kind = ExpectedEquals })
+
+    value_start = skip_ws(text, after_key + 1)
+    value_depth = base_depth + path.segments.length() - 1
+    parsed_value ?= parse_value(text, value_start, value_depth)
+    next_line ?= expect_line_end(text, parsed_value.next)
+
+    updated ?= insert_document_key(
+        tables,
+        current_table,
+        current_section,
+        path.segments,
+        parsed_value.value,
+        start
+    )
+
+    Ok({ tables = updated, next = next_line })
+
+
+---
+Parses TOML v1.0.0 text into its top-level table (`Dict[String, Toml]`).
+
+Error offsets count zero-based UTF-8 bytes, with EOF at `text.length()`.
+Physical CRLF line endings inside multiline strings normalize to LF while
+explicit `\r\n` escapes stay verbatim and bare CR is rejected everywhere.
+Decimal floats that overflow binary64 fail with `FloatOverflow`; explicit
+`inf`/`-inf`/`nan` parse to IEEE 754 infinity and NaN. Containers and key paths
+nested deeper than `MAX_NESTING_DEPTH` fail with `TooDeep`.
+---
+pure func parse(text: String) -> Result[Dict[String, Toml], ParseError]:
+    var tables: List[Option[BuilderTable]] = [
+        Some({ kind = ExplicitTable, depth = 0, entries = empty() })
+    ]
+
+    var arrays: List[Option[List[Int]]] = []
+    var current_table = 0
+    var current_section = 0
+    var position = 0
+    var failure: Option[ParseError] = None
+
+    while failure.is_none():
+        match skip_ws_newlines_comments(text, position):
+            Err(error):
+                failure = Some(error)
+            Ok(after_blank):
+                position = after_blank
+
+                if position >= text.length():
+                    break
+                else if text.byte_is(position, OPEN_BRACKET):
+                    owned_tables = tables
+                    tables = []
+                    owned_arrays = arrays
+                    arrays = []
+
+                    match parse_header_line(text, position, owned_tables, owned_arrays):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(header):
+                            tables = header.tables
+                            arrays = header.arrays
+                            current_table = header.table_id
+                            current_section = current_section + 1
+                            position = header.next
+                else:
+                    owned_tables = tables
+                    tables = []
+
+                    match parse_keyval_line(
+                        text,
+                        position,
+                        owned_tables,
+                        current_table,
+                        current_section
+                    ):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(entry):
+                            tables = entry.tables
+                            position = entry.next
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(materialize_table(tables, arrays, 0))
+
+
+-- Rendering (infallible sectioned TOML v1.0.0).
+private pure func append_quoted(output: String, text: String) -> String:
+    var rendered = output + "\""
+    var literal_start = 0
+    var position = 0
+
+    while position < text.length():
+        match text.byte_at(position):
+            None:
+                break
+            Some(byte):
+                escaped: Option[String] = if byte == QUOTE:
+                    Some("\\\"")
+                else if byte == BACKSLASH:
+                    Some("\\\\")
+                else if byte == BACKSPACE:
+                    Some("\\b")
+                else if byte == FORM_FEED:
+                    Some("\\f")
+                else if byte == LINE_FEED:
+                    Some("\\n")
+                else if byte == CARRIAGE_RETURN:
+                    Some("\\r")
+                else if byte == TAB:
+                    Some("\\t")
+                else if (byte < SPACE).or(byte == DEL):
+                    code = byte.to_int()
+
+                    Some(
+                        (
+                            "\\u00"
+                            + segment(HEX_DIGITS, code / 16, code / 16 + 1)
+                            + segment(HEX_DIGITS, code % 16, code % 16 + 1)
+                        )
+                    )
+                else:
+                    None
+
+                match escaped:
+                    None:
+                        void
+                    Some(spelling):
+                        rendered = rendered + segment(text, literal_start, position) + spelling
+                        literal_start = position + 1
+
+        position = position + 1
+
+    rendered + segment(text, literal_start, text.length()) + "\""
+
+
+private pure func is_bare_key(key: String) -> Bool:
+    if key.length() == 0:
+        False
+    else:
+        var ok: Bool = True
+
+        for i in 0..key.length():
+            match key.byte_at(i):
+                Some(byte):
+                    if is_bare_key_byte(byte).not():
+                        ok = False
+                        break
+                None:
+                    ok = False
+                    break
+
+        ok
+
+
+private pure func format_key(key: String) -> String:
+    if is_bare_key(key):
+        key
+    else:
+        append_quoted("", key)
+
+
+private pure func format_float(value: Float) -> String:
+    spelling = "${value}"
+
+    if (
+        value
+            .is_nan()
+            .or(
+                value
+                    .is_finite()
+                    .not()
+            )
+    ):
+        spelling
+    else:
+        var has_float_marker: Bool = False
+
+        for i in 0..spelling.length():
+            match spelling.byte_at(i):
+                Some(byte):
+                    if (
+                        (byte == DOT)
+                            .or(byte == LOWER_E)
+                            .or(byte == UPPER_E)
+                    ):
+                        has_float_marker = True
+                        break
+                None:
+                    break
+
+        if has_float_marker:
+            spelling
+        else:
+            spelling + ".0"
+
+
+private pure func append_inline_value(output: String, value: Toml) -> String:
+    match value:
+        Boolean(True):
+            output + "true"
+        Boolean(False):
+            output + "false"
+        Integer(n):
+            output.append_int(n)
+        Floating(f):
+            output + format_float(f)
+        Text(s):
+            append_quoted(output, s)
+        OffsetDateTime(d, t, off):
+            output + "${d}T${t}${off}"
+        LocalDateTime(d, t):
+            output + "${d}T${t}"
+        LocalDate(d):
+            output + "${d}"
+        LocalTime(t):
+            output + "${t}"
+        Array(items):
+            var rendered = output + "["
+            var first: Bool = True
+
+            for item in items:
+                if first:
+                    first = False
+                else:
+                    rendered = rendered + ", "
+
+                rendered = append_inline_value(rendered, item)
+
+            rendered + "]"
+        Table(entries):
+            if entries.is_empty():
+                output + "{}"
+            else:
+                var rendered = output + "{ "
+                var first: Bool = True
+
+                for (key, item) in entries.entries():
+                    if first:
+                        first = False
+                    else:
+                        rendered = rendered + ", "
+
+                    rendered = rendered + format_key(key) + " = "
+                    rendered = append_inline_value(rendered, item)
+
+                rendered + " }"
+
+
+private pure func is_table_array(items: List[Toml]) -> Bool:
+    if items.is_empty():
+        False
+    else:
+        var all_tables: Bool = True
+
+        for item in items:
+            match item:
+                Table(_):
+                    void
+                _:
+                    all_tables = False
+                    break
+
+        all_tables
+
+
+private pure func append_section(
+    output: String,
+    path: String,
+    table: Dict[String, Toml],
+    is_array_element: Bool
+) -> String:
+    var direct: List[(String, Toml)] = []
+    var sections: List[(String, Toml)] = []
+
+    for (key, value) in table.entries():
+        is_section: Bool = match value:
+            Table(_): True
+            Array(items): is_table_array(items)
+            _: False
+
+        if is_section:
+            sections = sections.append((key, value))
+        else:
+            direct = direct.append((key, value))
+
+    var rendered = output
+
+    if is_array_element:
+        if rendered.length() > 0:
+            rendered = rendered + "\n"
+
+        rendered = rendered + "[[${path}]]\n"
+    else if (path.length() > 0).and(
+        direct
+            .is_empty()
+            .not()
+            .or(sections.is_empty())
+    ):
+        if rendered.length() > 0:
+            rendered = rendered + "\n"
+
+        rendered = rendered + "[${path}]\n"
+
+    for (key, value) in direct:
+        rendered = rendered + format_key(key) + " = "
+        rendered = append_inline_value(rendered, value) + "\n"
+
+    for (key, value) in sections:
+        segment_text = format_key(key)
+
+        child_path = if path.length() == 0:
+            segment_text
+        else:
+            "${path}.${segment_text}"
+
+        match value:
+            Table(sub):
+                rendered = append_section(rendered, child_path, sub, False)
+            Array(items):
+                for item in items:
+                    match item:
+                        Table(elem): rendered = append_section(rendered, child_path, elem, True)
+                        _: void
+            _:
+                void
+
+    rendered
+
+
+---
+Renders `table` as sectioned TOML v1.0.0 text.
+
+Empty tables render as `""`; non-empty documents end with `"\n"`. Within each
+section, scalar and inline entries appear before sub-tables (`[section]`) and
+non-empty arrays of tables (`[[section]]`), preserving `Dict` insertion order
+within each group. Rendering uses one native stack frame per nesting level
+without bounding depth; trees produced by `parse` stay within `MAX_NESTING_DEPTH`.
+---
+pure func render(table: Dict[String, Toml]) -> String:
+    append_section("", "", table, False)
