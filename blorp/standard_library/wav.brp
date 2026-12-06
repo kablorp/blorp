@@ -1,0 +1,400 @@
+-- Pure RIFF/WAVE decode (PCM 8/16/24/32, IEEE float32, extensible) and PCM16/float32 encode.
+-- Import as `wav: WavAudio, WavError, decode, encode_pcm16, encode_float32, frame_count, duration`.
+import:
+    _base: Int, UInt8, Float32, String, List, Bool, Option(Some, None), Result(Ok, Err), Stringable
+    bytes: Bytes, from_list, to_list
+    float32: Float32 methods, float32_from_bits
+    int: Int methods
+    list: List methods
+    order: max, min
+    time: Duration, nanoseconds, seconds
+    uint8: UInt8 methods
+
+
+---
+Interleaved audio samples normalized to `[-1.0, 1.0]` (`frame * channels + channel`).
+---
+record WavAudio {
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32]
+}
+
+
+---
+Why `decode`, `encode_pcm16` or `encode_float32` rejected its input.
+---
+fixed union WavError:
+    TruncatedHeader
+    NotRiffWave
+    MissingFmtChunk
+    DuplicateFmtChunk
+    MissingDataChunk
+    TruncatedData
+    UnsupportedFormat(Int)
+    UnsupportedBitDepth(Int)
+    InvalidSampleRate(Int)
+    InvalidChannelCount(Int)
+    MisalignedData
+    TooLarge
+
+
+implements Stringable for WavError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            TruncatedHeader:
+                "WAV header is truncated: expected at least 12 bytes with a RIFF size of at least 4"
+            NotRiffWave:
+                "not a RIFF/WAVE file: expected RIFF header and WAVE form type"
+            MissingFmtChunk:
+                "WAV file is missing a fmt chunk before its data chunk"
+            DuplicateFmtChunk:
+                "WAV file contains a duplicate fmt chunk"
+            MissingDataChunk:
+                "WAV file is missing a data chunk"
+            TruncatedData:
+                "WAV chunk is truncated or extends past the end of the RIFF container"
+            UnsupportedFormat(tag):
+                "unsupported WAV format tag ${tag}: only PCM (1), IEEE float (3), and PCM/IEEE float extensible (65534) are supported"
+            UnsupportedBitDepth(bits):
+                "unsupported WAV bit depth ${bits}: PCM supports 8, 16, 24 or 32 bits and IEEE float supports 32 bits"
+            InvalidSampleRate(rate):
+                "invalid WAV sample rate ${rate}: must be at least 1 Hz and keep byte rate within 4294967295 bytes/s"
+            InvalidChannelCount(channels):
+                "invalid WAV channel count ${channels}: must be at least 1 and keep block alignment within 65535 bytes"
+            MisalignedData:
+                "WAV data or block alignment is misaligned with the channel count and sample width"
+            TooLarge:
+                "WAV payload exceeds the 4294967295-byte RIFF container limit"
+
+
+private fixed union Encoding:
+    Pcm8
+    Pcm16
+    Pcm24
+    Pcm32
+    Float32Le
+
+
+private record WavFormat {
+    sample_rate: Int,
+    channels: Int,
+    block_align: Int,
+    encoding: Encoding
+}
+
+
+private UINT16_MAX: Int = 65535
+private UINT32_MAX: Int = 4294967295
+private NANOSECONDS_PER_SECOND: Int = 1000000000
+-- Standard WAVE_FORMAT_EXTENSIBLE SubFormat GUID tail: 00 00 10 00 80 00 00 AA 00 38 9B 71.
+private SUBFORMAT_GUID_TAIL: List[UInt8] = [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+-- Little-endian ASCII FourCC tags: "RIFF", "WAVE", "fmt ", "data".
+private FOURCC_RIFF: Int = 82 + 73 * 256 + 70 * 65536 + 70 * 16777216
+private FOURCC_WAVE: Int = 87 + 65 * 256 + 86 * 65536 + 69 * 16777216
+private FOURCC_FMT: Int = 102 + 109 * 256 + 116 * 65536 + 32 * 16777216
+private FOURCC_DATA: Int = 100 + 97 * 256 + 116 * 65536 + 97 * 16777216
+
+
+private pure func read_le(bytes: List[UInt8], offset: Int, width: Int) -> Int:
+    var value = 0
+
+    for i in 0..width:
+        raw = bytes.get_or(offset + i, 0)
+        wide = raw.to_int()
+        value = value.bit_or(wide.shift_left(i * 8))
+
+    value
+
+
+private pure func append_le(bytes: List[UInt8], value: Int, width: Int) -> List[UInt8]:
+    var out = bytes
+
+    for i in 0..width:
+        shifted = value.shift_right(i * 8)
+        out = out.append(shifted.wrapped_to_uint8())
+
+    out
+
+
+private pure func sample_bytes(encoding: Encoding) -> Int:
+    match encoding:
+        Pcm8: 1
+        Pcm16: 2
+        Pcm24: 3
+        Pcm32: 4
+        Float32Le: 4
+
+
+private pure func encoding_of(is_float: Bool, bits: Int, valid: Int) -> Result[Encoding, WavError]:
+    encoding: Result[Encoding, WavError] = match (is_float, bits):
+        (Bool.True, 32): Ok(Float32Le)
+        (Bool.False, 8): Ok(Pcm8)
+        (Bool.False, 16): Ok(Pcm16)
+        (Bool.False, 24): Ok(Pcm24)
+        (Bool.False, 32): Ok(Pcm32)
+        _: Err(UnsupportedBitDepth(bits))
+
+    -- Valid bits are MSB-aligned in the container width; 0 means full width.
+    valid_ok = encoding.is_ok()
+
+    if valid_ok.and(valid > bits):
+        Err(UnsupportedBitDepth(valid))
+    else:
+        encoding
+
+
+private pure func parse_tag(raw: List[UInt8], pos: Int, size: Int) -> Result[Encoding, WavError]:
+    if size < 16:
+        Err(TruncatedData)
+    else:
+        tag = read_le(raw, pos, 2)
+        bits = read_le(raw, pos + 14, 2)
+
+        -- Tag 1 is PCM, 3 is IEEE float, 65534 (0xFFFE) is WAVE_FORMAT_EXTENSIBLE (40+ bytes, cbSize >= 22).
+        match tag:
+            1 | 3:
+                encoding_of(tag == 3, bits, 0)
+            65534:
+                if size < 40:
+                    Err(TruncatedData)
+                else if read_le(raw, pos + 16, 2) < 22:
+                    Err(TruncatedData)
+                else:
+                    sub = read_le(raw, pos + 24, 4)
+                    bad_guid = raw.slice(pos + 28, pos + 40) != SUBFORMAT_GUID_TAIL
+
+                    if bad_guid.or((sub != 1).and(sub != 3)):
+                        Err(UnsupportedFormat(65534))
+                    else:
+                        encoding_of(sub == 3, bits, read_le(raw, pos + 18, 2))
+            _:
+                Err(UnsupportedFormat(tag))
+
+
+private pure func parse_fmt(raw: List[UInt8], pos: Int, size: Int) -> Result[WavFormat, WavError]:
+    encoding ?= parse_tag(raw, pos, size)
+    channels = read_le(raw, pos + 2, 2)
+    rate = read_le(raw, pos + 4, 4)
+    align = read_le(raw, pos + 12, 2)
+
+    if channels < 1:
+        Err(InvalidChannelCount(channels))
+    else if rate < 1:
+        Err(InvalidSampleRate(rate))
+    else if align != channels * encoding.sample_bytes():
+        Err(MisalignedData)
+    else:
+        Ok({ sample_rate = rate, channels = channels, block_align = align, encoding = encoding })
+
+
+private pure func decode_signed(raw: List[UInt8], pos: Int, width: Int, sign_bit: Int) -> Float32:
+    value = read_le(raw, pos, width)
+
+    signed = if value >= sign_bit:
+        value - sign_bit * 2
+    else:
+        value
+
+    signed.to_float32() / sign_bit.to_float32()
+
+
+private pure func wav_data(
+    raw: List[UInt8],
+    pos: Int,
+    size: Int,
+    fmt: WavFormat
+) -> Result[WavAudio, WavError]:
+    if size % fmt.block_align != 0:
+        Err(MisalignedData)
+    else:
+        stride = fmt.encoding.sample_bytes()
+        var samples: List[Float32] = []
+        var cursor = pos
+
+        for _ in 0..size / stride:
+            sample: Float32 = match fmt.encoding:
+                Pcm8: (read_le(raw, cursor, 1) - 128).to_float32() / 128.0
+                Pcm16: decode_signed(raw, cursor, 2, 32768)
+                Pcm24: decode_signed(raw, cursor, 3, 8388608)
+                Pcm32: decode_signed(raw, cursor, 4, 2147483648)
+                Float32Le: float32_from_bits(read_le(raw, cursor, 4))
+
+            samples = samples.append(sample)
+            cursor = cursor + stride
+
+        Ok({ sample_rate = fmt.sample_rate, channels = fmt.channels, samples = samples })
+
+
+---
+Decodes a RIFF/WAVE byte sequence into interleaved normalized `Float32` samples.
+---
+pure func decode(data: Bytes) -> Result[WavAudio, WavError]:
+    bytes = data.to_list()
+
+    if bytes.length() < 12:
+        Err(TruncatedHeader)
+    else if (read_le(bytes, 0, 4) != FOURCC_RIFF).or(read_le(bytes, 8, 4) != FOURCC_WAVE):
+        Err(NotRiffWave)
+    else if read_le(bytes, 4, 4) < 4:
+        Err(TruncatedHeader)
+    else:
+        limit = min(bytes.length(), 8 + read_le(bytes, 4, 4))
+        var offset = 12
+        var format: Option[WavFormat] = None
+        var outcome: Result[WavAudio, WavError] = Err(MissingFmtChunk)
+
+        while offset + 8 <= limit:
+            chunk_id = read_le(bytes, offset, 4)
+            chunk_size = read_le(bytes, offset + 4, 4)
+            body_start = offset + 8
+
+            if chunk_size > limit - body_start:
+                outcome = Err(TruncatedData)
+                break
+
+            if chunk_id == FOURCC_FMT:
+                match format:
+                    Some(_):
+                        outcome = Err(DuplicateFmtChunk)
+                        break
+                    None:
+                        match parse_fmt(bytes, body_start, chunk_size):
+                            Err(error):
+                                outcome = Err(error)
+                                break
+                            Ok(parsed):
+                                format = Some(parsed)
+                                outcome = Err(MissingDataChunk)
+            else if chunk_id == FOURCC_DATA:
+                match format:
+                    None: outcome = Err(MissingFmtChunk)
+                    Some(parsed): outcome = wav_data(bytes, body_start, chunk_size, parsed)
+
+                break
+
+            offset = min(limit, body_start + chunk_size + chunk_size % 2)
+
+        outcome
+
+
+private pure func header(audio: WavAudio, tag: Int, width: Int) -> Result[List[UInt8], WavError]:
+    rate = audio.sample_rate
+    channels = audio.channels
+    count = audio.samples.length()
+
+    if rate < 1:
+        Err(InvalidSampleRate(rate))
+    else if (channels < 1).or(channels > UINT16_MAX / width):
+        Err(InvalidChannelCount(channels))
+    else:
+        block_align = channels * width
+
+        if rate > UINT32_MAX / block_align:
+            Err(InvalidSampleRate(rate))
+        else if count % channels != 0:
+            Err(MisalignedData)
+        else if count > (UINT32_MAX - 36) / width:
+            Err(TooLarge)
+        else:
+            data_size = count * width
+            var out: List[UInt8] = []
+            out = out.append_le(FOURCC_RIFF, 4)
+            out = out.append_le(36 + data_size, 4)
+            out = out.append_le(FOURCC_WAVE, 4)
+            out = out.append_le(FOURCC_FMT, 4)
+            out = out.append_le(16, 4)
+            out = out.append_le(tag, 2)
+            out = out.append_le(channels, 2)
+            out = out.append_le(rate, 4)
+            out = out.append_le(rate * block_align, 4)
+            out = out.append_le(block_align, 2)
+            out = out.append_le(width * 8, 2)
+            out = out.append_le(FOURCC_DATA, 4)
+            Ok(out.append_le(data_size, 4))
+
+
+---
+Encodes `audio` as canonical 16-bit signed PCM, clamping to `[-1.0, 1.0]` (`NaN -> 0`).
+---
+pure func encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]:
+    prefix ?= header(audio, 1, 2)
+    var out = prefix
+
+    for sample in audio.samples:
+        quantized = if sample.is_nan():
+            0
+        else:
+            clamped = max(-1.0, min(1.0, sample))
+
+            scale: Float32 = if clamped < 0.0:
+                32768.0
+            else:
+                32767.0
+
+            max(-32768, min(32767, (clamped * scale).round()))
+
+        out = out.append_le(quantized, 2)
+
+    Ok(from_list(out))
+
+
+---
+Encodes `audio` as a canonical 32-bit IEEE float RIFF/WAVE file, preserving exact bits.
+---
+pure func encode_float32(audio: WavAudio) -> Result[Bytes, WavError]:
+    prefix ?= header(audio, 3, 4)
+    var out = prefix
+
+    for sample in audio.samples:
+        out = out.append_le(sample.to_bits(), 4)
+
+    Ok(from_list(out))
+
+
+---
+Returns the number of complete frames in `audio`, or `0` when `audio.channels <= 0`.
+---
+pure func frame_count(audio: WavAudio) -> Int:
+    if audio.channels <= 0:
+        0
+    else:
+        audio.samples.length() / audio.channels
+
+
+-- Adds `delta` (0 <= delta < rate) into `(quotient, carry)` modulo `rate` without overflow.
+private pure func add_mod(state: (Int, Int), delta: Int, rate: Int) -> (Int, Int):
+    (quotient, carry) = state
+
+    if carry >= rate - delta:
+        (quotient + 1, carry - (rate - delta))
+    else:
+        (quotient, carry + delta)
+
+
+---
+Playback duration saturating at `INT_MAX` ns (`0` if `sample_rate <= 0` or `frame_count <= 0`).
+---
+pure func duration(audio: WavAudio) -> Duration:
+    frames = audio.frame_count()
+    rate = audio.sample_rate
+
+    if (rate <= 0).or(frames <= 0):
+        nanoseconds(0)
+    else:
+        -- Binary long division for floor((frames % rate) * 10^9 / rate); mask = 2^29 (MSB of 10^9).
+        remainder = frames % rate
+        var state = (0, 0)
+        var mask = 536870912
+
+        while mask > 0:
+            (quotient, carry) = state
+            state = add_mod((quotient * 2, carry), carry, rate)
+
+            if NANOSECONDS_PER_SECOND.bit_and(mask) != 0:
+                state = add_mod(state, remainder, rate)
+
+            mask = mask / 2
+
+        (sub_ns, _) = state
+        seconds(frames / rate) + nanoseconds(sub_ns)

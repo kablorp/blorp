@@ -25,6 +25,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `json` | RFC 8259 JSON | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
+| `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
@@ -794,6 +795,43 @@ compare a secret, such as a received MAC, with it.
 SHA-1 is broken for collision resistance. It is here for protocols that
 require it, such as the WebSocket handshake (RFC 6455); use SHA-256 for
 anything new. There is no streaming form yet: the whole message is one `Bytes`.
+
+### WAV
+
+Explicitly import `wav` for pure RIFF/WAVE decoding and encoding (not in the
+prelude, zero OS dependency):
+
+```blorp
+import:
+    wav: WavAudio, WavError, decode, duration, encode_float32, encode_pcm16, frame_count
+```
+
+`WavAudio` holds `sample_rate: Int`, `channels: Int`, and interleaved
+`samples: List[Float32]` normalized to `[-1.0, 1.0]` (`frame * channels + channel`).
+
+| Function | Contract |
+| --- | --- |
+| `decode(data: Bytes) -> Result[WavAudio, WavError]` | Decodes RIFF/WAVE PCM (8/16/24/32-bit), IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) PCM/float streams; skips unknown chunks respecting RIFF word-alignment padding and stops after the first `data` chunk |
+| `encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 16-bit signed PCM payload; `NaN` becomes `0`, non-NaN values (including `±inf`) clamp to `[-1.0, 1.0]` and scale asymmetrically (`-32768..32767`) |
+| `encode_float32(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 32-bit IEEE float payload preserving every sample's exact `Float32` bit pattern |
+| `frame_count(audio: WavAudio) -> Int` | Complete multi-channel frames (`0` when `channels <= 0`) |
+| `duration(audio: WavAudio) -> Duration` | Overflow-safe playback duration (`0` when `sample_rate <= 0` or `frame_count <= 0`, saturating at `INT_MAX` nanoseconds) |
+
+Decoding bounds every chunk strictly by `min(data.length(), 8 + riff_size)`
+using overflow-safe subtraction, rejects duplicate `fmt ` chunks before `data`,
+and for `WAVE_FORMAT_EXTENSIBLE` requires `chunk_size >= 40`, `cbSize >= 22`,
+`valid_bits_per_sample <= bits_per_sample` (with `0` meaning full container
+width), and the standard PCM or IEEE float `SubFormat` GUID (striding and
+normalizing by the container `bits_per_sample`). Encoding validates every RIFF
+header bound by division before multiplying so wrapping `Int` arithmetic cannot
+bypass 16-bit `block_align` (`<= 65535`) or 32-bit `byte_rate` / container
+size (`<= 4294967295`) limits.
+
+`WavError` is a fixed union implementing `Stringable` with actionable bounds
+messages: `TruncatedHeader`, `NotRiffWave`, `MissingFmtChunk`,
+`DuplicateFmtChunk`, `MissingDataChunk`, `TruncatedData`,
+`UnsupportedFormat(Int)`, `UnsupportedBitDepth(Int)`, `InvalidSampleRate(Int)`,
+`InvalidChannelCount(Int)`, `MisalignedData`, and `TooLarge`.
 
 ### The file modules
 

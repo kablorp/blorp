@@ -722,7 +722,7 @@ branch CI including 3-platform Seed fixpoint proof.
 
 | Landing | Scope | Production line ceiling | Self-compile cost ceiling |
 | --- | --- | --- | --- |
-| **W0** | `standard_library/wav.brp` + `test_wav.brp` + `wav/round_trip.brp` e2e + `standard_library/README.md` + `test_permissions_audit.brp` (49 -> 50) | library `<= +400` net; compiler `+0` | fixed-input C identical, allocs `+0`; hello world `+0` allocs (not in prelude) |
+| **W0** *(done)* | `standard_library/wav.brp` + `test_wav.brp` + `wav/round_trip.brp` e2e + `standard_library/README.md` + `test_permissions_audit.brp` (49 -> 50) | library `<= +400` net (`+400`); compiler `+0` | fixed-input C identical, allocs `+0`, insns `+0.0592%`; `effects/hello.brp` `+0` allocs |
 | **P0** | Compiler `blorp/packages/` mechanism (`ModuleKind`, `is_readonly_module`, `load.brp`, `assemble.brp`, `signatures.brp`, `permissions.brp`, `render*.brp`, `embed_library.brp`, `test_embed_library.brp`, `test_bootstrap.sh`, CLI `--packages-root`, `harness.brp`, `scripts/blorp-fixpoint`, LSP `blorp-package:///` + `editor/vscode/extension.js`, `blorp/README.md`) | compiler `<= +450` net (estimate — growth-audit trigger) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
 | **P1** | Compiler `AudioOutput`/`AudioInput` permissions + `parse.brp` hint, `AudioOperation` IR & 15 `audio.*` output builtins (`AudioNative` gated to package `"audio"`), modular `AUDIO_RING_RUNTIME` + `AUDIO_BACKEND_RUNTIME` + post-`aggregates` `audio_push_frames_runtime`, `LinkRequirements` + conditional `-framework AudioToolbox` / `-ldl` in `blorp run` & `harness.brp`, direct-C `audio_suite.brp`, `blorp/README.md` | compiler `<= +700` net (estimate — growth-audit trigger) | fixed-input C identical, allocs `<= +50`, insns `<= +0.15%`; hello world `+0` allocs |
 | **P2a** | Seed rotation (`blorp/bootstrap.env` onto P1; can bundle native `float32.*` math rotation if landed before P2a) | `bootstrap.env` only (`+5 −5`) | `test_bootstrap.sh` + `scripts/blorp-fixpoint --prove` + `make test` + 7-job CI |
@@ -813,3 +813,56 @@ branch CI including 3-platform Seed fixpoint proof.
    backend codes rather than POSIX `errno`.
 3. **Unified `WavError`:** Keeps decode+encode pipelines composable with `?=`
    without `.map_err` (12 variants total).
+
+---
+
+## W0 results
+
+**Provenance**
+- Host: `Darwin 25.6.0 arm64`
+- C compiler: `Apple clang version 21.0.0 (clang-2100.3.34.2)`
+- Pinned seed: `blorp-seed-5f58c6a59213` (`5f58c6a59213d7b597a4516b43b32708bb07a357`)
+- Base revision: `87fb558e8` (`87fb558e855ab458bdfbe19adf25a25be3ac7697`)
+- Self-compile command: `blorp/scripts/self-compile-cost 87fb558e8 HEAD --rounds 3` (measured on `99f47428c`, with `+0` changes under `blorp/src/`)
+- Raw samples directory: `blorp/build/self-compile-cost/87fb558e8-99f47428c/run-09r77hy0`
+
+**Self-compile cost (`--rounds 3`, `-O2` default)**
+
+| Metric | Base (`87fb558e8`) | Candidate | Delta |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | `15,515,805` | `15,515,805` | `+0` (`+0.0000%`) |
+| Fixed-input peak heap (bytes) | `225,163,150` | `225,163,150` | `+0` (`+0.0000%`) |
+| Fixed-input instructions (median of 3) | `15,514,652,902` | `15,523,833,064` | `+0.0592%` |
+| Own-source allocations | `15,515,805` | `15,516,654` | `+849` (`+0.0055%`) |
+| Own-source peak heap (bytes) | `225,163,149` | `225,199,940` | `+36,791` (`+0.0163%`) |
+| Own-source instructions (median of 3) | `15,511,153,892` | `15,524,282,853` | `+0.0846%` |
+
+- Fixed-input C identity: **identical** (`base 1831080389957575`, `candidate 1831080389957575`).
+- Raw instruction samples (`run-09r77hy0/fixed-input-instructions.txt`):
+  - base: `15,512,838,990`, `15,514,652,902`, `15,515,486,379`
+  - candidate: `15,544,952,709`, `15,523,833,064`, `15,512,936,390`
+- Raw instruction samples (`run-09r77hy0/own-source-instructions.txt`):
+  - base: `15,511,153,892`, `15,519,302,910`, `15,506,466,080`
+  - candidate: `15,520,030,117`, `15,530,755,592`, `15,524,282,853`
+
+**Matched non-WAV fixture check (`blorp/test/test_compile/fixtures/effects/hello.brp`)**
+- Base `87fb558e8` `--library-root`: `48,110` allocs (`0` leaked), peak heap `1,845,705` bytes
+- Candidate `--library-root`: `48,110` allocs (`0` leaked, **`+0` allocs**), peak heap `1,845,048` bytes
+- Emitted C SHA-256: **identical** (`a174f9c7cbe4f1a65028bc1e24393165c64b582c9078967faf316caeb5048777`)
+
+**E2E fixture compile ceiling (`blorp/test/test_compile/fixtures/wav/round_trip.brp`, 3 serial runs)**
+- Compile allocations: `150,276`, `150,275`, `150,275` (median `150,275` -> `+15%` ceiling `172,817`)
+- Compile retired instructions: `266,304,332`, `247,014,307`, `246,941,967` (median `247,014,307` -> `+15%` ceiling `284,066,454`)
+- Runtime strict leak check: `17` allocs, `17` releases, `0` leaked, `0` bytes (under ASan + UBSan)
+
+**Line counts**
+- Production: `blorp/standard_library/wav.brp` `+400` net (ceiling `<= +400`); `blorp/src/` `+0`
+- Documentation: `blorp/standard_library/README.md` `+38`; `blorp/PACKAGES_AUDIO_PLAN.md` W0 results update
+- Tests (`+966 / -2`): `test_standard_library/test_wav.brp` `+818`, `test_compile/fixtures/wav/round_trip.brp` `+101`, `test_compile/wav.brp` `+38`, `test/driver/driver.brp` `+7`, `test_standard_library/test_permissions_audit.brp` `+2 / -2`
+
+**Mutation oracles (both verified failing before restoring)**
+1. Dropped RIFF odd-pad-byte step (`+ chunk_size % 2`) in `decode`: `test_wav` failed `unknown chunks, odd pad byte and stop after first data` (1 of 13 failed).
+2. Dropped `channels > UINT16_MAX / width` bound in `header`: `test_wav` failed `encode rejections and overflow bounds` (1 of 13 failed).
+
+**Code review**
+- Independent review returned 0 blockers, 2 should-fixes (`TruncatedData.to_string()` wording, full W0 results provenance in this plan), and 3 nits (`encoding_of` container width before `valid > bits` check, short-circuit `size < 40` before reading `cbSize` in `parse_tag`, and documenting `mask = 2^29` in `duration`); all 5 folded into the landing commit and re-gated with `make -C blorp test`.

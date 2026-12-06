@@ -1,0 +1,818 @@
+---
+WAV codec (`standard_library/wav`): PCM 8/16/24/32, IEEE float32 and
+WAVE_FORMAT_EXTENSIBLE decoding, PCM16 and float32 encoding and round-trips,
+frame_count and overflow-safe duration, unknown chunk skipping with RIFF odd
+pad bytes, RIFF limit and overflow bounds, and WavError.to_string wording.
+---
+import:
+    bytes: Bytes, from_list, to_list, String methods
+    float32: float32_from_bits
+    int: INT_MAX
+    test: TestSuite
+    time: milliseconds, nanoseconds, seconds, to_nanoseconds
+    wav:
+        WavAudio,
+        WavError(
+            TruncatedHeader,
+            NotRiffWave,
+            MissingFmtChunk,
+            DuplicateFmtChunk,
+            MissingDataChunk,
+            TruncatedData,
+            UnsupportedFormat,
+            UnsupportedBitDepth,
+            InvalidSampleRate,
+            InvalidChannelCount,
+            MisalignedData,
+            TooLarge
+        ),
+        decode,
+        duration,
+        encode_float32,
+        encode_pcm16,
+        frame_count
+
+
+private pure func push_u16(bytes: List[UInt8], value: Int) -> List[UInt8]:
+    bytes
+        .append(value.wrapped_to_uint8())
+        .append(
+            value
+                .shift_right(8)
+                .wrapped_to_uint8()
+        )
+
+
+private pure func push_u32(bytes: List[UInt8], value: Int) -> List[UInt8]:
+    bytes
+        .append(value.wrapped_to_uint8())
+        .append(
+            value
+                .shift_right(8)
+                .wrapped_to_uint8()
+        )
+        .append(
+            value
+                .shift_right(16)
+                .wrapped_to_uint8()
+        )
+        .append(
+            value
+                .shift_right(24)
+                .wrapped_to_uint8()
+        )
+
+
+private pure func push_tag(bytes: List[UInt8], tag: String) -> List[UInt8]:
+    bytes.concat(
+        tag
+            .to_bytes()
+            .to_list()
+    )
+
+
+private pure func chunk(tag: String, body: List[UInt8]) -> List[UInt8]:
+    header = push_u32(push_tag([], tag), body.length()).concat(body)
+
+    if body.length() % 2 == 1:
+        header.append(0)
+    else:
+        header
+
+
+private pure func riff_wave(chunks: List[UInt8]) -> Bytes:
+    riff_size = 4 + chunks.length()
+    from_list(push_tag(push_u32(push_tag([], "RIFF"), riff_size), "WAVE").concat(chunks))
+
+
+private pure func fmt_body(
+    tag: Int,
+    channels: Int,
+    sample_rate: Int,
+    byte_rate: Int,
+    block_align: Int,
+    bits_per_sample: Int
+) -> List[UInt8]:
+    push_u16(
+        push_u16(
+            push_u32(push_u32(push_u16(push_u16([], tag), channels), sample_rate), byte_rate),
+            block_align
+        ),
+        bits_per_sample
+    )
+
+
+-- Standard WAVE_FORMAT_EXTENSIBLE SubFormat GUID tail (bytes 4..16).
+private GUID_TAIL: List[UInt8] = [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+
+
+private pure func extensible_fmt_body(
+    channels: Int,
+    sample_rate: Int,
+    block_align: Int,
+    bits_per_sample: Int,
+    cb_size: Int,
+    valid_bits: Int,
+    sub_tag: Int,
+    tail: List[UInt8]
+) -> List[UInt8]:
+    base = fmt_body(
+        65534,
+        channels,
+        sample_rate,
+        sample_rate * block_align,
+        block_align,
+        bits_per_sample
+    )
+
+    push_u32(push_u32(push_u16(push_u16(base, cb_size), valid_bits), 0), sub_tag).concat(tail)
+
+
+private pure func infinity32() -> Float32:
+    (1.0e308 * 10.0).to_float32()
+
+
+private pure func nan32() -> Float32:
+    inf = infinity32()
+    inf - inf
+
+
+private pure func near32(actual: Float32, expected: Float32, tolerance: Float32) -> Bool:
+    difference = actual - expected
+    (difference <= tolerance).and(difference >= -tolerance)
+
+
+private pure func samples_equal(actual: List[Float32], expected: List[Float32]) -> Bool:
+    actual == expected
+
+
+private pure func test_decode_pcm8_unsigned() -> Bool:
+    fmt = chunk("fmt ", fmt_body(1, 1, 8000, 8000, 1, 8))
+    data = chunk("data", [0, 64, 128, 255])
+    expected: List[Float32] = [-1.0, -0.5, 0.0, 127.0 / 128.0]
+
+    match decode(riff_wave(fmt.concat(data))):
+        Ok(audio):
+            (audio.sample_rate == 8000)
+                .and(audio.channels == 1)
+                .and(audio.samples == expected)
+                .and(audio.frame_count() == 4)
+                .and(audio.duration() == nanoseconds(500000))
+        Err(_):
+            False
+
+
+private pure func test_decode_pcm16_signed_and_18_byte_fmt() -> Bool:
+    fmt16 = chunk("fmt ", fmt_body(1, 2, 44100, 176400, 4, 16))
+    fmt18 = chunk("fmt ", push_u16(fmt_body(1, 2, 44100, 176400, 4, 16), 0))
+
+    payload = push_u16(
+        push_u16(push_u16(push_u16(push_u16(push_u16([], -32768), -16384), 0), 16384), 32767),
+        -1
+    )
+
+    data = chunk("data", payload)
+
+    expected: List[Float32] = [-1.0, -0.5, 0.0, 0.5, 32767.0 / 32768.0, -1.0 / 32768.0]
+
+    first_ok: Bool = match decode(riff_wave(fmt16.concat(data))):
+        Ok(audio):
+            (audio.sample_rate == 44100)
+                .and(audio.channels == 2)
+                .and(audio.samples == expected)
+                .and(audio.frame_count() == 3)
+        Err(_):
+            False
+
+    second_ok: Bool = match decode(riff_wave(fmt18.concat(data))):
+        Ok(audio): audio.samples == expected
+        Err(_): False
+
+    first_ok.and(second_ok)
+
+
+private pure func test_decode_pcm24_sign_extended() -> Bool:
+    fmt = chunk("fmt ", fmt_body(1, 1, 48000, 144000, 3, 24))
+
+    payload: List[UInt8] = [0, 0, 128, 0, 0, 192, 0, 0, 0, 0, 0, 64, 255, 255, 127, 255, 255, 255]
+
+    expected: List[Float32] = [-1.0, -0.5, 0.0, 0.5, 8388607.0 / 8388608.0, -1.0 / 8388608.0]
+
+    match decode(riff_wave(fmt.concat(chunk("data", payload)))):
+        Ok(audio):
+            (audio.sample_rate == 48000)
+                .and(audio.channels == 1)
+                .and(audio.samples == expected)
+        Err(_):
+            False
+
+
+private pure func test_decode_pcm32_signed() -> Bool:
+    fmt = chunk("fmt ", fmt_body(1, 1, 96000, 384000, 4, 32))
+
+    payload = push_u32(
+        push_u32(push_u32(push_u32(push_u32([], -2147483648), -1073741824), 0), 1073741824),
+        2147483647
+    )
+
+    match decode(riff_wave(fmt.concat(chunk("data", payload)))):
+        Ok(audio):
+            (audio.sample_rate == 96000)
+                .and(audio.channels == 1)
+                .and(samples_equal(audio.samples, [-1.0, -0.5, 0.0, 0.5, 1.0]))
+        Err(_):
+            False
+
+
+private pure func test_decode_ieee_float32_exact_bits() -> Bool:
+    fmt = chunk("fmt ", fmt_body(3, 2, 48000, 384000, 8, 32))
+    neg_zero: Float32 = -0.0
+    neg_one: Float32 = -1.0
+    quarter: Float32 = 0.25
+    over: Float32 = 1.5
+    quiet_nan = float32_from_bits(2143289345)
+    pos_inf = infinity32()
+
+    payload = push_u32(
+        push_u32(
+            push_u32(
+                push_u32(
+                    push_u32(push_u32([], neg_one.to_bits()), neg_zero.to_bits()),
+                    quarter.to_bits()
+                ),
+                over.to_bits()
+            ),
+            quiet_nan.to_bits()
+        ),
+        pos_inf.to_bits()
+    )
+
+    match decode(riff_wave(fmt.concat(chunk("data", payload)))):
+        Ok(audio):
+            (audio.sample_rate == 48000)
+                .and(audio.channels == 2)
+                .and(audio.samples.length() == 6)
+                .and(audio.samples.get_or(0, 0.0) == -1.0)
+                .and(
+                    (
+                        audio.samples
+                            .get_or(1, 1.0)
+                            .to_bits()
+                        == -2147483648
+                    )
+                )
+                .and(audio.samples.get_or(2, 0.0) == 0.25)
+                .and(audio.samples.get_or(3, 0.0) == 1.5)
+                .and(
+                    (
+                        audio.samples
+                            .get_or(4, 0.0)
+                            .to_bits()
+                        == 2143289345
+                    )
+                )
+                .and(audio.samples.get_or(5, 0.0) == pos_inf)
+        Err(_):
+            False
+
+
+private pure func test_decode_extensible_pcm_and_float() -> Bool:
+    -- 20-in-24 MSB-aligned PCM: strides 3 bytes and normalizes by 24-bit container width (2^23).
+    fmt_20_in_24 = chunk("fmt ", extensible_fmt_body(1, 48000, 3, 24, 22, 20, 1, GUID_TAIL))
+    pcm24_data = chunk("data", [0, 0, 128, 0, 0, 64])
+
+    ok_20_in_24: Bool = match decode(riff_wave(fmt_20_in_24.concat(pcm24_data))):
+        Ok(audio):
+            (audio.sample_rate == 48000)
+                .and(audio.channels == 1)
+                .and(samples_equal(audio.samples, [-1.0, 0.5]))
+        Err(_):
+            False
+
+    -- valid_bits_per_sample == 0 is accepted and uses container width.
+    fmt_zero_valid = chunk("fmt ", extensible_fmt_body(1, 44100, 2, 16, 22, 0, 1, GUID_TAIL))
+    pcm16_data = chunk("data", push_u16(push_u16([], -16384), 16384))
+
+    ok_zero_valid: Bool = match decode(riff_wave(fmt_zero_valid.concat(pcm16_data))):
+        Ok(audio): samples_equal(audio.samples, [-0.5, 0.5])
+        Err(_): False
+
+    -- Extensible IEEE float32.
+    fmt_ext_float = chunk("fmt ", extensible_fmt_body(2, 48000, 8, 32, 22, 32, 3, GUID_TAIL))
+    half: Float32 = 0.5
+    neg_quarter: Float32 = -0.25
+    float_data = chunk("data", push_u32(push_u32([], half.to_bits()), neg_quarter.to_bits()))
+
+    ok_ext_float: Bool = match decode(riff_wave(fmt_ext_float.concat(float_data))):
+        Ok(audio): (audio.channels == 2).and(samples_equal(audio.samples, [0.5, -0.25]))
+        Err(_): False
+
+    -- Rejections: valid_bits > bits_per_sample, short chunk, cbSize < 22, unknown SubFormat.
+    bad_valid = chunk("fmt ", extensible_fmt_body(1, 48000, 3, 24, 22, 25, 1, GUID_TAIL))
+
+    bad_container_and_valid = chunk(
+        "fmt ",
+        extensible_fmt_body(1, 48000, 2, 12, 22, 16, 1, GUID_TAIL)
+    )
+
+    bad_cb = chunk("fmt ", extensible_fmt_body(1, 48000, 3, 24, 20, 24, 1, GUID_TAIL))
+
+    short_ext = chunk(
+        "fmt ",
+        extensible_fmt_body(1, 48000, 3, 24, 22, 24, 1, GUID_TAIL).slice(0, 38)
+    )
+
+    bad_sub_tag = chunk("fmt ", extensible_fmt_body(1, 48000, 2, 16, 22, 16, 6, GUID_TAIL))
+    bad_tail = GUID_TAIL.set(11, 114)
+    bad_sub_tail = chunk("fmt ", extensible_fmt_body(1, 48000, 2, 16, 22, 16, 1, bad_tail))
+
+    ok_20_in_24
+        .and(ok_zero_valid)
+        .and(ok_ext_float)
+        .and(decode(riff_wave(bad_valid.concat(pcm24_data))) == Err(UnsupportedBitDepth(25)))
+        .and(
+            (
+                decode(riff_wave(bad_container_and_valid.concat(pcm16_data)))
+                == Err(UnsupportedBitDepth(12))
+            )
+        )
+        .and(decode(riff_wave(bad_cb.concat(pcm24_data))) == Err(TruncatedData))
+        .and(decode(riff_wave(short_ext.concat(pcm24_data))) == Err(TruncatedData))
+        .and(decode(riff_wave(bad_sub_tag.concat(pcm16_data))) == Err(UnsupportedFormat(65534)))
+        .and(decode(riff_wave(bad_sub_tail.concat(pcm16_data))) == Err(UnsupportedFormat(65534)))
+
+
+private pure func test_encode_pcm16_round_trip_and_clamping() -> Bool:
+    audio: WavAudio = {
+        sample_rate = 48000,
+        channels = 2,
+        samples = [-1.0, -0.5, -1.0 / 32768.0, 0.0, 0.5, 1.0]
+    }
+
+    encoded_ok: Bool = match encode_pcm16(audio):
+        Err(_):
+            False
+        Ok(encoded):
+            raw = encoded.to_list()
+
+            -- 44-byte header + 6 * 2 = 56 bytes; first sample -32768 is [0x00, 0x80],
+            -- third sample -1 is [0xFF, 0xFF], last sample 32767 is [0xFF, 0x7F].
+            bytes_ok = (raw.length() == 56)
+                .and(raw.get_or(44, 1) == 0)
+                .and(raw.get_or(45, 0) == 128)
+                .and(raw.get_or(48, 0) == 255)
+                .and(raw.get_or(49, 0) == 255)
+                .and(raw.get_or(54, 0) == 255)
+                .and(raw.get_or(55, 0) == 127)
+
+            round_trip_ok: Bool = match decode(encoded):
+                Err(_):
+                    False
+                Ok(decoded):
+                    one_lsb: Float32 = 1.0 / 32768.0
+                    pos_max: Float32 = 32767.0 / 32768.0
+
+                    (decoded.sample_rate == 48000)
+                        .and(decoded.channels == 2)
+                        .and(decoded.samples.get_or(0, 0.0) == -1.0)
+                        .and(decoded.samples.get_or(1, 0.0) == -0.5)
+                        .and(decoded.samples.get_or(2, 0.0) == -one_lsb)
+                        .and(decoded.samples.get_or(3, 1.0) == 0.0)
+                        .and(near32(decoded.samples.get_or(4, 0.0), 0.5, one_lsb))
+                        .and(decoded.samples.get_or(5, 0.0) == pos_max)
+
+            bytes_ok.and(round_trip_ok)
+
+    -- Special values: NaN -> 0, +inf -> 1.0 (32767), -inf -> -1.0 (-32768),
+    -- out-of-range clamped, -0.0 -> 0.
+    neg_zero: Float32 = -0.0
+    inf = infinity32()
+
+    special: WavAudio = {
+        sample_rate = 44100,
+        channels = 1,
+        samples = [nan32(), inf, -inf, 2.5, -2.5, neg_zero]
+    }
+
+    special_ok: Bool = match encode_pcm16(special):
+        Err(_):
+            False
+        Ok(encoded):
+            match decode(encoded):
+                Err(_):
+                    False
+                Ok(decoded):
+                    expected_special: List[Float32] = [
+                        0.0,
+                        32767.0 / 32768.0,
+                        -1.0,
+                        32767.0 / 32768.0,
+                        -1.0,
+                        0.0
+                    ]
+
+                    decoded.samples == expected_special
+
+    -- Empty samples round-trip cleanly (44-byte WAV).
+    empty: WavAudio = { sample_rate = 48000, channels = 2, samples = [] }
+
+    empty_ok: Bool = match encode_pcm16(empty):
+        Err(_): False
+        Ok(encoded): (encoded.length() == 44).and(decode(encoded) == Ok(empty))
+
+    encoded_ok
+        .and(special_ok)
+        .and(empty_ok)
+
+
+private pure func test_encode_float32_exact_bit_round_trip() -> Bool:
+    neg_zero: Float32 = -0.0
+    inf = infinity32()
+    quiet_nan = float32_from_bits(2143289345)
+
+    audio: WavAudio = {
+        sample_rate = 44100,
+        channels = 2,
+        samples = [-1.0, neg_zero, 0.0, 0.125, 1.0, 2.5, inf, -inf, quiet_nan, -0.75]
+    }
+
+    match encode_float32(audio):
+        Err(_):
+            False
+        Ok(encoded):
+            size_ok = encoded.length() == 44 + 10 * 4
+
+            bits_ok: Bool = match decode(encoded):
+                Err(_):
+                    False
+                Ok(decoded):
+                    var matched: Bool = (decoded.sample_rate == 44100)
+                        .and(decoded.channels == 2)
+                        .and(decoded.samples.length() == audio.samples.length())
+
+                    for index in 0..audio.samples.length():
+                        expected_bits = audio.samples
+                            .get_or(index, 0.0)
+                            .to_bits()
+
+                        actual_bits = decoded.samples
+                            .get_or(index, 0.0)
+                            .to_bits()
+
+                        matched = matched.and(actual_bits == expected_bits)
+
+                    matched
+
+            size_ok.and(bits_ok)
+
+
+private pure func test_frame_count_and_overflow_safe_duration() -> Bool:
+    stereo_one_second: WavAudio = {
+        sample_rate = 4,
+        channels = 2,
+        samples = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+
+    half_second: WavAudio = { sample_rate = 4, channels = 1, samples = [0.0, 0.0] }
+
+    bad_channels: WavAudio = { sample_rate = 48000, channels = 0, samples = [0.0, 0.0] }
+    neg_channels: WavAudio = { sample_rate = 48000, channels = -2, samples = [0.0, 0.0] }
+    bad_rate: WavAudio = { sample_rate = 0, channels = 1, samples = [0.0] }
+    neg_rate: WavAudio = { sample_rate = -48000, channels = 1, samples = [0.0] }
+    empty: WavAudio = { sample_rate = 48000, channels = 2, samples = [] }
+
+    -- Synthetic rates > INT_MAX / 1_000_000_000 must not wrap.
+    ten_ghz: WavAudio = {
+        sample_rate = 10000000000,
+        channels = 1,
+        samples = [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+        ]
+    }
+
+    max_rate: WavAudio = { sample_rate = INT_MAX, channels = 1, samples = [0.0, 0.0, 0.0] }
+    slow_rate: WavAudio = { sample_rate = 1, channels = 1, samples = [0.0, 0.0, 0.0] }
+    one_third: WavAudio = { sample_rate = 3, channels = 1, samples = [0.0] }
+    two_thirds: WavAudio = { sample_rate = 3, channels = 1, samples = [0.0, 0.0] }
+
+    (stereo_one_second.frame_count() == 4)
+        .and(stereo_one_second.duration() == seconds(1))
+        .and(half_second.frame_count() == 2)
+        .and(half_second.duration() == milliseconds(500))
+        .and(bad_channels.frame_count() == 0)
+        .and(bad_channels.duration() == nanoseconds(0))
+        .and(neg_channels.frame_count() == 0)
+        .and(neg_channels.duration() == nanoseconds(0))
+        .and(bad_rate.duration() == nanoseconds(0))
+        .and(neg_rate.duration() == nanoseconds(0))
+        .and(empty.frame_count() == 0)
+        .and(empty.duration() == nanoseconds(0))
+        .and(
+            (
+                ten_ghz
+                    .duration()
+                    .to_nanoseconds()
+                == 2
+            )
+        )
+        .and(max_rate.duration() == nanoseconds(0))
+        .and(slow_rate.duration() == seconds(3))
+        .and(one_third.duration() == nanoseconds(333333333))
+        .and(two_thirds.duration() == nanoseconds(666666666))
+
+
+private pure func test_unknown_chunks_odd_pad_byte_and_stop_after_first_data() -> Bool:
+    -- Odd-sized JUNK (3 bytes + 1 pad byte) before fmt, odd-sized LIST (5 bytes + 1 pad byte)
+    -- between fmt and data, then a second data chunk and duplicate fmt after data (ignored).
+    junk = chunk("JUNK", [1, 2, 3])
+    fmt = chunk("fmt ", fmt_body(1, 1, 48000, 96000, 2, 16))
+    list_chunk = chunk("LIST", [10, 20, 30, 40, 50])
+    first_data = chunk("data", push_u16([], 16384))
+    second_data = chunk("data", push_u16([], -16384))
+    trailing_fmt = chunk("fmt ", fmt_body(1, 1, 8000, 16000, 2, 16))
+
+    stream = riff_wave(
+        junk
+            .concat(fmt)
+            .concat(list_chunk)
+            .concat(first_data)
+            .concat(second_data)
+            .concat(trailing_fmt)
+    )
+
+    decoded_ok: Bool = match decode(stream):
+        Ok(audio):
+            (audio.sample_rate == 48000)
+                .and(audio.channels == 1)
+                .and(samples_equal(audio.samples, [0.5]))
+        Err(_):
+            False
+
+    -- Odd-sized JUNK right at the RIFF limit with no trailing pad byte and no data chunk.
+    junk_body: List[UInt8] = [1, 2, 3]
+    unpadded_junk = push_u32(push_tag([], "JUNK"), 3).concat(junk_body)
+    at_limit = riff_wave(fmt.concat(unpadded_junk))
+
+    decoded_ok.and(decode(at_limit) == Err(MissingDataChunk))
+
+
+private pure func test_decode_rejections_and_riff_limit() -> Bool:
+    fmt = chunk("fmt ", fmt_body(1, 2, 48000, 192000, 4, 16))
+    data = chunk("data", push_u16(push_u16([], -16384), 16384))
+    valid_bytes = riff_wave(fmt.concat(data)).to_list()
+
+    -- Trailing bytes past riff_size are ignored when the RIFF container is valid.
+    trailing_bytes: List[UInt8] = [99, 100, 101, 102, 103]
+    with_trailing = from_list(valid_bytes.concat(trailing_bytes))
+
+    trailing_ok: Bool = match decode(with_trailing):
+        Ok(audio): samples_equal(audio.samples, [-0.5, 0.5])
+        Err(_): False
+
+    -- RIFF limit strictly bounds chunk_size even when data.length() has extra bytes.
+    truncated_riff = from_list(
+        push_tag(push_u32(push_tag([], "RIFF"), 4 + fmt.length() + 8 + 2), "WAVE")
+            .concat(fmt)
+            .concat(data)
+    )
+
+    -- Oversized chunk_size = 0xFFFFFFFF must not overflow.
+    huge_chunk = riff_wave(fmt.concat(push_u32(push_tag([], "data"), 4294967295)))
+
+    -- riff_size < 4 with valid RIFF/WAVE magic.
+    small_riff_size = from_list(push_tag(push_u32(push_tag([], "RIFF"), 3), "WAVE"))
+
+    -- Not RIFF/WAVE.
+    not_riff = from_list(push_tag(push_u32(push_tag([], "OggS"), 20), "WAVE"))
+    not_wave = from_list(push_tag(push_u32(push_tag([], "RIFF"), 20), "AVI "))
+
+    -- Missing/duplicate fmt, missing data, short fmt, bad format/bits/rate/channels/align.
+    short_fmt = chunk("fmt ", fmt_body(1, 1, 48000, 96000, 2, 16).slice(0, 15))
+    bad_tag = chunk("fmt ", fmt_body(85, 1, 48000, 96000, 2, 16))
+    bad_pcm_bits = chunk("fmt ", fmt_body(1, 1, 48000, 96000, 2, 12))
+    bad_float_bits = chunk("fmt ", fmt_body(3, 1, 48000, 384000, 8, 64))
+    zero_channels = chunk("fmt ", fmt_body(1, 0, 48000, 0, 0, 16))
+    zero_rate = chunk("fmt ", fmt_body(1, 1, 0, 0, 2, 16))
+    bad_align = chunk("fmt ", fmt_body(1, 2, 48000, 192000, 3, 16))
+    misaligned_data = chunk("data", [0, 0, 0, 0, 0, 0])
+
+    trailing_ok
+        .and(decode(from_list([])) == Err(TruncatedHeader))
+        .and(decode(from_list([82, 73, 70, 70, 4, 0, 0, 0, 87, 65, 86])) == Err(TruncatedHeader))
+        .and(decode(small_riff_size) == Err(TruncatedHeader))
+        .and(decode(not_riff) == Err(NotRiffWave))
+        .and(decode(not_wave) == Err(NotRiffWave))
+        .and(decode(riff_wave([])) == Err(MissingFmtChunk))
+        .and(decode(riff_wave(data)) == Err(MissingFmtChunk))
+        .and(
+            (
+                decode(
+                    riff_wave(
+                        fmt
+                            .concat(fmt)
+                            .concat(data)
+                    )
+                )
+                == Err(DuplicateFmtChunk)
+            )
+        )
+        .and(decode(riff_wave(fmt)) == Err(MissingDataChunk))
+        .and(decode(truncated_riff) == Err(TruncatedData))
+        .and(decode(huge_chunk) == Err(TruncatedData))
+        .and(
+            decode(from_list(valid_bytes.slice(0, valid_bytes.length() - 1))) == Err(TruncatedData)
+        )
+        .and(decode(riff_wave(short_fmt.concat(data))) == Err(TruncatedData))
+        .and(decode(riff_wave(bad_tag.concat(data))) == Err(UnsupportedFormat(85)))
+        .and(decode(riff_wave(bad_pcm_bits.concat(data))) == Err(UnsupportedBitDepth(12)))
+        .and(decode(riff_wave(bad_float_bits.concat(data))) == Err(UnsupportedBitDepth(64)))
+        .and(decode(riff_wave(zero_channels.concat(data))) == Err(InvalidChannelCount(0)))
+        .and(decode(riff_wave(zero_rate.concat(data))) == Err(InvalidSampleRate(0)))
+        .and(decode(riff_wave(bad_align.concat(data))) == Err(MisalignedData))
+        .and(decode(riff_wave(fmt.concat(misaligned_data))) == Err(MisalignedData))
+
+
+private pure func test_encode_rejections_and_overflow_bounds() -> Bool:
+    -- 2^62 + 1 wraps when multiplied by 2 or 4 in 64-bit signed Int.
+    wrap_attack: Int = 4611686018427387905
+
+    (encode_pcm16({ sample_rate = 0, channels = 1, samples = [] }) == Err(InvalidSampleRate(0)))
+        .and(
+            (
+                encode_pcm16({ sample_rate = -1, channels = 1, samples = [] })
+                == Err(InvalidSampleRate(-1))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 48000, channels = 0, samples = [] })
+                == Err(InvalidChannelCount(0))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 48000, channels = -2, samples = [] })
+                == Err(InvalidChannelCount(-2))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 48000, channels = 40000, samples = [] })
+                == Err(InvalidChannelCount(40000))
+            )
+        )
+        .and(
+            (
+                encode_float32({ sample_rate = 48000, channels = 16384, samples = [] })
+                == Err(InvalidChannelCount(16384))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 48000, channels = wrap_attack, samples = [] })
+                == Err(InvalidChannelCount(wrap_attack))
+            )
+        )
+        .and(
+            (
+                encode_float32({ sample_rate = 48000, channels = wrap_attack, samples = [] })
+                == Err(InvalidChannelCount(wrap_attack))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 1073741824, channels = 2, samples = [] })
+                == Err(InvalidSampleRate(1073741824))
+            )
+        )
+        .and(
+            (
+                encode_float32({ sample_rate = 536870912, channels = 2, samples = [] })
+                == Err(InvalidSampleRate(536870912))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = wrap_attack, channels = 2, samples = [] })
+                == Err(InvalidSampleRate(wrap_attack))
+            )
+        )
+        .and(
+            (
+                encode_pcm16({ sample_rate = 48000, channels = 2, samples = [0.0, 0.5, 1.0] })
+                == Err(MisalignedData)
+            )
+        )
+        .and(
+            (
+                encode_float32({ sample_rate = 48000, channels = 2, samples = [0.0, 0.5, 1.0] })
+                == Err(MisalignedData)
+            )
+        )
+
+
+private pure func test_wav_error_messages() -> Bool:
+    (WavError.TruncatedHeader.to_string() == "WAV header is truncated: expected at least 12 bytes with a RIFF size of at least 4")
+        .and(
+            (
+                WavError.NotRiffWave.to_string()
+                == "not a RIFF/WAVE file: expected RIFF header and WAVE form type"
+            )
+        )
+        .and(
+            (
+                WavError.MissingFmtChunk.to_string()
+                == "WAV file is missing a fmt chunk before its data chunk"
+            )
+        )
+        .and(WavError.DuplicateFmtChunk.to_string() == "WAV file contains a duplicate fmt chunk")
+        .and(WavError.MissingDataChunk.to_string() == "WAV file is missing a data chunk")
+        .and(
+            (
+                WavError.TruncatedData.to_string()
+                == "WAV chunk is truncated or extends past the end of the RIFF container"
+            )
+        )
+        .and(
+            (
+                WavError.UnsupportedFormat(85).to_string()
+                == "unsupported WAV format tag 85: only PCM (1), IEEE float (3), and PCM/IEEE float extensible (65534) are supported"
+            )
+        )
+        .and(
+            (
+                WavError.UnsupportedBitDepth(12).to_string()
+                == "unsupported WAV bit depth 12: PCM supports 8, 16, 24 or 32 bits and IEEE float supports 32 bits"
+            )
+        )
+        .and(
+            (
+                WavError.InvalidSampleRate(0).to_string()
+                == "invalid WAV sample rate 0: must be at least 1 Hz and keep byte rate within 4294967295 bytes/s"
+            )
+        )
+        .and(
+            (
+                WavError.InvalidChannelCount(40000).to_string()
+                == "invalid WAV channel count 40000: must be at least 1 and keep block alignment within 65535 bytes"
+            )
+        )
+        .and(
+            (
+                WavError.MisalignedData.to_string()
+                == "WAV data or block alignment is misaligned with the channel count and sample width"
+            )
+        )
+        .and(
+            (
+                WavError.TooLarge.to_string()
+                == "WAV payload exceeds the 4294967295-byte RIFF container limit"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "wav",
+    tests = [
+        ("decode PCM 8-bit unsigned", test_decode_pcm8_unsigned),
+        ("decode PCM 16-bit signed and 18-byte fmt", test_decode_pcm16_signed_and_18_byte_fmt),
+        ("decode PCM 24-bit signed (sign-extended)", test_decode_pcm24_sign_extended),
+        ("decode PCM 32-bit signed", test_decode_pcm32_signed),
+        ("decode IEEE float32 exact bits", test_decode_ieee_float32_exact_bits),
+        ("decode WAVE_FORMAT_EXTENSIBLE PCM and float", test_decode_extensible_pcm_and_float),
+        ("encode PCM16 round-trip and clamping", test_encode_pcm16_round_trip_and_clamping),
+        ("encode float32 exact bit round-trip", test_encode_float32_exact_bit_round_trip),
+        ("frame_count and overflow-safe duration", test_frame_count_and_overflow_safe_duration),
+        (
+            "unknown chunks, odd pad byte and stop after first data",
+            test_unknown_chunks_odd_pad_byte_and_stop_after_first_data
+        ),
+        ("decode rejections and RIFF limit", test_decode_rejections_and_riff_limit),
+        ("encode rejections and overflow bounds", test_encode_rejections_and_overflow_bounds),
+        ("WavError.to_string wording", test_wav_error_messages)
+    ]
+}
