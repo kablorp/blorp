@@ -328,6 +328,26 @@ done.
     once `STRING_PLAN.md` L3 and W5 L3 land, core device builtin libraries
     (C5, amending LD8/LD9 and `FFI_PLAN.md`), and scoped path/host resources.
 
+- **First-party packages (`blorp/packages/`) and audio:**
+  [`PACKAGES_AUDIO_PLAN.md`](PACKAGES_AUDIO_PLAN.md).
+  - **Status:** approved on 2026-12-05 (revision 2, 0 blockers after
+    soundness, ergonomics, and round-2 soundness reviews):
+    - trusted first-party packages under `blorp/packages/<pkg>/src/` (same
+      bare namespace, receiving `prelude.brp`, forbidden from importing
+      `_base`, `_`-prefixed internal stdlib modules, or user code;
+      `standard_library/` can never import from `packages/`; domain-isolated
+      package builtins; untrusted `examples/` beside `src/`);
+    - separate `AudioOutput` and `AudioInput` permissions with Policy 1 lent
+      resources over a thin OS-native C backend (CoreAudio + Linux `dlopen`
+      ALSA, lock-free SPSC ring buffer, conditional `-framework AudioToolbox`
+      / `-ldl` linking);
+    - pure `standard_library/wav.brp` (PCM 8/16/24/32, IEEE float32, and
+      `WAVE_FORMAT_EXTENSIBLE` decode/encode with unified `WavError`).
+  - **Next:** W0 (`standard_library/wav.brp`) and P0 (`blorp/packages/`
+    compiler support), followed by P1 (`audio.*` runtime + permissions +
+    conditional linking), P2a/P2b (seed rotation + `blorp/packages/audio`), and
+    P3 (`audio/input` capture).
+
 - **Library domains: web services, games, TUIs and audio:**
   [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md).
   - **Status:** approved by Keith on 2026-12-02: LD1 to LD7 as
