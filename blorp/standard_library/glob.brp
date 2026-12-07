@@ -1,0 +1,657 @@
+-- Pure path glob matcher supporting `*`, `**`, `?`, `[...]` character classes,
+-- and `\` escapes with O(P * S) iterative matching and Unicode scalar semantics.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Hashable,
+        Stringable
+    int: Int methods
+    list: List methods
+    string: String methods
+    uint8: UInt8 methods
+
+
+private SLASH_BYTE: UInt8 = 47
+private STAR_BYTE: UInt8 = 42
+private QUESTION_BYTE: UInt8 = 63
+private OPEN_BRACKET_BYTE: UInt8 = 91
+private CLOSE_BRACKET_BYTE: UInt8 = 93
+private BACKSLASH_BYTE: UInt8 = 92
+private BANG_BYTE: UInt8 = 33
+private CARET_BYTE: UInt8 = 94
+private DASH_BYTE: UInt8 = 45
+
+private NO_STAR: Int = -1
+
+private UTF8_ASCII_LIMIT: Int = 128
+private UTF8_TWO_BYTE_MIN: Int = 192
+private UTF8_THREE_BYTE_MIN: Int = 224
+private UTF8_FOUR_BYTE_MIN: Int = 240
+private UTF8_CONTINUATION_MIN: Int = 128
+private UTF8_PAYLOAD_RADIX: Int = 64
+
+
+private fixed record ScalarRange {
+    low: Int,
+    high: Int
+}
+
+
+private record ScalarClass {
+    negated: Bool,
+    ranges: List[ScalarRange]
+}
+
+
+private union SegmentToken:
+    Literal(Int)
+    AnyOne
+    AnyMany
+    Class(ScalarClass)
+
+
+private union PatternSegment:
+    DoubleStar
+    Segment(List[SegmentToken])
+
+
+private record CompiledGlob {
+    source: String,
+    is_absolute: Bool,
+    segments: List[PatternSegment]
+}
+
+
+private record ParsedSegment {
+    segment: PatternSegment,
+    next_offset: Int,
+    ended_with_slash: Bool
+}
+
+
+---
+A compiled path glob pattern.
+
+Constructed with `compile`. Equality, hashing, and `Stringable` use the
+original pattern spelling.
+---
+union Glob:
+    private Underlying(CompiledGlob)
+
+
+---
+Why `compile` rejected a glob pattern, carrying the zero-based UTF-8 byte offset.
+---
+fixed union GlobError:
+    UnclosedClass(Int)
+    EmptyClass(Int)
+    ReversedRange(Int)
+    TrailingEscape(Int)
+    InvalidDoubleStar(Int)
+
+
+implements Stringable for GlobError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            UnclosedClass(offset): "unclosed character class '[' at byte ${offset}"
+            EmptyClass(offset): "empty character class at byte ${offset}"
+            ReversedRange(offset): "reversed character class range at byte ${offset}"
+            TrailingEscape(offset): "trailing '\\' escape at byte ${offset}"
+            InvalidDoubleStar(offset): "'**' must be a whole path segment at byte ${offset}"
+
+
+implements Equatable for Glob:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left_source = match left:
+            Glob.Underlying(compiled): compiled.source
+
+        match right:
+            Glob.Underlying(compiled): left_source == compiled.source
+
+
+implements Hashable for Glob:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Glob.Underlying(compiled): compiled.source.hash()
+
+
+implements Stringable for Glob:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Glob.Underlying(compiled): compiled.source
+
+
+-- Decodes one UTF-8 scalar at byte offset `offset`, returning `(codepoint, next_offset)`.
+private pure func decode_scalar(text: String, offset: Int) -> Option[(Int, Int)]:
+    match text.byte_at(offset):
+        None:
+            None
+        Some(raw0):
+            b0 = raw0.to_int()
+
+            if b0 < UTF8_ASCII_LIMIT:
+                Some((b0, offset + 1))
+            else if b0 < UTF8_THREE_BYTE_MIN:
+                match text.byte_at(offset + 1):
+                    Some(raw1):
+                        code = (
+                            (b0 - UTF8_TWO_BYTE_MIN) * UTF8_PAYLOAD_RADIX
+                            + (raw1.to_int() - UTF8_CONTINUATION_MIN)
+                        )
+
+                        Some((code, offset + 2))
+                    None:
+                        None
+            else if b0 < UTF8_FOUR_BYTE_MIN:
+                match text.byte_at(offset + 1):
+                    None:
+                        None
+                    Some(raw1):
+                        match text.byte_at(offset + 2):
+                            None:
+                                None
+                            Some(raw2):
+                                code = (
+                                    (
+                                        (b0 - UTF8_THREE_BYTE_MIN) * UTF8_PAYLOAD_RADIX
+                                        + (raw1.to_int() - UTF8_CONTINUATION_MIN)
+                                    ) * UTF8_PAYLOAD_RADIX
+                                    + (raw2.to_int() - UTF8_CONTINUATION_MIN)
+                                )
+
+                                Some((code, offset + 3))
+            else:
+                match text.byte_at(offset + 1):
+                    None:
+                        None
+                    Some(raw1):
+                        match text.byte_at(offset + 2):
+                            None:
+                                None
+                            Some(raw2):
+                                match text.byte_at(offset + 3):
+                                    None:
+                                        None
+                                    Some(raw3):
+                                        code = (
+                                            (
+                                                (
+                                                    (b0 - UTF8_FOUR_BYTE_MIN) * UTF8_PAYLOAD_RADIX
+                                                    + (raw1.to_int() - UTF8_CONTINUATION_MIN)
+                                                ) * UTF8_PAYLOAD_RADIX
+                                                + (raw2.to_int() - UTF8_CONTINUATION_MIN)
+                                            ) * UTF8_PAYLOAD_RADIX
+                                            + (raw3.to_int() - UTF8_CONTINUATION_MIN)
+                                        )
+
+                                        Some((code, offset + 4))
+
+
+private pure func read_class_scalar(
+    pattern: String,
+    offset: Int,
+    class_start: Int
+) -> Result[(Int, Int), GlobError]:
+    match pattern.byte_at(offset):
+        None:
+            Err(UnclosedClass(class_start))
+        Some(byte):
+            if byte == BACKSLASH_BYTE:
+                match pattern.decode_scalar(offset + 1):
+                    Some(decoded): Ok(decoded)
+                    None: Err(TrailingEscape(offset))
+            else:
+                match pattern.decode_scalar(offset):
+                    Some(decoded): Ok(decoded)
+                    None: Err(UnclosedClass(class_start))
+
+
+private pure func parse_class(
+    pattern: String,
+    class_start: Int
+) -> Result[(ScalarClass, Int), GlobError]:
+    var offset = class_start + 1
+
+    negated: Bool = match pattern.byte_at(offset):
+        Some(byte): (byte == BANG_BYTE).or(byte == CARET_BYTE)
+        None: False
+
+    if negated:
+        offset = offset + 1
+
+    match pattern.byte_at(offset):
+        None:
+            Err(UnclosedClass(class_start))
+        Some(first_byte):
+            if first_byte == CLOSE_BRACKET_BYTE:
+                Err(EmptyClass(class_start))
+            else:
+                var ranges: List[ScalarRange] = []
+                var failure: Option[GlobError] = None
+
+                while True:
+                    match pattern.byte_at(offset):
+                        None:
+                            failure = Some(UnclosedClass(class_start))
+                            break
+                        Some(byte):
+                            if byte == CLOSE_BRACKET_BYTE:
+                                offset = offset + 1
+                                break
+
+                            item_start = offset
+
+                            match pattern.read_class_scalar(offset, class_start):
+                                Err(err):
+                                    failure = Some(err)
+                                    break
+                                Ok((first_code, after_first)):
+                                    has_range: Bool = match pattern.byte_at(after_first):
+                                        Some(dash):
+                                            if dash == DASH_BYTE:
+                                                match pattern.byte_at(after_first + 1):
+                                                    Some(after_dash):
+                                                        after_dash != CLOSE_BRACKET_BYTE
+                                                    None:
+                                                        False
+                                            else:
+                                                False
+                                        None:
+                                            False
+
+                                    if has_range:
+                                        match pattern.read_class_scalar(
+                                            after_first + 1,
+                                            class_start
+                                        ):
+                                            Err(err):
+                                                failure = Some(err)
+                                                break
+                                            Ok((end_code, after_end)):
+                                                if first_code > end_code:
+                                                    failure = Some(ReversedRange(item_start))
+                                                    break
+
+                                                ranges = ranges.append({
+                                                    low = first_code,
+                                                    high = end_code
+                                                })
+
+                                                offset = after_end
+                                    else:
+                                        ranges = ranges.append({
+                                            low = first_code,
+                                            high = first_code
+                                        })
+
+                                        offset = after_first
+
+                match failure:
+                    Some(err): Err(err)
+                    None: Ok(({ negated = negated, ranges = ranges }, offset))
+
+
+-- Length of a path separator at `offset`: 1 for `/`, 2 for `\/`, or 0 otherwise.
+private pure func separator_width(pattern: String, offset: Int) -> Int:
+    match pattern.byte_at(offset):
+        Some(byte):
+            if byte == SLASH_BYTE:
+                1
+            else if byte == BACKSLASH_BYTE:
+                if pattern.byte_at(offset + 1) == Some(SLASH_BYTE):
+                    2
+                else:
+                    0
+            else:
+                0
+        None:
+            0
+
+
+private pure func parse_segment(pattern: String, start: Int) -> Result[ParsedSegment, GlobError]:
+    -- Fast path for a whole-segment `**` avoids allocating a throwaway token list.
+    if (pattern.byte_at(start) == Some(STAR_BYTE)).and(
+        pattern.byte_at(start + 1) == Some(STAR_BYTE)
+    ):
+        after_stars = start + 2
+        sep_width = pattern.separator_width(after_stars)
+
+        if sep_width > 0:
+            Ok({
+                segment = DoubleStar,
+                next_offset = after_stars + sep_width,
+                ended_with_slash = True
+            })
+        else if (
+            pattern
+                .byte_at(after_stars)
+                .is_none()
+        ):
+            Ok({ segment = DoubleStar, next_offset = after_stars, ended_with_slash = False })
+        else:
+            Err(InvalidDoubleStar(start))
+    else:
+        var tokens: List[SegmentToken] = []
+        var offset = start
+        var prev_star_offset: Option[Int] = None
+        var ended_with_slash: Bool = False
+        var failure: Option[GlobError] = None
+
+        while True:
+            match pattern.byte_at(offset):
+                None:
+                    break
+                Some(byte):
+                    if byte == SLASH_BYTE:
+                        ended_with_slash = True
+                        offset = offset + 1
+                        break
+                    else if byte == STAR_BYTE:
+                        match prev_star_offset:
+                            Some(first_star):
+                                failure = Some(InvalidDoubleStar(first_star))
+                                break
+                            None:
+                                tokens = tokens.append(AnyMany)
+                                prev_star_offset = Some(offset)
+                                offset = offset + 1
+                    else if byte == QUESTION_BYTE:
+                        tokens = tokens.append(AnyOne)
+                        prev_star_offset = None
+                        offset = offset + 1
+                    else if byte == OPEN_BRACKET_BYTE:
+                        prev_star_offset = None
+
+                        match pattern.parse_class(offset):
+                            Err(err):
+                                failure = Some(err)
+                                break
+                            Ok((scalar_class, next_offset)):
+                                tokens = tokens.append(Class(scalar_class))
+                                offset = next_offset
+                    else if byte == BACKSLASH_BYTE:
+                        prev_star_offset = None
+
+                        if pattern.byte_at(offset + 1) == Some(SLASH_BYTE):
+                            ended_with_slash = True
+                            offset = offset + 2
+                            break
+                        else:
+                            match pattern.decode_scalar(offset + 1):
+                                None:
+                                    failure = Some(TrailingEscape(offset))
+                                    break
+                                Some((code, next_offset)):
+                                    tokens = tokens.append(Literal(code))
+                                    offset = next_offset
+                    else:
+                        prev_star_offset = None
+
+                        match pattern.decode_scalar(offset):
+                            None:
+                                break
+                            Some((code, next_offset)):
+                                tokens = tokens.append(Literal(code))
+                                offset = next_offset
+
+        match failure:
+            Some(err):
+                Err(err)
+            None:
+                Ok({
+                    segment = Segment(tokens),
+                    next_offset = offset,
+                    ended_with_slash = ended_with_slash
+                })
+
+
+private pure func is_double_star_segment(segment: PatternSegment) -> Bool:
+    match segment:
+        DoubleStar: True
+        Segment(_): False
+
+
+---
+Validates and compiles `pattern` into a reusable `Glob`.
+
+Supports `*` (zero or more non-`/` scalars in a non-empty segment), `?` (one
+non-`/` Unicode scalar), `**` (whole-segment wildcard matching zero or more
+path segments), `[...]` character classes (inclusive scalar ranges,
+`[!...]`/`[^...]` negation, literal leading/trailing `-`), and `\` escapes
+(including `\/` for a literal `/` separator). Rejects unclosed or empty classes,
+reversed ranges, trailing escapes, and non-whole-segment `**`.
+---
+pure func compile(pattern: String) -> Result[Glob, GlobError]:
+    if pattern.is_empty():
+        Ok(Glob.Underlying({ source = pattern, is_absolute = False, segments = [] }))
+    else:
+        leading_sep = pattern.separator_width(0)
+        is_absolute: Bool = leading_sep > 0
+
+        if is_absolute.and(
+            pattern
+                .byte_at(leading_sep)
+                .is_none()
+        ):
+            Ok(Glob.Underlying({ source = pattern, is_absolute = True, segments = [] }))
+        else:
+            var offset = leading_sep
+            var segments: List[PatternSegment] = []
+            var parsing_segment: Bool = True
+            var failure: Option[GlobError] = None
+
+            while parsing_segment:
+                match pattern.parse_segment(offset):
+                    Err(err):
+                        failure = Some(err)
+                        break
+                    Ok(parsed):
+                        -- Collapse adjacent `**` segments; original pattern spelling is kept in `source`.
+                        skip_duplicate: Bool = if parsed.segment.is_double_star_segment():
+                            match segments.last():
+                                Some(previous): previous.is_double_star_segment()
+                                None: False
+                        else:
+                            False
+
+                        if skip_duplicate.not():
+                            segments = segments.append(parsed.segment)
+
+                        offset = parsed.next_offset
+                        parsing_segment = parsed.ended_with_slash
+
+            match failure:
+                Some(err):
+                    Err(err)
+                None:
+                    Ok(
+                        Glob.Underlying({
+                            source = pattern,
+                            is_absolute = is_absolute,
+                            segments = segments
+                        })
+                    )
+
+
+private pure func matches_class(scalar_class: ScalarClass, code: Int) -> Bool:
+    var in_range: Bool = False
+
+    for range in scalar_class.ranges:
+        if (code >= range.low).and(code <= range.high):
+            in_range = True
+            break
+
+    if scalar_class.negated:
+        in_range.not()
+    else:
+        in_range
+
+
+private pure func matches_scalar(token: SegmentToken, code: Int) -> Bool:
+    match token:
+        Literal(expected): code == expected
+        AnyOne: True
+        AnyMany: True
+        Class(scalar_class): scalar_class.matches_class(code)
+
+
+-- Iterative two-pointer segment matcher: O(P * S) worst-case, O(1) C stack,
+-- zero heap allocations. Empty text segments (from trailing or repeated `/`)
+-- only match an empty pattern segment, never `*`.
+private pure func match_segment(tokens: List[SegmentToken], segment: String) -> Bool:
+    if segment.is_empty():
+        tokens.is_empty()
+    else:
+        var token_index = 0
+        var byte_offset = 0
+        var star_token = NO_STAR
+        var star_next_byte = 0
+        var matched: Bool = False
+
+        while True:
+            match tokens.get(token_index):
+                Some(AnyMany):
+                    star_token = token_index
+                    star_next_byte = byte_offset
+                    token_index = token_index + 1
+                Some(token):
+                    match segment.decode_scalar(byte_offset):
+                        Some((code, next_offset)):
+                            if token.matches_scalar(code):
+                                token_index = token_index + 1
+                                byte_offset = next_offset
+                            else if star_token >= 0:
+                                match segment.decode_scalar(star_next_byte):
+                                    Some((_, advanced)):
+                                        star_next_byte = advanced
+                                        byte_offset = advanced
+                                        token_index = star_token + 1
+                                    None:
+                                        break
+                            else:
+                                break
+                        None:
+                            break
+                None:
+                    match segment.decode_scalar(byte_offset):
+                        None:
+                            matched = True
+                            break
+                        Some(_):
+                            if star_token >= 0:
+                                match segment.decode_scalar(star_next_byte):
+                                    Some((_, advanced)):
+                                        star_next_byte = advanced
+                                        byte_offset = advanced
+                                        token_index = star_token + 1
+                                    None:
+                                        break
+                            else:
+                                break
+
+        matched
+
+
+-- Iterative two-pointer segment-list matcher for `**`: O(P * S) worst-case.
+private pure func match_segments(
+    pattern_segments: List[PatternSegment],
+    text_segments: List[String]
+) -> Bool:
+    var pat_index = 0
+    var seg_index = 0
+    var star_pat = NO_STAR
+    var star_seg = 0
+    var matched: Bool = False
+    text_count = text_segments.length()
+
+    while True:
+        match pattern_segments.get(pat_index):
+            Some(DoubleStar):
+                star_pat = pat_index
+                star_seg = seg_index
+                pat_index = pat_index + 1
+            Some(Segment(tokens)):
+                match text_segments.get(seg_index):
+                    Some(segment):
+                        if tokens.match_segment(segment):
+                            pat_index = pat_index + 1
+                            seg_index = seg_index + 1
+                        else if star_pat >= 0:
+                            star_seg = star_seg + 1
+
+                            if star_seg > text_count:
+                                break
+
+                            seg_index = star_seg
+                            pat_index = star_pat + 1
+                        else:
+                            break
+                    None:
+                        break
+            None:
+                if seg_index == text_count:
+                    matched = True
+                    break
+                else if star_pat >= 0:
+                    star_seg = star_seg + 1
+
+                    if star_seg > text_count:
+                        break
+
+                    seg_index = star_seg
+                    pat_index = star_pat + 1
+                else:
+                    break
+
+    matched
+
+
+private pure func split_path_segments(text: String, is_absolute: Bool) -> List[String]:
+    if text.is_empty():
+        []
+    else if is_absolute:
+        if text == "/":
+            []
+        else:
+            text
+                .slice(1, text.length())
+                .get_or("")
+                .split("/")
+    else:
+        text.split("/")
+
+
+---
+Returns True when `text` matches the compiled `glob`.
+
+Uses ASCII `/` as the path separator; absolute patterns only match absolute
+paths and relative patterns only match relative paths.
+---
+pure func matches(glob: Glob, text: String) -> Bool:
+    match glob:
+        Glob.Underlying(compiled):
+            text_is_absolute: Bool = text.byte_at(0) == Some(SLASH_BYTE)
+
+            if compiled.is_absolute != text_is_absolute:
+                False
+            else:
+                compiled.segments.match_segments(text.split_path_segments(text_is_absolute))
+
+
+---
+Compiles `pattern` and tests whether `text` matches it.
+
+For matching many paths against the same pattern, compile once with `compile`
+and reuse `matches`.
+---
+pure func matches_glob(text: String, pattern: String) -> Result[Bool, GlobError]:
+    match compile(pattern):
+        Ok(compiled): Ok(compiled.matches(text))
+        Err(err): Err(err)

@@ -31,6 +31,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
+| `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
@@ -181,7 +182,7 @@ String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
 unseeded), UInt8 in `uint8.brp`, Int32 in `int32.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
 Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
 List in `dict.brp`, NonEmptyList in `non_empty_list.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
-Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
+Path in `path.brp`, Glob in `glob.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
 Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Date, Time and
 TimeOffset in `toml.brp`, Color and Style in
 `style.brp`, Modifiers, Key, MouseButton, MouseAction and MouseReport in
@@ -1334,6 +1335,43 @@ spelling), `Equatable` and `Hashable` (byte equality of the spelling). It is not
   ignored, and a `..` after the root's components makes the answer `False`
   because nothing is resolved. Lexical only: it does not resolve symlinks, so
   it is not a sandbox check.
+
+### Glob
+
+Explicitly import `glob` for pure path glob matching (not in the prelude):
+
+```blorp
+import:
+    glob: Glob, GlobError, compile, matches, matches_glob
+```
+
+- `compile(pattern: String) -> Result[Glob, GlobError]` validates and compiles a
+  pattern once. `Glob` implements `Equatable`, `Hashable`, and `Stringable` on
+  its original pattern spelling.
+- `matches(glob: Glob, text: String) -> Bool` matches `text` iteratively in
+  O(P * S) worst-case time with constant C stack (no exponential backtracking).
+- `matches_glob(text: String, pattern: String) -> Result[Bool, GlobError]`
+  compiles `pattern` and matches `text` in one call.
+
+Syntax and semantics:
+
+- Only ASCII `/` separates segments (an escaped `\/` in a pattern also acts as a
+  literal `/` separator); absolute patterns match only absolute paths and
+  relative patterns match only relative paths.
+- `*` matches zero or more non-`/` Unicode scalars within a non-empty segment
+  (including leading `.`). Empty segments from a trailing or repeated `/` only
+  match an empty pattern segment (such as `a/b/` or `a/**/`) or `**`, never `*`,
+  so `a/**/*` matches only strict non-empty descendants of `a`.
+- `?` matches exactly one non-`/` Unicode scalar.
+- `**` must occupy an entire segment and matches zero or more path segments
+  (`a/**` matches `a`, `a/`, `a/b`, and `a/b/c`; use `a/**/*` for strict
+  descendants).
+- `[...]` matches one non-`/` scalar against literals and inclusive scalar
+  ranges (`[a-z]`), negated by `[!...]` or `[^...]`, with literal leading or
+  trailing `-` and `\` escapes (`\*`, `\?`, `\[`, `\]`, `\-`, `\\`).
+- `GlobError` is a fixed `Stringable` union carrying the zero-based UTF-8 byte
+  offset: `UnclosedClass(Int)`, `EmptyClass(Int)`, `ReversedRange(Int)`,
+  `TrailingEscape(Int)`, and `InvalidDoubleStar(Int)`.
 
 ### Test registration
 

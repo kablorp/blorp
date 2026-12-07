@@ -2173,6 +2173,9 @@ swapped arguments no longer type-check. Notes:
 - `Path` is not `Addable`; combine paths with `join`.
 - Equality is byte-wise on the spelling, so `a//b` differs from `a/b`, and the
   NFC and NFD spellings of one name are different paths.
+- For pure path pattern matching (`*`, `**`, `?`, `[...]`, `\`), import `glob`
+  (`compile`, `matches`, `matches_glob`, `Glob`, `GlobError`; see the
+  [standard library README](standard_library/README.md#glob)).
 
 Each file operation lives in its own module under `files/` (`read`, `write`,
 `entry`, `list`, `create_directory`, `remove_file`, `remove_directory`,
