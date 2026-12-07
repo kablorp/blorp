@@ -198,13 +198,9 @@ this plan. Landings then fall into two groups.
 work is mostly mechanical:
 - **W0,** one landing per area, against the requirements below. Terminal
   input follows `TERMINAL_INPUT_PLAN.md`, as landings A and B.
-- **W6:**
-  - `zip`, `enumerate`, `fold` and `sum`;
-  - `Int.abs`, `UInt8.to_float`, `to_bits` and `float_from_bits`;
-  - `print_inline` and `print_error_inline`.
-
-  Each goes in a module chosen under W0's placement rule, since the seed
-  reads `int`, `uint8`, `float` and the console modules.
+- **W6:** landed for `zip`, `enumerate`, `fold`, `sum_ints`/`sum_floats`/`sum_int32s`/`sum_float32s`,
+  `Int.abs`, `Int32.abs`, `UInt8.to_float`, `to_bits`, `float_from_bits`,
+  `print_inline`, and `print_error_inline` (see W6 below for remaining items).
 - **G12, as it applies to UInt8:** `wrapped_to_uint8` and
   `clamped_to_uint8`.
 - **The help lines:** G15 (a) and G17.
@@ -2054,17 +2050,24 @@ module waits for W0.
 | `fault` | lives in `_native_errors` and prints "process runtime defect"; on the alternate screen its message is written there and leaves with it (terminal landing B, `TERMINAL_INPUT_PLAN.md`'s adjacent problems) | an infallible system-call form, so `elapsed`, `sleep` and `random_seed` lose the error arms they can never take. Give the terminal back before a fault's message is written: a hook that `blorp_process_defect` and `blorp_memory_fail` call first, set by the terminal's setup, about 10 lines in three fragments. It is a new registration mechanism, so it needs Keith's approval (`blorp/AGENTS.md`) |
 | Portable transcendental functions | libm's `sin`, `cos`, `exp`, `log` and `pow` may differ in the last bit between macOS and glibc | G14 |
 
-**W6 status: `print_inline`, `print_error_inline`, `UInt8.to_float`, `to_bits`, and `float_from_bits` landed.**
+**W6 status: `print_inline`, `print_error_inline`, `UInt8.to_float`, `to_bits`, `float_from_bits`, `Int.abs`, `Int32.abs`, `zip`, `enumerate`, `fold`, `sum_ints`, `sum_floats`, `sum_int32s`, and `sum_float32s` landed.**
 - `print_inline` and `print_error_inline` are in `console/output` and the
   prelude, composing `native_write` and `native_write_error`, so no builtin and
-  no seed rotation.
+  no seed rotation. Each call copies the text to a `List[UInt8]` (one
+  allocation; a zero-copy native `string.print_inline` / `string.print_error_inline`
+  needs a seed rotation and can be proposed if a frame loop measures the copy).
+  When they landed, hello world's compile allocations rose from 41,763 to 41,938
+  (+0.42%).
 - `UInt8.to_float`, `Float.to_bits`, and `float: float_from_bits` landed with
   W5 L3 (`INT32_FLOAT32_PLAN.md`).
-- Each call copies the text to a `List[UInt8]`: one allocation. A zero-copy
-  form is a native (`string.print_inline`, `string.print_error_inline`, beside
-  `string.print`), which needs a seed rotation; propose it if a frame loop
-  measures the copy.
-- Hello world's compile allocations rose from 41,763 to 41,938 (+0.42%).
+- `Int.abs`, `Int32.abs`, `List.zip`, `List.enumerate`, `List.fold`,
+  `List.sum_ints`, `List.sum_floats`, `List.sum_int32s`, and `List.sum_float32s`
+  landed in `int.brp`, `int32.brp`, and `list.brp`. The sums use typed names
+  (`sum_ints`, `sum_floats`, `sum_int32s`, `sum_float32s`) rather than one
+  overloaded `sum`, avoiding prelude receiver-overlap clashes with generic
+  user functions and keeping unannotated `.map(...).sum_*()` and `[].sum_*()`
+  working without extra prelude rows. On `return/zero.brp` with `blorp-test`,
+  compile allocations rose from 47,775 to 49,028 (+1,253, +2.62%).
 
 **Dropped from revision 1: `cycled(values, index)`.**
 - It has no answer for an empty list. An `Option` saves nothing over

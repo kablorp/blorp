@@ -4,7 +4,8 @@ import:
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
-        load_program
+        load_program,
+        load_program_with_sources
     ../../../../src/common/analysis/namespace/builtins as builtins
     ../../../../src/common/codegen/lower/lower: lower
     ../../../../src/common/codegen/own/own as own
@@ -18,6 +19,7 @@ private LIBRARY_ROOT: String = "blorp/standard_library"
 
 -- Calls every rewritten List function: each appends in a different loop shape.
 private LOOPS_FIXTURE: String = "blorp/test/test_compile/fixtures/list/library_loops.brp"
+private PAIR_LOOPS_ROOT: String = "blorp/build/library_pair_loops/main.brp"
 
 
 private pure func is_list_append(definition: own.OwnedDefinition) -> Bool:
@@ -159,6 +161,77 @@ func test_join_concatenations_consume_their_accumulator() -> Bool:
                 found
 
 
+private func pair_library_program() -> Result[own.OwnershipProgram, String]:
+    source: String =
+        |func main() -> Int:
+        |    zipped = ["a", "b"].zip([1, 2])
+        |    numbered = ["a", "b"].enumerate()
+        |    zipped.length() + numbered.length()
+        |
+
+    loaded ?= load_program_with_sources(
+        PAIR_LOOPS_ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [{ path = PAIR_LOOPS_ROOT, contents = source }],
+        None
+    ).map_err(pure func(_): PAIR_LOOPS_ROOT + " failed to load")
+
+    checked ?= check(loaded.program).map_err(pure func(_): PAIR_LOOPS_ROOT + " does not check")
+
+    lowered ?= specialized.specialize(checked)
+        .and_then(lower)
+        .map_err(pure func(error): error.message)
+
+    own.own(lowered).map_err(pure func(error): error.message)
+
+
+private func pair_library_function_updates(name: String) -> Bool:
+    match pair_library_program():
+        Err(message):
+            print_error(message)
+            False
+        Ok(program):
+            var seen = 0
+            var consumed: Bool = True
+
+            for function in program.functions:
+                if label_text(function.label) == "list." + name:
+                    seen = seen + 1
+
+                    consumed = consumed.and(
+                        all_consumed(
+                            first_argument_consumed(function.operations, is_list_append),
+                            1
+                        )
+                    )
+
+            found = (seen > 0).and(consumed)
+
+            if found.not():
+                print_error(
+                    (
+                        "list."
+                        + name
+                        + ": "
+                        + seen.to_string()
+                        + " instances, an update borrows its accumulator or too few updates"
+                    )
+                )
+
+            found
+
+
+func test_zip_nested_match_append_consumes_its_accumulator() -> Bool:
+    allow Console, FileRead, Environment:
+        pair_library_function_updates("zip")
+
+
+func test_enumerate_loop_append_consumes_its_accumulator() -> Bool:
+    allow Console, FileRead, Environment:
+        pair_library_function_updates("enumerate")
+
+
 -- The oracle must see a failure: reading the old List after the append keeps
 -- the append's input borrowed, as a saved snapshot of an accumulator would.
 pure func test_snapshot_read_after_append_is_not_consumed() -> Bool:
@@ -219,6 +292,14 @@ TESTS: TestSuite = {
         (
             "join concatenates onto a consumed String accumulator",
             test_join_concatenations_consume_their_accumulator
+        ),
+        (
+            "zip appends in a nested match and consumes the accumulator",
+            test_zip_nested_match_append_consumes_its_accumulator
+        ),
+        (
+            "enumerate appends in a for loop and consumes the accumulator",
+            test_enumerate_loop_append_consumes_its_accumulator
         ),
         (
             "a snapshot read after an append keeps the accumulator borrowed",

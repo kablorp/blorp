@@ -389,7 +389,7 @@ which return `Result[Int, MathError]` (see the
 prelude selects `MathError` by type name (so `MathError.Overflow` and
 `MathError.DivisionByZero` work without an import, and `"${error}"` formats it);
 bare `Overflow` and `DivisionByZero` require `_base: MathError(DivisionByZero, Overflow)`.
-`int: INT_MIN, INT_MAX` imports the limits.
+`int: INT_MIN, INT_MAX` imports the limits, and `int` also provides `abs` (wrapping `INT_MIN` to `INT_MIN`).
 
 Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
 including infinities and NaN. Both sides of a Float `^` are Floats, as they are
@@ -506,7 +506,8 @@ the base and available everywhere:
   literals are rejected at compile time.
 - `+`, `-`, `*`, `^` and unary `-` wrap modulo 2^32 (`-INT32_MIN` is
   `INT32_MIN`). Division and remainder by zero give 0, `INT32_MIN / -1` wraps
-  to `INT32_MIN`, and `INT32_MIN % -1` is 0. `int32: INT32_MIN, INT32_MAX`
+  to `INT32_MIN`, and `INT32_MIN % -1` is 0. `abs` wraps `INT32_MIN` to
+  `INT32_MIN`. `int32: INT32_MIN, INT32_MAX`
   imports the limits.
 - `to_int32()` returns `Option[Int32]` on `Int` (where a value can be out of
   range without a rounding question), and is total on `UInt8`; `Int` also has
@@ -644,7 +645,8 @@ Lists have value semantics: `append`, `set` and `concat` return a new List and
 leave every alias unchanged. When the List being updated is not shared, the
 update reuses its storage, so an accumulator grows in place. `get` returns an
 `Option`, and `set` with an invalid index returns the List unchanged. The
-`list` module's other functions, including `map`, `filter`, `any`, `find`,
+`list` module's other functions, including `map`, `filter`, `fold`, `zip`,
+`enumerate`, `sum_ints`/`sum_floats`/`sum_int32s`/`sum_float32s`, `any`, `find`,
 `sort_by` and `contains`, are in the
 [standard library README](standard_library/README.md).
 

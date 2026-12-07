@@ -148,7 +148,8 @@ decoder in the module (public for its test, not API) turns into the union. Neith
 `int.brp` adapts the legacy
 [`standard_library/src/int.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/int.brp). Its
 arithmetic implementations have builtin bodies except `negate`, which is
-`subtract(0, value)` and so wraps `INT_MIN` to itself; `to_string` implements
+`subtract(0, value)` and so wraps `INT_MIN` to itself; `abs` wraps `INT_MIN` to
+itself in the same way; `to_string` implements
 `Stringable` with a builtin body.
 Its six `_checked` functions are ordinary pure functions returning
 `Result[Int, MathError]`. `add_checked` and `subtract_checked` compare the
@@ -390,12 +391,19 @@ The combined library also supplies these ordinary pure helpers:
 | `all(values, predicate: pure (t) -> Bool) -> Bool` | Stop at the first False; empty input returns True. |
 | `sort[t: Orderable](values) -> List[t]` | Stable ascending order, each element its own key; `sort_by` with the element as the key. |
 | `sort_by[key: Orderable](values, key: pure (t) -> key) -> List[t]` | Stable ascending key order; equal keys retain input order. Keys not ordered with themselves, such as Float NaN, sort after all ordered keys in their input order. |
+| `zip(left, right) -> List[(t, u)]` | Pair elements at the same index, stopping at the shorter List. |
+| `enumerate(values) -> List[(Int, t)]` | Pair each element with its 0-based index (materializes a List of pairs). |
+| `fold(values, initial, step: pure (u, t) -> u) -> u` | Left-to-right fold from `initial`. `step` borrows its accumulator, so use a `for` loop with a `var` when building a `List` or `String`. |
+| `sum_ints(values) -> Int` | Left-to-right sum from `0`, wrapping on 64-bit overflow. |
+| `sum_floats(values) -> Float` | Left-to-right sum from `+0.0`. |
+| `sum_int32s(values) -> Int32` | Left-to-right sum from `0`, wrapping modulo `2^32`. |
+| `sum_float32s(values) -> Float32` | Left-to-right sum from `+0.0`. |
 
 Inputs are borrowed; returned managed values retain independent ownership and
-older aliases remain valid. Predicate/key callbacks may capture immutable data.
-The sort key may run more than once per element. Take/drop/remove/reverse copy
-each kept element once into an accumulator that grows in place; remove joins its
-two copies with one `concat`. Find/all visit at most n elements in input order
+older aliases remain valid. Predicate, key and `fold` step callbacks may capture
+immutable data. The sort key may run more than once per element.
+Take/drop/remove/reverse/zip/enumerate copy each kept element once into an
+accumulator that grows in place; remove joins its two copies with one `concat`. Find/all visit at most n elements in input order
 with constant stack and short-circuiting. Sort is a bottom-up merge sort over
 two buffers: each of its log n passes merges adjacent runs from one buffer into
 the other with `set`, so a sort does O(n log n) key comparisons and copies with
@@ -548,7 +556,7 @@ everywhere:
   operations; shift counts outside 0 to 7 give 0) and six arithmetic traits (all
   but `Negatable`: write `0 - value` for the wrapping result).
 - **Int32 (`int32.brp`):** `INT32_MIN` and `INT32_MAX` (explicit import from
-  `int32`). `to_int`, `to_float` (exact) and `to_float32` (one rounding) widen;
+  `int32`), plus `abs` (wrapping `INT32_MIN` to `INT32_MIN`). `to_int`, `to_float` (exact) and `to_float32` (one rounding) widen;
   `to_uint8` (`Option`), `clamped_to_uint8` and `wrapped_to_uint8` narrow via
   `to_int`. On `Int`, `to_int32` (`Option`), `clamped_to_int32` and
   `wrapped_to_int32` narrow; `parse_int32` is `parse_int` followed by
