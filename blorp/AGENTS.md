@@ -104,6 +104,7 @@ Commands, from the repository root:
 make -C blorp compiler                  # build the compiler from the pinned seed
 make -C blorp test                      # components and native e2e
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=<paths>   # one suite
+make -C blorp test-runtime-tsan         # threaded runtime suites under ThreadSanitizer (Clang; CI's Linux x64 job)
 scripts/blorp-fixpoint --prove          # A builds B, B builds C; B == C, A and B agree on fixtures
 bash blorp/test/test_bootstrap/test_bootstrap.sh   # bootstrap resolver and Makefile recipes
 bash benchmarks/bench.sh <name>           # cross-language speed table (see benchmarks/README.md)
@@ -171,8 +172,8 @@ runner API the cases share (`Program`, `verify_program` and the rest) is
 [test/driver/harness.brp](test/driver/harness.brp), which holds no case.
 `make -C blorp test-e2e` runs the native cases and process-runtime checks. Its approved orchestration entry is an ordinary `main(args)` that
 constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once per
-invocation with the compiler under test and passes a mode (`components`
-or `e2e`), the exact compiler and C compiler paths, the C compiler's
+invocation with the compiler under test and passes a mode (`components`,
+`e2e` or `runtime-tsan`), the exact compiler and C compiler paths, the C compiler's
 stack-probing flag (`STACK_PROBE_FLAG`) and, for the
 component modes, the link libraries as argv; the driver makes its own e2e work
 directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception

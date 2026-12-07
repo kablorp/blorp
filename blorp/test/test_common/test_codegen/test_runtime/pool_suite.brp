@@ -4,22 +4,32 @@ import:
     ../../../../src/common/codegen/runtime/join: JOIN_RUNTIME
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
-    ../../../driver/file_access: write_file
-    ../../../driver/harness: CCompiler, ending, isolated, run_expecting
+    ../../../driver/harness: CCompiler, ending, isolated
     ../../../driver/reports: without_peak_heap
+    ./threaded_probes: ProbeRun, RuntimeProbe, build_probe, thread_sanitized, write_runtimes
 
 
-private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 60000
+
+
 -- The pool sizes of the cases: serial, a pair, a typical machine and more
 -- threads than most test machines have cores.
 private THREAD_COUNTS: List[Int] = [1, 2, 4, 8]
 -- The leapfrog gap case needs exactly three: with more, an idle thread takes the
 -- unrelated task before the paused waiter does, and the case no longer tests it.
 private GAP_THREADS: List[Int] = [3]
--- A probe is built with or without memory diagnostics, which count every
--- allocation, and with the pool's default deque capacity or a small one that the
--- overflow case, which nests far deeper, fills.
+
+
+-- Every probe runs under ASan and UBSan. It is built with or without memory
+-- diagnostics, which count every allocation, and with the pool's default deque
+-- capacity or a small one that the overflow case, which nests far deeper, fills.
+private ADDRESS_SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
 private DIAGNOSTIC: List[String] = ["-DBLORP_MEMORY_DIAGNOSTICS=1"]
 private NORMAL: List[String] = ["-DBLORP_MEMORY_DIAGNOSTICS=0"]
 
@@ -39,6 +49,32 @@ private NORMAL_SMALL: List[String] = [
 -- SIGABRT, which a failed thread start ends the program with, as an allocation
 -- failure does.
 private ABORT_SIGNAL: Int = 6
+
+
+private PROBE: RuntimeProbe = {
+    name = "pool_probe",
+    source = "blorp/test/test_common/test_codegen/test_runtime/fixtures/pool_test.c",
+    runtimes = [
+        ("memory_runtime.c", MEMORY_RUNTIME),
+        ("thread_runtime.c", THREAD_RUNTIME),
+        ("join_runtime.c", JOIN_RUNTIME)
+    ]
+}
+
+
+-- The cases whose threads steal and join, each with its mode and pool sizes,
+-- which the diagnostic and normal probes run, and ThreadSanitizer too.
+private STEALING: List[(String, String, List[Int])] = [
+    ("nested joins", "nested_joins", THREAD_COUNTS),
+    ("uneven halves", "uneven_halves", THREAD_COUNTS),
+    ("deep recursion", "deep_recursion", THREAD_COUNTS),
+    ("helping stays within the serial stack", "helping_stack", THREAD_COUNTS),
+    ("a waiter whose thief finished takes nothing", "leapfrog_gap", GAP_THREADS),
+    ("last task taken back or stolen", "take_back_race", THREAD_COUNTS),
+    ("n threads start n - 1", "thread_count", THREAD_COUNTS)
+]
+
+
 private BAD_THREADS_MESSAGE: String = "error: BLORP_THREADS must be a positive integer or unset\n"
 
 
@@ -62,56 +98,34 @@ private record Probes {
 }
 
 
--- Builds the probe `name` from the runtime files in `directory`, with `defines`.
-private func build_probe(
-    c_compiler: CCompiler,
-    directory: String,
-    name: String,
-    defines: List[String]
-) -> Result[String, String]:
-    executable = directory + "/" + name
+private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
+    _ ?= write_runtimes(directory, PROBE)
 
-    command ?= isolated(
-        c_compiler.path,
-        [
-            "-std=c11",
-            "-O0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pedantic",
-            "-pthread",
-            c_compiler.stack_probe,
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=all"
-        ]
-            .concat(defines)
-            .concat([
-                "-I",
-                directory,
-                "blorp/test/test_common/test_codegen/test_runtime/fixtures/pool_test.c",
-                "-o",
-                executable
-            ]),
-        COMPILE_TIMEOUT_MS
+    diagnostic ?= build_probe(
+        c_compiler,
+        directory,
+        PROBE,
+        "",
+        ADDRESS_SANITIZED.concat(DIAGNOSTIC)
     )
 
-    built ?= run_expecting("pool native build", command, 0)
+    normal ?= build_probe(c_compiler, directory, PROBE, "_normal", ADDRESS_SANITIZED.concat(NORMAL))
 
-    if built.stderr == "":
-        Ok(executable)
-    else:
-        Err("pool native build: " + built.stderr)
+    diagnostic_small ?= build_probe(
+        c_compiler,
+        directory,
+        PROBE,
+        "_small",
+        ADDRESS_SANITIZED.concat(DIAGNOSTIC_SMALL)
+    )
 
-
-private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
-    _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
-    _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
-    _ ?= write_file(directory + "/join_runtime.c", JOIN_RUNTIME)
-    diagnostic ?= build_probe(c_compiler, directory, "probe", DIAGNOSTIC)
-    normal ?= build_probe(c_compiler, directory, "probe_normal", NORMAL)
-    diagnostic_small ?= build_probe(c_compiler, directory, "probe_small", DIAGNOSTIC_SMALL)
-    normal_small ?= build_probe(c_compiler, directory, "probe_normal_small", NORMAL_SMALL)
+    normal_small ?= build_probe(
+        c_compiler,
+        directory,
+        PROBE,
+        "_normal_small",
+        ADDRESS_SANITIZED.concat(NORMAL_SMALL)
+    )
 
     Ok({
         diagnostic = diagnostic,
@@ -223,6 +237,30 @@ private func rejects_threads(executable: String, value: String) -> Bool:
         report(run_matches(executable, "start", Some(value), False, Exited(1), BAD_THREADS_MESSAGE))
 
 
+-- The stealing cases, under ThreadSanitizer, at each of their pool sizes.
+func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    runs = STEALING.fold(
+        [],
+        pure func(runs: List[ProbeRun], stealing: (String, String, List[Int])): runs.concat(
+            stealing[2].map(
+                pure func(threads: Int): {
+                    arguments = [stealing[1]],
+                    environment = { "BLORP_THREADS" => Some("${threads}") }
+                }
+            )
+        )
+    )
+
+    thread_sanitized(
+        "Work-stealing pool under ThreadSanitizer",
+        c_compiler,
+        directory,
+        PROBE,
+        ["-DBLORP_MEMORY_DIAGNOSTICS=0"],
+        runs
+    )
+
+
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
     match ready(c_compiler, directory):
         Err(error):
@@ -232,87 +270,66 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
         Ok(probes):
             {
                 description = "Work-stealing pool behind join",
-                tests = [
-                    (
-                        "nested joins, diagnostics",
-                        func(): succeeds(probes.diagnostic, "nested_joins")
-                    ),
-                    ("nested joins, normal", func(): succeeds(probes.normal, "nested_joins")),
-                    (
-                        "uneven halves, diagnostics",
-                        func(): succeeds(probes.diagnostic, "uneven_halves")
-                    ),
-                    ("uneven halves, normal", func(): succeeds(probes.normal, "uneven_halves")),
-                    (
-                        "deep recursion, diagnostics",
-                        func(): succeeds(probes.diagnostic, "deep_recursion")
-                    ),
-                    ("deep recursion, normal", func(): succeeds(probes.normal, "deep_recursion")),
-                    (
-                        "helping stays within the serial stack, diagnostics",
-                        func(): succeeds(probes.diagnostic, "helping_stack")
-                    ),
-                    (
-                        "helping stays within the serial stack, normal",
-                        func(): succeeds(probes.normal, "helping_stack")
-                    ),
-                    (
-                        "a waiter whose thief finished takes nothing, diagnostics",
-                        func(): at_counts(
-                            probes.diagnostic,
-                            "leapfrog_gap",
-                            GAP_THREADS,
-                            False,
-                            ""
-                        )
-                    ),
-                    (
-                        "a waiter whose thief finished takes nothing, normal",
-                        func(): at_counts(probes.normal, "leapfrog_gap", GAP_THREADS, False, "")
-                    ),
-                    (
-                        "last task taken back or stolen, diagnostics",
-                        func(): succeeds(probes.diagnostic, "take_back_race")
-                    ),
-                    (
-                        "last task taken back or stolen, normal",
-                        func(): succeeds(probes.normal, "take_back_race")
-                    ),
-                    (
-                        "n threads start n - 1, diagnostics",
-                        func(): succeeds(probes.diagnostic, "thread_count")
-                    ),
-                    (
-                        "n threads start n - 1, normal",
-                        func(): succeeds(probes.normal, "thread_count")
-                    ),
-                    (
-                        "full deque, diagnostics",
-                        func(): succeeds(probes.diagnostic_small, "deque_overflow")
-                    ),
-                    ("full deque, normal", func(): succeeds(probes.normal_small, "deque_overflow")),
-                    ("BLORP_THREADS=0 stops", func(): rejects_threads(probes.normal, "0")),
-                    ("BLORP_THREADS=-3 stops", func(): rejects_threads(probes.normal, "-3")),
-                    ("BLORP_THREADS=+4 stops", func(): rejects_threads(probes.normal, "+4")),
-                    ("BLORP_THREADS=' 4' stops", func(): rejects_threads(probes.normal, " 4")),
-                    ("BLORP_THREADS=x stops", func(): rejects_threads(probes.normal, "x")),
-                    (
-                        "an empty BLORP_THREADS means unset",
-                        func(): rejects_threads(probes.normal, "")
-                    ),
-                    (
-                        "a thread that cannot be created stops the program",
-                        func(): stops_when_thread_creation_fails(probes.normal)
-                    ),
-                    (
-                        "exit while idle leaves a clean strict report",
-                        func(): at_counts(
-                            probes.diagnostic,
-                            "exit_while_idle",
-                            THREAD_COUNTS,
-                            True,
-                            IDLE_EXIT_REPORT
-                        )
+                tests = STEALING
+                    .fold(
+                        [],
+                        pure func(
+                            tests: List[(String, () -> Bool)],
+                            stealing: (String, String, List[Int])
+                        ): tests.concat([
+                            (
+                                "${stealing[0]}, diagnostics",
+                                func(): at_counts(
+                                    probes.diagnostic,
+                                    stealing[1],
+                                    stealing[2],
+                                    False,
+                                    ""
+                                )
+                            ),
+                            (
+                                "${stealing[0]}, normal",
+                                func(): at_counts(
+                                    probes.normal,
+                                    stealing[1],
+                                    stealing[2],
+                                    False,
+                                    ""
+                                )
+                            )
+                        ])
                     )
-                ]
+                    .concat([
+                        (
+                            "full deque, diagnostics",
+                            func(): succeeds(probes.diagnostic_small, "deque_overflow")
+                        ),
+                        (
+                            "full deque, normal",
+                            func(): succeeds(probes.normal_small, "deque_overflow")
+                        ),
+                        ("BLORP_THREADS=0 stops", func(): rejects_threads(probes.normal, "0")),
+                        ("BLORP_THREADS=-3 stops", func(): rejects_threads(probes.normal, "-3")),
+                        ("BLORP_THREADS=+4 stops", func(): rejects_threads(probes.normal, "+4")),
+                        ("BLORP_THREADS=' 4' stops", func(): rejects_threads(probes.normal, " 4")),
+                        ("BLORP_THREADS=x stops", func(): rejects_threads(probes.normal, "x")),
+                        (
+                            "an empty BLORP_THREADS means unset",
+                            func(): rejects_threads(probes.normal, "")
+                        ),
+                        (
+                            "a thread that cannot be created stops the program",
+                            func(): stops_when_thread_creation_fails(probes.normal)
+                        ),
+                        (
+                            "exit while idle leaves a clean strict report",
+                            func(): at_counts(
+                                probes.diagnostic,
+                                "exit_while_idle",
+                                THREAD_COUNTS,
+                                True,
+                                IDLE_EXIT_REPORT
+                            )
+                        )
+                    ])
             }

@@ -5,15 +5,31 @@ import:
     ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
     ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
-    ../../../driver/file_access: write_file
-    ../../../driver/harness: CCompiler, ending, isolated, run_expecting
+    ../../../driver/harness: CCompiler, ending, isolated
+    ./threaded_probes:
+        ProbeRun,
+        RuntimeProbe,
+        build_probe,
+        counted,
+        run_with,
+        runs_of,
+        thread_sanitized,
+        write_runtimes
 
 
-private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 60000
 
 
-private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/blocking_test.c"
+private PROBE: RuntimeProbe = {
+    name = "blocking_probe",
+    source = "blorp/test/test_common/test_codegen/test_runtime/fixtures/blocking_test.c",
+    runtimes = [
+        ("thread_runtime.c", THREAD_RUNTIME),
+        ("fiber_runtime.c", KERNEL_LOCK_RUNTIME + FIBER_RUNTIME),
+        ("process_helpers_runtime.c", PROCESS_HELPERS_RUNTIME),
+        ("blocking_runtime.c", BLOCKING_RUNTIME)
+    ]
+}
 
 
 -- As the fiber suite's probes: the sanitized one runs under ASan and UBSan,
@@ -78,52 +94,23 @@ private record Probes {
 }
 
 
-private func build_probe(
-    c_compiler: CCompiler,
-    directory: String,
-    name: String,
-    flags: List[String],
-    race_rounds: Int
-) -> Result[String, String]:
-    executable = directory + "/" + name
-
-    command ?= isolated(
-        c_compiler.path,
-        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", c_compiler.stack_probe]
-            .concat(flags)
-            .concat(["-DRACE_ROUNDS=${race_rounds}"])
-            .concat(["-I", directory, PROBE_SOURCE, "-o", executable]),
-        COMPILE_TIMEOUT_MS
-    )
-
-    built ?= run_expecting("blocking native build", command, 0)
-
-    if built.stderr == "":
-        Ok(executable)
-    else:
-        Err("blocking native build: " + built.stderr)
-
-
 private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
-    _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
-    _ ?= write_file(directory + "/fiber_runtime.c", KERNEL_LOCK_RUNTIME + FIBER_RUNTIME)
-    _ ?= write_file(directory + "/process_helpers_runtime.c", PROCESS_HELPERS_RUNTIME)
-    _ ?= write_file(directory + "/blocking_runtime.c", BLOCKING_RUNTIME)
+    _ ?= write_runtimes(directory, PROBE)
 
     sanitized ?= build_probe(
         c_compiler,
         directory,
-        "blocking_probe",
-        SANITIZED,
-        SANITIZED_RACE_ROUNDS
+        PROBE,
+        "",
+        SANITIZED.append("-DRACE_ROUNDS=${SANITIZED_RACE_ROUNDS}")
     )
 
     optimized ?= build_probe(
         c_compiler,
         directory,
-        "blocking_probe_optimized",
-        OPTIMIZED,
-        OPTIMIZED_RACE_ROUNDS
+        PROBE,
+        "_optimized",
+        OPTIMIZED.append("-DRACE_ROUNDS=${OPTIMIZED_RACE_ROUNDS}")
     )
 
     Ok({ sanitized = sanitized, optimized = optimized })
@@ -174,13 +161,14 @@ private func passes_on_both(probes: Probes, arguments: List[String]) -> Bool:
     )
 
 
--- `mode` passes on both probes, on 1 carrier and on 4.
-private func races(probes: Probes, mode: String) -> Bool:
+-- Each of `runs` passes on both probes, which report their own failures; the
+-- runs stop at the first that fails.
+private func passes_runs(probes: Probes, runs: List[ProbeRun]) -> Bool:
     var passed: Bool = True
 
-    for carriers in RACE_CARRIERS:
+    for run in runs:
         if passed:
-            passed = passes_on_both(probes, [mode, carriers])
+            passed = passes_on_both(probes, run.arguments)
 
     passed
 
@@ -188,6 +176,65 @@ private func races(probes: Probes, mode: String) -> Bool:
 -- `mode` stops the program with `message`.
 private func stops(executable: String, mode: String, message: String) -> Bool:
     report(matches(executable, [mode], Signaled(ABORT_SIGNAL), message))
+
+
+-- The cases that pass, whose helpers run, each with its runs, which the ASan
+-- and -O2 probes run, and ThreadSanitizer too.
+private pure func passing_cases() -> List[(String, List[ProbeRun])]:
+    [
+        (
+            "no helper starts before the first submit, and a helper sets the recorded signal mask and makes its cancel pipe above stderr",
+            [run_with(["starts"])]
+        ),
+        (
+            "33 jobs that can wait without bound, each blocked until all have started, all complete",
+            [run_with(["never_queued", "4"])]
+        ),
+        (
+            "no more than the cap of bounded jobs run at once, and a cancel withdraws one queued behind them",
+            [run_with(["capped", "4"])]
+        ),
+        (
+            "a cancel withdraws a job no helper has taken, signals a running cancellable one once, and does not reach an unbounded one",
+            [run_with(["cancels"])]
+        ),
+        (
+            "a cancel racing a job's start withdraws it or lets it end the wait, never both, and the waiter reads that wait's outcome, on 1 and 4 carriers",
+            counted("withdraw_race", RACE_CARRIERS)
+        ),
+        (
+            "a cancel racing a job's end never reaches the next job, and each helper holds two descriptors, on 1 and 4 carriers",
+            counted("stale_cancel", RACE_CARRIERS)
+        ),
+        (
+            "file-read jobs hold the cap, so a bounded job submitted behind 16 of them queues",
+            [run_with(["file_read_counts"])]
+        ),
+        (
+            "a file-read job that leaves the cap passes its place, and the queued job runs while it still runs",
+            [run_with(["uncap_passes_place"])]
+        ),
+        (
+            "a file-read job cancelled while it counts is signalled, and once it leaves the cap its wait sees the cancel",
+            [run_with(["cancel_before_uncap"])]
+        ),
+        (
+            "a cancelled file-read job that never leaves the cap runs to its end, and the next job is not cancelled",
+            [run_with(["file_read_ignores_cancel"])]
+        )
+    ]
+
+
+-- The passing cases, under ThreadSanitizer with the -O2 probe's race rounds.
+func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    thread_sanitized(
+        "Blocking pool under ThreadSanitizer",
+        c_compiler,
+        directory,
+        PROBE,
+        ["-DRACE_ROUNDS=${OPTIMIZED_RACE_ROUNDS}"],
+        runs_of(passing_cases())
+    )
 
 
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
@@ -204,74 +251,41 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
 
             {
                 description = "Blocking pool",
-                tests = [
-                    (
-                        "no helper starts before the first submit, and a helper sets the recorded signal mask and makes its cancel pipe above stderr",
-                        func(): passes_on_both(probes, ["starts"])
-                    ),
-                    (
-                        "33 jobs that can wait without bound, each blocked until all have started, all complete",
-                        func(): passes_on_both(probes, ["never_queued", "4"])
-                    ),
-                    (
-                        "no more than the cap of bounded jobs run at once, and a cancel withdraws one queued behind them",
-                        func(): passes_on_both(probes, ["capped", "4"])
-                    ),
-                    (
-                        "a cancel withdraws a job no helper has taken, signals a running cancellable one once, and does not reach an unbounded one",
-                        func(): passes_on_both(probes, ["cancels"])
-                    ),
-                    (
-                        "a cancel racing a job's start withdraws it or lets it end the wait, never both, and the waiter reads that wait's outcome, on 1 and 4 carriers",
-                        func(): races(probes, "withdraw_race")
-                    ),
-                    (
-                        "a cancel racing a job's end never reaches the next job, and each helper holds two descriptors, on 1 and 4 carriers",
-                        func(): races(probes, "stale_cancel")
-                    ),
-                    (
-                        "file-read jobs hold the cap, so a bounded job submitted behind 16 of them queues",
-                        func(): passes_on_both(probes, ["file_read_counts"])
-                    ),
-                    (
-                        "a file-read job that leaves the cap passes its place, and the queued job runs while it still runs",
-                        func(): passes_on_both(probes, ["uncap_passes_place"])
-                    ),
-                    (
-                        "a file-read job cancelled while it counts is signalled, and once it leaves the cap its wait sees the cancel",
-                        func(): passes_on_both(probes, ["cancel_before_uncap"])
-                    ),
-                    (
-                        "a cancelled file-read job that never leaves the cap runs to its end, and the next job is not cancelled",
-                        func(): passes_on_both(probes, ["file_read_ignores_cancel"])
-                    ),
-                    (
-                        "a job other than a running file read that leaves the cap stops the program",
-                        func(): stops(sanitized, "uncap_bounded", UNCAP_MESSAGE)
-                    ),
-                    (
-                        "a job submitted before the pool starts stops the program",
-                        func(): stops(sanitized, "before_start", BEFORE_START_MESSAGE)
-                    ),
-                    (
-                        "a helper whose thread cannot start stops the program",
-                        func(): stops(sanitized, "thread_fails", THREAD_FAILURE_MESSAGE)
-                    ),
-                    (
-                        "a helper whose cancel pipe cannot be made stops the program",
-                        func(): stops(sanitized, "pipe_fails", PIPE_FAILURE_MESSAGE)
-                    ),
-                    (
-                        "a job whose wait another party ended stops the program",
-                        func(): stops(sanitized, "ended_elsewhere", ENDED_ELSEWHERE_MESSAGE)
-                    ),
-                    (
-                        "cancelling a job that was never submitted stops the program",
-                        func(): stops(sanitized, "cancel_unsubmitted", UNSUBMITTED_MESSAGE)
-                    ),
-                    (
-                        "a cancelled job that reads its cancel descriptor stops the program rather than hang its helper",
-                        func(): stops(sanitized, "drain_consumed", DRAIN_MESSAGE)
+                tests = passing_cases()
+                    .map(
+                        pure func(passing: (String, List[ProbeRun])): (
+                            passing[0],
+                            func(): passes_runs(probes, passing[1])
+                        )
                     )
-                ]
+                    .concat([
+                        (
+                            "a job other than a running file read that leaves the cap stops the program",
+                            func(): stops(sanitized, "uncap_bounded", UNCAP_MESSAGE)
+                        ),
+                        (
+                            "a job submitted before the pool starts stops the program",
+                            func(): stops(sanitized, "before_start", BEFORE_START_MESSAGE)
+                        ),
+                        (
+                            "a helper whose thread cannot start stops the program",
+                            func(): stops(sanitized, "thread_fails", THREAD_FAILURE_MESSAGE)
+                        ),
+                        (
+                            "a helper whose cancel pipe cannot be made stops the program",
+                            func(): stops(sanitized, "pipe_fails", PIPE_FAILURE_MESSAGE)
+                        ),
+                        (
+                            "a job whose wait another party ended stops the program",
+                            func(): stops(sanitized, "ended_elsewhere", ENDED_ELSEWHERE_MESSAGE)
+                        ),
+                        (
+                            "cancelling a job that was never submitted stops the program",
+                            func(): stops(sanitized, "cancel_unsubmitted", UNSUBMITTED_MESSAGE)
+                        ),
+                        (
+                            "a cancelled job that reads its cancel descriptor stops the program rather than hang its helper",
+                            func(): stops(sanitized, "drain_consumed", DRAIN_MESSAGE)
+                        )
+                    ])
             }

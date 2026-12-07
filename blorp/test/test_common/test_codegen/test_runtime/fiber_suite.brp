@@ -5,16 +5,32 @@ import:
     ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME, RELEASE_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
-    ../../../driver/file_access: write_file
-    ../../../driver/harness: CCompiler, ending, isolated, run_expecting
+    ../../../driver/harness: CCompiler, ending, isolated
     ../../../driver/reports: without_peak_heap
+    ./threaded_probes:
+        ProbeRun,
+        RuntimeProbe,
+        build_probe,
+        counted,
+        run_with,
+        runs_of,
+        thread_sanitized,
+        write_runtimes
 
 
-private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 60000
 
 
-private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/fiber_test.c"
+private PROBE: RuntimeProbe = {
+    name = "fiber_probe",
+    source = "blorp/test/test_common/test_codegen/test_runtime/fixtures/fiber_test.c",
+    runtimes = [
+        ("memory_runtime.c", MEMORY_RUNTIME),
+        ("release_runtime.c", RELEASE_RUNTIME),
+        ("thread_runtime.c", THREAD_RUNTIME),
+        ("fiber_runtime.c", KERNEL_LOCK_RUNTIME + FIBER_RUNTIME)
+    ]
+}
 
 
 -- The sanitized probe runs under ASan and UBSan, with memory diagnostics for
@@ -107,37 +123,10 @@ private record Ending {
 }
 
 
-private func build_probe(
-    c_compiler: CCompiler,
-    directory: String,
-    name: String,
-    flags: List[String]
-) -> Result[String, String]:
-    executable = directory + "/" + name
-
-    command ?= isolated(
-        c_compiler.path,
-        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", c_compiler.stack_probe]
-            .concat(flags)
-            .concat(["-I", directory, PROBE_SOURCE, "-o", executable]),
-        COMPILE_TIMEOUT_MS
-    )
-
-    built ?= run_expecting("fiber native build", command, 0)
-
-    if built.stderr == "":
-        Ok(executable)
-    else:
-        Err("fiber native build: " + built.stderr)
-
-
 private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
-    _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
-    _ ?= write_file(directory + "/release_runtime.c", RELEASE_RUNTIME)
-    _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
-    _ ?= write_file(directory + "/fiber_runtime.c", KERNEL_LOCK_RUNTIME + FIBER_RUNTIME)
-    sanitized ?= build_probe(c_compiler, directory, "fiber_probe", SANITIZED)
-    optimized ?= build_probe(c_compiler, directory, "fiber_probe_optimized", OPTIMIZED)
+    _ ?= write_runtimes(directory, PROBE)
+    sanitized ?= build_probe(c_compiler, directory, PROBE, "", SANITIZED)
+    optimized ?= build_probe(c_compiler, directory, PROBE, "_optimized", OPTIMIZED)
     Ok({ sanitized = sanitized, optimized = optimized })
 
 
@@ -283,16 +272,48 @@ private func stops(executable: String, mode: String, message: String) -> Bool:
     report(matches(executable, [mode], False, Signaled(ABORT_SIGNAL), message))
 
 
--- `mode` passes on both probes with each of `counts` as its second argument.
-private func passes_each(probes: Probes, mode: String, counts: List[String]) -> Bool:
+-- Each of `runs` passes on both probes; the first failure is reported.
+private func passes_runs(probes: Probes, runs: List[ProbeRun]) -> Bool:
     var checked: Result[Void, String] = Ok(void)
 
     for executable in [probes.sanitized, probes.optimized]:
-        for count in counts:
+        for run in runs:
             if checked.is_ok():
-                checked = matches(executable, [mode, count], False, Exited(0), "")
+                checked = matches(executable, run.arguments, False, Exited(0), "")
 
     report(checked)
+
+
+-- The cases whose threads race, each with its runs, which the ASan and -O2
+-- probes run, and ThreadSanitizer too.
+private pure func racing_cases() -> List[(String, List[ProbeRun])]:
+    [
+        (
+            "the kernel lock keeps exact totals on 4 and 8 threads",
+            counted("lock_totals", LOCK_THREADS)
+        ),
+        (
+            "a thread ending a wait while its fiber parks loses no wake, and the fiber reads that wait's outcome, on 1 and 4 carriers",
+            counted("wake_race", RACE_CARRIERS)
+        ),
+        (
+            "of four parties racing to end each of 100,000 waits exactly one wins, and its fiber reads the winner's outcome, on 1 and 4 carriers",
+            counted("claim_race", RACE_CARRIERS)
+        ),
+        ("a notify racing the idle wait is never lost", [run_with(["idle_race"])])
+    ]
+
+
+-- The racing cases, under ThreadSanitizer.
+func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    thread_sanitized(
+        "Fiber runtime under ThreadSanitizer",
+        c_compiler,
+        directory,
+        PROBE,
+        ["-DBLORP_MEMORY_DIAGNOSTICS=0"],
+        runs_of(racing_cases())
+    )
 
 
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
@@ -347,10 +368,6 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                         func(): passes_on_both(probes, "backtrace")
                     ),
                     (
-                        "the kernel lock keeps exact totals on 4 and 8 threads",
-                        func(): passes_each(probes, "lock_totals", LOCK_THREADS)
-                    ),
-                    (
                         "a thread waiting for the kernel lock sleeps",
                         func(): passes(probes.optimized, "lock_sleeps")
                     ),
@@ -365,18 +382,6 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                     (
                         "a wait ends once, and a party holding an earlier generation never ends a later wait",
                         func(): passes_on_both(probes, "stale")
-                    ),
-                    (
-                        "a thread ending a wait while its fiber parks loses no wake, and the fiber reads that wait's outcome, on 1 and 4 carriers",
-                        func(): passes_each(probes, "wake_race", RACE_CARRIERS)
-                    ),
-                    (
-                        "of four parties racing to end each of 100,000 waits exactly one wins, and its fiber reads the winner's outcome, on 1 and 4 carriers",
-                        func(): passes_each(probes, "claim_race", RACE_CARRIERS)
-                    ),
-                    (
-                        "a notify racing the idle wait is never lost",
-                        func(): passes_on_both(probes, "idle_race")
                     ),
                     ("an idle thread sleeps", func(): passes(probes.optimized, "idle_sleeps")),
                     (
@@ -439,5 +444,12 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                         "a fiber that another fiber resumed parking stops the program",
                         func(): stops(sanitized, "parked_by_fiber", PARKED_BY_FIBER_MESSAGE)
                     )
-                ]
+                ].concat(
+                    racing_cases().map(
+                        pure func(racing: (String, List[ProbeRun])): (
+                            racing[0],
+                            func(): passes_runs(probes, racing[1])
+                        )
+                    )
+                )
             }

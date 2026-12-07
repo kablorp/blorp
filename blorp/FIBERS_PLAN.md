@@ -1746,8 +1746,9 @@ before 5b, since user code runs on fibers from 5b on:
   fixes are in; it lands with C.
 - **B. The race tests reject a stale outcome:** an outcome encodes its
   generation and party. Landed as `5624ebccd`.
-- **C. A ThreadSanitizer gate in CI:** `make -C blorp test-runtime-tsan`.
-  Its review's fixes are in progress.
+- **C. A ThreadSanitizer gate in CI:** `make -C blorp test-runtime-tsan`,
+  which derives each threaded suite's TSan runs from its racing cases. Both
+  reviews' fixes are in; it lands after A.
 
 A and C are on `claude/fiber-safety`, rebased onto main. Both reviews'
 findings, and the steps to land them, are in the main checkout's ignored
