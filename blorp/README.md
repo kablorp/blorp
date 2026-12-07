@@ -1868,6 +1868,10 @@ print `missing input`, `unknown operation`, `invalid integer` or
 `invalid float` and exit 1. They check the operation first, then each operand
 in order, and ignore extra arguments.
 
+For structured flags, options, positionals, and automatic `-h`/`--help` text,
+import `argparse` and pass `args.drop(1)` to `spec.parse(arguments)` (see the
+[standard library README](standard_library/README.md#argparse)).
+
 #### Current directory
 
 `environment: get_current_directory` is the impure

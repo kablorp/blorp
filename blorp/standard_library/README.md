@@ -32,6 +32,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
+| `argparse` | pure CLI argument parser (`Parser`, `ParsedArgs`, `ParseOutcome`, `SpecError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
@@ -1372,6 +1373,50 @@ Syntax and semantics:
 - `GlobError` is a fixed `Stringable` union carrying the zero-based UTF-8 byte
   offset: `UnclosedClass(Int)`, `EmptyClass(Int)`, `ReversedRange(Int)`,
   `TrailingEscape(Int)`, and `InvalidDoubleStar(Int)`.
+
+### Argparse
+
+Explicitly import `argparse` for a pure, zero-permission command-line parser
+(not in the prelude):
+
+```blorp
+import:
+    argparse as cli: ArgumentError, ParseOutcome, ParsedArgs, Parser, SpecError
+
+spec = cli
+    .parser("mytool", "Scan source files.")
+    .flag("verbose", Some("v"), "show detailed progress")
+    .option("output", Some("o"), "FILE", "write report to FILE")
+    .repeated_option("exclude", Some("e"), "GLOB", "skip matching paths")
+    .positional("target", "root directory")
+    .variadic_positional("extra", "additional paths")
+```
+
+Pass `args.drop(1)` (without `argv[0]`) to `spec.parse(arguments)`.
+
+| Function | Contract |
+| --- | --- |
+| `parser(program, summary) -> Parser` | New immutable spec with built-in `-h`/`--help`. |
+| `flag(spec, long, short, help) -> Parser` | Boolean flag (`--long`, optional `-s`); repeated uses are idempotent; rejects `--long=val`. |
+| `option(spec, long, short, placeholder, help) -> Parser` | Single value (`--long VAL`, `--long=VAL`, `-s VAL`, `-s=VAL`, `-sVAL`); rejects duplicates. |
+| `repeated_option(spec, long, short, placeholder, help) -> Parser` | Repeatable value option collecting values in order. |
+| `positional`, `optional_positional`, `variadic_positional(spec, name, help) -> Parser` | Required, optional, and trailing zero-or-more positional arguments. |
+| `validate(spec) -> Result[Void, SpecError]` | Checks specification invariants (also run automatically by `parse`). |
+| `help_text(spec) -> String` | Renders deterministic `usage:` / `arguments:` / `options:` text (always listing `-h, --help`) without a trailing newline. |
+| `parse(spec, arguments) -> Result[ParseOutcome, ArgumentError]` | Parses `arguments` with interleaved options/positionals, `--` end-of-options, lone `"-"` as positional, bundled short flags/trailing value option, and unconditional option value consumption (e.g. `--delta -5`). `-h`/`--help` before `--` (except as an option's value) returns `Ok(HelpRequested(spec.help_text()))`. |
+| `has_flag(parsed, name) -> Bool` | True when flag `name` was passed. |
+| `option_value(parsed, name) -> Option[String]`, `option_values(parsed, name) -> List[String]` | Single/last value or all values in order. |
+| `positional_value(parsed, name) -> Option[String]`, `positional_values(parsed, name) -> List[String]`, `all_positionals(parsed) -> List[String]` | Bound positional values or all positionals in command-line order. |
+
+`ParseOutcome` is either `Parsed(ParsedArgs)` or `HelpRequested(String)`.
+`SpecError` is a fixed `Stringable` union (`EmptyOptionName`,
+`InvalidOptionName`, `InvalidShortName`, `ReservedHelpName`,
+`DuplicateOptionName`, `DuplicateShortName`, `EmptyPositionalName`,
+`DuplicatePositionalName`, `RequiredAfterOptional`, `PositionalAfterVariadic`).
+`ArgumentError` is a `Stringable` union (`InvalidSpec(SpecError)`,
+`UnknownOption(String)`, `MissingValue(String)`, `UnexpectedValue(String)`,
+`DuplicateOption(String)`, `MissingPositional(String)`,
+`UnexpectedPositional(String)`).
 
 ### Test registration
 
