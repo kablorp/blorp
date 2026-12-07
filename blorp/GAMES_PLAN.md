@@ -2206,6 +2206,7 @@ precedence" was not decidable. Operators need:
   count bytes.
 - **The grammar's `comment_byte` changes.**
 - **Recommended.**
+- **Landed (2026-12-06):** Unified `--` comments and `---` doc blocks on valid UTF-8 excluding Unicode 16.0 non-ASCII `Cc` (`U+0080..U+009F`, including `U+0085`), `Zl`/`Zp` (`U+2028`, `U+2029`), and `Cf` (bidi controls, ZWJ/ZWNJ/ZWSP, BOM, soft hyphen, tags); diagnostic columns in `report.brp` and readonly-module LSP diagnostic locations now count 1-based Unicode scalar values.
 
 **G20. One-line `if`.** Rejected and removed (Keith, 2026-12-06: "I don't want one-line if, so we can remove it from plans").
 
@@ -2438,7 +2439,7 @@ used in the standard library. That needs to be checked" (G35, revision
 | G16 | Prelude constructors need no expected type; `==` types its untyped side | landed (2026-12-06) |
 | G17 | No `and`/`or`/`not` operators; a help line for the precedence trap | decided |
 | G18 | Constant patterns by resolution; no byte literals | yes |
-| G19 | UTF-8 in comments, with the listed exclusions | yes |
+| G19 | UTF-8 in comments, with the listed exclusions | landed (2026-12-06) |
 | G20 | One-line `if`, as an expression and as a statement | rejected, removed (Keith, 2026-12-06) |
 | G21 | `?=` on an Option; still not inside `if`, `match` or loops | landed (2026-12-06) |
 | G22 | The chain rule: keep 2-call chains breaking; break operator chains at the operator and indent each operand's chain under it | (b) decided (Keith, 2026-12-06) |

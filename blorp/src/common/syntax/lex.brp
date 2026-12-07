@@ -143,10 +143,137 @@ private SEPARATING_TAB: ErrorText = {
 }
 
 
-private COMMENT_BYTE: ErrorText = {
-    message = "unsupported byte in comment",
-    help = "use ASCII bytes in single-line comments"
+private COMMENT_INVALID_UTF8: ErrorText = {
+    message = "invalid UTF-8 in comment",
+    help = "save the source file as valid UTF-8; comments accept valid UTF-8 scalars"
 }
+
+
+private DOC_BLOCK_INVALID_UTF8: ErrorText = {
+    message = "invalid UTF-8 in documentation block",
+    help = "save the source file as valid UTF-8; comments accept valid UTF-8 scalars"
+}
+
+
+private HEX_DIGITS: String = "0123456789ABCDEF"
+
+-- Unicode 16.0 scalar bounds used by `comment_scalar_error` (precondition: scalar >= 128).
+private UNICODE_C1_END: Int = 159 -- U+009F
+private UNICODE_NEL: Int = 133 -- U+0085
+private UNICODE_SOFT_HYPHEN: Int = 173 -- U+00AD
+private UNICODE_FIRST_CF_AFTER_LATIN: Int = 1536 -- U+0600
+private UNICODE_LINE_SEPARATOR: Int = 8232 -- U+2028
+private UNICODE_PARAGRAPH_SEPARATOR: Int = 8233 -- U+2029
+private UNICODE_AFTER_FORMAT_BLOCK: Int = 8304 -- U+2070
+private UNICODE_BOM: Int = 65279 -- U+FEFF
+
+
+private pure func scalar_hex(scalar: Int) -> String:
+    var remaining: Int = scalar
+    var digits: String = ""
+    var count: Int = 0
+
+    while (remaining > 0).or(count < 4):
+        nibble = remaining % 16
+
+        digit = match HEX_DIGITS.slice(nibble, nibble + 1):
+            Some(text): text
+            None: "0"
+
+        digits = text_utils.concat(digit, digits)
+        remaining = remaining / 16
+        count = count + 1
+
+    digits
+
+
+private pure func comment_place(in_doc_block: Bool) -> String:
+    if in_doc_block:
+        "documentation block"
+    else:
+        "comment"
+
+
+private pure func line_separator_error(scalar: Int, in_doc_block: Bool) -> ErrorText:
+    place = comment_place(in_doc_block)
+
+    {
+        message = "Unicode line separator U+${scalar_hex(scalar)} is not allowed in a ${place}",
+        help = "replace it with an LF line break or remove it; only LF ends a line"
+    }
+
+
+private pure func format_character_error(scalar: Int, in_doc_block: Bool) -> ErrorText:
+    place = comment_place(in_doc_block)
+
+    {
+        message = "invisible format character U+${scalar_hex(scalar)} is not allowed in a ${place}",
+        help = "remove the Unicode format character; comments disallow invisible joiners, zero-width spaces and format controls"
+    }
+
+
+private pure func scalar_within(scalar: Int, first: Int, last: Int) -> Bool:
+    (scalar >= first).and(scalar <= last)
+
+
+-- Rejects non-ASCII (`scalar >= 128`) Unicode 16.0 General Categories Cc
+-- (U+0080..U+009F, including NEL U+0085), Zl/Zp (U+2028, U+2029), and Cf
+-- (bidirectional controls, zero-width joiners/spaces, BOM, soft hyphen, tags).
+private pure func comment_scalar_error(scalar: Int, in_doc_block: Bool) -> Option[ErrorText]:
+    if scalar <= UNICODE_C1_END:
+        if scalar == UNICODE_NEL:
+            Some(line_separator_error(scalar, in_doc_block))
+        else:
+            place = comment_place(in_doc_block)
+
+            Some({
+                message = "control character U+${scalar_hex(scalar)} is not allowed in a ${place}",
+                help = "remove the C1 control character (U+0080..U+009F) from the ${place}"
+            })
+    else if scalar < UNICODE_FIRST_CF_AFTER_LATIN:
+        if scalar == UNICODE_SOFT_HYPHEN:
+            Some(format_character_error(scalar, in_doc_block))
+        else:
+            None
+    else if (scalar >= UNICODE_AFTER_FORMAT_BLOCK).and(scalar < UNICODE_BOM):
+        None
+    else if (
+        (scalar == 1564) -- U+061C ARABIC LETTER MARK
+            .or(scalar_within(scalar, 8206, 8207)) -- U+200E..U+200F LRM, RLM
+            .or(scalar_within(scalar, 8234, 8238)) -- U+202A..U+202E LRE..RLO
+            .or(scalar_within(scalar, 8294, 8297)) -- U+2066..U+2069 LRI..PDI
+    ):
+        place = comment_place(in_doc_block)
+
+        Some({
+            message = "bidirectional control U+${scalar_hex(scalar)} is not allowed in a ${place}",
+            help = "remove the bidirectional control character; comments forbid hidden text-direction overrides"
+        })
+    else if (scalar == UNICODE_LINE_SEPARATOR).or(scalar == UNICODE_PARAGRAPH_SEPARATOR):
+        Some(line_separator_error(scalar, in_doc_block))
+    else if (
+        scalar_within(scalar, 1536, 1541) -- U+0600..U+0605
+            .or(scalar == 1757) -- U+06DD
+            .or(scalar == 1807) -- U+070F
+            .or(scalar_within(scalar, 2192, 2193)) -- U+0890..U+0891
+            .or(scalar == 2274) -- U+08E2
+            .or(scalar == 6158) -- U+180E MVS
+            .or(scalar_within(scalar, 8203, 8205)) -- U+200B..U+200D ZWSP, ZWNJ, ZWJ
+            .or(scalar_within(scalar, 8288, 8292)) -- U+2060..U+2064 WJ, invisible ops
+            .or(scalar_within(scalar, 8298, 8303)) -- U+206A..U+206F deprecated Cf
+            .or(scalar == UNICODE_BOM) -- U+FEFF BOM / ZWNBSP
+            .or(scalar_within(scalar, 65529, 65531)) -- U+FFF9..U+FFFB interlinear
+            .or(scalar == 69821) -- U+110BD
+            .or(scalar == 69837) -- U+110CD
+            .or(scalar_within(scalar, 78896, 78911)) -- U+13430..U+1343F
+            .or(scalar_within(scalar, 113824, 113827)) -- U+1BCA0..U+1BCA3
+            .or(scalar_within(scalar, 119155, 119162)) -- U+1D173..U+1D17A
+            .or(scalar == 917505) -- U+E0001 language tag
+            .or(scalar_within(scalar, 917536, 917631)) -- U+E0020..U+E007F tags
+    ):
+        Some(format_character_error(scalar, in_doc_block))
+    else:
+        None
 
 
 private UNSUPPORTED_CHARACTER: ErrorText = {
@@ -531,40 +658,58 @@ private fixed record Utf8Scalar {
 }
 
 
+-- A validated UTF-8 scalar and the byte offset immediately after its encoding.
+private fixed record DecodedScalar {
+    scalar: Int,
+    end: Int
+}
+
+
 -- Accumulates the remaining continuation bytes, at most three.
-private pure func utf8_scalar(text: SourceText, partial: Utf8Scalar) -> Result[Int, Diagnostic]:
+private pure func utf8_scalar(
+    text: SourceText,
+    partial: Utf8Scalar,
+    invalid_error: ErrorText
+) -> Result[Int, Diagnostic]:
     if partial.cursor == partial.end:
         Ok(partial.scalar)
     else:
         match text.bytes.byte_at(partial.cursor):
             None:
-                Err(error_at(text, partial.start, text.bytes.length(), INVALID_UTF8))
+                Err(error_at(text, partial.start, text.bytes.length(), invalid_error))
             Some(byte):
                 if byte.within(UTF8_CONTINUATION_START, UTF8_CONTINUATION_END):
                     payload = (byte - UTF8_CONTINUATION_START).to_int()
                     shifted = partial.scalar * UTF8_CONTINUATION_RADIX
                     next = partial.cursor + 1
-                    text.utf8_scalar({ partial | cursor = next, scalar = shifted + payload })
+
+                    text.utf8_scalar(
+                        { partial | cursor = next, scalar = shifted + payload },
+                        invalid_error
+                    )
                 else:
-                    Err(byte_error(text, partial.cursor, INVALID_UTF8))
+                    Err(byte_error(text, partial.cursor, invalid_error))
 
 
--- Validates the scalar whose lead byte is at `start` and returns its end.
--- Byte access does not decode or re-encode the source; the token retains it.
-private pure func utf8_end(text: SourceText, start: Int, lead: UInt8) -> Result[Int, Diagnostic]:
+-- Validates the scalar whose lead byte is at `start` and returns both its value
+-- and its ending byte offset.
+private pure func utf8_decoded(
+    text: SourceText,
+    start: Int,
+    lead: UInt8,
+    invalid_error: ErrorText
+) -> Result[DecodedScalar, Diagnostic]:
     match lead.utf8_form():
         None:
-            Err(byte_error(text, start, INVALID_UTF8))
+            Err(byte_error(text, start, invalid_error))
         Some(form):
             end = start + form.width
             payload = (lead - form.lead_marker).to_int()
 
-            match text.utf8_scalar({
-                start = start,
-                cursor = start + 1,
-                end = end,
-                scalar = payload
-            }):
+            match text.utf8_scalar(
+                { start = start, cursor = start + 1, end = end, scalar = payload },
+                invalid_error
+            ):
                 Ok(scalar):
                     -- `within` takes bytes; this range is on an Int scalar value.
                     if (
@@ -576,11 +721,19 @@ private pure func utf8_end(text: SourceText, start: Int, lead: UInt8) -> Result[
                                 )
                             )
                     ):
-                        Err(error_at(text, start, end, INVALID_UTF8))
+                        Err(error_at(text, start, end, invalid_error))
                     else:
-                        Ok(end)
+                        Ok({ scalar = scalar, end = end })
                 Err(error):
                     Err(error)
+
+
+-- Validates the scalar whose lead byte is at `start` and returns its end.
+-- Byte access does not decode or re-encode the source; the token retains it.
+private pure func utf8_end(text: SourceText, start: Int, lead: UInt8) -> Result[Int, Diagnostic]:
+    match text.utf8_decoded(start, lead, INVALID_UTF8):
+        Ok(decoded): Ok(decoded.end)
+        Err(error): Err(error)
 
 
 -- Validates one raw String byte or UTF-8 scalar at `position`.
@@ -1253,19 +1406,56 @@ private pure func quoted_tokens(
     Ok({ tokens = tokens, end = end })
 
 
--- A comment holds ASCII bytes other than CR, up to the LF or EOF ending its line.
-private pure func comment_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
-    var end: Int = start + 2
+-- Scans a `--` comment or `---` documentation line from `start` up to its LF
+-- or EOF, admitting ASCII bytes (except CR) and valid UTF-8 scalars outside
+-- the disallowed Unicode control/separator/format set.
+private pure func comment_line_end(
+    text: SourceText,
+    start: Int,
+    in_doc_block: Bool
+) -> Result[Int, Diagnostic]:
+    var cursor: Int = start
+    var failure: Option[Diagnostic] = None
+    length = text.bytes.length()
 
-    while (end < text.bytes.length()).and(text.comment_continues(end)):
-        end = end + 1
-
-    if (end == text.bytes.length()).or(text.byte_is(end, ASCII_LF)):
-        Ok(end)
-    else if text.byte_is(end, ASCII_CR):
-        Err(byte_error(text, end, LINE_ENDING))
+    invalid_utf8 = if in_doc_block:
+        DOC_BLOCK_INVALID_UTF8
     else:
-        Err(byte_error(text, end, COMMENT_BYTE))
+        COMMENT_INVALID_UTF8
+
+    while cursor < length:
+        match text.bytes.byte_at(cursor):
+            None:
+                break
+            Some(byte):
+                if byte == ASCII_LF:
+                    break
+                else if byte == ASCII_CR:
+                    failure = Some(byte_error(text, cursor, LINE_ENDING))
+                    break
+                else if byte <= ASCII_DEL:
+                    cursor = cursor + 1
+                else:
+                    match text.utf8_decoded(cursor, byte, invalid_utf8):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok(decoded):
+                            match comment_scalar_error(decoded.scalar, in_doc_block):
+                                Some(problem):
+                                    failure = Some(error_at(text, cursor, decoded.end, problem))
+                                    break
+                                None:
+                                    cursor = decoded.end
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(cursor)
+
+
+-- A `--` comment runs from after `--` up to the LF or EOF ending its line.
+private pure func comment_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
+    text.comment_line_end(start + 2, False)
 
 
 -- A comment after code on its line. `--` directly after a name, a literal,
@@ -1293,16 +1483,6 @@ private pure func code_comment_end(
         text.comment_end(cursor)
 
 
-private pure func comment_continues(text: SourceText, position: Int) -> Bool:
-    match text.bytes.byte_at(position):
-        Some(code):
-            (code <= ASCII_DEL)
-                .and(code != ASCII_LF)
-                .and(code != ASCII_CR)
-        None:
-            False
-
-
 private pure func comment_starts(text: SourceText, cursor: Int) -> Bool:
     text
         .byte_is(cursor, ASCII_MINUS)
@@ -1322,35 +1502,14 @@ private pure func fence_at(text: SourceText, start: Int) -> Bool:
 
 
 -- The start of the line after the one at `start`, or the end of the source.
--- Documentation text admits any byte but CR.
 private pure func next_line_start(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
     end ?= text.documentation_line_end(start)
     Ok((end + 1).min(text.bytes.length()))
 
 
--- The LF ending the line at `start`, or the end of the source.
+-- The LF ending the documentation line at `start`, or the end of the source.
 private pure func documentation_line_end(text: SourceText, start: Int) -> Result[Int, Diagnostic]:
-    var end: Int = start
-
-    while (
-        (end < text.bytes.length())
-            .and(
-                text
-                    .byte_is(end, ASCII_LF)
-                    .not()
-            )
-            .and(
-                text
-                    .byte_is(end, ASCII_CR)
-                    .not()
-            )
-    ):
-        end = end + 1
-
-    if text.byte_is(end, ASCII_CR):
-        Err(byte_error(text, end, LINE_ENDING))
-    else:
-        Ok(end)
+    text.comment_line_end(start, True)
 
 
 -- A documentation block opens at the fence line at `fence` and ends at the LF

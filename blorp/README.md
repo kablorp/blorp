@@ -121,8 +121,9 @@ formatter from `git blame`.
 
 The layout rules:
 
-- Four-space indentation, lines wrapped at 100 columns. LF line endings and
-  one final newline. A trailing comment is never moved, even past the width.
+- Four-space indentation, lines wrapped at 100 columns (counting Unicode scalar
+  values). LF line endings and one final newline. A trailing comment is never
+  moved, even past the width.
 - Imports are sorted: library modules, then relative paths, each
   alphabetical. The names inside one selection keep their written order. A
   comment on an import's line, or directly above it, moves with it.
@@ -194,12 +195,21 @@ A declaration starts at column 1. A block is indented deeper than its header,
 by any amount. An indentation prefix is tabs only or groups of four spaces,
 and a dedent must land on an open level. Blank and comment lines may appear
 anywhere and have no layout meaning. Lines end in LF. CR is rejected, and so
-are non-ASCII bytes outside String literals and documentation blocks.
+are non-ASCII bytes outside String literals, comments and documentation blocks.
 
 `--` starts a comment that runs to the end of the line, except directly after
 a value (a name, a literal, `void`, `)`, `]` or `}`), where it is rejected so
 that `a--1` never reads as `a` and a comment. A line holding only `---` at
-column 1 opens a documentation block, which the next such line closes.
+column 1 opens a documentation block, which the next such line closes. Comments
+and documentation blocks accept valid UTF-8 scalars except C1 controls
+(`U+0080..U+009F`, including `U+0085`), Unicode line and paragraph separators
+(`U+2028`, `U+2029`), and Unicode 16.0 format characters (General Category `Cf`,
+including bidirectional controls, zero-width joiners and spaces, soft hyphens,
+BOM, and tag characters — so single-scalar emoji are allowed while ZWJ-joined
+emoji sequences are rejected). Diagnostic locations (`path:line:column`) and
+the formatter's 100-column width count Unicode scalar values (1-based for
+diagnostics), while LSP wire positions count 0-based UTF-8 bytes when negotiated
+and UTF-16 code units otherwise.
 
 An expression stays on one line, except that a line break inside an open
 bracket continues it. A newline after an operator ends the expression, so wrap
@@ -2344,9 +2354,11 @@ text. A language server reads its headers with `read_line` and its body with
 for an editor to start; it takes no arguments, not even `--stdio`. The VS Code
 extension in [`editor/vscode`](../editor/vscode/README.md) starts it. It
 publishes each analysis's errors as diagnostics, as `blorp compile` would
-report them, without needing `main`. Positions count UTF-8 bytes when the
-editor offers them and UTF-16 units otherwise, and LF, CRLF and a lone CR each
-end a line. The editor sends each open file's whole text with every change.
+report them, without needing `main`. Positions count UTF-8 bytes when the editor offers them and UTF-16 units
+otherwise, and LF, CRLF and a lone CR each end a line. Embedded `path:line:column`
+prefixes for read-only library and package diagnostics count 1-based Unicode
+scalar values, matching `blorp compile`. The editor sends each open file's whole
+text with every change.
 Header field names are case-insensitive; repeating `Content-Length` ends the
 session with a framing error even when its spellings differ in case.
 

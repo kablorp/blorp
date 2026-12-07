@@ -1,0 +1,464 @@
+---
+G19: valid UTF-8 in `--` line comments and `---` documentation blocks, with
+exclusions for C1 controls, Unicode line/paragraph separators, bidirectional
+controls, and Unicode 16.0 format characters (General Category Cf).
+---
+import:
+    bool: and
+    int as int_ops
+    string as string_ops
+    test: TestSuite
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/source: module_source, root_module_id
+    ./test_lex: trace
+
+
+private BIDI_HELP: String = "remove the bidirectional control character; comments forbid hidden text-direction overrides"
+
+
+private LINE_SEP_HELP: String = "replace it with an LF line break or remove it; only LF ends a line"
+
+
+private FORMAT_HELP: String = "remove the Unicode format character; comments disallow invisible joiners, zero-width spaces and format controls"
+
+
+private pure func rejects(
+    source: String,
+    start: Int,
+    end: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match lex(module_source(root_module_id()), source, PROGRAM_NAMES.names):
+        Ok(_):
+            False
+        Err(failure):
+            int_ops.equals(failure.error.span.start, start)
+                .and(int_ops.equals(failure.error.span.end, end))
+                .and(string_ops.equals(failure.error.message, message))
+                .and(string_ops.equals(failure.error.help, help))
+
+
+private pure func rejects_comment_scalar(
+    codepoint: Int,
+    width: Int,
+    message: String,
+    help: String
+) -> Bool:
+    match string_ops.from_codepoint(codepoint):
+        None:
+            False
+        Some(ch):
+            comment_ok = rejects("--a${ch}b\n0", 3, 3 + width, message, help)
+            doc_message = message.replace_comment_place()
+            doc_help = help.replace_comment_place()
+            doc_ok = rejects("---\na${ch}b\n---\n0", 5, 5 + width, doc_message, doc_help)
+            comment_ok.and(doc_ok)
+
+
+private pure func replace_comment_place(text: String) -> String:
+    -- Build the doc-block diagnostic string from the line-comment one for cases
+    -- where the phrasing switches "comment" to "documentation block".
+    if text.equals("remove the C1 control character (U+0080..U+009F) from the comment"):
+        "remove the C1 control character (U+0080..U+009F) from the documentation block"
+    else if text.ends_with_comment():
+        match text.slice(0, text.length() - 7):
+            Some(prefix): "${prefix}documentation block"
+            None: text
+    else:
+        text
+
+
+private pure func ends_with_comment(text: String) -> Bool:
+    if text.length() < 7:
+        False
+    else:
+        match text.slice(text.length() - 7, text.length()):
+            Some(tail): tail.equals("comment")
+            None: False
+
+
+private pure func accepts_scalar(codepoint: Int) -> Bool:
+    match string_ops.from_codepoint(codepoint):
+        None:
+            False
+        Some(ch):
+            comment_ok = lex(module_source(root_module_id()), "-- ${ch}\n0", PROGRAM_NAMES.names).is_ok()
+
+            doc_ok = lex(module_source(root_module_id()), "---\n${ch}\n---\n0", PROGRAM_NAMES.names).is_ok()
+
+            comment_ok.and(doc_ok)
+
+
+pure func test_valid_utf8_comments_preserve_spans() -> Bool:
+    -- Byte offsets: `-- ` (3) + e-acute (2) + ` ` (1) + arrow (3) + ` ` (1)
+    -- + neq (3) + ` ` (1) + CJK (3) + ` ` (1) + emoji (4) + `\n` (1) = 23.
+    own_line = string_ops.equals(trace("-- é → ≠ 树 😀\n0"), "integer=0@23:24\nLF@24:24\nEOF@24:24")
+
+    -- Trailing comment and bracket-continuation comment with UTF-8.
+    trailing = string_ops.equals(
+        trace("1 -- café\n2"),
+        "integer=1@0:1\nLF@10:11\ninteger=2@11:12\nLF@12:12\nEOF@12:12"
+    )
+
+    bracket = lex(module_source(root_module_id()), "(\n    -- 注释 😀\n    1\n)", PROGRAM_NAMES.names).is_ok()
+
+    -- Combining accent (`e` + U+0301) and heart with variation selector (U+2764 + U+FE0F).
+    combining_and_spaces = accepts_scalar(160)
+        .and(accepts_scalar(12288))
+        .and(accepts_scalar(769))
+        .and(accepts_scalar(65039))
+        .and(accepts_scalar(172))
+        .and(accepts_scalar(174))
+        .and(accepts_scalar(8202))
+        .and(accepts_scalar(8208))
+        .and(accepts_scalar(8231))
+        .and(accepts_scalar(8239))
+        .and(accepts_scalar(8293))
+        .and(accepts_scalar(8304))
+        .and(accepts_scalar(65278))
+
+    eof_valid = string_ops.equals(trace("--é"), "EOF@4:4")
+
+    eof_rejected: Bool = match string_ops.from_codepoint(8238):
+        None:
+            False
+        Some(rlo):
+            rejects(
+                "--${rlo}",
+                2,
+                5,
+                "bidirectional control U+202E is not allowed in a comment",
+                BIDI_HELP
+            )
+
+    own_line
+        .and(trailing)
+        .and(bracket)
+        .and(combining_and_spaces)
+        .and(eof_valid)
+        .and(eof_rejected)
+
+
+pure func test_bidirectional_controls_rejected() -> Bool:
+    rejects_comment_scalar(
+        1564,
+        2,
+        "bidirectional control U+061C is not allowed in a comment",
+        BIDI_HELP
+    )
+        .and(
+            rejects_comment_scalar(
+                8206,
+                3,
+                "bidirectional control U+200E is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8207,
+                3,
+                "bidirectional control U+200F is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8234,
+                3,
+                "bidirectional control U+202A is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8238,
+                3,
+                "bidirectional control U+202E is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8294,
+                3,
+                "bidirectional control U+2066 is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8297,
+                3,
+                "bidirectional control U+2069 is not allowed in a comment",
+                BIDI_HELP
+            )
+        )
+
+
+pure func test_unicode_line_separators_and_c1_rejected() -> Bool:
+    c1_help = "remove the C1 control character (U+0080..U+009F) from the comment"
+
+    rejects_comment_scalar(
+        133,
+        2,
+        "Unicode line separator U+0085 is not allowed in a comment",
+        LINE_SEP_HELP
+    )
+        .and(
+            rejects_comment_scalar(
+                8232,
+                3,
+                "Unicode line separator U+2028 is not allowed in a comment",
+                LINE_SEP_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8233,
+                3,
+                "Unicode line separator U+2029 is not allowed in a comment",
+                LINE_SEP_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                128,
+                2,
+                "control character U+0080 is not allowed in a comment",
+                c1_help
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                159,
+                2,
+                "control character U+009F is not allowed in a comment",
+                c1_help
+            )
+        )
+
+
+pure func test_format_characters_rejected() -> Bool:
+    rejects_comment_scalar(
+        173,
+        2,
+        "invisible format character U+00AD is not allowed in a comment",
+        FORMAT_HELP
+    )
+        .and(
+            rejects_comment_scalar(
+                1536,
+                2,
+                "invisible format character U+0600 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                1541,
+                2,
+                "invisible format character U+0605 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                1757,
+                2,
+                "invisible format character U+06DD is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                1807,
+                2,
+                "invisible format character U+070F is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                2192,
+                3,
+                "invisible format character U+0890 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                2274,
+                3,
+                "invisible format character U+08E2 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                6158,
+                3,
+                "invisible format character U+180E is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8203,
+                3,
+                "invisible format character U+200B is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8204,
+                3,
+                "invisible format character U+200C is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8205,
+                3,
+                "invisible format character U+200D is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8288,
+                3,
+                "invisible format character U+2060 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                8298,
+                3,
+                "invisible format character U+206A is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                65279,
+                3,
+                "invisible format character U+FEFF is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                65529,
+                3,
+                "invisible format character U+FFF9 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                69821,
+                4,
+                "invisible format character U+110BD is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                78896,
+                4,
+                "invisible format character U+13430 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                113824,
+                4,
+                "invisible format character U+1BCA0 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                119155,
+                4,
+                "invisible format character U+1D173 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                917505,
+                4,
+                "invisible format character U+E0001 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                917536,
+                4,
+                "invisible format character U+E0020 is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+        .and(
+            rejects_comment_scalar(
+                917631,
+                4,
+                "invisible format character U+E007F is not allowed in a comment",
+                FORMAT_HELP
+            )
+        )
+
+
+pure func test_cr_after_utf8_in_comment_and_doc_block() -> Bool:
+    -- `--` (2) + e-acute (2) = byte 4 for `\r`.
+    comment_cr = rejects(
+        "--é\r\n",
+        4,
+        5,
+        "only LF line endings are supported",
+        "replace CRLF or CR line endings with LF"
+    )
+
+    -- `---\n` (4) + e-acute (2) = byte 6 for `\r`.
+    doc_cr = rejects(
+        "---\né\r\n---\n",
+        6,
+        7,
+        "only LF line endings are supported",
+        "replace CRLF or CR line endings with LF"
+    )
+
+    comment_cr.and(doc_cr)
+
+
+TESTS: TestSuite = {
+    description = "UTF-8 comments and Unicode exclusions (G19)",
+    tests = [
+        (
+            "valid UTF-8 in comments and doc blocks preserves spans",
+            test_valid_utf8_comments_preserve_spans
+        ),
+        (
+            "bidirectional controls are rejected in comments and doc blocks",
+            test_bidirectional_controls_rejected
+        ),
+        (
+            "Unicode line separators and C1 controls are rejected",
+            test_unicode_line_separators_and_c1_rejected
+        ),
+        ("Unicode 16.0 format characters are rejected", test_format_characters_rejected),
+        (
+            "CR after valid UTF-8 still reports LINE_ENDING at exact byte",
+            test_cr_after_utf8_in_comment_and_doc_block
+        )
+    ]
+}
