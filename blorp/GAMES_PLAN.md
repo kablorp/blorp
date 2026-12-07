@@ -220,8 +220,8 @@ work is mostly mechanical:
 - **W4,** which is an investigation, in the concurrency plan.
 - **W5,** in its own plan.
 - **W9:** its module and type names need ergonomics input.
-- **G18, G19 and G20,** each a small design with parser or ergonomics input.
-- **G22:** measure the corpus diff first.
+- **G18 and G19,** each a small design with parser or ergonomics input.
+- **G22 (b):** operator-chain layout in the formatter.
 - **W6's infallible system-call form for `fault`.**
 
 W0's `with_alternate_screen` was in this group until its design step,
@@ -2206,18 +2206,7 @@ precedence" was not decidable. Operators need:
 - **The grammar's `comment_byte` changes.**
 - **Recommended.**
 
-**G20. One-line `if`.**
-- **Two forms:**
-  - an expression, `x: UInt8 = if c: 1 else: f(c)`;
-  - a statement, `if c: continue`. The statement is what Python and Rust
-    programmers try first, and both fail today.
-- **Rules:**
-  - each branch is a single expression or a single simple statement;
-  - no nested control forms;
-  - `else if` is decided by the parser input;
-  - the formatter breaks a long one back into a block.
-- **Precedent:** `match` arms are already `Pattern: value` on one line.
-- **Recommended,** with parser input.
+**G20. One-line `if`.** Rejected and removed (Keith, 2026-12-06: "I don't want one-line if, so we can remove it from plans").
 
 **G21. `?=` on an Option.**
 - **The change:** in a function returning `Option`, `?=` on an `Option`
@@ -2258,7 +2247,9 @@ precedence" was not decidable. Operators need:
     operators first, and indent the chain under its operand.
 - **Exempting `.not()` would be a special case.** With no operators (G17),
   the chain rule is the fix.
-- **Recommended: (a),** if the measured diff is acceptable. Otherwise (b).
+- **Decided, Keith 2026-12-06: (b).** Keep 2-call chains breaking across lines
+  and keep parenthesized block headers; break operator chains at the operator
+  and indent each operand's chain under its operand.
 
 **Test failures:**
 - **Today a failing test prints only its name.** A callback is a pure
@@ -2446,9 +2437,9 @@ used in the standard library. That needs to be checked" (G35, revision
 | G17 | No `and`/`or`/`not` operators; a help line for the precedence trap | decided |
 | G18 | Constant patterns by resolution; no byte literals | yes |
 | G19 | UTF-8 in comments, with the listed exclusions | yes |
-| G20 | One-line `if`, as an expression and as a statement | yes, with parser input |
+| G20 | One-line `if`, as an expression and as a statement | rejected, removed (Keith, 2026-12-06) |
 | G21 | `?=` on an Option; still not inside `if`, `match` or loops | yes |
-| G22 | The chain rule: break only when needed, if the diff is acceptable | (a) yes |
+| G22 | The chain rule: keep 2-call chains breaking; break operator chains at the operator and indent each operand's chain under it | (b) decided (Keith, 2026-12-06) |
 | G23 | Structured results from C come back as CBOR in Blorp's profile, decoded by a `cbor` module; structured arguments keep `binary`'s fixed layout; bulk data stays in typed Lists; C never parses | decided |
 | G24 | A write-only C writer, `blorp_cbor_writer.h`, on every adapter's include path | recommended (a) |
 | G25 | The terminal scopes lend a `Terminal`, which `read_input` takes | yes |
