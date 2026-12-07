@@ -19,6 +19,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `bytes`, `string` | byte sequences and text | pure | none |
 | `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure | none |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure | none |
+| `non_empty_list` | `NonEmptyList`, a List statically guaranteed to hold at least one element; an explicit import, not in the prelude | pure | none |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure | none |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
 | `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
@@ -176,7 +177,7 @@ automatic, so a hashed type also has `==`. A hash is never derived.
 String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
 unseeded), UInt8 in `uint8.brp`, Int32 in `int32.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
 Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
-List in `dict.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
+List in `dict.brp`, NonEmptyList in `non_empty_list.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
 Path in `path.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
 Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Date, Time and
 TimeOffset in `toml.brp`, Color and Style in
@@ -404,6 +405,41 @@ A List of `Orderable` elements is `Orderable`: lexicographic, the first differin
 position decides, and a prefix sorts before the longer List. `[1, 2] < [1, 3]`,
 `[1] < [1, 2]`. Incomparable elements such as Float NaN compare false for every
 ordering operator.
+
+### non_empty_list
+
+Importing `non_empty_list: NonEmptyList, non_empty_list, singleton, to_non_empty_list`
+brings in `record NonEmptyList[t] { head: t, tail: List[t] }`, a list statically
+guaranteed to hold at least one element. Because the invariant is structural,
+`values.head`, `last`, and `reduce` are infallible without panics, and `is_empty`
+is intentionally omitted (`values.length() >= 1` always).
+
+Build unannotated values with `singleton(x)` or `non_empty_list(x, xs)` (bare
+record literals require an expected `NonEmptyList[t]` type), or convert a `List`
+with `values.to_non_empty_list()`. If `singleton`, `non_empty_list`, or
+`to_non_empty_list` clash with local names, import via a module alias instead:
+`non_empty_list as nel: NonEmptyList`. Iterate in a `for` loop via
+`for item in values.to_list():`.
+
+| Function | Cost | Meaning |
+| --- | --- | --- |
+| `singleton(value)` | O(1) | One-element `NonEmptyList`. |
+| `non_empty_list(head, tail)` | O(1) | Builds `{ head = head, tail = tail }` without needing an annotation. |
+| `to_non_empty_list(values)` | O(1) for len 0–1; O(n) for len >= 2 | `Some(NonEmptyList)` when non-empty, `None` for `[]`. |
+| `to_list(values)` | O(n) | All elements as a `List` in order. |
+| `length`, `last`, `get`, `get_or` | O(1) | `length` is always >= 1; `last` returns `t` directly; `get_or` evaluates `default` eagerly. |
+| `contains`, `index_of`, `find`, `any`, `all` | O(n) | Short-circuiting searches and predicates matching `List`. |
+| `append(values, value)` | amortized O(1) | Adds `value` at the end (COW in place when unique). |
+| `prepend(values, value)` | O(n) | Adds `value` at the front; repeated `prepend` is O(n^2) — prefer `append` or `non_empty_list`. |
+| `concat`, `concat_list` | O(m + n) | Joins two `NonEmptyList`s or a `NonEmptyList` and a `List` (amortized O(1) when `left` is unique and `right` has one element; O(1) when `List` is empty). |
+| `map`, `flat_map`, `filter` | O(n) / O(total) | `map` and `flat_map` preserve non-emptiness; `filter` returns `List[t]`. |
+| `reduce`, `fold` | O(n) | Left-to-right; `reduce` needs no initial value (e.g. `xs.reduce(max)`, `xs.reduce(min)`). `fold`'s callback borrows its accumulator (build `List`s in a `for` loop instead). |
+| `reverse`, `sort`, `sort_by`, `join` | O(n) / O(n log n) | Non-emptiness-preserving `reverse`/`sort`/`sort_by`, and `String` `join`. |
+
+`NonEmptyList[t]` gets automatic structural `Equatable` and implements
+lexicographic `Orderable` (with `Float` NaN returning `False` for every ordering
+operator) and `Hashable` (matching `values.to_list().hash()` without allocating
+an intermediate `List`).
 
 ### sorted_list
 

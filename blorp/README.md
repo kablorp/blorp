@@ -701,6 +701,10 @@ and remove nothing, and `from_ascending` gives `None` for any list holding one
 `insert`, incomparable values are placed at the end so ordered queries keep
 working.
 
+For a list guaranteed by its type to hold at least one element (`head` plus
+`tail`, with infallible `last` and `reduce`), import `non_empty_list`; see
+[standard_library/README.md#non_empty_list](standard_library/README.md#non_empty_list).
+
 ### Records
 
 ```blorp
