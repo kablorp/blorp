@@ -1,0 +1,186 @@
+---
+Compile-time rejections for the prelude `Combinable` trait and `validate.defer`:
+redeclaring `Combinable`, declaring a free function named `combine`, passing a
+non-`Combinable` error type (`String`) to `validate.combine2`, and storing a
+`defer(...)` `Validator` as a top-level constant.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../../../src/common/codegen/generate_c: generate_c
+    ../../../../src/common/syntax/source: SourceFile, SourceInputs, module_number, source_module
+    ../../../../src/common/syntax/syntax: DiagnosticKind(ProgramProblem), Span
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/combinable-rejections/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private pure func span_location_matches(
+    sources: SourceInputs,
+    span: Span,
+    path_suffix: String,
+    expected_text: String
+) -> Bool:
+    match source_module(span.source):
+        None:
+            False
+        Some(mod_id):
+            match sources.modules.get(module_number(mod_id)):
+                None:
+                    False
+                Some(module_source):
+                    module_source.path
+                        .ends_with(path_suffix)
+                        .and(
+                            (
+                                module_source.contents.slice(span.start, span.end)
+                                == Some(expected_text)
+                            )
+                        )
+
+
+func test_redeclaring_combinable_is_rejected() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |trait [[Combinable]]:
+            |    pure func join_values(left: Self, right: Self) -> Self
+            |
+            |func main() -> Void:
+            |    void
+            |
+
+        rejects(
+            marked,
+            "Combinable is provided by the prelude",
+            "give this trait another name; the prelude's trait Combinable is always in scope"
+        )
+
+
+func test_free_function_named_combine_is_rejected() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |pure func [[combine]](left: Int, right: Int) -> Int:
+            |    left + right
+            |
+            |func main() -> Int:
+            |    combine(1, 2)
+            |
+
+        rejects(
+            marked,
+            "`combine` is a method of the trait `Combinable`, so no free function can share its name",
+            "rename this function, or define combine inside implements Combinable for its type"
+        )
+
+
+func test_string_is_rejected_by_validate_combine2() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |import:
+            |    validate: combine2, make_validator
+            |
+            |func main() -> Void:
+            |    v1 = make_validator(pure func(x: Int) -> Result[Int, String]: Ok(x))
+            |    v2 = make_validator(pure func(x: Int) -> Result[Int, String]: Ok(x))
+            |    both = [[combine2]](v1, v2, pure func(a, b) -> Int: a + b)
+            |    void
+            |
+
+        rejects(
+            marked,
+            "type does not satisfy the required trait bound",
+            "add the required trait to this function's type parameter bounds, or provide an implementation for the concrete receiver"
+        )
+
+
+func test_defer_validator_as_top_level_constant_is_rejected() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |import:
+            |    validate: Validator, defer, make_validator
+            |
+            |pure func leaf() -> Validator[Int, Int, String]:
+            |    make_validator(pure func(x: Int) -> Result[Int, String]: Ok(x))
+            |
+            |DEFERRED: Validator[Int, Int, String] = defer(leaf)
+            |
+            |func main() -> Void:
+            |    void
+            |
+
+        sources: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+        match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+            Err(_):
+                print_error("expected DEFERRED constant program to load")
+                False
+            Ok(loaded):
+                match generate_c(loaded.program):
+                    Ok(_):
+                        print_error("expected DEFERRED constant to be rejected")
+                        False
+                    Err(diagnostics):
+                        first = diagnostics.first
+                        expected_msg = "`DEFERRED` would hold a function that captures `thunk`"
+                        expected_help = "a constant may hold named functions and lambdas that capture nothing; make this a named function, or build the list inside a function at run time"
+
+                        -- evaluate.brp reports HoldsCapturingClosure at the captured binding
+                        -- (`thunk` inside validate.brp) rather than the user's constant declaration.
+                        span_ok = span_location_matches(
+                            loaded.sources,
+                            first.span,
+                            "validate.brp",
+                            "thunk"
+                        )
+
+                        if (
+                            (first.kind == ProgramProblem)
+                                .and(first.message.equals(expected_msg))
+                                .and(first.help.equals(expected_help))
+                                .and(diagnostics.remaining.is_empty())
+                                .and(span_ok)
+                        ):
+                            True
+                        else:
+                            print_error("reported ${first.message} / ${first.help}")
+                            False
+
+
+func test_local_binding_named_combine_is_allowed_in_ordinary_module() -> Bool:
+    allow FileRead, Environment:
+        source: String =
+            |func main() -> Int:
+            |    combine = 42
+            |    joined = [1].combine([2])
+            |    combine + joined.length()
+            |
+
+        sources: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+        match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+            Ok(loaded): check(loaded.program).is_ok()
+            Err(_): False
+
+
+TESTS: TestSuite = {
+    description = "Combinable and validate.defer rejections",
+    tests = [
+        ("redeclaring Combinable is rejected", test_redeclaring_combinable_is_rejected),
+        ("free function named combine is rejected", test_free_function_named_combine_is_rejected),
+        ("String is rejected by validate.combine2", test_string_is_rejected_by_validate_combine2),
+        (
+            "defer validator as top-level constant is rejected",
+            test_defer_validator_as_top_level_constant_is_rejected
+        ),
+        (
+            "local binding named combine is allowed in ordinary module",
+            test_local_binding_named_combine_is_allowed_in_ordinary_module
+        )
+    ]
+}

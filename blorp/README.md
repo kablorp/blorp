@@ -1520,7 +1520,7 @@ A method name names a family across receivers: importing `int: equals` makes
 `equals` available for every type with an implementation, not only Int. Two
 traits that declare the same method name are different families and need an
 alias to be used together. A user module cannot also declare a free function
-named after a method of a prelude trait, such as `add`, `negate`, `equals` or
+named after a method of a prelude trait, such as `add`, `combine`, `negate`, `equals` or
 `shift_left`: rename the function, or implement the trait for its type. Nor
 can its own trait declare a method named after a prelude function, such as
 Float's `log`; the error names the trait and points at what the prelude
@@ -1603,7 +1603,7 @@ right; an arithmetic result is `Self`. No operator is rewritten into another:
 `a + -b`. Int, Int32, Float and Float32 implement all of these traits, and UInt8 all but
 `Negatable`. `power` is reserved like `add`, so a free function cannot be named
 `power`. String implements `Equatable`, `Orderable` and `Addable`, and List implements
-`Equatable` and `Orderable`. A type without an
+`Equatable`, `Orderable` and `Combinable`. A type without an
 implementation reports, for example, "receiver does not implement Orderable".
 `Stringable` means only that a value can be converted to a String, with no
 rule about human or program text. Int, UInt8, Int32, Float, Float32, String and Bool implement it,
@@ -1632,6 +1632,12 @@ and gets none.
 `Hashable: Equatable` requires `hash(value: Self) -> Int`, and equal values must
 hash equally, so implementing it needs an `Equatable` implementation, written or
 automatic. It is never derived; Int, UInt8, Int32, String, Bool and List of Hashable implement it.
+
+`Combinable` requires `combine(left: Self, right: Self) -> Self` for pure,
+associative, order-preserving domain merging (such as accumulating validation
+errors or concatenating `List` and `NonEmptyList`) without claiming `+`; no
+identity element is required. Use `Addable` (`+`) for numeric addition,
+quantities, `String`, and `Bytes`.
 
 ### Modules, imports and the prelude
 
@@ -1709,7 +1715,7 @@ The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
 selections: the base types (`MathError` by type name alone), `Bool`, `Option`
 and `Result` with their constructors, the operator traits, `Bitwise`,
-`Equatable`, `Hashable`, `Stringable`, `Dict`, the module alias `debug`
+`Combinable`, `Equatable`, `Hashable`, `Stringable`, `Dict`, the module alias `debug`
 (`debug.log` and `debug.to_string`), the console functions `print`,
 `print_error`, `print_inline` and `print_error_inline`, the generic `max` and
 `min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`,
@@ -2318,7 +2324,7 @@ The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,
 `Float32`, `String`, `Void` and `List`, the unions `Bool`, `Option`, `Result`
 and `MathError`, and the `Equatable`, `Orderable`, `Hashable`, `Stringable`,
-`Bitwise` and arithmetic traits; only it may declare builtin types.
+`Bitwise`, `Combinable` and arithmetic traits; only it may declare builtin types.
 `prelude.brp` is the implicit import of user modules, `_methods.brp` that of
 library modules, and the operation modules implement the traits and provide
 functions, some with `builtin("label")` bodies that name a compiler-known

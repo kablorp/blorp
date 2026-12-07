@@ -68,7 +68,7 @@ measurement provenance; current commands use `blorp/standard_library`.
 The library root contains three designated foundation modules:
 
 - `_base.brp` owns Int, UInt8, Int32, Float, Float32, String, Void, List, Bool, Option, Result, the
-  `Equatable`, `Orderable`, `Hashable`, `Stringable` and `Bitwise` traits and the arithmetic traits
+  `Equatable`, `Orderable`, `Hashable`, `Stringable`, `Bitwise` and `Combinable` traits and the arithmetic traits
   `Addable`, `Subtractable`, `Multipliable`, `Divisible`, `Modulable`,
   `Negatable` and `Exponentiable`, plus the checked-arithmetic error `MathError`. It is the only
   module that may declare builtin types. Any module may import it as `_base`.
@@ -109,7 +109,7 @@ arithmetic traits (plus `Hashable` on `Int` and `Int32`, and `Bitwise` on
 `Int`), `uint8.brp` implements Equatable, Orderable, Hashable, Stringable,
 Bitwise and six arithmetic traits (all but `Negatable`), `string.brp`
 implements Equatable, Orderable, Hashable, Stringable and Addable, and `list.brp`
-implements Equatable and Orderable.
+implements Equatable, Orderable and Combinable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
 interpolation hole that is not already a String calls. Int, UInt8, Int32,
 Float, Float32, String (as the identity) and Bool (`True` and `False`) implement it (`string.brp`
@@ -211,6 +211,14 @@ their importer.
 Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
 `bit_not`, `shift_left` and the logical `shift_right`. A shift count outside
 the width gives 0.
+
+`_base.brp` also declares `Combinable` (`combine(left: Self, right: Self) -> Self`)
+for pure, associative, left-to-right domain merging (such as accumulating
+validation errors) without claiming the `+` operator; no identity element is
+required. `List[element]` and `NonEmptyList[element]` implement `Combinable` via
+`concat`; `String`, `Bytes`, `Dict`, and numeric types intentionally do not
+(`String` and `Bytes` use `Addable`, and `Dict` key-collision policies are
+domain-specific).
 
 `random.brp` has the pure SplitMix64 generator `Random`: `seeded`, `next_int`,
 `next_below`, `next_float` (each returning `RandomDraw[t] { value, next }`) and
@@ -481,8 +489,8 @@ with `values.to_non_empty_list()`. If `singleton`, `non_empty_list`, or
 
 `NonEmptyList[t]` gets automatic structural `Equatable` and implements
 lexicographic `Orderable` (with `Float` NaN returning `False` for every ordering
-operator) and `Hashable` (matching `values.to_list().hash()` without allocating
-an intermediate `List`).
+operator), `Hashable` (matching `values.to_list().hash()` without allocating
+an intermediate `List`), and `Combinable` (via `concat`).
 
 ### sorted_list
 
@@ -542,7 +550,18 @@ You may also select functions directly (such as `make_validator`,
 ```blorp
 age_rules = [v.at_least(0, TooYoung(0)), v.at_most(150, TooOld(150))]
 
+-- `combine2` works for NonEmptyList, List, and any custom `Combinable` error type.
 person_validator = v.combine2(name_v, age_v, make_person).map_err(PersonError.FieldErrors)
+
+-- Custom one-off merger comes first so a block `build` lambda hugs cleanly.
+custom_validator = v.combine2_with(merge_errors, name_v, age_v, pure func(name, age) -> Person:
+    cleaned = name
+    { name = cleaned, age = age }
+)
+
+-- Recursive schemas use `defer` on a recursive edge.
+-- Zero-arg: v.list_of(v.defer(category_validator))
+-- Parameterized: v.list_of(v.defer(pure func() -> Validator[Json, Tree, Err]: tree_validator(limit)))
 ```
 
 | Function | Meaning |
@@ -551,6 +570,7 @@ person_validator = v.combine2(name_v, age_v, make_person).map_err(PersonError.Fi
 | `predicate(check, error)` | Builds `Predicate[a, e]` without needing a record-literal annotation. |
 | `from_predicate(pred)` | Single-predicate `Validator[a, a, e]`. |
 | `from_predicates(preds)` | Runs all predicates in order, accumulating failures into `NonEmptyList[e]`. |
+| `defer(thunk)` | Defers constructing a `Validator` until validation runs, enabling recursive schemas without infinite construction recursion (`thunk` runs on each invocation). |
 | `validate(validator, input)` | Runs `validator` on `input`, producing `ValidationResult[b, e]`. |
 | `is_valid`, `is_invalid`, `get_or`, `to_option`, `to_result` | `ValidationResult` helpers (`get_or` evaluates `default` eagerly). |
 | `then(first, second)` | Fail-fast sequential composition (`a -> b -> c`). |
@@ -560,8 +580,8 @@ person_validator = v.combine2(name_v, age_v, make_person).map_err(PersonError.Fi
 | `optional(validator)` | Lifts to `Option`: `None -> Valid(None)`, `Some(x)` delegates to `validator`. |
 | `list_of(validator)` | Validates every element, returning `Valid(List[b])` or `Invalid(NonEmptyList[(Int, e)])`. |
 | `one_of(validators)` | Takes `NonEmptyList[Validator[a, b, e]]`; returns first `Valid`, or all errors in order. |
-| `combine2_with`..`combine4_with` | Runs 2–4 validators on the same input; builds output when all succeed or folds failures left-to-right with `merge_err`. |
-| `combine2`..`combine4` | Shorthand for `combine*_with` using `NonEmptyList.concat`. Nest `combine2(combine3(...), combine2(...), ...)` for 5+ fields. |
+| `combine2_with`..`combine4_with` | Takes `(merge_err, first, ..., build)`: runs 2–4 validators on the same input; builds output when all succeed or folds failures left-to-right with `merge_err`. |
+| `combine2`..`combine4` | Shorthand for `combine*_with` over any `[e: Combinable]` (`NonEmptyList`, `List`, or custom `Combinable` error types). Nest `combine2(combine3(...), combine2(...), ...)` for 5+ fields. |
 | `string_min_length`, `string_max_length`, `string_not_empty`, `string_starts_with` | `String` predicates; `string_min_length`/`string_max_length` count Unicode scalar values (`"é"` and `"😀"` have length 1), unlike `String.length()` which counts UTF-8 bytes. |
 | `list_min_length`, `list_max_length`, `list_not_empty` | `List[a]` predicates (annotate standalone bindings, as `a` is return-only). |
 | `at_least`, `at_most`, `in_range`, `equal_to` | Polymorphic `Orderable`/`Equatable` predicates (`Float` NaN fails all checks; `in_range` is inclusive). |
