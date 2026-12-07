@@ -1999,8 +1999,8 @@ func main() -> Int:
 
 Blorp has twelve permission names: `Console`, `Terminal`, `FileRead`,
 `FileWrite`, `Network`, `Process`, `Environment`, `Clock`, `Random`,
-`AudioOutput`, `AudioInput`, and `Foreign` (`Network`, `AudioInput`, and
-`Foreign` are reserved for future operations).
+`AudioOutput`, `AudioInput`, and `Foreign` (`Network` and `Foreign` are
+reserved for future operations).
 
 - **`allow P1, P2:`** grants the listed permissions to its indented block. It may
   appear as a statement, a binding or `?=` right-hand side, an `if` or `match`
@@ -2526,7 +2526,7 @@ Impure `builtin("label", Authority)` declarations are restricted to library
 modules (or their owning first-party package: `audio.*` builtins are private to
 first-party package `audio`), where `Authority` is the exact permission name
 (`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
-`Random`, `Terminal`, `AudioOutput`), `resource` (for operations on a lent
+`Random`, `Terminal`, `AudioOutput`, `AudioInput`), `resource` (for operations on a lent
 resource handle), or `fault` (for `process.fault`). User modules cannot declare
 impure builtins, and cannot import internal `_`-prefixed library modules
 (except `_base`). Selecting a custom `--library-root` explicitly trusts that

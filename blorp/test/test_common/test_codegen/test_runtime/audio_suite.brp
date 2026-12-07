@@ -236,6 +236,184 @@ private func check_open_output_e2e_and_blorp_run(
     ensure(ran_cmd.stdout == "", "blorp run audio wrote stdout: " + ran_cmd.stdout)
 
 
+-- Verifies an open_input-only program compiles without blorp_l_0_f32 and links
+-- cleanly via blorp run, and that a pull_frames program (without any
+-- List[Float32] literal) compiles with struct blorp_l_0_f32 before
+-- blorp_audio_pull_frames, links under ASan/UBSan + platform audio flags, and
+-- runs silently with 0 leaks.
+private func check_input_e2e_and_pull_frames_leaks(
+    compiler: String,
+    c_compiler: CCompiler,
+    directory: String
+) -> Result[Void, String]:
+    base ?= directory
+        .to_path()
+        .map_err(pure func(_) -> String: "bad work directory")
+
+    pkgs_rel ?= "audio_in_e2e_pkgs"
+        .to_path()
+        .map_err(pure func(_) -> String: "bad packages subdir")
+
+    pkgs_dir = base.join(pkgs_rel)
+
+    _ ?= write_nested(
+        pkgs_dir,
+        "audio/src/input.brp",
+        (
+            "func open_input(rate: Int, ch: Int, buf: Int) -> Result[Int, Int]:\n    builtin(\"audio.open_input\", AudioInput)\n\n"
+            + "func close_input(handle: Int) -> Void:\n    builtin(\"audio.close_input\", resource)\n\n"
+            + "func pull_frames(handle: Int, max_frames: Int) -> List[Float32]:\n    builtin(\"audio.pull_frames\", resource)\n"
+        )
+    )
+
+    -- 1. open_input-only: no blorp_l_0_f32, links cleanly, runs via blorp run.
+    open_main ?= write_nested(
+        base,
+        "audio_open_in_only_main.brp",
+        "import:\n    audio/input: open_input\n\nfunc main() -> Int:\n    allow AudioInput:\n        match open_input(0, 2, 2048):\n            Err(3): 0\n            _: 1\n"
+    )
+
+    open_c = directory + "/audio_open_in_only.c"
+
+    compile_open ?= isolated(
+        compiler,
+        [
+            "compile",
+            "${open_main}",
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            "${pkgs_dir}",
+            "-o",
+            open_c
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    _ ?= run_expecting(
+        "audio open_in_only compile",
+        { compile_open | environment = strict_leak_check() },
+        0
+    )
+
+    open_emitted ?= read_file(open_c)
+
+    _ ?= ensure(
+        open_emitted.starts_with(AUDIO_LINK_HEADER),
+        "audio open_in_only C missing line-1 link header"
+    )
+
+    _ ?= ensure(
+        not(
+            has_text(open_emitted, "blorp_l_0_f32")
+                .or(has_text(open_emitted, "blorp_audio_pull_frames("))
+                .or(has_text(open_emitted, "#define BLORP_AUDIO_NEED_OUTPUT 1"))
+        ),
+        "audio open_in_only C unexpectedly mentioned blorp_l_0_f32, blorp_audio_pull_frames, or NEED_OUTPUT"
+    )
+
+    extra_links ?= platform_audio_link_flags()
+    open_bin = directory + "/audio_open_in_only"
+
+    link_open ?= isolated(
+        c_compiler.path,
+        C11_SANITIZER_FLAGS
+            .append(c_compiler.stack_probe)
+            .append("-DBLORP_MEMORY_DIAGNOSTICS=1")
+            .concat([open_c, "-o", open_bin, "-lm", "-lpthread"])
+            .concat(extra_links),
+        COMPILE_TIMEOUT_MS
+    )
+
+    linked_open ?= run_expecting("audio open_in_only link", link_open, 0)
+    _ ?= ensure(linked_open.stderr == "", "audio open_in_only link stderr: " + linked_open.stderr)
+    run_open ?= isolated(open_bin, [], CASE_TIMEOUT_MS)
+
+    ran_open ?= run_expecting(
+        "audio open_in_only run",
+        { run_open | environment = strict_leak_check() },
+        0
+    )
+
+    _ ?= verify_accounting(ran_open.stderr, False)
+
+    blorp_run ?= isolated(
+        compiler,
+        [
+            "run",
+            "--cc",
+            c_compiler.path,
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            "${pkgs_dir}",
+            "${open_main}"
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    ran_cmd ?= run_expecting("blorp run audio open_in_only", blorp_run, 0)
+
+    _ ?= ensure(
+        ran_cmd.stdout == "",
+        "blorp run audio open_in_only wrote stdout: " + ran_cmd.stdout
+    )
+
+    -- 2. pull_frames (no List[Float32] literal): emits struct blorp_l_0_f32, returns owned List[Float32], 0 leaks.
+    pull_main ?= write_nested(
+        base,
+        "audio_pull_frames_main.brp",
+        "import:\n    audio/input: open_input, close_input, pull_frames\n\nfunc main() -> Int:\n    allow AudioInput:\n        match open_input(0, 2, 2048):\n            Err(3):\n                pulled = pull_frames(0, 16)\n                close_input(0)\n                pulled.length()\n            _: 1\n"
+    )
+
+    pull_c = directory + "/audio_pull_frames.c"
+
+    compile_pull ?= isolated(
+        compiler,
+        [
+            "compile",
+            "${pull_main}",
+            "--library-root",
+            LIBRARY_ROOT,
+            "--packages-root",
+            "${pkgs_dir}",
+            "-o",
+            pull_c
+        ],
+        COMPILE_TIMEOUT_MS
+    )
+
+    _ ?= run_expecting(
+        "audio pull_frames compile",
+        { compile_pull | environment = strict_leak_check() },
+        0
+    )
+
+    pull_bin = directory + "/audio_pull_frames"
+
+    link_pull ?= isolated(
+        c_compiler.path,
+        C11_SANITIZER_FLAGS
+            .append(c_compiler.stack_probe)
+            .append("-DBLORP_MEMORY_DIAGNOSTICS=1")
+            .concat([pull_c, "-o", pull_bin, "-lm", "-lpthread"])
+            .concat(extra_links),
+        COMPILE_TIMEOUT_MS
+    )
+
+    linked_pull ?= run_expecting("audio pull_frames link", link_pull, 0)
+    _ ?= ensure(linked_pull.stderr == "", "audio pull_frames link stderr: " + linked_pull.stderr)
+    run_pull ?= isolated(pull_bin, [], CASE_TIMEOUT_MS)
+
+    ran_pull ?= run_expecting(
+        "audio pull_frames run",
+        { run_pull | environment = strict_leak_check() },
+        0
+    )
+
+    verify_accounting(ran_pull.stderr, False)
+
+
 private func reported(result: Result[Void, String]) -> Bool:
     match result:
         Ok(_):
@@ -282,6 +460,22 @@ private func ring_tests(executable: String) -> List[(String, () -> Bool)]:
         (
             "2-thread SPSC ring stress test under ASan/UBSan",
             func(): reported(run_ring_case(executable, "spsc_two_thread_stress"))
+        ),
+        (
+            "capture ring pull, wrap-around, overflow-safe bounds, and stream queries",
+            func(): reported(run_ring_case(executable, "capture_pull_wrap_around_and_queries"))
+        ),
+        (
+            "capture ring overruns, pause drops without overrun, immediate clear_input, and wait_input",
+            func(): reported(run_ring_case(executable, "capture_overruns_pause_clear_and_wait"))
+        ),
+        (
+            "cross-direction handle rejection and stale input handle safety",
+            func(): reported(run_ring_case(executable, "cross_direction_handle_rejection"))
+        ),
+        (
+            "2-thread SPSC capture ring stress test under ASan/UBSan",
+            func(): reported(run_ring_case(executable, "spsc_capture_two_thread_stress"))
         )
     ]
 
@@ -299,6 +493,12 @@ func suite(compiler: String, c_compiler: CCompiler, directory: String) -> TestSu
         (
             "open_output-only program compiles without blorp_l_0_f32 and links via blorp run",
             func(): reported(check_open_output_e2e_and_blorp_run(compiler, c_compiler, directory))
+        ),
+        (
+            "open_input-only and pull_frames programs compile, link via blorp run, and exit with 0 leaks",
+            func(): reported(
+                check_input_e2e_and_pull_frames_leaks(compiler, c_compiler, directory)
+            )
         )
     ]
 

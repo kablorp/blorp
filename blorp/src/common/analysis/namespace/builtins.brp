@@ -11,11 +11,13 @@ import:
             Environment,
             Clock,
             Random,
-            AudioOutput
+            AudioOutput,
+            AudioInput
         ),
         PermissionSet,
         single_permission
     ../../syntax/syntax:
+        AudioBooleanOperation,
         AudioDirectOperation(
             AudioCloseOutput,
             AudioOutputSampleRate,
@@ -28,9 +30,20 @@ import:
             AudioDrainOutput,
             AudioPauseOutput,
             AudioResumeOutput,
-            AudioClearOutput
+            AudioClearOutput,
+            AudioCloseInput,
+            AudioInputSampleRate,
+            AudioInputChannels,
+            AudioInputBufferFrames,
+            AudioReadableFrames,
+            AudioOverruns,
+            AudioPullFrames,
+            AudioPauseInput,
+            AudioResumeInput,
+            AudioClearInput
         ),
-        AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
+        AudioDirection(AudioOutputStream, AudioInputStream),
+        AudioOperation(OpenAudio, BooleanAudio, DirectAudio),
         Diagnostic,
         DiagnosticKind(ProgramProblem),
         INT64_BITS,
@@ -345,9 +358,8 @@ union RuntimeOperation[variant, element]:
     StringCodepointSlice
     StringCodepointAt(DesignatedOption[variant])
     SystemCall(SystemOperation, DesignatedResult[variant])
-    AudioOpenOutput(DesignatedResult[variant])
-    AudioIsConnected(DesignatedBoolean[variant])
-    AudioWaitOutput(DesignatedBoolean[variant])
+    AudioOpen(AudioDirection, DesignatedResult[variant])
+    AudioBooleanCall(AudioBooleanOperation, DesignatedBoolean[variant])
     AudioCall(AudioDirectOperation)
     ListRepeat(element)
     ListLength(element)
@@ -481,12 +493,13 @@ pure func system_authority(operation: SystemOperation) -> OperationAuthority:
             RuntimeFault
 
 
--- Every audio operation's required authority. Opening output requires
--- AudioOutput; every operation on the lent handle uses resource authority.
+-- Every audio operation's required authority. Opening output/input requires
+-- AudioOutput/AudioInput; operations on lent handles use resource authority.
 pure func audio_authority(operation: AudioOperation) -> OperationAuthority:
     match operation:
-        OpenOutput: Requires(single_permission(AudioOutput))
-        IsConnected | WaitOutput | DirectAudio(_): LentResource
+        OpenAudio(AudioOutputStream): Requires(single_permission(AudioOutput))
+        OpenAudio(AudioInputStream): Requires(single_permission(AudioInput))
+        BooleanAudio(_) | DirectAudio(_): LentResource
 
 
 -- Zero-allocation effect lookup used by permission checking and RuntimeContract
@@ -497,9 +510,9 @@ pure func runtime_effect(operation: RuntimeOperation[variant, element]) -> Runti
             ImpureEffect(Requires(single_permission(Console)))
         SystemCall(system, _):
             ImpureEffect(system.system_authority())
-        AudioOpenOutput(_):
-            ImpureEffect(Requires(single_permission(AudioOutput)))
-        AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_):
+        AudioOpen(direction, _):
+            ImpureEffect(OpenAudio(direction).audio_authority())
+        AudioBooleanCall(_, _) | AudioCall(_):
             ImpureEffect(LentResource)
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
             PureEffect
@@ -748,9 +761,9 @@ pure func runtime_contract(
                     result
                 )
             }
-        AudioOpenOutput(result):
+        AudioOpen(direction, result):
             {
-                effect = ImpureEffect(Requires(single_permission(AudioOutput))),
+                effect = ImpureEffect(OpenAudio(direction).audio_authority()),
                 parameters = [
                     PrimitiveRuntimeType(BuiltinInt),
                     PrimitiveRuntimeType(BuiltinInt),
@@ -762,7 +775,7 @@ pure func runtime_contract(
                     result
                 )
             }
-        AudioIsConnected(boolean) | AudioWaitOutput(boolean):
+        AudioBooleanCall(_, boolean):
             {
                 effect = ImpureEffect(LentResource),
                 parameters = [PrimitiveRuntimeType(BuiltinInt)],
@@ -780,13 +793,22 @@ pure func runtime_contract(
                         ],
                         return_type = ValueResult(PrimitiveRuntimeType(BuiltinInt))
                     }
-                AudioCloseOutput | AudioDrainOutput | AudioPauseOutput | AudioResumeOutput | AudioClearOutput:
+                AudioPullFrames:
+                    {
+                        effect = ImpureEffect(LentResource),
+                        parameters = [
+                            PrimitiveRuntimeType(BuiltinInt),
+                            PrimitiveRuntimeType(BuiltinInt)
+                        ],
+                        return_type = ValueResult(Float32ListRuntimeType)
+                    }
+                AudioCloseOutput | AudioDrainOutput | AudioPauseOutput | AudioResumeOutput | AudioClearOutput | AudioCloseInput | AudioPauseInput | AudioResumeInput | AudioClearInput:
                     {
                         effect = ImpureEffect(LentResource),
                         parameters = [PrimitiveRuntimeType(BuiltinInt)],
                         return_type = ValueResult(PrimitiveRuntimeType(BuiltinVoid))
                     }
-                AudioOutputSampleRate | AudioOutputChannels | AudioOutputBufferFrames | AudioWritableFrames | AudioQueuedFrames | AudioUnderruns:
+                AudioOutputSampleRate | AudioOutputChannels | AudioOutputBufferFrames | AudioWritableFrames | AudioQueuedFrames | AudioUnderruns | AudioInputSampleRate | AudioInputChannels | AudioInputBufferFrames | AudioReadableFrames | AudioOverruns:
                     {
                         effect = ImpureEffect(LentResource),
                         parameters = [PrimitiveRuntimeType(BuiltinInt)],
@@ -1148,15 +1170,17 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             system.system_declaration_help()
         AudioBuiltin(audio):
             match audio:
-                OpenOutput:
+                OpenAudio(_):
                     "declare an impure nongeneric function with Int, Int, Int parameters returning Result[Int, Int]"
-                IsConnected | WaitOutput:
+                BooleanAudio(_):
                     "declare an impure nongeneric function with one Int parameter returning Bool"
                 DirectAudio(AudioPushFrames):
                     "declare an impure nongeneric function with Int, List[Float32], Int parameters returning Int"
-                DirectAudio(AudioCloseOutput | AudioDrainOutput | AudioPauseOutput | AudioResumeOutput | AudioClearOutput):
+                DirectAudio(AudioPullFrames):
+                    "declare an impure nongeneric function with Int, Int parameters returning List[Float32]"
+                DirectAudio(AudioCloseOutput | AudioDrainOutput | AudioPauseOutput | AudioResumeOutput | AudioClearOutput | AudioCloseInput | AudioPauseInput | AudioResumeInput | AudioClearInput):
                     "declare an impure nongeneric function with one Int parameter returning Void"
-                DirectAudio(AudioOutputSampleRate | AudioOutputChannels | AudioOutputBufferFrames | AudioWritableFrames | AudioQueuedFrames | AudioUnderruns):
+                DirectAudio(AudioOutputSampleRate | AudioOutputChannels | AudioOutputBufferFrames | AudioWritableFrames | AudioQueuedFrames | AudioUnderruns | AudioInputSampleRate | AudioInputChannels | AudioInputBufferFrames | AudioReadableFrames | AudioOverruns):
                     "declare an impure nongeneric function with one Int parameter returning Int"
         ListRepeatBuiltin:
             "declare a pure function with e and Int parameters returning List[e]"

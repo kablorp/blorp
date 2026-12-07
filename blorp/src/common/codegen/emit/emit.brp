@@ -49,9 +49,8 @@ import:
             StringToBytes,
             BytesToText,
             SystemCall,
-            AudioOpenOutput,
-            AudioIsConnected,
-            AudioWaitOutput,
+            AudioOpen,
+            AudioBooleanCall,
             AudioCall,
             ListConcat,
             StringEquals,
@@ -86,8 +85,9 @@ import:
         Span,
         compiler_span,
         SystemOperation(ClockElapsed),
-        AudioDirectOperation(AudioPushFrames),
-        AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio)
+        AudioDirection(AudioOutputStream, AudioInputStream),
+        AudioDirectOperation(AudioPushFrames, AudioPullFrames),
+        AudioOperation(OpenAudio, BooleanAudio, DirectAudio)
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
@@ -154,6 +154,9 @@ import:
         AUDIO_BACKEND_RUNTIME,
         AUDIO_LINK_HEADER,
         AUDIO_RING_RUNTIME,
+        audio_boolean_direction,
+        audio_direct_direction,
+        audio_pull_frames_runtime,
         audio_push_frames_runtime
     ../runtime/blocking: BLOCKING_RUNTIME
     ../runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
@@ -499,7 +502,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes a conversion as a C cast.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpen(_, _) | AudioBooleanCall(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -2842,10 +2845,10 @@ private pure func append_value(
                         unions,
                         span
                     )
-                RuntimeFunction(AudioOpenOutput(result)):
+                RuntimeFunction(AudioOpen(direction, result)):
                     output.append_result_call(
                         id,
-                        AudioCallNative(OpenOutput).native_call_symbol(fiber_blocks),
+                        AudioCallNative(OpenAudio(direction)).native_call_symbol(fiber_blocks),
                         IntPayload,
                         IntPayload,
                         result,
@@ -2853,22 +2856,13 @@ private pure func append_value(
                         unions,
                         span
                     )
-                RuntimeFunction(AudioIsConnected(boolean)):
+                RuntimeFunction(AudioBooleanCall(check, boolean)):
                     output.append_unary_boolean(
                         id,
                         boolean,
                         arguments,
                         unions,
-                        AudioCallNative(IsConnected).native_call_symbol(fiber_blocks),
-                        span
-                    )
-                RuntimeFunction(AudioWaitOutput(boolean)):
-                    output.append_unary_boolean(
-                        id,
-                        boolean,
-                        arguments,
-                        unions,
-                        AudioCallNative(WaitOutput).native_call_symbol(fiber_blocks),
+                        AudioCallNative(BooleanAudio(check)).native_call_symbol(fiber_blocks),
                         span
                     )
                 RuntimeFunction(StringEquals(boolean)):
@@ -4571,7 +4565,9 @@ private fixed record RuntimeRequirements {
     clock_origin: Bool,
     range_splitter: Bool,
     audio_output: Bool,
-    audio_push_frames: Bool
+    audio_input: Bool,
+    audio_push_frames: Bool,
+    audio_pull_frames: Bool
 }
 
 
@@ -4624,7 +4620,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 JoinJob(_): False
         ),
         audio_output = False,
-        audio_push_frames = False
+        audio_input = False,
+        audio_push_frames = False,
+        audio_pull_frames = False
     }
 
     for value_type in inventory.types:
@@ -4707,12 +4705,22 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             -- operation has only Int or byte-list parameters and results.
             SystemCall(_, _):
                 requirements = { requirements | string_types = True }
-            AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_):
+            AudioOpen(AudioOutputStream, _):
                 requirements = { requirements | audio_output = True }
+            AudioOpen(AudioInputStream, _):
+                requirements = { requirements | audio_input = True }
+            AudioBooleanCall(check, _):
+                match check.audio_boolean_direction():
+                    AudioOutputStream: requirements = { requirements | audio_output = True }
+                    AudioInputStream: requirements = { requirements | audio_input = True }
             AudioCall(AudioPushFrames):
                 requirements = { requirements | audio_output = True, audio_push_frames = True }
-            AudioCall(_):
-                requirements = { requirements | audio_output = True }
+            AudioCall(AudioPullFrames):
+                requirements = { requirements | audio_input = True, audio_pull_frames = True }
+            AudioCall(audio):
+                match audio.audio_direct_direction():
+                    AudioOutputStream: requirements = { requirements | audio_output = True }
+                    AudioInputStream: requirements = { requirements | audio_input = True }
 
     requirements
 
@@ -4729,12 +4737,10 @@ private pure func called_native(
             Some(PrintErrorNative)
         SystemCall(system, _):
             Some(SystemCallNative(system))
-        AudioOpenOutput(_):
-            Some(AudioCallNative(OpenOutput))
-        AudioIsConnected(_):
-            Some(AudioCallNative(IsConnected))
-        AudioWaitOutput(_):
-            Some(AudioCallNative(WaitOutput))
+        AudioOpen(direction, _):
+            Some(AudioCallNative(OpenAudio(direction)))
+        AudioBooleanCall(check, _):
+            Some(AudioCallNative(BooleanAudio(check)))
         AudioCall(audio):
             Some(AudioCallNative(DirectAudio(audio)))
         -- debug.log's line stays in place on any thread: pure tasks write it off a
@@ -6030,6 +6036,8 @@ pure func emit_program(
             )
         )
 
+    uses_audio = requirements.audio_output.or(requirements.audio_input)
+
     -- Every system operation's fragment, the thread pool, and print and
     -- print_error, which lock their stream with flockfile, need POSIX.1-2008,
     -- with the XSI and Darwin extensions, requested before any header. These fragments start the file, so the
@@ -6041,9 +6049,9 @@ pure func emit_program(
         .or(requirements.fibers)
         .or(requirements.string_output)
         .or(requirements.string_error_output)
-        .or(requirements.audio_output)
+        .or(uses_audio)
 
-    var fragments: List[String] = if requirements.audio_output:
+    var fragments: List[String] = if uses_audio:
         [AUDIO_LINK_HEADER, PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
     else if needs_posix:
         [PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
@@ -6151,19 +6159,27 @@ pure func emit_program(
     if requirements.bytes_to_text:
         fragments = fragments.append(bytes_to_text_runtime(native_lists.bytes))
 
-    if requirements.audio_output:
-        fragments = fragments
-            .append(AUDIO_RING_RUNTIME)
-            .append(AUDIO_BACKEND_RUNTIME)
+    if uses_audio:
+        fragments = fragments.append(AUDIO_RING_RUNTIME)
 
-    if requirements.audio_push_frames:
-        fragments = fragments.append(
-            audio_push_frames_runtime(
-                FloatType(Float32Format)
-                    .list_element_key()
-                    .list_c_type()
-            )
-        )
+        if requirements.audio_output:
+            fragments = fragments.append("#define BLORP_AUDIO_NEED_OUTPUT 1\n")
+
+        if requirements.audio_input:
+            fragments = fragments.append("#define BLORP_AUDIO_NEED_INPUT 1\n")
+
+        fragments = fragments.append(AUDIO_BACKEND_RUNTIME)
+
+    if requirements.audio_push_frames.or(requirements.audio_pull_frames):
+        float32_list = FloatType(Float32Format)
+            .list_element_key()
+            .list_c_type()
+
+        if requirements.audio_push_frames:
+            fragments = fragments.append(audio_push_frames_runtime(float32_list))
+
+        if requirements.audio_pull_frames:
+            fragments = fragments.append(audio_pull_frames_runtime(float32_list))
 
     for shared in SHARED_FRAGMENTS:
         requested: Bool = match shared:
@@ -6379,4 +6395,4 @@ pure func emit_program(
                         SuccessfulExit:
                             "${prefix}(void)${name}(blorp_arguments);blorp_list_drop_${suffix}(blorp_arguments);return blorp_program_finish(0);}\n"
 
-            Ok({ c_source = wrapper, uses_audio = requirements.audio_output })
+            Ok({ c_source = wrapper, uses_audio = uses_audio })

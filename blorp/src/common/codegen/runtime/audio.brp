@@ -1,10 +1,16 @@
 ---
-Audio output C11 runtime: lock-free SPSC ring buffer, OS-native playback
-backends (CoreAudio AudioUnit on macOS, dlopen'd ALSA PCM on Linux), and
-post-aggregates Float32 list adapter.
+Audio playback and capture C11 runtime: lock-free SPSC ring buffers, OS-native
+backends (CoreAudio AudioUnit/AudioQueue on macOS, dlopen'd ALSA PCM on Linux),
+and post-aggregates Float32 list adapters.
 ---
 import:
     ../../syntax/syntax:
+        AudioBooleanOperation(
+            AudioIsConnected,
+            AudioWaitOutput,
+            AudioInputIsConnected,
+            AudioWaitInput
+        ),
         AudioDirectOperation(
             AudioCloseOutput,
             AudioOutputSampleRate,
@@ -17,12 +23,44 @@ import:
             AudioDrainOutput,
             AudioPauseOutput,
             AudioResumeOutput,
-            AudioClearOutput
-        )
+            AudioClearOutput,
+            AudioCloseInput,
+            AudioInputSampleRate,
+            AudioInputChannels,
+            AudioInputBufferFrames,
+            AudioReadableFrames,
+            AudioOverruns,
+            AudioPullFrames,
+            AudioPauseInput,
+            AudioResumeInput,
+            AudioClearInput
+        ),
+        AudioDirection(AudioOutputStream, AudioInputStream)
     ../../utils/text: concat
+    ./list: list_root_allocation
 
 
 AUDIO_LINK_HEADER: String = "/* blorp-link-macos: -framework AudioToolbox */\n"
+
+
+pure func audio_open_symbol(direction: AudioDirection) -> String:
+    match direction:
+        AudioOutputStream: "blorp_audio_open_output"
+        AudioInputStream: "blorp_audio_open_input"
+
+
+pure func audio_boolean_symbol(operation: AudioBooleanOperation) -> String:
+    match operation:
+        AudioIsConnected: "blorp_audio_is_connected"
+        AudioWaitOutput: "blorp_audio_wait_output"
+        AudioInputIsConnected: "blorp_audio_input_is_connected"
+        AudioWaitInput: "blorp_audio_wait_input"
+
+
+pure func audio_boolean_direction(operation: AudioBooleanOperation) -> AudioDirection:
+    match operation:
+        AudioIsConnected | AudioWaitOutput: AudioOutputStream
+        AudioInputIsConnected | AudioWaitInput: AudioInputStream
 
 
 pure func audio_direct_symbol(operation: AudioDirectOperation) -> String:
@@ -39,10 +77,29 @@ pure func audio_direct_symbol(operation: AudioDirectOperation) -> String:
         AudioPauseOutput: "blorp_audio_pause_output"
         AudioResumeOutput: "blorp_audio_resume_output"
         AudioClearOutput: "blorp_audio_clear_output"
+        AudioCloseInput: "blorp_audio_close_input"
+        AudioInputSampleRate: "blorp_audio_input_sample_rate"
+        AudioInputChannels: "blorp_audio_input_channels"
+        AudioInputBufferFrames: "blorp_audio_input_buffer_frames"
+        AudioReadableFrames: "blorp_audio_readable_frames"
+        AudioOverruns: "blorp_audio_overruns"
+        AudioPullFrames: "blorp_audio_pull_frames"
+        AudioPauseInput: "blorp_audio_pause_input"
+        AudioResumeInput: "blorp_audio_resume_input"
+        AudioClearInput: "blorp_audio_clear_input"
 
 
--- Fragment 1: pure C11 lock-free SPSC ring buffer and generation-tagged handle
--- table. Zero OS audio headers so direct-C tests link with no framework flags.
+pure func audio_direct_direction(operation: AudioDirectOperation) -> AudioDirection:
+    match operation:
+        AudioCloseOutput | AudioOutputSampleRate | AudioOutputChannels | AudioOutputBufferFrames | AudioWritableFrames | AudioQueuedFrames | AudioUnderruns | AudioPushFrames | AudioDrainOutput | AudioPauseOutput | AudioResumeOutput | AudioClearOutput:
+            AudioOutputStream
+        AudioCloseInput | AudioInputSampleRate | AudioInputChannels | AudioInputBufferFrames | AudioReadableFrames | AudioOverruns | AudioPullFrames | AudioPauseInput | AudioResumeInput | AudioClearInput:
+            AudioInputStream
+
+
+-- Fragment 1: pure C11 lock-free SPSC ring buffer (playback and capture) and
+-- generation+direction-tagged handle table. Zero OS audio headers so direct-C
+-- tests link with no framework flags.
 AUDIO_RING_RUNTIME: String =
     raw
         |
@@ -73,11 +130,11 @@ AUDIO_RING_RUNTIME: String =
         |float *samples;
         |uint64_t capacity,mask;
         |int64_t sample_rate,channels;
-        |_Atomic uint64_t written_frames,read_frames,clear_target,underruns;
+        |_Atomic uint64_t written_frames,read_frames,clear_target,xruns;
         |_Atomic int paused,connected;
         |};
-        |struct blorp_audio_output {struct blorp_audio_ring ring;void *backend;};
-        |struct blorp_audio_slot {struct blorp_audio_output *output;uint64_t generation;int in_use;};
+        |struct blorp_audio_stream {struct blorp_audio_ring ring;void *backend;};
+        |struct blorp_audio_slot {struct blorp_audio_stream *stream;uint64_t generation;int in_use,is_input;};
         |static pthread_mutex_t blorp_audio_table_lock=PTHREAD_MUTEX_INITIALIZER;
         |static struct blorp_audio_slot blorp_audio_table[BLORP_AUDIO_MAX_STREAMS];
         |static uint64_t blorp_audio_next_gen=1;
@@ -93,7 +150,7 @@ AUDIO_RING_RUNTIME: String =
         |if(!r->samples)return 0;
         |r->capacity=cap;r->mask=cap-1;r->sample_rate=rate;r->channels=channels;
         |atomic_init(&r->written_frames,0);atomic_init(&r->read_frames,0);
-        |atomic_init(&r->clear_target,0);atomic_init(&r->underruns,0);
+        |atomic_init(&r->clear_target,0);atomic_init(&r->xruns,0);
         |atomic_init(&r->paused,0);atomic_init(&r->connected,1);
         |return 1;
         |}
@@ -102,7 +159,7 @@ AUDIO_RING_RUNTIME: String =
         |int found=-1;
         |pthread_mutex_lock(&blorp_audio_table_lock);
         |for(int i=0;i<BLORP_AUDIO_MAX_STREAMS;i++){
-        |if(!blorp_audio_table[i].in_use){blorp_audio_table[i].in_use=1;blorp_audio_table[i].output=NULL;found=i;break;}
+        |if(!blorp_audio_table[i].in_use){blorp_audio_table[i].in_use=1;blorp_audio_table[i].stream=NULL;blorp_audio_table[i].is_input=0;found=i;break;}
         |}
         |pthread_mutex_unlock(&blorp_audio_table_lock);
         |return found;
@@ -110,38 +167,38 @@ AUDIO_RING_RUNTIME: String =
         |void blorp_audio_cancel_slot(int slot){
         |if(slot<0||slot>=BLORP_AUDIO_MAX_STREAMS)return;
         |pthread_mutex_lock(&blorp_audio_table_lock);
-        |blorp_audio_table[slot].output=NULL;blorp_audio_table[slot].in_use=0;
+        |blorp_audio_table[slot].stream=NULL;blorp_audio_table[slot].in_use=0;blorp_audio_table[slot].is_input=0;
         |pthread_mutex_unlock(&blorp_audio_table_lock);
         |}
-        |int64_t blorp_audio_publish_slot(int slot,struct blorp_audio_output *out){
+        |int64_t blorp_audio_publish_slot(int slot,struct blorp_audio_stream *s,int is_input){
         |pthread_mutex_lock(&blorp_audio_table_lock);
         |uint64_t gen=blorp_audio_next_gen;
         |blorp_audio_next_gen=gen>=BLORP_AUDIO_MAX_GEN?1:gen+1;
-        |blorp_audio_table[slot].output=out;blorp_audio_table[slot].generation=gen;
+        |blorp_audio_table[slot].stream=s;blorp_audio_table[slot].generation=gen;blorp_audio_table[slot].is_input=is_input;
         |pthread_mutex_unlock(&blorp_audio_table_lock);
         |return (int64_t)((gen<<8)|(uint64_t)slot);
         |}
-        |uint8_t blorp_audio_register(struct blorp_audio_output *out,int64_t *handle_out){
+        |uint8_t blorp_audio_register(struct blorp_audio_stream *s,int is_input,int64_t *handle_out){
         |int slot=blorp_audio_reserve_slot();
         |if(slot<0)return 0;
-        |*handle_out=blorp_audio_publish_slot(slot,out);
+        |*handle_out=blorp_audio_publish_slot(slot,s,is_input);
         |return 1;
         |}
-        |static struct blorp_audio_output *blorp_audio_slot_get(int64_t handle,int detach){
+        |static struct blorp_audio_stream *blorp_audio_slot_get(int64_t handle,int is_input,int detach){
         |if(handle<=0)return NULL;
         |uint64_t raw=(uint64_t)handle,slot=raw&0xFFU,gen=raw>>8;
         |if(slot>=BLORP_AUDIO_MAX_STREAMS||gen==0)return NULL;
-        |struct blorp_audio_output *out=NULL;
+        |struct blorp_audio_stream *s=NULL;
         |pthread_mutex_lock(&blorp_audio_table_lock);
-        |if(blorp_audio_table[slot].output&&blorp_audio_table[slot].generation==gen){
-        |out=blorp_audio_table[slot].output;
-        |if(detach){blorp_audio_table[slot].output=NULL;blorp_audio_table[slot].in_use=0;}
+        |if(blorp_audio_table[slot].stream&&blorp_audio_table[slot].generation==gen&&blorp_audio_table[slot].is_input==is_input){
+        |s=blorp_audio_table[slot].stream;
+        |if(detach){blorp_audio_table[slot].stream=NULL;blorp_audio_table[slot].in_use=0;blorp_audio_table[slot].is_input=0;}
         |}
         |pthread_mutex_unlock(&blorp_audio_table_lock);
-        |return out;
+        |return s;
         |}
-        |struct blorp_audio_output *blorp_audio_lookup(int64_t handle){return blorp_audio_slot_get(handle,0);}
-        |struct blorp_audio_output *blorp_audio_detach(int64_t handle){return blorp_audio_slot_get(handle,1);}
+        |struct blorp_audio_stream *blorp_audio_lookup(int64_t handle,int is_input){return blorp_audio_slot_get(handle,is_input,0);}
+        |struct blorp_audio_stream *blorp_audio_detach(int64_t handle,int is_input){return blorp_audio_slot_get(handle,is_input,1);}
         |int64_t blorp_audio_ring_queued(struct blorp_audio_ring *r){
         |uint64_t rd=atomic_load_explicit(&r->read_frames,memory_order_acquire);
         |uint64_t ct=atomic_load_explicit(&r->clear_target,memory_order_acquire);
@@ -204,23 +261,80 @@ AUDIO_RING_RUNTIME: String =
         |}
         |if(n<(uint64_t)wanted){
         |memset(dest+(size_t)n*ch,0,(size_t)((uint64_t)wanted-n)*ch*sizeof(float));
-        |atomic_fetch_add_explicit(&r->underruns,1,memory_order_relaxed);
+        |atomic_fetch_add_explicit(&r->xruns,1,memory_order_relaxed);
         |}
         |atomic_store_explicit(&r->read_frames,rd,memory_order_release);
         |}
-        |int64_t blorp_audio_output_sample_rate(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?o->ring.sample_rate:0;}
-        |int64_t blorp_audio_output_channels(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?o->ring.channels:0;}
-        |int64_t blorp_audio_output_buffer_frames(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?(int64_t)o->ring.capacity:0;}
-        |int64_t blorp_audio_writable_frames(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?blorp_audio_ring_writable(&o->ring):0;}
-        |int64_t blorp_audio_queued_frames(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?blorp_audio_ring_queued(&o->ring):0;}
-        |int64_t blorp_audio_underruns(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?(int64_t)atomic_load_explicit(&o->ring.underruns,memory_order_acquire):0;}
-        |uint8_t blorp_audio_is_connected(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);return (o&&atomic_load_explicit(&o->ring.connected,memory_order_acquire))?1:0;}
-        |int64_t blorp_audio_push_frames_raw(int64_t h,const float *d,int64_t n,int64_t off){struct blorp_audio_output *o=blorp_audio_lookup(h);return o?blorp_audio_ring_push_raw(&o->ring,d,n,off):0;}
-        |uint8_t blorp_audio_pause_output(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);if(o)atomic_store_explicit(&o->ring.paused,1,memory_order_release);return 0;}
-        |uint8_t blorp_audio_resume_output(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);if(o)atomic_store_explicit(&o->ring.paused,0,memory_order_release);return 0;}
-        |uint8_t blorp_audio_clear_output(int64_t h){struct blorp_audio_output *o=blorp_audio_lookup(h);if(o)blorp_audio_ring_clear(&o->ring);return 0;}
+        |void blorp_audio_ring_capture_raw(struct blorp_audio_ring *r,const float *src,int64_t frame_count){
+        |if(!r||!src||frame_count<=0||r->channels<=0)return;
+        |if(atomic_load_explicit(&r->paused,memory_order_acquire))return;
+        |uint64_t w=atomic_load_explicit(&r->written_frames,memory_order_relaxed);
+        |uint64_t rd=atomic_load_explicit(&r->read_frames,memory_order_acquire);
+        |uint64_t used=w-rd;
+        |uint64_t room=used>=r->capacity?0:r->capacity-used;
+        |uint64_t n=(uint64_t)frame_count<room?(uint64_t)frame_count:room;
+        |if(n>0){
+        |size_t ch=(size_t)r->channels;
+        |uint64_t start=w&r->mask,first=r->capacity-start;
+        |if(first>n)first=n;
+        |memcpy(r->samples+(size_t)start*ch,src,(size_t)first*ch*sizeof(float));
+        |if(n>first)memcpy(r->samples,src+(size_t)first*ch,(size_t)(n-first)*ch*sizeof(float));
+        |atomic_store_explicit(&r->written_frames,w+n,memory_order_release);
+        |}
+        |if(n<(uint64_t)frame_count)atomic_fetch_add_explicit(&r->xruns,1,memory_order_relaxed);
+        |}
+        |int64_t blorp_audio_ring_readable(struct blorp_audio_ring *r){
+        |uint64_t w=atomic_load_explicit(&r->written_frames,memory_order_acquire);
+        |uint64_t rd=atomic_load_explicit(&r->read_frames,memory_order_relaxed);
+        |uint64_t avail=w-rd;
+        |return avail<=r->capacity?(int64_t)avail:(int64_t)r->capacity;
+        |}
+        |void blorp_audio_ring_clear_input(struct blorp_audio_ring *r){
+        |uint64_t w=atomic_load_explicit(&r->written_frames,memory_order_acquire);
+        |atomic_store_explicit(&r->read_frames,w,memory_order_release);
+        |}
+        |int64_t blorp_audio_in_plan_pull(int64_t h,int64_t max_frames){
+        |if(max_frames<=0)return 0;
+        |struct blorp_audio_stream *s=blorp_audio_lookup(h,1);
+        |if(!s)return 0;
+        |int64_t avail=blorp_audio_ring_readable(&s->ring);
+        |int64_t n=max_frames<avail?max_frames:avail;
+        |return n*s->ring.channels;
+        |}
+        |int64_t blorp_audio_pull_frames_raw(int64_t h,float *dest,int64_t max_samples){
+        |if(!dest||max_samples<=0)return 0;
+        |struct blorp_audio_stream *s=blorp_audio_lookup(h,1);
+        |if(!s||s->ring.channels<=0)return 0;
+        |struct blorp_audio_ring *r=&s->ring;
+        |int64_t max_frames=max_samples/r->channels;
+        |if(max_frames<=0)return 0;
+        |uint64_t w=atomic_load_explicit(&r->written_frames,memory_order_acquire);
+        |uint64_t rd=atomic_load_explicit(&r->read_frames,memory_order_relaxed);
+        |uint64_t avail=w-rd;
+        |if(avail>r->capacity)avail=r->capacity;
+        |uint64_t n=(uint64_t)max_frames<avail?(uint64_t)max_frames:avail;
+        |if(n==0)return 0;
+        |size_t ch=(size_t)r->channels;
+        |uint64_t start=rd&r->mask,first=r->capacity-start;
+        |if(first>n)first=n;
+        |memcpy(dest,r->samples+(size_t)start*ch,(size_t)first*ch*sizeof(float));
+        |if(n>first)memcpy(dest+(size_t)first*ch,r->samples,(size_t)(n-first)*ch*sizeof(float));
+        |atomic_store_explicit(&r->read_frames,rd+n,memory_order_release);
+        |return (int64_t)n*r->channels;
+        |}
+        |int64_t blorp_audio_output_sample_rate(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?o->ring.sample_rate:0;}
+        |int64_t blorp_audio_output_channels(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?o->ring.channels:0;}
+        |int64_t blorp_audio_output_buffer_frames(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?(int64_t)o->ring.capacity:0;}
+        |int64_t blorp_audio_writable_frames(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?blorp_audio_ring_writable(&o->ring):0;}
+        |int64_t blorp_audio_queued_frames(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?blorp_audio_ring_queued(&o->ring):0;}
+        |int64_t blorp_audio_underruns(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?(int64_t)atomic_load_explicit(&o->ring.xruns,memory_order_acquire):0;}
+        |uint8_t blorp_audio_is_connected(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return (o&&atomic_load_explicit(&o->ring.connected,memory_order_acquire))?1:0;}
+        |int64_t blorp_audio_push_frames_raw(int64_t h,const float *d,int64_t n,int64_t off){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);return o?blorp_audio_ring_push_raw(&o->ring,d,n,off):0;}
+        |uint8_t blorp_audio_pause_output(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);if(o)atomic_store_explicit(&o->ring.paused,1,memory_order_release);return 0;}
+        |uint8_t blorp_audio_resume_output(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);if(o)atomic_store_explicit(&o->ring.paused,0,memory_order_release);return 0;}
+        |uint8_t blorp_audio_clear_output(int64_t h){struct blorp_audio_stream *o=blorp_audio_lookup(h,0);if(o)blorp_audio_ring_clear(&o->ring);return 0;}
         |uint8_t blorp_audio_wait_output(int64_t h){
-        |struct blorp_audio_output *o=blorp_audio_lookup(h);
+        |struct blorp_audio_stream *o=blorp_audio_lookup(h,0);
         |if(!o)return 0;
         |struct blorp_audio_ring *r=&o->ring;
         |if(!atomic_load_explicit(&r->connected,memory_order_acquire)||atomic_load_explicit(&r->paused,memory_order_acquire))return 0;
@@ -230,7 +344,7 @@ AUDIO_RING_RUNTIME: String =
         |return (atomic_load_explicit(&r->connected,memory_order_acquire)&&!atomic_load_explicit(&r->paused,memory_order_acquire))?1:0;
         |}
         |uint8_t blorp_audio_drain_output(int64_t h){
-        |struct blorp_audio_output *o=blorp_audio_lookup(h);
+        |struct blorp_audio_stream *o=blorp_audio_lookup(h,0);
         |if(!o)return 0;
         |struct blorp_audio_ring *r=&o->ring;
         |while(atomic_load_explicit(&r->connected,memory_order_acquire)&&!atomic_load_explicit(&r->paused,memory_order_acquire)&&blorp_audio_ring_queued(r)>0){
@@ -238,19 +352,57 @@ AUDIO_RING_RUNTIME: String =
         |}
         |return 0;
         |}
+        |int64_t blorp_audio_input_sample_rate(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return s?s->ring.sample_rate:0;}
+        |int64_t blorp_audio_input_channels(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return s?s->ring.channels:0;}
+        |int64_t blorp_audio_input_buffer_frames(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return s?(int64_t)s->ring.capacity:0;}
+        |int64_t blorp_audio_readable_frames(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return s?blorp_audio_ring_readable(&s->ring):0;}
+        |int64_t blorp_audio_overruns(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return s?(int64_t)atomic_load_explicit(&s->ring.xruns,memory_order_acquire):0;}
+        |uint8_t blorp_audio_input_is_connected(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);return (s&&atomic_load_explicit(&s->ring.connected,memory_order_acquire))?1:0;}
+        |uint8_t blorp_audio_pause_input(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);if(s)atomic_store_explicit(&s->ring.paused,1,memory_order_release);return 0;}
+        |uint8_t blorp_audio_resume_input(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);if(s)atomic_store_explicit(&s->ring.paused,0,memory_order_release);return 0;}
+        |uint8_t blorp_audio_clear_input(int64_t h){struct blorp_audio_stream *s=blorp_audio_lookup(h,1);if(s)blorp_audio_ring_clear_input(&s->ring);return 0;}
+        |uint8_t blorp_audio_wait_input(int64_t h){
+        |struct blorp_audio_stream *s=blorp_audio_lookup(h,1);
+        |if(!s)return 0;
+        |struct blorp_audio_ring *r=&s->ring;
+        |if(!atomic_load_explicit(&r->connected,memory_order_acquire)||atomic_load_explicit(&r->paused,memory_order_acquire))return 0;
+        |if(blorp_audio_ring_readable(r)==0){struct timespec ts={0,BLORP_AUDIO_WAIT_NS};nanosleep(&ts,NULL);}
+        |return (atomic_load_explicit(&r->connected,memory_order_acquire)&&!atomic_load_explicit(&r->paused,memory_order_acquire))?1:0;
+        |}
         |
 
 
--- Fragment 2: OS-native audio output backends (CoreAudio AudioUnit on macOS,
--- dlopen'd libasound on Linux, NoDevice fallback elsewhere).
+-- Fragment 2: OS-native audio playback and capture backends (CoreAudio on
+-- macOS, dlopen'd libasound on Linux, NoDevice fallback elsewhere). Callers may
+-- define BLORP_AUDIO_NEED_OUTPUT and/or BLORP_AUDIO_NEED_INPUT; defining neither
+-- compiles both for direct-C backend probes.
 AUDIO_BACKEND_RUNTIME: String =
     raw
         |#ifdef __APPLE__
         |#include <AudioToolbox/AudioToolbox.h>
+        |static int64_t blorp_audio_apple_error(OSStatus st){
+        |if(st==kAudioFormatUnsupportedDataFormatError)return BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;
+        |if(st==kAudioHardwareBadDeviceError||st==kAudioQueueErr_InvalidDevice)return BLORP_AUDIO_ERR_NO_DEVICE;
+        |if(st==kAudioQueueErr_Permissions)return BLORP_AUDIO_ERR_PERMISSION_DENIED;
+        |if(st>=1&&st<=4)return -(int64_t)st;
+        |return (int64_t)st;
+        |}
+        |static AudioStreamBasicDescription blorp_audio_apple_fmt(int64_t rate,int64_t ch){
+        |AudioStreamBasicDescription f={0};
+        |f.mSampleRate=(Float64)rate;f.mFormatID=kAudioFormatLinearPCM;
+        |f.mFormatFlags=kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked;
+        |f.mBitsPerChannel=32;f.mChannelsPerFrame=(UInt32)ch;f.mFramesPerPacket=1;
+        |f.mBytesPerFrame=(UInt32)ch*4U;f.mBytesPerPacket=f.mBytesPerFrame;
+        |return f;
+        |}
+        |static int blorp_audio_apple_fmt_ok(const AudioStreamBasicDescription *a,int64_t ch){
+        |return a->mFormatID==kAudioFormatLinearPCM&&(a->mFormatFlags&kAudioFormatFlagIsFloat)!=0&&a->mBitsPerChannel==32&&a->mChannelsPerFrame==(UInt32)ch&&(a->mFormatFlags&kAudioFormatFlagIsNonInterleaved)==0&&(a->mSampleRate>=(Float64)BLORP_AUDIO_MIN_RATE&&a->mSampleRate<=(Float64)BLORP_AUDIO_MAX_RATE);
+        |}
+        |#if defined(BLORP_AUDIO_NEED_OUTPUT)||!defined(BLORP_AUDIO_NEED_INPUT)
         |struct blorp_audio_apple {AudioComponentInstance unit;int listener_added;};
         |static OSStatus blorp_audio_apple_render(void *ref,AudioUnitRenderActionFlags *flags,const AudioTimeStamp *ts,UInt32 bus,UInt32 frames,AudioBufferList *io_data){
         |(void)flags;(void)ts;(void)bus;
-        |struct blorp_audio_output *out=(struct blorp_audio_output *)ref;
+        |struct blorp_audio_stream *out=(struct blorp_audio_stream *)ref;
         |if(!out||!io_data||io_data->mNumberBuffers!=1||!io_data->mBuffers[0].mData)return noErr;
         |size_t needed=(size_t)frames*(size_t)out->ring.channels*sizeof(float);
         |if((size_t)io_data->mBuffers[0].mDataByteSize<needed){memset(io_data->mBuffers[0].mData,0,io_data->mBuffers[0].mDataByteSize);return noErr;}
@@ -259,21 +411,16 @@ AUDIO_BACKEND_RUNTIME: String =
         |}
         |static void blorp_audio_apple_running(void *ref,AudioUnit unit,AudioUnitPropertyID prop,AudioUnitScope scope,AudioUnitElement elem){
         |(void)prop;(void)scope;(void)elem;
-        |struct blorp_audio_output *out=(struct blorp_audio_output *)ref;
+        |struct blorp_audio_stream *out=(struct blorp_audio_stream *)ref;
         |UInt32 running=0,sz=sizeof(running);
         |if(AudioUnitGetProperty(unit,kAudioOutputUnitProperty_IsRunning,kAudioUnitScope_Global,0,&running,&sz)==noErr&&running==0)atomic_store_explicit(&out->ring.connected,0,memory_order_release);
-        |}
-        |static int64_t blorp_audio_apple_error(OSStatus st){
-        |if(st==kAudioFormatUnsupportedDataFormatError)return BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;
-        |if(st==kAudioHardwareBadDeviceError)return BLORP_AUDIO_ERR_NO_DEVICE;
-        |return (int64_t)st;
         |}
         |uint8_t blorp_audio_open_output(int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
         |uint64_t cap=0;
         |if(blorp_audio_validate_config(sample_rate,channels,buffer_frames,&cap)!=0){*error_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;return 0;}
         |int slot=blorp_audio_reserve_slot();
         |if(slot<0){*error_out=BLORP_AUDIO_ERR_DEVICE_BUSY;return 0;}
-        |struct blorp_audio_output *out=NULL;struct blorp_audio_apple *be=NULL;
+        |struct blorp_audio_stream *out=NULL;struct blorp_audio_apple *be=NULL;
         |int initialized=0,ring_ready=0;int64_t err=BLORP_AUDIO_ERR_NO_DEVICE;
         |AudioComponentDescription desc={kAudioUnitType_Output,kAudioUnitSubType_DefaultOutput,kAudioUnitManufacturer_Apple,0,0};
         |AudioComponent comp=AudioComponentFindNext(NULL,&desc);
@@ -282,11 +429,7 @@ AUDIO_BACKEND_RUNTIME: String =
         |if(!out||!be){err=-(int64_t)ENOMEM;goto fail;}
         |OSStatus st=AudioComponentInstanceNew(comp,&be->unit);
         |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
-        |AudioStreamBasicDescription fmt={0};
-        |fmt.mSampleRate=(Float64)sample_rate;fmt.mFormatID=kAudioFormatLinearPCM;
-        |fmt.mFormatFlags=kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked;
-        |fmt.mBitsPerChannel=32;fmt.mChannelsPerFrame=(UInt32)channels;fmt.mFramesPerPacket=1;
-        |fmt.mBytesPerFrame=(UInt32)channels*4U;fmt.mBytesPerPacket=fmt.mBytesPerFrame;
+        |AudioStreamBasicDescription fmt=blorp_audio_apple_fmt(sample_rate,channels);
         |AURenderCallbackStruct cb={blorp_audio_apple_render,out};
         |st=AudioUnitSetProperty(be->unit,kAudioUnitProperty_StreamFormat,kAudioUnitScope_Input,0,&fmt,sizeof(fmt));
         |if(st==noErr)st=AudioUnitSetProperty(be->unit,kAudioUnitProperty_SetRenderCallback,kAudioUnitScope_Input,0,&cb,sizeof(cb));
@@ -294,13 +437,13 @@ AUDIO_BACKEND_RUNTIME: String =
         |AudioStreamBasicDescription actual={0};UInt32 asz=sizeof(actual);
         |if(st==noErr)st=AudioUnitGetProperty(be->unit,kAudioUnitProperty_StreamFormat,kAudioUnitScope_Input,0,&actual,&asz);
         |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
-        |if(actual.mFormatID!=kAudioFormatLinearPCM||(actual.mFormatFlags&kAudioFormatFlagIsFloat)==0||actual.mBitsPerChannel!=32||actual.mChannelsPerFrame!=(UInt32)channels||(actual.mFormatFlags&kAudioFormatFlagIsNonInterleaved)!=0||!(actual.mSampleRate>=(Float64)BLORP_AUDIO_MIN_RATE&&actual.mSampleRate<=(Float64)BLORP_AUDIO_MAX_RATE)){err=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;goto fail;}
+        |if(!blorp_audio_apple_fmt_ok(&actual,channels)){err=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;goto fail;}
         |if(!blorp_audio_ring_init(&out->ring,(int64_t)(actual.mSampleRate+0.5),channels,cap)){err=-(int64_t)ENOMEM;goto fail;}
         |ring_ready=1;out->backend=be;
         |if(AudioUnitAddPropertyListener(be->unit,kAudioOutputUnitProperty_IsRunning,blorp_audio_apple_running,out)==noErr)be->listener_added=1;
         |st=AudioOutputUnitStart(be->unit);
         |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
-        |*handle_out=blorp_audio_publish_slot(slot,out);
+        |*handle_out=blorp_audio_publish_slot(slot,out,0);
         |return 1;
         |fail:
         |if(be&&be->listener_added)AudioUnitRemovePropertyListenerWithUserData(be->unit,kAudioOutputUnitProperty_IsRunning,blorp_audio_apple_running,out);
@@ -311,7 +454,7 @@ AUDIO_BACKEND_RUNTIME: String =
         |*error_out=err;return 0;
         |}
         |uint8_t blorp_audio_close_output(int64_t handle){
-        |struct blorp_audio_output *out=blorp_audio_detach(handle);
+        |struct blorp_audio_stream *out=blorp_audio_detach(handle,0);
         |if(!out)return 0;
         |struct blorp_audio_apple *be=(struct blorp_audio_apple *)out->backend;
         |if(be){
@@ -320,12 +463,86 @@ AUDIO_BACKEND_RUNTIME: String =
         |}
         |blorp_audio_ring_destroy(&out->ring);free(out);return 0;
         |}
+        |#endif
+        |#if defined(BLORP_AUDIO_NEED_INPUT)||!defined(BLORP_AUDIO_NEED_OUTPUT)
+        |enum {BLORP_AUDIO_IN_BUFS=4,BLORP_AUDIO_IN_FRAMES=256};
+        |struct blorp_audio_apple_in {AudioQueueRef queue;_Atomic int stopping;int listener_added;};
+        |static void blorp_audio_apple_in_cb(void *ref,AudioQueueRef q,AudioQueueBufferRef buf,const AudioTimeStamp *ts,UInt32 pkts,const AudioStreamPacketDescription *desc){
+        |(void)ts;(void)pkts;(void)desc;
+        |struct blorp_audio_stream *s=(struct blorp_audio_stream *)ref;
+        |if(!s||!buf)return;
+        |struct blorp_audio_apple_in *be=(struct blorp_audio_apple_in *)s->backend;
+        |if(!be||atomic_load_explicit(&be->stopping,memory_order_acquire))return;
+        |size_t fbytes=(size_t)s->ring.channels*sizeof(float);
+        |if(buf->mAudioData&&fbytes>0&&buf->mAudioDataByteSize>=fbytes){
+        |blorp_audio_ring_capture_raw(&s->ring,(const float *)buf->mAudioData,(int64_t)((size_t)buf->mAudioDataByteSize/fbytes));
+        |}
+        |if(!atomic_load_explicit(&be->stopping,memory_order_acquire))AudioQueueEnqueueBuffer(q,buf,0,NULL);
+        |}
+        |static void blorp_audio_apple_in_running(void *ref,AudioQueueRef q,AudioQueuePropertyID prop){
+        |(void)prop;
+        |struct blorp_audio_stream *s=(struct blorp_audio_stream *)ref;
+        |UInt32 running=0,sz=sizeof(running);
+        |if(AudioQueueGetProperty(q,kAudioQueueProperty_IsRunning,&running,&sz)==noErr&&running==0)atomic_store_explicit(&s->ring.connected,0,memory_order_release);
+        |}
+        |uint8_t blorp_audio_open_input(int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
+        |uint64_t cap=0;
+        |if(blorp_audio_validate_config(sample_rate,channels,buffer_frames,&cap)!=0){*error_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;return 0;}
+        |int slot=blorp_audio_reserve_slot();
+        |if(slot<0){*error_out=BLORP_AUDIO_ERR_DEVICE_BUSY;return 0;}
+        |struct blorp_audio_stream *s=calloc(1,sizeof *s);struct blorp_audio_apple_in *be=calloc(1,sizeof *be);
+        |int ring_ready=0;int64_t err=BLORP_AUDIO_ERR_NO_DEVICE;
+        |if(!s||!be){err=-(int64_t)ENOMEM;goto fail;}
+        |atomic_init(&be->stopping,0);
+        |AudioStreamBasicDescription fmt=blorp_audio_apple_fmt(sample_rate,channels);
+        |OSStatus st=AudioQueueNewInput(&fmt,blorp_audio_apple_in_cb,s,NULL,NULL,0,&be->queue);
+        |AudioStreamBasicDescription actual={0};UInt32 asz=sizeof(actual);
+        |if(st==noErr)st=AudioQueueGetProperty(be->queue,kAudioQueueProperty_StreamDescription,&actual,&asz);
+        |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
+        |if(!blorp_audio_apple_fmt_ok(&actual,channels)){err=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;goto fail;}
+        |if(!blorp_audio_ring_init(&s->ring,(int64_t)(actual.mSampleRate+0.5),channels,cap)){err=-(int64_t)ENOMEM;goto fail;}
+        |ring_ready=1;s->backend=be;
+        |UInt32 bbytes=(UInt32)BLORP_AUDIO_IN_FRAMES*(UInt32)channels*(UInt32)sizeof(float);
+        |for(int i=0;i<BLORP_AUDIO_IN_BUFS;i++){
+        |AudioQueueBufferRef buf=NULL;
+        |st=AudioQueueAllocateBuffer(be->queue,bbytes,&buf);
+        |if(st==noErr)st=AudioQueueEnqueueBuffer(be->queue,buf,0,NULL);
+        |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
+        |}
+        |if(AudioQueueAddPropertyListener(be->queue,kAudioQueueProperty_IsRunning,blorp_audio_apple_in_running,s)==noErr)be->listener_added=1;
+        |st=AudioQueueStart(be->queue,NULL);
+        |if(st!=noErr){err=blorp_audio_apple_error(st);goto fail;}
+        |*handle_out=blorp_audio_publish_slot(slot,s,1);
+        |return 1;
+        |fail:
+        |if(be&&be->queue){
+        |atomic_store_explicit(&be->stopping,1,memory_order_release);
+        |if(be->listener_added)AudioQueueRemovePropertyListener(be->queue,kAudioQueueProperty_IsRunning,blorp_audio_apple_in_running,s);
+        |AudioQueueStop(be->queue,1);AudioQueueDispose(be->queue,1);
+        |}
+        |if(ring_ready)blorp_audio_ring_destroy(&s->ring);
+        |free(be);free(s);blorp_audio_cancel_slot(slot);
+        |*error_out=err;return 0;
+        |}
+        |uint8_t blorp_audio_close_input(int64_t handle){
+        |struct blorp_audio_stream *s=blorp_audio_detach(handle,1);
+        |if(!s)return 0;
+        |struct blorp_audio_apple_in *be=(struct blorp_audio_apple_in *)s->backend;
+        |if(be){
+        |atomic_store_explicit(&be->stopping,1,memory_order_release);
+        |if(be->listener_added)AudioQueueRemovePropertyListener(be->queue,kAudioQueueProperty_IsRunning,blorp_audio_apple_in_running,s);
+        |AudioQueueStop(be->queue,1);AudioQueueDispose(be->queue,1);free(be);
+        |}
+        |blorp_audio_ring_destroy(&s->ring);free(s);return 0;
+        |}
+        |#endif
         |#elif defined(__linux__)
         |#include <dlfcn.h>
         |#include <signal.h>
         |/* ALSA <alsa/pcm.h> ABI constants (loaded dynamically via libasound.so.2). */
         |enum {
         |BLORP_ALSA_STREAM_PLAYBACK=0,
+        |BLORP_ALSA_STREAM_CAPTURE=1,
         |BLORP_ALSA_NONBLOCK=1,
         |BLORP_ALSA_ACCESS_RW_INTERLEAVED=3,
         |BLORP_ALSA_PERIOD_FRAMES=256,
@@ -349,6 +566,7 @@ AUDIO_BACKEND_RUNTIME: String =
         |int (*resume)(snd_pcm_t *);
         |int (*wait)(snd_pcm_t *,int);
         |snd_pcm_sframes_t (*writei)(snd_pcm_t *,const void *,snd_pcm_uframes_t);
+        |snd_pcm_sframes_t (*readi)(snd_pcm_t *,void *,snd_pcm_uframes_t);
         |int (*hw_malloc)(snd_pcm_hw_params_t **);
         |void (*hw_free)(snd_pcm_hw_params_t *);
         |int (*hw_any)(snd_pcm_t *,snd_pcm_hw_params_t *);
@@ -369,7 +587,8 @@ AUDIO_BACKEND_RUNTIME: String =
         |BLORP_ALSA_SYM(open,"snd_pcm_open");BLORP_ALSA_SYM(close,"snd_pcm_close");
         |BLORP_ALSA_SYM(drop,"snd_pcm_drop");BLORP_ALSA_SYM(prepare,"snd_pcm_prepare");
         |BLORP_ALSA_SYM(resume,"snd_pcm_resume");BLORP_ALSA_SYM(wait,"snd_pcm_wait");
-        |BLORP_ALSA_SYM(writei,"snd_pcm_writei");BLORP_ALSA_SYM(hw_malloc,"snd_pcm_hw_params_malloc");
+        |BLORP_ALSA_SYM(writei,"snd_pcm_writei");BLORP_ALSA_SYM(readi,"snd_pcm_readi");
+        |BLORP_ALSA_SYM(hw_malloc,"snd_pcm_hw_params_malloc");
         |BLORP_ALSA_SYM(hw_free,"snd_pcm_hw_params_free");BLORP_ALSA_SYM(hw_any,"snd_pcm_hw_params_any");
         |BLORP_ALSA_SYM(hw_set_access,"snd_pcm_hw_params_set_access");
         |BLORP_ALSA_SYM(hw_set_format,"snd_pcm_hw_params_set_format");
@@ -388,45 +607,37 @@ AUDIO_BACKEND_RUNTIME: String =
         |return (int64_t)err;
         |}
         |struct blorp_audio_alsa {snd_pcm_t *pcm;pthread_t thread;_Atomic int stop;float *scratch;};
-        |static void *blorp_audio_alsa_worker(void *arg){
-        |struct blorp_audio_output *out=(struct blorp_audio_output *)arg;
-        |struct blorp_audio_alsa *be=(struct blorp_audio_alsa *)out->backend;
-        |size_t ch=(size_t)out->ring.channels;
-        |while(!atomic_load_explicit(&be->stop,memory_order_acquire)){
-        |blorp_audio_ring_fill(&out->ring,be->scratch,BLORP_ALSA_PERIOD_FRAMES);
-        |size_t off=0;
-        |while(off<(size_t)BLORP_ALSA_PERIOD_FRAMES&&!atomic_load_explicit(&be->stop,memory_order_acquire)){
-        |snd_pcm_sframes_t n=blorp_alsa.writei(be->pcm,be->scratch+off*ch,(snd_pcm_uframes_t)((size_t)BLORP_ALSA_PERIOD_FRAMES-off));
-        |if(n>0){off+=(size_t)n;continue;}
+        |static int blorp_audio_alsa_recover(struct blorp_audio_stream *s,struct blorp_audio_alsa *be,snd_pcm_sframes_t n,int count_xrun){
         |if(n==0)n=-EAGAIN;
-        |if(n==-EAGAIN){int w=blorp_alsa.wait(be->pcm,20);if(w>=0)continue;n=w;}
-        |if(n==-EINTR)continue;
-        |if(n==-EPIPE){if(blorp_alsa.prepare(be->pcm)<0){atomic_store_explicit(&out->ring.connected,0,memory_order_release);return NULL;}continue;}
+        |if(n==-EAGAIN){int w=blorp_alsa.wait(be->pcm,20);if(w>=0)return 1;n=w;}
+        |if(n==-EINTR)return 1;
+        |if(n==-EPIPE){
+        |if(count_xrun)atomic_fetch_add_explicit(&s->ring.xruns,1,memory_order_relaxed);
+        |if(blorp_alsa.prepare(be->pcm)<0){atomic_store_explicit(&s->ring.connected,0,memory_order_release);return 0;}
+        |return 1;
+        |}
         |if(n==-ESTRPIPE){
         |while(!atomic_load_explicit(&be->stop,memory_order_acquire)){
         |int r=blorp_alsa.resume(be->pcm);
-        |if(r==0)break;
+        |if(r==0)return 1;
         |if(r==-EAGAIN){struct timespec ts={0,10000000L};nanosleep(&ts,NULL);continue;}
-        |if(blorp_alsa.prepare(be->pcm)<0){atomic_store_explicit(&out->ring.connected,0,memory_order_release);return NULL;}
-        |break;
+        |if(blorp_alsa.prepare(be->pcm)<0){atomic_store_explicit(&s->ring.connected,0,memory_order_release);return 0;}
+        |return 1;
         |}
-        |continue;
+        |return 1;
         |}
-        |atomic_store_explicit(&out->ring.connected,0,memory_order_release);return NULL;
+        |atomic_store_explicit(&s->ring.connected,0,memory_order_release);return 0;
         |}
-        |}
-        |return NULL;
-        |}
-        |uint8_t blorp_audio_open_output(int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
+        |static uint8_t blorp_audio_alsa_open(int is_input,void *(*worker)(void *),int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
         |uint64_t cap=0;
         |if(blorp_audio_validate_config(sample_rate,channels,buffer_frames,&cap)!=0){*error_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;return 0;}
         |pthread_once(&blorp_alsa_once,blorp_alsa_load);
         |if(!blorp_alsa.ready){*error_out=BLORP_AUDIO_ERR_NO_DEVICE;return 0;}
         |int slot=blorp_audio_reserve_slot();
         |if(slot<0){*error_out=BLORP_AUDIO_ERR_DEVICE_BUSY;return 0;}
-        |snd_pcm_t *pcm=NULL;struct blorp_audio_output *out=NULL;struct blorp_audio_alsa *be=NULL;
+        |snd_pcm_t *pcm=NULL;struct blorp_audio_stream *s=NULL;struct blorp_audio_alsa *be=NULL;
         |float *scratch=NULL;int ring_ready=0;int64_t err_out=BLORP_AUDIO_ERR_NO_DEVICE;
-        |int err=blorp_alsa.open(&pcm,"default",BLORP_ALSA_STREAM_PLAYBACK,BLORP_ALSA_NONBLOCK);
+        |int err=blorp_alsa.open(&pcm,"default",is_input?BLORP_ALSA_STREAM_CAPTURE:BLORP_ALSA_STREAM_PLAYBACK,BLORP_ALSA_NONBLOCK);
         |if(err<0){err_out=blorp_audio_alsa_error(err);goto fail;}
         |snd_pcm_hw_params_t *hw=NULL;
         |unsigned int rate=(unsigned int)sample_rate;
@@ -443,53 +654,112 @@ AUDIO_BACKEND_RUNTIME: String =
         |if(hw)blorp_alsa.hw_free(hw);
         |if(err<0){err_out=blorp_audio_alsa_error(err);goto fail;}
         |if(rate<(unsigned int)BLORP_AUDIO_MIN_RATE||rate>(unsigned int)BLORP_AUDIO_MAX_RATE){err_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;goto fail;}
-        |out=calloc(1,sizeof *out);be=calloc(1,sizeof *be);
+        |s=calloc(1,sizeof *s);be=calloc(1,sizeof *be);
         |scratch=calloc((size_t)BLORP_ALSA_PERIOD_FRAMES*(size_t)channels,sizeof(float));
-        |if(!out||!be||!scratch||!blorp_audio_ring_init(&out->ring,(int64_t)rate,channels,cap)){err_out=-(int64_t)ENOMEM;goto fail;}
-        |ring_ready=1;be->pcm=pcm;be->scratch=scratch;atomic_init(&be->stop,0);out->backend=be;
+        |if(!s||!be||!scratch||!blorp_audio_ring_init(&s->ring,(int64_t)rate,channels,cap)){err_out=-(int64_t)ENOMEM;goto fail;}
+        |ring_ready=1;be->pcm=pcm;be->scratch=scratch;atomic_init(&be->stop,0);s->backend=be;
         |sigset_t all,prev;sigfillset(&all);pthread_sigmask(SIG_SETMASK,&all,&prev);
-        |int perr=pthread_create(&be->thread,NULL,blorp_audio_alsa_worker,out);
+        |int perr=pthread_create(&be->thread,NULL,worker,s);
         |pthread_sigmask(SIG_SETMASK,&prev,NULL);
         |if(perr!=0){err_out=-(int64_t)perr;goto fail;}
-        |*handle_out=blorp_audio_publish_slot(slot,out);
+        |*handle_out=blorp_audio_publish_slot(slot,s,is_input);
         |return 1;
         |fail:
-        |if(ring_ready)blorp_audio_ring_destroy(&out->ring);
-        |free(scratch);free(be);free(out);
+        |if(ring_ready)blorp_audio_ring_destroy(&s->ring);
+        |free(scratch);free(be);free(s);
         |if(pcm)blorp_alsa.close(pcm);
         |blorp_audio_cancel_slot(slot);
         |*error_out=err_out;return 0;
         |}
-        |uint8_t blorp_audio_close_output(int64_t handle){
-        |struct blorp_audio_output *out=blorp_audio_detach(handle);
-        |if(!out)return 0;
-        |struct blorp_audio_alsa *be=(struct blorp_audio_alsa *)out->backend;
+        |static uint8_t blorp_audio_alsa_close(int64_t handle,int is_input){
+        |struct blorp_audio_stream *s=blorp_audio_detach(handle,is_input);
+        |if(!s)return 0;
+        |struct blorp_audio_alsa *be=(struct blorp_audio_alsa *)s->backend;
         |if(be){
         |atomic_store_explicit(&be->stop,1,memory_order_release);
         |pthread_join(be->thread,NULL);
         |blorp_alsa.drop(be->pcm);blorp_alsa.close(be->pcm);free(be->scratch);free(be);
         |}
-        |blorp_audio_ring_destroy(&out->ring);free(out);return 0;
+        |blorp_audio_ring_destroy(&s->ring);free(s);return 0;
         |}
+        |#if defined(BLORP_AUDIO_NEED_OUTPUT)||!defined(BLORP_AUDIO_NEED_INPUT)
+        |static void *blorp_audio_alsa_out_worker(void *arg){
+        |struct blorp_audio_stream *s=(struct blorp_audio_stream *)arg;
+        |struct blorp_audio_alsa *be=(struct blorp_audio_alsa *)s->backend;
+        |size_t ch=(size_t)s->ring.channels;
+        |while(!atomic_load_explicit(&be->stop,memory_order_acquire)){
+        |blorp_audio_ring_fill(&s->ring,be->scratch,BLORP_ALSA_PERIOD_FRAMES);
+        |size_t off=0;
+        |while(off<(size_t)BLORP_ALSA_PERIOD_FRAMES&&!atomic_load_explicit(&be->stop,memory_order_acquire)){
+        |snd_pcm_sframes_t n=blorp_alsa.writei(be->pcm,be->scratch+off*ch,(snd_pcm_uframes_t)((size_t)BLORP_ALSA_PERIOD_FRAMES-off));
+        |if(n>0){off+=(size_t)n;continue;}
+        |if(!blorp_audio_alsa_recover(s,be,n,0))return NULL;
+        |}
+        |}
+        |return NULL;
+        |}
+        |uint8_t blorp_audio_open_output(int64_t r,int64_t c,int64_t b,int64_t *h,int64_t *e){return blorp_audio_alsa_open(0,blorp_audio_alsa_out_worker,r,c,b,h,e);}
+        |uint8_t blorp_audio_close_output(int64_t h){return blorp_audio_alsa_close(h,0);}
+        |#endif
+        |#if defined(BLORP_AUDIO_NEED_INPUT)||!defined(BLORP_AUDIO_NEED_OUTPUT)
+        |static void *blorp_audio_alsa_in_worker(void *arg){
+        |struct blorp_audio_stream *s=(struct blorp_audio_stream *)arg;
+        |struct blorp_audio_alsa *be=(struct blorp_audio_alsa *)s->backend;
+        |while(!atomic_load_explicit(&be->stop,memory_order_acquire)){
+        |snd_pcm_sframes_t n=blorp_alsa.readi(be->pcm,be->scratch,(snd_pcm_uframes_t)BLORP_ALSA_PERIOD_FRAMES);
+        |if(n>0){blorp_audio_ring_capture_raw(&s->ring,be->scratch,(int64_t)n);continue;}
+        |if(!blorp_audio_alsa_recover(s,be,n,1))return NULL;
+        |}
+        |return NULL;
+        |}
+        |uint8_t blorp_audio_open_input(int64_t r,int64_t c,int64_t b,int64_t *h,int64_t *e){return blorp_audio_alsa_open(1,blorp_audio_alsa_in_worker,r,c,b,h,e);}
+        |uint8_t blorp_audio_close_input(int64_t h){return blorp_audio_alsa_close(h,1);}
+        |#endif
         |#else
+        |#if defined(BLORP_AUDIO_NEED_OUTPUT)||!defined(BLORP_AUDIO_NEED_INPUT)
         |uint8_t blorp_audio_open_output(int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
         |(void)handle_out;
         |if(blorp_audio_validate_config(sample_rate,channels,buffer_frames,NULL)!=0){*error_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;return 0;}
         |*error_out=BLORP_AUDIO_ERR_NO_DEVICE;return 0;
         |}
         |uint8_t blorp_audio_close_output(int64_t handle){
-        |struct blorp_audio_output *out=blorp_audio_detach(handle);
-        |if(out){blorp_audio_ring_destroy(&out->ring);free(out);}
+        |struct blorp_audio_stream *s=blorp_audio_detach(handle,0);
+        |if(s){blorp_audio_ring_destroy(&s->ring);free(s);}
         |return 0;
         |}
+        |#endif
+        |#if defined(BLORP_AUDIO_NEED_INPUT)||!defined(BLORP_AUDIO_NEED_OUTPUT)
+        |uint8_t blorp_audio_open_input(int64_t sample_rate,int64_t channels,int64_t buffer_frames,int64_t *handle_out,int64_t *error_out){
+        |(void)handle_out;
+        |if(blorp_audio_validate_config(sample_rate,channels,buffer_frames,NULL)!=0){*error_out=BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG;return 0;}
+        |*error_out=BLORP_AUDIO_ERR_NO_DEVICE;return 0;
+        |}
+        |uint8_t blorp_audio_close_input(int64_t handle){
+        |struct blorp_audio_stream *s=blorp_audio_detach(handle,1);
+        |if(s){blorp_audio_ring_destroy(&s->ring);free(s);}
+        |return 0;
+        |}
+        |#endif
         |#endif
         |
 
 
--- Fragment 3: emitted after aggregates only when audio.push_frames is reached,
+-- Fragment 3a: emitted after aggregates only when audio.push_frames is reached,
 -- unwrapping List[Float32] into the pure C11 ring buffer without mentioning
 -- struct blorp_l_0_f32 in programs that only call other audio primitives.
 pure func audio_push_frames_runtime(float32_list_type: String) -> String:
     "int64_t blorp_audio_push_frames(int64_t handle,${float32_list_type} samples,int64_t frame_offset){\n".concat(
         "return blorp_audio_push_frames_raw(handle,samples->values,samples->length,frame_offset);\n}\n"
     )
+
+
+-- Fragment 3b: emitted after aggregates only when audio.pull_frames is reached,
+-- allocating a fresh owned List[Float32] (refcount 1) from the capture ring.
+pure func audio_pull_frames_runtime(float32_list_type: String) -> String:
+    "${float32_list_type} blorp_audio_pull_frames(int64_t handle,int64_t max_frames){\n"
+        .concat("int64_t avail=blorp_audio_in_plan_pull(handle,max_frames);\n")
+        .concat(list_root_allocation(float32_list_type, "result", "avail"))
+        .concat(
+            "\nif(avail>0){result->length=blorp_audio_pull_frames_raw(handle,result->values,avail);}\n"
+        )
+        .concat("return result;\n}\n")

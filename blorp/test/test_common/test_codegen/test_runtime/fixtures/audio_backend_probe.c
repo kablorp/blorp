@@ -29,5 +29,24 @@ int main(void) {
 
     blorp_audio_close_output(0);
     blorp_audio_close_output(-1);
+
+    err = 0;
+    assert(blorp_audio_open_input(0, 2, 2048, &handle, &err) == 0);
+    assert(err == BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG);
+
+    err = 0;
+    assert(blorp_audio_open_input(48000, 0, 2048, &handle, &err) == 0);
+    assert(err == BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG);
+
+    err = 0;
+    assert(blorp_audio_open_input(48000, 2, 0, &handle, &err) == 0);
+    assert(err == BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG);
+
+    err = 0;
+    assert(blorp_audio_open_input(48000, 2, 1048577, &handle, &err) == 0);
+    assert(err == BLORP_AUDIO_ERR_UNSUPPORTED_CONFIG);
+
+    blorp_audio_close_input(0);
+    blorp_audio_close_input(-1);
     return 0;
 }

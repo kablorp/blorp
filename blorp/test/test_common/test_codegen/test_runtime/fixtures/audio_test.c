@@ -8,21 +8,33 @@
 #endif
 #include <stdio.h>
 
-static struct blorp_audio_output *make_output(int64_t rate, int64_t ch, int64_t buf_frames, int64_t *handle_out) {
+static struct blorp_audio_stream *make_stream(int64_t rate, int64_t ch, int64_t buf_frames, int is_input, int64_t *handle_out) {
     uint64_t cap = 0;
     assert(blorp_audio_validate_config(rate, ch, buf_frames, &cap) == 0);
-    struct blorp_audio_output *out = calloc(1, sizeof *out);
-    assert(out != NULL);
-    assert(blorp_audio_ring_init(&out->ring, rate, ch, cap) == 1);
-    assert(blorp_audio_register(out, handle_out) == 1);
-    return out;
+    struct blorp_audio_stream *s = calloc(1, sizeof *s);
+    assert(s != NULL);
+    assert(blorp_audio_ring_init(&s->ring, rate, ch, cap) == 1);
+    assert(blorp_audio_register(s, is_input, handle_out) == 1);
+    return s;
+}
+
+static struct blorp_audio_stream *make_output(int64_t rate, int64_t ch, int64_t buf_frames, int64_t *handle_out) {
+    return make_stream(rate, ch, buf_frames, 0, handle_out);
+}
+
+static struct blorp_audio_stream *make_input(int64_t rate, int64_t ch, int64_t buf_frames, int64_t *handle_out) {
+    return make_stream(rate, ch, buf_frames, 1, handle_out);
+}
+
+static void destroy_stream(int64_t handle, int is_input) {
+    struct blorp_audio_stream *s = blorp_audio_detach(handle, is_input);
+    assert(s != NULL);
+    blorp_audio_ring_destroy(&s->ring);
+    free(s);
 }
 
 static void destroy_handle(int64_t handle) {
-    struct blorp_audio_output *out = blorp_audio_detach(handle);
-    assert(out != NULL);
-    blorp_audio_ring_destroy(&out->ring);
-    free(out);
+    destroy_stream(handle, 0);
 }
 
 static int case_config_bounds_and_power_of_two(void) {
@@ -51,7 +63,7 @@ static int case_config_bounds_and_power_of_two(void) {
 
 static int case_push_fill_wrap_around_and_queries(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(48000, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h);
     assert(blorp_audio_output_sample_rate(h) == 48000);
     assert(blorp_audio_output_channels(h) == 2);
     assert(blorp_audio_output_buffer_frames(h) == 64);
@@ -110,7 +122,7 @@ static int case_push_fill_wrap_around_and_queries(void) {
 
 static int case_frame_offset_and_partial_trailing_frames(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(44100, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(44100, 2, 64, &h);
 
     /* 200 complete stereo frames + 1 trailing partial sample (401 floats). */
     float src[401];
@@ -153,7 +165,7 @@ static int case_frame_offset_and_partial_trailing_frames(void) {
 
 static int case_clear_target_is_race_free_and_skips_cleared_frames(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(48000, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h);
 
     float ones[80];
     for (int i = 0; i < 80; i++) ones[i] = 1.0f;
@@ -197,7 +209,7 @@ static int case_clear_target_is_race_free_and_skips_cleared_frames(void) {
 
 static int case_pause_resume_and_underrun_zero_fill(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(48000, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h);
 
     float fives[40];
     for (int i = 0; i < 40; i++) fives[i] = 5.0f;
@@ -242,7 +254,7 @@ static int case_pause_resume_and_underrun_zero_fill(void) {
 
 static int case_disconnect_and_wait_output(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(48000, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h);
 
     /* Room available while connected & unpaused -> returns 1 immediately. */
     assert(blorp_audio_wait_output(h) == 1);
@@ -273,9 +285,9 @@ static int case_generation_tagged_stale_handles_and_device_busy(void) {
     }
 
     /* 65th stream fails registration (DeviceBusy). */
-    struct blorp_audio_output extra = {0};
+    struct blorp_audio_stream extra = {0};
     int64_t extra_h = 0;
-    assert(blorp_audio_register(&extra, &extra_h) == 0);
+    assert(blorp_audio_register(&extra, 0, &extra_h) == 0);
 
     /* Detach slot 0 and re-register -> same slot, new generation. */
     int64_t old_h = handles[0];
@@ -307,7 +319,7 @@ static int case_generation_tagged_stale_handles_and_device_busy(void) {
         blorp_audio_resume_output(bh);
         blorp_audio_clear_output(bh);
         blorp_audio_drain_output(bh);
-        assert(blorp_audio_detach(bh) == NULL);
+        assert(blorp_audio_detach(bh, 0) == NULL);
     }
 
     /* New occupant of slot 0 is untouched. */
@@ -324,7 +336,7 @@ static int case_generation_tagged_stale_handles_and_device_busy(void) {
 }
 
 struct stress_ctx {
-    struct blorp_audio_output *out;
+    struct blorp_audio_stream *out;
     _Atomic int producer_done;
     int64_t received;
     int64_t target;
@@ -358,7 +370,7 @@ static void *stress_consumer(void *arg) {
 
 static int case_spsc_two_thread_stress(void) {
     int64_t h = 0;
-    struct blorp_audio_output *out = make_output(48000, 2, 64, &h);
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h);
 
     struct stress_ctx ctx;
     ctx.out = out;
@@ -399,6 +411,290 @@ static int case_spsc_two_thread_stress(void) {
     return 0;
 }
 
+static int case_capture_pull_wrap_around_and_queries(void) {
+    int64_t h = 0;
+    struct blorp_audio_stream *in = make_input(48000, 2, 64, &h);
+    assert(blorp_audio_input_sample_rate(h) == 48000);
+    assert(blorp_audio_input_channels(h) == 2);
+    assert(blorp_audio_input_buffer_frames(h) == 64);
+    assert(blorp_audio_readable_frames(h) == 0);
+    assert(blorp_audio_overruns(h) == 0);
+    assert(blorp_audio_input_is_connected(h) == 1);
+    assert(blorp_audio_in_plan_pull(h, 0) == 0);
+    assert(blorp_audio_in_plan_pull(h, -5) == 0);
+    assert(blorp_audio_in_plan_pull(h, 16) == 0);
+
+    /* Capture 50 stereo frames. */
+    float src1[100];
+    for (int i = 0; i < 50; i++) {
+        src1[2 * i] = (float)(i + 1);
+        src1[2 * i + 1] = -(float)(i + 1);
+    }
+    blorp_audio_ring_capture_raw(&in->ring, src1, 50);
+    assert(blorp_audio_readable_frames(h) == 50);
+    assert(blorp_audio_overruns(h) == 0);
+
+    /* Edge cases: max_frames <= 0, max_samples < channels, overflow-safe INT64_MAX. */
+    assert(blorp_audio_in_plan_pull(h, 0) == 0);
+    assert(blorp_audio_in_plan_pull(h, -1) == 0);
+    assert(blorp_audio_in_plan_pull(h, INT64_MAX) == 100);
+    assert(blorp_audio_in_plan_pull(h, 30) == 60);
+
+    float out1[60];
+    assert(blorp_audio_pull_frames_raw(h, out1, 0) == 0);
+    assert(blorp_audio_pull_frames_raw(h, out1, -4) == 0);
+    assert(blorp_audio_pull_frames_raw(h, out1, 1) == 0); /* < channels (2) */
+    assert(blorp_audio_readable_frames(h) == 50);
+
+    /* Partial pull: max_frames < readable (30 of 50 frames). */
+    assert(blorp_audio_pull_frames_raw(h, out1, 60) == 60);
+    for (int i = 0; i < 30; i++) {
+        assert(out1[2 * i] == (float)(i + 1));
+        assert(out1[2 * i + 1] == -(float)(i + 1));
+    }
+    assert(blorp_audio_readable_frames(h) == 20);
+
+    /* Wrap around: write 44 frames starting at index 50 -> 14 at tail + 30 at head. */
+    float src2[88];
+    for (int i = 0; i < 44; i++) {
+        src2[2 * i] = (float)(1000 + i);
+        src2[2 * i + 1] = -(float)(1000 + i);
+    }
+    blorp_audio_ring_capture_raw(&in->ring, src2, 44);
+    assert(blorp_audio_readable_frames(h) == 64);
+    assert(blorp_audio_overruns(h) == 0);
+
+    /* Pull more than readable (max_frames > readable, and INT64_MAX). */
+    assert(blorp_audio_in_plan_pull(h, 500) == 128);
+    float out2[128];
+    assert(blorp_audio_pull_frames_raw(h, out2, INT64_MAX) == 128);
+    for (int i = 0; i < 20; i++) {
+        assert(out2[2 * i] == (float)(31 + i));
+        assert(out2[2 * i + 1] == -(float)(31 + i));
+    }
+    for (int i = 0; i < 44; i++) {
+        assert(out2[2 * (20 + i)] == (float)(1000 + i));
+        assert(out2[2 * (20 + i) + 1] == -(float)(1000 + i));
+    }
+    assert(blorp_audio_readable_frames(h) == 0);
+    assert(blorp_audio_overruns(h) == 0);
+
+    destroy_stream(h, 1);
+    return 0;
+}
+
+static int case_capture_overruns_pause_clear_and_wait(void) {
+    int64_t h = 0;
+    struct blorp_audio_stream *in = make_input(48000, 2, 64, &h);
+
+    /* wait_input when readable == 0 and connected & unpaused sleeps <= 5ms and returns 1. */
+    assert(blorp_audio_wait_input(h) == 1);
+
+    float ones[128];
+    for (int i = 0; i < 128; i++) ones[i] = 1.0f;
+
+    /* Write 54 frames, then attempt 20 more -> 10 fit, 10 overflow -> overruns == 1. */
+    blorp_audio_ring_capture_raw(&in->ring, ones, 54);
+    assert(blorp_audio_readable_frames(h) == 54);
+    assert(blorp_audio_overruns(h) == 0);
+
+    float twos[40];
+    for (int i = 0; i < 40; i++) twos[i] = 2.0f;
+    blorp_audio_ring_capture_raw(&in->ring, twos, 20);
+    assert(blorp_audio_readable_frames(h) == 64);
+    assert(blorp_audio_overruns(h) == 1);
+
+    /* Ring completely full -> another capture increments overruns to 2. */
+    blorp_audio_ring_capture_raw(&in->ring, twos, 10);
+    assert(blorp_audio_readable_frames(h) == 64);
+    assert(blorp_audio_overruns(h) == 2);
+
+    /* wait_input when readable > 0 returns 1 immediately. */
+    assert(blorp_audio_wait_input(h) == 1);
+
+    /* pause_input drops incoming frames WITHOUT incrementing overruns. */
+    blorp_audio_pause_input(h);
+    assert(blorp_audio_wait_input(h) == 0);
+    blorp_audio_ring_capture_raw(&in->ring, twos, 16);
+    assert(blorp_audio_overruns(h) == 2);
+    assert(blorp_audio_readable_frames(h) == 64);
+
+    /* clear_input immediately zeroes readable_frames and immediately reclaims full space. */
+    blorp_audio_clear_input(h);
+    assert(blorp_audio_readable_frames(h) == 0);
+    blorp_audio_resume_input(h);
+
+    float threes[128];
+    for (int i = 0; i < 128; i++) threes[i] = 3.0f;
+    blorp_audio_ring_capture_raw(&in->ring, threes, 64);
+    assert(blorp_audio_readable_frames(h) == 64);
+    assert(blorp_audio_overruns(h) == 2);
+
+    /* Disconnect: wait_input returns 0, input_is_connected returns 0, buffered frames still readable. */
+    atomic_store_explicit(&in->ring.connected, 0, memory_order_release);
+    assert(blorp_audio_input_is_connected(h) == 0);
+    assert(blorp_audio_wait_input(h) == 0);
+    float pulled[128];
+    assert(blorp_audio_pull_frames_raw(h, pulled, 128) == 128);
+    for (int i = 0; i < 128; i++) assert(pulled[i] == 3.0f);
+    assert(blorp_audio_readable_frames(h) == 0);
+
+    destroy_stream(h, 1);
+    return 0;
+}
+
+static int case_cross_direction_handle_rejection(void) {
+    int64_t h_out = 0, h_in = 0;
+    struct blorp_audio_stream *out = make_output(48000, 2, 64, &h_out);
+    struct blorp_audio_stream *in = make_input(44100, 1, 128, &h_in);
+    (void)out;
+
+    float sample[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+    assert(blorp_audio_push_frames_raw(h_out, sample, 8, 0) == 4);
+    blorp_audio_ring_capture_raw(&in->ring, sample, 4);
+
+    /* Calling EVERY input op with an output handle fails safely and leaves output untouched. */
+    float scratch[8] = {0};
+    assert(blorp_audio_input_sample_rate(h_out) == 0);
+    assert(blorp_audio_input_channels(h_out) == 0);
+    assert(blorp_audio_input_buffer_frames(h_out) == 0);
+    assert(blorp_audio_readable_frames(h_out) == 0);
+    assert(blorp_audio_overruns(h_out) == 0);
+    assert(blorp_audio_input_is_connected(h_out) == 0);
+    assert(blorp_audio_in_plan_pull(h_out, 4) == 0);
+    assert(blorp_audio_pull_frames_raw(h_out, scratch, 8) == 0);
+    assert(blorp_audio_wait_input(h_out) == 0);
+    blorp_audio_pause_input(h_out);
+    blorp_audio_resume_input(h_out);
+    blorp_audio_clear_input(h_out);
+    assert(blorp_audio_detach(h_out, 1) == NULL);
+
+    /* Output handle is completely unaffected. */
+    assert(blorp_audio_output_sample_rate(h_out) == 48000);
+    assert(blorp_audio_output_channels(h_out) == 2);
+    assert(blorp_audio_output_buffer_frames(h_out) == 64);
+    assert(blorp_audio_queued_frames(h_out) == 4);
+    assert(blorp_audio_is_connected(h_out) == 1);
+
+    /* Calling EVERY output op with an input handle fails safely and leaves input untouched. */
+    assert(blorp_audio_output_sample_rate(h_in) == 0);
+    assert(blorp_audio_output_channels(h_in) == 0);
+    assert(blorp_audio_output_buffer_frames(h_in) == 0);
+    assert(blorp_audio_writable_frames(h_in) == 0);
+    assert(blorp_audio_queued_frames(h_in) == 0);
+    assert(blorp_audio_underruns(h_in) == 0);
+    assert(blorp_audio_is_connected(h_in) == 0);
+    assert(blorp_audio_push_frames_raw(h_in, sample, 8, 0) == 0);
+    assert(blorp_audio_wait_output(h_in) == 0);
+    blorp_audio_drain_output(h_in);
+    blorp_audio_pause_output(h_in);
+    blorp_audio_resume_output(h_in);
+    blorp_audio_clear_output(h_in);
+    assert(blorp_audio_detach(h_in, 0) == NULL);
+
+    /* Input handle is completely unaffected. */
+    assert(blorp_audio_input_sample_rate(h_in) == 44100);
+    assert(blorp_audio_input_channels(h_in) == 1);
+    assert(blorp_audio_input_buffer_frames(h_in) == 128);
+    assert(blorp_audio_readable_frames(h_in) == 4);
+    assert(blorp_audio_input_is_connected(h_in) == 1);
+
+    /* Destroy input handle and verify stale input handle rejects every input op. */
+    destroy_stream(h_in, 1);
+    int64_t bad_in[4] = {h_in, 0, -1, (int64_t)((UINT64_C(1) << 8) | 64U)};
+    for (int i = 0; i < 4; i++) {
+        int64_t bh = bad_in[i];
+        assert(blorp_audio_input_sample_rate(bh) == 0);
+        assert(blorp_audio_input_channels(bh) == 0);
+        assert(blorp_audio_input_buffer_frames(bh) == 0);
+        assert(blorp_audio_readable_frames(bh) == 0);
+        assert(blorp_audio_overruns(bh) == 0);
+        assert(blorp_audio_input_is_connected(bh) == 0);
+        assert(blorp_audio_in_plan_pull(bh, 8) == 0);
+        assert(blorp_audio_pull_frames_raw(bh, scratch, 8) == 0);
+        assert(blorp_audio_wait_input(bh) == 0);
+        blorp_audio_pause_input(bh);
+        blorp_audio_resume_input(bh);
+        blorp_audio_clear_input(bh);
+        assert(blorp_audio_detach(bh, 1) == NULL);
+    }
+
+    destroy_handle(h_out);
+    return 0;
+}
+
+struct capture_stress_ctx {
+    struct blorp_audio_stream *in;
+    _Atomic int producer_done;
+    int64_t target;
+};
+
+static void *capture_stress_producer(void *arg) {
+    struct capture_stress_ctx *ctx = (struct capture_stress_ctx *)arg;
+    float batch[58]; /* 29 stereo frames (non-power-of-two) */
+    int64_t next_seq = 1;
+    while (next_seq <= ctx->target) {
+        uint64_t w = atomic_load_explicit(&ctx->in->ring.written_frames, memory_order_relaxed);
+        uint64_t rd = atomic_load_explicit(&ctx->in->ring.read_frames, memory_order_acquire);
+        uint64_t room = ctx->in->ring.capacity - (w - rd);
+        if (room == 0) {
+            struct timespec ts = {0, 100000L}; /* 0.1 ms */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        int64_t rem = ctx->target - next_seq + 1;
+        int64_t count = rem < 29 ? rem : 29;
+        if ((uint64_t)count > room) count = (int64_t)room;
+        for (int64_t i = 0; i < count; i++) {
+            batch[2 * i] = (float)(next_seq + i);
+            batch[2 * i + 1] = -(float)(next_seq + i);
+        }
+        blorp_audio_ring_capture_raw(&ctx->in->ring, batch, count);
+        next_seq += count;
+    }
+    atomic_store_explicit(&ctx->producer_done, 1, memory_order_release);
+    return NULL;
+}
+
+static int case_spsc_capture_two_thread_stress(void) {
+    int64_t h = 0;
+    struct blorp_audio_stream *in = make_input(48000, 2, 64, &h);
+
+    struct capture_stress_ctx ctx;
+    ctx.in = in;
+    atomic_init(&ctx.producer_done, 0);
+    ctx.target = 50000;
+
+    pthread_t producer;
+    assert(pthread_create(&producer, NULL, capture_stress_producer, &ctx) == 0);
+
+    float chunk[74]; /* up to 37 stereo frames */
+    int64_t expected = 1;
+    while (expected <= ctx.target) {
+        int64_t planned = blorp_audio_in_plan_pull(h, 37);
+        if (planned == 0) {
+            assert(blorp_audio_wait_input(h) == 1);
+            continue;
+        }
+        assert(planned <= 74 && planned % 2 == 0);
+        int64_t got = blorp_audio_pull_frames_raw(h, chunk, planned);
+        assert(got == planned);
+        int64_t frames = got / 2;
+        for (int64_t i = 0; i < frames; i++) {
+            assert(chunk[2 * i] == (float)expected);
+            assert(chunk[2 * i + 1] == -(float)expected);
+            expected++;
+        }
+    }
+
+    assert(pthread_join(producer, NULL) == 0);
+    assert(blorp_audio_readable_frames(h) == 0);
+    assert(blorp_audio_overruns(h) == 0);
+
+    destroy_stream(h, 1);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fputs("usage: audio_test CASE\n", stderr);
@@ -413,6 +709,10 @@ int main(int argc, char **argv) {
     if (strcmp(name, "disconnect_and_wait_output") == 0) return case_disconnect_and_wait_output();
     if (strcmp(name, "generation_tagged_stale_handles_and_device_busy") == 0) return case_generation_tagged_stale_handles_and_device_busy();
     if (strcmp(name, "spsc_two_thread_stress") == 0) return case_spsc_two_thread_stress();
+    if (strcmp(name, "capture_pull_wrap_around_and_queries") == 0) return case_capture_pull_wrap_around_and_queries();
+    if (strcmp(name, "capture_overruns_pause_clear_and_wait") == 0) return case_capture_overruns_pause_clear_and_wait();
+    if (strcmp(name, "cross_direction_handle_rejection") == 0) return case_cross_direction_handle_rejection();
+    if (strcmp(name, "spsc_capture_two_thread_stress") == 0) return case_spsc_capture_two_thread_stress();
     fprintf(stderr, "unknown audio_test case: %s\n", name);
     return 2;
 }
