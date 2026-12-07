@@ -12,6 +12,7 @@ import:
         Addable,
         Equatable,
         Hashable,
+        Orderable,
         Stringable,
         List
     int: Int methods
@@ -23,8 +24,10 @@ import:
 -- It is unseeded: the same String hashes alike in every run.
 private STRING_HASH_BASIS: Int = -3750763034362895579
 private STRING_HASH_PRIME: Int = 1099511628211
+private TAB: UInt8 = 9
 private LINE_FEED: UInt8 = 10
 private CARRIAGE_RETURN: UInt8 = 13
+private SPACE: UInt8 = 32
 
 
 ---
@@ -117,6 +120,115 @@ pure func append_int(self: String, value: Int) -> String:
     builtin("string.append_int")
 
 
+-- Lexicographic unsigned UTF-8 byte order, which matches Unicode scalar order.
+-- Walks byte_at so it stays independent of String.length's unit.
+implements Orderable for String:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        var position = 0
+        var result: Bool = False
+
+        while True:
+            match left.byte_at(position):
+                None:
+                    result = right
+                        .byte_at(position)
+                        .is_some()
+
+                    break
+                Some(left_byte):
+                    match right.byte_at(position):
+                        None:
+                            break
+                        Some(right_byte):
+                            if left_byte != right_byte:
+                                result = left_byte < right_byte
+                                break
+
+                            position = position + 1
+
+        result
+
+
+-- True when `needle` occurs in `value` starting at byte offset `offset`.
+-- Callers ensure 0 <= offset and offset + needle.length() <= value.length().
+private pure func matches_at(value: String, needle: String, offset: Int) -> Bool:
+    var matched: Bool = True
+
+    for position in 0..needle.length():
+        if value.byte_at(offset + position) != needle.byte_at(position):
+            matched = False
+            break
+
+    matched
+
+
+-- First byte offset >= `start` where `needle` occurs in `text`, or `None`.
+private pure func find_from(text: String, needle: String, start: Int) -> Option[Int]:
+    var found: Option[Int] = None
+    limit = text.length() - needle.length()
+    var position = start
+
+    while position <= limit:
+        if text.matches_at(needle, position):
+            found = Some(position)
+            break
+
+        position = position + 1
+
+    found
+
+
+private pure func is_ascii_whitespace(byte: UInt8) -> Bool:
+    if byte == SPACE:
+        True
+    else if byte == TAB:
+        True
+    else if byte == LINE_FEED:
+        True
+    else:
+        byte == CARRIAGE_RETURN
+
+
+private pure func trim_start_index(text: String) -> Int:
+    var start = 0
+    size = text.length()
+
+    while start < size:
+        match text.byte_at(start):
+            Some(byte):
+                if byte.is_ascii_whitespace():
+                    start = start + 1
+                else:
+                    break
+            None:
+                break
+
+    start
+
+
+private pure func trim_end_index(text: String, start: Int) -> Int:
+    var end = text.length()
+
+    while end > start:
+        match text.byte_at(end - 1):
+            Some(byte):
+                if byte.is_ascii_whitespace():
+                    end = end - 1
+                else:
+                    break
+            None:
+                break
+
+    end
+
+
+---
+True when `text` has no bytes.
+---
+pure func is_empty(text: String) -> Bool:
+    text.length() == 0
+
+
 ---
 True when `value` begins with the exact UTF-8 bytes of `prefix`.
 ---
@@ -124,14 +236,200 @@ pure func starts_with(value: String, prefix: String) -> Bool:
     if prefix.length() > value.length():
         False
     else:
-        var matches: Bool = True
+        value.matches_at(prefix, 0)
 
-        for position in 0..prefix.length():
-            if value.byte_at(position) != prefix.byte_at(position):
-                matches = False
-                break
 
-        matches
+---
+True when `value` ends with the exact UTF-8 bytes of `suffix`.
+---
+pure func ends_with(value: String, suffix: String) -> Bool:
+    if suffix.length() > value.length():
+        False
+    else:
+        value.matches_at(suffix, value.length() - suffix.length())
+
+
+---
+True when `needle` occurs anywhere in `value`; every string contains `""`.
+---
+pure func contains(value: String, needle: String) -> Bool:
+    value
+        .find_from(needle, 0)
+        .is_some()
+
+
+---
+Returns `text` without a leading `prefix`, or `None` when `text` does not start
+with `prefix`.
+---
+pure func strip_prefix(text: String, prefix: String) -> Option[String]:
+    if text.starts_with(prefix):
+        text.slice(prefix.length(), text.length())
+    else:
+        None
+
+
+---
+Returns `text` without a trailing `suffix`, or `None` when `text` does not end
+with `suffix`.
+---
+pure func strip_suffix(text: String, suffix: String) -> Option[String]:
+    if text.ends_with(suffix):
+        text.slice(0, text.length() - suffix.length())
+    else:
+        None
+
+
+---
+Splits `text` at each leftmost non-overlapping occurrence of `separator`.
+
+An empty `separator` returns `[text]`, and `""` split on any separator returns
+`[""]`, so `text.split(separator).join(separator) == text` holds for every string
+and separator.
+---
+pure func split(text: String, separator: String) -> List[String]:
+    if separator.is_empty():
+        [text]
+    else:
+        var parts: List[String] = []
+        var start = 0
+        step = separator.length()
+
+        while True:
+            match text.find_from(separator, start):
+                None:
+                    parts = parts.append(
+                        text
+                            .slice(start, text.length())
+                            .get_or("")
+                    )
+
+                    break
+                Some(index):
+                    parts = parts.append(
+                        text
+                            .slice(start, index)
+                            .get_or("")
+                    )
+
+                    start = index + step
+
+        parts
+
+
+---
+Splits `text` at the first occurrence of `separator`, returning the parts before
+and after it, or `None` when `separator` is empty or absent.
+---
+pure func split_once(text: String, separator: String) -> Option[(String, String)]:
+    if separator.is_empty():
+        None
+    else:
+        match text.find_from(separator, 0):
+            None:
+                None
+            Some(index):
+                before = text
+                    .slice(0, index)
+                    .get_or("")
+
+                after = text
+                    .slice(index + separator.length(), text.length())
+                    .get_or("")
+
+                Some((before, after))
+
+
+---
+Removes leading and trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim(text: String) -> String:
+    start = text.trim_start_index()
+    end = text.trim_end_index(start)
+
+    if (start == 0).and(end == text.length()):
+        text
+    else:
+        text
+            .slice(start, end)
+            .get_or("")
+
+
+---
+Removes leading ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim_start(text: String) -> String:
+    start = text.trim_start_index()
+
+    if start == 0:
+        text
+    else:
+        text
+            .slice(start, text.length())
+            .get_or("")
+
+
+---
+Removes trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
+---
+pure func trim_end(text: String) -> String:
+    end = text.trim_end_index(0)
+
+    if end == text.length():
+        text
+    else:
+        text
+            .slice(0, end)
+            .get_or("")
+
+
+---
+Replaces every leftmost non-overlapping occurrence of `needle` in `text` with
+`replacement`.
+
+Returns `text` unchanged when `needle` is empty or does not occur in `text`.
+---
+pure func replace(text: String, needle: String, replacement: String) -> String:
+    if needle.is_empty():
+        text
+    else:
+        match text.find_from(needle, 0):
+            None:
+                text
+            Some(first):
+                var result: String = ""
+                var start = 0
+                var match_at = first
+                step = needle.length()
+                var searching: Bool = True
+
+                while searching:
+                    if match_at > start:
+                        result = (
+                            result
+                            + text
+                                .slice(start, match_at)
+                                .get_or("")
+                        )
+
+                    result = result + replacement
+                    start = match_at + step
+
+                    match text.find_from(needle, start):
+                        Some(next_match):
+                            match_at = next_match
+                        None:
+                            if start < text.length():
+                                result = (
+                                    result
+                                    + text
+                                        .slice(start, text.length())
+                                        .get_or("")
+                                )
+
+                            searching = False
+
+                result
 
 
 -- Every position is below length(value), so the None arm is unreachable.

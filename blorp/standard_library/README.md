@@ -105,7 +105,7 @@ a type declared in `_base`: `int.brp`, `int32.brp`, `float.brp` and
 arithmetic traits (plus `Hashable` on `Int` and `Int32`, and `Bitwise` on
 `Int`), `uint8.brp` implements Equatable, Orderable, Hashable, Stringable,
 Bitwise and six arithmetic traits (all but `Negatable`), `string.brp`
-implements Equatable, Hashable, Stringable and Addable, and `list.brp`
+implements Equatable, Orderable, Hashable, Stringable and Addable, and `list.brp`
 implements Equatable and Orderable.
 `Stringable` has one member, `to_string(value: Self) -> String`, which every
 interpolation hole that is not already a String calls. Int, UInt8, Int32,
@@ -612,8 +612,9 @@ compile-time evaluation. Iterating bytes uses `for byte in data.to_list()`;
 are declared once, in `order.brp`, and the prelude selects them. `_base` cannot
 hold them, because it declares no functions. Both `max(a, b)` and `a.max(b)`
 work for Int, UInt8, Int32, Float, Float32, Duration, a List of Orderable and any user type that implements
-`Orderable`. When neither argument is less, both return `first`. String has no
-`Orderable` yet, so `max` and `min` do not accept Strings.
+`Orderable`. When neither argument is less, both return `first`. String
+implements `Orderable` by unsigned UTF-8 byte order (Unicode scalar order), so
+`max`, `min`, `List.sort` and `SortedList` accept Strings.
 
 ### List membership
 
@@ -674,11 +675,25 @@ operations. Their builtin bodies name only the operation; results refer to the
 foundation's designated Bool and Option, found by name in `_base.brp`, and
 layout follows the unions' declaration order.
 
-`string.starts_with` is an ordinary pure counted-byte prefix helper using a `for` loop.
-`string.lines(text) -> List[String]` splits at each LF and drops it with a CR just
-before it, exactly as `fold_lines` does: a last line without LF is kept, a lone CR
-stays in its line, and empty text has no lines. It reads the text once and
-appends to a growing List in place.
+`String` implements `Orderable` by lexicographic unsigned UTF-8 byte order
+(Unicode scalar order). `string.is_empty`, `starts_with`, `ends_with`,
+`contains`, `strip_prefix`, `strip_suffix`, `split`, `split_once`, `trim`,
+`trim_start`, `trim_end`, `replace` and `lines` are ordinary pure helpers:
+
+| Function | Contract |
+| --- | --- |
+| `is_empty(text) -> Bool` | True when `text` has no bytes. |
+| `starts_with(value, prefix) -> Bool` | True when `value` begins with `prefix`; every string starts with `""`. |
+| `ends_with(value, suffix) -> Bool` | True when `value` ends with `suffix`; every string ends with `""`. |
+| `contains(value, needle) -> Bool` | True when `needle` occurs anywhere in `value`; every string contains `""`. |
+| `strip_prefix(text, prefix) -> Option[String]` | `text` without a leading `prefix`, or `None` when absent. |
+| `strip_suffix(text, suffix) -> Option[String]` | `text` without a trailing `suffix`, or `None` when absent. |
+| `split(text, separator) -> List[String]` | Leftmost non-overlapping split; empty separator gives `[text]` and `""` gives `[""]`, preserving `text.split(sep).join(sep) == text`. |
+| `split_once(text, separator) -> Option[(String, String)]` | Parts before and after the first `separator`, or `None` when empty or absent. |
+| `trim`, `trim_start`, `trim_end(text) -> String` | Strip ASCII whitespace (` `, `\t`, `\n`, `\r`); return `text` unchanged when nothing is trimmed. |
+| `replace(text, needle, replacement) -> String` | Replace every leftmost non-overlapping `needle` without re-scanning `replacement`; unchanged when `needle` is empty or absent. |
+| `lines(text) -> List[String]` | Split at each LF, dropping an immediately preceding CR; trailing line without LF kept; empty text gives `[]`. |
+
 `string.slice(String, Int, Int) -> Option[String]` uses half-open UTF-8 byte
 offsets: invalid bounds or an endpoint inside a scalar return None. A valid
 empty or full slice returns Some with an independently owned String, preserving

@@ -544,8 +544,6 @@ None of these is planned yet. Each wants its own short design or brief.
     local before passing it costs an allocation that an inline lambda does
     not. Keith, 2026-11-12: not worth a change while it has one site
     (`COST_QUIRKS_PLAN.md`, decision 3).
-  - **`Orderable for String` is missing,** so `max` and `min`, which take any
-    `Orderable`, do not take Strings.
   - **Concatenating onto an empty list copies the other list,** as does
     concatenating a list read out of a record that stays live. `LSP_PLAN.md`'s
     landing 5 measured 12,523 such copies (8.0 MB) per self-compile. Returning

@@ -605,8 +605,24 @@ The `string` module works on byte offsets and never cuts a scalar:
 - `slice(value, start, end) -> Option[String]` takes half-open byte offsets and
   returns `None` unless `0 <= start <= end <= length` and both ends are scalar
   boundaries: `slice("éx", 0, 2)` is `Some("é")`, `slice("éx", 1, 2)` is `None`.
-- `starts_with(value, prefix) -> Bool` compares bytes; an empty prefix is
-  `True`.
+- `is_empty(text) -> Bool` is `True` when `text` has no bytes.
+- `starts_with(value, prefix) -> Bool`, `ends_with(value, suffix) -> Bool`, and
+  `contains(value, needle) -> Bool` compare exact UTF-8 bytes; an empty prefix,
+  suffix or needle is `True`.
+- `strip_prefix(text, prefix) -> Option[String]` and
+  `strip_suffix(text, suffix) -> Option[String]` remove a matching prefix or
+  suffix, returning `None` when absent.
+- `split(text, separator) -> List[String]` splits at each leftmost
+  non-overlapping occurrence (`""` separator returns `[text]`, and `""` split on
+  any separator returns `[""]`, preserving `text.split(sep).join(sep) == text`).
+  `split_once(text, separator) -> Option[(String, String)]` splits at the first
+  occurrence (`None` when empty or absent).
+- `trim(text)`, `trim_start(text)` and `trim_end(text)` remove ASCII whitespace
+  (` `, `\t`, `\n`, `\r`), returning `text` unchanged when nothing is trimmed.
+- `replace(text, needle, replacement) -> String` replaces every leftmost
+  non-overlapping occurrence of `needle` without re-scanning `replacement`,
+  returning `text` unchanged when `needle` is empty or absent.
+- `lines(text) -> List[String]` splits on LF, dropping a CR before it.
 - `byte_at(value, index) -> Option[UInt8]` reads one byte (`byte_at("é", 1)` is
   `Some(169)`); an index out of range is `None`.
 - `from_codepoint(value) -> Option[String]` encodes one scalar, NUL included;
@@ -619,8 +635,8 @@ The `string` module works on byte offsets and never cuts a scalar:
   fraction and an optional signed exponent; whitespace, hex, `nan`, `inf` and
   overflow are `None`, and underflow keeps the sign of zero.
 
-`equals` compares complete byte sequences, and `list: join` joins Strings with
-a separator.
+`equals` compares complete byte sequences, `Orderable` orders by unsigned UTF-8
+bytes (Unicode scalar order), and `list: join` joins Strings with a separator.
 
 ### Lists
 
@@ -1578,8 +1594,8 @@ right; an arithmetic result is `Self`. No operator is rewritten into another:
 `!=` calls `not_equals`, `>=` is never a negated `<`, and `a - b` is never
 `a + -b`. Int, Int32, Float and Float32 implement all of these traits, and UInt8 all but
 `Negatable`. `power` is reserved like `add`, so a free function cannot be named
-`power`. String implements
-`Equatable` and `Addable`, and List implements `Equatable`. A type without an
+`power`. String implements `Equatable`, `Orderable` and `Addable`, and List implements
+`Equatable` and `Orderable`. A type without an
 implementation reports, for example, "receiver does not implement Orderable".
 `Stringable` means only that a value can be converted to a String, with no
 rule about human or program text. Int, UInt8, Int32, Float, Float32, String and Bool implement it,

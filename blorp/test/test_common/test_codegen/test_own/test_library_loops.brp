@@ -34,6 +34,12 @@ private pure func is_list_set(definition: own.OwnedDefinition) -> Bool:
         _: False
 
 
+private pure func is_string_concat(definition: own.OwnedDefinition) -> Bool:
+    match definition.operation:
+        own.CallDefinition(specialized.RuntimeFunction(builtins.StringConcat), _): True
+        _: False
+
+
 -- `joined + separator` and `+ value` call String `add`; no other call in
 -- `join` produces a String.
 private pure func is_string_call(definition: own.OwnedDefinition) -> Bool:
@@ -166,7 +172,9 @@ private func pair_library_program() -> Result[own.OwnershipProgram, String]:
         |func main() -> Int:
         |    zipped = ["a", "b"].zip([1, 2])
         |    numbered = ["a", "b"].enumerate()
-        |    zipped.length() + numbered.length()
+        |    parts = "a,b,c".split(",")
+        |    replaced = "a-b-c".replace("-", ":")
+        |    zipped.length() + numbered.length() + parts.length() + replaced.length()
         |
 
     loaded ?= load_program_with_sources(
@@ -186,7 +194,11 @@ private func pair_library_program() -> Result[own.OwnershipProgram, String]:
     own.own(lowered).map_err(pure func(error): error.message)
 
 
-private func pair_library_function_updates(name: String) -> Bool:
+private func pair_library_function_updates(
+    qualified_name: String,
+    is_update: pure (own.OwnedDefinition) -> Bool,
+    expected: Int
+) -> Bool:
     match pair_library_program():
         Err(message):
             print_error(message)
@@ -196,13 +208,13 @@ private func pair_library_function_updates(name: String) -> Bool:
             var consumed: Bool = True
 
             for function in program.functions:
-                if label_text(function.label) == "list." + name:
+                if label_text(function.label) == qualified_name:
                     seen = seen + 1
 
                     consumed = consumed.and(
                         all_consumed(
-                            first_argument_consumed(function.operations, is_list_append),
-                            1
+                            first_argument_consumed(function.operations, is_update),
+                            expected
                         )
                     )
 
@@ -211,8 +223,7 @@ private func pair_library_function_updates(name: String) -> Bool:
             if found.not():
                 print_error(
                     (
-                        "list."
-                        + name
+                        qualified_name
                         + ": "
                         + seen.to_string()
                         + " instances, an update borrows its accumulator or too few updates"
@@ -224,12 +235,22 @@ private func pair_library_function_updates(name: String) -> Bool:
 
 func test_zip_nested_match_append_consumes_its_accumulator() -> Bool:
     allow Console, FileRead, Environment:
-        pair_library_function_updates("zip")
+        pair_library_function_updates("list.zip", is_list_append, 1)
 
 
 func test_enumerate_loop_append_consumes_its_accumulator() -> Bool:
     allow Console, FileRead, Environment:
-        pair_library_function_updates("enumerate")
+        pair_library_function_updates("list.enumerate", is_list_append, 1)
+
+
+func test_string_split_loop_appends_consume_their_accumulator() -> Bool:
+    allow Console, FileRead, Environment:
+        pair_library_function_updates("string.split", is_list_append, 2)
+
+
+func test_string_replace_loop_concats_consume_their_accumulator() -> Bool:
+    allow Console, FileRead, Environment:
+        pair_library_function_updates("string.replace", is_string_concat, 3)
 
 
 -- The oracle must see a failure: reading the old List after the append keeps
@@ -300,6 +321,14 @@ TESTS: TestSuite = {
         (
             "enumerate appends in a for loop and consumes the accumulator",
             test_enumerate_loop_append_consumes_its_accumulator
+        ),
+        (
+            "string.split appends in a while loop and consumes the accumulator",
+            test_string_split_loop_appends_consume_their_accumulator
+        ),
+        (
+            "string.replace concatenates onto a consumed String accumulator",
+            test_string_replace_loop_concats_consume_their_accumulator
         ),
         (
             "a snapshot read after an append keeps the accumulator borrowed",
