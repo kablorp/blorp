@@ -160,8 +160,11 @@ import:
             PermissionInConstant,
             NonVoidMatchArm,
             NonVoidStatement,
-            PropagationNeedsResultReturn,
+            PropagationNeedsReturn,
             PropagationNeedsResultValue,
+            PropagationOptionInResult,
+            PropagationNeedsOptionValue,
+            PropagationResultInOption,
             NonBooleanCondition,
             NonIterableFor,
             TupleBindingRequiresTuple,
@@ -2890,7 +2893,7 @@ private pure func finish_propagating_function(
 
 -- Ordinary functions keep their existing tail-body form. Only a propagation
 -- statement (directly or inside a top-level permission block) switches to a
--- Result-valued suffix inside its successful arm.
+-- Result- or Option-valued suffix inside its successful arm.
 private pure func resolve_function_prefix(
     accepted: AcceptedFunction,
     position: Int,
@@ -3041,7 +3044,8 @@ private pure func builtin_value(
     }
 
 
--- A Result-valued function suffix. It becomes the ordinary value of an Ok arm.
+-- A Result- or Option-valued function suffix. It becomes the ordinary value
+-- of an Ok or Some arm.
 private record ResolvedFunctionValue {
     lambdas: List[LambdaRow],
     bindings: List[BindingDefinition],
@@ -3086,6 +3090,11 @@ private record ScopeContinuation {
 }
 
 
+private union PropagationTarget:
+    ResultPropagation(TypeRef)
+    OptionPropagation
+
+
 private union ScopeFrameKind:
     AfterStatementScope(StatementContinuation)
     AfterBindingScope(
@@ -3099,7 +3108,7 @@ private union ScopeFrameKind:
     AfterPropagationScope(
         ParsedPropagation,
         List[NameUse],
-        TypeRef,
+        PropagationTarget,
         ValueExpectation,
         StatementContinuation
     )
@@ -3194,28 +3203,34 @@ private pure func binding_expectation(
 
 
 private pure func propagation_expectation(
-    written: ParsedPropagation,
-    error_type: TypeRef,
-    result: DesignatedResult[VariantId],
+    annotation: Option[TypeSyntax],
+    target: PropagationTarget,
     context: ResolutionContext
 ) -> Result[BindingExpectation, CheckError]:
-    match written.annotation:
+    match annotation:
         None:
             Ok({ expectation = UntypedValue, uses = [] })
-        Some(annotation):
-            match context.resolve_body_type(annotation, []):
+        Some(written_type):
+            match context.resolve_body_type(written_type, []):
                 Err(error):
                     Err(error)
                 Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
-                    expected: TypeRef = NominalType(UnionAggregate(result.ok.variant_owner()), [
-                        annotated_type,
-                        error_type
-                    ])
+                    expected: TypeRef = match target:
+                        ResultPropagation(error_type):
+                            NominalType(
+                                UnionAggregate(context.designated.result.ok.variant_owner()),
+                                [annotated_type, error_type]
+                            )
+                        OptionPropagation:
+                            NominalType(
+                                UnionAggregate(context.designated.option.some.variant_owner()),
+                                [annotated_type]
+                            )
 
                     Ok({
                         expectation = CheckedAgainst(
                             expected,
-                            SourceAnnotation(annotation.type_span())
+                            SourceAnnotation(written_type.type_span())
                         ),
                         uses = annotation_uses
                     })
@@ -3291,67 +3306,48 @@ private pure func resolve_scoped_propagation(
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
     returned = stream.accepted.signature.return_type
+    option = stream.context.designated.option
 
-    error_type: TypeRef ?= match returned.value_type.result_payloads(stream.result):
-        Some(payloads): Ok(payloads.error)
-        _: Err(statement_error(written.span, PropagationNeedsResultReturn(returned.value_type)))
+    target: PropagationTarget ?= match returned.value_type.result_payloads(stream.result):
+        Some(payloads):
+            Ok(ResultPropagation(payloads.error))
+        None:
+            match returned.value_type.option_payload(option):
+                Some(_):
+                    Ok(OptionPropagation)
+                None:
+                    Err(statement_error(written.span, PropagationNeedsReturn(returned.value_type)))
+
+    prepared ?= written.annotation.propagation_expectation(target, stream.context)
 
     match written.value.propagating_permission():
         Some(permission_block):
-            match written.propagation_expectation(error_type, stream.result, stream.context):
-                Err(error):
-                    Err(error)
-                Ok(prepared):
-                    next: StatementContinuation = {
-                        statements = statements,
-                        position = next_position,
-                        tail = tail
-                    }
+            next: StatementContinuation = {
+                statements = statements,
+                position = next_position,
+                tail = tail
+            }
 
-                    stream.enter_permission_frame(
-                        permission_block,
-                        AfterPropagationScope(
-                            written,
-                            prepared.uses,
-                            error_type,
-                            prepared.expectation,
-                            next
-                        ),
-                        frames,
-                        block
-                    )
+            stream.enter_permission_frame(
+                permission_block,
+                AfterPropagationScope(written, prepared.uses, target, prepared.expectation, next),
+                frames,
+                block
+            )
         None:
-            source_result: Result[ResolvedValue, CheckError] = match written.annotation:
-                None:
-                    block.resolve_value(written.value, UntypedValue, stream.context)
-                Some(annotation):
-                    match stream.context.resolve_body_type(annotation, []):
-                        Err(error):
-                            Err(error)
-                        Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
-                            expected: TypeRef = NominalType(
-                                UnionAggregate(stream.result.ok.variant_owner()),
-                                [annotated_type, error_type]
-                            )
-
-                            match block.resolve_value(
-                                written.value,
-                                CheckedAgainst(expected, SourceAnnotation(annotation.type_span())),
-                                stream.context
-                            ):
-                                Err(error):
-                                    Err(error)
-                                Ok(source):
-                                    Ok({ source | uses = annotation_uses.concat(source.uses) })
-
-            match source_result:
+            match block.resolve_value(written.value, prepared.expectation, stream.context):
                 Err(error):
                     Err(error)
                 Ok(source):
+                    with_annotation = if prepared.uses.is_empty():
+                        source
+                    else:
+                        { source | uses = prepared.uses.concat(source.uses) }
+
                     stream.finish_propagation(
                         written,
-                        source,
-                        error_type,
+                        with_annotation,
+                        target,
                         block,
                         frames,
                         statements,
@@ -3717,13 +3713,13 @@ private pure func complete_value_scope(
             ):
                 Ok(bound): outer_stream.continue_scoped_stream(next, remaining, bound)
                 Err(error): Err(error)
-        AfterPropagationScope(written, annotation_uses, error_type, _, next):
+        AfterPropagationScope(written, annotation_uses, target, _, next):
             with_annotation = { scoped_value | uses = annotation_uses.concat(scoped_value.uses) }
 
             outer_stream.finish_propagation(
                 written,
                 with_annotation,
-                error_type,
+                target,
                 restored,
                 remaining,
                 next.statements,
@@ -3748,7 +3744,7 @@ private pure func finish_propagation(
     stream: ScopedStreamContext,
     written: ParsedPropagation,
     source: ResolvedValue,
-    error_type: TypeRef,
+    target: PropagationTarget,
     block: ResolvedStatements,
     frames: List[ScopeContinuation],
     statements: List[ParsedStatement],
@@ -3758,35 +3754,67 @@ private pure func finish_propagation(
     returned = stream.accepted.signature.return_type
     result = stream.result
     context = stream.context
+    option = context.designated.option
 
-    success_type: TypeRef ?= match source.value.value_type.result_payloads(result):
-        Some(payloads):
-            if payloads.error == error_type:
-                Ok(payloads.value)
-            else:
-                Err(
-                    value_error(
-                        written.value.span,
-                        ExpressionTypeMismatch({
-                            expected = NominalType(UnionAggregate(result.ok.variant_owner()), [
-                                payloads.value,
-                                error_type
-                            ]),
-                            actual = {
-                                value_type = source.value.value_type,
-                                span = source.value.span
-                            },
-                            expected_site = SourceAnnotation(returned.span)
-                        })
-                    )
-                )
-        _:
-            Err(
-                statement_error(
-                    written.value.span,
-                    PropagationNeedsResultValue(source.value.value_type)
-                )
-            )
+    success_type: TypeRef ?= match target:
+        ResultPropagation(error_type):
+            match source.value.value_type.result_payloads(result):
+                Some(payloads):
+                    if payloads.error == error_type:
+                        Ok(payloads.value)
+                    else:
+                        Err(
+                            value_error(
+                                written.value.span,
+                                ExpressionTypeMismatch({
+                                    expected = NominalType(
+                                        UnionAggregate(result.ok.variant_owner()),
+                                        [payloads.value, error_type]
+                                    ),
+                                    actual = {
+                                        value_type = source.value.value_type,
+                                        span = source.value.span
+                                    },
+                                    expected_site = SourceAnnotation(returned.span)
+                                })
+                            )
+                        )
+                None:
+                    match source.value.value_type.option_payload(option):
+                        Some(_):
+                            Err(
+                                statement_error(
+                                    written.value.span,
+                                    PropagationOptionInResult(source.value.value_type)
+                                )
+                            )
+                        None:
+                            Err(
+                                statement_error(
+                                    written.value.span,
+                                    PropagationNeedsResultValue(source.value.value_type)
+                                )
+                            )
+        OptionPropagation:
+            match source.value.value_type.option_payload(option):
+                Some(payload):
+                    Ok(payload)
+                None:
+                    match source.value.value_type.result_payloads(result):
+                        Some(_):
+                            Err(
+                                statement_error(
+                                    written.value.span,
+                                    PropagationResultInOption(source.value.value_type)
+                                )
+                            )
+                        None:
+                            Err(
+                                statement_error(
+                                    written.value.span,
+                                    PropagationNeedsOptionValue(source.value.value_type)
+                                )
+                            )
 
     -- Keep RHS evaluation as a statement: its match may publish new versions
     -- of mutable prefix bindings before the success continuation reads them.
@@ -3860,97 +3888,178 @@ private pure func finish_propagation(
         has_permission_scope = prefix_scoped
     })
 
-    failure = binding_id(continuation.bindings.length())
-
-    error_definition: BindingDefinition = {
-        origin = MatchCapture,
-        mutable = False,
-        named = False,
-        value_type = error_type,
-        span = written.value.span
-    }
-
-    error_value: CheckedExpr = {
-        form = ReadBinding(failure),
-        value_type = error_type,
-        span = written.value.span
-    }
-
     root: CheckedPatternPlace = { value_type = source.value.value_type, route = MatchRoot }
-
-    matched_selection ?= patterns.union_selection(
-        [
-            {
-                arm = match_arm_id(0),
-                variant = result.ok,
-                fields = [success_type],
-                arguments = [
-                    BorrowPlace({
-                        value_type = success_type,
-                        route = UnionField(root, result.ok, 0)
-                    })
-                ]
-            },
-            {
-                arm = match_arm_id(1),
-                variant = result.err,
-                fields = [error_type],
-                arguments = [
-                    BorrowPlace({
-                        value_type = error_type,
-                        route = UnionField(root, result.err, 0)
-                    })
-                ]
-            }
-        ],
-        source.value.value_type,
-        written.span,
-        context
-    )
-
     continuation_scoped = or(prefix_scoped, continuation.has_permission_scope)
 
-    -- The selected source Err and constructed return Err share a declaration,
-    -- but their enclosing Result instantiations can differ after specialization.
-    Ok({
-        lambdas = continuation.lambdas,
-        bindings = continuation.bindings.append(error_definition),
-        statements = pre_statements,
-        uses = pre_uses.concat(continuation.uses),
-        has_permission_scope = continuation_scoped,
-        propagation_span = Some(written.span),
-        value = {
-            form = Match({
-                scrutinee = {
-                    form = ReadBinding(source_id),
-                    value_type = source.value.value_type,
-                    span = written.value.span
-                },
-                selection = matched_selection,
-                carried = [],
-                arms = [
+    match target:
+        ResultPropagation(error_type):
+            failure = binding_id(continuation.bindings.length())
+
+            error_definition: BindingDefinition = {
+                origin = MatchCapture,
+                mutable = False,
+                named = False,
+                value_type = error_type,
+                span = written.value.span
+            }
+
+            error_value: CheckedExpr = {
+                form = ReadBinding(failure),
+                value_type = error_type,
+                span = written.value.span
+            }
+
+            match patterns.union_selection(
+                [
                     {
-                        id = match_arm_id(0),
-                        inputs = [success],
-                        statements = continuation.statements,
-                        value = continuation.value
+                        arm = match_arm_id(0),
+                        variant = result.ok,
+                        fields = [success_type],
+                        arguments = [
+                            BorrowPlace({
+                                value_type = success_type,
+                                route = UnionField(root, result.ok, 0)
+                            })
+                        ]
                     },
                     {
-                        id = match_arm_id(1),
-                        inputs = [failure],
-                        statements = [],
+                        arm = match_arm_id(1),
+                        variant = result.err,
+                        fields = [error_type],
+                        arguments = [
+                            BorrowPlace({
+                                value_type = error_type,
+                                route = UnionField(root, result.err, 0)
+                            })
+                        ]
+                    }
+                ],
+                source.value.value_type,
+                written.span,
+                context
+            ):
+                Err(error):
+                    Err(error)
+                Ok(matched_selection):
+                    -- The selected source Err and constructed return Err share a declaration,
+                    -- but their enclosing Result instantiations can differ after specialization.
+                    Ok({
+                        lambdas = continuation.lambdas,
+                        bindings = continuation.bindings.append(error_definition),
+                        statements = pre_statements,
+                        uses = pre_uses.concat(continuation.uses),
+                        has_permission_scope = continuation_scoped,
+                        propagation_span = Some(written.span),
                         value = {
-                            form = ConstructVariant(result.err, [error_value]),
+                            form = Match({
+                                scrutinee = {
+                                    form = ReadBinding(source_id),
+                                    value_type = source.value.value_type,
+                                    span = written.value.span
+                                },
+                                selection = matched_selection,
+                                carried = [],
+                                arms = [
+                                    {
+                                        id = match_arm_id(0),
+                                        inputs = [success],
+                                        statements = continuation.statements,
+                                        value = continuation.value
+                                    },
+                                    {
+                                        id = match_arm_id(1),
+                                        inputs = [failure],
+                                        statements = [],
+                                        value = {
+                                            form = ConstructVariant(result.err, [error_value]),
+                                            value_type = returned.value_type,
+                                            span = written.span
+                                        }
+                                    }
+                                ]
+                            }),
                             value_type = returned.value_type,
                             span = written.span
                         }
-                    }
-                ]
-            }),
-            value_type = returned.value_type,
-            span = written.span
-        }
-    })
+                    })
+        OptionPropagation:
+            match patterns.union_selection(
+                [
+                    {
+                        arm = match_arm_id(0),
+                        variant = option.some,
+                        fields = [success_type],
+                        arguments = [
+                            BorrowPlace({
+                                value_type = success_type,
+                                route = UnionField(root, option.some, 0)
+                            })
+                        ]
+                    },
+                    { arm = match_arm_id(1), variant = option.none, fields = [], arguments = [] }
+                ],
+                source.value.value_type,
+                written.span,
+                context
+            ):
+                Err(error):
+                    Err(error)
+                Ok(matched_selection):
+                    -- The selected source None and constructed return None share a declaration,
+                    -- but their enclosing Option instantiations can differ after specialization.
+                    Ok({
+                        lambdas = continuation.lambdas,
+                        bindings = continuation.bindings,
+                        statements = pre_statements,
+                        uses = pre_uses.concat(continuation.uses),
+                        has_permission_scope = continuation_scoped,
+                        propagation_span = Some(written.span),
+                        value = {
+                            form = Match({
+                                scrutinee = {
+                                    form = ReadBinding(source_id),
+                                    value_type = source.value.value_type,
+                                    span = written.value.span
+                                },
+                                selection = matched_selection,
+                                carried = [],
+                                arms = [
+                                    {
+                                        id = match_arm_id(0),
+                                        inputs = [success],
+                                        statements = continuation.statements,
+                                        value = continuation.value
+                                    },
+                                    {
+                                        id = match_arm_id(1),
+                                        inputs = [],
+                                        statements = [],
+                                        value = {
+                                            form = ConstructVariant(option.none, []),
+                                            value_type = returned.value_type,
+                                            span = written.span
+                                        }
+                                    }
+                                ]
+                            }),
+                            value_type = returned.value_type,
+                            span = written.span
+                        }
+                    })
+
+
+private pure func option_payload(
+    value: TypeRef,
+    option: DesignatedOption[VariantId]
+) -> Option[TypeRef]:
+    match value.union_occurrence():
+        Some(occurrence):
+            if occurrence.owner == option.some.variant_owner():
+                occurrence.arguments.get(0)
+            else:
+                None
+        None:
+            None
 
 
 -- Canonical Result's checked parameter order is Value, Error.

@@ -2219,6 +2219,7 @@ precedence" was not decidable. Operators need:
 - **`?=` inside `if`, `match` and loops stays rejected,** as Keith decided
   on 2026-10-15.
 - **Recommended.**
+- **Landed (2026-12-06):** `Option` propagation via `?=` desugars to a 2-arm `CheckedMatch` (`Some(x)` / `None`), with bidirectional mismatch diagnostics for `Option`-in-`Result` and `Result`-in-`Option`.
 
 **Other items:**
 
@@ -2439,7 +2440,7 @@ used in the standard library. That needs to be checked" (G35, revision
 | G18 | Constant patterns by resolution; no byte literals | yes |
 | G19 | UTF-8 in comments, with the listed exclusions | yes |
 | G20 | One-line `if`, as an expression and as a statement | rejected, removed (Keith, 2026-12-06) |
-| G21 | `?=` on an Option; still not inside `if`, `match` or loops | yes |
+| G21 | `?=` on an Option; still not inside `if`, `match` or loops | landed (2026-12-06) |
 | G22 | The chain rule: keep 2-call chains breaking; break operator chains at the operator and indent each operand's chain under it | (b) decided (Keith, 2026-12-06) |
 | G23 | Structured results from C come back as CBOR in Blorp's profile, decoded by a `cbor` module; structured arguments keep `binary`'s fixed layout; bulk data stays in typed Lists; C never parses | decided |
 | G24 | A write-only C writer, `blorp_cbor_writer.h`, on every adapter's include path | recommended (a) |

@@ -1171,14 +1171,15 @@ func main() -> Int:
         Err(_): 0
 ```
 
-This exits 42. `name ?= expression` evaluates a `Result`, binds the `Ok`
-payload, and returns the `Err` from the enclosing function before any later
-statement runs. The function returns a `Result` with the same error type; the
-success types may differ. An annotation names the success type, and
-`_ ?= expression` discards it. `?=` is allowed only among a function body's
-own top-level statements: not in an `if` or `match` block, a loop or a lambda,
-and not with `var`. It does not apply to `Option` or in `@tail_recursive`
-functions; match in place, or move the nested block into its own function.
+This exits 42. `name ?= expression` evaluates a `Result` or `Option`: in a
+`Result`-returning function it binds the `Ok` payload and returns the `Err`
+before any later statement runs (the error types must match; the success types
+may differ), and in an `Option`-returning function it binds the `Some` payload
+and returns `None` (the payload types may differ). An annotation names the
+unwrapped payload type, and `_ ?= expression` discards it. `?=` is allowed only
+among a function body's own top-level statements: not in an `if` or `match`
+block, a loop or a lambda, and not with `var` or in `@tail_recursive` functions;
+match in place, or move the nested block into its own function.
 
 ### Lambdas and callable values
 

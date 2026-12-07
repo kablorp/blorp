@@ -1,0 +1,399 @@
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check, checked_functions
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile, module_source, root_module_id
+    ../../../support/input: elaborated_bodies
+    ../../../support/module_input: parse_modules
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private ROOT: String = "build/option-propagation/main.brp"
+
+
+private DECLARATIONS: String =
+    |pure func produce() -> Result[String, String]:
+    |    Ok("value")
+    |pure func optional_int() -> Option[Int]:
+    |    Some(40)
+    |pure func optional_text() -> Option[String]:
+    |    Some("value")
+    |pure func optional_void() -> Option[Void]:
+    |    Some(void)
+    |pure func number() -> Int:
+    |    7
+    |
+
+
+private pure func checks_ok(source: String) -> Bool:
+    match parse_modules([{ source = source, targets = [] }]):
+        Err(_): False
+        Ok(parsed): check(parsed).is_ok()
+
+
+private pure func rejects(
+    header: String,
+    before: String,
+    marked: String,
+    tail: String,
+    message: String,
+    help: String
+) -> Bool:
+    prefix = "${DECLARATIONS}func advance() -> ${header}:\n    ${before}"
+    source = "${prefix}${marked}\n    ${tail}\nfunc main() -> Int:\n    0\n"
+
+    match parse_modules([{ source = source, targets = [] }]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    errors = render_failure(failure)
+                    error = errors.first
+
+                    error.message
+                        .equals(message)
+                        .and(error.help.equals(help))
+                        .and(error.span.source == module_source(root_module_id()))
+                        .and(error.span.start.equals(prefix.length()))
+                        .and(error.span.end.equals(prefix.length() + (marked.length())))
+                        .and(errors.remaining.is_empty())
+                        .and(error.note.is_none())
+
+
+pure func test_option_propagation_basic_and_annotated() -> Bool:
+    source: String =
+        |pure func first(flag: Bool) -> Option[Int]:
+        |    if flag:
+        |        Some(40)
+        |    else:
+        |        None
+        |pure func second(flag: Bool) -> Option[String]:
+        |    value ?= first(flag)
+        |    annotated: Int ?= Some(2)
+        |    _ ?= Some(void)
+        |    Some("ok")
+        |pure func named_void() -> Option[Void]:
+        |    quiet ?= Some(void)
+        |    Some(quiet)
+        |pure func annotated_none() -> Option[Int]:
+        |    missing: Int ?= None
+        |    Some(missing)
+        |pure func pair(left: Option[t], right: Option[u]) -> Option[(t, u)]:
+        |    a ?= left
+        |    b ?= right
+        |    Some((a, b))
+        |func main() -> Int:
+        |    0
+        |
+
+    checks_ok(source)
+
+
+pure func test_option_discard_shapes_match_arms() -> Bool:
+    source: String =
+        |pure func optional_text() -> Option[String]:
+        |    Some("value")
+        |pure func advance() -> Option[Int]:
+        |    _ ?= optional_text()
+        |    Some(7)
+        |func main() -> Int:
+        |    0
+        |
+
+    match parse_modules([{ source = source, targets = [] }]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Err(_):
+                    False
+                Ok(accepted):
+                    match elaborated_bodies(checked_functions(accepted).functions).get(1):
+                        None:
+                            False
+                        Some(function):
+                            match function.body:
+                                model.CheckedValueBody(model.ReturnExpression(value)):
+                                    match value.form:
+                                        model.Match(join):
+                                            match (join.arms.get(0), join.arms.get(1)):
+                                                (Some(some_arm), Some(none_arm)):
+                                                    none_construct_ok: Bool = match none_arm.value.form:
+                                                        model.ConstructVariant(_, arguments):
+                                                            arguments.is_empty()
+                                                        _:
+                                                            False
+
+                                                    match some_arm.inputs:
+                                                        [capture]:
+                                                            match function.bindings.get(
+                                                                model.binding_number(capture)
+                                                            ):
+                                                                None:
+                                                                    False
+                                                                Some(definition):
+                                                                    match definition.origin:
+                                                                        model.MatchCapture:
+                                                                            (definition.value_type == model.StringType)
+                                                                                .and(
+                                                                                    definition.named.not()
+                                                                                )
+                                                                                .and(
+                                                                                    some_arm.statements.is_empty()
+                                                                                )
+                                                                                .and(
+                                                                                    none_arm.inputs.is_empty()
+                                                                                )
+                                                                                .and(
+                                                                                    none_arm.statements.is_empty()
+                                                                                )
+                                                                                .and(
+                                                                                    none_construct_ok
+                                                                                )
+                                                                                .and(
+                                                                                    join.arms
+                                                                                        .length()
+                                                                                        .equals(2)
+                                                                                )
+                                                                        _:
+                                                                            False
+                                                        _:
+                                                            False
+                                                _:
+                                                    False
+                                        _:
+                                            False
+                                _:
+                                    False
+
+
+private func check_with_stdlib(source: String) -> Result[Void, Option[String]]:
+    files: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+    loaded_result = allow FileRead, Environment:
+        load_program_with_sources(ROOT, LibraryDirectory(LIBRARY_ROOT), NoPackages, files, None)
+
+    match loaded_result:
+        Err(_):
+            Err(None)
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_): Ok(void)
+                Err(failure): Err(Some(render_failure(failure).first.message))
+
+
+func test_option_propagation_inside_permission_scopes() -> Bool:
+    -- Exercises `AfterPropagationScope` (nested Option `?=` inside an RHS
+    -- `allow Console:` block) and `allow Console:` wrapping statements after `?=`.
+    allowed_source: String =
+        |func with_rhs_scope() -> Option[Int]:
+        |    value: Int ?= allow Console:
+        |        step ?= Some(10)
+        |        print("ok")
+        |        Some(step)
+        |    Some(value)
+        |func with_outer_scope() -> Option[Int]:
+        |    allow Console:
+        |        value ?= Some(10)
+        |        print("after")
+        |        Some(value)
+        |func main() -> Int:
+        |    a = with_rhs_scope()
+        |    b = with_outer_scope()
+        |    0
+        |
+
+    -- Permission must not leak past the `allow Console:` block after `?=` inside it.
+    leaked_permission: String =
+        |func leaked() -> Option[Int]:
+        |    allow Console:
+        |        _ ?= Some(10)
+        |        print("inside")
+        |    print("outside")
+        |    Some(0)
+        |func main() -> Int:
+        |    unused = leaked()
+        |    0
+        |
+
+    -- `disallow Console:` blocks `print` after an Option `?=` inside it.
+    disallowed_permission: String =
+        |func denied() -> Option[Int]:
+        |    allow Console:
+        |        disallow Console:
+        |            value ?= Some(10)
+        |            print("denied")
+        |            Some(value)
+        |func main() -> Int:
+        |    unused = denied()
+        |    0
+        |
+
+    -- A binding introduced inside `allow Console:` does not leak past the block.
+    leaked_binding_prefix = "func leaked_name() -> Option[Int]:\n    allow Console:\n        inner ?= Some(10)\n        void\n    Some("
+    leaked_binding_source = "${leaked_binding_prefix}inner)\nfunc main() -> Int:\n    0\n"
+
+    leaked_binding_rejected: Bool = match parse_modules([
+        { source = leaked_binding_source, targets = [] }
+    ]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    error = render_failure(failure).first
+
+                    error.message
+                        .equals("unknown value")
+                        .and(error.span.start.equals(leaked_binding_prefix.length()))
+                        .and(error.span.end.equals(leaked_binding_prefix.length() + 5))
+
+    allowed_ok = check_with_stdlib(allowed_source).is_ok()
+
+    leaked_perm_rejected: Bool = match check_with_stdlib(leaked_permission):
+        Err(Some(message)):
+            message.equals("`leaked` requires permission `Console`, which is not allowed here")
+        _:
+            False
+
+    disallowed_rejected: Bool = match check_with_stdlib(disallowed_permission):
+        Err(Some(message)):
+            message.equals("`print` requires permission `Console`, which is disallowed here")
+        _:
+            False
+
+    allowed_ok
+        .and(leaked_perm_rejected)
+        .and(disallowed_rejected)
+        .and(leaked_binding_rejected)
+
+
+pure func test_mismatch_help_both_directions() -> Bool:
+    rejects(
+        "Result[Int, String]",
+        "x ?= ",
+        "optional_text()",
+        "Ok(7)",
+        "`?=` requires a Result value",
+        "this expression is an Option, but the enclosing function returns Result; match on the Option explicitly to turn None into an error"
+    ).and(
+        rejects(
+            "Option[Int]",
+            "x ?= ",
+            "produce()",
+            "Some(7)",
+            "`?=` requires an Option value",
+            "this expression is a Result, but the enclosing function returns Option; match on the Result explicitly to handle or discard the error"
+        )
+    )
+
+
+pure func test_non_propagatable_values_and_returns() -> Bool:
+    rejects(
+        "Int",
+        "",
+        "x ?= optional_int()",
+        "x",
+        "`?=` requires a Result- or Option-returning function",
+        "return Result[value, error] or Option[value] from this function, or match on the value explicitly"
+    )
+        .and(
+            rejects(
+                "Result[Int, String]",
+                "x ?= ",
+                "number()",
+                "Ok(x)",
+                "`?=` requires a Result value",
+                "use a Result value here, or match on the value explicitly"
+            )
+        )
+        .and(
+            rejects(
+                "Option[Int]",
+                "x ?= ",
+                "number()",
+                "Some(x)",
+                "`?=` requires an Option value",
+                "use an Option value here, or match on the value explicitly"
+            )
+        )
+
+
+pure func test_option_annotation_mismatch_and_tail_recursion() -> Bool:
+    annotation_mismatch = rejects(
+        "Option[Int]",
+        "x: Int ?= ",
+        "optional_text()",
+        "Some(x)",
+        "expression does not match the expected type",
+        "use an expression of type Option[Int] here"
+    )
+
+    tail_prefix = "@tail_recursive\npure func countdown(flag: Bool) -> Option[Int]:\n    "
+    tail_marked = "step ?= Some(1)"
+    tail_suffix = "\n    if flag:\n        Some(step)\n    else:\n        countdown(True)\nfunc main() -> Int:\n    0\n"
+    tail_source = "${tail_prefix}${tail_marked}${tail_suffix}"
+
+    tail_rejected: Bool = match parse_modules([{ source = tail_source, targets = [] }]):
+        Err(_):
+            False
+        Ok(parsed):
+            match check(parsed):
+                Ok(_):
+                    False
+                Err(failure):
+                    errors = render_failure(failure)
+                    error = errors.first
+
+                    error.message
+                        .equals("`?=` is not supported in @tail_recursive functions")
+                        .and(
+                            error.help.equals(
+                                "remove @tail_recursive, or match on the Result or Option explicitly"
+                            )
+                        )
+                        .and(error.span.source == module_source(root_module_id()))
+                        .and(error.span.start.equals(tail_prefix.length()))
+                        .and(error.span.end.equals(tail_prefix.length() + (tail_marked.length())))
+                        .and(errors.remaining.is_empty())
+                        .and(error.note.is_none())
+
+    annotation_mismatch.and(tail_rejected)
+
+
+TESTS: TestSuite = {
+    description = "Option propagation with ?= (G21)",
+    tests = [
+        (
+            "basic, annotated, void, and generic Option propagation",
+            test_option_propagation_basic_and_annotated
+        ),
+        (
+            "discard Option propagation shapes Some/None match arms cleanly",
+            test_option_discard_shapes_match_arms
+        ),
+        (
+            "Option propagation works with allow and disallow permission scopes",
+            test_option_propagation_inside_permission_scopes
+        ),
+        ("Result/Option mismatch help in both directions", test_mismatch_help_both_directions),
+        (
+            "non-propagatable values and return types report exact help",
+            test_non_propagatable_values_and_returns
+        ),
+        (
+            "annotated mismatch and @tail_recursive rejection apply to Option",
+            test_option_annotation_mismatch_and_tail_recursion
+        )
+    ]
+}
