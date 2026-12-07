@@ -2,13 +2,30 @@
 
 **Status: approved, 2026-12-01.** Keith accepted all ten decisions as
 recommended ("Accept all ten"), after the soundness and ergonomics reviews
-and a second soundness round. This is the design note for landing 5 of
-[`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md) ("the plan"), the concurrency
-MVP. It records Keith's decision that the scheduler is runtime C and his ten
-decisions on the design, and splits the landing into twelve sub-landings (5k, LD4's `first:` rule, was
-added on 2026-12-02). It is named
-for the fiber, the unit every part of the landing starts and waits for.
-Probes are in the main checkout's ignored `build/concurrency/landing5/probes/`.
+and a second soundness round. On 2026-12-07 he accepted the refresh's
+decisions 11 to 14 as recommended ("Accept 11–14"). This is the design note
+for landing 5 of [`CONCURRENCY_PLAN.md`](CONCURRENCY_PLAN.md) ("the plan"),
+the concurrency MVP. It records Keith's decision that the scheduler is
+runtime C and his fourteen decisions on the design, and splits the landing
+into thirteen sub-landings (5k, LD4's `first:` rule, was added on
+2026-12-02, and 5s, the capture switch, on 2026-12-07). It is named for
+the fiber, the unit every part of the landing starts and waits for.
+Probes are in the main checkout's ignored `build/concurrency/landing5/probes/`,
+and the 2026-12-07 refresh's in `refresh-probes/` beside it.
+
+**Revision, 2026-12-07,** against main at `df4450270`, on Keith's go. It
+keeps the ten decisions and "A: runtime C", adds decisions 11 to 14, and
+changes only what main forced, each change marked where it is made:
+- `concurrency.brp` and `ConcurrencyModule` are gone (`744bca53e`,
+  `21d38006e`): decision 11.
+- Permissions landed (`82c1bb937`, `a0d6d292d`, `db6b3d22e`): "Permissions",
+  decisions 12 and 14.
+- `Command.timeout` is an `Option[Duration]` (`16bb5c5a8`): decision 13.
+- Lowercase type parameters (`ed281fb41`, `65b8354a0`) in every example.
+- `blorp run` (`67dd91df9`) makes the seed read `process.brp`, so 5f
+  changes `process.capture` by a new label.
+- Terminal, print, audio and `debug` work adds to 5c, 5f, 5k and the
+  spikes.
 
 ## Problem
 
@@ -61,12 +78,13 @@ every small compile.
 **Delivered**, from the MVP list and every 4x obligation, all mapped at the
 end:
 - impure tasks in `concurrent:`, as fibers;
-- `first:`, `First[A]`, `cancelled()` and the cancellation tree;
+- `first:`, `First[a]`, `cancelled()` and the cancellation tree;
 - `sleep` parking a fiber, and `simulate` with virtual `elapsed()`;
 - `concurrently` over a `ConcurrentList`, in the prelude;
 - every system operation's job generated from `system_job`;
-- cancellable reads, `capture`, `output` and `run`, with
-  `Command.timeout_ms` deleted;
+- cancellable reads, `capture`, `output` and `run`, with `Command.timeout`
+  deleted (an `Option[Duration]` since `16bb5c5a8`);
+- each of them checked under permissions (2026-12-07, "Permissions");
 - Spike K's changes 1, 2, 3, 5 and 6.
 
 **Left to later landings:**
@@ -79,18 +97,45 @@ end:
 
 ## Decisions for Keith
 
-Keith accepted all ten as recommended on 2026-12-01. They are ordered by
-the first sub-landing each one blocks. Each line gives the question, the
-decision and where its options and code are.
+**Accepted, 2026-12-07.** Main removed decision 3's home, reshaped
+`Command.timeout` and added permissions, so the refresh asked four more.
+Keith accepted all four as recommended ("Accept 11–14"):
+
+11. **`First`'s home, now that `concurrency.brp` is gone:** `first.brp`, a
+    new type module holding `First`, `cancelled` and `simulate`, which each
+    module that writes `first:` imports, as decision 3 had it. The loader
+    designates it by its exact path, as it does `test.brp`, and it stays a
+    `LibraryModule`: that path replaces the `ConcurrencyModule` role Keith
+    removed (5d, 5e). Options in "`First`'s home", code in "The library".
+12. **The authority of the scheduler's natives** (`simulate`, `cancelled`,
+    `fiber_map`, `fiber_each`), which are impure but need no permission, a
+    case none of the three authorities covers: a fourth, `RuntimeScheduler`,
+    written `builtin("concurrency.cancelled", scheduler)` (5d). Options in
+    "Permissions", code in "The library".
+13. **Does 5f still delete `Command.timeout`?** Keith reshaped it to
+    `Option[Duration]` on 2026-12-03 (`16bb5c5a8`), two days after approving
+    its deletion. Yes, as approved, so that `first:` with `timeout(...)` is
+    the one way to write a timeout; the cost is a four-line block where a
+    field was. See "`process.brp`".
+14. **A task's permission scope:** its block's scope, so a task's
+    `disallow` narrows it and a nested `allow` in it is refused, as
+    `README.md` teaches for any block. The alternative, the lambda rule,
+    reverses both. See "Permissions".
+
+**Accepted, 2026-12-01.** Keith accepted all ten as recommended. They are
+ordered by the first sub-landing each one blocks. Each line gives the
+question, the decision and where its options and code are.
 
 1. **The kernel: remove it now (5r) and let landing 6 restore it only for
    Blorp channel state?** Yes. See "The kernel".
-2. **`simulate`'s result before channels:** `T` now, and `Result[T,
+2. **`simulate`'s result before channels:** `t` now, and `Result[t,
    Deadlock]` with landing 6. No MVP deadlock is possible, since admission
    passes over suspended schedulers (blocks 5d).
-   See "`concurrency.brp`".
+   See "The library".
 3. **`First`'s home:** `concurrency.brp`, which each module that writes
    `first:` imports itself, with no automatic load (5e). See "`first:`".
+   Main removed this home on 2026-12-04 (`744bca53e`, `21d38006e`);
+   decision 11 replaces the module and keeps the rest.
 4. **The `timeout` clause beside a user's callable `timeout`:** refuse the
    clause there with a diagnostic, rather than reserve the word (5e). See
    "`first:`".
@@ -151,8 +196,9 @@ Keith may overturn any of these.
 | --- | --- | --- |
 | A task lambda's `purity` | check, from what the task calls | the block rewrite |
 | `StartFibers`, `RaceTasks` (check IR) | the block and `first:` rewrites | specialize |
-| `Option[DesignatedFirst[VariantId]]` | `check_builtin_types` | `first:` typing; specialize |
-| `ConcurrencyFiberMap`, `FiberEach`, `Simulate`, `Cancelled` | builtin labels | check's contracts; specialize |
+| `Option[DesignatedRace]`: `First` and `Duration` | `check_builtin_types`, from `First`'s home (decision 11) | `first:` typing; specialize |
+| `ConcurrencyFiberMap`, `FiberEach`, `Simulate`, `Cancelled` | builtin labels, with decision 12's authority | check's contracts and permissions; specialize |
+| A task's and a deadline's permissions | check's `permissions.brp` | the block's site ("Permissions") |
 | `StartFibers`, `RaceTasks`, `FiberMap`, `FiberEach`, `SimulateBody` | specialize | own, verify, emit; evaluate refuses them |
 | `SystemJob`'s `Timer`, `Launch` and `JobBody` | `runtime/system.brp` | emit's jobs; `system_job_suite` |
 | `RuntimeRequirements.fibers` | emit's inventory | fragment selection |
@@ -161,7 +207,7 @@ Keith may overturn any of these.
 ### Impure tasks
 
 **Purity is published once, from what a task calls.** Today a task is always
-checked as pure (`bodies.brp:1923`):
+checked as pure (`bodies.brp:2303`):
 
 ```blorp
 caller = { body = LambdaBody(id), purity = Pure, concurrent_task = True },
@@ -186,7 +232,7 @@ new text:
 - Otherwise the block is one `StartFibers`, whose `beside` holds the pure
   tasks' call, run while the fibers run.
 
-Only the rewrites make the new targets (`model.brp:838-856`):
+Only the rewrites make the new targets (`model.brp:1265-1275`):
 
 ```blorp
 union CallTarget:
@@ -196,7 +242,7 @@ union CallTarget:
     -- Its value is the tuple of the fibers' results, then beside's.
     StartFibers(BlockFibers)
     -- A first: block's work branches, raced; its operand, if any, is the
-    -- deadline, evaluated first. Its value is First[A].
+    -- deadline, evaluated first. Its value is First[a].
     RaceTasks(List[BlockTask])
 
 
@@ -213,7 +259,7 @@ union PureTasks:
 ```
 
 Specialization names instances as `TaskJoin` does
-(`specialize.brp:323-336`). Each new target has its own record, so none
+(`specialize.brp:345-372`). Each new target has its own record, so none
 carries a fact it lacks:
 
 ```blorp
@@ -226,7 +272,9 @@ carries a fact it lacks:
 
 record TaskRace {
     branches: List[FunctionInstanceId],
-    deadline: Bool, -- whether the last argument is the deadline
+    -- When the last argument is the deadline, Duration's one variant, whose
+    -- Int payload emit passes to the timer as nanoseconds.
+    deadline: Option[VariantInstanceId],
     first: DesignatedFirst[VariantInstanceId]
 }
 
@@ -294,17 +342,47 @@ deadline_clause = "timeout" spaces "(" spaces expression spaces ")" NEWLINE ;
 final expression. Branches are typed by the `if` and `match` rule, and every
 task rule applies to each.
 
-**`First`'s designation (decision 3).** `check_builtin_types` publishes
-`first: Option[DesignatedFirst[VariantId]]` in `CheckedFoundation`. It finds
-the union by its wired-in name in the module the loader designates by path
-(`ModuleKind.ConcurrencyModule`), as `designate_unions` finds `Option`. A
-wrong shape is `MalformedDesignatedUnion(FirstUnion)`. A `first:` is
-accepted only in a module that itself imports `concurrency`, so the file
-shows where `First` comes from.
+**`First`'s designation (decisions 3 and 11).** `check_builtin_types`
+publishes `race: Option[DesignatedRace]` in `CheckedFoundation`. It finds
+`First` by its wired-in name in `First`'s designated home, as
+`designate_unions` finds `Option` in `_base`. A wrong shape is
+`MalformedDesignatedUnion(FirstUnion)`. A `first:` is accepted only in a
+module that itself imports that home, so the file shows where `First` comes
+from. Changed 2026-12-07: the home was `concurrency.brp`, by the
+`ConcurrencyModule` role, until `744bca53e` and `21d38006e`, and the record
+now carries `Duration` too ("`First`'s home"):
+
+```blorp
+record DesignatedFirst[variant] {
+    finished: variant,
+    timeout: variant
+}
+
+
+-- From First's designated home: None when no module imports it, which refuses
+-- every first: block, and never one fact without the other.
+record DesignatedRace {
+    first: DesignatedFirst[VariantId],
+    -- Duration's one variant, whose Int payload is the length in nanoseconds.
+    duration: VariantId
+}
+```
+
+**How the timer reads a `Duration`.** `Duration` is `fixed union Duration:
+private Underlying(Int)`, so check designates its shape as it does
+`Option`'s: a fixed union of one variant with one `Int` payload, or
+`MalformedDesignatedUnion(DurationUnion)` at its declaration. Specialize
+carries that variant in `TaskRace.deadline`, and emit passes its payload to
+the timer as nanoseconds, so no library function stands between the
+deadline and the scheduler. A home that does not declare or select
+`Duration` is a defect of the library, reported at the home as a missing
+designation, as `_base` without `Option` is; it never asks a user who
+imported `First` to import `Duration`.
 
 ```blorp
 import:
-    concurrency: First(Finished, Timeout)
+    first: First(Finished, Timeout)
+    time: seconds
 
 
 func fastest(path: Path) -> Result[Page, String]:
@@ -317,11 +395,8 @@ func fastest(path: Path) -> Result[Page, String]:
         Timeout: Err("no mirror answered within 25 seconds")
 ```
 
-**Decision 3's alternatives** are `first.brp`, which is a module for a type
-with no functions that reads badly as `first: First(...)`, and `_base`. That
-would reserve the name `First`, which fixtures use; its constructors could
-not join the prelude either, since `probes/names/some_clash.brp` shows a user
-cannot declare a constructor the prelude selects.
+**Decision 3's alternatives** were `first.brp` and `_base`. Decision 11
+weighs them again, with `time`, in "`First`'s home" (2026-12-07).
 
 **Decision 4: the clause beside a user's callable `timeout`.**
 - **Recommended: refuse it there.** Check refuses the clause where a
@@ -349,32 +424,141 @@ rules, and their messages") holds, with these added:
 | a deadline and no branch | `first: needs a branch that gives its value` / `add the work to race against the deadline` |
 | a binding branch | `a first: branch is one expression` / `move the steps into a function and call it` |
 | `handle(first: ...)` | `first: stands only as a binding's value or a body's last expression` / `bind it first: answer = first:, then pass answer` |
-| no `concurrency` import | `first: needs First, from the concurrency module` / `import it: concurrency: First(Finished, Timeout)` |
-| `cancelled()` unimported | the unknown-name error / `import it: concurrency: cancelled`, from a diagnostic-only table of the task API's names |
+| no import of `First`'s home | `first: needs First, from the first module` / `import it: first: First(Finished, Timeout)` |
+| `cancelled()` unimported | the unknown-name error / `import it: first: cancelled`, from a diagnostic-only table of the task API's names |
+| a deadline outside `allow Clock:` in `main` | `` `timeout(...)` requires permission `Clock`, which is not allowed here `` / `` wrap this first: block in `allow Clock:` `` |
 
-`select` and `detach` are covered by choice 10. `cancelled()` is the runtime
-operation `ConcurrencyCancelled`, returning the designated Bool.
+The two import rows name decision 11's recommended home, and change with it
+(2026-12-07: they named `concurrency`); under option B the first row goes.
+The last row is new on 2026-12-07 ("Permissions"). `select` and `detach` are
+covered by choice 10. `cancelled()` is the runtime operation
+`ConcurrencyCancelled`, returning the designated Bool.
+
+### `First`'s home (decision 11)
+
+Keith deleted decision 3's `concurrency.brp` (`744bca53e`) and its
+`ConcurrencyModule` role (`21d38006e`), so `First`, `cancelled` and
+`simulate` need a home, and check a new way to find `First` and `Duration`,
+never by a name in the user's scope.
+
+Two facts from main constrain every option:
+- **The seed reads `time`.** Since `blorp run` (`67dd91df9`), the compiler
+  imports `process` and `terminal`, and through them `time`. A new builtin
+  label in a module the compiler reads needs a seed rotation before the
+  library may declare it, as landing B split around one
+  (`TERMINAL_INPUT_PLAN.md`); a module the compiler does not import needs
+  none.
+- **`_base` declares no functions** (`FoundationFunctions`), so `cancelled`
+  and `simulate` cannot join `First` there.
+
+`cancelled` and `simulate` need no designation in any option. Each is a
+`builtin(...)` body whose label is its identity, admitted only in library
+modules by a `restricted_builtin` row, as `parallel_map` is.
+
+**A. `first.brp`, a type module (recommended).** It holds `First`,
+`cancelled` and `simulate` ("The library"), and a user writes:
+
+```blorp
+import:
+    first: First(Finished, Timeout)
+    time: seconds
+```
+
+- **How check finds them.** The loader knows `first.brp`'s exact path as
+  it knows `test.brp`'s (`LibraryContents.test_path`, `load.brp:1306`), and
+  publishes the module's id when an import loads it. The module stays a
+  `LibraryModule`, so no `ModuleKind` role returns; 5e adds the path with
+  its first consumer. Check finds `First` there by its wired-in name, as
+  `designate_unions` finds `Option` in `_base`, and `Duration` through the
+  module's own `time: Duration` import, as `dict_literal_functions` finds
+  `Dict` through the prelude's binding (`check/traits.brp:980-1014`).
+- **It keeps decision 3 but for the name:** each module that writes
+  `first:` imports `First`, and nothing loads it automatically. It follows
+  Keith's "orient modules around types where possible", and needs no
+  rotation, since the compiler does not import it.
+- **Its costs.** `first: First(...)` reads badly, as the approved plan
+  said, and `simulate` sits in a module named for `First`. 5d creates the
+  module with `simulate`; 5e adds `First` and `cancelled`.
+
+**B. `First` in `_base`, selected by the prelude.**
+
+```blorp
+-- _base.brp
+union First[a]:
+    Finished(a)
+    Timeout
+```
+
+- **How check finds it.** `designate_unions` gains `FirstUnion`, as
+  `Option`, so `First` is designated in every program.
+- **It reverses decision 3:** no import, so the file no longer shows where
+  `First` comes from.
+- **It reserves `First`, `Finished` and `Timeout` in every user module**
+  ("Timeout is provided by the prelude"; `refresh-probes/names/`), and
+  three test programs declare a `First`.
+- **It saves no designation.** `cancelled` and `simulate` still need a
+  library module, and check still needs a designated module for `Duration`.
+
+**C. Beside `Duration` in `time.brp`.**
+
+```blorp
+import:
+    time: First(Finished, Timeout), seconds
+```
+
+- **How check finds them.** The loader knows `time.brp`'s path, as in A,
+  and check finds `First` and `Duration` there by their wired-in names.
+- **One import line** for a deadline's user, and `simulate` beside the
+  `sleep` and `elapsed` it makes virtual.
+- **A rotation first.** The seed reads `time.brp`, so a seed must know the
+  labels of `simulate` and `cancelled` before `time.brp` declares them: 5d
+  splits around a rotation, as landing B did.
+- **A race without a deadline** imports `time` for `First`, and a module
+  built around `Duration` gains a second concern.
+
+**Not offered:** restoring `concurrency.brp`, which Keith deleted.
 
 ### The library
 
-**`concurrency.brp`** holds `First`, `cancelled` and `simulate`, which is
-decision 2's form A:
+**`first.brp`,** under decision 11's recommendation, holds `First`,
+`cancelled` and `simulate`, with decision 2's form A. Changed 2026-12-07:
+they were in `concurrency.brp`; the code is in today's syntax, with
+decision 12's authority, and passes `blorp format --check` with each new
+label replaced (`refresh-probes/library/`).
 
 ```blorp
-union First[A]:
-    Finished(A)          -- a branch finished first, with this value
-    Timeout              -- the deadline came first, or the block was cancelled
+-- The value of a `first:` block, the question its losing branches ask, and a
+-- reproducible run for testing them (FIBERS_PLAN.md, decision 11). The loader
+-- designates this module by path: check finds First here by its wired-in name,
+-- and Duration through the import below.
+import:
+    _base: Bool, Int
+    time: Duration
 
 
--- True once a first: above this task has decided without it; off a fiber, False.
+---
+What a `first:` block gives.
+---
+union First[a]:
+    -- A branch finished first, with this value.
+    Finished(a)
+    -- The deadline came first, or the block was cancelled.
+    Timeout
+
+
+---
+True once a `first:` above this task has been decided without it; False off a fiber.
+---
 func cancelled() -> Bool:
-    builtin("concurrency.cancelled")
+    builtin("concurrency.cancelled", scheduler)
 
 
--- Runs body as the first fiber of its own runtime, with a virtual clock and
--- every choice from seed.
-func simulate[T](seed: Int, body: () -> T) -> T:          -- B: -> Result[T, Deadlock]
-    builtin("concurrency.simulate")
+---
+Runs `body` as the first fiber of its own scheduler, with a virtual clock and
+every choice drawn from `seed`.
+---
+func simulate(seed: Int, body: () -> t) -> t: -- decision 2's B: -> Result[t, Deadlock]
+    builtin("concurrency.simulate", scheduler)
 ```
 
 Decision 2's option B publishes an `Err(Deadlock)` that nothing in the MVP
@@ -386,34 +570,52 @@ scheduler only through two private natives, as `parallel_map` reaches the
 pool (constraint 3). Their labels are admitted in library modules only. The
 impure callable needs `RuntimeType`'s
 `CallableRuntimeType(Purity, ...)`, which `simulate` brings first, in 5d.
+Changed 2026-12-07: today's syntax and decision 12's authority, probed as
+`first.brp` is.
 
 ```blorp
+-- Impure work over a List on fibers, the counterpart of parallel_list.brp.
 -- Decision 7, A (recommended): a chain. Decisions 8 to 10 as recommended.
-union ConcurrentList[T]:
-    private Underlying(List[T], Int)
+import:
+    _base: Int, List, Void
 
 
--- Runs each item's work on fibers, at most `limit` at once; below 1, one.
-pure func concurrently[T](values: List[T], limit: Int) -> ConcurrentList[T]:
+---
+A List whose `map` and `each` run each element's work on fibers.
+---
+union ConcurrentList[t]:
+    private Underlying(List[t], Int)
+
+
+---
+Runs each item's work on fibers, at most `limit` at once; below 1, one.
+---
+pure func concurrently(values: List[t], limit: Int) -> ConcurrentList[t]:
     ConcurrentList.Underlying(values, limit)
 
 
-func map[A, B](items: ConcurrentList[A], transform: (A) -> B) -> List[B]:
+---
+The List of `transform`'s results, in the order of the items.
+---
+func map(items: ConcurrentList[a], transform: (a) -> b) -> List[b]:
     match items:
         ConcurrentList.Underlying(values, limit): fiber_map(values, limit, transform)
 
 
-func each[A](items: ConcurrentList[A], action: (A) -> Void) -> Void:
+---
+Runs `action` on every item, for its effect.
+---
+func each(items: ConcurrentList[a], action: (a) -> Void) -> Void:
     match items:
         ConcurrentList.Underlying(values, limit): fiber_each(values, limit, action)
 
 
-private func fiber_map[A, B](values: List[A], limit: Int, transform: (A) -> B) -> List[B]:
-    builtin("concurrency.fiber_map")
+private func fiber_map(values: List[a], limit: Int, transform: (a) -> b) -> List[b]:
+    builtin("concurrency.fiber_map", scheduler)
 
 
-private func fiber_each[A](values: List[A], limit: Int, action: (A) -> Void) -> Void:
-    builtin("concurrency.fiber_each")
+private func fiber_each(values: List[a], limit: Int, action: (a) -> Void) -> Void:
+    builtin("concurrency.fiber_each", scheduler)
 ```
 
 ```blorp
@@ -425,12 +627,12 @@ paths.concurrently(16, func(items): items.each(func(path): send_lines(path, line
 ```
 
 **Decision 7: the shape.** Recommended: 7A. It is shorter and needs no
-generic `R`, though it departs from 3b's shape, which Keith suggested.
+generic `r`, though it departs from 3b's shape, which Keith suggested.
 - **7B forces terminal steps anyway.** A statement must be Void
-  (`probes/names/discard.brp`; `_ =` is no statement), so `each` cannot
-  return `ConcurrentList[Void]`. The pipeline must return what
-  `concurrently` returns, `(ConcurrentList[A]) -> R`, and then the lambda
-  scopes nothing.
+  (`probes/names/discard.brp`, rerun in `refresh-probes/names/`; `_ =` is no
+  statement), so `each` cannot return `ConcurrentList[Void]`. The pipeline
+  must return what `concurrently` returns, `(ConcurrentList[a]) -> r`, and
+  then the lambda scopes nothing.
 - **Escape is harmless here.** `parallel` keeps `ParallelList` from escaping
   so that its steps may fuse. A ConcurrentList's steps end in a List or Void,
   so nothing fuses, and an escaped one carries its limit.
@@ -443,34 +645,144 @@ resource choice.
 **Decision 10: the name.** `concurrent` would read as the block's word, and
 an adverb is a name no program uses.
 
-**The README** must tell `concurrent:`, `concurrency` and `concurrently`
-apart, and say that:
+**The README** must tell `concurrent:` and `concurrently` apart (2026-12-07:
+the `concurrency` module it also named is gone), and say that:
 - a plain `for` is sequential;
 - nested `concurrently` calls each have their own limit, so their fibers
   multiply;
 - a cancelled call's results may be cut short (choice 7).
 
-**`time.brp`** is unchanged in Blorp. `sleep` parks on a fiber, and
-`elapsed()` reads virtual time under `simulate`, keeping its program-start
-origin.
+**`time.brp`** is unchanged in Blorp under decision 11's recommendation.
+`sleep` parks on a fiber, and `elapsed()` reads virtual time under
+`simulate`, keeping its program-start origin.
 
-**`process.brp`** breaks its callers (rule 14; Keith approved the deletion):
+**`process.brp`** breaks its callers (rule 14; Keith approved the deletion,
+and confirmed it in decision 13). Changed 2026-12-07: the field is
+`timeout: Option[Duration]` since `16bb5c5a8`, encoded to the native's
+milliseconds by `encode_timeout_ms`, and 5f and 5s delete it all:
 
 ```blorp
--- before (process.brp:46-71)
-record Command { ..., stdin: Option[String], timeout_ms: Option[Int] }
+-- before (process.brp:40-67)
+record Command { ..., stdin: Option[String], timeout: Option[Duration] }
 fixed union Exit:
     Exited(Int)
     Signaled(Int)
     TimedOut
 
--- after; native_capture loses its timeout, TIMED_OUT_KIND becomes CANCELLED_KIND
+-- after: encode_timeout_ms and the time import go, and _launch.brp's
+-- TIMED_OUT_KIND becomes CANCELLED_KIND (5f); native_capture moves to a new
+-- label without timeout_ms, and NO_TIMEOUT goes (5s)
 record Command { ..., stdin: Option[String] }
 fixed union Exit:
     Exited(Int)
     Signaled(Int)
     Cancelled -- the task was cancelled, and the child's group was killed
 ```
+
+### Permissions
+
+New on 2026-12-07. Permissions landed after approval
+([`PERMISSIONS_PLAN.md`](PERMISSIONS_PLAN.md): C0 `82c1bb937`, C1
+`a0d6d292d`, C3 `db6b3d22e`). Check infers each callable's permissions
+(Model A), refuses `allow` in pure bodies and pure `concurrent:` tasks, and
+erases every scope before specialize, so nothing after check changes. Each
+landing-5 surface sits under them as below, settled by that plan except
+decision 12.
+
+| Surface | Its own permission | Where its permissions are checked |
+| --- | --- | --- |
+| An impure task, as a fiber (5b) | none; a task needs what it calls | at the block, as a call of the task's lambda |
+| `first:` with `timeout(...)` (5e) | `Clock`, as `PERMISSIONS_PLAN.md`'s table plans | at the block, beside its branches' |
+| `first:` without a deadline (5e) | none | its branches, as tasks |
+| `cancelled()` (5e) | none (decision 12) | |
+| `simulate(seed, body)` (5d) | none (decision 12) | its body, where `simulate` is called |
+| `concurrently` (5g) | none: it is a `pure func` | `map` and `each`: their callback, where they are called |
+
+Under `simulate`, `sleep` and `elapsed` still need `Clock`: a permission
+names the authority a call uses, not the clock behind it.
+
+**A fiber inherits its caller's permissions by dataflow, not at run time.**
+What a task calls is held to the scope at its block, as what a lambda calls
+is held to the scope at its call (`refresh-probes/permissions/lambda_*.brp`).
+So `allow Console:` around a block covers every task in it, and in a
+function that is not an entrypoint the tasks' permissions join the
+function's own. Today `allow_wraps_block.brp` shows only that a block of
+pure tasks may stand inside an `allow`. A fiber carries no permission,
+since none survives check.
+
+**Decision 14: the scope a task's own `allow` and `disallow` see.** Rule 2
+(`PERMISSIONS_PLAN.md`) refuses both in pure tasks, with "`allow` cannot be
+used in a `concurrent:` task" (`allow_in_task.brp`). An impure task may
+write them, and what they do depends on where its body starts:
+
+| Inside `allow Console:` | A. The lambda rule: `Unscoped` | B. The block's scope (recommended) |
+| --- | --- | --- |
+| a task's `allow Console:` | accepted, and held to the block's scope (`lambda_allow_nested.brp`, `lambda_allow_escalates.brp`) | refused: "`allow` cannot be nested inside `allow`" (`statement_allow_nested.brp`) |
+| a task's `disallow Console:` | refused: "`disallow` can only be used inside an `allow` block" (`lambda_disallow.brp`) | narrows the task |
+
+- **B** checks a task as the lines of the block it reads as, since no
+  `func` marks a new body, so `README.md`'s nesting rule (line 1810) holds
+  as written, and an error points at the call inside the task. A task runs
+  once, at its block, so check walks its body there, in the block's scope.
+  Its cost is a second way to walk a lambda body, which needs two things:
+  - **`run_lambda` skips `BlockTask` and `BlockRest`** (`permissions.brp:4662`)
+    in both its modes, or it would still refuse a task's `disallow` from
+    `Unscoped`, or report each error twice;
+  - **each `ReadCapture` reads the block's capture summary.** In a lambda's
+    walk a capture reads as a parameter position (`permissions.brp:3598`),
+    which the call's flows resolve later; walked in place, it must read the
+    summary of the value the block captured, or a captured impure callable
+    invoked inside the task goes unchecked.
+
+  The README's placement line becomes "inside pure `concurrent:` tasks".
+- **A** keeps the one lambda walk, and needs a task's own message for
+  `disallow`: `` `disallow` in a concurrent: task cannot narrow the block's
+  `allow` `` / `` put `disallow` around the concurrent: block ``. An error
+  points at the block, through a `PermissionCallee` that names the task.
+  The README says that an impure task's `allow` and `disallow` start from no
+  permissions, as a lambda's do.
+
+**What check's dataflow learns** (`check/permissions.brp`):
+- **5b.** `eval_block_task` (`permissions.brp:2843`) applies a task's
+  captures and returned value today, but never its own `direct`,
+  `internal_allows` or `direct_trait_calls`, which are empty while every
+  task is pure: it seeds only `returned_trait_calls`, where
+  `eval_lambda_creation` (`permissions.brp:2669`) merges both lists.
+  Without `direct_trait_calls`, an impure task's `sink.write(...)` on a
+  generic `sink` would escape the block's scope, which the lambda path
+  catches (`lambda_trait_call.brp`). Under decision 14's A, 5b records all
+  three at the block's scope bound under a `PermissionCallee` that names
+  the task, since "callback requires" would mislead; under B, the walk in
+  place checks them where they are written, with B's two changes above.
+  `StartFibers` gets `JoinTasks`' arm over its fibers and `beside`.
+  `run_lambda`'s `PureTaskScope` already keys on the purity 5b publishes.
+- **5d.** `Simulate` gets an arm in `seed_builtin_permissions` and
+  `eval_runtime_call`, as `ConcurrencyParallelMap` has, which invokes its
+  body at the call.
+- **5e.** `RaceTasks` gets `JoinTasks`' arm over its branches, and a
+  deadline records `Clock` at the block through a new `PermissionCallee`
+  for the clause, with the message in "`first:`".
+- **5g.** `FiberMap` and `FiberEach` get arms that invoke the callback at
+  the call.
+- **Each step** that adds a library function adds it to the whole-library
+  audit, `test_permissions_audit.brp`.
+
+**Decision 12: the authority of the scheduler's natives.** C3 requires every
+impure `builtin(...)` to declare a permission list, `resource` or `fault`
+(`validate_builtin_body`). `simulate`, `fiber_map` and `fiber_each` are
+impure only through their callbacks, and `cancelled()` reads only its
+task's flag: none needs a permission, and none is a resource or a fault.
+- **Recommended: a fourth authority,** `RuntimeScheduler`, written
+  `scheduler` as `fault` is: it touches only this program's fibers, and a
+  callback brings its own permissions by dataflow. 5d adds it.
+- **An empty `Requires`,** written `none`, adds no variant, but makes
+  `Requires` also mean "requires nothing".
+- **`Clock` for `cancelled()`** names the wrong authority, since a finished
+  branch cancels too, and leaves the other three unanswered.
+
+**Unaffected:** the impure `var` ban (`a0d6d292d`). No landing-5 surface
+keeps an impure callable in a `var`, and a task already cannot read an
+outer `var`.
 
 ### The kernel
 
@@ -611,12 +923,12 @@ time: `read_line`, `read_exact`, `read_input` and a terminal `run` (choice
 - **The line lock.** Admission passes only after the previous job's wait has
   ended, and choice 1 bars in-place reads while fibers live. So whenever
   admission is free, the line lock is free too, and a cancellable body's
-  trylock (`console.brp:145`) never finds it held.
+  trylock (`console.brp:127`) never finds it held.
 - **The flush.** The flush before a read moves out of the cancellable bodies
   into their callers. In place it stays a flush; on a fiber it is its own
   unbounded job.
 
-**Natives in a cancelled task.** The plan's rule (`CONCURRENCY_PLAN.md:549-550`)
+**Natives in a cancelled task.** The plan's rule (`CONCURRENCY_PLAN.md:554-555`)
 is "returns that result at once, without starting anything". It is applied
 per native, and the table's kinds carry it:
 
@@ -661,6 +973,22 @@ record JobBody {
   `WNOWAIT`). A canceller kills the child's own PID under the call's kill
   lock, before the reap.
 - **A failed `mprotect`** names `vm.max_map_count` (4b).
+- **Prints** (2026-12-07). `print` and `print_error` block SIGPIPE around
+  their write (`5ef527f3e`), and SIGPIPE goes to the writing thread, so a
+  print job runs the guard on its helper. `print_inline` and
+  `print_error_inline` (`69cafa80f`) use `console.write` and
+  `console.write_error`, already console jobs.
+- **`debug.log` stays in place** (2026-12-07). It is pure and shares
+  `print_error`'s C (`5f88b74f6`), and pure tasks run it on the pool, or on
+  the carrier under choice 5, while fibers live, where asking
+  `blorp_task_current()` would trip choice 1's check. A log line may stall
+  the carrier while stderr is full; `--release` removes it.
+- **Audio** (2026-12-07). `system_job` does not reach `AudioOperation`
+  (`f77c1758c`), so 5c classifies it beside it, as `audio_authority` sits
+  beside `system_authority`: `open_output`, `close_output`, `wait_output`
+  and `drain_output` wait, so they are jobs, and the ring's operations stay
+  in place. The device's thread runs only C, so choice 1's invariant
+  holds.
 
 **Under `simulate`:**
 - the clock jumps to the earliest timer only when nothing else is pending;
@@ -672,7 +1000,7 @@ record JobBody {
 | Constraint | Where |
 | --- | --- |
 | 1. `concurrent_list.brp` with its own prelude row | `concurrent_list.brp`; 5g, 5i |
-| 2. No compiler-only library code; no lookup by name | targets made only by the rewrites; `timeout` a parsed clause |
+| 2. No compiler-only library code; no lookup by name | targets made only by the rewrites; `timeout` a parsed clause; `First` and `Duration` by designation (decision 11) |
 | 3. No scheduler import from `concurrent_list.brp` | two private natives |
 | 4. Compiler and module, then rotation, then row | 5g, 5h, 5i |
 | 5. `concurrently` replaces `concurrent_map` and `concurrent for` | decisions 7 to 10 |
@@ -689,9 +1017,12 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   heap +0.01%, and instructions ±0.15%, or ±0.3% where marked.
 - **The compiler's C** stays identical unless the table says otherwise.
   It reads the library through `bool`, `bytes`, `console/output`,
-  `console/read_exact`, `console/read_line`, `dict`, `environment`, four
-  `files` modules, `float`, `int`, `json`, `list`, `order`, `path`, `string`
-  and the prelude.
+  `console/read_exact`, `console/read_line`, `dict`, `environment`, five
+  `files` modules, `float`, `int`, `json`, `_launch`, `list`, `order`,
+  `path`, `process`, `string`, `terminal`, `time` and the prelude. Changed
+  2026-12-07: `blorp run` (`67dd91df9`) added `process`, `terminal`,
+  `files/temporary_directory` and, through the first two, `_launch` and
+  `time`.
 - **Fixture C.** Each fixture's C is unchanged unless the table lists its
   class. Changed and new fixtures take their measured cost plus the
   harness's 15%.
@@ -704,24 +1035,29 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5c | Natives as generated jobs; admission | +450, +850 (+500, +950) | console-reading and terminal (`read_input`) programs, the compiler's included (fixed-input and stage-2): the flush moves to the callers. `capture` and `run` programs only if 5c's mask probe needs a reset | no |
 | 5d | Timers, `sleep` and `simulate` | +560, +950 (+620, +1,050) | pool programs: the serial check | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
-| 5f | Cancellable natives; `timeout_ms` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; `with_raw_mode` programs, by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md:1043-1053`) | no |
+| 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
 | 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
 | 5i | The prelude row | +10, +180 (+20, +200) | none | after 5h |
+| 5s | `capture` switched to 5f's label, the old one deleted (2026-12-07) | −50, 0 (at most −20, +50) | the compiler's own, and `capture` programs' native call | after 5h |
 | 5j | Fibers park during pool work (S1) | +180, +350 (+200, +400) | pool programs | no |
 | 5k | A `first:` branch on a lent resource (LD4 (a)) | +120, +250 (+150, +300) | none | no |
 
 - **Order.** 5r lands between record-reuse landings. 5j needs 5b and 5d.
-  5k needs 5e, and lands after `TERMINAL_INPUT_PLAN.md`'s landing B, which
-  also changes `runtime/terminal.brp`; 5c and 5f touch that file too, so
-  landing B goes before them as well.
-  The rest follow in order.
-- **Rotation.** Only 5i brings new labels (`concurrency.fiber_map` and
-  `fiber_each`) into what the seed reads.
+  5k needs 5e. 5c, 5f and 5k were to follow `TERMINAL_INPUT_PLAN.md`'s
+  landing B, which also changes `runtime/terminal.brp`; landing B is done
+  (B0 `6eb2acaf8`, B1 `4aab3f35e`), as are the screen-mode landings TU-E0
+  (`e4d3b98d9`) and TU-E1 (`72e69277c`), so that wait is met (2026-12-07).
+  5s follows 5h, before or after 5i. The rest follow in order.
+- **Rotation.** 5i and 5s bring new labels into what the seed reads:
+  `concurrency.fiber_map` and `fiber_each` through the prelude row (5i),
+  and, since 2026-12-07, 5f's capture label through `process.brp` (5s).
+  5h's seed, built from 5g, hosts all three.
 - **5e's estimate** follows landing 2, whose `concurrent:` front end was
   +1,076.
 - **5c's compiler C** is held to allocations +0, peak heap +0.01% and
-  instructions ±0.15%, with stage 2 reported.
+  instructions ±0.15%, with stage 2 reported, and 5f's and 5s's the same
+  way, since the compiler reads `process` and `terminal` (2026-12-07).
 
 **5r. Remove the kernel,** as "The kernel" lists. It rewrites the stale
 `ConcurrencyModule` comment (`src/common/syntax/source.brp:23`).
@@ -748,19 +1084,37 @@ emits it yet.
 rewrite; `StartFibers` through every phase; the requirement and
 `THREAD_RUNTIME` follow-ups; choice 5. Natives still run in place, which is
 correct but serial. README: impure tasks, one carrier, and choice 1.
+- **Permissions** (2026-12-07): a task's own permissions and trait calls
+  recorded at the block, `StartFibers`' arm, and decision 14's scope
+  ("Permissions"), with the README text it gives.
 - **Tests:** check's placement, its pure-function rejection and every task
   rule on impure tasks, `Terminal` refused included (4d); specialize's shape;
   verify's wrong slot and owned environment; e2e `concurrency/impure_tasks`,
   `mixed_tasks`, `nested_impure` and `impure_generic`, whose allocations
-  equal the serial work's; pure-block identity.
+  equal the serial work's; pure-block identity. Permissions, each with
+  exact message, help and span: a fiber's `print` in `main` outside `allow`
+  refused, at the block with its call chain under decision 14's A, or at
+  the `print` under B; `allow Console:` around a block admitting it; an
+  impure task's own `allow` and `disallow` as decision 14 settles them; a
+  pure task's `allow` keeping today's message; an impure task calling
+  `write` on a generic `sink` whose implementation prints, refused outside
+  `allow Console:`; and a task invoking a captured impure callable, refused
+  outside the `allow` its callable needs.
 - **Bites:** every task made a fiber; every task published `Pure`; an owned
-  environment; `THREAD_RUNTIME` emitted twice, which fails `-Werror`.
+  environment; `THREAD_RUNTIME` emitted twice, which fails `-Werror`; a
+  task's permissions not recorded at the block, which admits the refused
+  `print`; its `direct_trait_calls` dropped, which admits the generic
+  `sink`; under B, a capture read as a parameter position in place, which
+  admits the captured callable, and `run_lambda` walking tasks too, which
+  refuses the narrowing `disallow`.
 
 **5c. Natives as jobs.**
 - **Contents:** generated jobs, `JobBody`, `Launch`, the
   `fs_jobs_runtime` split and print jobs; admission and the flush move;
   job lifetimes, publication after submit, and the leave lock; the
-  descriptor limit.
+  descriptor limit. From 2026-12-07 ("Other natives"): the print jobs'
+  SIGPIPE guard on the helper; `debug.log` kept in place; audio's waits as
+  jobs.
 - **Tests:**
   - `jobs/overlap`: task A's `capture` waits for a file that task B creates,
     a readiness handshake;
@@ -768,15 +1122,26 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - `jobs/many_captures`: 200 at once on macOS's default limit;
   - `jobs/child_mask`: a child forked by a helper reports its mask, and a
     reset is added only if it differs;
-  - `system_job_suite`, with `-Werror` on Apple Clang, Clang 18 and GCC 13.
+  - `system_job_suite`, with `-Werror` on Apple Clang, Clang 18 and GCC 13;
+  - `jobs/print_closed_pipe`: a fiber's `print` to a closed pipe returns,
+    and the program ends with its own status;
+  - `jobs/debug_log_beside_fibers`: a pure task's `debug.log` while fibers
+    are live.
 - **Bites:** jobs in place (`overlap` times out); no admission (torn lines);
-  no raised limit (EMFILE).
+  no raised limit (EMFILE); the guard left on the caller (SIGPIPE ends the
+  program); `debug.log` given a job (choice 1's check stops the program).
 
 **5d. Timers, `sleep` and `simulate`.**
 - **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and
   `SimulateBody`; the nested scheduler, virtual clock, seeded PRNG, serial
   pool work and virtual `elapsed`. README: `sleep` on fibers, and
-  `simulate`.
+  `simulate`. From 2026-12-07: `simulate` in decision 11's home, which under
+  its recommendation 5d creates, and its permissions arm. Decision 12's
+  authority, with what rule 13 asks of new syntax: `scheduler` added to
+  `builtin_authority` (`grammar.ebnf:911`); a contextual word seeded in
+  `names.brp` beside `fault`, never reserved, since `emit.brp:5061` binds
+  `scheduler`; the parser's authority list and its teaching errors; the
+  formatter's round trip; and `RuntimeScheduler` in `OperationAuthority`.
 - **Tests:**
   - `time/sleep_yields`: a task that prints at once comes before one that
     sleeps first, whatever the timing;
@@ -788,16 +1153,21 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
       it;
     - a fiber then calls `simulate`, whose fiber C reads the console;
     - C gets a line, and B gets the next one after `simulate` returns, with
-      no stop.
+      no stop;
+  - permissions: a `sleep` inside `simulate` in `main`, outside
+    `allow Clock:`, refused at the `simulate` call; `simulate` itself needs
+    no `allow`.
 - **Bites:** a `sleep` that blocks the carrier; a clock that never jumps; an
   ignored seed; a shared clock; admission handed to a suspended user, which
   makes `nested_console_admission` stop with "every fiber waits".
 
 **5e. `first:` and the cancellation tree.**
 - **Contents:** the syntax, grammar, formatter and LSP tokens; check's
-  rules, `First`'s designation, `cancelled()` and the `detach` and `select`
-  messages; `RaceTasks` through every phase; the race scope, cancel walk and
-  ties. Natives are not cancelled yet, so a loser blocked in one delays the
+  rules, `First`'s designation from decision 11's home with
+  `DesignatedRace`, `cancelled()` and the `detach` and `select` messages;
+  `RaceTasks`' permissions arm and the deadline's `Clock` (2026-12-07);
+  `RaceTasks` through every phase; the race scope, cancel walk and ties.
+  Natives are not cancelled yet, so a loser blocked in one delays the
   block, as the plan allows. README: `first:`, `cancelled` and the
   cancellation idioms.
 - **Tests,** under `simulate`:
@@ -806,7 +1176,8 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - `cancelled_without_deadline` gives `Timeout`;
   - `nested_cancel`, `started_cancelled`, `admission_wait_cancelled`, and
     the plan's ticker;
-  - check: every rejection row;
+  - check: every rejection row, the deadline's `Clock` row included, and
+    `cancelled()` needing no `allow`;
   - parse: `first: Int = 5` stays a binding;
   - formatter round trips.
 - **Bites:** a cancel that claims joins (ASan); a walk without recursion;
@@ -817,22 +1188,55 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
 - **Contents:**
   - the cancel path and the per-native table above;
   - `capture`, `output` and `run` made `Launch`;
-  - `timeout_ms`, `TIMED_OUT_KIND` and `TimedOut` deleted, and
-    `RunExit.Cancelled`;
+  - `Command.timeout` (decision 13), `encode_timeout_ms`, `TIMED_OUT_KIND`
+    and `TimedOut` deleted, and `RunExit.Cancelled`; the native's
+    `timeout_ms` stays, always `NO_TIMEOUT`, until 5s ("The seed", below).
+    Changed 2026-12-07: the field was `timeout_ms` until `16bb5c5a8`;
+  - `run_command.brp`'s `run_status` matches `RunExit` exhaustively, so the
+    compiler's source gains a `Cancelled` arm, reporting
+    `SIGNAL_STATUS_BASE` plus SIGKILL, the canceller's signal, as for any
+    other signal. `blorp run` starts no task, so the arm is unreachable
+    there, and its comment says so;
   - the `ChildRunning` refusal, `read_input`'s discard, and the two entries
-    waiting on one stop (`TERMINAL_INPUT_PLAN.md`);
+    waiting on one stop (`TERMINAL_INPUT_PLAN.md`). Since B0 (`6eb2acaf8`)
+    and TU-E0 (`e4d3b98d9`) there are three entries through `run_held`:
+    `with_raw_mode`, `with_alternate_screen` and `with_screen_modes`, and
+    the refusal covers each;
   - migration to `first:` with `timeout(...)`, in which the e2e driver
-    becomes the first user: `harness.brp`, `selection.brp`,
-    `components.brp`, `test_selection.brp`, `cli.brp`,
-    `test_compile/files.brp`, `test_process_natives.brp`, `process_child.c`,
-    the two process fixtures, and the `process`, `fs`, `fiber`, `blocking`,
-    `pool` and `allocation_sites` suites;
-  - README: the cancelling-natives table.
+    becomes the first user: `harness.brp` (`isolated`'s `timeout_ms` and
+    `ending`'s timeout), `selection.brp`, `components.brp`,
+    `test_selection.brp`, `cli.brp`, `test_compile/files.brp`, and the
+    `process` (with its encoder test and `zero_timeout_case`), `fs`,
+    `fiber`, `blocking`, `pool`, `scheduler` and `allocation_sites` suites;
+  - README, `standard_library/README.md` and `PROCESS_DECISIONS.md`: the
+    cancelling-natives table and the field's removal.
+- **The seed** (2026-12-07). `process.capture` cannot lose `timeout_ms` in
+  place: a label has one contract (`validate_builtin_body`,
+  `signatures.brp:818`), and since `blorp run` (`67dd91df9`) the seed reads
+  `process.brp`, so a seed with the six-parameter contract would refuse a
+  five-parameter `native_capture`. 5f follows `CTFE_PLAN.md`'s "Changing a
+  primitive":
+  1. **Add.** 5f adds a label beside `process.capture`, named in its brief,
+     with the five-parameter contract and the same cancellable job. The old
+     label keeps its contract and gains the cancel.
+  2. **Rotate.** 5h's seed, built from 5g, hosts both labels.
+  3. **Switch and delete,** in 5s, its own landing after 5h: it shares
+     nothing with 5i's prelude row but the rotation, so each stays one
+     change. `native_capture` declares the new label, and the old one, its
+     `timeout_ms` and `NO_TIMEOUT` go. The declarations of the old contract
+     move to the new: `test_process_natives.brp`,
+     `test/support/process_capture_inputs.brp`,
+     `test_emit/test_process_capture.brp`,
+     `test_emit/test_console_operations.brp`, `process_child.c` and the two
+     process fixtures (`native_inputs/library/natives.brp` and
+     `native_inputs/process/natives_capture.brp`).
+
+  The compiler's own C changes in 5f and in 5s ("The landing sequence").
 - **Tests:** `first/capture_cancelled` (the group is gone, by a PID file and
   `kill -0`), `output_cancelled`, `run_cancelled`, `launch_when_cancelled`
   (no child started), `next_lines_cut_when_cancelled`,
-  `console_line_delivered`, `admission_held_returns_end`, raw mode refused
-  during a run, and the Linux images.
+  `console_line_delivered`, `admission_held_returns_end`, each terminal
+  scope refused during a run, and the Linux images.
 - **Bites:** a poll without the cancel; a group kill for `run`; a launch
   that starts a child once cancelled; an empty `next_lines` fast path; a
   cancelled read that runs its body while admission is held, which stops
@@ -842,10 +1246,12 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
 - **Contents:** `concurrent_list.brp`, which its fixtures import; the labels
   and their restriction; `FiberMap` and `FiberEach`; the C fan-out with one
   allocation for `map`'s results; constraint 7's deletions; choices 8 and 9.
+  From 2026-12-07: their permissions arms, and decision 12's authority.
 - **Tests:** `concurrent_list/order`, `limit_one_is_sequential`,
   `limit_below_one`, `each_allocates_nothing`, `nested_fan_out`,
   `cancelled_fan_out_runs_all`, a label refused in a user module, and
-  `filter`'s methods note.
+  `filter`'s methods note; `urls.concurrently(8).map(fetch)` in `main`
+  refused outside `allow` for what `fetch` needs, and admitted inside it.
 - **Bites:** completion order; the limit ignored; user modules admitted;
   `each` collecting results.
 
@@ -859,6 +1265,11 @@ with the migration, README and grammar.
 - **Tests:** the reservation message.
 - **After it:** the driver may run its cases through `concurrently`
   (`NEXT.md`, T4).
+
+**5s. The capture switch** (2026-12-07): step 3 of 5f's "The seed".
+- **Tests:** `process.capture` in a library module gets the unknown-label
+  error; every `capture` and `output` case passes on the new label.
+- **Bite:** the old label kept, which that test catches.
 
 **5j. Fibers park during pool work,** if spike S1 says continue. Pool work
 counts as pending, and choice 5 ends. It interacts with 5d's serial check.
@@ -874,11 +1285,23 @@ below is refused with "terminal is a resource, so a concurrent task cannot
 use it":
 
 ```blorp
+import:
+    first: First
+    terminal: Terminal, TerminalInput, read_input
+    time: milliseconds, seconds
+
+
 func next_key(terminal: Terminal) -> First[TerminalInput]:
     first:
         timeout(milliseconds(250))
         terminal.read_input(seconds(60))    -- one call on a lent resource
 ```
+
+Changed 2026-12-07: the import names decision 11's recommended home. Under
+permissions the lent read needs none (Policy 1) and the deadline needs
+`Clock`, so `next_key` carries `Clock`, and a caller in `main` writes
+`allow Terminal, Clock:`, `Terminal` for the scope that lends the
+terminal.
 
 - **Review first.** Before code, a short addendum here, reviewed for
   soundness against what decision 6 protects. It must show that the lender
@@ -887,13 +1310,15 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
   resource at once, or that console admission orders them. And it must show
   that a losing call consumes and produces nothing: `read_input`'s losing
   wait already consumes nothing ("Cancelling natives" in the concurrency
-  plan). A call whose loss would leave an effect, such as a write, stays
-  refused, with a message that says why.
+  plan). Since TU-E0 (`e4d3b98d9`) that includes a pending `Resumed` or
+  `Resized`, which atomic flags hold, so a losing wait must leave both set.
+  A call whose loss would leave an effect, such as a write, stays refused,
+  with a message that says why.
 - **Tests:** a key beside a timeout, each winning; two branches on one
   terminal; a refused write branch, and a refused branch of two calls, each
   with exact message, help and span.
-- **Bites:** the losing read consuming a key; the rule admitting a second
-  call.
+- **Bites:** the losing read consuming a key, or a pending `Resized`; the
+  rule admitting a second call.
 - **Not in landing 5:** LD4 (a)'s other half, a library fan-out that opens
   each accepted connection in its own fiber under a bound, waits for
   networking.
@@ -903,8 +1328,8 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
 | Spike | Question | Decides | Budget |
 | --- | --- | --- | --- |
 | S1. Pool work from a fiber | Can a fiber hand a join, map or filter to the pool and park, the last piece queueing it, keeping work stealing's invariants and allocation counts, and running in place at `BLORP_THREADS=1` and under `simulate`? | 5j, or choice 5 for good | 1 day |
-| S2. Generated job shapes | Does every operation's job compile with `-Werror` on all three toolchains? What does a job round trip cost against the in-place call? | 5c's shapes and read-path ceilings | half a day |
-| S3. Exits with fibers live | Do `fault` and `exit_interrupted` on a fiber, with helpers mid-print, end as today? Are helpers idle at a normal exit by choice 1 (4a's exit handler)? | 5c's exit rules | half a day |
+| S2. Generated job shapes | Does every operation's job compile with `-Werror` on all three toolchains, audio's waits included (2026-12-07)? What does a job round trip cost against the in-place call? | 5c's shapes and read-path ceilings | half a day |
+| S3. Exits with fibers live | Do `fault` and `exit_interrupted` on a fiber, with helpers mid-print, end as today? Are helpers idle at a normal exit by choice 1 (4a's exit handler)? Since 2026-12-07 the exit path also runs stdout's shared close (`5ef527f3e`) and the screen modes' 50 ms drain of reports (`e4d3b98d9`), both off a fiber by choice 1 | 5c's exit rules | half a day |
 | S4. A carrier on a fiber | 4b's `blorp_fiber_run` switches from the thread's context. Can a nested `simulate` run from a fiber's context without loosening 4b's refusals? | 5d | two hours |
 
 ## Probes run for this note
@@ -917,6 +1342,17 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
   - `qualified.brp`: `Exit.Exited` with `Exit()` imported;
   - `discard.brp` and `discard_bound.brp`: a non-Void statement is refused,
     and `_ =` is not a statement.
+- **`refresh-probes/`,** 2026-12-07, by the compiler built from
+  `df4450270`, each beside its `.out`:
+  - `names/`: the probes above, with the same answers, and `type_clash.brp`;
+  - `permissions/`: the claims of "Permissions", decision 14's table and
+    the generic trait call (`lambda_trait_call.brp`);
+  - `syntax/`: `[A]` refused ("a type parameter is written in
+    lower_snake_case"), an unbounded `[t]` on a free function refused, and
+    `DesignatedRace`, `TaskRace` and the new `Exit` compiling;
+  - `library/`: "The library"'s two modules, which pass `blorp format
+    --check` with each new label replaced (`standin2/`), and stand-ins with
+    plain bodies that compile under a `main` (`standin/`).
 
 ## Risks
 
@@ -939,7 +1375,7 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
 | --- | --- | --- |
 | Impure tasks; scopes; the cancellation tree and `first:`, `First`, `timeout`, `cancelled` | MVP | 5b; 5a; 5e |
 | `sleep` parks; `simulate`; virtual `elapsed` with its origin; `Duration` reused | MVP | 5d |
-| Cancellable `capture`, `output`, `run`; `timeout_ms` deleted; `run` reaping through the reservation; a cancelled native's child | MVP, 4a | 5f |
+| Cancellable `capture`, `output`, `run`; `Command.timeout` deleted; `run` reaping through the reservation; a cancelled native's child | MVP, 4a | 5f |
 | `concurrently` | MVP | 5g to 5i |
 | Every job generated, the bodies' wrappers too; 4d's console jobs and `.kind` replaced; the prints; fragment selection; the `fs_jobs_runtime` split | MVP, 4h | 5c |
 | `next_lines`' cut when cancelled; `read_input`'s discard; a signalled read that returns a line | MVP, 4h, 4d | 5f (decision 6) |
@@ -962,6 +1398,11 @@ func next_key(terminal: Terminal) -> First[TerminalInput]:
 | A fiber parks during pool work | the plan, "Pure tasks" | 5j |
 | The kernel's first caller | 4f, 4g | decision 1 |
 | The stale `ConcurrencyModule` comment | Block targets | 5a, or 5r if first |
+| `First`'s designated home, and `Duration`'s | `744bca53e`, `21d38006e` | decision 11; 5d, 5e |
+| Each surface under permissions; the scheduler natives' authority | `PERMISSIONS_PLAN.md` | 5b, 5d, 5e, 5g; decision 12 |
+| `ChildRunning` for every terminal scope; a losing read keeps `Resized` | B0, TU-E0 | 5f; 5k |
+| The print jobs' SIGPIPE guard; `debug.log` in place; audio's waits as jobs | `5ef527f3e`, `5f88b74f6`, `f77c1758c` | 5c |
+| `process.capture`'s contract, which the seed reads | `67dd91df9` | 5f, 5h, 5s |
 
 ## 5a results
 

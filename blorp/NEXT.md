@@ -80,7 +80,10 @@ done.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
       ten decisions. Sub-landings 5a (the scheduler core) and 5r (the kernel's
-      removal) have landed; 5b to 5j follow.
+      removal) have landed; 5b to 5k follow. The 2026-12-07 refresh added
+      decisions 11 to 14 (`First`'s home, the scheduler natives' authority,
+      whether 5f still deletes `Command.timeout`, and a task's permission
+      scope), and Keith accepted them as recommended.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

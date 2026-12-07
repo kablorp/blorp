@@ -28,8 +28,8 @@ revised after two rounds of review.
   with `guard`, `take`, `put` and `update`, since the scheduler in C has no
   caller for it. The sections below that describe the kernel, and the
   results of landings 4f and 4g, are history; `kernel.*` labels are now
-  unknown labels, and `concurrency.brp` is empty
-  ([`FIBERS_PLAN.md`](FIBERS_PLAN.md), "5r results").
+  unknown labels, and `concurrency.brp`, left empty, was deleted on
+  2026-12-04 ([`FIBERS_PLAN.md`](FIBERS_PLAN.md), decision 11).
 
 ## Problem
 
@@ -556,7 +556,7 @@ that result at once, without starting anything.
 
 | Native | When cancelled |
 | --- | --- |
-| `capture` | Kills the child's process group and returns `Ok`, with the `Exit` `Cancelled`. Its existing poll loop gains a cancel descriptor. `Cancelled` replaces `TimedOut`, which goes with `Command.timeout_ms`. |
+| `capture` | Kills the child's process group and returns `Ok`, with the `Exit` `Cancelled`. Its existing poll loop gains a cancel descriptor. `Cancelled` replaces `TimedOut`, which goes with `Command.timeout`. |
 | `output` | The same kill, returning `Err(Unsuccessful(Cancelled))`, since it returns `Ok` only for an exit of 0. |
 | `run` (terminal) | Its child shares the program's process group, so a group kill would kill the program. It sends SIGKILL to the child's own PID, under a per-call lock, using the reservation `blorp_process_reap` already keeps against a reused PID. Grandchildren survive. |
 | `read_line`, `read_exact` | Return end of input, `Ok(None)`. The kernel owns stdin, with one buffer behind a line lock, and waits for it rather than setting `O_NONBLOCK` on a descriptor the parent shares. A cancelled read keeps any partial line for the next reader. A FIFO's end is final: once a read has returned it, every later read returns it at once. |
@@ -566,8 +566,8 @@ that result at once, without starting anything.
 | `sleep`, `receive`, `send`, joins | As rule 4 says. |
 
 `first:` is how every timeout is written. So once `capture` is cancellable,
-`Command.timeout_ms`, an `Int` of milliseconds, goes, in the same landing
-(root `AGENTS.md`, rule 14).
+`Command.timeout`, an `Option[Duration]` since `16bb5c5a8`, goes, in the same
+landing (root `AGENTS.md`, rule 14).
 
 ### Where failures and cancellation come from
 
@@ -5471,8 +5471,9 @@ compiled code.
        (Keith, 2026-11-28): `sleep` parks a fiber, and `elapsed` reads
        virtual time under `simulate`. It keeps `elapsed()`'s program-start
        origin;
-   - cancellable `capture`, `output` and `run`, and `Command.timeout_ms`
-     deleted. 4h's table lists them `Unbounded` until then, and `sleep` too.
+   - cancellable `capture`, `output` and `run`, and `Command.timeout` (an
+     `Option[Duration]` since `16bb5c5a8`) deleted. 4h's table lists them
+     `Unbounded` until then, and `sleep` too.
      Make `capture` and `run` `Cancellable`, and make `sleep` park its fiber
      rather than block a helper, changing each one's table entry;
    - generate every system operation's job from `system_job` and the
@@ -5634,7 +5635,7 @@ Keith settled these on 2026-11-24:
   instead, so it added none.
 - **Spike K's build** replaced its stubs' emitted bodies with C, on a branch
   that never lands. Keith approved it on 2026-11-26.
-- **Deleting `Command.timeout_ms`** is a breaking change, in landing 5.
+- **Deleting `Command.timeout`** is a breaking change, in landing 5.
 
 ## What we take from other languages
 
