@@ -2161,7 +2161,8 @@ swapped arguments no longer type-check. Notes:
 - `join(base, child)` puts the child under the base, even when it is absolute
   (`/a` and `/b` give `/a/b`), and cleans nothing. It is not the join of Rust or
   Python, where an absolute child replaces the base; ask `is_absolute` first for
-  that.
+  that. `join_segment(base, segment) -> Result[Path, SegmentError]` appends a
+  single entry name while rejecting empty strings, NUL bytes, `/`, `.` and `..`.
 - `Path` is not `Addable`; combine paths with `join`.
 - Equality is byte-wise on the spelling, so `a//b` differs from `a/b`, and the
   NFC and NFD spellings of one name are different paths.

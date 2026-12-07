@@ -1279,6 +1279,10 @@ spelling), `Equatable` and `Hashable` (byte equality of the spelling). It is not
   child's leading ones are dropped, and `..`, `.` and repeated separators
   inside either part stay as written. A child of only separators gives the
   base. A caller that wants the other behaviour asks `is_absolute` first.
+- `join_segment(base, segment) -> Result[Path, SegmentError]` appends one
+  validated entry name under `base` with `join`'s junction semantics, rejecting
+  empty strings (`Empty`), NUL bytes (`ContainsNul`), `/` (`ContainsSeparator`)
+  and `.` or `..` (`DotSegment`), in that order. `SegmentError` is a fixed `Stringable` union.
 - `normalize(path)` removes empty and `.` components and resolves `..` against
   a preceding ordinary component. Leading relative parents survive; absolute
   paths cannot move above root. It never gives an empty spelling: a relative
