@@ -1,0 +1,397 @@
+---
+Silent native end-to-end audio package tests:
+1. `fixtures/audio/invalid_config.brp` compiled, linked with real platform audio
+   flags under ASan/UBSan + strict leak checking, and executed silently (all
+   invalid configs fail before touching OS audio hardware).
+2. Embedded-packages compilation + silent execution of `invalid_config.brp`.
+3. Compile-time rejections: missing `allow AudioOutput:`, `disallow AudioOutput:`,
+   lent `AudioOutput` escaping `with_output`, lent `AudioOutput` entering
+   `concurrent:`, and importing internal `audio/_protocol`.
+4. Compile-and-link-only checks on all three runnable manual demos under
+   `blorp/packages/audio/examples/` (never executed).
+---
+import:
+    test: TestSuite
+    ../../src/common/codegen/runtime/audio: AUDIO_LINK_HEADER
+    ../driver/file_access: kind_of, read_file, write_file
+    ../driver/harness:
+        COMPILATION_TIMEOUT_MS,
+        expect_failure,
+        isolated,
+        platform_audio_link_flags,
+        prints,
+        reported,
+        run_expecting,
+        strict_leak_check,
+        verify_program
+    ../driver/reports: positive_allocations, verify_accounting
+
+
+private INVALID_CONFIG_OUTPUT: String = "invalid_config 7/7 7/7\n"
+private PRESERVED_SENTINEL: String = "preserve this rejected output"
+private RUN_TIMEOUT_MS: Int = 10000
+
+
+private LINK_FLAGS: List[String] = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+private pure func ensure(condition: Bool, message: String) -> Result[Void, String]:
+    if condition:
+        Ok(void)
+    else:
+        Err(message)
+
+
+-- Compiles `source` with the compiler's embedded library and embedded packages
+-- (zero root flags), verifies strict compiler leak accounting and line-1 audio
+-- link header, and links under strict C11 + ASan/UBSan + platform audio flags.
+private func compile_and_link_embedded_audio(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    name: String,
+    source: String
+) -> Result[String, String]:
+    c_path = "${work_directory}/${name}.c"
+    binary = "${work_directory}/${name}"
+
+    compile_cmd ?= isolated(compiler, ["compile", source, "-o", c_path], COMPILATION_TIMEOUT_MS)
+
+    compiled ?= run_expecting(
+        "${name}.compile",
+        { compile_cmd | environment = strict_leak_check() },
+        0
+    )
+
+    _ ?= ensure(compiled.stdout == "", "${name}: unexpected compiler stdout: ${compiled.stdout}")
+    _: Int ?= positive_allocations(compiled.stderr)
+    emitted ?= read_file(c_path)
+
+    _ ?= ensure(
+        emitted.starts_with(AUDIO_LINK_HEADER),
+        "${name}: emitted C missing line-1 audio link header"
+    )
+
+    extra_links ?= platform_audio_link_flags()
+
+    link_cmd ?= isolated(
+        c_compiler,
+        LINK_FLAGS
+            .concat([c_path, "-o", binary, "-lm", "-lpthread"])
+            .concat(extra_links),
+        COMPILATION_TIMEOUT_MS
+    )
+
+    linked ?= run_expecting("${name}.link", link_cmd, 0)
+    _ ?= ensure(linked.stdout == "", "${name}: unexpected C compiler stdout: ${linked.stdout}")
+    _ ?= ensure(linked.stderr == "", "${name}: unexpected C compiler stderr: ${linked.stderr}")
+    Ok(binary)
+
+
+private func verify_embedded_invalid_config(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    binary ?= compile_and_link_embedded_audio(
+        compiler,
+        c_compiler,
+        work_directory,
+        "audio_embedded_invalid_config",
+        "blorp/test/test_compile/fixtures/audio/invalid_config.brp"
+    )
+
+    run_cmd ?= isolated(binary, [], RUN_TIMEOUT_MS)
+
+    ran ?= run_expecting(
+        "audio_embedded_invalid_config.run",
+        { run_cmd | environment = strict_leak_check() },
+        0
+    )
+
+    _ ?= ensure(
+        ran.stdout == INVALID_CONFIG_OUTPUT,
+        "embedded invalid_config stdout: expected [${INVALID_CONFIG_OUTPUT}], got [${ran.stdout}]"
+    )
+
+    verify_accounting(ran.stderr, False).map_err(
+        pure func(message: String) -> String: "embedded invalid_config: ${message}: ${ran.stderr}"
+    )
+
+
+-- Verifies a program compiled against embedded packages is rejected with exact
+-- stderr and never creates or overwrites its output C file.
+private func verify_embedded_rejection(
+    compiler: String,
+    work_directory: String,
+    name: String,
+    text: String,
+    expected_stderr: (String) -> String
+) -> Result[Void, String]:
+    source = "${work_directory}/${name}.brp"
+    output = "${work_directory}/${name}.c"
+    _ ?= write_file(source, text)
+    expected = expected_stderr(source)
+    arguments = ["compile", source, "-o", output]
+    _ ?= expect_failure(compiler, arguments, "${work_directory}/${name}", expected)
+    created ?= kind_of(output)
+
+    unpublished: Void ?= match created:
+        None: Ok(void)
+        Some(_): Err("rejected compilation created ${output}")
+
+    _ ?= write_file(output, PRESERVED_SENTINEL)
+    _ ?= expect_failure(compiler, arguments, "${work_directory}/${name}.existing", expected)
+    unchanged ?= read_file(output)
+
+    ensure(
+        unchanged == PRESERVED_SENTINEL,
+        "rejected compilation overwrote ${output}: [${unchanged}]"
+    )
+
+
+private func verify_demo_compiles_only(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    name: String,
+    source: String
+) -> Result[Void, String]:
+    -- Never executes the built demo binary (Tier-1 CI is strictly silent).
+    _: String ?= compile_and_link_embedded_audio(compiler, c_compiler, work_directory, name, source)
+    Ok(void)
+
+
+private MISSING_ALLOW_WITH_OUTPUT: String =
+    |import:
+    |    audio: AudioOutput, DEFAULT_AUDIO_CONFIG, with_output
+    |
+    |
+    |func main() -> Int:
+    |    saved = with_output(DEFAULT_AUDIO_CONFIG, func(_: AudioOutput) -> Void: void)
+    |    0
+    |
+
+
+private MISSING_ALLOW_PLAY_FRAMES: String =
+    |import:
+    |    audio: DEFAULT_AUDIO_CONFIG, play_frames
+    |
+    |
+    |func main() -> Int:
+    |    saved = play_frames(DEFAULT_AUDIO_CONFIG, [])
+    |    0
+    |
+
+
+private DISALLOWED_AUDIO_OUTPUT: String =
+    |import:
+    |    audio: AudioOutput, DEFAULT_AUDIO_CONFIG, with_output
+    |
+    |
+    |func main() -> Int:
+    |    allow AudioOutput:
+    |        disallow AudioOutput:
+    |            saved = with_output(DEFAULT_AUDIO_CONFIG, func(_: AudioOutput) -> Void: void)
+    |
+    |    0
+    |
+
+
+private ESCAPING_AUDIO_OUTPUT: String =
+    |import:
+    |    audio: AudioOutput, DEFAULT_AUDIO_CONFIG, with_output
+    |
+    |
+    |func main() -> Int:
+    |    allow AudioOutput:
+    |        saved = with_output(DEFAULT_AUDIO_CONFIG, func(output: AudioOutput) -> AudioOutput: output)
+    |
+    |    0
+    |
+
+
+private CONCURRENT_AUDIO_OUTPUT: String =
+    |import:
+    |    audio: AudioOutput, DEFAULT_AUDIO_CONFIG, with_output
+    |
+    |
+    |func main() -> Int:
+    |    allow AudioOutput:
+    |        saved = with_output(
+    |            DEFAULT_AUDIO_CONFIG,
+    |            func(output: AudioOutput) -> Int:
+    |                concurrent:
+    |                    a = 1
+    |                    b = [output].length()
+    |
+    |                a + b
+    |        )
+    |
+    |    0
+    |
+
+
+private INTERNAL_PROTOCOL_IMPORT: String =
+    |import:
+    |    audio/_protocol: open_output
+    |
+    |
+    |func main() -> Int:
+    |    0
+    |
+
+
+func suite(
+    compiler: String,
+    c_compiler: String,
+    work_directory: String,
+    check_instructions: Bool
+) -> TestSuite:
+    {
+        description = "Blorp audio package (silent e2e, rejections, compile-only demos)",
+        tests = [
+            (
+                "invalid configs return Err(UnsupportedConfig) silently under ASan/UBSan and strict leak check",
+                func(): reported(
+                    verify_program(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        check_instructions,
+                        prints(
+                            "audio_invalid_config",
+                            "audio/invalid_config",
+                            { allocations = 98861, instructions = 202772400 },
+                            INVALID_CONFIG_OUTPUT,
+                            20
+                        )
+                    )
+                )
+            ),
+            (
+                "embedded audio package compiles, links with platform audio flags, and rejects invalid configs silently",
+                func(): reported(
+                    verify_embedded_invalid_config(compiler, c_compiler, work_directory)
+                )
+            ),
+            (
+                "calling with_output without allow AudioOutput is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_no_allow_with_output",
+                        MISSING_ALLOW_WITH_OUTPUT,
+                        pure func(source: String) -> String: "${source}:6:13: error: `with_output` requires permission `AudioOutput`, which is not allowed here\nhelp: wrap this call in `allow AudioOutput:`\n<packages>/audio/src/audio.brp:130:20: note: `with_output` calls builtin \"audio.open_output\" (requires `AudioOutput`)\n"
+                    )
+                )
+            ),
+            (
+                "calling play_frames without allow AudioOutput is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_no_allow_play_frames",
+                        MISSING_ALLOW_PLAY_FRAMES,
+                        pure func(source: String) -> String: "${source}:6:13: error: `play_frames` requires permission `AudioOutput`, which is not allowed here\nhelp: wrap this call in `allow AudioOutput:`\n<packages>/audio/src/audio.brp:143:5: note: `play_frames` calls `with_output`\n<packages>/audio/src/audio.brp:130:20: note: `with_output` calls builtin \"audio.open_output\" (requires `AudioOutput`)\n"
+                    )
+                )
+            ),
+            (
+                "calling with_output inside disallow AudioOutput is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_disallowed_output",
+                        DISALLOWED_AUDIO_OUTPUT,
+                        pure func(source: String) -> String: "${source}:8:21: error: `with_output` requires permission `AudioOutput`, which is disallowed here\nhelp: remove `AudioOutput` from `disallow`, or move this call outside it\n${source}:7:9: note: `AudioOutput` is disallowed here\n<packages>/audio/src/audio.brp:130:20: note: `with_output` calls builtin \"audio.open_output\" (requires `AudioOutput`)\n"
+                    )
+                )
+            ),
+            (
+                "lent AudioOutput escaping with_output callback is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_escape_output",
+                        ESCAPING_AUDIO_OUTPUT,
+                        pure func(source: String) -> String: "${source}:7:17: error: generic parameters and containers cannot mention the resource type AudioOutput\nhelp: the inferred type here is AudioOutput; call functions that take a AudioOutput directly instead\n"
+                    )
+                )
+            ),
+            (
+                "lent AudioOutput entering concurrent block is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_concurrent_output",
+                        CONCURRENT_AUDIO_OUTPUT,
+                        pure func(source: String) -> String: "${source}:12:26: error: output is a resource, so a concurrent task cannot use it\nhelp: use the resource before or after the block\n"
+                    )
+                )
+            ),
+            (
+                "importing internal audio/_protocol from user code is rejected",
+                func(): reported(
+                    verify_embedded_rejection(
+                        compiler,
+                        work_directory,
+                        "audio_internal_protocol",
+                        INTERNAL_PROTOCOL_IMPORT,
+                        pure func(source: String) -> String: "${source}:2:5: error: internal package modules cannot be imported\nhelp: use a public module of package `audio` instead\n"
+                    )
+                )
+            ),
+            (
+                "manual demo examples/tone.brp compiles and links cleanly (never run)",
+                func(): reported(
+                    verify_demo_compiles_only(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        "audio_demo_tone",
+                        "blorp/packages/audio/examples/tone.brp"
+                    )
+                )
+            ),
+            (
+                "manual demo examples/streaming_arpeggio.brp compiles and links cleanly (never run)",
+                func(): reported(
+                    verify_demo_compiles_only(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        "audio_demo_streaming_arpeggio",
+                        "blorp/packages/audio/examples/streaming_arpeggio.brp"
+                    )
+                )
+            ),
+            (
+                "manual demo examples/play_wav.brp compiles and links cleanly (never run)",
+                func(): reported(
+                    verify_demo_compiles_only(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        "audio_demo_play_wav",
+                        "blorp/packages/audio/examples/play_wav.brp"
+                    )
+                )
+            )
+        ]
+    }

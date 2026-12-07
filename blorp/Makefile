@@ -69,9 +69,9 @@ $(EMBED_LIBRARY): scripts/embed_library.brp src/common/utils/text.brp bootstrap.
 # Every folder under the library is a prerequisite so that a deleted or renamed
 # library file, which no match can name, regenerates the module; the files are
 # found at any depth so that an edit inside a subfolder does too.
-$(EMBEDDED_LIBRARY): $(EMBED_LIBRARY) $(shell find standard_library \( -type d -o -name '*.brp' \))
+$(EMBEDDED_LIBRARY): $(EMBED_LIBRARY) $(shell find standard_library \( -type d -o -name '*.brp' \)) $(shell test -d packages && find packages \( -path 'packages' -o -path 'packages/*/src' -o -path 'packages/*/src/*' \) \( -type d -o -name '*.brp' \))
 	@echo 'Generate blorp/$(EMBEDDED_LIBRARY)'
-	@cd .. && "blorp/$(EMBED_LIBRARY)" blorp/standard_library "blorp/$(EMBEDDED_LIBRARY)"
+	@cd .. && "blorp/$(EMBED_LIBRARY)" blorp/standard_library "blorp/$(EMBEDDED_LIBRARY)" --packages blorp/packages
 
 generate-compiler: $(EMBEDDED_LIBRARY)
 	@echo 'Generate $(BLORP_COMPILER_C)'
@@ -118,7 +118,7 @@ test:
 # rejects (so the formatter cannot read them), whose rejections the e2e driver
 # checks. It uses the test compiler already built; `make test` builds it first, and
 # run alone it needs `make -C blorp test-compiler` (or `compiler`) beforehand.
-FORMAT_ROOTS := blorp/scripts blorp/src blorp/standard_library blorp/test
+FORMAT_ROOTS := blorp/packages blorp/scripts blorp/src blorp/standard_library blorp/test
 FORMAT_EXCLUDED := \
 	blorp/test/test_format/fixtures \
 	blorp/test/test_compile/fixtures/unsupported/propagation_if.brp \

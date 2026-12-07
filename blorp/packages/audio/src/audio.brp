@@ -1,0 +1,244 @@
+-- First-party OS-native audio output playback over a lock-free ring buffer.
+-- Opening an output requires `allow AudioOutput:`; all operations on the lent
+-- `AudioOutput` use `resource` authority and require no ambient permissions.
+import:
+    dict: combine_hash
+    int: INT_MAX
+    time: Duration, to_nanoseconds
+    ./_protocol as protocol
+
+
+private NANOSECONDS_PER_SECOND: Int = 1000000000
+
+
+---
+Requested or negotiated stream format (`sample_rate` 8000..384000 Hz, `channels` 1..8,
+`buffer_frames` 1..1048576 rounded up to a power of two >= 64).
+---
+fixed record AudioConfig {
+    sample_rate: Int,
+    channels: Int,
+    buffer_frames: Int
+}
+
+
+---
+Default stereo playback configuration: 48000 Hz, 2 channels, 2048 buffer frames.
+---
+DEFAULT_AUDIO_CONFIG: AudioConfig = { sample_rate = 48000, channels = 2, buffer_frames = 2048 }
+
+
+implements Stringable for AudioConfig:
+    pure func to_string(value: Self) -> String:
+        "${value.sample_rate} Hz, ${value.channels} ch, ${value.buffer_frames} frames"
+
+
+implements Hashable for AudioConfig:
+    pure func hash(value: Self) -> Int:
+        combine_hash(
+            combine_hash(combine_hash(0, value.sample_rate.hash()), value.channels.hash()),
+            value.buffer_frames.hash()
+        )
+
+
+---
+Overflow-safe conversion of `span` to whole frames at `format.sample_rate` (`0` for non-positive inputs, saturating at `INT_MAX`).
+---
+pure func frames_for_duration(format: AudioConfig, span: Duration) -> Int:
+    ns = span.to_nanoseconds()
+    rate = format.sample_rate
+
+    if (ns <= 0).or(rate <= 0):
+        0
+    else:
+        whole_seconds = ns / NANOSECONDS_PER_SECOND
+        rem_ns = ns % NANOSECONDS_PER_SECOND
+
+        if whole_seconds > INT_MAX / rate:
+            INT_MAX
+        else:
+            whole_frames = whole_seconds * rate
+            rate_q = rate / NANOSECONDS_PER_SECOND
+            rate_r = rate % NANOSECONDS_PER_SECOND
+            sub_frames = rem_ns * rate_q + rem_ns * rate_r / NANOSECONDS_PER_SECOND
+
+            if whole_frames > INT_MAX - sub_frames:
+                INT_MAX
+            else:
+                whole_frames + sub_frames
+
+
+---
+Open-time audio failure (post-open disconnects are observed via `is_connected`).
+---
+fixed union AudioError:
+    NoDevice
+    PermissionDenied
+    UnsupportedConfig
+    DeviceBusy
+    BackendError(Int)
+
+
+implements Stringable for AudioError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            NoDevice:
+                "no audio device available"
+            PermissionDenied:
+                "audio device permission denied"
+            UnsupportedConfig:
+                "unsupported audio configuration (sample rate 8000..384000, channels 1..8, buffer frames 1..1048576)"
+            DeviceBusy:
+                "audio device is busy"
+            BackendError(code):
+                "audio backend error (${code})"
+
+
+-- Wire protocol decoder bound by tests and shared within package `audio`; not user API.
+pure func decode_audio_error(code: Int) -> AudioError:
+    if code == protocol.ERR_NO_DEVICE:
+        NoDevice
+    else if code == protocol.ERR_PERMISSION_DENIED:
+        PermissionDenied
+    else if code == protocol.ERR_UNSUPPORTED_CONFIG:
+        UnsupportedConfig
+    else if code == protocol.ERR_DEVICE_BUSY:
+        DeviceBusy
+    else:
+        BackendError(code)
+
+
+---
+Scoped audio output lent to `with_output`'s callback; cannot escape or enter `concurrent:`.
+---
+resource union AudioOutput:
+    private Underlying(Int)
+
+
+private func raw_handle(output: AudioOutput) -> Int:
+    match output:
+        Underlying(handle): handle
+
+
+---
+Opens default audio output, runs `body`, and closes promptly without draining (`allow AudioOutput:`).
+---
+func with_output(
+    requested: AudioConfig,
+    body: scoped (AudioOutput) -> result
+) -> Result[result, AudioError]:
+    match protocol.open_output(requested.sample_rate, requested.channels, requested.buffer_frames):
+        Err(code):
+            Err(decode_audio_error(code))
+        Ok(handle):
+            value = body(Underlying(handle))
+            protocol.close_output(handle)
+            Ok(value)
+
+
+---
+One-shot playback: opens output, streams all complete frames, drains, and closes (`allow AudioOutput:`).
+---
+func play_frames(requested: AudioConfig, samples: List[Float32]) -> Result[Void, AudioError]:
+    with_output(requested, func(output: AudioOutput) -> Void:
+        output.write_frames(samples)
+        output.drain()
+    )
+
+
+---
+Returns the negotiated sample rate, channel count, and rounded ring buffer capacity.
+---
+func config(output: AudioOutput) -> AudioConfig:
+    handle = raw_handle(output)
+
+    {
+        sample_rate = protocol.output_sample_rate(handle),
+        channels = protocol.output_channels(handle),
+        buffer_frames = protocol.output_buffer_frames(handle)
+    }
+
+
+---
+Returns frames currently pushable without waiting.
+---
+func writable_frames(output: AudioOutput) -> Int:
+    protocol.writable_frames(raw_handle(output))
+
+
+---
+Returns frames currently queued for playback.
+---
+func queued_frames(output: AudioOutput) -> Int:
+    protocol.queued_frames(raw_handle(output))
+
+
+---
+Returns cumulative hardware callback underruns on this stream.
+---
+func underruns(output: AudioOutput) -> Int:
+    protocol.underruns(raw_handle(output))
+
+
+---
+Returns `True` while the output device remains connected and running.
+---
+func is_connected(output: AudioOutput) -> Bool:
+    protocol.is_connected(raw_handle(output))
+
+
+---
+Non-blocking push of interleaved `Float32` samples; returns complete frames accepted.
+---
+func push_frames(output: AudioOutput, samples: List[Float32]) -> Int:
+    protocol.push_frames(raw_handle(output), samples, 0)
+
+
+---
+Zero-copy streaming write of all complete frames; stops cleanly if disconnected or paused.
+---
+func write_frames(output: AudioOutput, samples: List[Float32]) -> Void:
+    handle = raw_handle(output)
+    channels = protocol.output_channels(handle)
+
+    if channels > 0:
+        total_frames = samples.length() / channels
+        var offset = 0
+
+        while offset < total_frames:
+            pushed = protocol.push_frames(handle, samples, offset)
+
+            if pushed > 0:
+                offset = offset + pushed
+            else if protocol.wait_output(handle).not():
+                break
+
+    void
+
+
+---
+Waits until `queued_frames(output) == 0`; returns immediately if disconnected or paused.
+---
+func drain(output: AudioOutput) -> Void:
+    protocol.drain_output(raw_handle(output))
+
+
+---
+Pauses playback, outputting silence until `resume`.
+---
+func pause(output: AudioOutput) -> Void:
+    protocol.pause_output(raw_handle(output))
+
+
+---
+Resumes playback after `pause`.
+---
+func resume(output: AudioOutput) -> Void:
+    protocol.resume_output(raw_handle(output))
+
+
+---
+Drops queued frames immediately (`queued_frames` becomes `0`); space in `writable_frames` is reclaimed asynchronously on the next callback.
+---
+func clear(output: AudioOutput) -> Void:
+    protocol.clear_output(raw_handle(output))

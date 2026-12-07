@@ -330,23 +330,25 @@ done.
 
 - **First-party packages (`blorp/packages/`) and audio:**
   [`PACKAGES_AUDIO_PLAN.md`](PACKAGES_AUDIO_PLAN.md).
-  - **Status:** approved on 2026-12-05 (revision 2, 0 blockers after
-    soundness, ergonomics, and round-2 soundness reviews):
-    - trusted first-party packages under `blorp/packages/<pkg>/src/` (same
-      bare namespace, receiving `prelude.brp`, forbidden from importing
-      `_base`, `_`-prefixed internal stdlib modules, or user code;
-      `standard_library/` can never import from `packages/`; domain-isolated
-      package builtins; untrusted `examples/` beside `src/`);
-    - separate `AudioOutput` and `AudioInput` permissions with Policy 1 lent
-      resources over a thin OS-native C backend (CoreAudio + Linux `dlopen`
-      ALSA, lock-free SPSC ring buffer, conditional `-framework AudioToolbox`
-      / `-ldl` linking);
-    - pure `standard_library/wav.brp` (PCM 8/16/24/32, IEEE float32, and
-      `WAVE_FORMAT_EXTENSIBLE` decode/encode with unified `WavError`).
-  - **Next:** W0 (`standard_library/wav.brp`) and P0 (`blorp/packages/`
-    compiler support), followed by P1 (`audio.*` runtime + permissions +
-    conditional linking), P2a/P2b (seed rotation + `blorp/packages/audio`), and
-    P3 (`audio/input` capture).
+  - **Status:** W0, P0, P1, P2a, and P2b landed (revision 2, approved
+    2026-12-05):
+    - W0: pure `standard_library/wav.brp` (PCM 8/16/24/32, IEEE float32, and
+      `WAVE_FORMAT_EXTENSIBLE` decode/encode with unified `WavError`);
+    - P0 (`fc10e8fbe`): compiler `blorp/packages/` mechanism (`ModuleKind`,
+      one-way isolation from `standard_library/`, bare namespace imports,
+      domain-isolated builtins, `--packages-root`, `embed_library --packages`,
+      and LSP `blorp-package:///` virtual documents);
+    - P1 (`f77c1758c`): separate `AudioOutput`/`AudioInput` permissions, 15
+      `audio.*` output builtins, thin 3-platform C11/CoreAudio/ALSA ring-buffer
+      runtime, and conditional `-framework AudioToolbox` / `-ldl` linking;
+    - P2a (`ce6291b31`): seed rotation pinning `blorp-seed-f77c1758cadd`;
+    - P2b: `blorp/packages/README.md`, `blorp/packages/audio` (`src/audio.brp`,
+      `src/_protocol.brp`, `README.md`, `examples/{tone,streaming_arpeggio,play_wav}.brp`),
+      `blorp/Makefile` package embedding and formatting, whole-package check +
+      permission audit, silent native e2e tests, and compile-only demo checks.
+  - **Next:** P3 (`audio/input` microphone capture: `audio.*` input builtins,
+    `AudioQueueNewInput` / ALSA capture runtime, seed rotation,
+    `blorp/packages/audio/src/input.brp`, and `examples/record_playback.brp`).
 
 - **Library domains: web services, games, TUIs and audio:**
   [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md).

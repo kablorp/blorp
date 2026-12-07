@@ -1,0 +1,117 @@
+-- Manual audio demo: non-blocking streaming arpeggio using `writable_frames`
+-- and `push_frames`, demonstrating `pause`, `resume`, and `clear`.
+-- Run manually: `blorp/build/blorp run blorp/packages/audio/examples/streaming_arpeggio.brp`
+import:
+    audio: AudioConfig, AudioOutput, DEFAULT_AUDIO_CONFIG, frames_for_duration, with_output
+    float: PI
+    time: milliseconds, sleep
+
+
+private AMPLITUDE: Float = 0.22
+private MAX_CHUNK_FRAMES: Int = 512
+
+
+private pure func note_envelope(frame: Int, total_frames: Int, fade_frames: Int) -> Float:
+    if fade_frames <= 0:
+        1.0
+    else if frame < fade_frames:
+        frame.to_float() / fade_frames.to_float()
+    else if frame >= total_frames - fade_frames:
+        (total_frames - 1 - frame).to_float() / fade_frames.to_float()
+    else:
+        1.0
+
+
+private pure func render_chunk(
+    actual: AudioConfig,
+    frequency_hz: Float,
+    start_frame: Int,
+    chunk_frames: Int,
+    total_frames: Int,
+    fade_frames: Int
+) -> List[Float32]:
+    step = 2.0 * PI * frequency_hz / actual.sample_rate.to_float()
+    var samples: List[Float32] = []
+
+    for offset in 0..chunk_frames:
+        frame = start_frame + offset
+        gain = AMPLITUDE * note_envelope(frame, total_frames, fade_frames)
+        sample = ((step * frame.to_float()).sin() * gain).to_float32()
+
+        for _ in 0..actual.channels:
+            samples = samples.append(sample)
+
+    samples
+
+
+-- Non-blocking streaming loop over `writable_frames()` and `push_frames()`.
+private func stream_note(output: AudioOutput, actual: AudioConfig, frequency_hz: Float) -> Void:
+    total_frames = actual.frames_for_duration(milliseconds(180))
+    fade_frames = min(actual.frames_for_duration(milliseconds(15)), total_frames / 2)
+    var sent = 0
+
+    while (sent < total_frames).and(output.is_connected()):
+        room = output.writable_frames()
+
+        if room <= 0:
+            sleep(milliseconds(5))
+        else:
+            chunk_frames = min(min(room, MAX_CHUNK_FRAMES), total_frames - sent)
+
+            chunk = render_chunk(
+                actual,
+                frequency_hz,
+                sent,
+                chunk_frames,
+                total_frames,
+                fade_frames
+            )
+
+            pushed = output.push_frames(chunk)
+
+            if pushed > 0:
+                sent = sent + pushed
+            else:
+                sleep(milliseconds(5))
+
+    void
+
+
+func main() -> Int:
+    outcome = allow AudioOutput, Clock:
+        with_output(DEFAULT_AUDIO_CONFIG, func(output: AudioOutput) -> (AudioConfig, Int, Int):
+            actual = output.config()
+
+            -- Stream C4 and E4 through the non-blocking frame loop.
+            stream_note(output, actual, 261.63)
+            stream_note(output, actual, 329.63)
+
+            -- Demonstrate pause and resume mid-stream.
+            output.pause()
+            sleep(milliseconds(120))
+            output.resume()
+
+            -- Queue a brief preview chunk, then flush immediately with clear().
+            preview = render_chunk(actual, 880.0, 0, 256, 256, 32)
+            discarded = output.push_frames(preview)
+            output.clear()
+            queued_after_clear = output.queued_frames()
+
+            -- Finish the C major arpeggio (G4, C5) and drain cleanly.
+            stream_note(output, actual, 392.00)
+            stream_note(output, actual, 523.25)
+            output.drain()
+            (actual, queued_after_clear, output.underruns())
+        )
+
+    allow Console:
+        match outcome:
+            Ok((actual, queued_after_clear, dropped)):
+                print(
+                    "streamed arpeggio on ${actual} (queued after clear: ${queued_after_clear}, underruns: ${dropped})"
+                )
+
+                0
+            Err(error):
+                print_error("audio output failed: ${error}")
+                1
