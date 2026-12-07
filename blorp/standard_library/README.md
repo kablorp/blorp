@@ -20,6 +20,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure | none |
 | `list`, `dict`, `option`, `result`, `order` | collections, absence, failure and ordering | pure | none |
 | `non_empty_list` | `NonEmptyList`, a List statically guaranteed to hold at least one element; an explicit import, not in the prelude | pure | none |
+| `set` | `Set[t: Hashable]`, an insertion-ordered hash set; an explicit import, not in the prelude | pure | none |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure | none |
 | `validate` | `ValidationResult`, `Predicate`, and `Validator` for pure, error-agnostic data validation with `private_create` outcomes; an explicit import, not in the prelude | pure | none |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
@@ -370,6 +371,37 @@ Dict appends to or sets its field Lists in place; a shared Dict copies on write.
 Home slots multiply the hash by an odd constant first, so sequential Int hashes
 do not form one long run; slot counts are 2^k - 1, and a rebuild at half load
 compacts removed entries.
+
+### Set
+
+Explicitly import `set` for `Set[t: Hashable]`, an insertion-ordered hash set
+backed by `Dict[t, Void]` (not in the prelude):
+
+```blorp
+import:
+    set as set_ops: Set
+```
+
+| Function | Contract |
+| --- | --- |
+| `empty[t: Hashable]() -> Set[t]` | Empty set, O(1). |
+| `with_capacity[t: Hashable](initial_capacity) -> Set[t]` | Empty set sized for `initial_capacity` elements (clamped hint, matching `dict.dict`). |
+| `from_list[t: Hashable](values) -> Set[t]` | Distinct elements in first-occurrence order. |
+| `insert(self, value) -> Set[t]` | Adds `value` at the end, or keeps its existing position when already present. O(1) amortized. |
+| `remove(self, value) -> Set[t]` | Removes `value`, preserving order of remaining elements; unchanged when absent. O(1) amortized. |
+| `contains(self, value) -> Bool` | O(1) average membership test. |
+| `length(self) -> Int`, `is_empty(self) -> Bool` | Live element count, O(1). |
+| `to_list(self) -> List[t]` | Elements in insertion order; O(1) when no removals are pending compaction. |
+| `merge(left, right) -> Set[t]` | Set union: `left` in order, then elements of `right` not in `left` in `right`'s order. |
+| `intersect(left, right) -> Set[t]` | Elements in both sets, in `left`'s order. |
+| `difference(left, right) -> Set[t]` | Elements in `left` not in `right`, in `left`'s order. |
+| `symmetric_difference(left, right) -> Set[t]` | Elements in exactly one set (`left` uniques in order, then `right` uniques in order). |
+| `is_subset(self, other) -> Bool`, `is_superset(self, other) -> Bool` | Subset / superset checks; empty set is a subset of every set. |
+| `is_disjoint(self, other) -> Bool` | True when no element belongs to both sets, iterating the smaller set. |
+
+`implements[t: Hashable] Equatable for Set[t]` compares membership regardless of
+insertion order. Like `Dict`, `Set` is not `Hashable` and has value semantics
+(copy-on-write when shared).
 
 ### List queries and copies
 

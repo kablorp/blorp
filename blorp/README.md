@@ -1776,6 +1776,13 @@ position and its last value. `set` keeps an existing key's position, and
 a Dict. The full contract is in the
 [standard library README](standard_library/README.md#dict).
 
+For unique `Hashable` values without associated entries, import `set` for
+`Set[t: Hashable]`: an insertion-ordered hash set with `empty`, `with_capacity`,
+`from_list`, `insert`, `remove`, `contains`, `length`, `is_empty`, `to_list`,
+`merge`, `intersect`, `difference`, `symmetric_difference`, `is_subset`,
+`is_superset`, `is_disjoint`, and order-independent `Equatable` (see the
+[standard library README](standard_library/README.md#set)).
+
 ### Permissions
 
 Impure operations are denied by default. Calling an impure function that requires
