@@ -811,16 +811,24 @@ func main() -> Int:
 
 This exits 10. A variant is bare or has ordered fields, as in
 `Pair(String, String)`; `Unit(Void)` has one field, written `Unit(void)`, and
-`Variant()` is invalid. A bare constructor needs an expected union type from a
-parameter, return type, annotation or reassignment: an unannotated `x = Empty`
-reports "constructor needs an expected union type", and `match Empty:` is
-rejected too.
+`Variant()` is invalid. A user-defined bare constructor needs an expected union
+type from a parameter, return type, annotation or reassignment: an unannotated
+`x = Empty` reports "constructor needs an expected union type", and `match Empty:`
+is rejected too. The prelude's own constructors (`True`, `False`, `Some`, `None`,
+`Ok` and `Err`) need no expected type when their type parameters are determined:
+`x = True`, `x = Some(42)`, `None.get_or(0)` and `Some(1) == None` work without
+annotations, while `x = None`, `x = Ok(1)` and `x = Err("e")` still ask for an
+annotation because a type parameter stays unconstrained. Comparing with `==` or
+`!=` checks an untyped list, dict, tuple, record or constructor against the
+other side's type in either order, so `pending == [27]` and `[27] == pending`
+both type `27` from `pending`.
 
 A variant can also be written through its union, `Shape.Empty` and
 `Shape.Circle(3)`, in values and in patterns. The name picks the variant, so
 `x = Shape.Empty` needs no annotation, and it works whether or not the variant
-itself was imported, so long as the union is visible. A generic union still
-takes its type arguments from the expected type (`x: Option[Int] = Option.None`).
+itself was imported, so long as the union is visible. A user-defined generic
+union still takes its type arguments from the expected type (`x: Held[Int] =
+Held.Absent`); `Option.Some(42)` infers `Int` just as bare `Some(42)` does.
 Both names are capitalized and the dot follows the union on the same line:
 `Shape.Empty.Circle` and `read.Shape.Empty` (a module alias before a union)
 are not forms. Write `read.Empty` for a variant through a module alias. A

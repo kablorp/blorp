@@ -1,0 +1,588 @@
+---
+G16: bare prelude constructors (`True`, `False`, `Some`, `None`, `Ok`, `Err`)
+need no expected type when unambiguous, and `==` / `!=` type an untyped side
+from the typed side in either order.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+private ROOT: String = "build/prelude-inference/main.brp"
+private HELPER: String = "build/prelude-inference/helper.brp"
+
+
+private record CheckedDiagnostic {
+    start: Int,
+    end: Int,
+    message: String,
+    help: String,
+    remaining: Int
+}
+
+
+private func check_sources(
+    source: String,
+    extras: List[SourceFile]
+) -> Result[Void, Option[CheckedDiagnostic]]:
+    override: SourceFile = { path = ROOT, contents = source }
+
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY_ROOT),
+        NoPackages,
+        [override].concat(extras),
+        None
+    ):
+        Err(_):
+            Err(None)
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_):
+                    Ok(void)
+                Err(failure):
+                    diagnostics = render_failure(failure)
+                    first = diagnostics.first
+
+                    Err(
+                        Some({
+                            start = first.span.start,
+                            end = first.span.end,
+                            message = first.message,
+                            help = first.help,
+                            remaining = diagnostics.remaining.length()
+                        })
+                    )
+
+
+private func accepts(source: String) -> Bool:
+    match check_sources(source, []):
+        Ok(_):
+            True
+        Err(None):
+            print_error("expected accept, got load failure")
+            False
+        Err(Some(reported)):
+            print_error(
+                "expected accept, got ${reported.start}..${reported.end}: ${reported.message} | ${reported.help}"
+            )
+
+            False
+
+
+private func rejects_marked_with(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    extras: List[SourceFile],
+    message: String,
+    help: String
+) -> Bool:
+    expected_start = prefix.length()
+    expected_end = expected_start + marked.length()
+
+    match check_sources(prefix + marked + suffix, extras):
+        Ok(_):
+            print_error("expected reject (${message}), but accepted")
+            False
+        Err(None):
+            print_error("expected reject (${message}), got load failure")
+            False
+        Err(Some(reported)):
+            exact = (reported.start == expected_start)
+                .and(reported.end == expected_end)
+                .and(reported.remaining == 0)
+                .and(reported.message == message)
+                .and(reported.help == help)
+
+            if exact.not():
+                print_error(
+                    "expected ${expected_start}..${expected_end}: ${message} | ${help}\nactual   ${reported.start}..${reported.end} (+${reported.remaining}): ${reported.message} | ${reported.help}"
+                )
+
+            exact
+
+
+private func rejects_marked(
+    prefix: String,
+    marked: String,
+    suffix: String,
+    message: String,
+    help: String
+) -> Bool:
+    rejects_marked_with(prefix, marked, suffix, [], message, help)
+
+
+func test_bare_bool_needs_no_expected_type() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            raw
+                |pure func id(value: t) -> t:
+                |    value
+                |
+                |func main() -> Int:
+                |    flag = True
+                |    var running = False
+                |    running = True
+                |    flipped = True.not()
+                |    label = "${True}"
+                |    items = [True, False]
+                |    echoed = id(True)
+                |    same = True == False
+                |    left = flag == True
+                |    right = True == flag
+                |    if flipped.and(same).and(left).and(right).and(echoed).and(running):
+                |        items.length() + label.length()
+                |    else:
+                |        0
+                |
+
+        accepts(source)
+
+
+func test_bare_some_needs_no_expected_type() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            |pure func id(value: t) -> t:
+            |    value
+            |
+            |func main() -> Int:
+            |    number = Some(42)
+            |    greeting = Some("hi")
+            |    flag = Some(True)
+            |    nested = Some(Some(1))
+            |    list_opt = Some([1, 2])
+            |    echoed = id(Some(42))
+            |    qualified = Option.Some(42)
+            |    direct = Some(42).get_or(0)
+            |    if number == echoed:
+            |        direct + greeting.get_or("").length() + list_opt.get_or([]).length() + qualified.get_or(0)
+            |    else if flag == Some(False):
+            |        nested.get_or(Some(0)).get_or(0)
+            |    else:
+            |        0
+            |
+
+        accepts(source)
+
+
+func test_bare_none_ok_err_and_qualified_infer_from_siblings_and_methods() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            |func main() -> Int:
+            |    fallback = None.get_or(42)
+            |    qualified_fallback = Option.None.get_or(7)
+            |    opts = [None, Some(1)]
+            |    results = [Ok(1), Err("oops")]
+            |    a = Some(1) == None
+            |    b = None == Some(1)
+            |    c = Ok(1) == Err("oops")
+            |    d = Err("oops") == Ok(1)
+            |    e = Option.Some(1) == Option.None
+            |    f = Result.Ok(1) == Result.Err("oops")
+            |    table = {"a" => None, "b" => Some(1)}
+            |    if a.and(b).and(c).and(d).and(e).and(f):
+            |        fallback + qualified_fallback + opts.length() + results.length() + table.length()
+            |    else:
+            |        0
+            |
+
+        accepts(source)
+
+
+func test_postfix_chains_on_generic_and_nested_deferred_values() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            |pure func id(value: t) -> t:
+            |    value
+            |
+            |func main() -> Int:
+            |    a = id([1, 2]).length()
+            |    b = debug.log([1, 2]).length()
+            |    c = id((1, 2))[0]
+            |    d = id({"a" => 1}).length()
+            |    e = [1, 2].id().length()
+            |    f = Some(Some(1)).get_or(Some(0)).get_or(0)
+            |    g = Some([1, 2]).get_or([]).length()
+            |    h = id(Some(Some(1))).get_or(None).get_or(0)
+            |    i = id(Some([1, 2])).get_or([]).length()
+            |    j = Some([1, 2]).map(pure func(xs): xs.length()).get_or(0)
+            |    k = id(Some(42)).map(pure func(n): n + 1).get_or(0)
+            |    pending: List[UInt8] = [27]
+            |    opt_u8: Option[UInt8] = Some(27)
+            |    l = pending == [27].id()
+            |    m = [27].id() == pending
+            |    n = opt_u8 == Some(27).id()
+            |    o = Some(27).id() == opt_u8
+            |    if l.and(m).and(n).and(o):
+            |        a + b + c + d + e + f + g + h + i + j + k
+            |    else:
+            |        0
+            |
+
+        accepts(source)
+
+
+func test_bare_none_ok_err_without_context_ask_to_annotate() -> Bool:
+    allow FileRead, Environment, Console:
+        and(
+            rejects_marked(
+                "func main() -> Int:\n    x = ",
+                "None",
+                "\n    0\n",
+                "constructor needs an expected union type",
+                "annotate the binding: x: Option[a] = Option.None"
+            ),
+            and(
+                rejects_marked(
+                    "func main() -> Int:\n    x = ",
+                    "Ok",
+                    "(1)\n    0\n",
+                    "constructor needs an expected union type",
+                    "annotate the binding: x: Result[value, error] = Result.Ok"
+                ),
+                and(
+                    rejects_marked(
+                        "func main() -> Int:\n    x = ",
+                        "Err",
+                        "(\"bad\")\n    0\n",
+                        "constructor needs an expected union type",
+                        "annotate the binding: x: Result[value, error] = Result.Err"
+                    ),
+                    rejects_marked(
+                        "func main() -> Int:\n    x = Some(",
+                        "None",
+                        ")\n    0\n",
+                        "constructor needs an expected union type",
+                        "annotate the binding: x: Option[a] = Option.None"
+                    )
+                )
+            )
+        )
+
+
+func test_incompatible_expected_type_for_qualified_prelude_constructors() -> Bool:
+    allow FileRead, Environment, Console:
+        and(
+            rejects_marked(
+                "func main() -> Int:\n    x: Int = ",
+                "Option.None",
+                "\n    x\n",
+                "expression does not match the expected type",
+                "use an expression of type Int here"
+            ),
+            and(
+                rejects_marked(
+                    "func main() -> Int:\n    x: Int = ",
+                    "Result.Ok(1)",
+                    "\n    x\n",
+                    "expression does not match the expected type",
+                    "use an expression of type Int here"
+                ),
+                rejects_marked(
+                    "func main() -> Int:\n    x: Int = ",
+                    "[None]",
+                    "\n    x\n",
+                    "expression does not match the expected type",
+                    "use an expression of type Int here"
+                )
+            )
+        )
+
+
+func test_non_prelude_bare_constructor_still_needs_expected_type() -> Bool:
+    allow FileRead, Environment, Console:
+        and(
+            rejects_marked(
+                "union Flag:\n    Up\n    Down\n\nfunc main() -> Int:\n    x = ",
+                "Up",
+                "\n    0\n",
+                "constructor needs an expected union type",
+                "write Flag.Up, which names its union"
+            ),
+            rejects_marked(
+                "func main() -> Int:\n    x: Int = ",
+                "True",
+                "\n    x\n",
+                "variant does not belong to the expected type",
+                "use an expression of type Int here"
+            )
+        )
+
+
+func test_equality_types_untyped_lists_both_sides() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            |func main() -> Int:
+            |    pending: List[UInt8] = [1]
+            |    nested: List[List[UInt8]] = []
+            |    floats: List[Float32] = [1.0]
+            |    a = pending == [27]
+            |    b = [27] == pending
+            |    c = pending != [27]
+            |    d = [27] != pending
+            |    e = pending == []
+            |    f = [] == pending
+            |    g = pending == [27, 28]
+            |    h = [27, 28] == pending
+            |    i = nested == [[27], []]
+            |    j = [[27], []] == nested
+            |    k = [1, 2] == [1, 2]
+            |    l = [] == [1, 2]
+            |    m = [1, 2] == []
+            |    n = floats == [1.5]
+            |    o = [1.5] == floats
+            |    if a.and(b).and(c).and(d).and(e).and(f).and(g).and(h).and(i).and(j).and(k).and(l).and(m).and(n).and(o):
+            |        1
+            |    else:
+            |        0
+            |
+
+        accepts(source)
+
+
+func test_equality_types_untyped_aggregates_and_variants_both_sides() -> Bool:
+    allow FileRead, Environment, Console:
+        source: String =
+            |record Box {
+            |    count: UInt8
+            |}
+            |
+            |union Flag:
+            |    Up
+            |    Down
+            |
+            |union Held[t]:
+            |    Full(t)
+            |    Absent
+            |
+            |func main() -> Int:
+            |    opt: Option[UInt8] = Some(1)
+            |    res: Result[UInt8, String] = Ok(1)
+            |    table: Dict[String, UInt8] = {}
+            |    pair: (UInt8, Option[Int]) = (1, None)
+            |    box: Box = { count = 1 }
+            |    flag: Flag = Up
+            |    held: Held[UInt8] = Absent
+            |    a = opt == Some(27)
+            |    b = Some(27) == opt
+            |    c = opt != None
+            |    d = None != opt
+            |    e = res == Ok(27)
+            |    f = Ok(27) == res
+            |    g = res == Err("x")
+            |    h = Err("x") == res
+            |    i = table == {}
+            |    j = {} == table
+            |    k = table == {"k" => 27}
+            |    l = {"k" => 27} == table
+            |    m = pair == (27, None)
+            |    n = (27, None) == pair
+            |    o = box == { count = 27 }
+            |    p = { count = 27 } == box
+            |    q = flag == Up
+            |    r = Up == flag
+            |    s = held == Held.Absent
+            |    t = Held.Absent == held
+            |    u = held == Full(27)
+            |    v = Full(27) == held
+            |    if a.and(b).and(c).and(d).and(e).and(f).and(g).and(h).and(i).and(j).and(k).and(l).and(m).and(n).and(o).and(p).and(q).and(r).and(s).and(t).and(u).and(v):
+            |        1
+            |    else:
+            |        0
+            |
+
+        accepts(source)
+
+
+func test_equality_rejects_out_of_range_list_literal_both_sides() -> Bool:
+    allow FileRead, Environment, Console:
+        and(
+            rejects_marked(
+                "func main() -> Int:\n    pending: List[UInt8] = [1]\n    if pending == [",
+                "300",
+                "]:\n        1\n    else:\n        0\n",
+                "300 does not fit in UInt8",
+                "UInt8 holds 0 to 255; use an Int for values outside it"
+            ),
+            rejects_marked(
+                "func main() -> Int:\n    pending: List[UInt8] = [1]\n    if [",
+                "300",
+                "] == pending:\n        1\n    else:\n        0\n",
+                "300 does not fit in UInt8",
+                "UInt8 holds 0 to 255; use an Int for values outside it"
+            )
+        )
+
+
+func test_equality_rejects_ambiguous_empty_literals_and_mismatches() -> Bool:
+    allow FileRead, Environment, Console:
+        and(
+            rejects_marked(
+                "func main() -> Int:\n    if ",
+                "[]",
+                " == []:\n        1\n    else:\n        0\n",
+                "cannot infer the element type of an empty list literal",
+                "give it a context with a List type, such as a List parameter, return type or append argument"
+            ),
+            and(
+                rejects_marked(
+                    "func main() -> Int:\n    if ",
+                    "{}",
+                    " == {}:\n        1\n    else:\n        0\n",
+                    "an empty Dict needs its type",
+                    "write `name: Dict[k, v] = {}`"
+                ),
+                and(
+                    rejects_marked(
+                        "func main() -> Int:\n    if ",
+                        "None",
+                        " == None:\n        1\n    else:\n        0\n",
+                        "constructor needs an expected union type",
+                        "annotate the binding: x: Option[a] = Option.None"
+                    ),
+                    and(
+                        rejects_marked(
+                            "func main() -> Int:\n    if 5 == ",
+                            "[1, 2]",
+                            ":\n        1\n    else:\n        0\n",
+                            "expression does not match the expected type",
+                            "use an expression of type Int here"
+                        ),
+                        and(
+                            rejects_marked(
+                                "func main() -> Int:\n    if ",
+                                "[1, 2]",
+                                " == 5:\n        1\n    else:\n        0\n",
+                                "expression does not match the expected type",
+                                "use an expression of type Int here"
+                            ),
+                            and(
+                                rejects_marked(
+                                    "func main() -> Int:\n    if 5 == ",
+                                    "{}",
+                                    ":\n        1\n    else:\n        0\n",
+                                    "expression does not match the expected type",
+                                    "use an expression of type Int here"
+                                ),
+                                and(
+                                    rejects_marked(
+                                        "func main() -> Int:\n    if 5 == ",
+                                        "Some",
+                                        "(1):\n        1\n    else:\n        0\n",
+                                        "variant does not belong to the expected type",
+                                        "use an expression of type Int here"
+                                    ),
+                                    and(
+                                        rejects_marked(
+                                            "func main() -> Int:\n    if ",
+                                            "Some",
+                                            "(1) == 5:\n        1\n    else:\n        0\n",
+                                            "variant does not belong to the expected type",
+                                            "use an expression of type Int here"
+                                        ),
+                                        rejects_marked(
+                                            "pure func bad[t: Equatable](x: t) -> Bool:\n    x == ",
+                                            "[1]",
+                                            "\n\nfunc main() -> Int:\n    0\n",
+                                            "expression does not match the expected type",
+                                            "use a value already typed as this declaration's type parameter"
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+
+func test_private_create_still_rejected_under_equality() -> Bool:
+    allow FileRead, Environment, Console:
+        helper: SourceFile = {
+            path = HELPER,
+            contents =
+                |union Token:
+                |    private_create Valid(Int)
+                |
+                |pure func make_token(n: Int) -> Token:
+                |    Valid(n)
+                |
+        }
+
+        and(
+            rejects_marked_with(
+                "import:\n    ./helper: Token(Valid), make_token\n\nfunc main() -> Int:\n    t = make_token(1)\n    if t == ",
+                "Valid",
+                "(1):\n        1\n    else:\n        0\n",
+                [helper],
+                "Token.Valid can only be created in module ./helper",
+                "build the Token with a function ./helper exports, such as make_token"
+            ),
+            rejects_marked_with(
+                "import:\n    ./helper: Token(Valid), make_token\n\nfunc main() -> Int:\n    t = make_token(1)\n    if ",
+                "Valid",
+                "(1) == t:\n        1\n    else:\n        0\n",
+                [helper],
+                "Token.Valid can only be created in module ./helper",
+                "build the Token with a function ./helper exports, such as make_token"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "Prelude constructor and equality inference (G16)",
+    tests = [
+        ("bare Bool needs no expected type", test_bare_bool_needs_no_expected_type),
+        ("bare Some needs no expected type", test_bare_some_needs_no_expected_type),
+        (
+            "bare None, Ok, Err, and qualified forms infer from siblings and methods",
+            test_bare_none_ok_err_and_qualified_infer_from_siblings_and_methods
+        ),
+        (
+            "postfix chains on generic and nested deferred values",
+            test_postfix_chains_on_generic_and_nested_deferred_values
+        ),
+        (
+            "bare None, Ok, and Err without context ask to annotate",
+            test_bare_none_ok_err_without_context_ask_to_annotate
+        ),
+        (
+            "incompatible expected type for qualified prelude constructors",
+            test_incompatible_expected_type_for_qualified_prelude_constructors
+        ),
+        (
+            "non-prelude bare constructor still needs expected type",
+            test_non_prelude_bare_constructor_still_needs_expected_type
+        ),
+        (
+            "equality types untyped lists on both sides",
+            test_equality_types_untyped_lists_both_sides
+        ),
+        (
+            "equality types untyped aggregates and variants on both sides",
+            test_equality_types_untyped_aggregates_and_variants_both_sides
+        ),
+        (
+            "equality rejects out-of-range list literal on both sides",
+            test_equality_rejects_out_of_range_list_literal_both_sides
+        ),
+        (
+            "equality rejects ambiguous empty literals and mismatches",
+            test_equality_rejects_ambiguous_empty_literals_and_mismatches
+        ),
+        (
+            "private_create is still rejected under equality",
+            test_private_create_still_rejected_under_equality
+        )
+    ]
+}

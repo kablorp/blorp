@@ -2128,6 +2128,7 @@ parser and ergonomics input first, and documenter review after.
 - **`fault[T]` in a match arm** needs its own inference rule. That is a
   separate item.
 - **Recommended:** (a) and (b).
+- **Landed (2026-12-06):** Fixed-input self-compile (`c84a3d245` vs G16, macOS arm64, `-O2`, 3 warm rounds, `blorp compile main.brp --library-root standard_library`): 15,739,694,311 -> 15,744,609,314 retired instructions (+0.03%), 15,661,523 -> 15,663,349 allocs (+0.012%), 227,037,502 -> 227,037,485 peak heap bytes (-17 bytes), byte-identical C (`a6372cbb4b7c`). E2E fixtures (`static_empty`, `literal_int`, `import_take`): -0.12% to -0.24% instructions, 0 extra allocations.
 
 **G17. `and`, `or` and `not`.** Revision 1's "operators at boolean
 precedence" was not decidable. Operators need:
@@ -2433,7 +2434,7 @@ used in the standard library. That needs to be checked" (G35, revision
 | G13 | Float32 literals round, overflow rejected, context typing; Int32 and Float32 before the FFI | decided: before |
 | G14 | libm now, portable functions later | (a) yes |
 | G15 | Shadowing: keep the rule with better help, or relax it for functions and imports | (a) keep, for now |
-| G16 | Prelude constructors need no expected type; `==` types its untyped side | (a) and (b) yes |
+| G16 | Prelude constructors need no expected type; `==` types its untyped side | landed (2026-12-06) |
 | G17 | No `and`/`or`/`not` operators; a help line for the precedence trap | decided |
 | G18 | Constant patterns by resolution; no byte literals | yes |
 | G19 | UTF-8 in comments, with the listed exclusions | yes |

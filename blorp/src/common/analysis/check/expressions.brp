@@ -116,7 +116,8 @@ import:
         )
     ./constructors:
         ConstructionContext,
-        SuspendedConstruction,
+        DeclaredVariantContract,
+        SuspendedConstruction(SuspendedDict, SuspendedEmptyDict),
         CallPlacement(ReceiverPlacement, ReturnPlacement),
         PlannedBase(
             PlannedContext,
@@ -131,15 +132,20 @@ import:
             PlannedRecord,
             PlannedUpdate,
             PlannedVariant,
+            PlannedInferredVariant,
             PlannedList
         ),
         DeferredLiteral(DeferredInteger, DeferredFloat),
         DeclaredVariantCallable,
         expects_variant_owner,
+        instantiate_variant,
         plan_list_literal,
+        plan_tuple_literal,
         plan_qualified_variant,
         plan_union_variant,
         resolve_union_variant,
+        can_self_infer,
+        resume_self_inferred,
         unknown_value_error,
         unimported_private_create_call,
         ambiguous_variant,
@@ -252,9 +258,10 @@ import:
         ),
         ListElementSource(ExpectedElementType, FirstElementType),
         PendingOperation(AcceptedTupleElement, AcceptedField, PendingInvocation),
-        InferenceType(AcceptedType, CallVariable, InferredTuple, InferredCallable),
+        InferenceType(AcceptedType, CallVariable, InferredNominal, InferredTuple, InferredCallable),
         ConstraintOrigin(
             LambdaConstraint,
+            ContextConstraint,
             ArgumentConstraint,
             RecordFieldConstraint,
             ResultConstraint,
@@ -278,6 +285,7 @@ import:
         InferenceEquality,
         InferenceSlot,
         InferenceUse,
+        optional_inference_head,
         PendingOperations(NoPendingOperations, PendingOperationLink),
         PendingCall,
         PendingCallTarget(
@@ -293,7 +301,7 @@ import:
         PendingValue,
         PendingVariantContract,
         InferenceVariableState(UnboundVariable, UnboundLiteralVariable),
-        SlotOrigin(TypeParameterSlot, LiteralSlot),
+        SlotOrigin(TypeParameterSlot, ConstructorSlot, LiteralSlot),
         LiteralKind(IntegerLiteralKind, FloatLiteralKind),
         default_call_literals,
         default_every_literal,
@@ -574,7 +582,8 @@ private union ExpressionWork:
     -- A callable argument, and who owns the callee's callable parameters.
     EnterCallable(ValueExpression, Option[InferenceType], CallbackOwner)
     ResolveContexts(Int, Int)
-    FinishContext(Int, List[ScopedValue], ExpressionSite, Int)
+    StartContext(ResumedContext)
+    FinishContext(Int, List[ScopedValue], ExpressionSite, Int, InferenceType)
     ScheduleVariant(PendingVariantContract, List[ValueExpression], Span)
     ResolveLambdas(Int, Int)
     FinishLambda(LambdaFinish)
@@ -637,6 +646,296 @@ private record DictProgress {
 private union ContextWork:
     AwaitingContext(SuspendedConstruction, InferenceType, List[ScopedValue], ExpressionSite, Span)
     CompletedContext(PendingValue)
+
+
+private record ResumedContext {
+    index: Int,
+    expected: InferenceType,
+    scope: List[ScopedValue],
+    site: ExpressionSite,
+    span: Span,
+    plan: PlannedBase
+}
+
+
+private record InferredVariantInstantiation {
+    contract: PendingVariantContract,
+    slots: List[InferenceSlot]
+}
+
+
+private pure func instantiate_inferred_variant(
+    declared: DeclaredVariantContract,
+    name: WrittenName,
+    slots: List[InferenceSlot]
+) -> Result[InferredVariantInstantiation, CheckError]:
+    var updated = slots
+    var type_arguments: List[InferenceType] = []
+
+    for parameter in declared.parameters:
+        type_arguments = type_arguments.append(next_inference_variable(updated))
+
+        updated = updated.append({
+            origin = ConstructorSlot(declared.variant, parameter),
+            call_span = name.span,
+            first_argument = None,
+            state = UnboundVariable(0)
+        })
+
+    head: InferenceType = InferredNominal(
+        model.UnionAggregate(declared.variant.variant_owner()),
+        type_arguments
+    )
+
+    contract ?= declared.instantiate_variant(head, type_arguments, name)
+    Ok({ contract = contract, slots = updated })
+
+
+private record ScheduledPlan {
+    items: List[ExpressionWork],
+    uses: WrittenUses,
+    slots: List[InferenceSlot]
+}
+
+
+-- Out of `elaborate_value`, keeping the worklist loop compact for the C optimizer.
+private pure func schedule_resumed_plan(
+    plan: PlannedBase,
+    span: Span,
+    operand_count: Int,
+    slots: List[InferenceSlot]
+) -> Result[ScheduledPlan, CheckError]:
+    match plan:
+        PlannedRecord(literal):
+            Ok({ items = [ScheduleRecord(literal)], uses = NoUses, slots = slots })
+        PlannedVariant(contract, arguments, variant_uses):
+            Ok({
+                items = [ScheduleVariant(contract, arguments, span)],
+                uses = variant_uses,
+                slots = slots
+            })
+        PlannedInferredVariant(declared, name, arguments, variant_uses):
+            match declared.instantiate_inferred_variant(name, slots):
+                Err(error):
+                    Err(error)
+                Ok(instantiated):
+                    Ok({
+                        items = [ScheduleVariant(instantiated.contract, arguments, span)],
+                        uses = variant_uses,
+                        slots = instantiated.slots
+                    })
+        PlannedList(elements, source):
+            Ok({
+                items = [
+                    ContinueList({
+                        source = source,
+                        elements = elements,
+                        position = 0,
+                        start = operand_count,
+                        base_span = span,
+                        span = span
+                    })
+                ],
+                uses = NoUses,
+                slots = slots
+            })
+        PlannedTuple(elements, hints):
+            range: OperandRange = { start = operand_count, count = elements.length() }
+            var items: List[ExpressionWork] = [FinishTuple(range, span, span)]
+            var failure: Option[CheckError] = None
+            var position = elements.length()
+
+            while position > 0:
+                position = position - 1
+
+                match elements.get(position):
+                    Some(element):
+                        items = items.append(
+                            EnterExpression(
+                                element,
+                                hints
+                                    .get(position)
+                                    .get_or(None)
+                            )
+                        )
+                    None:
+                        failure = Some(checker_invariant(span, InvalidInferenceWorklist))
+                        break
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok({ items = items, uses = NoUses, slots = slots })
+        PlannedDict(reserve, set, entries, dict_hint):
+            count: ValueExpression = {
+                base = IntegerExpression(entries.length()),
+                base_span = span,
+                applications = [],
+                parentheses = [],
+                span = span
+            }
+
+            Ok({
+                items = [
+                    ContinueDict({
+                        set = set,
+                        entries = entries,
+                        position = 0,
+                        expectation = dict_hint,
+                        base_span = span
+                    }),
+                    ScheduleCall(reserve, [count], ReturnPlacement(span, span), dict_hint)
+                ],
+                uses = NoUses,
+                slots = slots
+            })
+        PlannedCall(contract, arguments, placement, call_hint, callee_uses):
+            Ok({
+                items = [ScheduleCall(contract, arguments, placement, call_hint)],
+                uses = callee_uses,
+                slots = slots
+            })
+        _:
+            Err(checker_invariant(span, InvalidInferenceWorklist))
+
+
+private pure func ready_context_at(
+    item: ContextWork,
+    position: Int,
+    slots: List[InferenceSlot]
+) -> Result[Option[ResumedContext], CheckError]:
+    match item:
+        CompletedContext(_):
+            Ok(None)
+        AwaitingContext(construct, expected, local_scope, local_site, span):
+            match expected.inference_head(slots, span):
+                Err(error):
+                    Err(error)
+                Ok(CallVariable(_)):
+                    Ok(None)
+                Ok(head):
+                    match construct.resume_construction(
+                        head,
+                        local_site
+                            .site_context()
+                            .construction_context(),
+                        slots
+                    ):
+                        Err(error):
+                            Err(error)
+                        Ok(plan):
+                            Ok(
+                                Some({
+                                    index = position,
+                                    expected = expected,
+                                    scope = local_scope,
+                                    site = local_site,
+                                    span = span,
+                                    plan = plan
+                                })
+                            )
+
+
+private pure func first_self_inferable_context(
+    context_work: List[ContextWork],
+    slots: List[InferenceSlot]
+) -> Result[Option[ResumedContext], CheckError]:
+    var found: Option[ResumedContext] = None
+    var failure: Option[CheckError] = None
+    var index = 0
+
+    for pending in context_work:
+        match pending:
+            AwaitingContext(construct, expected, local_scope, local_site, span):
+                if construct.can_self_infer(local_site.site_context().designated):
+                    match construct.resume_self_inferred(
+                        local_site
+                            .site_context()
+                            .construction_context(),
+                        slots
+                    ):
+                        Err(error):
+                            failure = Some(error)
+                        Ok(plan):
+                            found = Some({
+                                index = index,
+                                expected = expected,
+                                scope = local_scope,
+                                site = local_site,
+                                span = span,
+                                plan = plan
+                            })
+
+                    break
+            CompletedContext(_):
+                void
+
+        index = index + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(found)
+
+
+-- If `value`'s head is an unbound variable waited on by a self-inferable
+-- suspended context, plan that context now so postfix steps and record updates
+-- do not stall on a deferred List, Tuple, Dict, Option or Result.
+private pure func blocking_context_for_value(
+    context_work: List[ContextWork],
+    value: PendingValue,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Option[ResumedContext], CheckError]:
+    head ?= value
+        .pending_type()
+        .inference_head(slots, span)
+
+    match head:
+        CallVariable(receiver):
+            var found: Option[ResumedContext] = None
+            var failure: Option[CheckError] = None
+            var index = 0
+
+            for pending in context_work:
+                match pending:
+                    AwaitingContext(construct, expected, local_scope, local_site, context_span):
+                        if construct.can_self_infer(local_site.site_context().designated):
+                            match expected.inference_head(slots, context_span):
+                                Err(error):
+                                    failure = Some(error)
+                                    break
+                                Ok(CallVariable(variable)):
+                                    if variable == receiver:
+                                        match construct.resume_self_inferred(
+                                            local_site
+                                                .site_context()
+                                                .construction_context(),
+                                            slots
+                                        ):
+                                            Err(error):
+                                                failure = Some(error)
+                                            Ok(plan):
+                                                found = Some({
+                                                    index = index,
+                                                    expected = expected,
+                                                    scope = local_scope,
+                                                    site = local_site,
+                                                    span = context_span,
+                                                    plan = plan
+                                                })
+
+                                        break
+                                Ok(_):
+                                    void
+                    CompletedContext(_):
+                        void
+
+                index = index + 1
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok(found)
+        _:
+            Ok(None)
 
 
 private record LambdaAdmission {
@@ -998,7 +1297,7 @@ private pure func plan_base(
             fields.plan_record_literal(body.base_span, expectation, construction, slots)
 
         ListExpression(elements):
-            elements.plan_list_literal(expectation, body.base_span)
+            elements.plan_list_literal(expectation, slots, body.base_span)
         VoidExpression:
             Ok(PlannedLeaf(AcceptedVoid, VoidType, NoUses))
         StringExpression(value):
@@ -1010,9 +1309,7 @@ private pure func plan_base(
         FloatExpression(value):
             value.plan_float_literal(expectation, slots, body.base_span)
         TupleExpression(elements):
-            match expectation.tuple_hints(slots, body.base_span):
-                Ok(hints): Ok(PlannedTuple(elements, hints))
-                Err(error): Err(error)
+            elements.plan_tuple_literal(expectation, slots, body.base_span)
         _:
             scope.plan_body_base(body, expectation, site.site_context(), construction, slots)
 
@@ -1161,7 +1458,8 @@ private pure func plan_dict_literal(
     entries: List[ParsedDictEntry],
     expectation: Option[InferenceType],
     body: ValueExpression,
-    context: ResolutionContext
+    context: ResolutionContext,
+    slots: List[InferenceSlot]
 ) -> Result[PlannedBase, CheckError]:
     span = body.base_span
 
@@ -1173,16 +1471,35 @@ private pure func plan_dict_literal(
     reserve ?= declared_id_contract(span, functions.dict, context.signatures)
     set ?= declared_id_contract(span, functions.set, context.signatures)
 
-    if (
-        entries
-            .is_empty()
-            .not()
-    ):
-        Ok(PlannedDict(reserve, set, entries, expectation))
-    else if expectation.is_none():
-        Err(value_error(span, EmptyDictNeedsType))
-    else:
-        Ok(PlannedCall(empty, [], ReturnPlacement(span, body.span), expectation, NoUses))
+    head ?= expectation.optional_inference_head(slots, span)
+
+    match head:
+        Some(CallVariable(variable)):
+            if entries.is_empty():
+                Ok(
+                    PlannedContext(
+                        SuspendedEmptyDict(empty, span, body.span),
+                        CallVariable(variable)
+                    )
+                )
+            else:
+                Ok(
+                    PlannedContext(
+                        SuspendedDict(reserve, set, entries, span),
+                        CallVariable(variable)
+                    )
+                )
+        _:
+            if (
+                entries
+                    .is_empty()
+                    .not()
+            ):
+                Ok(PlannedDict(reserve, set, entries, head))
+            else if head.is_none():
+                Err(value_error(span, EmptyDictNeedsType))
+            else:
+                Ok(PlannedCall(empty, [], ReturnPlacement(span, body.span), head, NoUses))
 
 
 -- Out of `plan_body_base`, where the same code costs a compile 0.04%.
@@ -1257,7 +1574,7 @@ private pure func plan_body_base(
         RecordUpdateExpression(base, fields):
             Ok(PlannedUpdate(base, fields, expectation))
         DictExpression(entries):
-            entries.plan_dict_literal(expectation, body, context)
+            entries.plan_dict_literal(expectation, body, context, slots)
         DirectApplication(name, arguments):
             match name.classify_direct_call(arguments, scope, context):
                 Ok(classified):
@@ -1796,24 +2113,6 @@ private pure func pending_receiver_use(current: PendingValue) -> InferenceUse:
         span = current.base_span,
         literal = current.read_literal()
     }
-
-
-private pure func tuple_hints(
-    expectation: Option[InferenceType],
-    slots: List[InferenceSlot],
-    span: Span
-) -> Result[List[Option[InferenceType]], CheckError]:
-    match expectation:
-        None:
-            Ok([])
-        Some(expected):
-            match expected.inference_head(slots, span):
-                Err(error):
-                    Err(error)
-                Ok(head):
-                    match head.inference_shape():
-                        InferredTuple(elements): Ok(elements.map(pure func(element): Some(element)))
-                        _: Ok([])
 
 
 private pure func pending_tuple_index(
@@ -2508,6 +2807,30 @@ private pure func elaborate_value(
                                                 )
 
                                                 work_count = work_count + 1
+                                            PlannedInferredVariant(declared, name, arguments, variant_uses):
+                                                uses = uses.with_uses(variant_uses)
+
+                                                match declared.instantiate_inferred_variant(
+                                                    name,
+                                                    slots
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(instantiated):
+                                                        slots = instantiated.slots
+
+                                                        work = work.push_at(
+                                                            work_count,
+                                                            Some(
+                                                                ScheduleVariant(
+                                                                    instantiated.contract,
+                                                                    arguments,
+                                                                    written.span
+                                                                )
+                                                            )
+                                                        )
+
+                                                        work_count = work_count + 1
                                             PlannedStoredCall(callee, contract, arguments, placement, call_hint, callee_uses):
                                                 uses = uses.with_uses(callee_uses)
 
@@ -2590,44 +2913,6 @@ private pure func elaborate_value(
                                                 )
 
                                                 work_count = work_count + 1
-                                            PlannedInterpolation(parts):
-                                                range: OperandRange = {
-                                                    start = operand_count,
-                                                    count = parts.length()
-                                                }
-
-                                                work = work.push_at(
-                                                    work_count,
-                                                    Some(
-                                                        FinishInterpolation(
-                                                            range,
-                                                            written.base_span,
-                                                            written.span
-                                                        )
-                                                    )
-                                                )
-
-                                                work_count = work_count + 1
-                                                var position = parts.length()
-
-                                                while position > 0:
-                                                    position = position - 1
-
-                                                    match parts.get(position):
-                                                        None:
-                                                            failure = Some(
-                                                                checker_invariant(
-                                                                    written.span,
-                                                                    InvalidInferenceWorklist
-                                                                )
-                                                            )
-                                                        Some(part):
-                                                            work = work.push_at(
-                                                                work_count,
-                                                                Some(EnterExpression(part, None))
-                                                            )
-
-                                                            work_count = work_count + 1
                                             PlannedTuple(elements, hints):
                                                 range: OperandRange = {
                                                     start = operand_count,
@@ -2673,6 +2958,44 @@ private pure func elaborate_value(
                                                                     InvalidInferenceWorklist
                                                                 )
                                                             )
+                                            PlannedInterpolation(parts):
+                                                range: OperandRange = {
+                                                    start = operand_count,
+                                                    count = parts.length()
+                                                }
+
+                                                work = work.push_at(
+                                                    work_count,
+                                                    Some(
+                                                        FinishInterpolation(
+                                                            range,
+                                                            written.base_span,
+                                                            written.span
+                                                        )
+                                                    )
+                                                )
+
+                                                work_count = work_count + 1
+                                                var position = parts.length()
+
+                                                while position > 0:
+                                                    position = position - 1
+
+                                                    match parts.get(position):
+                                                        None:
+                                                            failure = Some(
+                                                                checker_invariant(
+                                                                    written.span,
+                                                                    InvalidInferenceWorklist
+                                                                )
+                                                            )
+                                                        Some(part):
+                                                            work = work.push_at(
+                                                                work_count,
+                                                                Some(EnterExpression(part, None))
+                                                            )
+
+                                                            work_count = work_count + 1
                                             PlannedList(elements, source):
                                                 work = work.push_at(
                                                     work_count,
@@ -2689,6 +3012,37 @@ private pure func elaborate_value(
                                                 )
 
                                                 work_count = work_count + 1
+                    StartContext(resumed):
+                        match resumed.plan.schedule_resumed_plan(
+                            resumed.span,
+                            operand_count,
+                            slots
+                        ):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(scheduled):
+                                work = work.push_at(
+                                    work_count,
+                                    Some(
+                                        FinishContext(
+                                            resumed.index,
+                                            scope,
+                                            site,
+                                            operand_count,
+                                            resumed.expected
+                                        )
+                                    )
+                                )
+
+                                work_count = work_count + 1
+                                scope = resumed.scope
+                                site = resumed.site
+                                uses = uses.with_uses(scheduled.uses)
+                                slots = scheduled.slots
+
+                                for scheduled_item in scheduled.items:
+                                    work = work.push_at(work_count, Some(scheduled_item))
+                                    work_count = work_count + 1
                     ScheduleVariant(contract, arguments, span):
                         range: OperandRange = { start = operand_count, count = arguments.length() }
                         work = work.push_at(work_count, Some(FinishVariant(contract, range, span)))
@@ -2778,20 +3132,52 @@ private pure func elaborate_value(
                             Err(error):
                                 failure = Some(error)
                             Ok(base):
-                                match base.plan_record_update(
-                                    fields,
-                                    span,
-                                    expression_span,
-                                    construction,
-                                    slots
-                                ):
+                                blocking_update: Result[Option[ResumedContext], CheckError] = if context_work.is_empty():
+                                    Ok(None)
+                                else:
+                                    context_work.blocking_context_for_value(
+                                        base,
+                                        slots,
+                                        expression_span
+                                    )
+
+                                match blocking_update:
                                     Err(error):
                                         failure = Some(error)
-                                    Ok(plan):
-                                        operands = operands.set(position, None)
-                                        operand_count = position
-                                        work = work.push_at(work_count, Some(ScheduleRecord(plan)))
+                                    Ok(Some(blocking)):
+                                        work = work.push_at(
+                                            work_count,
+                                            Some(PlanRecordUpdate(fields, span, expression_span))
+                                        )
+
                                         work_count = work_count + 1
+
+                                        work = work.push_at(
+                                            work_count,
+                                            Some(StartContext(blocking))
+                                        )
+
+                                        work_count = work_count + 1
+                                    Ok(None):
+                                        match base.plan_record_update(
+                                            fields,
+                                            span,
+                                            expression_span,
+                                            construction,
+                                            slots
+                                        ):
+                                            Err(error):
+                                                failure = Some(error)
+                                            Ok(plan):
+                                                operands = operands.set(position, None)
+                                                operand_count = position
+
+                                                work = work.push_at(
+                                                    work_count,
+                                                    Some(ScheduleRecord(plan))
+                                                )
+
+                                                work_count = work_count + 1
                     ScheduleRecord(literal):
                         -- Literal fields, resumed ones and update fields all schedule here once.
                         for planned_field in literal.fields:
@@ -3400,154 +3786,225 @@ private pure func elaborate_value(
                                         Err(error):
                                             failure = Some(error)
                                 else:
-                                    work = work.push_at(
-                                        work_count,
-                                        Some(
-                                            ContinuePostfix(
-                                                postfixes,
-                                                hints,
-                                                position + 1,
-                                                base_span,
-                                                span,
-                                                expected
+                                    var paused_postfix: Bool = False
+
+                                    if (
+                                        context_work
+                                            .is_empty()
+                                            .not()
+                                    ):
+                                        requires_receiver_head: Bool = match postfixes.get(
+                                            position
+                                        ):
+                                            Some(PendingTupleIndex(_, _)) | Some(PendingField(_)) | Some(PendingOverloadInvocation(_, _)):
+                                                True
+                                            _:
+                                                False
+
+                                        if requires_receiver_head:
+                                            match context_work.blocking_context_for_value(
+                                                current,
+                                                slots,
+                                                span
+                                            ):
+                                                Err(error):
+                                                    failure = Some(error)
+                                                    paused_postfix = True
+                                                Ok(Some(blocking)):
+                                                    operands = operands.push_at(
+                                                        operand_count,
+                                                        Some(current)
+                                                    )
+
+                                                    operand_count = operand_count + 1
+
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(
+                                                            ContinuePostfix(
+                                                                postfixes,
+                                                                hints,
+                                                                position,
+                                                                base_span,
+                                                                span,
+                                                                expected
+                                                            )
+                                                        )
+                                                    )
+
+                                                    work_count = work_count + 1
+
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(StartContext(blocking))
+                                                    )
+
+                                                    work_count = work_count + 1
+                                                    paused_postfix = True
+                                                Ok(None):
+                                                    void
+
+                                    if paused_postfix.not():
+                                        work = work.push_at(
+                                            work_count,
+                                            Some(
+                                                ContinuePostfix(
+                                                    postfixes,
+                                                    hints,
+                                                    position + 1,
+                                                    base_span,
+                                                    span,
+                                                    expected
+                                                )
                                             )
                                         )
-                                    )
 
-                                    work_count = work_count + 1
+                                        work_count = work_count + 1
 
-                                    match postfixes.get(position):
-                                        Some(PendingTupleIndex(index, index_span)):
-                                            match index.pending_tuple_index(
-                                                {
-                                                    source = base_span.source,
-                                                    start = base_span.start,
-                                                    end = index_span.end
-                                                },
-                                                current,
-                                                slots
-                                            ):
-                                                Err(error):
-                                                    failure = Some(error)
-                                                Ok(value):
-                                                    operands = operands.push_at(
-                                                        operand_count,
-                                                        Some(value)
-                                                    )
+                                        match postfixes.get(position):
+                                            Some(PendingTupleIndex(index, index_span)):
+                                                match index.pending_tuple_index(
+                                                    {
+                                                        source = base_span.source,
+                                                        start = base_span.start,
+                                                        end = index_span.end
+                                                    },
+                                                    current,
+                                                    slots
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(value):
+                                                        operands = operands.push_at(
+                                                            operand_count,
+                                                            Some(value)
+                                                        )
 
-                                                    operand_count = operand_count + 1
-                                        Some(PendingField(name)):
-                                            match name.pending_field(current, slots, construction):
-                                                Err(error):
-                                                    failure = Some(error)
-                                                Ok(value):
-                                                    match value.field_access_use(name):
-                                                        Ok(field_use): uses = uses.append(field_use)
-                                                        Err(error): failure = Some(error)
+                                                        operand_count = operand_count + 1
+                                            Some(PendingField(name)):
+                                                match name.pending_field(
+                                                    current,
+                                                    slots,
+                                                    construction
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(value):
+                                                        match value.field_access_use(name):
+                                                            Ok(field_use):
+                                                                uses = uses.append(field_use)
+                                                            Err(error):
+                                                                failure = Some(error)
 
-                                                    operands = operands.push_at(
-                                                        operand_count,
-                                                        Some(value)
-                                                    )
+                                                        operands = operands.push_at(
+                                                            operand_count,
+                                                            Some(value)
+                                                        )
 
-                                                    operand_count = operand_count + 1
-                                        Some(PendingCompletionMember(hole)):
-                                            -- A lambda in the receiver, such as `map`'s, fixes its
-                                            -- type, so the lambdas resolve first. Inside a lambda
-                                            -- that is resolving, they cannot: it is one of them.
-                                            context = site.site_context()
-                                            receiver = current.pending_receiver_use()
+                                                        operand_count = operand_count + 1
+                                            Some(PendingCompletionMember(hole)):
+                                                -- A lambda in the receiver, such as `map`'s, fixes its
+                                                -- type, so the lambdas resolve first. Inside a lambda
+                                                -- that is resolving, they cannot: it is one of them.
+                                                context = site.site_context()
+                                                receiver = current.pending_receiver_use()
 
-                                            reading: ExpressionWork = ReadCompletionMembers(
-                                                hole,
-                                                receiver,
-                                                context
-                                            )
+                                                reading: ExpressionWork = ReadCompletionMembers(
+                                                    hole,
+                                                    receiver,
+                                                    context
+                                                )
 
-                                            work = work.push_at(work_count, Some(reading))
-                                            work_count = work_count + 1
+                                                work = work.push_at(work_count, Some(reading))
+                                                work_count = work_count + 1
 
-                                            -- Resolution reaches the hole again in a lambda that
-                                            -- is resolving, or in a construction waiting for its
-                                            -- type; the members are read at once then.
-                                            if hole_waits.not():
-                                                hole_waits = match context.caller.body:
-                                                    model.LambdaBody(_): False
-                                                    _: True
+                                                -- Resolution reaches the hole again in a lambda that
+                                                -- is resolving, or in a construction waiting for its
+                                                -- type; the members are read at once then.
+                                                if hole_waits.not():
+                                                    hole_waits = match context.caller.body:
+                                                        model.LambdaBody(_): False
+                                                        _: True
 
-                                                if hole_waits:
-                                                    resolving: ExpressionWork = ResolveContexts(
-                                                        0,
-                                                        inference_revision
-                                                    )
+                                                    if hole_waits:
+                                                        resolving: ExpressionWork = ResolveContexts(
+                                                            0,
+                                                            inference_revision
+                                                        )
 
-                                                    work = work.push_at(work_count, Some(resolving))
+                                                        work = work.push_at(
+                                                            work_count,
+                                                            Some(resolving)
+                                                        )
 
-                                                    work_count = work_count + 1
-                                        Some(PendingReceiverInvocation(application, call)):
-                                            match current.unique_receiver_fit(
-                                                application,
-                                                call,
-                                                site,
-                                                slots
-                                            ):
-                                                Err(error):
-                                                    failure = Some(error)
-                                                Ok(_):
-                                                    work = work.push_at(
-                                                        work_count,
-                                                        Some(
-                                                            StartCall(
-                                                                call,
-                                                                application.arguments,
-                                                                ReceiverPlacement(current, {
-                                                                    source = base_span.source,
-                                                                    start = base_span.start,
-                                                                    end = application.span.end
-                                                                }),
-                                                                hints
-                                                                    .get(position)
-                                                                    .get_or(None)
+                                                        work_count = work_count + 1
+                                            Some(PendingReceiverInvocation(application, call)):
+                                                match current.unique_receiver_fit(
+                                                    application,
+                                                    call,
+                                                    site,
+                                                    slots
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(_):
+                                                        work = work.push_at(
+                                                            work_count,
+                                                            Some(
+                                                                StartCall(
+                                                                    call,
+                                                                    application.arguments,
+                                                                    ReceiverPlacement(current, {
+                                                                        source = base_span.source,
+                                                                        start = base_span.start,
+                                                                        end = application.span.end
+                                                                    }),
+                                                                    hints
+                                                                        .get(position)
+                                                                        .get_or(None)
+                                                                )
                                                             )
                                                         )
-                                                    )
 
-                                                    work_count = work_count + 1
-                                        Some(PendingOverloadInvocation(application, candidates)):
-                                            match current.pending_receiver_contract(
-                                                application,
-                                                candidates,
-                                                site,
-                                                slots
-                                            ):
-                                                Err(error):
-                                                    failure = Some(error)
-                                                Ok(selected):
-                                                    uses = uses.append(selected.use)
+                                                        work_count = work_count + 1
+                                            Some(PendingOverloadInvocation(application, candidates)):
+                                                match current.pending_receiver_contract(
+                                                    application,
+                                                    candidates,
+                                                    site,
+                                                    slots
+                                                ):
+                                                    Err(error):
+                                                        failure = Some(error)
+                                                    Ok(selected):
+                                                        uses = uses.append(selected.use)
 
-                                                    work = work.push_at(
-                                                        work_count,
-                                                        Some(
-                                                            ScheduleCall(
-                                                                selected.contract,
-                                                                application.arguments,
-                                                                ReceiverPlacement(current, {
-                                                                    source = base_span.source,
-                                                                    start = base_span.start,
-                                                                    end = application.span.end
-                                                                }),
-                                                                hints
-                                                                    .get(position)
-                                                                    .get_or(None)
+                                                        work = work.push_at(
+                                                            work_count,
+                                                            Some(
+                                                                ScheduleCall(
+                                                                    selected.contract,
+                                                                    application.arguments,
+                                                                    ReceiverPlacement(current, {
+                                                                        source = base_span.source,
+                                                                        start = base_span.start,
+                                                                        end = application.span.end
+                                                                    }),
+                                                                    hints
+                                                                        .get(position)
+                                                                        .get_or(None)
+                                                                )
                                                             )
                                                         )
-                                                    )
 
-                                                    work_count = work_count + 1
-                                        None:
-                                            failure = Some(
-                                                checker_invariant(span, InvalidInferenceWorklist)
-                                            )
+                                                        work_count = work_count + 1
+                                            None:
+                                                failure = Some(
+                                                    checker_invariant(
+                                                        span,
+                                                        InvalidInferenceWorklist
+                                                    )
+                                                )
                     SolveConstraint(equality):
                         var inspect: Bool = True
 
@@ -3556,6 +4013,8 @@ private pure func elaborate_value(
                                 if result_incompatible:
                                     inspect = False
                             LambdaConstraint(_):
+                                void
+                            ContextConstraint(_):
                                 void
                             ArgumentConstraint(_, _, _, _):
                                 void
@@ -3630,78 +4089,31 @@ private pure func elaborate_value(
 
                                 work_count = work_count + 1
 
-                                match item:
-                                    CompletedContext(_):
+                                match item.ready_context_at(position, slots):
+                                    Err(error):
+                                        failure = Some(error)
+                                    Ok(Some(resumed)):
+                                        work = work.push_at(work_count, Some(StartContext(resumed)))
+                                        work_count = work_count + 1
+                                    Ok(None):
                                         void
-                                    AwaitingContext(construct, expected, local_scope, local_site, span):
-                                        match expected.inference_head(slots, span):
-                                            Err(error):
-                                                failure = Some(error)
-                                            Ok(CallVariable(_)):
-                                                void
-                                            Ok(head):
-                                                match construct.resume_construction(
-                                                    head,
-                                                    local_site
-                                                        .site_context()
-                                                        .construction_context(),
-                                                    slots
-                                                ):
-                                                    Err(error):
-                                                        failure = Some(error)
-                                                    Ok(plan):
-                                                        work = work.push_at(
-                                                            work_count,
-                                                            Some(
-                                                                FinishContext(
-                                                                    position,
-                                                                    scope,
-                                                                    site,
-                                                                    operand_count
-                                                                )
-                                                            )
-                                                        )
-
-                                                        work_count = work_count + 1
-                                                        scope = local_scope
-                                                        site = local_site
-
-                                                        match plan:
-                                                            PlannedRecord(literal):
-                                                                work = work.push_at(
-                                                                    work_count,
-                                                                    Some(ScheduleRecord(literal))
-                                                                )
-
-                                                                work_count = work_count + 1
-                                                            PlannedVariant(contract, arguments, variant_uses):
-                                                                uses = uses.with_uses(variant_uses)
-
-                                                                work = work.push_at(
-                                                                    work_count,
-                                                                    Some(
-                                                                        ScheduleVariant(
-                                                                            contract,
-                                                                            arguments,
-                                                                            span
-                                                                        )
-                                                                    )
-                                                                )
-
-                                                                work_count = work_count + 1
-                                                            _:
-                                                                failure = Some(
-                                                                    checker_invariant(
-                                                                        span,
-                                                                        InvalidInferenceWorklist
-                                                                    )
-                                                                )
-                    FinishContext(position, parent_scope, parent_site, start):
+                    FinishContext(position, parent_scope, parent_site, start, expected):
                         match operands.expression_operand(start, body.span):
                             Err(error):
                                 failure = Some(error)
                             Ok(value):
                                 context_work = context_work.set(position, CompletedContext(value))
+
+                                equality: InferenceEquality = {
+                                    expected = expected,
+                                    actual = value.pending_type(),
+                                    origin = ContextConstraint(value.span),
+                                    relation = RequireEquality,
+                                    parameter = None
+                                }
+
+                                work = work.push_at(work_count, Some(SolveConstraint(equality)))
+                                work_count = work_count + 1
 
                         operands = operands.set(start, None)
                         operand_count = start
@@ -3724,7 +4136,38 @@ private pure func elaborate_value(
                                                 None:
                                                     void
 
-                                        if revision != inference_revision:
+                                        var resumed_context: Bool = False
+
+                                        if (revision == inference_revision).and(
+                                            context_work
+                                                .is_empty()
+                                                .not()
+                                        ):
+                                            match context_work.first_self_inferable_context(slots):
+                                                Err(error):
+                                                    failure = Some(error)
+                                                    resumed_context = True
+                                                Ok(Some(resumed)):
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(ResolveContexts(0, revision))
+                                                    )
+
+                                                    work_count = work_count + 1
+
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(StartContext(resumed))
+                                                    )
+
+                                                    work_count = work_count + 1
+                                                    resumed_context = True
+                                                Ok(None):
+                                                    void
+
+                                        if resumed_context:
+                                            void
+                                        else if revision != inference_revision:
                                             next_resolution: ExpressionWork = if context_work.is_empty():
                                                 ResolveLambdas(0, inference_revision)
                                             else:
@@ -4099,7 +4542,7 @@ private pure func incompatible_result_error(
     slots: List[InferenceSlot]
 ) -> CheckError:
     match (error.kind, result_context, incompatible):
-        (errors.CallRejection(errors.UninferableTypeParameter(_)) | errors.ConstructorRejection(errors.ConstructorFunctionNeedsExpectedType(_)), Some(result), True):
+        (errors.CallRejection(errors.UninferableTypeParameter(_)) | errors.ConstructorRejection(errors.ConstructorFunctionNeedsExpectedType(_) | errors.ConstructorNeedsExpectedType(_)), Some(result), True):
             match (
                 value
                     .pending_type()

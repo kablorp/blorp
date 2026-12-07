@@ -19,6 +19,7 @@ import:
         PatternHead(BareHead, QualifiedHead, UnionVariantHead)
     ../../utils/results: first_error, translated_list
     ../ids: DeclarationInventory, RecordId, UnionId, VariantId
+    ../namespace/builtins: DesignatedUnions
     ../namespace/namespace:
         AliasedModule,
         Namespace,
@@ -60,6 +61,7 @@ import:
             RecordFieldTypeMismatch
         ),
         ValueError(
+            EmptyDictNeedsType,
             EmptyListNeedsElementType,
             ListElementTypeMismatch,
             VariantNeedsUnion,
@@ -87,7 +89,7 @@ import:
             PendingConstructList
         ),
         ListElementSource(ExpectedElementType, FirstElementType),
-        InferenceType(AcceptedType, CallVariable, InferredNominal, InferredList),
+        InferenceType(AcceptedType, CallVariable, InferredNominal, InferredList, InferredTuple),
         InferenceReadiness(ClosedInference, DeferredInference),
         InferencePublication(CompleteInference, DiagnosticInference),
         InferenceSlot,
@@ -97,6 +99,7 @@ import:
         PendingRetainedField,
         PendingValue,
         PendingVariantContract,
+        optional_inference_head,
         TypeRef methods
     ./model:
         FieldId,
@@ -114,7 +117,7 @@ import:
     ./name_uses:
         NameUse,
         Referent(ModuleReferent, VariantReferent),
-        WrittenUses(OneUse, QualifiedUses),
+        WrittenUses(NoUses, OneUse, QualifiedUses),
         name_use,
         union_use
     ./resource_types: declared_resource, refuse
@@ -125,7 +128,8 @@ record ConstructionContext {
     module: ModuleId,
     namespace: Namespace,
     records: List[CheckedRecord],
-    unions: List[CheckedUnion]
+    unions: List[CheckedUnion],
+    designated: DesignatedUnions
 }
 
 
@@ -134,8 +138,21 @@ pure func construction_context(context: ResolutionContext) -> ConstructionContex
         module = context.module,
         namespace = context.namespace,
         records = context.records,
-        unions = context.unions
+        unions = context.unions,
+        designated = context.designated
     }
+
+
+private pure func is_designated_boolean(designated: DesignatedUnions, variant: VariantId) -> Bool:
+    variant.variant_owner() == designated.boolean.true_variant.variant_owner()
+
+
+private pure func is_designated_generic(designated: DesignatedUnions, variant: VariantId) -> Bool:
+    owner = variant.variant_owner()
+
+    (owner == designated.option.some.variant_owner()).or(
+        owner == designated.result.ok.variant_owner()
+    )
 
 
 record VariantContract {
@@ -1082,7 +1099,7 @@ private pure func pending_variant(
 
 -- The contract of one declared variant under the union's type arguments
 -- (empty for a nongeneric union). Bare and qualified constructors share it.
-private pure func instantiate_variant(
+pure func instantiate_variant(
     variant: DeclaredVariantContract,
     head: InferenceType,
     arguments: List[InferenceType],
@@ -1166,15 +1183,7 @@ pure func plan_qualified_variant(
     contract ?= context.declared_variant_contract(owner, variant, name.span)
     declared ?= contract.or_checker_invariant(name.span, InvalidCheckedUnion(owner))
 
-    normalized: Result[Option[InferenceType], CheckError] = match expected:
-        Some(term):
-            match term.inference_head(slots, name.span):
-                Ok(head): Ok(Some(head))
-                Err(error): Err(error)
-        None:
-            Ok(None)
-
-    head ?= normalized
+    head ?= expected.optional_inference_head(slots, name.span)
 
     match head:
         Some(term):
@@ -1202,9 +1211,42 @@ pure func plan_qualified_variant(
                             )
                         )
                 _:
-                    declared.plan_known_qualified_variant(qualifier, name, arguments, called, head)
-        _:
-            declared.plan_known_qualified_variant(qualifier, name, arguments, called, head)
+                    different_owner: Bool = match term.inference_shape():
+                        InferredNominal(UnionAggregate(expected_owner), _): expected_owner != owner
+                        _: True
+
+                    if (
+                        context.designated
+                            .is_designated_generic(variant)
+                            .and(different_owner)
+                    ):
+                        declared.plan_inferred_variant_arguments(
+                            name,
+                            arguments,
+                            called,
+                            QualifiedUses(
+                                qualifier,
+                                name.name_use(VariantReferent(declared.variant))
+                            )
+                        )
+                    else:
+                        declared.plan_known_qualified_variant(
+                            qualifier,
+                            name,
+                            arguments,
+                            called,
+                            head
+                        )
+        None:
+            if context.designated.is_designated_generic(variant):
+                declared.plan_inferred_variant_arguments(
+                    name,
+                    arguments,
+                    called,
+                    QualifiedUses(qualifier, name.name_use(VariantReferent(declared.variant)))
+                )
+            else:
+                declared.plan_known_qualified_variant(qualifier, name, arguments, called, head)
 
 
 private pure func plan_known_qualified_variant(
@@ -1235,18 +1277,93 @@ pure func plan_variant(
     context: ConstructionContext
 ) -> Result[PlannedBase, CheckError]:
     _: Void ?= context.refuse_foreign_private_create(variant, name.span)
+    head ?= expected.optional_inference_head(slots, name.span)
 
-    term: InferenceType ?= match expected:
-        Some(present): Ok(present)
-        None: Err(constructor_error(name.span, ConstructorNeedsExpectedType(variant)))
+    unconstrained: Bool = match head:
+        None | Some(CallVariable(_)): True
+        Some(_): False
 
-    head ?= term.inference_head(slots, name.span)
+    if unconstrained.and(context.designated.is_designated_boolean(variant)):
+        bool_type: InferenceType = AcceptedType(
+            NominalType(UnionAggregate(variant.variant_owner()), [])
+        )
 
-    match head:
-        CallVariable(_):
-            Ok(PlannedContext(SuspendedVariant(variant, name, arguments, called), head))
-        _:
-            variant.plan_known_variant(name, arguments, called, head, slots, context)
+        variant.plan_known_variant(name, arguments, called, bool_type, slots, context)
+    else:
+        match head:
+            Some(CallVariable(variable)):
+                Ok(
+                    PlannedContext(
+                        SuspendedVariant(variant, name, arguments, called),
+                        CallVariable(variable)
+                    )
+                )
+            Some(known):
+                variant.plan_known_variant(name, arguments, called, known, slots, context)
+            None:
+                if context.designated.is_designated_generic(variant):
+                    variant.plan_inferred_bare_variant(name, arguments, called, context)
+                else:
+                    Err(constructor_error(name.span, ConstructorNeedsExpectedType(variant)))
+
+
+private pure func plan_inferred_bare_variant(
+    variant: VariantId,
+    name: WrittenName,
+    arguments: List[ValueExpression],
+    called: Bool,
+    context: ConstructionContext
+) -> Result[PlannedBase, CheckError]:
+    owner = variant.variant_owner()
+    contract ?= context.declared_variant_contract(owner, variant, name.span)
+    declared ?= contract.or_checker_invariant(name.span, InvalidCheckedUnion(owner))
+
+    declared.plan_inferred_variant_arguments(
+        name,
+        arguments,
+        called,
+        OneUse(name.name_use(VariantReferent(variant)))
+    )
+
+
+-- A payload-free variant takes no call, and a payload variant takes one
+-- argument per field.
+private pure func validate_variant_arity(
+    variant: VariantId,
+    field_count: Int,
+    argument_count: Int,
+    called: Bool,
+    span: Span
+) -> Result[Void, CheckError]:
+    if (field_count == 0).and(called):
+        Err(constructor_error(span, PayloadFreeVariantCalled(variant)))
+    else if field_count != argument_count:
+        Err(
+            constructor_error(
+                span,
+                ConstructorFieldCountMismatch(variant, field_count, argument_count)
+            )
+        )
+    else:
+        Ok(void)
+
+
+private pure func plan_inferred_variant_arguments(
+    declared: DeclaredVariantContract,
+    name: WrittenName,
+    arguments: List[ValueExpression],
+    called: Bool,
+    uses: WrittenUses
+) -> Result[PlannedBase, CheckError]:
+    _: Void ?= validate_variant_arity(
+        declared.variant,
+        declared.fields.length(),
+        arguments.length(),
+        called,
+        name.span
+    )
+
+    Ok(PlannedInferredVariant(declared, name, arguments, uses))
 
 
 private pure func plan_known_variant(
@@ -1268,8 +1385,6 @@ private pure func plan_known_variant(
     )
 
 
--- A payload-free variant takes no call, and a payload variant takes one
--- argument per field.
 private pure func plan_variant_arguments(
     contract: PendingVariantContract,
     name: WrittenName,
@@ -1277,25 +1392,15 @@ private pure func plan_variant_arguments(
     called: Bool,
     uses: WrittenUses
 ) -> Result[PlannedBase, CheckError]:
-    if (
-        contract.fields
-            .is_empty()
-            .and(called)
-    ):
-        Err(constructor_error(name.span, PayloadFreeVariantCalled(contract.variant)))
-    else if contract.fields.length() != arguments.length():
-        Err(
-            constructor_error(
-                name.span,
-                ConstructorFieldCountMismatch(
-                    contract.variant,
-                    contract.fields.length(),
-                    arguments.length()
-                )
-            )
-        )
-    else:
-        Ok(PlannedVariant(contract, arguments, uses))
+    _: Void ?= validate_variant_arity(
+        contract.variant,
+        contract.fields.length(),
+        arguments.length(),
+        called,
+        name.span
+    )
+
+    Ok(PlannedVariant(contract, arguments, uses))
 
 
 private pure func validate_variant_field(
@@ -1383,29 +1488,58 @@ pure func finish_pending_variant(
 
 
 -- A list literal is a construction of n stored occurrences. The expected List
--- type supplies E when the context establishes one; otherwise the first
--- element decides, so an empty literal without a List context is rejected.
+-- type supplies E when the context establishes one; an unsolved variable
+-- suspends the literal so a sibling (such as the other side of `==`) can supply
+-- it first; otherwise the first element decides.
 pure func plan_list_literal(
     elements: List[ValueExpression],
     expectation: Option[InferenceType],
+    slots: List[InferenceSlot],
     span: Span
 ) -> Result[PlannedBase, CheckError]:
-    source: ListElementSource = match expectation:
-        Some(hint):
-            match hint.inference_shape():
-                InferredList(element): ExpectedElementType(element)
-                _: FirstElementType
-        None:
-            FirstElementType
+    head ?= expectation.optional_inference_head(slots, span)
 
-    match source:
-        ExpectedElementType(_):
-            Ok(PlannedList(elements, source))
-        FirstElementType:
-            if elements.is_empty():
-                Err(value_error(span, EmptyListNeedsElementType))
-            else:
-                Ok(PlannedList(elements, source))
+    match head:
+        Some(CallVariable(variable)):
+            Ok(PlannedContext(SuspendedList(elements, span), CallVariable(variable)))
+        _:
+            source: ListElementSource = match head:
+                Some(known):
+                    match known.inference_shape():
+                        InferredList(element): ExpectedElementType(element)
+                        _: FirstElementType
+                None:
+                    FirstElementType
+
+            match source:
+                ExpectedElementType(_):
+                    Ok(PlannedList(elements, source))
+                FirstElementType:
+                    if elements.is_empty():
+                        Err(value_error(span, EmptyListNeedsElementType))
+                    else:
+                        Ok(PlannedList(elements, source))
+
+
+pure func plan_tuple_literal(
+    elements: List[ValueExpression],
+    expectation: Option[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[PlannedBase, CheckError]:
+    head ?= expectation.optional_inference_head(slots, span)
+
+    match head:
+        None:
+            Ok(PlannedTuple(elements, []))
+        Some(CallVariable(variable)):
+            Ok(PlannedContext(SuspendedTuple(elements, span), CallVariable(variable)))
+        Some(known):
+            hints: List[Option[InferenceType]] = match known.inference_shape():
+                InferredTuple(items): items.map(pure func(item): Some(item))
+                _: []
+
+            Ok(PlannedTuple(elements, hints))
 
 
 pure func list_element_type(
@@ -1509,7 +1643,7 @@ union CallPlacement:
     ReceiverPlacement(PendingValue, Span)
 
 
--- A construct whose nominal expected head is still a call-local variable.
+-- A construct whose expected head is still a call-local variable.
 -- Names already resolved to variants retain that identity while waiting.
 union SuspendedConstruction:
     SuspendedRecord(List[ParsedRecordField], Span)
@@ -1522,6 +1656,10 @@ union SuspendedConstruction:
         List[ValueExpression],
         Bool
     )
+    SuspendedList(List[ValueExpression], Span)
+    SuspendedTuple(List[ValueExpression], Span)
+    SuspendedDict(FunctionContract, FunctionContract, List[ParsedDictEntry], Span)
+    SuspendedEmptyDict(FunctionContract, Span, Span)
 
 
 pure func resume_construction(
@@ -1536,7 +1674,81 @@ pure func resume_construction(
         SuspendedVariant(variant, name, arguments, called):
             variant.plan_known_variant(name, arguments, called, head, slots, context)
         SuspendedQualifiedVariant(declared, qualifier, name, arguments, called):
-            declared.plan_known_qualified_variant(qualifier, name, arguments, called, Some(head))
+            declared.variant
+                .variant_owner()
+                .plan_qualified_variant(
+                    declared.variant,
+                    qualifier,
+                    name,
+                    arguments,
+                    called,
+                    Some(head),
+                    context,
+                    slots
+                )
+        SuspendedList(elements, span):
+            elements.plan_list_literal(Some(head), slots, span)
+        SuspendedTuple(elements, span):
+            elements.plan_tuple_literal(Some(head), slots, span)
+        SuspendedDict(reserve, set, entries, _):
+            Ok(PlannedDict(reserve, set, entries, Some(head)))
+        SuspendedEmptyDict(empty, span, body_span):
+            Ok(PlannedCall(empty, [], ReturnPlacement(span, body_span), Some(head), NoUses))
+
+
+-- Whether a suspended construct can infer its own type when no sibling
+-- constrains its waiting variable (G16). Bool variants never suspend.
+pure func can_self_infer(written: SuspendedConstruction, designated: DesignatedUnions) -> Bool:
+    match written:
+        SuspendedRecord(_, _):
+            False
+        SuspendedVariant(variant, _, _, _):
+            designated.is_designated_generic(variant)
+        SuspendedQualifiedVariant(declared, _, _, _, _):
+            designated.is_designated_generic(declared.variant)
+        SuspendedList(elements, _):
+            elements
+                .is_empty()
+                .not()
+        SuspendedTuple(_, _):
+            True
+        SuspendedDict(_, _, entries, _):
+            entries
+                .is_empty()
+                .not()
+        SuspendedEmptyDict(_, _, _):
+            False
+
+
+pure func resume_self_inferred(
+    written: SuspendedConstruction,
+    context: ConstructionContext,
+    slots: List[InferenceSlot]
+) -> Result[PlannedBase, CheckError]:
+    match written:
+        SuspendedVariant(variant, name, arguments, called):
+            variant.plan_variant(name, arguments, called, None, slots, context)
+        SuspendedQualifiedVariant(declared, qualifier, name, arguments, called):
+            declared.variant
+                .variant_owner()
+                .plan_qualified_variant(
+                    declared.variant,
+                    qualifier,
+                    name,
+                    arguments,
+                    called,
+                    None,
+                    context,
+                    slots
+                )
+        SuspendedList(elements, span):
+            elements.plan_list_literal(None, slots, span)
+        SuspendedTuple(elements, span):
+            elements.plan_tuple_literal(None, slots, span)
+        SuspendedDict(reserve, set, entries, _):
+            Ok(PlannedDict(reserve, set, entries, None))
+        SuspendedRecord(_, span) | SuspendedEmptyDict(_, span, _):
+            Err(checker_invariant(span, InvalidInferenceWorklist))
 
 
 pure func construction_context_error(written: SuspendedConstruction) -> CheckError:
@@ -1547,6 +1759,12 @@ pure func construction_context_error(written: SuspendedConstruction) -> CheckErr
             constructor_error(name.span, ConstructorNeedsExpectedType(variant))
         SuspendedQualifiedVariant(declared, _, name, _, _):
             constructor_error(name.span, ConstructorNeedsExpectedType(declared.variant))
+        SuspendedList(_, span):
+            value_error(span, EmptyListNeedsElementType)
+        SuspendedEmptyDict(_, span, _):
+            value_error(span, EmptyDictNeedsType)
+        SuspendedTuple(_, span) | SuspendedDict(_, _, _, span):
+            checker_invariant(span, InvalidInferenceWorklist)
 
 
 -- A literal whose expected type is an unsolved variable: its kind, and the
@@ -1569,6 +1787,9 @@ union PlannedBase:
     PlannedUpdate(ValueExpression, List[ParsedRecordField], Option[InferenceType])
     -- The variant's name, and its qualifier when written `alias.V` or `Union.V`.
     PlannedVariant(PendingVariantContract, List[ValueExpression], WrittenUses)
+    -- A designated generic constructor (`Some`, `None`, `Ok`, `Err`) inferring
+    -- its union's type parameters from fresh slots.
+    PlannedInferredVariant(DeclaredVariantContract, WrittenName, List[ValueExpression], WrittenUses)
     PlannedTuple(List[ValueExpression], List[Option[InferenceType]])
     PlannedInterpolation(List[ValueExpression])
     PlannedList(List[ValueExpression], ListElementSource)
