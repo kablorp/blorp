@@ -2253,6 +2253,12 @@ precedence" was not decidable. Operators need:
 - **Decided, Keith 2026-12-06: (b).** Keep 2-call chains breaking across lines
   and keep parenthesized block headers; break operator chains at the operator
   and indent each operand's chain under its operand.
+- **Landed (2026-12-06):** `holds_broken_chain` walks operator operands
+  iteratively down the left spine, `emit_enclosed_head` breaks parenthesized
+  operator chains at their operators, and `emit_unbroken_chain` breaks nested
+  operator chains inside brackets when an operand holds a broken method chain
+  (corpus diff: 4 of 1,665 files reformatted; all 1,665 pass meaning &
+  idempotence checks).
 
 **Test failures:**
 - **Today a failing test prints only its name.** A callback is a pure
@@ -2442,7 +2448,7 @@ used in the standard library. That needs to be checked" (G35, revision
 | G19 | UTF-8 in comments, with the listed exclusions | landed (2026-12-06) |
 | G20 | One-line `if`, as an expression and as a statement | rejected, removed (Keith, 2026-12-06) |
 | G21 | `?=` on an Option; still not inside `if`, `match` or loops | landed (2026-12-06) |
-| G22 | The chain rule: keep 2-call chains breaking; break operator chains at the operator and indent each operand's chain under it | (b) decided (Keith, 2026-12-06) |
+| G22 | The chain rule: keep 2-call chains breaking; break operator chains at the operator and indent each operand's chain under it | (b) landed (2026-12-06) |
 | G23 | Structured results from C come back as CBOR in Blorp's profile, decoded by a `cbor` module; structured arguments keep `binary`'s fixed layout; bulk data stays in typed Lists; C never parses | decided |
 | G24 | A write-only C writer, `blorp_cbor_writer.h`, on every adapter's include path | recommended (a) |
 | G25 | The terminal scopes lend a `Terminal`, which `read_input` takes | yes |

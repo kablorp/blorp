@@ -133,10 +133,13 @@ The layout rules:
   record literal or block lambda hugs the line when everything before it fits.
 - A chain of two or more method calls always breaks, one call per line, one
   level deeper than its head. In a block header (`if`, `while`, `for`,
-  `match`) the formatter wraps such a chain in parentheses. A chain of one
-  call breaks only by the width rule, and interpolation holes never break.
-  Field reads and a leading direct call belong to the head and do not count
-  toward the two calls; `and`, `or` and `not` are ordinary calls.
+  `match`) the formatter wraps such a chain in parentheses. When an operand of
+  an operator chain holds a broken method chain, the operator chain breaks at
+  the operator first (inside enclosing brackets or parentheses) and indents
+  each operand's chain under its operand. A chain of one call breaks only by
+  the width rule, and interpolation holes never break. Field reads and a
+  leading direct call belong to the head and do not count toward the two calls;
+  `and`, `or` and `not` are ordinary calls.
 - Parentheses are removed only where they wrap a whole value (a binding
   value, argument, element, condition, body's final value, record field or
   Dict entry value, or `?=` value) and added there only to break an operator

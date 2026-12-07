@@ -838,7 +838,10 @@ private pure func emit_enclosed_value(
         .text(")")
 
 
--- A chain where it cannot break: its operands in a row, each laid out alone.
+-- A chain without its own parentheses: when inside enclosing brackets and any
+-- operand holds a broken method chain, break at the operator and indent each
+-- subsequent operand one level deeper so each operand's chain stays under its
+-- own operand (G22(b)). Otherwise lay operands in a row.
 private pure func emit_unbroken_chain(
     printer: Printer,
     chain: ValueExpression,
@@ -846,16 +849,86 @@ private pure func emit_unbroken_chain(
     indent: Int,
     reserve: Int
 ) -> Printer:
-    var written_operands = printer
+    operands = chain.chain_operands()
 
-    for operand in chain.chain_operands():
-        prefixed = match operand.operator:
-            Some((spelling, _)): written_operands.text(" ${spelling} ")
-            None: written_operands
+    breaks_inside: Bool = match context:
+        InBrackets:
+            operands.any(
+                pure func(operand: ChainOperand) -> Bool: operand.value.holds_broken_chain(
+                    operand.value.kept_parentheses(PartValue)
+                )
+            )
+        HeaderLine | StatementLine:
+            False
 
-        written_operands = prefixed.emit_value(operand.value, PartValue, context, indent, 0)
+    if breaks_inside:
+        var written_operands = printer
+        var position = 0
 
-    written_operands
+        for operand in operands:
+            last_reserve = if position + 1 == operands.length():
+                reserve
+            else:
+                0
+
+            if position == 0:
+                written_operands = written_operands
+                    .emit_value(operand.value, PartValue, InBrackets, indent, last_reserve)
+                    .open_block(0, indent + 1, BODY_BLANK_LINES)
+            else:
+                flushed = written_operands.flush(operand.value.span.start)
+                started = flushed.newline(indent + 1)
+
+                prefixed = match operand.operator:
+                    Some((spelling, _)):
+                        if printer.source.starts_with_pipe(operand.value, PartValue):
+                            started
+                                .text(spelling)
+                                .newline(indent + 1)
+                        else:
+                            started.text("${spelling} ")
+                    None:
+                        started
+
+                written_operands = prefixed.emit_value(
+                    operand.value,
+                    PartValue,
+                    InBrackets,
+                    indent + 1,
+                    last_reserve
+                )
+
+            position = position + 1
+
+        if position == 0:
+            written_operands
+        else:
+            written_operands.close_block()
+    else:
+        var written_operands = printer
+        var position = 0
+
+        for operand in operands:
+            last_reserve = if position + 1 == operands.length():
+                reserve
+            else:
+                0
+
+            prefixed = match operand.operator:
+                Some((spelling, _)): written_operands.text(" ${spelling} ")
+                None: written_operands
+
+            written_operands = prefixed.emit_value(
+                operand.value,
+                PartValue,
+                context,
+                indent,
+                last_reserve
+            )
+
+            position = position + 1
+
+        written_operands
 
 
 -- The dot before a postfix call or field, whose comments come before it.
@@ -948,7 +1021,10 @@ private pure func emit_enclosed_head(
     indent: Int,
     reserve: Int
 ) -> Printer:
-    var written_parts = printer.emit_enclosed_value(contents, indent, Some(outer.end - 1))
+    var written_parts = if and(contents.is_operator_chain(), contents.parentheses.is_empty()):
+        printer.emit_parenthesized_chain(contents, indent, Some(outer.end - 1))
+    else:
+        printer.emit_enclosed_value(contents, indent, Some(outer.end - 1))
 
     after = value.applications.filter(
         pure func(application: PostfixOperation) -> Bool: application.application_end() > outer.end
