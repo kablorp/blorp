@@ -183,8 +183,9 @@ This is [`effects/hello.brp`](test/test_compile/fixtures/effects/hello.brp). It 
 
 A program has exactly one `main`, in its root file. It is not generic, takes
 no parameters or one `List[String]`, and returns `Int` or `Void`. An `Int`
-result is the exit status; a `Void` result exits 0. An omitted return
-annotation means `Void`, so `func main():` is a Void entrypoint. `main` may be
+result is the exit status; a `Void` result exits 0. Every function and method
+signature writes an explicit return type, so `func main() -> Void:` is a Void
+entrypoint. `main` may be
 `pure`. A `main` in another module is an ordinary function.
 
 The argument list holds the executable name at index 0. Each argument is
@@ -1238,9 +1239,15 @@ expected, not the reverse; a pure function may create an impure callable but
 not call one.
 
 `pure func(params) -> Type: body` and `func(params): body` are lambdas, with a
-body of one expression on the same line or an indented block. Parameter types
-come from annotations or the expected callable type; a block body needs a
-result annotation or a known expected result. A lambda captures immutable
+body of one expression on the same line or an indented block. Purity (`pure`) is
+never inferred. Parameter types come from annotations or the expected callable
+type. Lambdas never infer their return type from their body: `-> Type` may be
+omitted only when the expected callable type already fixes the return type (such
+as `add: (Int, Int) -> Int = func(a, b): a + b`, `xs.filter(pure func(x): x > 0)`,
+or `ys: List[Int] = xs.map(pure func(x): x + 1)`). When a generic callback's
+return type is not fixed by context (for example an unannotated `map`, or
+`xs.sort_by(pure func(p) -> Int: p.age)` whose key type does not appear in
+`List[t]`), write `-> Type` before `:`. A lambda captures immutable
 outer values by value and keeps them alive while it lives. It cannot capture a
 `var`: copy the value into an immutable binding first. A lambda may mutate its
 own locals, and its body starts a new context for purity, loops and `?=`.
@@ -1354,17 +1361,18 @@ pure func is_even(value: Int) -> Bool:
 
 func main() -> Int:
     values = [3, 1, 4, 1, 5, 6, 2]
-    evens = values.parallel(pure func(items): items.map(square).filter(is_even))
+    evens: List[Int] = values.parallel(pure func(items): items.map(square).filter(is_even))
     print("${evens.length()}")
     0
 ```
 
-This prints `3`. A one-line pipeline's types are inferred. A pipeline with a
-block body states them, or is rejected with "block lambda needs a complete
-result type":
+This prints `3`. Because `evens: List[Int]` fixes the pipeline's return type,
+both inline and block lambdas may omit `-> ParallelList[Int]`. Without a typed
+context, write `-> ParallelList[...]` on the lambda, or it is rejected with
+`"cannot infer this lambda's return type"`:
 
 ```blorp
-evens = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]:
+evens = values.parallel(pure func(items) -> ParallelList[Int]:
     squares = items.map(square)
     squares.filter(is_even)
 )
@@ -2527,9 +2535,11 @@ unavailable in the enclosing permission scope (such as `print` in `main` outside
 `allow`, or inside an unrelated `allow` or `disallow`) are omitted from value
 member completions, while impure helper functions and trait methods stay
 offered. A member is offered by the rule a call uses: a
-function whose receiver or bounds cannot fit the value is left out. A lambda
-in the value, such as `map`'s, is checked first, since it fixes the value's
-type, and a value whose type is still not known offers no call. Nothing is
+function whose receiver or bounds cannot fit the value is left out. A typed
+lambda in the value (such as `map` with `-> Type`) fixes the value's type before
+members are read, while a value whose type is still not known offers no call.
+Inside an inline lambda body whose parameter types are already known, completion
+still offers the parameter's members even before a return type is written. Nothing is
 offered in a comment, a string, a number or an import block, in a line's
 indentation before its last space, inside an operator such as `>=`, at the `|`
 that starts a pipe String, after a word that declares a new name (`func`,

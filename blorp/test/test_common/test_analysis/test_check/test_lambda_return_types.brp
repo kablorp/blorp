@@ -1,0 +1,280 @@
+---
+Lambdas never infer their return type from their body: `-> Type` may be omitted
+only when the enclosing call or upfront type annotation completely fixes the
+callback's return type. Purity (`pure`) is always explicit and never inferred.
+Programs load the standard library on disk; rejections pin message, help, and
+exact `[[...]]` span.
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile
+    ./library_rejection: rejects
+
+
+private ROOT: String = "build/lambda-return-types/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private CALLBACK_RETURN_MESSAGE: String = "cannot infer this lambda's return type"
+
+
+private CALLBACK_RETURN_HELP: String = "lambdas do not infer return types from their body; write '-> Type' before ':', or give the call a typed context (such as an annotated binding)"
+
+
+private STANDALONE_RETURN_MESSAGE: String = "standalone lambda needs a return type"
+
+
+private STANDALONE_RETURN_HELP: String = "write '-> Type' before ':', or annotate the binding with a function type such as '(Int) -> Int'"
+
+
+private INPUT_MESSAGE: String = "cannot infer this lambda's input types"
+
+
+private INPUT_HELP: String = "annotate its parameters (e.g. func(x: Int) -> Int: ...), or give the lambda a typed context"
+
+
+private IMPURE_MESSAGE: String = "pure callback requires a pure lambda"
+
+
+private IMPURE_HELP: String = "write 'pure func' if the body is pure (purity is never inferred), or use a for loop for impure work"
+
+
+private func accepts(source: String) -> Bool:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+        Ok(loaded):
+            match check(loaded.program):
+                Ok(_):
+                    True
+                Err(failure):
+                    first = render_failure(failure).first
+
+                    print_error(
+                        "unexpected rejection: ${first.span.start}..${first.span.end} ${first.message} / ${first.help}"
+                    )
+
+                    False
+        Err(_):
+            print_error("failed to load source")
+            False
+
+
+func test_unannotated_generic_hof_lambdas_are_rejected() -> Bool:
+    allow Console, FileRead, Environment:
+        inline_map: String =
+            |func main() -> Void:
+            |    ys = [1, 2].map([[pure func(x): x + 1]])
+            |    void
+            |
+
+        block_map: String =
+            |func main() -> Void:
+            |    ys = [1, 2].map([[pure func(x):
+            |        y = x + 1
+            |        y]]
+            |    )
+            |    void
+            |
+
+        validator_call: String =
+            |import:
+            |    validate: make_validator
+            |
+            |func main() -> Void:
+            |    v = make_validator([[pure func(x: Int): Ok(x)]])
+            |    void
+            |
+
+        parallel_call: String =
+            |pure func square(x: Int) -> Int:
+            |    x * x
+            |
+            |func main() -> Void:
+            |    evens = [1, 2].parallel([[pure func(items): items.map(square)]])
+            |    void
+            |
+
+        sort_by_call: String =
+            |record Person {
+            |    age: Int
+            |}
+            |
+            |func main() -> Void:
+            |    people: List[Person] = [{ age = 30 }, { age = 20 }]
+            |    sorted: List[Person] = people.sort_by([[pure func(p): p.age]])
+            |    void
+            |
+
+        [
+            rejects(inline_map, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP),
+            rejects(block_map, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP),
+            rejects(validator_call, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP),
+            rejects(parallel_call, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP),
+            rejects(sort_by_call, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP)
+        ].all(pure func(ok) -> Bool: ok)
+
+
+func test_standalone_lambdas_without_return_type_are_rejected() -> Bool:
+    allow Console, FileRead, Environment:
+        inline_standalone: String =
+            |func main() -> Void:
+            |    f = [[func(x: Int): x + 1]]
+            |    void
+            |
+
+        block_standalone: String =
+            |func main() -> Void:
+            |    f = [[func(x: Int):
+            |        y = x + 1
+            |        y]]
+            |    void
+            |
+
+        and(
+            rejects(inline_standalone, STANDALONE_RETURN_MESSAGE, STANDALONE_RETURN_HELP),
+            rejects(block_standalone, STANDALONE_RETURN_MESSAGE, STANDALONE_RETURN_HELP)
+        )
+
+
+func test_missing_input_types_report_before_missing_return_type() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |pure func apply_fn(f: pure (a) -> b) -> Int:
+            |    0
+            |
+            |func main() -> Int:
+            |    apply_fn([[pure func(x): x]])
+            |
+
+        rejects(marked, INPUT_MESSAGE, INPUT_HELP)
+
+
+func test_nested_lambdas_propagate_context_and_diagnose_inner_unready_span() -> Bool:
+    allow Console, FileRead, Environment:
+        inner_unready: String =
+            |func main() -> Void:
+            |    first_row = [1]
+            |    rows = [first_row]
+            |    xs: List[Int] = rows.map(pure func(row): row.map([[pure func(x): x + 1]]).length())
+            |    void
+            |
+
+        nested_ok: String =
+            |func main() -> Void:
+            |    xss: List[List[Int]] = [[1, 2], [3]]
+            |    a: List[List[Int]] = xss.map(pure func(row): row.map(pure func(x): x + 1))
+            |    b: List[List[Int]] = xss.map(pure func(row):
+            |        row.map(pure func(x):
+            |            y = x + 1
+            |            y
+            |        )
+            |    )
+            |    void
+            |
+
+        and(
+            rejects(inner_unready, CALLBACK_RETURN_MESSAGE, CALLBACK_RETURN_HELP),
+            accepts(nested_ok)
+        )
+
+
+func test_incompatible_outer_annotation_reports_type_mismatch_not_lambda_return() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Void:
+            |    items = [1, 2]
+            |    ys: Int = [[items.map(pure func(x): x + 1)]]
+            |    void
+            |
+
+        rejects(
+            marked,
+            "expression does not match the expected type",
+            "use an expression of type Int here"
+        )
+
+
+func test_contextual_return_types_accept_inline_and_block_lambdas() -> Bool:
+    allow Console, FileRead, Environment:
+        source: String =
+            |record Item {
+            |    id: Int
+            |}
+            |
+            |func main() -> Void:
+            |    add_inline: (Int, Int) -> Int = func(a, b): a + b
+            |    add_block: (Int, Int) -> Int = func(a, b):
+            |        sum = a + b
+            |        sum
+            |
+            |    xs = [1, 2, 3]
+            |    positive = xs.filter(pure func(x): x > 0)
+            |    joined = xs.map(pure func(x): x.to_string()).join(",")
+            |
+            |    records: List[Item] = [{ id = 1 }, { id = 2 }]
+            |    expected_ids = [1, 2]
+            |    same_ids = records.map(pure func(x): x.id) == expected_ids
+            |
+            |    folded = [1, 2].fold(0, pure func(acc, x): acc + x)
+            |    bytes: List[UInt8] = [1, 2]
+            |    total: UInt8 = bytes.fold(0, pure func(acc, x): acc + x)
+            |
+            |    discard_inline: pure () -> Void = pure func(): 1 + 2
+            |    discard_block: pure () -> Void = pure func():
+            |        1 + 2
+            |
+            |    void
+            |
+
+        accepts(source)
+
+
+func test_purity_is_never_inferred_on_lambdas() -> Bool:
+    allow Console, FileRead, Environment:
+        marked: String =
+            |func main() -> Void:
+            |    positive = [1, 2].filter([[func(x): x > 0]])
+            |    void
+            |
+
+        rejects(marked, IMPURE_MESSAGE, IMPURE_HELP)
+
+
+TESTS: TestSuite = {
+    description = "Lambda return-type inference rules",
+    tests = [
+        (
+            "unannotated generic HOF lambdas are rejected",
+            test_unannotated_generic_hof_lambdas_are_rejected
+        ),
+        (
+            "standalone lambdas without return type are rejected",
+            test_standalone_lambdas_without_return_type_are_rejected
+        ),
+        (
+            "missing input types report before missing return type",
+            test_missing_input_types_report_before_missing_return_type
+        ),
+        (
+            "nested lambdas propagate context and diagnose inner unready span",
+            test_nested_lambdas_propagate_context_and_diagnose_inner_unready_span
+        ),
+        (
+            "incompatible outer annotation reports type mismatch not lambda return",
+            test_incompatible_outer_annotation_reports_type_mismatch_not_lambda_return
+        ),
+        (
+            "contextual return types accept inline and block lambdas",
+            test_contextual_return_types_accept_inline_and_block_lambdas
+        ),
+        ("purity is never inferred on lambdas", test_purity_is_never_inferred_on_lambdas)
+    ]
+}

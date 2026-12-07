@@ -173,7 +173,7 @@ import:
             ImpureLambda,
             LambdaArityMismatch,
             LambdaInputNeedsType,
-            LambdaBlockNeedsResult,
+            LambdaCallbackNeedsResult,
             LambdaResultNeedsType,
             CallableReceiverSyntax,
             ImpureCallback,
@@ -308,6 +308,7 @@ import:
         default_literals,
         next_inference_variable,
         inference_complete,
+        inference_list_complete,
         inference_type,
         tuple_inference_type,
         pending_arguments,
@@ -585,7 +586,9 @@ private union ExpressionWork:
     StartContext(ResumedContext)
     FinishContext(Int, List[ScopedValue], ExpressionSite, Int, InferenceType)
     ScheduleVariant(PendingVariantContract, List[ValueExpression], Span)
-    ResolveLambdas(Int, Int)
+    -- (position, revision, probing): when `probing` is True, completion probes
+    -- enter input-complete inline lambdas without solving their return slot.
+    ResolveLambdas(Int, Int, Bool)
     FinishLambda(LambdaFinish)
     -- Reads the members at a completion hole once the lambdas have resolved.
     ReadCompletionMembers(Span, InferenceUse, ResolutionContext)
@@ -974,7 +977,8 @@ private record LambdaFinish {
     scope: List[ScopedValue],
     context: ResolutionContext,
     bindings: List[BindingDefinition],
-    operand_start: Int
+    operand_start: Int,
+    probe_only: Bool
 }
 
 
@@ -3903,9 +3907,9 @@ private pure func elaborate_value(
 
                                                         operand_count = operand_count + 1
                                             Some(PendingCompletionMember(hole)):
-                                                -- A lambda in the receiver, such as `map`'s, fixes its
-                                                -- type, so the lambdas resolve first. Inside a lambda
-                                                -- that is resolving, they cannot: it is one of them.
+                                                -- Wait for any already-typed lambdas (such as one with
+                                                -- `-> Type`) before reading receiver members; unannotated
+                                                -- lambdas never infer their return type from their body.
                                                 context = site.site_context()
                                                 receiver = current.pending_receiver_use()
 
@@ -4079,7 +4083,11 @@ private pure func elaborate_value(
                     ResolveContexts(position, revision):
                         match context_work.get(position):
                             None:
-                                work = work.push_at(work_count, Some(ResolveLambdas(0, revision)))
+                                work = work.push_at(
+                                    work_count,
+                                    Some(ResolveLambdas(0, revision, False))
+                                )
+
                                 work_count = work_count + 1
                             Some(item):
                                 work = work.push_at(
@@ -4121,14 +4129,18 @@ private pure func elaborate_value(
                         site = parent_site
                         inference_revision = inference_revision + 1
 
-                    ResolveLambdas(position, revision):
+                    ResolveLambdas(position, revision, probing):
                         match site:
                             BodyExpression(context, resolve_block):
                                 match lambda_work.get(position):
                                     None:
                                         -- Stuck: the literals nothing constrained take their kind's
                                         -- default, which may let resolution resume.
-                                        if (revision == inference_revision).and(deferred_literals):
+                                        if (
+                                            probing
+                                                .not()
+                                                .and(revision == inference_revision)
+                                        ).and(deferred_literals):
                                             match slots.default_every_literal():
                                                 Some(defaulted):
                                                     slots = defaulted
@@ -4138,10 +4150,15 @@ private pure func elaborate_value(
 
                                         var resumed_context: Bool = False
 
-                                        if (revision == inference_revision).and(
-                                            context_work
-                                                .is_empty()
+                                        if (
+                                            probing
                                                 .not()
+                                                .and(revision == inference_revision)
+                                                .and(
+                                                    context_work
+                                                        .is_empty()
+                                                        .not()
+                                                )
                                         ):
                                             match context_work.first_self_inferable_context(slots):
                                                 Err(error):
@@ -4167,68 +4184,106 @@ private pure func elaborate_value(
 
                                         if resumed_context:
                                             void
-                                        else if revision != inference_revision:
+                                        else if (
+                                            probing
+                                                .not()
+                                                .and(revision != inference_revision)
+                                        ):
                                             next_resolution: ExpressionWork = if context_work.is_empty():
-                                                ResolveLambdas(0, inference_revision)
+                                                ResolveLambdas(0, inference_revision, False)
                                             else:
                                                 ResolveContexts(0, inference_revision)
 
                                             work = work.push_at(work_count, Some(next_resolution))
                                             work_count = work_count + 1
                                         else if hole_waits.not():
-                                            for pending in context_work:
-                                                match pending:
-                                                    AwaitingContext(construct, _, _, _, _):
-                                                        error = construct.construction_context_error()
-
-                                                        match failure:
-                                                            None:
-                                                                failure = Some(error)
-                                                            Some(previous):
-                                                                if (
-                                                                    error.span.start
-                                                                    < previous.span.start
-                                                                ):
-                                                                    failure = Some(error)
-                                                    CompletedContext(_):
-                                                        void
-
                                             has_unready = lambda_work.any(pure func(item):
                                                 match item:
                                                     AwaitingLambda(_): True
                                                     _: False
                                             )
 
-                                            if has_unready:
-                                                match lambda_work.reject_unready_lambdas(
-                                                    slots,
-                                                    context.caller.body
-                                                ):
-                                                    Err(error):
-                                                        match failure:
-                                                            None:
-                                                                failure = Some(error)
-                                                            Some(context_error):
-                                                                -- Span order chooses diagnostics within this expression;
-                                                                -- it establishes no semantic identity or inference fact.
-                                                                if (
-                                                                    error.span.start
-                                                                    < context_error.span.start
-                                                                ):
+                                            can_probe = probing
+                                                .not()
+                                                .and(has_unready)
+                                                .and(context.completion_scope != NotCompletionProbe)
+
+                                            if can_probe:
+                                                work = work.push_at(
+                                                    work_count,
+                                                    Some(
+                                                        ResolveLambdas(0, inference_revision, True)
+                                                    )
+                                                )
+
+                                                work_count = work_count + 1
+                                            else:
+                                                for pending in context_work:
+                                                    match pending:
+                                                        AwaitingContext(construct, _, _, _, _):
+                                                            error = construct.construction_context_error()
+
+                                                            match failure:
+                                                                None:
                                                                     failure = Some(error)
-                                                    Ok(_):
-                                                        void
+                                                                Some(previous):
+                                                                    if (
+                                                                        error.span.start
+                                                                        < previous.span.start
+                                                                    ):
+                                                                        failure = Some(error)
+                                                        CompletedContext(_):
+                                                            void
+
+                                                if has_unready:
+                                                    match lambda_work.reject_unready_lambdas(
+                                                        slots,
+                                                        context.caller.body
+                                                    ):
+                                                        Err(error):
+                                                            defer_to_mismatch: Bool = match (
+                                                                error.kind,
+                                                                result_incompatible
+                                                            ):
+                                                                (errors.CallRejection(LambdaCallbackNeedsResult), True):
+                                                                    True
+                                                                _:
+                                                                    False
+
+                                                            if defer_to_mismatch.not():
+                                                                match failure:
+                                                                    None:
+                                                                        failure = Some(error)
+                                                                    Some(context_error):
+                                                                        -- Span order chooses diagnostics within this expression;
+                                                                        -- it establishes no semantic identity or inference fact.
+                                                                        if (
+                                                                            error.span.start
+                                                                            < context_error.span.start
+                                                                        ):
+                                                                            failure = Some(error)
+                                                        Ok(_):
+                                                            void
                                     Some(item):
                                         work = work.push_at(
                                             work_count,
-                                            Some(ResolveLambdas(position + 1, revision))
+                                            Some(ResolveLambdas(position + 1, revision, probing))
                                         )
 
                                         work_count = work_count + 1
 
                                         match item:
                                             AwaitingLambda(admission):
-                                                match admission.lambda_ready(slots):
+                                                ready: Result[Bool, CheckError] = if probing:
+                                                    match admission.written.body:
+                                                        InlineBody(_):
+                                                            admission.lambda_inputs_ready(slots)
+                                                        BlockBody(_):
+                                                            Ok(False)
+                                                else:
+                                                    admission.lambda_ready(slots)
+
+                                                match ready:
                                                     Err(error):
                                                         failure = Some(error)
                                                     Ok(False):
@@ -4238,41 +4293,31 @@ private pure func elaborate_value(
                                                             Err(error):
                                                                 failure = Some(error)
                                                             Ok(local):
-                                                                lambda_completion_scope: CompletionPermissionScope = match (
-                                                                    admission.context.completion_scope,
-                                                                    admission.written.purity
-                                                                ):
-                                                                    (NotCompletionProbe, _):
-                                                                        NotCompletionProbe
-                                                                    (_, Pure):
-                                                                        PureCompletionScope
-                                                                    (LibraryCompletionScope, Impure):
-                                                                        LibraryCompletionScope
-                                                                    (_, Impure):
-                                                                        UnscopedCompletionScope(
-                                                                            False
-                                                                        )
-
-                                                                lambda_context = { admission.context |
-                                                                    caller = {
-                                                                        body = model.LambdaBody(
-                                                                            admission.id
-                                                                        ),
-                                                                        purity = admission.written.purity,
-                                                                        concurrent_task = False
-                                                                    },
-                                                                    in_source_loop = False,
-                                                                    completion_scope = lambda_completion_scope
-                                                                }
+                                                                lambda_context = admission.lambda_body_context()
 
                                                                 match admission.written.body:
                                                                     InlineBody(value):
+                                                                        inline_expectation: Option[InferenceType] = if probing:
+                                                                            None
+                                                                        else:
+                                                                            match admission.result.inference_head(
+                                                                                slots,
+                                                                                value.span
+                                                                            ):
+                                                                                Ok(AcceptedType(VoidType)):
+                                                                                    None
+                                                                                _:
+                                                                                    Some(
+                                                                                        admission.result
+                                                                                    )
+
                                                                         finish: LambdaFinish = {
                                                                             position = position,
                                                                             scope = scope,
                                                                             context = context,
                                                                             bindings = bindings,
-                                                                            operand_start = operand_count
+                                                                            operand_start = operand_count,
+                                                                            probe_only = probing
                                                                         }
 
                                                                         work = work.push_at(
@@ -4291,9 +4336,7 @@ private pure func elaborate_value(
                                                                             Some(
                                                                                 EnterExpression(
                                                                                     value,
-                                                                                    Some(
-                                                                                        admission.result
-                                                                                    )
+                                                                                    inline_expectation
                                                                                 )
                                                                             )
                                                                         )
@@ -4386,43 +4429,51 @@ private pure func elaborate_value(
 
                         bindings = finish.bindings
 
-                        match lambda_work.get(finish.position):
-                            Some(AwaitingLambda(admission)):
-                                match value_result:
-                                    Err(error):
-                                        failure = Some(error)
-                                    Ok(value):
-                                        lambda_work = lambda_work.set(
-                                            finish.position,
-                                            InferredLambda(admission, completed_bindings, value)
-                                        )
-
-                                        inference_revision = inference_revision + 1
-
-                                        match admission.result.inference_head(slots, value.span):
-                                            Err(error):
-                                                failure = Some(error)
-                                            Ok(AcceptedType(VoidType)):
-                                                void
-                                            Ok(_):
-                                                equality: InferenceEquality = {
-                                                    expected = admission.result,
-                                                    actual = value.pending_type(),
-                                                    origin = LambdaConstraint(value.span),
-                                                    relation = RequireEquality,
-                                                    parameter = None
-                                                }
-
-                                                work = work.push_at(
-                                                    work_count,
-                                                    Some(SolveConstraint(equality))
+                        if finish.probe_only.not():
+                            match lambda_work.get(finish.position):
+                                Some(AwaitingLambda(admission)):
+                                    match value_result:
+                                        Err(error):
+                                            failure = Some(error)
+                                        Ok(value):
+                                            lambda_work = lambda_work.set(
+                                                finish.position,
+                                                InferredLambda(
+                                                    admission,
+                                                    completed_bindings,
+                                                    value
                                                 )
+                                            )
 
-                                                work_count = work_count + 1
-                            _:
-                                failure = Some(
-                                    checker_invariant(body.span, InvalidInferenceWorklist)
-                                )
+                                            inference_revision = inference_revision + 1
+
+                                            match admission.result.inference_head(
+                                                slots,
+                                                value.span
+                                            ):
+                                                Err(error):
+                                                    failure = Some(error)
+                                                Ok(AcceptedType(VoidType)):
+                                                    void
+                                                Ok(_):
+                                                    equality: InferenceEquality = {
+                                                        expected = admission.result,
+                                                        actual = value.pending_type(),
+                                                        origin = LambdaConstraint(value.span),
+                                                        relation = RequireEquality,
+                                                        parameter = None
+                                                    }
+
+                                                    work = work.push_at(
+                                                        work_count,
+                                                        Some(SolveConstraint(equality))
+                                                    )
+
+                                                    work_count = work_count + 1
+                                _:
+                                    failure = Some(
+                                        checker_invariant(body.span, InvalidInferenceWorklist)
+                                    )
                     ReadCompletionMembers(hole, receiver, context):
                         failure = match context.receiver_members(receiver, slots, assumptions):
                             Ok(members): Some(completion_hole_reached(hole, MemberFacts(members)))
@@ -4440,7 +4491,7 @@ private pure func elaborate_value(
                                 work_count = work_count + 1
 
                                 progress: ExpressionWork = if context_work.is_empty():
-                                    ResolveLambdas(0, inference_revision)
+                                    ResolveLambdas(0, inference_revision, False)
                                 else:
                                     ResolveContexts(0, inference_revision)
 
@@ -4486,7 +4537,14 @@ private pure func elaborate_value(
                             context.signatures
                         ):
                             Err(error):
-                                failure = Some(error)
+                                failure = Some(
+                                    error.incompatible_result_error(
+                                        result_incompatible,
+                                        result_context,
+                                        value,
+                                        slots
+                                    )
+                                )
                             Ok(rows):
                                 lambdas = rows
 
@@ -4542,7 +4600,7 @@ private pure func incompatible_result_error(
     slots: List[InferenceSlot]
 ) -> CheckError:
     match (error.kind, result_context, incompatible):
-        (errors.CallRejection(errors.UninferableTypeParameter(_)) | errors.ConstructorRejection(errors.ConstructorFunctionNeedsExpectedType(_) | errors.ConstructorNeedsExpectedType(_)), Some(result), True):
+        (errors.CallRejection(errors.UninferableTypeParameter(_) | LambdaCallbackNeedsResult) | errors.ConstructorRejection(errors.ConstructorFunctionNeedsExpectedType(_) | errors.ConstructorNeedsExpectedType(_)), Some(result), True):
             match (
                 value
                     .pending_type()
@@ -6368,14 +6426,8 @@ private pure func admit_standalone_lambda(
         None: Ok(void)
 
     resolved_result: ResolvedType ?= match written.return_type:
-        Some(annotation):
-            context.resolve_body_type(annotation, uses)
-        None:
-            missing: Result[ResolvedType, CheckError] = match written.body:
-                InlineBody(_): Err(call_error(written.span, LambdaResultNeedsType))
-                BlockBody(_): Err(call_error(written.span, LambdaBlockNeedsResult))
-
-            missing
+        Some(annotation): context.resolve_body_type(annotation, uses)
+        None: Err(call_error(written.span, LambdaResultNeedsType))
 
     result: InferenceType = AcceptedType(resolved_result.resolved_value_type())
 
@@ -6394,19 +6446,44 @@ private pure func admit_standalone_lambda(
     })
 
 
+private pure func lambda_body_context(admission: LambdaAdmission) -> ResolutionContext:
+    lambda_completion_scope: CompletionPermissionScope = match (
+        admission.context.completion_scope,
+        admission.written.purity
+    ):
+        (NotCompletionProbe, _): NotCompletionProbe
+        (_, Pure): PureCompletionScope
+        (LibraryCompletionScope, Impure): LibraryCompletionScope
+        (_, Impure): UnscopedCompletionScope(False)
+
+    { admission.context |
+        caller = {
+            body = model.LambdaBody(admission.id),
+            purity = admission.written.purity,
+            concurrent_task = False
+        },
+        in_source_loop = False,
+        completion_scope = lambda_completion_scope
+    }
+
+
+private pure func lambda_inputs_ready(
+    admission: LambdaAdmission,
+    slots: List[InferenceSlot]
+) -> Result[Bool, CheckError]:
+    admission.parameters.inference_list_complete(slots, admission.written.span)
+
+
 private pure func lambda_ready(
     admission: LambdaAdmission,
     slots: List[InferenceSlot]
 ) -> Result[Bool, CheckError]:
-    needed = match admission.written.body:
-        InlineBody(_): admission.parameters
-        BlockBody(_): admission.parameters.append(admission.result)
+    inputs ?= admission.lambda_inputs_ready(slots)
 
-    inference_complete(
-        InferredCallable(admission.written.purity, needed, AcceptedType(VoidType)),
-        slots,
-        admission.written.span
-    )
+    if inputs:
+        admission.result.inference_complete(slots, admission.written.span)
+    else:
+        Ok(False)
 
 
 -- Parameters keep dense runtime positions, including discarded arguments.
@@ -6547,7 +6624,7 @@ private pure func freeze_lambdas(
             CompletedLambda:
                 void
             AwaitingLambda(admission):
-                failure = Some(call_error(admission.written.span, LambdaInputNeedsType))
+                failure = Some(admission.unready_lambda_error(slots))
             InferredLambda(admission, bindings, value):
                 match value.freeze_pending_value(
                     slots,
@@ -6611,6 +6688,22 @@ private pure func freeze_lambdas(
         None: Ok(complete)
 
 
+private pure func unready_lambda_error(
+    admission: LambdaAdmission,
+    slots: List[InferenceSlot]
+) -> CheckError:
+    match admission.lambda_inputs_ready(slots):
+        Err(error):
+            error
+        Ok(inputs):
+            reason: CallError = if inputs:
+                LambdaCallbackNeedsResult
+            else:
+                LambdaInputNeedsType
+
+            call_error(admission.written.span, reason)
+
+
 -- Diagnose structural written order after solver progress stops. Parent owners
 -- are already retained by admission; global LambdaIds keep their issuance order.
 private pure func reject_unready_lambdas(
@@ -6624,24 +6717,7 @@ private pure func reject_unready_lambdas(
         match item:
             AwaitingLambda(admission):
                 if admission.context.caller.body == parent:
-                    match inference_complete(
-                        InferredCallable(
-                            admission.written.purity,
-                            admission.parameters,
-                            AcceptedType(VoidType)
-                        ),
-                        slots,
-                        admission.written.span
-                    ):
-                        Err(error):
-                            failure = Some(error)
-                        Ok(inputs):
-                            reason: CallError = if inputs:
-                                LambdaBlockNeedsResult
-                            else:
-                                LambdaInputNeedsType
-
-                            failure = Some(call_error(admission.written.span, reason))
+                    failure = Some(admission.unready_lambda_error(slots))
             InferredLambda(admission, _, _):
                 if admission.context.caller.body == parent:
                     match pending.reject_unready_lambdas(slots, model.LambdaBody(admission.id)):
