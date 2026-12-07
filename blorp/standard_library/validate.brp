@@ -1,0 +1,565 @@
+-- Pure, error-agnostic data validation: `ValidationResult` (with both `Valid`
+-- and `Invalid` `private_create`), inspectable `Predicate` records, opaque
+-- erased `Validator`s, combinators, and built-in predicate helpers.
+import:
+    _base:
+        Int,
+        List,
+        String,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Equatable,
+        Orderable
+    int: Int methods
+    list: List methods
+    non_empty_list as nel: NonEmptyList, non_empty_list, singleton
+    string: String methods
+
+
+---
+The outcome of running a `Validator`.
+
+Both `Valid` and `Invalid` are `private_create`: any module may match them
+exhaustively, but only `validate` functions can construct them, so every
+`ValidationResult` is produced by running a `Validator`.
+---
+union ValidationResult[a, e]:
+    private_create Valid(a)
+    private_create Invalid(e)
+
+
+---
+A single boolean check paired with the user-defined error value returned when it
+fails. Because `Predicate` is a public record, callers can inspect
+`predicate.error` directly as metadata before running validation.
+
+To invoke `predicate.check` directly, bind it to a local first:
+`check = predicate.check`, then `check(value)` (`predicate.check(value)` parses
+as a UFCS call in Blorp).
+---
+record Predicate[a, e] {
+    check: pure (a) -> Bool,
+    error: e
+}
+
+
+---
+A pure validator transforming an input of type `a` into either a validated
+output `b` or an error `e`. Build custom validators with `make_validator`,
+`from_predicate`, or `from_predicates`, and compose them with combinators.
+---
+union Validator[a, b, e]:
+    private Runner(pure (a) -> ValidationResult[b, e])
+
+
+-- Unicode scalar count of a String in O(1); `String.length()` counts UTF-8 bytes.
+private pure func codepoint_length(text: String) -> Int:
+    builtin("string.codepoint_length")
+
+
+-- Shared predicate runner keeping 0/1-failure cases list-allocation-free and
+-- growing `extra_errors` in place via COW when multiple predicates fail.
+private pure func run_predicates(
+    predicates: List[Predicate[a, e]],
+    input: a
+) -> ValidationResult[a, NonEmptyList[e]]:
+    var first_error: Option[e] = None
+    var extra_errors: List[e] = []
+
+    for item in predicates:
+        check = item.check
+
+        if check(input).not():
+            match first_error:
+                None: first_error = Some(item.error)
+                Some(_): extra_errors = extra_errors.append(item.error)
+
+    match first_error:
+        None: Valid(input)
+        Some(head): Invalid(non_empty_list(head, extra_errors))
+
+
+private pure func fold_err(
+    current: e,
+    next: ValidationResult[a, e],
+    merge_err: pure (e, e) -> e
+) -> e:
+    match next:
+        Valid(_): current
+        Invalid(err): merge_err(current, err)
+
+
+---
+Lifts any pure `Result`-returning check into a `Validator`: `Ok(value)` becomes
+`Valid(value)` and `Err(err)` becomes `Invalid(err)`.
+---
+pure func make_validator(check: pure (a) -> Result[b, e]) -> Validator[a, b, e]:
+    Runner(pure func(input: a) -> ValidationResult[b, e]:
+        match check(input):
+            Ok(value): Valid(value)
+            Err(err): Invalid(err)
+    )
+
+
+---
+Builds a `Predicate` from a boolean check and the error returned when it fails.
+
+Prefer this constructor for unannotated bindings where a bare record literal
+lacks an expected `Predicate[a, e]` type.
+---
+pure func predicate(check: pure (a) -> Bool, error: e) -> Predicate[a, e]:
+    { check = check, error = error }
+
+
+---
+Turns a single `Predicate` into a `Validator` that returns `Valid(input)` when
+the predicate holds or `Invalid(pred.error)` otherwise.
+---
+pure func from_predicate(pred: Predicate[a, e]) -> Validator[a, a, e]:
+    check = pred.check
+    error = pred.error
+
+    Runner(pure func(input: a) -> ValidationResult[a, e]:
+        if check(input):
+            Valid(input)
+        else:
+            Invalid(error)
+    )
+
+
+---
+Runs every predicate in `predicates` in order, returning `Valid(input)` when all
+hold (including for `[]`) or `Invalid(NonEmptyList[e])` with every failing error
+in order.
+---
+pure func from_predicates(predicates: List[Predicate[a, e]]) -> Validator[a, a, NonEmptyList[e]]:
+    Runner(pure func(input: a) -> ValidationResult[a, NonEmptyList[e]]:
+        run_predicates(predicates, input)
+    )
+
+
+---
+Runs `validator` on `input`.
+---
+pure func validate(validator: Validator[a, b, e], input: a) -> ValidationResult[b, e]:
+    match validator:
+        Runner(run): run(input)
+
+
+---
+Returns `True` when `result` is `Valid`.
+---
+pure func is_valid(result: ValidationResult[a, e]) -> Bool:
+    match result:
+        Valid(_): True
+        Invalid(_): False
+
+
+---
+Returns `True` when `result` is `Invalid`.
+---
+pure func is_invalid(result: ValidationResult[a, e]) -> Bool:
+    match result:
+        Invalid(_): True
+        Valid(_): False
+
+
+---
+Returns the value inside `Valid`, or `default` when `result` is `Invalid`.
+`default` is evaluated eagerly.
+---
+pure func get_or(result: ValidationResult[a, e], default: a) -> a:
+    match result:
+        Valid(value): value
+        Invalid(_): default
+
+
+---
+Converts `Valid(value)` to `Some(value)` and `Invalid(_)` to `None`.
+---
+pure func to_option(result: ValidationResult[a, e]) -> Option[a]:
+    match result:
+        Valid(value): Some(value)
+        Invalid(_): None
+
+
+---
+Converts `Valid(value)` to `Ok(value)` and `Invalid(err)` to `Err(err)`.
+---
+pure func to_result(result: ValidationResult[a, e]) -> Result[a, e]:
+    match result:
+        Valid(value): Ok(value)
+        Invalid(err): Err(err)
+
+
+---
+Runs `first` and, if it succeeds, passes its output to `second`. Short-circuits
+on `Invalid`.
+---
+pure func then(first: Validator[a, b, e], second: Validator[b, c, e]) -> Validator[a, c, e]:
+    Runner(pure func(input: a) -> ValidationResult[c, e]:
+        match first.validate(input):
+            Valid(middle): second.validate(middle)
+            Invalid(err): Invalid(err)
+    )
+
+
+---
+Transforms an input with `transform` before passing it to `validator`.
+Contravariant: `v.preprocess(f).preprocess(g)` runs `g`, then `f`, then `v`.
+---
+pure func preprocess(validator: Validator[b, c, e], transform: pure (a) -> b) -> Validator[a, c, e]:
+    Runner(pure func(input: a) -> ValidationResult[c, e]:
+        validator.validate(transform(input))
+    )
+
+
+---
+Transforms a `Valid` output with `transform`, leaving `Invalid` untouched.
+---
+pure func map(validator: Validator[a, b, e], transform: pure (b) -> c) -> Validator[a, c, e]:
+    Runner(pure func(input: a) -> ValidationResult[c, e]:
+        match validator.validate(input):
+            Valid(value): Valid(transform(value))
+            Invalid(err): Invalid(err)
+    )
+
+
+---
+Transforms an `Invalid` error with `transform`, leaving `Valid` untouched.
+---
+pure func map_err(validator: Validator[a, b, e], transform: pure (e) -> f) -> Validator[a, b, f]:
+    Runner(pure func(input: a) -> ValidationResult[b, f]:
+        match validator.validate(input):
+            Valid(value): Valid(value)
+            Invalid(err): Invalid(transform(err))
+    )
+
+
+---
+Runs `validator` and, if it succeeds, checks all `predicates` on its output,
+accumulating every failing predicate error into `NonEmptyList[e]`. If
+`validator` itself fails, lifts its error to `singleton(err)` without running
+`predicates`.
+---
+pure func with_predicates(
+    validator: Validator[a, b, e],
+    predicates: List[Predicate[b, e]]
+) -> Validator[a, b, NonEmptyList[e]]:
+    Runner(pure func(input: a) -> ValidationResult[b, NonEmptyList[e]]:
+        match validator.validate(input):
+            Invalid(err): Invalid(singleton(err))
+            Valid(value): run_predicates(predicates, value)
+    )
+
+
+---
+Lifts `validator` to `Option`: `None` produces `Valid(None)`, and `Some(value)`
+delegates to `validator` wrapping a valid output in `Some`.
+---
+pure func optional(validator: Validator[a, b, e]) -> Validator[Option[a], Option[b], e]:
+    Runner(pure func(input: Option[a]) -> ValidationResult[Option[b], e]:
+        match input:
+            None:
+                Valid(None)
+            Some(raw):
+                match validator.validate(raw):
+                    Valid(value): Valid(Some(value))
+                    Invalid(err): Invalid(err)
+    )
+
+
+---
+Validates every element of a `List` in order. Returns `Valid(outputs)` when all
+elements succeed, or `Invalid(NonEmptyList[(Int, e)])` collecting every
+`(index, error)` failure in order.
+---
+pure func list_of(
+    validator: Validator[a, b, e]
+) -> Validator[List[a], List[b], NonEmptyList[(Int, e)]]:
+    Runner(pure func(items: List[a]) -> ValidationResult[List[b], NonEmptyList[(Int, e)]]:
+        var outputs: List[b] = []
+        var first_error: Option[(Int, e)] = None
+        var extra_errors: List[(Int, e)] = []
+        var index = 0
+
+        for item in items:
+            match validator.validate(item):
+                Valid(value):
+                    if first_error.is_none():
+                        outputs = outputs.append(value)
+                Invalid(err):
+                    match first_error:
+                        None:
+                            first_error = Some((index, err))
+                            -- Release partial valid elements immediately.
+                            outputs = []
+                        Some(_):
+                            extra_errors = extra_errors.append((index, err))
+
+            index = index + 1
+
+        match first_error:
+            None: Valid(outputs)
+            Some(head): Invalid(non_empty_list(head, extra_errors))
+    )
+
+
+---
+Tries each validator in `validators` in order, returning the first `Valid`
+outcome immediately, or `Invalid(NonEmptyList[e])` collecting every branch's
+error in order if all fail.
+---
+pure func one_of(validators: NonEmptyList[Validator[a, b, e]]) -> Validator[a, b, NonEmptyList[e]]:
+    Runner(pure func(input: a) -> ValidationResult[b, NonEmptyList[e]]:
+        match validators.head.validate(input):
+            Valid(value):
+                Valid(value)
+            Invalid(first_err):
+                var matched: Option[b] = None
+                var extra_errors: List[e] = []
+
+                for branch in validators.tail:
+                    match branch.validate(input):
+                        Valid(value):
+                            matched = Some(value)
+                            break
+                        Invalid(err):
+                            extra_errors = extra_errors.append(err)
+
+                match matched:
+                    Some(value): Valid(value)
+                    None: Invalid(non_empty_list(first_err, extra_errors))
+    )
+
+
+---
+Runs `first` and `second` on the same input. Returns `Valid(build(a, b))` when
+both succeed, or merges any failures left-to-right with `merge_err`.
+---
+pure func combine2_with(
+    first: Validator[raw, a, e],
+    second: Validator[raw, b, e],
+    build: pure (a, b) -> out,
+    merge_err: pure (e, e) -> e
+) -> Validator[raw, out, e]:
+    Runner(pure func(input: raw) -> ValidationResult[out, e]:
+        r1 = first.validate(input)
+        r2 = second.validate(input)
+
+        match r1:
+            Invalid(e1):
+                Invalid(fold_err(e1, r2, merge_err))
+            Valid(v1):
+                match r2:
+                    Invalid(e2): Invalid(e2)
+                    Valid(v2): Valid(build(v1, v2))
+    )
+
+
+---
+Runs three validators on the same input. Returns `Valid(build(a, b, c))` when
+all succeed, or merges any failures left-to-right with `merge_err`.
+---
+pure func combine3_with(
+    first: Validator[raw, a, e],
+    second: Validator[raw, b, e],
+    third: Validator[raw, c, e],
+    build: pure (a, b, c) -> out,
+    merge_err: pure (e, e) -> e
+) -> Validator[raw, out, e]:
+    Runner(pure func(input: raw) -> ValidationResult[out, e]:
+        r1 = first.validate(input)
+        r2 = second.validate(input)
+        r3 = third.validate(input)
+
+        match r1:
+            Invalid(e1):
+                e12 = fold_err(e1, r2, merge_err)
+                Invalid(fold_err(e12, r3, merge_err))
+            Valid(v1):
+                match r2:
+                    Invalid(e2):
+                        Invalid(fold_err(e2, r3, merge_err))
+                    Valid(v2):
+                        match r3:
+                            Invalid(e3): Invalid(e3)
+                            Valid(v3): Valid(build(v1, v2, v3))
+    )
+
+
+---
+Runs four validators on the same input. Returns `Valid(build(a, b, c, d))` when
+all succeed, or merges any failures left-to-right with `merge_err`.
+---
+pure func combine4_with(
+    first: Validator[raw, a, e],
+    second: Validator[raw, b, e],
+    third: Validator[raw, c, e],
+    fourth: Validator[raw, d, e],
+    build: pure (a, b, c, d) -> out,
+    merge_err: pure (e, e) -> e
+) -> Validator[raw, out, e]:
+    Runner(pure func(input: raw) -> ValidationResult[out, e]:
+        r1 = first.validate(input)
+        r2 = second.validate(input)
+        r3 = third.validate(input)
+        r4 = fourth.validate(input)
+
+        match r1:
+            Invalid(e1):
+                e12 = fold_err(e1, r2, merge_err)
+                e123 = fold_err(e12, r3, merge_err)
+                Invalid(fold_err(e123, r4, merge_err))
+            Valid(v1):
+                match r2:
+                    Invalid(e2):
+                        e23 = fold_err(e2, r3, merge_err)
+                        Invalid(fold_err(e23, r4, merge_err))
+                    Valid(v2):
+                        match r3:
+                            Invalid(e3):
+                                Invalid(fold_err(e3, r4, merge_err))
+                            Valid(v3):
+                                match r4:
+                                    Invalid(e4): Invalid(e4)
+                                    Valid(v4): Valid(build(v1, v2, v3, v4))
+    )
+
+
+---
+Shorthand for `combine2_with` when errors are `NonEmptyList[e]`, concatenating
+failures left-to-right.
+---
+pure func combine2(
+    first: Validator[raw, a, NonEmptyList[e]],
+    second: Validator[raw, b, NonEmptyList[e]],
+    build: pure (a, b) -> out
+) -> Validator[raw, out, NonEmptyList[e]]:
+    combine2_with(first, second, build, nel.concat)
+
+
+---
+Shorthand for `combine3_with` when errors are `NonEmptyList[e]`, concatenating
+failures left-to-right.
+---
+pure func combine3(
+    first: Validator[raw, a, NonEmptyList[e]],
+    second: Validator[raw, b, NonEmptyList[e]],
+    third: Validator[raw, c, NonEmptyList[e]],
+    build: pure (a, b, c) -> out
+) -> Validator[raw, out, NonEmptyList[e]]:
+    combine3_with(first, second, third, build, nel.concat)
+
+
+---
+Shorthand for `combine4_with` when errors are `NonEmptyList[e]`, concatenating
+failures left-to-right.
+---
+pure func combine4(
+    first: Validator[raw, a, NonEmptyList[e]],
+    second: Validator[raw, b, NonEmptyList[e]],
+    third: Validator[raw, c, NonEmptyList[e]],
+    fourth: Validator[raw, d, NonEmptyList[e]],
+    build: pure (a, b, c, d) -> out
+) -> Validator[raw, out, NonEmptyList[e]]:
+    combine4_with(first, second, third, fourth, build, nel.concat)
+
+
+---
+Checks that a `String` has at least `minimum` Unicode scalar values (code
+points), returning `error` otherwise.
+
+Counts Unicode scalars (e.g. U+00E9 and U+1F600 each have length 1), unlike
+`String.length()`, which counts UTF-8 bytes.
+---
+pure func string_min_length(minimum: Int, error: e) -> Predicate[String, e]:
+    { check = pure func(text: String) -> Bool: text.codepoint_length() >= minimum, error = error }
+
+
+---
+Checks that a `String` has at most `maximum` Unicode scalar values (code
+points), returning `error` otherwise.
+
+Counts Unicode scalars (e.g. U+00E9 and U+1F600 each have length 1), unlike
+`String.length()`, which counts UTF-8 bytes.
+---
+pure func string_max_length(maximum: Int, error: e) -> Predicate[String, e]:
+    { check = pure func(text: String) -> Bool: text.codepoint_length() <= maximum, error = error }
+
+
+---
+Checks that a `String` is non-empty, returning `error` otherwise.
+---
+pure func string_not_empty(error: e) -> Predicate[String, e]:
+    { check = pure func(text: String) -> Bool: text.length() > 0, error = error }
+
+
+---
+Checks that a `String` starts with `prefix`, returning `error` otherwise.
+---
+pure func string_starts_with(prefix: String, error: e) -> Predicate[String, e]:
+    { check = pure func(text: String) -> Bool: text.starts_with(prefix), error = error }
+
+
+---
+Checks that a `List` has at least `minimum` elements, returning `error`
+otherwise.
+---
+pure func list_min_length(minimum: Int, error: e) -> Predicate[List[a], e]:
+    { check = pure func(values: List[a]) -> Bool: values.length() >= minimum, error = error }
+
+
+---
+Checks that a `List` has at most `maximum` elements, returning `error`
+otherwise.
+---
+pure func list_max_length(maximum: Int, error: e) -> Predicate[List[a], e]:
+    { check = pure func(values: List[a]) -> Bool: values.length() <= maximum, error = error }
+
+
+---
+Checks that a `List` is non-empty, returning `error` otherwise.
+---
+pure func list_not_empty(error: e) -> Predicate[List[a], e]:
+    { check = pure func(values: List[a]) -> Bool: values.length() > 0, error = error }
+
+
+---
+Checks that `value >= minimum`, returning `error` otherwise. Incomparable values
+such as `Float` NaN fail the check.
+---
+pure func at_least[a: Orderable](minimum: a, error: e) -> Predicate[a, e]:
+    { check = pure func(value: a) -> Bool: value >= minimum, error = error }
+
+
+---
+Checks that `value <= maximum`, returning `error` otherwise. Incomparable values
+such as `Float` NaN fail the check.
+---
+pure func at_most[a: Orderable](maximum: a, error: e) -> Predicate[a, e]:
+    { check = pure func(value: a) -> Bool: value <= maximum, error = error }
+
+
+---
+Checks that `minimum <= value <= maximum` (inclusive), returning `error`
+otherwise. Returns `False` when `minimum > maximum` or any value is incomparable
+(such as `Float` NaN).
+---
+pure func in_range[a: Orderable](minimum: a, maximum: a, error: e) -> Predicate[a, e]:
+    check = pure func(value: a) -> Bool:
+        if value >= minimum:
+            value <= maximum
+        else:
+            False
+
+    { check = check, error = error }
+
+
+---
+Checks that `value == expected`, returning `error` otherwise. Incomparable
+values such as `Float` NaN fail the check.
+---
+pure func equal_to[a: Equatable](expected: a, error: e) -> Predicate[a, e]:
+    { check = pure func(value: a) -> Bool: value == expected, error = error }

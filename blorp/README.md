@@ -950,7 +950,9 @@ payloads must be public types. Like `private`, `private_create` is rejected
 inside a `private union`, cannot be combined with `private`, and applies only
 to union variants (not to unions, records, or `resource union` variants, which
 must be `private`). A single-variant `private_create` union with one payload
-still erases to that payload at runtime.
+still erases to that payload at runtime. The standard library's `validate`
+module uses `private_create` on both `Valid` and `Invalid`; see
+[standard_library/README.md#validate](standard_library/README.md#validate).
 
 ### Resources and private declarations
 
