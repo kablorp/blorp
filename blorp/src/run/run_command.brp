@@ -269,26 +269,52 @@ private func c_compiler_path(request: RunRequest) -> Result[Path, RunFailure]:
             )
 
 
-private func platform_link_arguments(links: LinkRequirements) -> List[String]:
-    if links.audio.not():
+-- The host's operating system, by `uname -s`. blorp run runs what it links
+-- here, so the host is the program's platform.
+union HostSystem:
+    MacOS
+    Linux
+    OtherSystem
+
+
+private func host_system() -> HostSystem:
+    match find_program("uname"):
+        Err(_):
+            OtherSystem
+        Ok(uname):
+            match capture(command(uname, ["-s"])):
+                Ok(captured):
+                    if captured.exit != Exit.Exited(0):
+                        OtherSystem
+                    else if captured.stdout.starts_with("Darwin"):
+                        MacOS
+                    else if captured.stdout.starts_with("Linux"):
+                        Linux
+                    else:
+                        OtherSystem
+                Err(_):
+                    OtherSystem
+
+
+-- Stack probing first, since the program may run fibers or threads, whose
+-- guards stop a large frame only when it probes (CONCURRENCY_PLAN.md, "Stack
+-- overflow"): Apple's clang spells it -fstack-check, and GCC and Clang
+-- elsewhere -fstack-clash-protection. Then a program with audio links its
+-- platform's framework, or libdl.
+pure func platform_link_arguments(system: HostSystem, links: LinkRequirements) -> List[String]:
+    probe = match system:
+        MacOS: "-fstack-check"
+        _: "-fstack-clash-protection"
+
+    audio: List[String] = if links.audio.not():
         []
     else:
-        match find_program("uname"):
-            Err(_):
-                []
-            Ok(uname):
-                match capture(command(uname, ["-s"])):
-                    Ok(captured):
-                        if captured.exit != Exit.Exited(0):
-                            []
-                        else if captured.stdout.starts_with("Darwin"):
-                            ["-framework", "AudioToolbox"]
-                        else if captured.stdout.starts_with("Linux"):
-                            ["-ldl"]
-                        else:
-                            []
-                    Err(_):
-                        []
+        match system:
+            MacOS: ["-framework", "AudioToolbox"]
+            Linux: ["-ldl"]
+            OtherSystem: []
+
+    [probe].concat(audio)
 
 
 -- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
@@ -323,7 +349,7 @@ private func link(
     release: Bool,
     links: LinkRequirements
 ) -> Result[Void, RunFailure]:
-    extra = platform_link_arguments(links)
+    extra = platform_link_arguments(host_system(), links)
     linked = capture(command(c_compiler, link_arguments(c_file, binary, release, extra)))
 
     match linked:

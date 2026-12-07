@@ -428,6 +428,11 @@ ln -s "$real_parent" "$link_parent"
 real_parent=$(cd "$real_parent" && pwd -P)
 expected_compiler="$fixture/blorp/build/output test compiler"
 expected_cc="$tools/fake cc"
+# STACK_PROBE_FLAG: Apple's clang spells stack probing -fstack-check.
+case "$(uname -s)" in
+	Darwin) expected_probe=-fstack-check ;;
+	*) expected_probe=-fstack-clash-protection ;;
+esac
 reset_driver_logs() {
 	: >"$TEST_DRIVER_LOG"
 	: >"$TEST_DRIVER_ARGS"
@@ -461,9 +466,9 @@ reset_driver_logs
 if ! run_test_target test-e2e; then cat "$scratch/make.stderr" >&2; fail 'test-e2e must run the driver'; fi
 printf 'driver:e2e:strict:%s\n' "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not run exactly the e2e mode strictly from the repository root'
-printf 'e2e|%s|%s|%s\n' "$expected_compiler" "$expected_cc" "$real_parent" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the absolute tools and the physical temporary parent'
-pass 'test-e2e runs the e2e mode with absolute tools and the symlink-resolved temporary parent'
+printf 'e2e|%s|%s|%s|%s\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the absolute tools, the stack probe and the physical temporary parent'
+pass 'test-e2e runs the e2e mode with absolute tools, the stack probe and the symlink-resolved temporary parent'
 
 printf 'compiler:strict\ncompile blorp/test/driver/driver.brp --library-root blorp/standard_library -o blorp/build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
 cmp -s "$TEST_COMPILER_ARGS" "$scratch/expected" || fail 'the driver was not compiled strictly from the driver entry'
@@ -475,13 +480,13 @@ pass 'the driver is built by the compiler under test, strictly, with sanitizers'
 
 reset_driver_logs
 if ! run_test_target test-target-components TARGET_COMPONENT_SOURCES='a b/test_one.brp c.brp'; then cat "$scratch/make.stderr" >&2; fail 'test-target-components must run the driver'; fi
-printf 'components|%s|%s|-lm|-lpthread|--|a|b/test_one.brp|c.brp\n' "$expected_compiler" "$expected_cc" >"$scratch/expected"
+printf 'components|%s|%s|%s|-lm|-lpthread|--|a|b/test_one.brp|c.brp\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'the narrow selection is not passed to the components mode'
 pass 'test-target-components passes TARGET_COMPONENT_SOURCES to the driver, and only that'
 
 reset_driver_logs
 if ! run_test_target test-target-components; then cat "$scratch/make.stderr" >&2; fail 'test-target-components must run the driver'; fi
-printf 'components|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" >"$scratch/expected"
+printf 'components|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-target-components did not leave the selection to the driver'
 if grep -Fq 'driver:e2e' "$TEST_DRIVER_LOG"; then fail 'test-target-components ran e2e'; fi
 grep -Fxq "driver:components:strict:$fixture" "$TEST_DRIVER_LOG" || fail 'test-target-components did not run the components mode strictly from the repository root'

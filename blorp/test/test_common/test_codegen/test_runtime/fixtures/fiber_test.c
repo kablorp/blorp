@@ -229,21 +229,57 @@ static int deep_drop(void) {
 
 /* ---- the guard -------------------------------------------------------------- */
 
-/* A fiber recurses without end. Its first write past the stack must fault in the guard, so that nothing beyond the
- * guard is written: the handler, on an alternate stack, checks where the fault was and ends the process, 0 when it was
- * in the guard. Frames of 1 KiB are well inside the guard's 64 KiB. */
-enum { GUARD_FAULT_OUTSIDE = 3, GUARD_NO_FAULT = 4, ALTERNATE_STACK_BYTES = 64 * 1024 };
+/* A fiber runs past the end of its stack. Its first touch past the stack must fault in the guard, so that nothing
+ * beyond the guard is written: the handler, on an alternate stack, checks where the fault was and ends the process, 0
+ * when it was in the guard and the canary below the guard, where there is one, is intact. The runtime prints nothing
+ * when a stack runs out, so the signal is what these cases observe. */
+enum { GUARD_FAULT_OUTSIDE = 3, GUARD_NO_FAULT = 4, CANARY_OVERWRITTEN = 5, NOT_ADJACENT = 6, FAULT_TOO_EARLY = 7 };
+enum { ALTERNATE_STACK_BYTES = 64 * 1024, CANARY = 0xA5 };
+/* Four times the guard, so a frame's lowest byte is far past it. */
+#define LARGE_FRAME_BYTES (4 * BLORP_THREAD_GUARD_BYTES)
 static char *guard_low;
-static volatile int keep_recursing = 1;
+static unsigned char *canary_low; /* LARGE_FRAME_BYTES that must keep CANARY, or NULL */
+/* Set just before the large frame's call, so a fault in the guard proves its frame, not the recursion before it. */
+static volatile sig_atomic_t large_frame_called;
+static int canary_intact(void) {
+    if (canary_low == NULL) return 1;
+    for (size_t index = 0; index < LARGE_FRAME_BYTES; index++)
+        if (canary_low[index] != CANARY) return 0;
+    return 1;
+}
+static void fail_fault(const char *message, size_t length, int status) {
+    if (write(STDERR_FILENO, message, length) < 0) _exit(status);
+    _exit(status);
+}
 static void on_fault(int number, siginfo_t *info, void *context) {
     (void)number;
     (void)context;
     const char *const address = info->si_addr;
-    if (address >= guard_low && address < guard_low + BLORP_THREAD_GUARD_BYTES) _exit(0);
-    static const char message[] = "a fault outside the guard\n";
-    if (write(STDERR_FILENO, message, sizeof message - 1) < 0) _exit(GUARD_FAULT_OUTSIDE);
-    _exit(GUARD_FAULT_OUTSIDE);
+    static const char outside[] = "a fault outside the guard\n";
+    static const char overwritten[] = "a frame wrote past the guard into the next fiber's stack\n";
+    static const char too_early[] = "a fault in the guard before the large frame was called\n";
+    if (address < guard_low || address >= guard_low + BLORP_THREAD_GUARD_BYTES)
+        fail_fault(outside, sizeof outside - 1, GUARD_FAULT_OUTSIDE);
+    if (canary_low != NULL && !large_frame_called) fail_fault(too_early, sizeof too_early - 1, FAULT_TOO_EARLY);
+    if (!canary_intact()) fail_fault(overwritten, sizeof overwritten - 1, CANARY_OVERWRITTEN);
+    _exit(0);
 }
+static int catch_faults(void) {
+    static unsigned char alternate[ALTERNATE_STACK_BYTES];
+    stack_t stack;
+    memset(&stack, 0, sizeof stack);
+    stack.ss_sp = alternate;
+    stack.ss_size = sizeof alternate;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = on_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    return sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0 || sigaction(SIGBUS, &action, NULL) != 0;
+}
+
+/* A fiber recurses without end in frames of 1 KiB, well inside the guard's 64 KiB. */
+static volatile int keep_recursing = 1;
 static void recurse(unsigned char *caller) {
     unsigned char frame[1024];
     frame[0] = caller[0];
@@ -258,21 +294,61 @@ static void overflow_entry(void *argument) {
     recurse(&start);
 }
 static int overflow(void) {
-    static unsigned char alternate[ALTERNATE_STACK_BYTES];
-    stack_t stack;
-    memset(&stack, 0, sizeof stack);
-    stack.ss_sp = alternate;
-    stack.ss_size = sizeof alternate;
-    struct sigaction action;
-    memset(&action, 0, sizeof action);
-    action.sa_sigaction = on_fault;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&action.sa_mask);
-    if (sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0 || sigaction(SIGBUS, &action, NULL) != 0)
-        return 1;
+    if (catch_faults()) return 1;
     struct blorp_fiber *const fiber = blorp_fiber_create(overflow_entry, NULL);
     guard_low = latest_mapping;
     blorp_fiber_switch(thread, &fiber->context);
+    return GUARD_NO_FAULT;
+}
+
+/* A fiber recurses in 1 KiB frames to within NEAR_BOTTOM_BYTES of its stack's end, then calls a function whose frame is
+ * four times the guard and which writes its lowest byte first. Without stack probing, that write lands below the guard,
+ * in whatever is mapped there; only probing, which touches each page as the frame grows, stops it in the guard. The
+ * mappings of two fibers created one after the other are adjacent, so the one below is the neighbour, and the base of
+ * its stack, below its first frame, holds a canary that must survive. */
+enum { NEAR_BOTTOM_BYTES = 8 * 1024 };
+static uintptr_t stack_bottom;
+static BLORP_NOINLINE void large_frame(void) {
+    unsigned char frame[LARGE_FRAME_BYTES];
+    frame[0] = 1;
+    KEEP_FRAME(frame);
+}
+static void approach_bottom(unsigned char *caller) {
+    unsigned char frame[1024];
+    frame[0] = caller[0];
+    KEEP_FRAME(frame);
+    if ((uintptr_t)frame - stack_bottom > NEAR_BOTTOM_BYTES) {
+        approach_bottom(frame);
+    } else {
+        large_frame_called = 1;
+        large_frame();
+    }
+    frame[1] = frame[0];
+    KEEP_FRAME(frame);
+}
+static void large_frame_entry(void *argument) {
+    (void)argument;
+    unsigned char start = 0;
+    approach_bottom(&start);
+}
+static int large_frame_stops(void) {
+    if (catch_faults()) return 1;
+    struct blorp_fiber *const first = blorp_fiber_create(large_frame_entry, NULL);
+    struct blorp_fiber *const second = blorp_fiber_create(large_frame_entry, NULL);
+    const int first_above = (uintptr_t)first > (uintptr_t)second;
+    struct blorp_fiber *const runner = first_above ? first : second;
+    struct blorp_fiber *const neighbour = first_above ? second : first;
+    guard_low = blorp_fiber_mapping(runner);
+    if ((uintptr_t)blorp_fiber_mapping(neighbour) + blorp_fiber_mapping_bytes != (uintptr_t)guard_low) {
+        fprintf(stderr, "the two fibers' stacks are not adjacent\n");
+        return NOT_ADJACENT;
+    }
+    canary_low = (unsigned char *)neighbour - BLORP_FIBER_FRAME_WORDS * sizeof(uintptr_t) - LARGE_FRAME_BYTES;
+    memset(canary_low, CANARY, LARGE_FRAME_BYTES);
+    stack_bottom = (uintptr_t)guard_low + BLORP_THREAD_GUARD_BYTES;
+    blorp_fiber_switch(thread, &runner->context);
+    fprintf(stderr, canary_intact() ? "a frame larger than the guard ran without a fault\n"
+                                    : "a frame larger than the guard wrote into the next fiber's stack\n");
     return GUARD_NO_FAULT;
 }
 
@@ -732,6 +808,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "depth") == 0) return depth();
     if (strcmp(mode, "deep_drop") == 0) return deep_drop();
     if (strcmp(mode, "overflow") == 0) return overflow();
+    if (strcmp(mode, "large_frame") == 0) return large_frame_stops();
     if (strcmp(mode, "scale") == 0) return scale();
     if (strcmp(mode, "cache") == 0) return cache();
     if (strcmp(mode, "backtrace") == 0) return backtraces();

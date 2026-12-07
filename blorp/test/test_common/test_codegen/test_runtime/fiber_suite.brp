@@ -6,7 +6,7 @@ import:
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME, RELEASE_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
     ../../../driver/file_access: write_file
-    ../../../driver/harness: ending, isolated, run_expecting
+    ../../../driver/harness: CCompiler, ending, isolated, run_expecting
     ../../../driver/reports: without_peak_heap
 
 
@@ -108,7 +108,7 @@ private record Ending {
 
 
 private func build_probe(
-    c_compiler: String,
+    c_compiler: CCompiler,
     directory: String,
     name: String,
     flags: List[String]
@@ -116,8 +116,8 @@ private func build_probe(
     executable = directory + "/" + name
 
     command ?= isolated(
-        c_compiler,
-        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread"]
+        c_compiler.path,
+        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", c_compiler.stack_probe]
             .concat(flags)
             .concat(["-I", directory, PROBE_SOURCE, "-o", executable]),
         COMPILE_TIMEOUT_MS
@@ -131,7 +131,7 @@ private func build_probe(
         Err("fiber native build: " + built.stderr)
 
 
-private func ready(c_compiler: String, directory: String) -> Result[Probes, String]:
+private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
     _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
     _ ?= write_file(directory + "/release_runtime.c", RELEASE_RUNTIME)
     _ ?= write_file(directory + "/thread_runtime.c", THREAD_RUNTIME)
@@ -265,6 +265,19 @@ private func drops_deep_chain(executable: String) -> Result[Void, String]:
         Err(run.mismatch("exited 0 and stderr [${DEEP_DROP_REPORT}]"))
 
 
+-- The large frame runs without fake stacks too: they would move the frames
+-- that carry the fiber to the end of its stack off it. The probe exits 0 from
+-- its fault handler only when the fault was in the guard and the canary at the
+-- base of the next fiber's stack is intact.
+private func stops_large_frame(executable: String) -> Result[Void, String]:
+    run ?= run_case(executable, ["large_frame"], False, False, None)
+
+    if run.ends_as(Exited(0), ""):
+        Ok(void)
+    else:
+        Err(run.mismatch("exited 0, faulting in the guard with the canary intact"))
+
+
 -- `mode` stops the program with `message`.
 private func stops(executable: String, mode: String, message: String) -> Bool:
     report(matches(executable, [mode], False, Signaled(ABORT_SIGNAL), message))
@@ -282,7 +295,7 @@ private func passes_each(probes: Probes, mode: String, counts: List[String]) -> 
     report(checked)
 
 
-func suite(c_compiler: String, directory: String) -> TestSuite:
+func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
     match ready(c_compiler, directory):
         Err(error):
             print_error(error)
@@ -312,6 +325,12 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
                     (
                         "running past a fiber's stack faults in its guard",
                         func(): passes_on_both(probes, "overflow")
+                    ),
+                    (
+                        "a frame four times the guard's size faults in the guard and leaves the next fiber's stack as it was",
+                        func(): report(stops_large_frame(sanitized)).and(
+                            report(stops_large_frame(probes.optimized))
+                        )
                     ),
                     (
                         "10,000 fibers are created, switched through and destroyed with no allocation",

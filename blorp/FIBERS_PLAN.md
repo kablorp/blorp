@@ -1740,15 +1740,18 @@ before 5b, since user code runs on fibers from 5b on:
 - **A. Stack probing** in every C build of a program that may run fibers or
   threads. Make's `STACK_PROBE_FLAG` is `-fstack-check` on Darwin, where
   Apple clang skips its default probes under ASan, and
-  `-fstack-clash-protection` elsewhere. It comes with a fiber case whose
-  oversized frame must fault in the guard.
+  `-fstack-clash-protection` elsewhere; `blorp run` picks the same by its
+  host. It comes with a fiber case whose oversized frame must fault in the
+  guard, after its call, with the next stack's canary intact. Both reviews'
+  fixes are in; it lands with C.
 - **B. The race tests reject a stale outcome:** an outcome encodes its
-  generation and party.
+  generation and party. Landed as `5624ebccd`.
 - **C. A ThreadSanitizer gate in CI:** `make -C blorp test-runtime-tsan`.
+  Its review's fixes are in progress.
 
-They are on origin's `land/fiber-safety` (A `8c877f395`, B `cac4e7fb5`, C
-`4afb6754c`). Both reviews' findings, and the steps to land them, are in the
-main checkout's ignored `build/concurrency/HANDOFF-2026-12-02.md`.
+A and C are on `claude/fiber-safety`, rebased onto main. Both reviews'
+findings, and the steps to land them, are in the main checkout's ignored
+`build/concurrency/HANDOFF-2026-12-02.md`.
 
 **5c gains idle helper retirement.** Blocking helpers never exit and each
 keeps two descriptors, so a burst raises the footprint for good, and macOS's

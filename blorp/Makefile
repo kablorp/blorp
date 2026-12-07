@@ -23,6 +23,19 @@ BLORP_COMPILER_C := blorp/build/blorp.c
 # Debug with TEST_COMPILER_FLAGS=-O0.
 TEST_COMPILER_FLAGS := -O2
 TEST_COMPILER_LIBRARIES := -lm -lpthread
+# Stack probing, for every C build of a program that may run fibers or threads:
+# a frame larger than a page touches each page as it grows, so a frame larger
+# than the guard below a fiber's or pool thread's stack faults in the guard
+# instead of stepping over it (CONCURRENCY_PLAN.md, "Stack overflow"). GCC and
+# Clang on Linux spell it -fstack-clash-protection. Apple's clang spells it
+# -fstack-check, on by default except under AddressSanitizer, and under -Werror
+# refuses the Linux spelling as unused. The compiler's own links and the test
+# driver's leave it out: neither starts a fiber or thread. The spelling follows
+# the host, which is the target of every build here, since each is run here.
+# On macOS it assumes Apple's clang: Homebrew's LLVM clang accepts -fstack-check
+# and ignores it, which the fiber suite's large-frame case reports. Set
+# STACK_PROBE_FLAG on the command line for another compiler.
+STACK_PROBE_FLAG := $(if $(filter Darwin,$(shell uname -s)),-fstack-check,-fstack-clash-protection)
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
@@ -40,7 +53,7 @@ TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 EMBED_LIBRARY := build/generated/embed_library
 EMBEDDED_LIBRARY := build/generated/embedded_library.brp
 
-.PHONY: compiler generate-compiler link-compiler example test format-check test-target-components test-compiler link-test-compiler test-e2e build-test-driver
+.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e build-test-driver
 
 # Links the test compiler too, so that a test target run after `make compiler`
 # tests this C, not whatever test compiler an earlier build left.
@@ -80,9 +93,13 @@ example: compiler
 	@mkdir -p build
 	@cd .. && "$(BLORP_COMPILER)" compile blorp/test/test_compile/fixtures/return/zero.brp \
 		--library-root blorp/standard_library -o blorp/build/return_zero.c
-	@"$(BLORP_CC)" -std=c11 -Wall -Wextra -Werror -pedantic -O0 \
+	@"$(BLORP_CC)" -std=c11 -Wall -Wextra -Werror -pedantic -O0 $(STACK_PROBE_FLAG) \
 		build/return_zero.c -o build/return_zero
 	@build/return_zero
+
+# Prints STACK_PROBE_FLAG, for the builds CI runs outside Make.
+stack-probe-flag:
+	@echo '$(STACK_PROBE_FLAG)'
 
 # Straight-line shell that gives the test recipes absolute tool paths.
 define RESOLVE_TEST_TOOLS
@@ -149,7 +166,7 @@ build-test-driver:
 test-target-components: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" components "$$compiler_path" "$$cc_path" \
-			$(TEST_COMPILER_LIBRARIES) -- $(TARGET_COMPONENT_SOURCES)
+			"$(STACK_PROBE_FLAG)" $(TEST_COMPILER_LIBRARIES) -- $(TARGET_COMPONENT_SOURCES)
 
 # Each e2e run builds once and passes its binary to its fixture groups.
 test-compiler: generate-compiler
@@ -164,4 +181,5 @@ link-test-compiler:
 test-e2e: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$$temporary_parent"
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
+			"$$temporary_parent"
