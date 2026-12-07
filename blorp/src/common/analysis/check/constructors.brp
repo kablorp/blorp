@@ -18,7 +18,7 @@ import:
         ParsedUnionVariant,
         PatternHead(BareHead, QualifiedHead, UnionVariantHead)
     ../../utils/results: first_error, translated_list
-    ../ids: RecordId, UnionId, VariantId
+    ../ids: DeclarationInventory, RecordId, UnionId, VariantId
     ../namespace/namespace:
         AliasedModule,
         Namespace,
@@ -32,6 +32,7 @@ import:
         CheckError,
         ExpectedTypeSite(SourceAnnotation),
         CallError(ArgumentTypeMismatch),
+        ResourceUse(ResourceResult),
         MatchError(UnimportedConstructorPattern, WrongUnionPattern),
         QualifierKind(RecordQualifier, ConstantQualifier, BuiltinTypeQualifier, TraitQualifier),
         QualifiedError(QualifiedVariantNotOffered),
@@ -116,6 +117,7 @@ import:
         WrittenUses(OneUse, QualifiedUses),
         name_use,
         union_use
+    ./resource_types: declared_resource, refuse
 
 
 -- Construction reads declarations and module visibility, never a body owner.
@@ -474,6 +476,67 @@ pure func resolve_union_variant(
     match context.union_named(written.union_name.id):
         Ok(owner): context.variant_of_union(owner, written, use)
         Err(problem): Err(constructor_error(written.union_name.span, problem))
+
+
+-- A payload-taking variant admitted as a first-class pure constructor function.
+record DeclaredVariantCallable {
+    variant: VariantId,
+    owner: UnionId,
+    parameters: List[TypeParameterId],
+    fields: List[TypeUse]
+}
+
+
+-- Checks whether `variant` can be used as a constructor function: enforces
+-- `private_create` unconditionally first, returns `Ok(None)` for payload-free
+-- variants (which remain values, not 0-arg functions), and rejects `resource`
+-- unions because a resource cannot be returned from a callable.
+pure func variant_callable_contract(
+    context: ConstructionContext,
+    variant: VariantId,
+    inventory: DeclarationInventory,
+    span: Span
+) -> Result[Option[DeclaredVariantCallable], CheckError]:
+    _: Void ?= context.refuse_foreign_private_create(variant, span)
+    owner = variant.variant_owner()
+    declared ?= context.declared_variant_contract(owner, variant, span)
+    contract ?= declared.or_checker_invariant(span, InvalidCheckedUnion(owner))
+
+    if contract.fields.is_empty():
+        Ok(None)
+    else:
+        UnionAggregate(owner)
+            .declared_resource(inventory, span)
+            .refuse(span, ResourceResult)
+            .map(pure func(_) -> Option[DeclaredVariantCallable]:
+                Some({
+                    variant = variant,
+                    owner = owner,
+                    parameters = contract.parameters,
+                    fields = contract.fields
+                })
+            )
+
+
+-- Whether `expected` resolves to the union `owner` itself (e.g. `x: Option[Int] = Some`),
+-- in which case an uncalled payload-taking variant keeps the missing-argument diagnostic.
+pure func expects_variant_owner(
+    expected: Option[InferenceType],
+    owner: UnionId,
+    slots: List[InferenceSlot],
+    span: Span
+) -> Result[Bool, CheckError]:
+    match expected:
+        None:
+            Ok(False)
+        Some(term):
+            term
+                .inference_head(slots, span)
+                .map(pure func(head: InferenceType) -> Bool:
+                    match head.inference_shape():
+                        InferredNominal(UnionAggregate(expected_owner), _): expected_owner == owner
+                        _: False
+                )
 
 
 -- `Union.Variant` in a value: the same planning as `alias.Variant`, with the

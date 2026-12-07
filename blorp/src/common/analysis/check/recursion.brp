@@ -9,7 +9,7 @@ import:
         Span,
         Purity,
         compiler_span
-    ../ids: FunctionId, TraitId, TraitMethodId
+    ../ids: FunctionId, TraitId, TraitMethodId, VariantId, union_number
     ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, RecordHead, UnionHead)
     ./declarations: Substitution, substitute_type
     ./errors:
@@ -39,7 +39,8 @@ import:
             DerivedEqualityBody,
             DerivedTupleEquality,
             DebugFormatBody,
-            InitializerBody
+            InitializerBody,
+            VariantConstructorBody
         ),
         AggregateId(RecordAggregate, UnionAggregate),
         ImplementationHead(NamedHead, TupleHead),
@@ -68,6 +69,7 @@ import:
         CallableChoice(
             MethodCallable,
             NamedCallable,
+            VariantCallable,
             ForwardedCallable,
             LambdaCallable,
             StoredCallable
@@ -76,11 +78,13 @@ import:
         CheckedExpr,
         CheckedForm(MakeCallable, InvokeFunction, Match),
         CheckedFunction,
+        CheckedUnion,
         CheckedLambda,
         CheckedConstant,
         CheckedStatement,
         TypeParameterId,
         TypeParameterOwner(FunctionDeclaration, TupleDeclaration),
+        TraitRequirement,
         accepted_method,
         TypeRef(TupleType, CallableType, NominalType, ListType, ParameterType),
         statement_expressions,
@@ -588,7 +592,7 @@ private pure func append_method_dependencies(
                             origins,
                             span
                         )
-                    LambdaBody(_) | DebugFormatBody | InitializerBody(_):
+                    LambdaBody(_) | DebugFormatBody | InitializerBody(_) | VariantConstructorBody(_):
                         void
 
                 position = position + 1
@@ -714,9 +718,12 @@ private pure func append_choice_dependencies(
     span: Span
 ) -> List[ParameterDependency]:
     match choice:
-        MethodCallable(method): previous.append_method_dependencies(method, traits, automatic, span)
-        NamedCallable(id, types): previous.append_named_dependencies(id, types, automatic, span)
-        ForwardedCallable(_) | StoredCallable(_) | LambdaCallable(_, _): previous
+        MethodCallable(method):
+            previous.append_method_dependencies(method, traits, automatic, span)
+        NamedCallable(id, types):
+            previous.append_named_dependencies(id, types, automatic, span)
+        VariantCallable(_, _) | ForwardedCallable(_) | StoredCallable(_) | LambdaCallable(_, _):
+            previous
 
 
 private pure func append_call_dependencies(
@@ -1133,22 +1140,17 @@ private pure func unavailable_goal(
         None: Ok(blocked)
 
 
-private pure func unavailable_named(
-    functions: List[CheckedFunction],
+private pure func unavailable_requirements(
+    requirements: List[TraitRequirement],
     traits: AcceptedTraits,
     unavailable: List[AggregateId],
-    id: FunctionId,
     arguments: List[TypeRef],
     span: Span
 ) -> Result[Bool, CheckError]:
-    function ?= functions
-        .get(id.function_number())
-        .or_checker_invariant(span, InvalidFunctionContract)
-
     var blocked: Bool = False
     var invalid: Option[CheckError] = None
 
-    for required in function.signature.requirements:
+    for required in requirements:
         substitution: Substitution = {
             owner = required.parameter.parameter_owner(),
             values = arguments
@@ -1170,8 +1172,43 @@ private pure func unavailable_named(
         None: Ok(blocked)
 
 
+private pure func unavailable_named(
+    functions: List[CheckedFunction],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    id: FunctionId,
+    arguments: List[TypeRef],
+    span: Span
+) -> Result[Bool, CheckError]:
+    function ?= functions
+        .get(id.function_number())
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    function.signature.requirements.unavailable_requirements(traits, unavailable, arguments, span)
+
+
+private pure func unavailable_variant(
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    variant: VariantId,
+    arguments: List[TypeRef],
+    span: Span
+) -> Result[Bool, CheckError]:
+    declaration ?= unions
+        .get(
+            variant
+                .variant_owner()
+                .union_number()
+        )
+        .or_checker_invariant(span, InvalidFunctionContract)
+
+    declaration.requirements.unavailable_requirements(traits, unavailable, arguments, span)
+
+
 private pure func unavailable_choice(
     functions: List[CheckedFunction],
+    unions: List[CheckedUnion],
     traits: AcceptedTraits,
     unavailable: List[AggregateId],
     choice: CallableChoice,
@@ -1189,6 +1226,8 @@ private pure func unavailable_choice(
             )
         NamedCallable(id, arguments):
             functions.unavailable_named(traits, unavailable, id, arguments, span)
+        VariantCallable(variant, arguments):
+            unions.unavailable_variant(traits, unavailable, variant, arguments, span)
         ForwardedCallable(_) | StoredCallable(_) | LambdaCallable(_, _):
             Ok(False)
 
@@ -1206,6 +1245,7 @@ private pure func earlier_unproven(previous: Option[CheckError], span: Span) -> 
 
 private pure func unavailable_uses(
     functions: List[CheckedFunction],
+    unions: List[CheckedUnion],
     traits: AcceptedTraits,
     unavailable: List[AggregateId],
     calls: List[CheckedCall],
@@ -1240,7 +1280,7 @@ private pure func unavailable_uses(
                 ValueOperand(_):
                     void
                 CallableOperand(_, choice, span):
-                    match functions.unavailable_choice(traits, unavailable, choice, span):
+                    match functions.unavailable_choice(unions, traits, unavailable, choice, span):
                         Err(error): invalid = Some(error)
                         Ok(True): first = first.earlier_unproven(span)
                         Ok(False): void
@@ -1248,7 +1288,7 @@ private pure func unavailable_uses(
     for value in requests:
         match value.form:
             MakeCallable(choice):
-                match functions.unavailable_choice(traits, unavailable, choice, value.span):
+                match functions.unavailable_choice(unions, traits, unavailable, choice, value.span):
                     Err(error): invalid = Some(error)
                     Ok(True): first = first.earlier_unproven(value.span)
                     Ok(False): void
@@ -1301,6 +1341,7 @@ private pure func blocked_by_unavailable_equality(
 pure func finalize_trait_instances(
     constants: List[CheckedConstant],
     functions: List[CheckedFunction],
+    unions: List[CheckedUnion],
     lambdas: List[CheckedLambda],
     traits: AcceptedTraits,
     initially_unavailable: List[AggregateId]
@@ -1325,6 +1366,7 @@ pure func finalize_trait_instances(
                                 .not()
                         ):
                             match functions.unavailable_uses(
+                                unions,
                                 traits,
                                 unavailable,
                                 body_calls([], template.body),
@@ -1354,6 +1396,7 @@ pure func finalize_trait_instances(
         for constant in constants:
             if first.is_none():
                 match functions.unavailable_uses(
+                    unions,
                     traits,
                     unavailable,
                     constant.value.expression_calls(),
@@ -1365,6 +1408,7 @@ pure func finalize_trait_instances(
         for function in functions:
             if first.is_none():
                 match functions.unavailable_uses(
+                    unions,
                     traits,
                     unavailable,
                     function.function_calls(),
@@ -1376,6 +1420,7 @@ pure func finalize_trait_instances(
         for lambda in lambdas:
             if first.is_none():
                 match functions.unavailable_uses(
+                    unions,
                     traits,
                     unavailable,
                     lambda.lambda_calls(),

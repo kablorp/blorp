@@ -1,0 +1,1052 @@
+---
+Union constructors as first-class pure functions in check: bare, union-qualified
+and alias-qualified payload-taking variants; generic inference, bounds,
+permissions, resources, private_create/private visibility, postfixes, and
+LSP name_uses. Each rejection marks its expected span with `[[` and `]]`.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/bodies: resolve_functions
+    ../../../../src/common/analysis/check/callable_types: nominal_callable_facts
+    ../../../../src/common/analysis/check/check: analyze, check, name_uses
+    ../../../../src/common/analysis/check/constants: constant_annotations, constant_headers
+    ../../../../src/common/analysis/check/declarations: validate_declarations
+    ../../../../src/common/analysis/check/errors: CheckError, namespace_rejection
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/name_uses:
+        Referent(ModuleReferent, TypeReferent, VariantReferent)
+    ../../../../src/common/analysis/check/receiver_clashes: admit_receivers
+    ../../../../src/common/analysis/check/recursion: finalize_trait_instances
+    ../../../../src/common/analysis/check/render: render_check_error, render_failure
+    ../../../../src/common/analysis/check/traits as traits
+    ../../../../src/common/analysis/ids: inventory_records
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/analysis/namespace/namespace: build_namespace, namespace_problem_span
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/input: accepted_traits, prepare_signatures
+    ../../../support/module_input: ModuleInput, parse_modules
+    ../../../support/text_search: find_text
+    ../../../support/variant_inputs: compiles, rejects
+
+
+private HELPERS: String =
+    |union Box[a]:
+    |    Full(a)
+    |    Empty
+    |union Pair:
+    |    Both(Int, String)
+    |union Choice[a, b]:
+    |    Left(a)
+    |    Right(b)
+    |union Shape:
+    |    Circle(Int)
+    |    Square(Int)
+    |    Blank
+    |pure func apply(x: a, f: pure (a) -> b) -> b:
+    |    f(x)
+    |func apply_impure(x: a, f: (a) -> b) -> b:
+    |    f(x)
+    |pure func apply2(x: a, y: b, f: pure (a, b) -> c) -> c:
+    |    f(x, y)
+    |pure func identity(x: a) -> a:
+    |    x
+    |
+
+
+private EXPORTED_SHAPES: String =
+    |union Shape:
+    |    Circle(Int)
+    |    Square(Int)
+    |    Blank
+    |union Box[a]:
+    |    Full(a)
+    |    Empty
+    |union Validated[a]:
+    |    private_create Valid(a)
+    |    private Hidden(a)
+    |    private_create SealedTag
+    |    Invalid(String)
+    |pure func validate(value: a) -> Validated[a]:
+    |    Valid(value)
+    |
+
+
+func test_bare_union_and_alias_constructors_work_as_callbacks_and_locals() -> Bool:
+    root: String =
+        |import:
+        |    ./email as mod: Box(Full), Shape(Circle)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |pure func wrap_all(x: a) -> Box[a]:
+        |    apply(x, Full)
+        |pure func make_wrapper() -> pure (a) -> Box[a]:
+        |    Box.Full
+        |union OwnSealed:
+        |    private_create Created(Int)
+        |    private Secret(Int)
+        |WRAP: pure (Int) -> Box[Int] = Full
+        |QUAL_WRAP: pure (Int) -> Box[Int] = Box.Full
+        |ALIAS_WRAP: pure (Int) -> Box[Int] = mod.Full
+        |func main() -> Int:
+        |    a: Box[Int] = apply(1, Full)
+        |    b: Box[Int] = apply(2, Box.Full)
+        |    c: Box[Int] = apply(3, mod.Full)
+        |    own1 = apply(1, Created)
+        |    own2 = apply(2, OwnSealed.Created)
+        |    own3 = apply(3, Secret)
+        |    own4 = apply(4, OwnSealed.Secret)
+        |    f = Circle
+        |    g = Shape.Circle
+        |    h = mod.Circle
+        |    s1 = f(1)
+        |    s2 = g(2)
+        |    s3 = h(3)
+        |    k: pure (Int) -> Box[Int] = Full
+        |    m: (Int) -> Box[Int] = Full
+        |    var mv: pure (Int) -> Box[Int] = Full
+        |    r1 = WRAP(4)
+        |    r2 = QUAL_WRAP(5)
+        |    r3 = ALIAS_WRAP(6)
+        |    r4 = wrap_all(7)
+        |    r5 = k(8)
+        |    r6 = m(9)
+        |    r7 = mv(10)
+        |    0
+        |
+
+    allow Console:
+        compiles(root, EXPORTED_SHAPES)
+
+
+func test_multi_field_generic_and_unannotated_inference() -> Bool:
+    root: String = (
+        HELPERS
+        +
+        |pure func wrap_in_box(x: a) -> Box[a]:
+        |    apply(x, Full)
+        |func main() -> Int:
+        |    p = apply2(1, "hi", Both)
+        |    q = apply2(2, "yo", Pair.Both)
+        |    b = apply(42, Full)
+        |    w = apply_impure(42, Full)
+        |    f = identity(Circle)
+        |    s = f(5)
+        |    res: Choice[Int, String] = apply(1, Left)
+        |    0
+        |
+    )
+
+    allow Console:
+        compiles(root, "")
+
+
+func test_owning_union_expected_keeps_field_count_mismatch() -> Bool:
+    bare: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x: Box[Int] = [[Full]]
+        |    0
+        |
+    )
+
+    qualified: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x: Box[Int] = Box.[[Full]]
+        |    0
+        |
+    )
+
+    aliased: String =
+        |import:
+        |    ./email as mod: Box
+        |func main() -> Int:
+        |    x: Box[Int] = mod.[[Full]]
+        |    0
+        |
+
+    msg = "constructor field count does not match its declaration"
+    help = "expected 1 fields, got 0; pass one expression per declared field"
+
+    allow Console:
+        rejects("", bare, msg, help)
+            .and(rejects("", qualified, msg, help))
+            .and(rejects(EXPORTED_SHAPES, aliased, msg, help))
+
+
+func test_unconstrained_generic_constructor_function_needs_expected_type() -> Bool:
+    bare: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    f = [[Full]]
+        |    0
+        |
+    )
+
+    qualified: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    f = [[Box.Full]]
+        |    0
+        |
+    )
+
+    partial: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x = apply(1, [[Left]])
+        |    0
+        |
+    )
+
+    allow Console:
+        rejects(
+            "",
+            bare,
+            "constructor function Box.Full needs an expected type",
+            "add a callable type annotation or pass Box.Full to a typed callable parameter"
+        )
+            .and(
+                rejects(
+                    "",
+                    qualified,
+                    "constructor function Box.Full needs an expected type",
+                    "add a callable type annotation or pass Box.Full to a typed callable parameter"
+                )
+            )
+            .and(
+                rejects(
+                    "",
+                    partial,
+                    "constructor function Choice.Left needs an expected type",
+                    "add a callable type annotation or pass Choice.Left to a typed callable parameter"
+                )
+            )
+
+
+func test_unrelated_expected_type_reports_type_mismatch() -> Bool:
+    concrete: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x: Int = [[Circle]]
+        |    0
+        |
+    )
+
+    generic: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x: Int = [[Full]]
+        |    0
+        |
+    )
+
+    allow Console:
+        rejects(
+            "",
+            concrete,
+            "expression does not match the expected type",
+            "use an expression of type Int here"
+        ).and(
+            rejects(
+                "",
+                generic,
+                "expression does not match the expected type",
+                "use an expression of type Int here"
+            )
+        )
+
+
+func test_payload_free_variant_is_not_a_function() -> Bool:
+    root: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    f: pure () -> Shape = [[Blank]]
+        |    0
+        |
+    )
+
+    allow Console:
+        rejects(
+            "",
+            root,
+            "variant does not belong to the expected type",
+            "use an expression of type pure () -> Shape here"
+        )
+
+
+func test_postfixes_on_uncalled_constructors_terminate_with_clear_errors() -> Bool:
+    field_access: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x = Circle.[[x]]
+        |    0
+        |
+    )
+
+    tuple_index: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x = Circle[ [[0]] ]
+        |    0
+        |
+    )
+
+    union_receiver: String = (
+        HELPERS
+        +
+        |pure func unwrap_or(box: Box[Int], fallback: Int) -> Int:
+        |    match box:
+        |        Full(v): v
+        |        Empty: fallback
+        |func main() -> Int:
+        |    x = [[Full]].unwrap_or(0)
+        |    0
+        |
+    )
+
+    payload_free_ok: String = (
+        HELPERS
+        +
+        |pure func is_blank(shape: Shape) -> Int:
+        |    match shape:
+        |        Blank: 1
+        |        _: 0
+        |func main() -> Int:
+        |    Shape.Blank.is_blank()
+        |
+    )
+
+    allow Console:
+        rejects(
+            "",
+            field_access,
+            "field access requires a record value",
+            "read a declared record field, or use parentheses for a UFCS function call"
+        )
+            .and(
+                rejects(
+                    "",
+                    tuple_index,
+                    "indexed field access requires a tuple",
+                    "use a tuple value with a literal index, such as value[0]"
+                )
+            )
+            .and(
+                rejects(
+                    "",
+                    union_receiver,
+                    "constructor field count does not match its declaration",
+                    "expected 1 fields, got 0; pass one expression per declared field"
+                )
+            )
+            .and(compiles(payload_free_ok, ""))
+
+
+func test_foreign_private_create_cannot_be_used_as_a_function() -> Bool:
+    bare_cb: String =
+        |import:
+        |    ./email: Validated(Valid)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, [[Valid]])
+        |    0
+        |
+
+    bare_local: String =
+        |import:
+        |    ./email: Validated(Valid)
+        |func main() -> Int:
+        |    f: pure (Int) -> Validated[Int] = [[Valid]]
+        |    0
+        |
+
+    qualified: String =
+        |import:
+        |    ./email: Validated
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, Validated.[[Valid]])
+        |    0
+        |
+
+    aliased: String =
+        |import:
+        |    ./email as mod
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, mod.[[Valid]])
+        |    0
+        |
+
+    unimported_cb: String =
+        |import:
+        |    ./email: Validated
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, [[Valid]])
+        |    0
+        |
+
+    in_constant: String =
+        |import:
+        |    ./email: Validated(Valid)
+        |WRAP: pure (Int) -> Validated[Int] = [[Valid]]
+        |func main() -> Int:
+        |    0
+        |
+
+    msg = "Validated.Valid can only be created in module ./email"
+    help = "build the Validated with a function ./email exports, such as validate"
+
+    allow Console:
+        rejects(EXPORTED_SHAPES, bare_cb, msg, help)
+            .and(rejects(EXPORTED_SHAPES, bare_local, msg, help))
+            .and(rejects(EXPORTED_SHAPES, qualified, msg, help))
+            .and(rejects(EXPORTED_SHAPES, aliased, msg, help))
+            .and(rejects(EXPORTED_SHAPES, unimported_cb, msg, help))
+            .and(rejects(EXPORTED_SHAPES, in_constant, msg, help))
+
+
+func test_ambiguous_bare_variant_in_callback_position_reports_union_hint() -> Bool:
+    root: String =
+        |union First:
+        |    Shared(Int)
+        |union Second:
+        |    Shared(Int)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, [[Shared]])
+        |    0
+        |
+
+    allow Console:
+        rejects(
+            "",
+            root,
+            "Shared is a variant of several unions in scope: First, Second",
+            "write it through one of them: First.Shared, Second.Shared"
+        )
+
+
+func test_resource_union_constructor_cannot_be_a_function() -> Bool:
+    local_use: String =
+        |resource union Reader:
+        |    private Underlying(Int)
+        |func main() -> Int:
+        |    f = [[Underlying]]
+        |    0
+        |
+
+    constant_use: String =
+        |resource union Reader:
+        |    private Underlying(Int)
+        |pure func drop_cb(f: pure (Int) -> u) -> Int:
+        |    0
+        |LEAK: Int = drop_cb([[Underlying]])
+        |func main() -> Int:
+        |    LEAK
+        |
+
+    inferred_generic: String =
+        |resource union Reader:
+        |    private Underlying(Int)
+        |union Box[a]:
+        |    Full(a)
+        |func drop_applied(x: a, f: (a) -> b) -> Int:
+        |    0
+        |func with_reader(r: Reader) -> Int:
+        |    [[drop_applied]](r, Full)
+        |func main() -> Int:
+        |    0
+        |
+
+    constant_inferred_generic: String =
+        |resource union Reader:
+        |    private Underlying(Int)
+        |union Box[a]:
+        |    Full(a)
+        |pure func drop_applied(x: a, f: pure (a) -> b) -> Int:
+        |    0
+        |BAD: Int = [[drop_applied]](Reader.Underlying(1), Full)
+        |func main() -> Int:
+        |    BAD
+        |
+
+    allow Console:
+        rejects(
+            "",
+            local_use,
+            "the resource type Reader cannot be returned",
+            "consume the resource inside its scope and return an ordinary value instead"
+        )
+            .and(
+                rejects(
+                    "",
+                    constant_use,
+                    "the resource type Reader cannot be returned",
+                    "consume the resource inside its scope and return an ordinary value instead"
+                )
+            )
+            .and(
+                rejects(
+                    "",
+                    inferred_generic,
+                    "generic parameters and containers cannot mention the resource type Reader",
+                    "the inferred type here is Reader; call functions that take a Reader directly instead"
+                )
+            )
+            .and(
+                rejects(
+                    "",
+                    constant_inferred_generic,
+                    "generic parameters and containers cannot mention the resource type Reader",
+                    "the inferred type here is Reader; call functions that take a Reader directly instead"
+                )
+            )
+
+
+func test_bounded_generic_union_constructor_proves_bounds() -> Bool:
+    valid_bound: String =
+        |trait Key:
+        |    pure func key_id(self: Self) -> Int
+        |implements Key for Int:
+        |    pure func key_id(self: Self) -> Int:
+        |        self
+        |union Keyed[t: Key]:
+        |    Entry(t)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, Entry)
+        |    0
+        |
+
+    missing_bound: String =
+        |trait Key:
+        |    pure func key_id(self: Self) -> Int
+        |record Plain {
+        |    value: Int
+        |}
+        |union Keyed[t: Key]:
+        |    Entry(t)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    p: Plain = { value = 1 }
+        |    r = apply(p, [[Entry]])
+        |    0
+        |
+
+    allow Console:
+        compiles(valid_bound, "").and(
+            rejects(
+                "",
+                missing_bound,
+                "Keyed[Plain] requires Plain: Key",
+                "implement Key for Plain, or use a type that implements it"
+            )
+        )
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT_PATH: String = "blorp/build/constructor_fn_tests/main.brp"
+
+
+private func check_with_stdlib(source: String) -> Result[Void, String]:
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            ROOT_PATH,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = ROOT_PATH, contents = source }],
+            None
+        ):
+            Err(LoadingFailed(failure)):
+                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+            Err(_):
+                Err("source load rejected")
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): Ok(void)
+                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func stdlib_compiles(source: String) -> Bool:
+    match check_with_stdlib(source):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func stdlib_rejects_containing(source: String, expected: List[String]) -> Bool:
+    match check_with_stdlib(source):
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted permission test")
+
+            False
+        Err(rendered):
+            var ok: Bool = True
+
+            for part in expected:
+                if find_text(rendered, part, 0).is_none():
+                    ok = False
+
+                    allow Console:
+                        print_error("missing `${part}` in:\n${rendered}")
+
+            ok
+
+
+func test_callable_payload_permissions_flow_through_constructor_function() -> Bool:
+    stored_denied: String =
+        |union Action:
+        |    Do(() -> Void)
+        |func speak() -> Void:
+        |    print("hi")
+        |func main() -> Int:
+        |    f = Action.Do
+        |    a = f(speak)
+        |    match a:
+        |        Do(cb): cb()
+        |    0
+        |
+
+    callback_denied: String =
+        |union Action:
+        |    Do(() -> Void)
+        |func speak() -> Void:
+        |    print("hi")
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    a = apply(speak, Action.Do)
+        |    match a:
+        |        Do(cb): cb()
+        |    0
+        |
+
+    map_denied: String =
+        |union Action:
+        |    Do(() -> Void)
+        |func speak() -> Void:
+        |    print("hi")
+        |func main() -> Int:
+        |    actions = [speak].map(Action.Do)
+        |    for a in actions:
+        |        match a:
+        |            Do(cb): cb()
+        |    0
+        |
+
+    allowed_all: String =
+        |union Action:
+        |    Do(() -> Void)
+        |func speak() -> Void:
+        |    print("hi")
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    f = Action.Do
+        |    a1 = f(speak)
+        |    a2 = apply(speak, Action.Do)
+        |    actions = [speak].map(Action.Do)
+        |    allow Console:
+        |        match a1:
+        |            Do(cb): cb()
+        |        match a2:
+        |            Do(cb): cb()
+        |        for a in actions:
+        |            match a:
+        |                Do(cb): cb()
+        |    0
+        |
+
+    stdlib_compiles(allowed_all)
+        .and(stdlib_rejects_containing(stored_denied, ["Console"]))
+        .and(stdlib_rejects_containing(callback_denied, ["Console"]))
+        .and(stdlib_rejects_containing(map_denied, ["Console"]))
+
+
+func test_foreign_private_and_payload_free_private_create() -> Bool:
+    qualified_private: String =
+        |import:
+        |    ./email: Validated
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, Validated.[[Hidden]])
+        |    0
+        |
+
+    aliased_private: String =
+        |import:
+        |    ./email as mod
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    r = apply(1, mod.[[Hidden]])
+        |    0
+        |
+
+    payload_free_value: String =
+        |import:
+        |    ./email: Validated(SealedTag)
+        |func main() -> Int:
+        |    x: Validated[Int] = [[SealedTag]]
+        |    0
+        |
+
+    payload_free_cb: String =
+        |import:
+        |    ./email: Validated(SealedTag)
+        |func main() -> Int:
+        |    f: pure () -> Validated[Int] = [[SealedTag]]
+        |    0
+        |
+
+    allow Console:
+        rejects(
+            EXPORTED_SHAPES,
+            qualified_private,
+            "Validated.Hidden is private to module ./email",
+            "build the Validated with a function ./email exports, such as validate"
+        )
+            .and(
+                rejects(
+                    EXPORTED_SHAPES,
+                    aliased_private,
+                    "mod.Hidden is private to module ./email",
+                    "build the Validated with a function ./email exports, such as validate"
+                )
+            )
+            .and(
+                rejects(
+                    EXPORTED_SHAPES,
+                    payload_free_value,
+                    "Validated.SealedTag can only be created in module ./email",
+                    "build the Validated with a function ./email exports, such as validate"
+                )
+            )
+            .and(
+                rejects(
+                    EXPORTED_SHAPES,
+                    payload_free_cb,
+                    "Validated.SealedTag can only be created in module ./email",
+                    "build the Validated with a function ./email exports, such as validate"
+                )
+            )
+
+
+func test_arity_mismatch_generic_identity_and_impure_var() -> Bool:
+    arity_mismatch: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    r = apply(1, [[Both]])
+        |    0
+        |
+    )
+
+    identity_union_mismatch: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    x: Box[Int] = identity([[Full]])
+        |    0
+        |
+    )
+
+    impure_var: String = (
+        HELPERS
+        +
+        |func main() -> Int:
+        |    var [[f]]: (Int) -> Box[Int] = Full
+        |    0
+        |
+    )
+
+    allow Console:
+        rejects(
+            "",
+            arity_mismatch,
+            "argument type does not match the parameter type",
+            "use an expression of type pure (Int) -> b here"
+        )
+            .and(
+                rejects(
+                    "",
+                    identity_union_mismatch,
+                    "constructor field count does not match its declaration",
+                    "expected 1 fields, got 0; pass one expression per declared field"
+                )
+            )
+            .and(
+                rejects(
+                    "",
+                    impure_var,
+                    "`var` cannot hold a value containing an impure function",
+                    "remove `var` to make this binding immutable, or use a `pure` function type"
+                )
+            )
+
+
+private pure func finalize_after_record_removal(parsed: ParsedProgram) -> Result[Void, CheckError]:
+    contents = parsed_contents(parsed)
+
+    namespace ?= build_namespace(parsed).map_err(
+        pure func(problem): namespace_rejection(namespace_problem_span(problem), problem)
+    )
+
+    declared ?= validate_declarations(contents, namespace)
+    declarations = declared.declarations
+    prepared ?= prepare_signatures(parsed, namespace)
+    availability ?= accepted_traits(parsed, namespace, prepared, declarations)
+    annotations ?= constant_annotations(contents, namespace)
+
+    receivers ?= admit_receivers(
+        namespace,
+        prepared.signatures.functions,
+        contents.modules.length(),
+        contents.dependency_order,
+        contents.implicit_sources,
+        traits.accepted_traits(availability)
+    )
+
+    headers ?= constant_headers(contents, annotations.types)
+
+    bodies ?= resolve_functions(
+        prepared.signatures.functions,
+        contents.modules,
+        False,
+        False,
+        False,
+        declarations,
+        declarations.nominal_callable_facts(),
+        contents.declarations,
+        namespace,
+        receivers,
+        headers,
+        availability,
+        prepared.designated.result,
+        prepared.designated.boolean,
+        prepared.designated.option,
+        None,
+        None,
+        None
+    )
+
+    removed: List[model.AggregateId] = inventory_records(contents.declarations).map(
+        pure func(row): model.RecordAggregate(row.id)
+    )
+
+    final ?= finalize_trait_instances(
+        bodies.constants,
+        bodies.functions,
+        declarations.unions,
+        bodies.lambdas,
+        traits.accepted_traits(availability),
+        removed
+    )
+
+    Ok(void)
+
+
+func test_removed_auto_equatable_rejects_bounded_variant_callable() -> Bool:
+    source: String =
+        |record Item {
+        |    value: Int
+        |}
+        |union EqBox[t: Equatable]:
+        |    Boxed(t)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    item: Item = { value = 1 }
+        |    r = apply(item, Boxed)
+        |    0
+        |
+
+    allow FileRead, Environment:
+        match load_program_with_sources(
+            ROOT_PATH,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = ROOT_PATH, contents = source }],
+            None
+        ):
+            Err(_):
+                False
+            Ok(loaded):
+                match finalize_after_record_removal(loaded.program):
+                    Ok(_):
+                        False
+                    Err(error):
+                        rendered = render_check_error(loaded.program, error)
+
+                        rendered.message == "cannot prove finite generic trait instantiation"
+
+
+func test_name_uses_records_constructor_function_referents_once() -> Bool:
+    root: String =
+        |import:
+        |    ./email as mod: Box(Full)
+        |pure func apply(x: a, f: pure (a) -> b) -> b:
+        |    f(x)
+        |func main() -> Int:
+        |    a = apply(1, Full)
+        |    b = apply(2, Box.Full)
+        |    c = apply(3, mod.Full)
+        |    0
+        |
+
+    inputs: List[ModuleInput] = [
+        { source = root, targets = [1] },
+        { source = EXPORTED_SHAPES, targets = [] }
+    ]
+
+    match parse_modules(inputs):
+        Err(_):
+            False
+        Ok(parsed):
+            match analyze(parsed):
+                Err(_):
+                    False
+                Ok(analysis):
+                    -- Count exact occurrences at each expression site in root to confirm
+                    -- constructor-function elaboration records each referent once (no duplicates).
+                    match (
+                        find_text(root, "apply(1, Full)", 0),
+                        find_text(root, "Box.Full", 0),
+                        find_text(root, "mod.Full", 0)
+                    ):
+                        (Some(bare_call), Some(qual_pos), Some(alias_pos)):
+                            bare_start = bare_call + 9
+                            qual_variant_start = qual_pos + 4
+                            alias_variant_start = alias_pos + 4
+                            var bare_hits = 0
+                            var qual_type_hits = 0
+                            var qual_variant_hits = 0
+                            var alias_mod_hits = 0
+                            var alias_variant_hits = 0
+
+                            for use in analysis.name_uses():
+                                match use.referent:
+                                    VariantReferent(_):
+                                        if use.span.start == bare_start:
+                                            bare_hits = bare_hits + 1
+                                        else if use.span.start == qual_variant_start:
+                                            qual_variant_hits = qual_variant_hits + 1
+                                        else if use.span.start == alias_variant_start:
+                                            alias_variant_hits = alias_variant_hits + 1
+                                    TypeReferent(_):
+                                        if use.span.start == qual_pos:
+                                            qual_type_hits = qual_type_hits + 1
+                                    ModuleReferent(_):
+                                        if use.span.start == alias_pos:
+                                            alias_mod_hits = alias_mod_hits + 1
+                                    _:
+                                        void
+
+                            (bare_hits == 1)
+                                .and(qual_type_hits == 1)
+                                .and(qual_variant_hits == 1)
+                                .and(alias_mod_hits == 1)
+                                .and(alias_variant_hits == 1)
+                        _:
+                            False
+
+
+TESTS: TestSuite = {
+    description = "union constructors as functions",
+    tests = [
+        (
+            "bare, union-qualified and alias-qualified constructors work as callbacks and locals",
+            test_bare_union_and_alias_constructors_work_as_callbacks_and_locals
+        ),
+        (
+            "multi-field, generic and unannotated constructor functions infer cleanly",
+            test_multi_field_generic_and_unannotated_inference
+        ),
+        (
+            "owning union expected keeps constructor field count mismatch",
+            test_owning_union_expected_keeps_field_count_mismatch
+        ),
+        (
+            "unconstrained generic constructor function reports expected-type error",
+            test_unconstrained_generic_constructor_function_needs_expected_type
+        ),
+        (
+            "unrelated expected type reports expression type mismatch",
+            test_unrelated_expected_type_reports_type_mismatch
+        ),
+        ("payload-free variant is not a function", test_payload_free_variant_is_not_a_function),
+        (
+            "postfixes on uncalled constructors terminate with clear errors",
+            test_postfixes_on_uncalled_constructors_terminate_with_clear_errors
+        ),
+        (
+            "foreign private_create variant cannot be used as a function",
+            test_foreign_private_create_cannot_be_used_as_a_function
+        ),
+        (
+            "ambiguous bare variant in callback position reports union hint",
+            test_ambiguous_bare_variant_in_callback_position_reports_union_hint
+        ),
+        (
+            "resource union constructor cannot be a function or generic resource arg",
+            test_resource_union_constructor_cannot_be_a_function
+        ),
+        (
+            "bounded generic union constructor proves its trait bounds",
+            test_bounded_generic_union_constructor_proves_bounds
+        ),
+        (
+            "callable payload permissions flow through constructor function",
+            test_callable_payload_permissions_flow_through_constructor_function
+        ),
+        (
+            "foreign private and payload-free private_create variants are rejected",
+            test_foreign_private_and_payload_free_private_create
+        ),
+        (
+            "arity mismatch, generic identity union expectation, and impure var are rejected",
+            test_arity_mismatch_generic_identity_and_impure_var
+        ),
+        (
+            "removed auto-Equatable rejects bounded variant callable",
+            test_removed_auto_equatable_rejects_bounded_variant_callable
+        ),
+        (
+            "name_uses records constructor function referents once",
+            test_name_uses_records_constructor_function_referents_once
+        )
+    ]
+}

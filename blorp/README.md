@@ -322,8 +322,8 @@ read other constants and loop. The compiler computes each constant once,
 while compiling, after every constant it depends on, and writes the value as
 static data; a read borrows it, so reading a constant allocates nothing. A
 constant cannot depend on itself, even through a function it would never call
-while computing. Its value may hold named functions and lambdas that capture
-nothing, but not a closure. Computing one constant has the same limits on
+while computing. Its value may hold named functions, payload-taking union
+constructors and lambdas that capture nothing, but not a closure. Computing one constant has the same limits on
 every machine: 7,500,000 operations, 1,000,000 List elements and String bytes
 in the value, and 10,000 nested calls. A table built element by element in a
 loop, then summed in another, fits these limits up to roughly 400,000
@@ -822,6 +822,25 @@ are not forms. Write `read.Empty` for a variant through a module alias. A
 pattern's union must be the matched value's: matching a `Shape` with
 `Other.Empty` reports that `Other.Empty` is a variant of `Other`.
 
+A payload-taking variant written without arguments — bare (`Some`, `Circle`),
+union-qualified (`Option.Some`, `Shape.Circle`), or alias-qualified
+(`mod.Circle`) — is a pure first-class constructor function
+`pure (Field1, ..., FieldN) -> Union[...]` whenever its owning union is not the
+expected type:
+
+```blorp
+wrapped = [1, 2, 3].map(Some)
+make_circle = Shape.Circle
+```
+
+Payload-free variants remain values, not zero-argument functions. When the
+owning union is expected (as in `x: Option[Int] = Some`), missing arguments
+still report a constructor field count mismatch. A generic constructor function
+without enough expected type information (such as `f = Some`) reports
+"constructor function Option.Some needs an expected type". Visibility
+(`private`, `private_create`), union trait bounds, and resource restrictions
+apply just as they do to constructor applications.
+
 A union is read with `match`, however many variants it has. Unlike a tuple,
 it is not destructured: `Meters.Underlying(length) = distance` (also through a module
 alias, bare, or with `?=`) is rejected with "a union is read with match, not
@@ -1165,10 +1184,11 @@ func main() -> Int:
 This exits 42. `pure (Int, String) -> Int` is a pure callable type and
 `(Int, String) -> Int` an impure-capable one. Callables are ordinary values:
 bindings, fields, List elements, results and type arguments. A callable value
-is a function name, a module-qualified function, a lambda or another callable
-binding. A pure callable may be used where an impure-capable one is expected,
-not the reverse; a pure function may create an impure callable but not call
-one.
+is a function name, a module-qualified function, a payload-taking union
+constructor (bare, union-qualified or alias-qualified), a lambda or another
+callable binding. A pure callable may be used where an impure-capable one is
+expected, not the reverse; a pure function may create an impure callable but
+not call one.
 
 `pure func(params) -> Type: body` and `func(params): body` are lambdas, with a
 body of one expression on the same line or an indented block. Parameter types
@@ -1319,8 +1339,8 @@ Call a List's methods on the result of `parallel`. Every callback must be
 pure whatever calls it: `items.map(read_text)` is rejected with "map needs a
 pure function: read_text is impure" and the help "use a for loop for impure
 work", and `items.filter(shout)` likewise names `filter`. A callback may be
-anything `map` takes: a named function, a method, a lambda or a stored
-closure.
+anything `map` takes: a named function, a method, a payload-taking union
+constructor, a lambda or a stored closure.
 
 `map` and `filter` split their List into pieces as threads fall idle, down to
 one element, so a `parallel` inside a callback, or in a block's task, spreads

@@ -71,7 +71,15 @@ import:
         TypeSyntax
     ../../utils/results: translated_list
     ../../utils/stack: push_at
-    ../ids: ConstantId, TraitMethodId, FunctionId, VariantId, TraitId, RecordId, constant_number
+    ../ids:
+        ConstantId,
+        DeclarationInventory,
+        TraitMethodId,
+        FunctionId,
+        VariantId,
+        TraitId,
+        RecordId,
+        constant_number
     ../namespace/builtins as builtins: RuntimeOperation, effect_purity, integer_fits
     ../namespace/namespace:
         AliasedModule,
@@ -126,12 +134,16 @@ import:
             PlannedList
         ),
         DeferredLiteral(DeferredInteger, DeferredFloat),
+        DeclaredVariantCallable,
+        expects_variant_owner,
         plan_list_literal,
         plan_qualified_variant,
         plan_union_variant,
+        resolve_union_variant,
         unknown_value_error,
         unimported_private_create_call,
         ambiguous_variant,
+        variant_callable_contract,
         PlannedRecordFields,
         RecordOccurrence,
         plan_record_literal,
@@ -173,7 +185,9 @@ import:
         ConcurrencyError(TaskRejection),
         TaskRule(TaskVarRead),
         concurrency_error,
-        ConstructorError(ConstructorNeedsExpectedType),
+        ConstructorError(ConstructorNeedsExpectedType, ConstructorFunctionNeedsExpectedType),
+        VariantUse(Built),
+        constructor_error,
         RecordError(RecordNeedsExpectedType, FieldRequiresRecord),
         ValueError(
             InterpolationRequiresStringable,
@@ -220,6 +234,7 @@ import:
             PendingLambda,
             PendingMethodCallable,
             PendingNamedCallable,
+            PendingVariantCallable,
             PendingForwardedCallable,
             AcceptedBinding,
             AcceptedCapture,
@@ -321,6 +336,7 @@ import:
         CallableChoice(
             MethodCallable,
             NamedCallable,
+            VariantCallable,
             ForwardedCallable,
             LambdaCallable,
             StoredCallable
@@ -364,6 +380,7 @@ import:
             RunTask,
             JoinTasks
         ),
+        AggregateId(UnionAggregate),
         TypeRef(
             ParameterType,
             CallableType,
@@ -385,10 +402,12 @@ import:
             FunctionReferent,
             ModuleReferent,
             TraitMethodReferent,
-            TypeReferent
+            TypeReferent,
+            VariantReferent
         ),
         WrittenUses(NoUses, OneUse, QualifiedUses),
         name_use,
+        union_use,
         with_uses
     ./resource_types: TypeRef methods
     ./scope:
@@ -717,7 +736,7 @@ private pure func register_capture(
                         Ok(lambdas)
                     else:
                         match pending.parent:
-                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
                                 Err(checker_invariant(span, InvalidInferenceWorklist))
                             model.LambdaBody(parent):
                                 match lambdas.register_capture(parent, capture):
@@ -771,7 +790,7 @@ pure func capture_operands(
             Ok(ReadBinding(capture.binding.binding))
         else:
             match parent_body:
-                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+                DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
                     Err(checker_invariant(span, InvalidInferenceWorklist))
                 model.LambdaBody(owner):
                     match lambdas.lambda_captures(owner, span):
@@ -1338,7 +1357,26 @@ private pure func plan_body_base(
                                     )
                                 )
                         Some(NamedConstructor(variant)):
-                            variant.plan_variant(name, [], False, expectation, slots, construction)
+                            match variant.wants_variant_callable(
+                                expectation,
+                                slots,
+                                name.span,
+                                context.body_types.inventory,
+                                construction
+                            ):
+                                Err(error):
+                                    Err(error)
+                                Ok(True):
+                                    Ok(PlannedCallable(body, expectation))
+                                Ok(False):
+                                    variant.plan_variant(
+                                        name,
+                                        [],
+                                        False,
+                                        expectation,
+                                        slots,
+                                        construction
+                                    )
                         Some(NamedVariants(first, rest)):
                             Err(ambiguous_variant(name.span, first, rest))
                         Some(NamedAlias(_)):
@@ -1348,7 +1386,34 @@ private pure func plan_body_base(
         QualifiedName(qualified):
             qualified.plan_qualified([], False, expectation, slots, context, construction, body)
         VariantName(written):
-            written.plan_union_variant([], False, expectation, construction, slots)
+            match construction.resolve_union_variant(written, Built):
+                Err(error):
+                    Err(error)
+                Ok(variant):
+                    match variant.wants_variant_callable(
+                        expectation,
+                        slots,
+                        written.variant.span,
+                        context.body_types.inventory,
+                        construction
+                    ):
+                        Err(error):
+                            Err(error)
+                        Ok(True):
+                            Ok(PlannedCallable(body, expectation))
+                        Ok(False):
+                            variant
+                                .variant_owner()
+                                .plan_qualified_variant(
+                                    variant,
+                                    written.union_name.union_use(variant),
+                                    written.variant,
+                                    [],
+                                    False,
+                                    expectation,
+                                    construction,
+                                    slots
+                                )
         VariantApplication(written, arguments):
             written.plan_union_variant(arguments, True, expectation, construction, slots)
         QualifiedApplication(qualified, arguments):
@@ -1436,18 +1501,35 @@ private pure func plan_qualified(
                             )
                         )
         Ok(OfferedConstructor(variant)):
-            variant
-                .variant_owner()
-                .plan_qualified_variant(
-                    variant,
-                    alias_use,
-                    name,
-                    arguments,
-                    called,
+            as_callable: Result[Bool, CheckError] = if called:
+                Ok(False)
+            else:
+                variant.wants_variant_callable(
                     expectation,
-                    construction,
-                    slots
+                    slots,
+                    name.span,
+                    context.body_types.inventory,
+                    construction
                 )
+
+            match as_callable:
+                Err(error):
+                    Err(error)
+                Ok(True):
+                    Ok(PlannedCallable(body, expectation))
+                Ok(False):
+                    variant
+                        .variant_owner()
+                        .plan_qualified_variant(
+                            variant,
+                            alias_use,
+                            name,
+                            arguments,
+                            called,
+                            expectation,
+                            construction,
+                            slots
+                        )
         Ok(OfferedMethod(method)):
             if called:
                 match context.caller.method_contract(
@@ -2124,6 +2206,14 @@ private pure func elaborate_value(
                                                         first_argument = None,
                                                         state = UnboundVariable(0)
                                                     })
+                                            PendingVariantCallable(_, parameters, _):
+                                                for parameter in parameters:
+                                                    slots = slots.append({
+                                                        origin = TypeParameterSlot(parameter),
+                                                        call_span = written.span,
+                                                        first_argument = None,
+                                                        state = UnboundVariable(0)
+                                                    })
                                             _:
                                                 void
 
@@ -2256,11 +2346,19 @@ private pure func elaborate_value(
                                                 operand_count = operand_count + 1
 
                                             PlannedCallable(value, callable_hint):
+                                                -- `ContinuePostfix` already owns `plan.postfixes`;
+                                                -- strip them here so `EnterCallable` never loops
+                                                -- back to `EnterExpression` on a postfixed callable.
+                                                base_callable: ValueExpression = { value |
+                                                    applications = [],
+                                                    span = value.base_span
+                                                }
+
                                                 work = work.push_at(
                                                     work_count,
                                                     Some(
                                                         EnterCallable(
-                                                            value,
+                                                            base_callable,
                                                             callable_hint,
                                                             UndeclaredCallee
                                                         )
@@ -2274,7 +2372,7 @@ private pure func elaborate_value(
                                                 accepted_base: Result[PendingBase, CheckError] = match base:
                                                     PendingCapture(binding, captured):
                                                         match site.site_context().caller.body:
-                                                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+                                                            DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
                                                                 Err(
                                                                     checker_invariant(
                                                                         written.span,
@@ -3113,7 +3211,7 @@ private pure func elaborate_value(
                                     )
                                 else:
                                     match context.caller.body:
-                                        DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+                                        DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
                                             Err(
                                                 checker_invariant(
                                                     contract.span,
@@ -4001,7 +4099,7 @@ private pure func incompatible_result_error(
     slots: List[InferenceSlot]
 ) -> CheckError:
     match (error.kind, result_context, incompatible):
-        (errors.CallRejection(errors.UninferableTypeParameter(_)), Some(result), True):
+        (errors.CallRejection(errors.UninferableTypeParameter(_)) | errors.ConstructorRejection(errors.ConstructorFunctionNeedsExpectedType(_)), Some(result), True):
             match (
                 value
                     .pending_type()
@@ -4248,6 +4346,15 @@ private pure func freeze_callable_choice(
                         Ok(_): Ok(NamedCallable(id, arguments))
         PendingMethodCallable(method, signature, start):
             method.freeze_method_callable(signature, start, value.span, slots, assumptions, traits)
+        PendingVariantCallable(variant, parameters, start):
+            variant.freeze_variant_callable(
+                parameters,
+                start,
+                value.span,
+                slots,
+                assumptions,
+                traits
+            )
         PendingForwardedCallable(parameter):
             Ok(ForwardedCallable(parameter))
         PendingLambda(id):
@@ -4295,6 +4402,46 @@ private pure func freeze_method_callable(
 
     selected ?= traits.accept_method_call(method, receiver, assumptions, span)
     Ok(MethodCallable(selected))
+
+
+private pure func freeze_variant_callable(
+    variant: VariantId,
+    parameters: List[TypeParameterId],
+    start: Int,
+    span: Span,
+    slots: List[InferenceSlot],
+    assumptions: List[model.TraitRequirement],
+    traits: TraitAvailability
+) -> Result[model.CallableChoice, CheckError]:
+    published = parameters.translated_list(
+        pure func(parameter: TypeParameterId) -> Result[TypeRef, CheckError]:
+            inference_type(ParameterType(parameter), parameters, start).publish_inference_type(
+                slots,
+                CompleteInference,
+                span
+            )
+    )
+
+    arguments: List[TypeRef] ?= match published:
+        Ok(values):
+            Ok(values)
+        Err(error):
+            context_error: CheckError = match error.kind:
+                errors.CallRejection(errors.UninferableTypeParameter(_)):
+                    constructor_error(span, ConstructorFunctionNeedsExpectedType(variant))
+                _:
+                    error
+
+            Err(context_error)
+
+    _: Void ?= traits.prove_applied_bounds(
+        NominalType(UnionAggregate(variant.variant_owner()), arguments),
+        [],
+        assumptions,
+        span
+    )
+
+    Ok(VariantCallable(variant, arguments))
 
 
 private pure func freeze_record_update(
@@ -4608,7 +4755,7 @@ private pure func freeze_pending_form(
                 _:
                     Err(checker_invariant(value.span, InvalidInferenceWorklist))
 
-        PendingNamedCallable(_, _, _) | PendingMethodCallable(_, _, _) | PendingForwardedCallable(_) | PendingLambda(_):
+        PendingNamedCallable(_, _, _) | PendingVariantCallable(_, _, _) | PendingMethodCallable(_, _, _) | PendingForwardedCallable(_) | PendingLambda(_):
             value
                 .freeze_callable_choice(slots, captures, constructions, assumptions, traits)
                 .map(pure func(choice): MakeCallable(choice))
@@ -5277,6 +5424,75 @@ private pure func method_callable_operand(
     })
 
 
+private pure func wants_variant_callable(
+    variant: VariantId,
+    expectation: Option[InferenceType],
+    slots: List[InferenceSlot],
+    span: Span,
+    inventory: DeclarationInventory,
+    construction: ConstructionContext
+) -> Result[Bool, CheckError]:
+    expects_owner ?= expectation.expects_variant_owner(variant.variant_owner(), slots, span)
+
+    if expects_owner:
+        Ok(False)
+    else:
+        construction
+            .variant_callable_contract(variant, inventory, span)
+            .map(pure func(contract): contract.is_some())
+
+
+private pure func variant_callable_value(
+    contract: DeclaredVariantCallable,
+    written: ValueExpression,
+    start: Int
+) -> PendingValue:
+    result_type: TypeRef = NominalType(
+        UnionAggregate(contract.owner),
+        contract.parameters.map(
+            pure func(parameter: TypeParameterId) -> TypeRef: ParameterType(parameter)
+        )
+    )
+
+    {
+        span = written.span,
+        readiness = DeferredInference,
+        base = PendingVariantCallable(contract.variant, contract.parameters, start),
+        base_type = inference_type(
+            CallableType(
+                Pure,
+                contract.fields.map(pure func(field): field.value_type),
+                result_type
+            ),
+            contract.parameters,
+            start
+        ),
+        base_span = written.base_span,
+        operations = NoPendingOperations
+    }
+
+
+private pure func variant_callable_operand(
+    variant: VariantId,
+    span: Span,
+    written: ValueExpression,
+    context: ResolutionContext,
+    start: Int,
+    uses: WrittenUses
+) -> Result[CallableInput, CheckError]:
+    match (
+        context
+            .construction_context()
+            .variant_callable_contract(variant, context.body_types.inventory, span)
+    ):
+        Err(error):
+            Err(error)
+        Ok(Some(contract)):
+            Ok(KnownCallableOperand(contract.variant_callable_value(written, start), uses))
+        Ok(None):
+            Ok(StoredCallableOperand)
+
+
 -- A named callable operand with the use of its name, or a value the ordinary
 -- expression path reads and records.
 private union CallableInput:
@@ -5432,6 +5648,16 @@ private pure func resolve_body_callable_operand(
                                 id
                                     .named_callable_operand(written, site, start)
                                     .known_operand(OneUse(name.name_use(FunctionReferent(id))))
+                            Some(NamedConstructor(variant)):
+                                variant.variant_callable_operand(
+                                    name.span,
+                                    written,
+                                    context,
+                                    start,
+                                    OneUse(name.name_use(VariantReferent(variant)))
+                                )
+                            Some(NamedVariants(first, rest)):
+                                Err(ambiguous_variant(name.span, first, rest))
                             Some(NamedAlias(_)):
                                 Err(qualified_error(name.span, BareModuleAlias(name.id)))
                             _:
@@ -5457,8 +5683,35 @@ private pure func resolve_body_callable_operand(
                                     .known_operand(
                                         qualified.qualified_uses(aliased, FunctionReferent(id))
                                     )
+                            Ok(OfferedConstructor(variant)):
+                                variant.variant_callable_operand(
+                                    qualified.name.span,
+                                    written,
+                                    context,
+                                    start,
+                                    qualified.qualified_uses(aliased, VariantReferent(variant))
+                                )
                             _:
                                 Ok(StoredCallableOperand)
+            VariantName(variant_written):
+                match (
+                    context
+                        .construction_context()
+                        .resolve_union_variant(variant_written, Built)
+                ):
+                    Err(error):
+                        Err(error)
+                    Ok(variant):
+                        variant.variant_callable_operand(
+                            variant_written.variant.span,
+                            written,
+                            context,
+                            start,
+                            QualifiedUses(
+                                variant_written.union_name.union_use(variant),
+                                variant_written.variant.name_use(VariantReferent(variant))
+                            )
+                        )
             _:
                 Ok(StoredCallableOperand)
 

@@ -8,6 +8,7 @@ import:
         body_description,
         checked_functions,
         checked_names,
+        checked_spelling,
         constant_declaration,
         user_constant
     ../../analysis/check/declarations as declarations
@@ -116,7 +117,7 @@ import:
             PurePredicateRuntimeType
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
-    ../../syntax/source: FunctionLabel
+    ../../syntax/source: FunctionLabel, variant_constructor_label
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
@@ -1321,13 +1322,27 @@ private pure func same_elements(left: List[t], right: List[u], same: pure (t, u)
 -- then decides.
 private pure func body_digest(body: model.BodyOwner) -> Int:
     match body:
-        model.DeclaredBody(id): id.function_number()
-        model.LambdaBody(id): id.lambda_number()
-        model.DerivedEqualityBody(model.RecordAggregate(id)): id.record_number()
-        model.DerivedEqualityBody(model.UnionAggregate(id)): id.union_number()
-        model.DerivedTupleEquality(arity): arity
-        model.DebugFormatBody: 0
-        model.InitializerBody(id): id.constant_number()
+        model.DeclaredBody(id):
+            id.function_number()
+        model.LambdaBody(id):
+            id.lambda_number()
+        model.DerivedEqualityBody(model.RecordAggregate(id)):
+            id.record_number()
+        model.DerivedEqualityBody(model.UnionAggregate(id)):
+            id.union_number()
+        model.DerivedTupleEquality(arity):
+            arity
+        model.DebugFormatBody:
+            0
+        model.InitializerBody(id):
+            id.constant_number()
+        model.VariantConstructorBody(id):
+            (
+                id
+                    .variant_owner()
+                    .union_number()
+                + id.variant_number()
+            )
 
 
 private pure func find_instance(
@@ -3409,7 +3424,7 @@ private pure func append_operand_types(
                             types = types.append_value_types(capture)
                     model.StoredCallable(child):
                         types = types.append_value_types(child)
-                    model.MethodCallable(_) | model.NamedCallable(_, _) | model.ForwardedCallable(_):
+                    model.MethodCallable(_) | model.NamedCallable(_, _) | model.VariantCallable(_, _) | model.ForwardedCallable(_):
                         void
 
     types
@@ -3476,7 +3491,7 @@ private pure func append_node_types(
                         types = types.append_value_types(capture)
                 model.StoredCallable(child):
                     types = types.append_value_types(child)
-                model.MethodCallable(_) | model.NamedCallable(_, _) | model.ForwardedCallable(_):
+                model.MethodCallable(_) | model.NamedCallable(_, _) | model.VariantCallable(_, _) | model.ForwardedCallable(_):
                     void
         model.ReadTupleElement(receiver, _):
             types = types.append_value_types(receiver)
@@ -3773,6 +3788,83 @@ private pure func selected_body(
                     )
                 _:
                     Err(missing_body(source, "debug.to_string expects one concrete type argument"))
+        model.VariantConstructorBody(variant):
+            checked.unions.variant_constructor_body(variant, source, names)
+
+
+private pure func variant_constructor_body(
+    unions: List[model.CheckedUnion],
+    variant: VariantId,
+    source: RequestSource,
+    names: CheckedNames
+) -> Result[SelectedBody, Diagnostic]:
+    union_id = variant.variant_owner()
+
+    found_union: Result[model.CheckedUnion, Diagnostic] = match unions.get(union_id.union_number()):
+        Some(found): Ok(found)
+        None: Err(missing_body(source, "unknown union declaration"))
+
+    declaration ?= found_union
+
+    found_variant: Result[model.CheckedVariant, Diagnostic] = match declaration.variants.get(
+        variant.variant_number()
+    ):
+        Some(found): Ok(found)
+        None: Err(missing_body(source, "unknown variant declaration"))
+
+    checked_variant ?= found_variant
+
+    union_name ?= names.checked_spelling(declaration.name)
+    variant_name ?= names.checked_spelling(checked_variant.name)
+    span = checked_variant.name.span
+
+    param_types = declaration.type_parameters.map(
+        pure func(parameter: TypeParameterId) -> model.TypeRef: model.ParameterType(parameter)
+    )
+
+    result_type: model.TypeUse = {
+        value_type = model.NominalType(model.UnionAggregate(union_id), param_types),
+        span = span
+    }
+
+    var bindings: List[model.BindingDefinition] = []
+    var arg_reads: List[model.CheckedExpr] = []
+
+    for field in checked_variant.fields:
+        position = bindings.length()
+
+        bindings = bindings.append({
+            origin = model.ParameterBinding(position),
+            value_type = field.value_type,
+            span = field.span,
+            mutable = False,
+            named = False
+        })
+
+        arg_reads = arg_reads.append({
+            form = model.ReadBinding(model.binding_id(position)),
+            value_type = field.value_type,
+            span = field.span
+        })
+
+    constructed: model.CheckedExpr = {
+        form = model.ConstructVariant(variant, arg_reads),
+        value_type = result_type.value_type,
+        span = span
+    }
+
+    Ok({
+        base_label = variant_constructor_label(union_name, variant_name),
+        captures = [],
+        parameter_owner = model.UnionDeclaration(union_id),
+        type_parameters = declaration.type_parameters,
+        parameters = checked_variant.fields,
+        return_type = result_type,
+        bindings = bindings,
+        statements = [],
+        body = model.CheckedValueBody(model.ReturnExpression(constructed)),
+        execution = OrdinaryCalls
+    })
 
 
 private pure func place_types(place: model.CheckedPatternPlace, span: Span) -> List[model.TypeUse]:
@@ -3878,7 +3970,7 @@ private pure func runtime_callable_modes(
             match checked.constants.get(id.constant_number()):
                 Some(constant): Ok(constant.bindings)
                 None: Err(internal_error(span, "unknown constant initializer"))
-        model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody:
+        model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.VariantConstructorBody(_):
             Ok([])
 
     definitions ?= bindings
@@ -4040,7 +4132,7 @@ private pure func builtin_method(
                     })
                 Some(model.ElaboratedBody(_)) | Some(model.BodyNotReached) | None:
                     None
-        model.LambdaBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+        model.LambdaBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
             None
 
 
@@ -4063,18 +4155,8 @@ private pure func prepare_body_instance(
     )
 
 
-private pure func prepare_named_instance(
-    id: FunctionId,
-    arguments: List[model.TypeRef],
-    checked: model.CheckedFunctions,
-    initial: PreparedInstances,
-    span: Span
-) -> Result[PreparedInstances, Diagnostic]:
-    prepare_body_instance(model.DeclaredBody(id), arguments, checked, initial, span)
-
-
-private pure func prepare_named_creation(
-    id: FunctionId,
+private pure func prepare_erased_creation(
+    body: model.BodyOwner,
     arguments: List[model.TypeRef],
     substitution: declarations.Substitution,
     checked: model.CheckedFunctions,
@@ -4082,7 +4164,78 @@ private pure func prepare_named_creation(
     span: Span
 ) -> Result[PreparedInstances, Diagnostic]:
     semantic ?= arguments.semantic_arguments(substitution, span)
-    id.prepare_named_instance(semantic, checked, initial, span)
+    prepare_body_instance(body, semantic, checked, initial, span)
+
+
+private record PreparedStaticCallable {
+    mode: CallableMode,
+    prepared: PreparedInstances
+}
+
+
+private pure func prepare_static_erased(
+    parameter: model.CallableParameterId,
+    body: model.BodyOwner,
+    arguments: List[model.TypeRef],
+    semantic: declarations.Substitution,
+    checked: model.CheckedFunctions,
+    prepared: PreparedInstances,
+    span: Span,
+    written_span: Span
+) -> Result[PreparedStaticCallable, Diagnostic]:
+    callable_arguments ?= arguments.semantic_arguments(semantic, span)
+
+    layouts ?= callable_arguments.prepare_arguments(
+        [],
+        checked,
+        prepared.unions,
+        span,
+        prepared.records,
+        []
+    )
+
+    known ?= layouts.arguments.known_types(written_span)
+
+    Ok({
+        mode = StaticCallable({
+            parameter = parameter,
+            body = body,
+            arguments = callable_arguments,
+            storage = ErasedCallable
+        }),
+        prepared = { prepared | unions = layouts.unions, records = layouts.records }
+    })
+
+
+private pure func static_erased_callable(
+    parameter: model.CallableParameterId,
+    body: model.BodyOwner,
+    arguments: List[model.TypeRef],
+    substitution: declarations.Substitution,
+    span: Span
+) -> Result[CallableMode, Diagnostic]:
+    arguments
+        .semantic_arguments(substitution, span)
+        .map(
+            pure func(values): StaticCallable({
+                parameter = parameter,
+                body = body,
+                arguments = values,
+                storage = ErasedCallable
+            })
+        )
+
+
+private pure func translate_erased_callable(
+    body: model.BodyOwner,
+    arguments: List[model.TypeRef],
+    context: TranslationContext,
+    value_type: TypeRef,
+    span: Span
+) -> Result[ConcreteExpr, Diagnostic]:
+    concrete ?= arguments.semantic_arguments(context.substitution, span)
+    instance ?= context.keys.runtime_instance(body, concrete, span)
+    Ok({ form = FreeCallable(instance), value_type = value_type, span = span })
 
 
 private pure func prepare_lambda_creation(
@@ -4179,7 +4332,23 @@ private pure func prepare_creation(
                 Err(error):
                     Err(error)
         model.MakeCallable(model.NamedCallable(id, arguments)):
-            id.prepare_named_creation(arguments, substitution, checked, initial, value.span)
+            prepare_erased_creation(
+                model.DeclaredBody(id),
+                arguments,
+                substitution,
+                checked,
+                initial,
+                value.span
+            )
+        model.MakeCallable(model.VariantCallable(variant, arguments)):
+            prepare_erased_creation(
+                model.VariantConstructorBody(variant),
+                arguments,
+                substitution,
+                checked,
+                initial,
+                value.span
+            )
         model.MakeCallable(model.LambdaCallable(id, captures)):
             id.prepare_lambda_creation(
                 captures,
@@ -4668,36 +4837,47 @@ private pure func prepare_user_call(
                                 written_span
                             )
 
-                            match named_arguments.semantic_arguments(semantic, span):
+                            match prepare_static_erased(
+                                written_parameter,
+                                model.DeclaredBody(id),
+                                named_arguments,
+                                semantic,
+                                checked,
+                                prepared,
+                                span,
+                                written_span
+                            ):
                                 Err(error):
                                     Err(error)
-                                Ok(callable_arguments):
-                                    match callable_arguments.prepare_arguments(
-                                        [],
-                                        checked,
-                                        prepared.unions,
-                                        span,
-                                        prepared.records,
-                                        []
-                                    ):
-                                        Err(error):
-                                            Err(error)
-                                        Ok(callable_layouts):
-                                            prepared = { prepared |
-                                                unions = callable_layouts.unions,
-                                                records = callable_layouts.records
-                                            }
+                                Ok(step):
+                                    prepared = step.prepared
+                                    Ok(step.mode)
+                        model.VariantCallable(variant, variant_arguments):
+                            choice_depends_on_caller = match has_type_parameters:
+                                True: variant_arguments.any(model.contains_parameter)
+                                False: False
 
-                                            callable_layouts.arguments
-                                                .known_types(written_span)
-                                                .map(
-                                                    pure func(_): StaticCallable({
-                                                        parameter = written_parameter,
-                                                        body = model.DeclaredBody(id),
-                                                        arguments = callable_arguments,
-                                                        storage = ErasedCallable
-                                                    })
-                                                )
+                            span = request_span(
+                                choice_depends_on_caller,
+                                request.source,
+                                written_span
+                            )
+
+                            match prepare_static_erased(
+                                written_parameter,
+                                model.VariantConstructorBody(variant),
+                                variant_arguments,
+                                semantic,
+                                checked,
+                                prepared,
+                                span,
+                                written_span
+                            ):
+                                Err(error):
+                                    Err(error)
+                                Ok(step):
+                                    prepared = step.prepared
+                                    Ok(step.mode)
                         model.StoredCallable(_):
                             Ok(RuntimeCallable(written_parameter))
 
@@ -5181,16 +5361,21 @@ private pure func translate_call(
                                             written_span
                                         )
                                     model.NamedCallable(id, named_arguments):
-                                        named_arguments
-                                            .semantic_arguments(context.substitution, written_span)
-                                            .map(
-                                                pure func(values): StaticCallable({
-                                                    parameter = written_parameter,
-                                                    body = model.DeclaredBody(id),
-                                                    arguments = values,
-                                                    storage = ErasedCallable
-                                                })
-                                            )
+                                        static_erased_callable(
+                                            written_parameter,
+                                            model.DeclaredBody(id),
+                                            named_arguments,
+                                            context.substitution,
+                                            written_span
+                                        )
+                                    model.VariantCallable(variant, variant_arguments):
+                                        static_erased_callable(
+                                            written_parameter,
+                                            model.VariantConstructorBody(variant),
+                                            variant_arguments,
+                                            context.substitution,
+                                            written_span
+                                        )
                                     model.StoredCallable(_):
                                         Ok(RuntimeCallable(written_parameter))
 
@@ -5608,15 +5793,15 @@ private pure func translate_callable_value(
                             }
                         )
         model.NamedCallable(id, arguments):
-            match arguments.semantic_arguments(context.substitution, span):
-                Err(error):
-                    Err(error)
-                Ok(concrete):
-                    match context.keys.runtime_instance(model.DeclaredBody(id), concrete, span):
-                        Err(error):
-                            Err(error)
-                        Ok(body):
-                            Ok({ form = FreeCallable(body), value_type = value_type, span = span })
+            translate_erased_callable(model.DeclaredBody(id), arguments, context, value_type, span)
+        model.VariantCallable(variant, arguments):
+            translate_erased_callable(
+                model.VariantConstructorBody(variant),
+                arguments,
+                context,
+                value_type,
+                span
+            )
         model.LambdaCallable(id, captures):
             arguments = context.substitution.values
 
@@ -6151,7 +6336,7 @@ private pure func translate_callable_operand(
     span: Span
 ) -> Result[Option[ConcreteExpr], Diagnostic]:
     match choice:
-        model.MethodCallable(_) | model.NamedCallable(_, _):
+        model.MethodCallable(_) | model.NamedCallable(_, _) | model.VariantCallable(_, _):
             Ok(None)
         model.StoredCallable(value):
             translate_expr(context, value).map(pure func(concrete): Some(concrete))
@@ -6947,7 +7132,7 @@ private pure func translate_parameters(
     var failure: Option[Diagnostic] = None
 
     match key.body:
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
             void
         model.LambdaBody(id):
             match id.lambda_storage(
@@ -7161,7 +7346,7 @@ private pure func translate_function(
     label = match key.body:
         model.LambdaBody(_):
             function.base_label.lambda_label()
-        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_):
+        model.DeclaredBody(_) | model.DerivedEqualityBody(_) | model.DerivedTupleEquality(_) | model.DebugFormatBody | model.InitializerBody(_) | model.VariantConstructorBody(_):
             function.base_label
 
     concrete: ConcreteFunction = {
