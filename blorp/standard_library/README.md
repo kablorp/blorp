@@ -561,10 +561,11 @@ everywhere:
   rounds to nearest (overflow gives infinity); `Int.to_float32` rounds once.
   Implements `Equatable`, `Orderable` (NaN comparisons are all false),
   `Stringable` (6 to 9 significant digits that `strtof` reads back to the same
-  32 bits) and all seven arithmetic traits (`negate` flips `-0.0`; `^` computes
-  in `Float` and rounds back). `is_nan`, `is_finite`, `copysign`, `abs`,
+  32 bits) and all seven arithmetic traits (`negate` flips `-0.0`; `^` calls
+  native single-precision `powf`). `is_nan`, `is_finite`, `copysign`, `abs`,
   `square_root`, `sin`, `cos`, `tan`, `atan2`, `log` and the `Int`-returning
-  roundings `truncate`, `floor`, `ceiling` and `round` delegate to `Float`.
+  roundings `truncate`, `floor`, `ceiling` and `round` all run natively in
+  `Float32` without widening to `Float`.
 - **Float bits (`float.brp`, `float32.brp`):** `to_bits` reads IEEE bits as a
   signed `Int` (preserving NaN sign and payload on x86-64 and arm64); explicit
   imports `float: float_from_bits` and `float32: float32_from_bits` reconstruct

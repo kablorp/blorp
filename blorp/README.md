@@ -517,9 +517,10 @@ and available everywhere:
   the shortest 6-to-9-digit text that reads back to the same 32 bits), and fits
   in a `fixed record` (not `Hashable`).
 - `is_nan`, `is_finite`, `abs`, `copysign`, `square_root`, `sin`, `cos`, `tan`,
-  `atan2` and `log` compute in `Float` and round back. `truncate`, `floor`,
-  `ceiling` and `round` return `Int` (saturating, 0 for NaN), which composes
-  with integer clamping (`x.round().clamped_to_int32()`,
+  `atan2` and `log` run natively in `Float32` (C's single-precision math
+  library), without widening to `Float`. `truncate`, `floor`, `ceiling` and
+  `round` round natively in `Float32` and return `Int` (saturating, 0 for NaN),
+  which composes with integer clamping (`x.round().clamped_to_int32()`,
   `x.round().clamped_to_uint8()`).
 - `x.to_float()` widens exactly; `d.to_float32()` rounds to nearest (overflow
   gives infinity); `n.to_float32()` on `Int` rounds once. There is no
