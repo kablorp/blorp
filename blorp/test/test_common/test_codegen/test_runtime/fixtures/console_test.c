@@ -437,6 +437,185 @@ static int closed_print_error_exit(void) {
     return 0;
 }
 
+/* macOS delivers a pipe write's SIGPIPE to any thread that leaves it unblocked, so a
+ * program with a second thread (a pool worker, an audio device's thread) must survive
+ * a closed reader. The sleeper is that thread: started, SIGPIPE explicitly
+ * unblocked, waiting. Before an exit, the main thread asks it to answer: a SIGPIPE
+ * pending on it acts first, so the child cannot exit before the signal has been taken. */
+struct sleeper {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int started;
+    int asked;
+    int answered;
+};
+static struct sleeper *checked_sleeper;
+/* The sleeper answers from user space, where a SIGPIPE pending on it acts first. */
+static void sleeper_check_in(void) {
+    struct sleeper *sleeper = checked_sleeper;
+    pthread_mutex_lock(&sleeper->lock);
+    sleeper->asked = 1;
+    pthread_cond_broadcast(&sleeper->changed);
+    while (!sleeper->answered) {
+        pthread_cond_wait(&sleeper->changed, &sleeper->lock);
+    }
+    pthread_mutex_unlock(&sleeper->lock);
+}
+
+static void *sleeper_wait_forever(void *argument) {
+    struct sleeper *sleeper = argument;
+    sigset_t pipe_only;
+    assert(sigemptyset(&pipe_only) == 0 && sigaddset(&pipe_only, SIGPIPE) == 0);
+    assert(pthread_sigmask(SIG_UNBLOCK, &pipe_only, NULL) == 0);
+    pthread_mutex_lock(&sleeper->lock);
+    sleeper->started = 1;
+    pthread_cond_broadcast(&sleeper->changed);
+    for (;;) {
+        pthread_cond_wait(&sleeper->changed, &sleeper->lock);
+        if (sleeper->asked && !sleeper->answered) {
+            sleeper->answered = 1;
+            pthread_cond_broadcast(&sleeper->changed);
+        }
+    }
+    return NULL;
+}
+
+static void start_sleeper(struct sleeper *sleeper) {
+    pthread_t thread;
+    assert(pthread_mutex_init(&sleeper->lock, NULL) == 0);
+    assert(pthread_cond_init(&sleeper->changed, NULL) == 0);
+    sleeper->started = 0;
+    sleeper->asked = 0;
+    sleeper->answered = 0;
+    checked_sleeper = sleeper;
+    assert(pthread_create(&thread, NULL, sleeper_wait_forever, sleeper) == 0);
+    assert(pthread_detach(thread) == 0);
+    pthread_mutex_lock(&sleeper->lock);
+    while (!sleeper->started) {
+        pthread_cond_wait(&sleeper->changed, &sleeper->lock);
+    }
+    pthread_mutex_unlock(&sleeper->lock);
+}
+
+/* Exit statuses a SIGPIPE case's child reports, so a failing log says which check failed. */
+#define CHILD_NOT_CAUGHT_STATUS 42
+#define CHILD_NOT_IGNORED_STATUS 43
+#define CHILD_NOT_DEFAULT_STATUS 44
+#define CHILD_EXEC_FAILED_STATUS 127
+
+/* A harness or CI runner may start us with SIGPIPE ignored (GitHub's Linux runners do),
+ * so a case that needs the default sets it first, in its forked child. */
+static void start_with_default_sigpipe(void) {
+    assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+}
+
+/* The parent's check: names the case, and reports a signal death or the exit status. */
+static void expect_child_exits_zero(pid_t child, const char *name) {
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "%s: child killed by signal %d\n", name, WTERMSIG(status));
+    } else if (WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "%s: child exit status %d\n", name, WEXITSTATUS(status));
+    }
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+    blorp_list_drop_0_b(bytes_of("done", 4));
+}
+
+/* A child with a second thread prints into a closed stdout and exits 0. The check-in is
+ * registered before the print, so it runs after the stdout close at exit. */
+static int closed_print_exit_beside_thread(void) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        start_with_default_sigpipe();
+        close_reader(STDOUT_FILENO);
+        static struct sleeper sleeper;
+        start_sleeper(&sleeper);
+        assert(atexit(sleeper_check_in) == 0);
+        struct blorp_string *text = blorp_string_from_bytes("printed", 7);
+        assert(blorp_string_print(text) == (uint8_t)0);
+        blorp_string_release(text);
+        exit(0);
+    }
+    expect_child_exits_zero(child, "closed_print_exit_beside_thread");
+    return 0;
+}
+
+/* The same for print_error and stderr. */
+static int closed_print_error_exit_beside_thread(void) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        start_with_default_sigpipe();
+        close_reader(STDERR_FILENO);
+        struct sleeper sleeper;
+        start_sleeper(&sleeper);
+        struct blorp_string *text = blorp_string_from_bytes("x", 1);
+        assert(blorp_string_print_error(text) == (uint8_t)0);
+        blorp_string_release(text);
+        sleeper_check_in();
+        exit(0);
+    }
+    expect_child_exits_zero(child, "closed_print_error_exit_beside_thread");
+    return 0;
+}
+
+/* An inherited SIG_IGN already keeps the program alive, so the guard leaves it. */
+static int sigpipe_ignored_stays_ignored(void) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+        close_reader(STDOUT_FILENO);
+        struct blorp_string *text = blorp_string_from_bytes("printed", 7);
+        assert(blorp_string_print(text) == (uint8_t)0);
+        blorp_string_release(text);
+        struct sigaction current;
+        assert(sigaction(SIGPIPE, NULL, &current) == 0);
+        exit(current.sa_handler == SIG_IGN ? 0 : CHILD_NOT_IGNORED_STATUS);
+    }
+    expect_child_exits_zero(child, "sigpipe_ignored_stays_ignored");
+    return 0;
+}
+
+/* Exits 0 when SIGPIPE has its default disposition. The case below launches it after a
+ * guarded write: exec resets a caught signal, so a launched program starts as today. */
+static int sigpipe_disposition_default(void) {
+    struct sigaction current;
+    assert(sigaction(SIGPIPE, NULL, &current) == 0);
+    return (current.sa_flags & SA_SIGINFO) == 0 && current.sa_handler == SIG_DFL
+               ? 0
+               : CHILD_NOT_DEFAULT_STATUS;
+}
+
+static int sigpipe_default_after_exec(const char *program, const char *directory) {
+    assert(fflush(NULL) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        start_with_default_sigpipe();
+        close_reader(STDOUT_FILENO);
+        struct blorp_string *text = blorp_string_from_bytes("printed", 7);
+        assert(blorp_string_print(text) == (uint8_t)0);
+        blorp_string_release(text);
+        /* The handler is what exec resets, so prove it was installed first. */
+        struct sigaction caught;
+        assert(sigaction(SIGPIPE, NULL, &caught) == 0);
+        if (caught.sa_handler == SIG_DFL || caught.sa_handler == SIG_IGN) {
+            _exit(CHILD_NOT_CAUGHT_STATUS);
+        }
+        execl(program, program, "sigpipe_disposition_default", directory, (char *)NULL);
+        _exit(CHILD_EXEC_FAILED_STATUS);
+    }
+    expect_child_exits_zero(child, "sigpipe_default_after_exec");
+    return 0;
+}
+
 /* A child writes, with buffered print output before it, and exits with its reader
  * gone. It must exit 0: stdio's own flush at exit would raise SIGPIPE. */
 static int closed_exit(void) {
@@ -1291,6 +1470,10 @@ static int job_cancel_reaches_read(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 3);
+    if (strcmp(argv[1], "sigpipe_disposition_default") == 0) {
+        /* The launched half of sigpipe_default_after_exec: no accounting report. */
+        return sigpipe_disposition_default();
+    }
     blorp_memory_start();
     const char *name = argv[1];
     int failed = 1;
@@ -1346,6 +1529,14 @@ int main(int argc, char **argv) {
         failed = closed_print_exit();
     } else if (strcmp(name, "closed_print_error_exit") == 0) {
         failed = closed_print_error_exit();
+    } else if (strcmp(name, "closed_print_exit_beside_thread") == 0) {
+        failed = closed_print_exit_beside_thread();
+    } else if (strcmp(name, "closed_print_error_exit_beside_thread") == 0) {
+        failed = closed_print_error_exit_beside_thread();
+    } else if (strcmp(name, "sigpipe_ignored_stays_ignored") == 0) {
+        failed = sigpipe_ignored_stays_ignored();
+    } else if (strcmp(name, "sigpipe_default_after_exec") == 0) {
+        failed = sigpipe_default_after_exec(argv[0], argv[2]);
     } else if (strcmp(name, "closed_exit") == 0) {
         failed = closed_exit();
     } else if (strcmp(name, "closed_flush_exit") == 0) {

@@ -1597,11 +1597,13 @@ value, so the wrapping is a `match` or a lambda.
   group, through `setsid` for example, is outside this guarantee, and at most
   16 MiB more of its output per stream is read.
 - `stdin` is written while both outputs are read; a child that exits without
-  reading it is not an error. SIGPIPE is blocked in the calling thread only
-  while writing, the SIGPIPE a write raised is consumed, and no signal
-  disposition changes. A zero `Duration` timeout is `TimedOut` at once, without
-  starting the program; any positive `Duration` rounds up to whole milliseconds
-  (so sub-millisecond durations become 1 ms).
+  reading it is not an error. SIGPIPE is blocked in the calling thread while
+  writing and the SIGPIPE a write raised is consumed. The first guarded write
+  also installs a handler that does nothing, over the default only, so no
+  SIGPIPE ends the program; a launched program starts with the default. A zero
+  `Duration` timeout is `TimedOut` at once, without starting the program; any
+  positive `Duration` rounds up to whole milliseconds (so sub-millisecond
+  durations become 1 ms).
 - Output must be UTF-8: otherwise the error is `StdoutNotUtf8(exit)` or
   `StderrNotUtf8(exit)`. After `Signaled` or `TimedOut`, up to three bytes of a
   character cut off at the end of a stream are dropped first.

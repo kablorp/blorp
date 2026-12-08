@@ -2480,9 +2480,14 @@ and drop bytes already read if the read then fails. The writes, the flush,
 `string.print` and `string.print_error` all run under the SIGPIPE guard
 `process.capture` uses, so a reader that has gone does not end the program
 (console writes and flush report an error; `print` and `print_error` drop the
-output). `string.print` and every console operation also close standard output
-at exit under that guard, so the final flush cannot raise SIGPIPE. `terminal.run`
-and `terminal.exit_interrupted` also flush standard output under the guard, and
+output). macOS delivers a pipe write's SIGPIPE to any thread that leaves it
+unblocked, so on every platform the first guarded write also catches SIGPIPE
+with a handler that does nothing (unless the program inherited an ignored
+one). After it, no SIGPIPE ends the program, whether from a write or from
+`kill -PIPE`; programs it launches start with the default. `string.print` and
+every console operation also close standard output at exit under that guard,
+so the final flush cannot raise SIGPIPE. `terminal.run` and
+`terminal.exit_interrupted` also flush standard output under the guard, and
 close it at exit the same way.
 
 The library exposes them as bytes under `console/`, one module per error

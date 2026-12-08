@@ -179,6 +179,9 @@ pure func isolated(binary: Path, arguments: List[String], timeout_ms: Int) -> Co
   three pipes and the deadline. A child that exits without reading its input
   is not an error. SIGPIPE is blocked in the calling thread only, consumed if
   our write raised it, and the mask restored. No signal disposition changes.
+  (Amended 2026-12-08: the first guarded write now also installs a no-op
+  SIGPIPE handler over the default, because macOS delivers the signal to any
+  thread that leaves it unblocked; see `sigpipe.brp`.)
 - Output is validated as UTF-8 once, after the child is reaped. After
   `Signaled` or `TimedOut`, up to three trailing bytes of a cut-off character
   are dropped first, so a timeout is not reported as bad text.

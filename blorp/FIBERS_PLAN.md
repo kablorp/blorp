@@ -974,8 +974,10 @@ record JobBody {
   lock, before the reap.
 - **A failed `mprotect`** names `vm.max_map_count` (4b).
 - **Prints** (2026-12-07). `print` and `print_error` block SIGPIPE around
-  their write (`5ef527f3e`), and SIGPIPE goes to the writing thread, so a
-  print job runs the guard on its helper. `print_inline` and
+  their write (`5ef527f3e`), and a pipe write's SIGPIPE goes to the writing
+  thread on Linux and to the process on macOS, where the first guarded write's
+  no-op handler (`sigpipe.brp`) catches it on whichever thread takes it, so a
+  print job still runs the guard on its helper. `print_inline` and
   `print_error_inline` (`69cafa80f`) use `console.write` and
   `console.write_error`, already console jobs.
 - **`debug.log` stays in place** (2026-12-07). It is pure and shares
@@ -1128,8 +1130,9 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - `jobs/debug_log_beside_fibers`: a pure task's `debug.log` while fibers
     are live.
 - **Bites:** jobs in place (`overlap` times out); no admission (torn lines);
-  no raised limit (EMFILE); the guard left on the caller (SIGPIPE ends the
-  program); `debug.log` given a job (choice 1's check stops the program).
+  no raised limit (EMFILE); the handler never installed (a print job's
+  SIGPIPE ends the program on macOS); `debug.log` given a job (choice 1's check
+  stops the program).
 
 **5d. Timers, `sleep` and `simulate`.**
 - **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and

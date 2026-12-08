@@ -2831,7 +2831,7 @@ task can reach.
 | Other descriptors | fs opens, `/dev/null`, `blorp_process_private`, `fdopendir`'s copy | safe: close-on-exec atomically |
 | SIGINT and SIGQUIT dispositions | `run`, `capture`'s child, `exit_interrupted` | made safe: the counted swap under the write side |
 | SIGCHLD's disposition | `capture`, `run` | safe: only read |
-| SIGPIPE and the signal mask | `capture`, console writes and flushes | safe: blocked in the calling thread only, and a write's SIGPIPE goes to the thread that wrote |
+| SIGPIPE and the signal mask | `capture`, console writes and flushes | safe: blocked in the calling thread, plus a no-op handler installed at the first guarded write because macOS delivers a write's SIGPIPE to any thread that leaves it unblocked |
 | The forking thread's signal mask | `capture`, `run`, `exit_interrupted` | left to 4c and landing 5: a child inherits the mask of the thread that forks it, and `exit_interrupted`'s `raise` reaches only its own thread. Safe while natives run on the main thread; once they run on helpers, either the helpers keep the main thread's mask, or the child's mask is set explicitly, as glibc's `system` does with `posix_spawnattr_setsigmask` |
 | The children, and `blorp_process_reap`'s reservation | `capture`, `run` | safe: each native waits only for its own child by PID, and `capture` keeps its child unreaped until its group is killed; no Blorp code waits for any child. `run` reaping through the reservation, so a canceller can kill its child, is landing 5 |
 | Process groups and the terminal's foreground group | `capture`, `run` | safe: `capture`'s child makes its own group, and `run` changes neither. Two runs at once share the terminal, a question for landing 5's API |

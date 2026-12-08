@@ -4,25 +4,53 @@
 
 
 -- Emitted once, however many operations use it. The leading blank line keeps
--- each #include at the start of a line. Both functions are static: every
--- operation that lists the fragment calls both, itself or through
--- STDOUT_EXIT_RUNTIME or the console's stream helpers.
+-- each #include at the start of a line. Every function is static: every
+-- operation that lists the fragment calls blorp_block_sigpipe and
+-- blorp_restore_sigpipe, itself or through STDOUT_EXIT_RUNTIME or the
+-- console's stream helpers; the handler and its install run from the first.
 SIGPIPE_GUARD_RUNTIME: String =
     raw
         |
         |#include <errno.h>
         |#include <pthread.h>
         |#include <signal.h>
-        |/* SIGPIPE is blocked in the calling thread only, so a write to a reader that has
-        | * gone (a child that closed its stdin, or our own stdout's pipe) fails with EPIPE
-        | * instead of ending the program. No disposition changes. A SIGPIPE that was
+        |#include <string.h>
+        |/* SIGPIPE is blocked in the calling thread, so a write to a reader that has gone (a
+        | * child that closed its stdin, or our own stdout's pipe) fails with EPIPE instead of
+        | * ending the program. That is enough on Linux, which sends a pipe write's SIGPIPE to
+        | * the writer. macOS sends it to the process, which delivers it to any thread that
+        | * leaves it unblocked: a pool worker, a helper, or an audio device's thread. So the
+        | * first guarded write also catches SIGPIPE with a handler that does nothing, as Go's
+        | * runtime does, but only over the default disposition: an inherited SIG_IGN already
+        | * keeps the program alive. exec resets a caught signal to its default, so a launched
+        | * program starts as before (SIG_IGN would survive exec). If the install fails the
+        | * guard is what it was before: the program is no worse off. A SIGPIPE that was
         | * pending before the block is not ours and is left. */
+        |static void blorp_sigpipe_on_signal(int number) {
+        |    (void)number;
+        |}
+        |static pthread_once_t blorp_sigpipe_catch_once = PTHREAD_ONCE_INIT;
+        |static void blorp_sigpipe_catch(void) {
+        |    struct sigaction current;
+        |    if (sigaction(SIGPIPE, NULL, &current) != 0 || (current.sa_flags & SA_SIGINFO) != 0 ||
+        |        current.sa_handler != SIG_DFL) {
+        |        return;
+        |    }
+        |    struct sigaction action;
+        |    memset(&action, 0, sizeof action);
+        |    action.sa_handler = blorp_sigpipe_on_signal;
+        |    /* SA_RESTART: the console's no-retry-on-EINTR rule relies on it. */
+        |    action.sa_flags = SA_RESTART;
+        |    (void)sigfillset(&action.sa_mask);
+        |    (void)sigaction(SIGPIPE, &action, NULL);
+        |}
         |struct blorp_pipe_guard {
         |    sigset_t original;
         |    int pending_before;
         |};
         |static int blorp_block_sigpipe(struct blorp_pipe_guard *guard) {
         |    sigset_t pipe_only, pending;
+        |    (void)pthread_once(&blorp_sigpipe_catch_once, blorp_sigpipe_catch);
         |    if (sigemptyset(&pipe_only) != 0 || sigaddset(&pipe_only, SIGPIPE) != 0 ||
         |        sigpending(&pending) != 0) {
         |        return errno;
