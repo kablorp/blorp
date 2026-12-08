@@ -26,15 +26,6 @@ TEST_COMPILER_LIBRARIES := -lm -lpthread
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
-# Set to `on` on macOS (`make test INSTRUCTION_CHECK=on`) to also hold each
-# ported e2e compile to its retired-instruction ceiling, measured with
-# /usr/bin/time -l. Empty by default: only the allocation ceilings are held.
-# Any other value is an error, so `INSTRUCTION_CHECK=off` cannot enable it.
-# The count includes the kernel's work, and paging the -O2 test compiler back
-# in can add about 25% to a compile, more than a ceiling's 15%. Under memory
-# pressure, run the check on a quieter machine, or rerun a case that fails
-# (TEST_SPEED_PLAN.md, T1).
-INSTRUCTION_CHECK :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs are built from `test_*.brp`
 # files, so none is named `driver` and none overwrites it.
@@ -173,5 +164,4 @@ link-test-compiler:
 test-e2e: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$$temporary_parent" \
-			$(if $(INSTRUCTION_CHECK),$(if $(filter on,$(INSTRUCTION_CHECK)),--check-instructions,$(error INSTRUCTION_CHECK must be empty or on, not $(INSTRUCTION_CHECK))))
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$$temporary_parent"

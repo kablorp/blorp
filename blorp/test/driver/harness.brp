@@ -16,7 +16,7 @@ import:
     ../../src/common/codegen/runtime/audio: AUDIO_LINK_HEADER
     ./binary_cache: binary_cache_root, cached_binary, prepare_binary_cache
     ./file_access: read_file, write_file, kind_of, path_of
-    ./reports: parse_instructions, positive_allocations, within_ceiling, without_peak_heap
+    ./reports: positive_allocations, within_ceiling, without_peak_heap
 
 
 private SHELL: String = "/bin/sh"
@@ -27,9 +27,6 @@ FIXTURES: String = "blorp/test/test_compile/fixtures/"
 COMPILATION_TIMEOUT_MS: Int = 600000
 private NATIVE_TIMEOUT_MS: Int = 10000
 private NANOSECONDS_PER_MILLISECOND: Int = 1000000
--- macOS reports a child's retired instructions with `-l`, into the `-o` file so
--- that the compiler's own stderr stays its strict allocation report.
-private PROCESS_TIMER: String = "/usr/bin/time"
 private PRESERVED_OUTPUT: String = "preserve this rejected output"
 
 
@@ -137,12 +134,9 @@ private func package_root_arguments(library_root: String) -> Result[List[String]
         Ok([])
 
 
--- Returns the compile's allocations, from its strict report. With
--- `check_instructions` the compiler runs under the process timer, which writes
--- what it cost to `prefix.instructions`. `inputs` are the compiler arguments
--- between the command and the library root.
-func compile_timed(
-    check_instructions: Bool,
+-- Returns the compile's allocations, from its strict report. `inputs` are the
+-- compiler arguments between the command and the library root.
+func compile_allocations(
     compiler: String,
     library_root: String,
     inputs: List[String],
@@ -156,14 +150,7 @@ func compile_timed(
         .concat(package_args)
         .concat(["-o", prefix + ".c"])
 
-    compile ?= if check_instructions:
-        isolated(
-            PROCESS_TIMER,
-            ["-l", "-o", prefix + ".instructions", compiler].concat(arguments),
-            COMPILATION_TIMEOUT_MS
-        )
-    else:
-        isolated(compiler, arguments, COMPILATION_TIMEOUT_MS)
+    compile ?= isolated(compiler, arguments, COMPILATION_TIMEOUT_MS)
 
     compiled ?= run_expecting(
         prefix + ".compile",
@@ -400,14 +387,15 @@ private func run_all(
     outcome
 
 
--- What one compilation may cost the compiler under test. The allocations come
--- from its strict report and are always held; the retired instructions come from
--- the process timer and are held only when the run asks for them. Each ceiling
--- is its program's measured cost plus 15%; the commit that changes a ceiling
--- states the measured cost in its message.
+-- What one compilation may cost the compiler under test: the allocations of its
+-- strict report. Each ceiling is its program's measured cost plus 15%; the
+-- commit that changes a ceiling states the measured cost in its message. The
+-- record keeps the field's name at every program's declaration, where it sits
+-- beside the run's exact allocation count. Retired instructions are not held
+-- here: they vary with machine load, and `scripts/self-compile-cost` measures
+-- a change's compile cost instead.
 record CompileCeiling {
-    allocations: Int,
-    instructions: Int
+    allocations: Int
 }
 
 
@@ -437,29 +425,6 @@ private pure func compiler_inputs(input: CompileInput) -> List[String]:
         SuiteRoots(entry, grouped): ["--test-suite", entry].concat(grouped)
 
 
-private func instructions_within(prefix: String, ceiling: CompileCeiling) -> Result[Void, String]:
-    timing: String ?= read_file(prefix + ".instructions")
-    instructions: Int ?= parse_instructions(timing)
-    within_ceiling("compile retired instructions", instructions, ceiling.instructions)
-
-
-private func compile_within(
-    compiler: String,
-    check_instructions: Bool,
-    library_root: String,
-    inputs: List[String],
-    prefix: String,
-    ceiling: CompileCeiling
-) -> Result[Void, String]:
-    allocations: Int ?= compile_timed(check_instructions, compiler, library_root, inputs, prefix)
-    _ ?= within_ceiling("compile allocations", allocations, ceiling.allocations)
-
-    if check_instructions:
-        instructions_within(prefix, ceiling)
-    else:
-        Ok(void)
-
-
 -- Where a program's two binaries are. They live in the binary cache, not the
 -- run's work directory, so one that macOS has already checked runs again
 -- without a new check (TEST_SPEED_PLAN.md, T2).
@@ -481,19 +446,18 @@ func build_program(
     compiler: String,
     c_compiler: String,
     work_directory: String,
-    check_instructions: Bool,
     program: Program
 ) -> Result[ProgramBinaries, String]:
     prefix = work_directory + "/" + program.name
 
-    _ ?= compile_within(
+    allocations: Int ?= compile_allocations(
         compiler,
-        check_instructions,
         program.library_root,
         compiler_inputs(program.input),
-        prefix,
-        program.ceiling
+        prefix
     )
+
+    _ ?= within_ceiling("compile allocations", allocations, program.ceiling.allocations)
 
     source ?= read_file(prefix + ".c")
     binaries ?= program_binaries(program.name)
@@ -517,10 +481,9 @@ func verify_program(
     compiler: String,
     c_compiler: String,
     work_directory: String,
-    check_instructions: Bool,
     program: Program
 ) -> Result[Void, String]:
-    binaries ?= build_program(compiler, c_compiler, work_directory, check_instructions, program)
+    binaries ?= build_program(compiler, c_compiler, work_directory, program)
     run_all(binaries, program.runs, run_fixture)
 
 
@@ -802,12 +765,11 @@ func verify_on_rebuilt_tree(
     compiler: String,
     c_compiler: String,
     work_directory: String,
-    check_instructions: Bool,
     program: Program,
     directory: String,
     script: String
 ) -> Result[Void, String]:
-    binaries ?= build_program(compiler, c_compiler, work_directory, check_instructions, program)
+    binaries ?= build_program(compiler, c_compiler, work_directory, program)
 
     run_all(
         binaries,

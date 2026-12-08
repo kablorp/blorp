@@ -217,7 +217,7 @@ sanitizers, balanced counts and coverage do not replace them.
 - Reduce a failure to a small reproduction before blaming the phase where it
   surfaced, and report host-compiler defects explicitly.
 
-**Costs.** E2e tests own their allocation and retired-instruction ceilings;
+**Costs.** E2e tests own their compile allocation ceilings;
 change a ceiling only with measured evidence stated in its commit message, and
 do not special-case code for a small allocation change. Every cost claim follows
 the parent's measurement rules: matched, serial baseline and candidate runs

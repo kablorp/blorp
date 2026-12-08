@@ -74,7 +74,6 @@ the C compiler `make` uses (default `clang`).
 make -C blorp test             # build the test compiler, run components and e2e
 make -C blorp test-e2e         # e2e only, with the test compiler already built
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/test/test_common/test_utils/test_text.brp
-make -C blorp test INSTRUCTION_CHECK=on   # macOS: also hold retired-instruction ceilings
 ```
 
 `make -C blorp test` links the test compiler, `blorp/build/blorp-test` (the C of
@@ -2319,12 +2318,9 @@ and linked again only when a compile emits different C or the C compiler, its
 version or the link flags change (macOS checks every newly linked file on its
 first run, so an unchanged binary runs in place). `make clean` empties that
 cache; an SDK update that leaves the compiler's `--version` unchanged is not
-noticed. `INSTRUCTION_CHECK=on` also holds the compile to its
-retired-instruction ceiling, read from macOS `/usr/bin/time -l`. That count
-includes the kernel's work. A compile that must page the test compiler back in
-can retire about 25% more instructions, more than a ceiling's 15% margin, so run
-the check on a machine without memory pressure, and rerun a case that fails
-before suspecting a cost regression.
+noticed. The e2e cases hold no retired-instruction ceilings: that count varies
+with machine load, so `blorp/scripts/self-compile-cost` measures a change's
+compile cost instead.
 
 ## The standard library
 
