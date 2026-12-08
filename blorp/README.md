@@ -1667,30 +1667,26 @@ determines `Self`: with `int64: hash` imported,
 `callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int64: to_string`
 imported, `ratios.map(to_string)` converts a List of Float.
 
-A generic implementation declares its bounded type parameters in
-`implements[...]` before the trait name; unbounded type parameters appear
-implicitly in the receiver. A receiver names a concrete head type and may use
+A generic implementation declares its bounded type parameters in a bounds
+list after `for`, directly before the receiver; unbounded type parameters
+appear implicitly in the receiver. The list declares the parameters, and the
+receiver only uses them. A receiver names a concrete head type and may use
 type parameters, concrete types, nested applications, tuples, or repeated type
 parameters:
 
 ```blorp
-implements[t: Describe] Describe for Box[t]:
+implements Describe for [t: Describe]Box[t]:
     pure func code(value: Self) -> Int:
         value.item.code()
 
-implements[v: Describe] Describe for Dict[String, v]:
+implements Describe for [v: Describe]Dict[String, v]:
     pure func code(value: Self) -> Int:
         value.length()
 
-implements[t: Equatable] SameCheck for Pair[t, t]:
+implements SameCheck for [t: Equatable]Pair[t, t]:
     pure func same(value: Self) -> Bool:
         value.left == value.right
 ```
-
-The bounds list may also stand after `for`, directly before the receiver, as
-in `implements Describe for [t: Describe]Box[t]:`. That becomes its only
-position once the standard library has moved to it; until then `blorp format`
-writes the list after `implements`.
 
 Disjoint implementations for the same trait and head type, such as
 `Dict[String, v]` and `Dict[Int, v]`, may coexist. Two implementations that

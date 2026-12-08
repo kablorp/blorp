@@ -1,11 +1,12 @@
 # An implementation's bounds come before the trait, away from the receiver they qualify
 
-Status: approved by Keith on 2026-12-08, "Approve as recommended": IB1
-Keith's form as worded, IB2 no space after `]`, IB3 the old position's error
-kept permanently. Landing 1 (the parser accepts both positions) is landed;
-the seed rotation and landing 2 are next. Proposed on 2026-12-07, reviewed
-once for soundness (sound with fixes, no blockers) and once for ergonomics
-(no real problem with Keith's form); the findings are folded in.
+Status: done on 2026-12-08. Approved by Keith that day, "Approve as
+recommended": IB1 Keith's form as worded, IB2 no space after `]`, IB3 the
+old position's error kept permanently. Landing 1 (`43e2a3e1f`), the seed
+rotation (`740f692af`) and landing 2 are on main; "Results" has the
+evidence. Proposed on 2026-12-07, reviewed once for soundness (sound with
+fixes, no blockers) and once for ergonomics (no real problem with Keith's
+form); the findings are folded in.
 
 ## Decisions (Keith, 2026-12-08)
 
@@ -558,37 +559,37 @@ compiler, accepts both forms, so both compilers compile landing 2's source.
 
 Landing 1:
 
-- [ ] `probe.brp` from "Problem" compiles, and the same file with
+- [x] `probe.brp` from "Problem" compiles, and the same file with
       `[t: Describe]` after `implements` still compiles.
-- [ ] `test_bounded_parameters_may_precede_the_receiver` fails at
+- [x] `test_bounded_parameters_may_precede_the_receiver` fails at
       `68a578572` and passes after.
-- [ ] `make -C blorp test` passes, and the dispatched Seed job is green.
-- [ ] `self-compile-cost --rounds 3`, fixed-input row: allocations and
+- [x] `make -C blorp test` passes, and the dispatched Seed job is green.
+- [x] `self-compile-cost --rounds 3`, fixed-input row: allocations and
       retired instructions within +0.05% of base, and generated C identical.
-- [ ] Production lines at most +10 net (spike: +7); test lines at most +80
+- [x] Production lines at most +10 net (spike: +7); test lines at most +80
       net.
 
 Seed rotation:
 
-- [ ] `bootstrap.env` pins the seed published from landing 1's commit on
+- [x] `bootstrap.env` pins the seed published from landing 1's commit on
       main; the three gates for a rotation pass (`blorp/AGENTS.md`).
 
 Landing 2:
 
-- [ ] `git grep -n "implements *\[" -- blorp/src blorp/standard_library blorp/test blorp/packages blorp/README.md blorp/grammar.ebnf`
+- [x] `git grep -n "implements *\[" -- blorp/src blorp/standard_library blorp/test blorp/packages blorp/README.md blorp/grammar.ebnf`
       prints exactly one line, `blorp/README.md:584`, a Markdown link to
       `Stringable`. The new tests split `implements` from `[` across string
       literals, so they do not match.
-- [ ] `old_position` and the layout test pass, and fail with the oracle
+- [x] `old_position` and the layout test pass, and fail with the oracle
       breaks above.
-- [ ] `make -C blorp test` passes, with every migrated e2e fixture keeping
+- [x] `make -C blorp test` passes, with every migrated e2e fixture keeping
       its expected result, and the dispatched Seed job is green.
-- [ ] `self-compile-cost --rounds 3 --fixed-input candidate`: allocations
+- [x] `self-compile-cost --rounds 3 --fixed-input candidate`: allocations
       and retired instructions within +0.05%, and generated C identical.
       Only the syntax changed, so the compiler's own C must not.
-- [ ] Production lines at most +10 net against landing 1 (spike: +7), +20
+- [x] Production lines at most +10 net against landing 1 (spike: +7), +20
       for both landings; test lines at most +60 net.
-- [ ] `README.md` and `grammar.ebnf` describe only the new form.
+- [x] `README.md` and `grammar.ebnf` describe only the new form.
 
 ## Release strategy
 
@@ -657,3 +658,56 @@ Evidence is in the main checkout's `blorp/build/implementation-bounds/`
   parsing only). Two nits left for landing 2, which replaces both paths:
   writing both lists gets the generic "expected a named implementation
   receiver", and the README's transition sentence about `blorp format`.
+
+### Seed rotation, 2026-12-08
+
+- **Seed:** `blorp-seed-43e2a3e1f6f4`, published by main's push run of
+  landing 1 (48161547404); `bootstrap.env` pins it in `740f692af`.
+- **Gates:** on `43e2a3e1f`, `make -C blorp test` passed 4,979 tests,
+  `scripts/blorp-fixpoint --prove` found B's compiler C to be
+  `dd5b396b4fe08f70`, the release's own, with A and B agreeing on all 845
+  fixtures, and `test_bootstrap.sh` passed its 40. CI run 48172960224
+  passed. Main then moved (integer literals and WAV, to `29e1c0d93`)
+  without touching `bootstrap.env`; on the rebased commit `make -C blorp
+  test` passed 5,018 tests, A and B agreed on all 846 fixtures, and
+  `test_bootstrap.sh` passed.
+
+### Landing 2, 2026-12-08
+
+- **Migration:** the plan's `git grep`, regenerated on the rotation commit,
+  found the 9 library headers in 5 files, 2 lines of
+  `standard_library/README.md`, 20 test files and the hand-edited sites the
+  migration list names; the in-flight `land/` branches added none. The
+  `perl` line rewrote all but the split and prose sites.
+- **Acceptance grep:** prints only the README's Markdown link to
+  `Stringable` (now line 606).
+- **Oracles:** with landing 1's `consume_implementation` restored, only
+  "implementation header rejections" fails (`old_position`, now also
+  `old_position_spaced` and `old_position_private`). With a space written
+  after a non-empty list, the format check flags exactly the 15 files with a
+  bounds list, and only the 4 layout tests whose headers have one fail.
+- **Gates:** the rotated seed builds this commit. On the rotation's first
+  base, `make -C blorp test` passed 4,980 tests, none failed or leaked, and
+  CI run 48174667703 passed. Main then moved (integer literals and WAV),
+  touching `parse.brp`, `render.brp`, `test_layout.brp`, `README.md`,
+  `grammar.ebnf` and `NEXT.md`, and the rebase applied cleanly. On the final
+  commit `make -C blorp test` passed 5,019 tests, none failed or leaked, and
+  `scripts/blorp-fixpoint --prove` had A and B agree on all 846 fixtures;
+  there was no second CI round.
+- **Cost:** `self-compile-cost --rounds 5 --fixed-input candidate`, the
+  rotation (`740f692af`) against landing 2 on the same host; three rounds
+  first gave fixed-input instructions +0.0749%, within 0.05% of the ceiling,
+  with each side's rounds spread over 0.13 to 0.2%. Fixed input (landing 2's
+  source): allocations 16,081,300 to 16,081,072 (-0.0014%), peak heap
+  -0.0011%, instructions (median of 5) 17,706,134,214 to 17,697,946,762
+  (-0.0462%), and the generated C is identical. Own source, reported:
+  allocations -0.0040%, instructions -0.2463%. Before the rebase, three
+  rounds gave allocations -0.0014% and instructions -0.2398%.
+- **Lines:** production +24/-22, +2 net against landing 1 (ceiling +10;
+  +10 for both landings, ceiling +20); library +9/-9; tests +130/-78,
+  +52 net (ceiling +60).
+- **Review:** land, no blockers or majors. Two minors fixed (comment lines
+  over 100 columns in `test_partial_implements.brp`; a `private
+  implements[` case added); one nit taken (the old-position comment's
+  wording). The plan's `parse.brp` line citations are left as the record of
+  2026-12-07.

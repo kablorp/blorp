@@ -371,7 +371,7 @@ cost.
 | `keys(self) -> List[k]`, `values(self) -> List[v]`, `entries(self) -> List[(k, v)]` | Live entries in first-insertion order; a key removed and set again goes last. |
 | `length(self) -> Int`, `is_empty(self) -> Bool` | The live entry count, in O(1). |
 
-`implements[k: Hashable, v: Equatable] Equatable for Dict[k, v]` compares lengths, then looks up
+`implements Equatable for [k: Hashable, v: Equatable]Dict[k, v]` compares lengths, then looks up
 each key of one Dict in the other, whatever the order. A Dict is not
 `Hashable`, and Float is not a key. An update to a uniquely owned
 Dict appends to or sets its field Lists in place; a shared Dict copies on write.
@@ -406,7 +406,7 @@ import:
 | `is_subset(self, other) -> Bool`, `is_superset(self, other) -> Bool` | Subset / superset checks; empty set is a subset of every set. |
 | `is_disjoint(self, other) -> Bool` | True when no element belongs to both sets, iterating the smaller set. |
 
-`implements[t: Hashable] Equatable for Set[t]` compares membership regardless of
+`implements Equatable for [t: Hashable]Set[t]` compares membership regardless of
 insertion order. Like `Dict`, `Set` is not `Hashable` and has value semantics
 (copy-on-write when shared).
 
