@@ -486,6 +486,17 @@ done.
   - **Next:** Keith's decisions FX1 to FX6. FX6 revises G11: sources compile
     where they sit, so headers beside them are found.
 
+- **Implementation bounds:**
+  [`IMPLEMENTATION_BOUNDS_PLAN.md`](IMPLEMENTATION_BOUNDS_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-08, IB1 to IB3 as
+    recommended. An implementation's bracket list moves from after
+    `implements` to just before the receiver,
+    `implements Stringable for [e: Stringable]Problem[e]:`, in two landings
+    around a seed rotation. Landing 1, the parser accepting both positions,
+    is landed.
+  - **Next:** the seed rotation, then landing 2: the new position only, the
+    old one's error, the formatter and the migration.
+
 - **Faster gates:** [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md).
   - **Status:** approved by Keith on 2026-12-01, every decision as
     recommended:
@@ -580,6 +591,12 @@ None of these is planned yet. Each wants its own short design or brief.
   appends by its allocation count alone (`BYTES_PLAN.md`, "T results"). A
   run ceiling is a new harness mechanism, which needs Keith's approval.
 - **Names and errors:**
+  - **A nested inline receiver bound gets a function's help.**
+    `implements Describe for Box[List[t: Describe]]:`, or a bound inside a
+    tuple argument, reports "declare the bound on the function header, such
+    as func name[t: Bound](values: List[t])", because `consume_types`
+    (`parse.brp:3662`) rejects it before the receiver's own check sees it
+    (`IMPLEMENTATION_BOUNDS_PLAN.md`, "Scope and non-goals").
   - **The clash message for a prelude String method's name.** A user function
     `lines(text: String)` reports "two functions named lines can accept the
     same receiver" with the help "rename one of them" and the notes "String

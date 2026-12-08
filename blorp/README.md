@@ -1677,6 +1677,11 @@ implements[t: Equatable] SameCheck for Pair[t, t]:
         value.left == value.right
 ```
 
+The bounds list may also stand after `for`, directly before the receiver, as
+in `implements Describe for [t: Describe]Box[t]:`. That becomes its only
+position once the standard library has moved to it; until then `blorp format`
+writes the list after `implements`.
+
 Disjoint implementations for the same trait and head type, such as
 `Dict[String, v]` and `Dict[Int, v]`, may coexist. Two implementations that
 could match the same concrete type are rejected as overlapping; bounds never
