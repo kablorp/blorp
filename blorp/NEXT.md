@@ -261,13 +261,13 @@ done.
     admission, in the plan's "Method-family admission": inheriting the
     prelude's families once, and the same fix for `receiver_functions`.
 - **Library revisions:** [`LIBRARY_REVISIONS_PLAN.md`](LIBRARY_REVISIONS_PLAN.md).
-  - **Status:** Keith approved the plan on 2026-12-07 (D1 to D9). Part A
-    landed the same day: `non_empty_list` keeps what non-emptiness makes
-    total or preserves, gains `maximum` and `minimum`, and loses `singleton`
-    and ten List twins (379 to 273 lines).
-  - **Next:** Part B, `argparse` renamed `argument_parser`, read through
-    typed handles and checked once by `build()`. A compiled spike sets its
-    line ceiling first. Keith's pydead project moves to it in step.
+  - **Status:** Keith approved the plan on 2026-12-07 (D1 to D9), and both
+    parts landed that day. Part A: `non_empty_list` keeps what non-emptiness
+    makes total or preserves, gains `maximum` and `minimum`, and loses
+    `singleton` and ten List twins. Part B: `argument_parser` replaces
+    `argparse`, read through typed handles and checked once by `build()`.
+  - **Next:** pydead's migrated `cli.brp`, which passes its CLI suite, waits
+    on its lambdas getting return types. Follow-ups are in the plan.
 - **Cost quirks:** [`COST_QUIRKS_PLAN.md`](COST_QUIRKS_PLAN.md).
   - **Status:** Keith approved four stacked landings on 2026-11-12: L1,
     interpolation as one left-nested chain; L2, loop iterations ending the

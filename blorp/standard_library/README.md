@@ -35,7 +35,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
-| `argparse` | pure CLI argument parser (`Parser`, `ParsedArgs`, `ParseOutcome`, `SpecError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
+| `argument_parser` | pure CLI argument parser read through typed handles (`Flag`, `Valued`, `Repeated`, `ArgumentParserBuilder`, `ArgumentParser`, `ParsedArguments`, `ParseOutcome`, `SpecificationError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
@@ -1490,49 +1490,86 @@ Syntax and semantics:
   offset: `UnclosedClass(Int)`, `EmptyClass(Int)`, `ReversedRange(Int)`,
   `TrailingEscape(Int)`, and `InvalidDoubleStar(Int)`.
 
-### Argparse
+### Argument parser
 
-Explicitly import `argparse` for a pure, zero-permission command-line parser
-(not in the prelude):
+Explicitly import `argument_parser` for a pure, zero-permission command-line
+parser (not in the prelude). Each argument is a typed handle, usually a
+constant; the parser is built from the handles, and the parsed arguments are
+read back through them:
 
 ```blorp
 import:
-    argparse as cli: ArgumentError, ParseOutcome, ParsedArgs, Parser, SpecError
+    argument_parser as cli:
+        ArgumentError,
+        ArgumentParser,
+        ArgumentParserBuilder,
+        Flag,
+        ParseOutcome,
+        ParsedArguments,
+        Repeated,
+        SpecificationError,
+        Valued
 
-spec = cli
-    .parser("mytool", "Scan source files.")
-    .flag("verbose", Some("v"), "show detailed progress")
-    .option("output", Some("o"), "FILE", "write report to FILE")
-    .repeated_option("exclude", Some("e"), "GLOB", "skip matching paths")
-    .positional("target", "root directory")
-    .variadic_positional("extra", "additional paths")
+VERBOSE: Flag = cli.flag("verbose", "show detailed progress").short("v")
+LEVEL: Valued[Int] = cli.int_option("level", "compression level, 0 to 9")
+EXCLUDE: Repeated[String] = cli.repeated_string_option("exclude", "skip matching paths")
+TARGET: Valued[String] = cli.positional("target", "root directory")
+
+pure func pack_parser() -> Result[ArgumentParser, SpecificationError]:
+    cli
+        .argument_parser("pack", "Bundle files.")
+        .with_flag(VERBOSE)
+        .with_valued(LEVEL)
+        .with_repeated(EXCLUDE)
+        .with_valued(TARGET)
+        .build()
 ```
 
-Pass `args.drop(1)` (without `argv[0]`) to `spec.parse(arguments)`.
+Pass `args.drop(1)` (without `argv[0]`) to `parser.parse(arguments)`, then read
+`found.is_set(VERBOSE)`, `found.value(LEVEL).get_or(6)` and
+`found.values(EXCLUDE)`. A misspelled handle does not compile, and
+`--level x` fails in `parse` with `InvalidValue`.
+
+- **Handles are constants; builders are not.** A builder holds each option's
+  value check as a closure over its handle's converter, and a constant cannot
+  hold a capturing closure, so build the parser in a function.
+- **`build` checks once.** It returns the first `SpecificationError`, a bug in
+  the program; a test can call `pack_parser().is_ok()`. Only an
+  `ArgumentParser` has `parse` and `help_text`.
+- **A handle never added reads as absent:** `is_set` gives `False`, `value`
+  gives `None` and `values` gives `[]`. A required positional still reads as
+  an `Option`, because a handle can be read from a parser it was never added
+  to.
+- **Read with the handles the parser was built from.** A reader finds values
+  by name, so another handle with the same name reads the same text through
+  its own converter: `int_option("level")` gives `None` for a `--level abc`
+  that `string_option("level")` accepted.
+
+| Handle | Made by | Added with | Read with |
+| --- | --- | --- | --- |
+| `Flag` | `flag(long, help)` | `with_flag` | `is_set -> Bool` |
+| `Valued[t]` | `string_option`, `int_option`, `float_option(long, help)`; `custom_option(long, help, expects, convert)`; `positional`, `optional_positional(name, help)` | `with_valued` | `value -> Option[t]` |
+| `Repeated[t]` | `repeated_string_option`, `repeated_int_option(long, help)`; `repeated_custom_option(long, help, expects, convert)`; `variadic_positional(name, help)` | `with_repeated` | `values -> List[t]` |
 
 | Function | Contract |
 | --- | --- |
-| `parser(program, summary) -> Parser` | New immutable spec with built-in `-h`/`--help`. |
-| `flag(spec, long, short, help) -> Parser` | Boolean flag (`--long`, optional `-s`); repeated uses are idempotent; rejects `--long=val`. |
-| `option(spec, long, short, placeholder, help) -> Parser` | Single value (`--long VAL`, `--long=VAL`, `-s VAL`, `-s=VAL`, `-sVAL`); rejects duplicates. |
-| `repeated_option(spec, long, short, placeholder, help) -> Parser` | Repeatable value option collecting values in order. |
-| `positional`, `optional_positional`, `variadic_positional(spec, name, help) -> Parser` | Required, optional, and trailing zero-or-more positional arguments. |
-| `validate(spec) -> Result[Void, SpecError]` | Checks specification invariants (also run automatically by `parse`). |
-| `help_text(spec) -> String` | Renders deterministic `usage:` / `arguments:` / `options:` text (always listing `-h, --help`) without a trailing newline. |
-| `parse(spec, arguments) -> Result[ParseOutcome, ArgumentError]` | Parses `arguments` with interleaved options/positionals, `--` end-of-options, lone `"-"` as positional, bundled short flags/trailing value option, and unconditional option value consumption (e.g. `--delta -5`). `-h`/`--help` before `--` (except as an option's value) returns `Ok(HelpRequested(spec.help_text()))`. |
-| `has_flag(parsed, name) -> Bool` | True when flag `name` was passed. |
-| `option_value(parsed, name) -> Option[String]`, `option_values(parsed, name) -> List[String]` | Single/last value or all values in order. |
-| `positional_value(parsed, name) -> Option[String]`, `positional_values(parsed, name) -> List[String]`, `all_positionals(parsed) -> List[String]` | Bound positional values or all positionals in command-line order. |
+| `short(handle, name)` | Gives an option the short name `-name`; `build` rejects one on a positional. It is the one method of the `ShortNamed` trait, which every handle type implements, because a module cannot define two functions with one name. Calling it needs no import of `ShortNamed`. |
+| `custom_option` and `repeated_custom_option(long, help, expects, convert)` | `convert: pure (String) -> Option[t]` reads the text; `None` is `InvalidValue`. `expects` names the accepted text in help and messages, as `app\|lib\|auto`. |
+| `argument_parser(program, summary) -> ArgumentParserBuilder` | New builder with built-in `-h`/`--help`. |
+| `build(builder) -> Result[ArgumentParser, SpecificationError]` | Checks names, short names and positional order once. |
+| `help_text(parser) -> String` | Deterministic `usage:` / `arguments:` / `options:` text (always listing `-h, --help`), without a trailing newline. Options show their value type: `<TEXT>`, `<INT>`, `<FLOAT>` or `expects`. |
+| `parse(parser, arguments) -> Result[ParseOutcome, ArgumentError]` | Interleaved options and positionals, `--` end-of-options, lone `"-"` as a positional, bundled short flags with a trailing value option, and unconditional option value consumption (e.g. `--delta -5`). Every option value is checked against its handle. `-h`/`--help` before `--` (except as an option's value) returns `Ok(HelpRequested(parser.help_text()))`. A single-value option given twice is `DuplicateOption`. |
 
-`ParseOutcome` is either `Parsed(ParsedArgs)` or `HelpRequested(String)`.
-`SpecError` is a fixed `Stringable` union (`EmptyOptionName`,
-`InvalidOptionName`, `InvalidShortName`, `ReservedHelpName`,
-`DuplicateOptionName`, `DuplicateShortName`, `EmptyPositionalName`,
-`DuplicatePositionalName`, `RequiredAfterOptional`, `PositionalAfterVariadic`).
-`ArgumentError` is a `Stringable` union (`InvalidSpec(SpecError)`,
-`UnknownOption(String)`, `MissingValue(String)`, `UnexpectedValue(String)`,
-`DuplicateOption(String)`, `MissingPositional(String)`,
-`UnexpectedPositional(String)`).
+`ParseOutcome` is either `Parsed(ParsedArguments)` or `HelpRequested(String)`.
+`SpecificationError` is a `Stringable` union (`EmptyOptionName`,
+`InvalidOptionName(String)`, `InvalidShortName(String)`, `ReservedHelpName`,
+`DuplicateName(String)`, `DuplicateShortName(String)`, `EmptyPositionalName`,
+`ShortNameOnPositional(String)`, `RequiredAfterOptional(String)`,
+`PositionalAfterVariadic(String)`). Options and positionals share one
+namespace of names. `ArgumentError` is a `Stringable` union
+(`UnknownOption(String)`, `MissingValue(String)`, `UnexpectedValue(String)`,
+`DuplicateOption(String)`, `InvalidValue(option, text, expects)`,
+`MissingPositional(String)`, `UnexpectedPositional(String)`).
 
 ### Test registration
 

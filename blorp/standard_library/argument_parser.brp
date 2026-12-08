@@ -1,0 +1,1167 @@
+-- Pure command-line argument parser: typed argument handles, a builder that
+-- `build` checks once, deterministic help text, and structured errors.
+import:
+    _base:
+        Int,
+        Float,
+        UInt8,
+        Void,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    dict as dict_ops: Dict
+    int: Int methods
+    list: List methods
+    option: Option methods
+    order: max
+    string: String methods
+    uint8: UInt8 methods
+
+
+private ASCII_DIGIT_ZERO: UInt8 = 48
+private ASCII_DIGIT_NINE: UInt8 = 57
+private ASCII_UPPER_A: UInt8 = 65
+private ASCII_UPPER_Z: UInt8 = 90
+private ASCII_LOWER_A: UInt8 = 97
+private ASCII_LOWER_Z: UInt8 = 122
+private DASH_BYTE: UInt8 = 45
+private EQUALS_BYTE: UInt8 = 61
+private UNDERSCORE_BYTE: UInt8 = 95
+
+-- Bytes from here up start a multi-byte UTF-8 sequence. A short option name
+-- is one ASCII letter or digit, so a short cluster stops at the first one.
+private FIRST_NON_ASCII_BYTE: UInt8 = 128
+
+-- What each built-in value type is shown as, in help and in `InvalidValue`.
+private TEXT_PLACEHOLDER: String = "TEXT"
+private INT_PLACEHOLDER: String = "INT"
+private FLOAT_PLACEHOLDER: String = "FLOAT"
+
+
+-- Counts code points, so help columns line up for non-ASCII labels.
+-- `STRING_PLAN.md` S3 makes `length` count code points; this goes then.
+private pure func codepoint_length(text: String) -> Int:
+    builtin("string.codepoint_length")
+
+
+---
+A boolean option, `--long` or `-s`, made by `flag`, added with `with_flag`
+and read with `is_set`.
+---
+union Flag:
+    private Underlying(FlagSpec)
+
+
+private record FlagSpec {
+    long: String,
+    short: Option[String],
+    help: String
+}
+
+
+-- Where a `Valued` argument is given on the command line.
+private fixed union ValuedPlace:
+    AsSingleOption
+    AsRequiredPositional
+    AsOptionalPositional
+
+
+-- Where a `Repeated` argument is given on the command line.
+private fixed union RepeatedPlace:
+    AsRepeatedOption
+    AsVariadicPositional
+
+
+-- A value-carrying argument as its handle holds it. `convert` is a named
+-- function or a lambda that captures nothing, so a handle can be a constant.
+private record HandleSpec[t, place_kind] {
+    name: String,
+    short: Option[String],
+    place: place_kind,
+    help: String,
+    expects: String,
+    convert: pure (String) -> Option[t]
+}
+
+
+---
+An argument with at most one value of type `t`: a single-value option or a
+single entry. Made by `string_option`, `int_option`, `float_option`,
+`custom_option`, `positional` or `optional_positional`, added with
+`with_valued` and read with `value`.
+---
+union Valued[t]:
+    private Underlying(HandleSpec[t, ValuedPlace])
+
+
+---
+An argument with any number of values of type `t`: a repeated option or the
+variadic entry. Made by `repeated_string_option`, `repeated_int_option`
+or `variadic_positional`, added with `with_repeated` and read with `values`.
+---
+union Repeated[t]:
+    private Underlying(HandleSpec[t, RepeatedPlace])
+
+
+-- What an option's value must be: `expects` is shown in help and in
+-- `InvalidValue`, and `parse` applies `accepts` to every value given.
+private record ValueRule {
+    expects: String,
+    accepts: pure (String) -> Bool
+}
+
+
+private union OptionKind:
+    FlagOption
+    SingleOption(ValueRule)
+    RepeatedOption(ValueRule)
+
+
+private record OptionEntry {
+    long: String,
+    short: Option[String],
+    kind: OptionKind,
+    help: String
+}
+
+
+private fixed union PositionalKind:
+    RequiredPositional
+    OptionalPositional
+    VariadicPositional
+
+
+-- `short` is kept only so that `build` can reject it: a positional has none.
+private record PositionalEntry {
+    name: String,
+    short: Option[String],
+    kind: PositionalKind,
+    help: String
+}
+
+
+private record BuilderSpec {
+    program: String,
+    summary: String,
+    options: List[OptionEntry],
+    positionals: List[PositionalEntry]
+}
+
+
+---
+The arguments a program accepts, before `build` checks them. Start one with
+`argument_parser(program, summary)` and add handles with `with_flag`,
+`with_valued` and `with_repeated`.
+
+The builder holds each value check as a closure over a handle's converter,
+so it cannot be a constant: build it in a function, and keep the handles as
+constants.
+---
+union ArgumentParserBuilder:
+    private Underlying(BuilderSpec)
+
+
+private record ParserSpec {
+    declared: BuilderSpec,
+    long_lookup: Dict[String, OptionEntry],
+    short_lookup: Dict[String, OptionEntry]
+}
+
+
+---
+A checked parser, made only by `build`, with `parse` and `help_text`.
+---
+union ArgumentParser:
+    private Underlying(ParserSpec)
+
+
+---
+The arguments `parse` found, read through the handles the parser was built
+from: `is_set`, `value` and `values`.
+---
+union ParsedArguments:
+    -- Every argument given, by name: a flag maps to `[]`, an option or
+    -- positional to its values in command-line order. `build` keeps the names
+    -- distinct.
+    private Underlying(Dict[String, List[String]])
+
+
+---
+Successful outcome of `parse`: either the parsed arguments or a `-h`/`--help`
+request carrying the rendered help text.
+---
+union ParseOutcome:
+    Parsed(ParsedArguments)
+    HelpRequested(String)
+
+
+---
+Why `build` rejected a builder: a mistake in the program, never in its user's
+arguments.
+---
+union SpecificationError:
+    EmptyOptionName
+    InvalidOptionName(String)
+    InvalidShortName(String)
+    ReservedHelpName
+    DuplicateName(String)
+    DuplicateShortName(String)
+    EmptyPositionalName
+    ShortNameOnPositional(String)
+    RequiredAfterOptional(String)
+    PositionalAfterVariadic(String)
+
+
+implements Stringable for SpecificationError:
+    pure func to_string(problem: Self) -> String:
+        match problem:
+            SpecificationError.EmptyOptionName:
+                "an option's long name cannot be empty"
+            SpecificationError.InvalidOptionName(name):
+                "option name '${name}' must start with an ASCII letter or digit and contain only letters, digits, '-' or '_'"
+            SpecificationError.InvalidShortName(name):
+                "short option name '${name}' must be a single ASCII letter or digit"
+            SpecificationError.ReservedHelpName:
+                "'-h' and '--help' are reserved for built-in help"
+            SpecificationError.DuplicateName(name):
+                "two arguments are named '${name}'"
+            SpecificationError.DuplicateShortName(name):
+                "two options have the short name '-${name}'"
+            SpecificationError.EmptyPositionalName:
+                "a positional argument's name cannot be empty"
+            SpecificationError.ShortNameOnPositional(name):
+                "positional argument '${name}' cannot have a short name"
+            SpecificationError.RequiredAfterOptional(name):
+                "required positional argument '${name}' cannot follow an optional one"
+            SpecificationError.PositionalAfterVariadic(name):
+                "positional argument '${name}' cannot follow the variadic one"
+
+
+---
+Why `parse` rejected the arguments a program's user gave.
+---
+union ArgumentError:
+    UnknownOption(String)
+    MissingValue(String)
+    UnexpectedValue(String)
+    DuplicateOption(String)
+    InvalidValue(String, String, String)
+    MissingPositional(String)
+    UnexpectedPositional(String)
+
+
+implements Stringable for ArgumentError:
+    pure func to_string(error: Self) -> String:
+        match error:
+            ArgumentError.UnknownOption(name):
+                "unknown option '${name}'"
+            ArgumentError.MissingValue(name):
+                "option '${name}' requires a value"
+            ArgumentError.UnexpectedValue(name):
+                "option '${name}' does not take a value"
+            ArgumentError.DuplicateOption(name):
+                "option '${name}' may only be given once"
+            ArgumentError.InvalidValue(name, text, expects):
+                "option '${name}' expects ${expects}, got '${text}'"
+            ArgumentError.MissingPositional(name):
+                "missing required argument '<${name}>'"
+            ArgumentError.UnexpectedPositional(argument):
+                "unexpected positional argument '${argument}'"
+
+
+---
+A boolean flag, `--long`, given a short name with `short`. Giving it more than
+once is the same as giving it once.
+---
+pure func flag(long: String, help: String) -> Flag:
+    Flag.Underlying({ long = long, short = None, help = help })
+
+
+private pure func handle(
+    name: String,
+    place: place_kind,
+    help: String,
+    expects: String,
+    convert: pure (String) -> Option[t]
+) -> HandleSpec[t, place_kind]:
+    { name = name, short = None, place = place, help = help, expects = expects, convert = convert }
+
+
+private pure func read_int(text: String) -> Option[Int]:
+    text.parse_int()
+
+
+private pure func read_float(text: String) -> Option[Float]:
+    text.parse_float()
+
+
+---
+A single-value text option: `--long TEXT`, `--long=TEXT`, or, with `short`,
+`-s TEXT`, `-s=TEXT` and `-sTEXT`. Giving it twice is `DuplicateOption`.
+---
+pure func string_option(long: String, help: String) -> Valued[String]:
+    Valued.Underlying(handle(long, ValuedPlace.AsSingleOption, help, TEXT_PLACEHOLDER, Some))
+
+
+---
+A single-value `Int` option, read as `parse_int` reads it; `parse` reports
+other text as `InvalidValue`.
+---
+pure func int_option(long: String, help: String) -> Valued[Int]:
+    Valued.Underlying(handle(long, ValuedPlace.AsSingleOption, help, INT_PLACEHOLDER, read_int))
+
+
+---
+A single-value `Float` option, read as `parse_float` reads it; `parse` reports
+other text as `InvalidValue`.
+---
+pure func float_option(long: String, help: String) -> Valued[Float]:
+    Valued.Underlying(handle(long, ValuedPlace.AsSingleOption, help, FLOAT_PLACEHOLDER, read_float))
+
+
+---
+A single-value option read by `convert`, whose `None` `parse` reports as
+`InvalidValue`. `expects` names the accepted text in help and in that message,
+as `app|lib|auto`. A handle that is a constant needs a `convert` that captures
+nothing.
+---
+pure func custom_option(
+    long: String,
+    help: String,
+    expects: String,
+    convert: pure (String) -> Option[t]
+) -> Valued[t]:
+    Valued.Underlying(handle(long, ValuedPlace.AsSingleOption, help, expects, convert))
+
+
+---
+A text option that may be given any number of times, read in command-line
+order.
+---
+pure func repeated_string_option(long: String, help: String) -> Repeated[String]:
+    Repeated.Underlying(handle(long, RepeatedPlace.AsRepeatedOption, help, TEXT_PLACEHOLDER, Some))
+
+
+---
+An `Int` option that may be given any number of times, each value checked as
+`int_option` checks it.
+---
+pure func repeated_int_option(long: String, help: String) -> Repeated[Int]:
+    Repeated.Underlying(
+        handle(long, RepeatedPlace.AsRepeatedOption, help, INT_PLACEHOLDER, read_int)
+    )
+
+
+---
+A repeated option read by `convert`, each value checked as `custom_option`
+checks it.
+---
+pure func repeated_custom_option(
+    long: String,
+    help: String,
+    expects: String,
+    convert: pure (String) -> Option[t]
+) -> Repeated[t]:
+    Repeated.Underlying(handle(long, RepeatedPlace.AsRepeatedOption, help, expects, convert))
+
+
+---
+A required positional argument. `parse` reports `MissingPositional` without
+it, but `value` still gives an `Option`, because a handle can be read from a
+parser it was never added to. Required positionals come before optional and variadic ones.
+---
+pure func positional(name: String, help: String) -> Valued[String]:
+    Valued.Underlying(handle(name, ValuedPlace.AsRequiredPositional, help, TEXT_PLACEHOLDER, Some))
+
+
+---
+An optional positional argument, after the required ones and before the
+variadic one.
+---
+pure func optional_positional(name: String, help: String) -> Valued[String]:
+    Valued.Underlying(handle(name, ValuedPlace.AsOptionalPositional, help, TEXT_PLACEHOLDER, Some))
+
+
+---
+The trailing positional argument, which collects every positional left over:
+zero or more. It must be the last positional.
+---
+pure func variadic_positional(name: String, help: String) -> Repeated[String]:
+    Repeated.Underlying(
+        handle(name, RepeatedPlace.AsVariadicPositional, help, TEXT_PLACEHOLDER, Some)
+    )
+
+
+---
+An argument that can be given a short name, `-s`: `Flag`, `Valued` and
+`Repeated`. `build` rejects a short name on a positional.
+---
+trait ShortNamed:
+    pure func short(argument: Self, name: String) -> Self
+
+
+implements ShortNamed for Flag:
+    pure func short(argument: Self, name: String) -> Self:
+        match argument:
+            Flag.Underlying(spec): Flag.Underlying({ spec | short = Some(name) })
+
+
+implements ShortNamed for Valued[t]:
+    pure func short(argument: Self, name: String) -> Self:
+        match argument:
+            Valued.Underlying(spec): Valued.Underlying({ spec | short = Some(name) })
+
+
+implements ShortNamed for Repeated[t]:
+    pure func short(argument: Self, name: String) -> Self:
+        match argument:
+            Repeated.Underlying(spec): Repeated.Underlying({ spec | short = Some(name) })
+
+
+---
+Starts an `ArgumentParserBuilder` for `program`, described by `summary` in
+help. `-h` and `--help` are built in.
+---
+pure func argument_parser(program: String, summary: String) -> ArgumentParserBuilder:
+    ArgumentParserBuilder.Underlying({
+        program = program,
+        summary = summary,
+        options = [],
+        positionals = []
+    })
+
+
+private pure func with_option(
+    builder: ArgumentParserBuilder,
+    entry: OptionEntry
+) -> ArgumentParserBuilder:
+    match builder:
+        ArgumentParserBuilder.Underlying(spec):
+            ArgumentParserBuilder.Underlying({ spec | options = spec.options.append(entry) })
+
+
+private pure func with_positional(
+    builder: ArgumentParserBuilder,
+    entry: PositionalEntry
+) -> ArgumentParserBuilder:
+    match builder:
+        ArgumentParserBuilder.Underlying(spec):
+            ArgumentParserBuilder.Underlying(
+                { spec | positionals = spec.positionals.append(entry) }
+            )
+
+
+private pure func option_entry(spec: HandleSpec[t, place_kind], kind: OptionKind) -> OptionEntry:
+    { long = spec.name, short = spec.short, kind = kind, help = spec.help }
+
+
+private pure func positional_entry(
+    spec: HandleSpec[t, place_kind],
+    kind: PositionalKind
+) -> PositionalEntry:
+    { name = spec.name, short = spec.short, kind = kind, help = spec.help }
+
+
+-- Erases a handle's type: the closure answers only whether `convert` reads
+-- the text, so options of every type share one list.
+private pure func value_rule(spec: HandleSpec[t, place_kind]) -> ValueRule:
+    convert = spec.convert
+    { expects = spec.expects, accepts = pure func(text: String) -> Bool: convert(text).is_some() }
+
+
+---
+Adds `flag` to the arguments `builder` accepts.
+---
+pure func with_flag(builder: ArgumentParserBuilder, argument: Flag) -> ArgumentParserBuilder:
+    match argument:
+        Flag.Underlying(spec):
+            builder.with_option({
+                long = spec.long,
+                short = spec.short,
+                kind = OptionKind.FlagOption,
+                help = spec.help
+            })
+
+
+---
+Adds a single-value option or a single positional to the arguments `builder`
+accepts. Positionals keep the order they are added in.
+---
+pure func with_valued(builder: ArgumentParserBuilder, argument: Valued[t]) -> ArgumentParserBuilder:
+    spec = match argument:
+        Valued.Underlying(spec): spec
+
+    match spec.place:
+        ValuedPlace.AsSingleOption:
+            builder.with_option(spec.option_entry(OptionKind.SingleOption(spec.value_rule())))
+        ValuedPlace.AsRequiredPositional:
+            builder.with_positional(spec.positional_entry(PositionalKind.RequiredPositional))
+        ValuedPlace.AsOptionalPositional:
+            builder.with_positional(spec.positional_entry(PositionalKind.OptionalPositional))
+
+
+---
+Adds a repeated option or the variadic positional to the arguments `builder`
+accepts.
+---
+pure func with_repeated(
+    builder: ArgumentParserBuilder,
+    argument: Repeated[t]
+) -> ArgumentParserBuilder:
+    spec = match argument:
+        Repeated.Underlying(spec): spec
+
+    match spec.place:
+        RepeatedPlace.AsRepeatedOption:
+            builder.with_option(spec.option_entry(OptionKind.RepeatedOption(spec.value_rule())))
+        RepeatedPlace.AsVariadicPositional:
+            builder.with_positional(spec.positional_entry(PositionalKind.VariadicPositional))
+
+
+private pure func is_ascii_alphanumeric(byte: UInt8) -> Bool:
+    if (byte >= ASCII_LOWER_A).and(byte <= ASCII_LOWER_Z):
+        True
+    else if (byte >= ASCII_UPPER_A).and(byte <= ASCII_UPPER_Z):
+        True
+    else:
+        (byte >= ASCII_DIGIT_ZERO).and(byte <= ASCII_DIGIT_NINE)
+
+
+private pure func is_valid_long_name(name: String) -> Bool:
+    match name.byte_at(0):
+        None:
+            False
+        Some(first):
+            if (
+                first
+                    .is_ascii_alphanumeric()
+                    .not()
+            ):
+                False
+            else:
+                var valid: Bool = True
+
+                for position in 1..name.length():
+                    match name.byte_at(position):
+                        None:
+                            valid = False
+                            break
+                        Some(byte):
+                            allowed: Bool = if byte.is_ascii_alphanumeric():
+                                True
+                            else if byte == DASH_BYTE:
+                                True
+                            else:
+                                byte == UNDERSCORE_BYTE
+
+                            if allowed.not():
+                                valid = False
+                                break
+
+                valid
+
+
+private pure func is_valid_short_name(name: String) -> Bool:
+    if name.length() != 1:
+        False
+    else:
+        match name.byte_at(0):
+            Some(byte): byte.is_ascii_alphanumeric()
+            None: False
+
+
+-- The first problem with the options, in the order they were added.
+private pure func option_problem(
+    options: List[OptionEntry],
+    initial_names: Dict[String, Bool]
+) -> Result[Dict[String, Bool], SpecificationError]:
+    var seen_names = initial_names
+    var seen_short: Dict[String, Bool] = dict_ops.empty()
+    var failure: Option[SpecificationError] = None
+
+    for option in options:
+        if option.long.is_empty():
+            failure = Some(SpecificationError.EmptyOptionName)
+            break
+        else if option.long == "help":
+            failure = Some(SpecificationError.ReservedHelpName)
+            break
+        else if (
+            option.long
+                .is_valid_long_name()
+                .not()
+        ):
+            failure = Some(SpecificationError.InvalidOptionName(option.long))
+            break
+        else if seen_names.contains(option.long):
+            failure = Some(SpecificationError.DuplicateName(option.long))
+            break
+
+        seen_names = seen_names.set(option.long, True)
+
+        match option.short:
+            None:
+                void
+            Some(short_name):
+                if short_name == "h":
+                    failure = Some(SpecificationError.ReservedHelpName)
+                    break
+                else if (
+                    short_name
+                        .is_valid_short_name()
+                        .not()
+                ):
+                    failure = Some(SpecificationError.InvalidShortName(short_name))
+                    break
+                else if seen_short.contains(short_name):
+                    failure = Some(SpecificationError.DuplicateShortName(short_name))
+                    break
+
+                seen_short = seen_short.set(short_name, True)
+
+    match failure:
+        Some(problem): Err(problem)
+        None: Ok(seen_names)
+
+
+-- The first problem with the positionals, in the order they were added.
+private pure func positional_problem(
+    positionals: List[PositionalEntry],
+    option_names: Dict[String, Bool]
+) -> Option[SpecificationError]:
+    var seen_names = option_names
+    var seen_optional: Bool = False
+    var seen_variadic: Bool = False
+    var failure: Option[SpecificationError] = None
+
+    for entry in positionals:
+        if entry.name.is_empty():
+            failure = Some(SpecificationError.EmptyPositionalName)
+            break
+        else if entry.short.is_some():
+            failure = Some(SpecificationError.ShortNameOnPositional(entry.name))
+            break
+        else if seen_names.contains(entry.name):
+            failure = Some(SpecificationError.DuplicateName(entry.name))
+            break
+        else if seen_variadic:
+            failure = Some(SpecificationError.PositionalAfterVariadic(entry.name))
+            break
+
+        seen_names = seen_names.set(entry.name, True)
+
+        match entry.kind:
+            PositionalKind.RequiredPositional:
+                if seen_optional:
+                    failure = Some(SpecificationError.RequiredAfterOptional(entry.name))
+                    break
+            PositionalKind.OptionalPositional:
+                seen_optional = True
+            PositionalKind.VariadicPositional:
+                seen_variadic = True
+
+    failure
+
+
+---
+Checks `builder` once and gives the `ArgumentParser` that parses with it, or
+the first `SpecificationError`: a bug in the program, which a test can catch
+by calling `build` once.
+---
+pure func build(builder: ArgumentParserBuilder) -> Result[ArgumentParser, SpecificationError]:
+    spec = match builder:
+        ArgumentParserBuilder.Underlying(spec): spec
+
+    match spec.options.option_problem(dict_ops.empty()):
+        Err(problem):
+            Err(problem)
+        Ok(option_names):
+            match spec.positionals.positional_problem(option_names):
+                Some(problem):
+                    Err(problem)
+                None:
+                    var long_lookup: Dict[String, OptionEntry] = dict_ops.empty()
+                    var short_lookup: Dict[String, OptionEntry] = dict_ops.empty()
+
+                    for option in spec.options:
+                        long_lookup = long_lookup.set(option.long, option)
+
+                        match option.short:
+                            Some(short_name): short_lookup = short_lookup.set(short_name, option)
+                            None: void
+
+                    Ok(
+                        ArgumentParser.Underlying({
+                            declared = spec,
+                            long_lookup = long_lookup,
+                            short_lookup = short_lookup
+                        })
+                    )
+
+
+private pure func spaces(count: Int) -> String:
+    var text: String = ""
+
+    for _ in 0..count:
+        text = text + " "
+
+    text
+
+
+private pure func render_section(title: String, rows: List[(String, String)]) -> String:
+    var width = 0
+
+    for (label, _) in rows:
+        width = width.max(label.codepoint_length())
+
+    var lines: List[String] = [title]
+
+    for (label, description) in rows:
+        line = if description.is_empty():
+            "  " + label
+        else:
+            "  " + label + spaces(width - label.codepoint_length() + 2) + description
+
+        lines = lines.append(line)
+
+    lines.join("\n")
+
+
+private pure func positional_usage_label(entry: PositionalEntry) -> String:
+    match entry.kind:
+        PositionalKind.RequiredPositional: "<${entry.name}>"
+        PositionalKind.OptionalPositional: "[${entry.name}]"
+        PositionalKind.VariadicPositional: "[${entry.name}...]"
+
+
+private pure func option_help_label(option: OptionEntry) -> String:
+    base = match option.short:
+        Some(short_name): "-${short_name}, --${option.long}"
+        None: "    --${option.long}"
+
+    match option.kind:
+        OptionKind.FlagOption: base
+        OptionKind.SingleOption(rule): "${base} <${rule.expects}>"
+        OptionKind.RepeatedOption(rule): "${base} <${rule.expects}>"
+
+
+---
+Renders deterministic usage, argument, and option help text (always including
+`-h, --help`) without a trailing newline.
+---
+pure func help_text(parser: ArgumentParser) -> String:
+    spec = match parser:
+        ArgumentParser.Underlying(checked): checked.declared
+
+    var usage: String = if spec.program.is_empty():
+        "usage: [options]"
+    else:
+        "usage: ${spec.program} [options]"
+
+    for entry in spec.positionals:
+        usage = usage + " " + entry.positional_usage_label()
+
+    var sections: List[String] = [usage]
+
+    if (
+        spec.summary
+            .is_empty()
+            .not()
+    ):
+        sections = sections.append(spec.summary)
+
+    if (
+        spec.positionals
+            .is_empty()
+            .not()
+    ):
+        var argument_rows: List[(String, String)] = []
+
+        for entry in spec.positionals:
+            argument_rows = argument_rows.append((entry.positional_usage_label(), entry.help))
+
+        sections = sections.append(render_section("arguments:", argument_rows))
+
+    var option_rows: List[(String, String)] = []
+
+    for option in spec.options:
+        option_rows = option_rows.append((option.option_help_label(), option.help))
+
+    option_rows = option_rows.append(("-h, --help", "show this help message"))
+    sections = sections.append(render_section("options:", option_rows))
+    sections.join("\n\n")
+
+
+private record ParseState {
+    found: Dict[String, List[String]],
+    positionals: List[String],
+    help_requested: Bool,
+    first_error: Option[ArgumentError]
+}
+
+
+private pure func record_error(state: ParseState, error: ArgumentError) -> ParseState:
+    match state.first_error:
+        Some(_): state
+        None: { state | first_error = Some(error) }
+
+
+private pure func record_checked_value(
+    state: ParseState,
+    long: String,
+    rule: ValueRule,
+    display_name: String,
+    text: String
+) -> ParseState:
+    accepts = rule.accepts
+
+    if accepts(text):
+        existing = state.found.get_or(long, [])
+        { state | found = state.found.set(long, existing.append(text)) }
+    else:
+        state.record_error(ArgumentError.InvalidValue(display_name, text, rule.expects))
+
+
+private pure func record_option_value(
+    state: ParseState,
+    option: OptionEntry,
+    display_name: String,
+    text: String
+) -> ParseState:
+    match option.kind:
+        OptionKind.SingleOption(rule):
+            if state.found.contains(option.long):
+                state.record_error(ArgumentError.DuplicateOption(display_name))
+            else:
+                state.record_checked_value(option.long, rule, display_name, text)
+        OptionKind.RepeatedOption(rule):
+            state.record_checked_value(option.long, rule, display_name, text)
+        OptionKind.FlagOption:
+            state
+
+
+private pure func record_flag(state: ParseState, option: OptionEntry) -> ParseState:
+    { state | found = state.found.set(option.long, []) }
+
+
+private pure func takes_value(option: OptionEntry) -> Bool:
+    match option.kind:
+        OptionKind.FlagOption: False
+        OptionKind.SingleOption(_): True
+        OptionKind.RepeatedOption(_): True
+
+
+private pure func parse_long_option(
+    state: ParseState,
+    token: String,
+    arguments: List[String],
+    index: Int,
+    long_lookup: Dict[String, OptionEntry]
+) -> (ParseState, Int):
+    body = token
+        .slice(2, token.length())
+        .get_or("")
+
+    (name, inline_value) = match body.split_once("="):
+        Some((lhs, rhs)): (lhs, Some(rhs))
+        None: (body, None)
+
+    if name.is_empty():
+        (state.record_error(ArgumentError.UnknownOption(token)), index + 1)
+    else if name == "help":
+        match inline_value:
+            Some(_): (state.record_error(ArgumentError.UnexpectedValue("--help")), index + 1)
+            None: ({ state | help_requested = True }, index + 1)
+    else:
+        display = "--" + name
+
+        match long_lookup.get(name):
+            None:
+                (state.record_error(ArgumentError.UnknownOption(display)), index + 1)
+            Some(option):
+                if option.takes_value():
+                    match inline_value:
+                        Some(text):
+                            (state.record_option_value(option, display, text), index + 1)
+                        None:
+                            match arguments.get(index + 1):
+                                Some(text):
+                                    (state.record_option_value(option, display, text), index + 2)
+                                None:
+                                    (
+                                        state.record_error(ArgumentError.MissingValue(display)),
+                                        index + 1
+                                    )
+                else:
+                    match inline_value:
+                        Some(_):
+                            (state.record_error(ArgumentError.UnexpectedValue(display)), index + 1)
+                        None:
+                            (state.record_flag(option), index + 1)
+
+
+private pure func parse_short_cluster(
+    initial: ParseState,
+    token: String,
+    arguments: List[String],
+    index: Int,
+    short_lookup: Dict[String, OptionEntry]
+) -> (ParseState, Int):
+    cluster = token
+        .slice(1, token.length())
+        .get_or("")
+
+    var state = initial
+    var next_index = index + 1
+    var position = 0
+
+    while position < cluster.length():
+        is_ascii: Bool = match cluster.byte_at(position):
+            Some(byte): byte < FIRST_NON_ASCII_BYTE
+            None: False
+
+        if is_ascii.not():
+            -- No short name is non-ASCII, so the rest of the cluster names
+            -- no option.
+            rest = cluster
+                .slice(position, cluster.length())
+                .get_or("")
+
+            state = state.record_error(ArgumentError.UnknownOption("-" + rest))
+            break
+
+        next_position = position + 1
+
+        short_char = cluster
+            .slice(position, next_position)
+            .get_or("")
+
+        display = "-" + short_char
+        has_equals: Bool = cluster.byte_at(next_position) == Some(EQUALS_BYTE)
+
+        if short_char == "h":
+            if has_equals:
+                state = state.record_error(ArgumentError.UnexpectedValue(display))
+            else:
+                state = { state | help_requested = True }
+
+            break
+
+        match short_lookup.get(short_char):
+            None:
+                state = state.record_error(ArgumentError.UnknownOption(display))
+                break
+            Some(option):
+                if option.takes_value():
+                    if next_position == cluster.length():
+                        match arguments.get(index + 1):
+                            Some(text):
+                                next_index = index + 2
+                                state = state.record_option_value(option, display, text)
+                            None:
+                                state = state.record_error(ArgumentError.MissingValue(display))
+                    else:
+                        value_start = if has_equals:
+                            next_position + 1
+                        else:
+                            next_position
+
+                        text = cluster
+                            .slice(value_start, cluster.length())
+                            .get_or("")
+
+                        state = state.record_option_value(option, display, text)
+
+                    break
+                else if has_equals:
+                    state = state.record_error(ArgumentError.UnexpectedValue(display))
+                    break
+
+                state = state.record_flag(option)
+                position = next_position
+
+    (state, next_index)
+
+
+private pure func bind_positionals(
+    positionals: List[PositionalEntry],
+    raw: List[String],
+    initial: Dict[String, List[String]]
+) -> Result[Dict[String, List[String]], ArgumentError]:
+    var found = initial
+    var cursor = 0
+    var failure: Option[ArgumentError] = None
+
+    for entry in positionals:
+        match entry.kind:
+            PositionalKind.RequiredPositional:
+                match raw.get(cursor):
+                    Some(text):
+                        found = found.set(entry.name, [text])
+                        cursor = cursor + 1
+                    None:
+                        failure = Some(ArgumentError.MissingPositional(entry.name))
+                        break
+            PositionalKind.OptionalPositional:
+                match raw.get(cursor):
+                    Some(text):
+                        found = found.set(entry.name, [text])
+                        cursor = cursor + 1
+                    None:
+                        void
+            PositionalKind.VariadicPositional:
+                found = found.set(entry.name, raw.drop(cursor))
+                cursor = raw.length()
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            match raw.get(cursor):
+                Some(extra): Err(ArgumentError.UnexpectedPositional(extra))
+                None: Ok(found)
+
+
+---
+Parses `arguments` (without the executable name `argv[0]`).
+
+Supports interleaved options and positionals, `--` end-of-options, lone `"-"`
+as a positional, bundled short flags and trailing short value options, and
+unconditional option value consumption (so negative numbers like
+`--delta -5` work). Every option value is checked against its handle, as
+`InvalidValue`. `-h`/`--help` anywhere before `--` (except as an option's
+value) returns `Ok(HelpRequested(parser.help_text()))`.
+---
+pure func parse(
+    parser: ArgumentParser,
+    arguments: List[String]
+) -> Result[ParseOutcome, ArgumentError]:
+    spec = match parser:
+        ArgumentParser.Underlying(spec): spec
+
+    var state: ParseState = {
+        found = dict_ops.empty(),
+        positionals = [],
+        help_requested = False,
+        first_error = None
+    }
+
+    var after_double_dash: Bool = False
+    var index = 0
+
+    while index < arguments.length():
+        token = arguments.get_or(index, "")
+
+        if after_double_dash:
+            state = { state | positionals = state.positionals.append(token) }
+            index = index + 1
+        else if token == "--":
+            after_double_dash = True
+            index = index + 1
+        else if (token == "-").or(
+            token
+                .starts_with("-")
+                .not()
+        ):
+            state = { state | positionals = state.positionals.append(token) }
+            index = index + 1
+        else if token.starts_with("--"):
+            (next_state, next_index) = parse_long_option(
+                state,
+                token,
+                arguments,
+                index,
+                spec.long_lookup
+            )
+
+            state = next_state
+            index = next_index
+        else:
+            (next_state, next_index) = parse_short_cluster(
+                state,
+                token,
+                arguments,
+                index,
+                spec.short_lookup
+            )
+
+            state = next_state
+            index = next_index
+
+        if state.help_requested:
+            break
+
+    if state.help_requested:
+        Ok(ParseOutcome.HelpRequested(parser.help_text()))
+    else:
+        match state.first_error:
+            Some(error):
+                Err(error)
+            None:
+                match bind_positionals(spec.declared.positionals, state.positionals, state.found):
+                    Err(error): Err(error)
+                    Ok(found): Ok(ParseOutcome.Parsed(ParsedArguments.Underlying(found)))
+
+
+private pure func texts(parsed: ParsedArguments, name: String) -> Option[List[String]]:
+    match parsed:
+        ParsedArguments.Underlying(found): found.get(name)
+
+
+---
+Whether `flag` was given. A flag the parser was not built with reads as not
+given.
+---
+pure func is_set(parsed: ParsedArguments, argument: Flag) -> Bool:
+    match argument:
+        Flag.Underlying(spec):
+            parsed
+                .texts(spec.long)
+                .is_some()
+
+
+---
+The value given for `argument`, read through its converter, or `None` when it
+was not given. An argument the parser was not built with reads as not given.
+---
+pure func value(parsed: ParsedArguments, argument: Valued[t]) -> Option[t]:
+    spec = match argument:
+        Valued.Underlying(spec): spec
+
+    convert = spec.convert
+
+    match parsed.texts(spec.name):
+        Some(given):
+            given
+                .last()
+                .and_then(convert)
+        None:
+            None
+
+
+---
+Every value given for `argument` in command-line order, read through its
+converter, or `[]` when none was. An argument the parser was not built with
+reads as none given.
+---
+pure func values(parsed: ParsedArguments, argument: Repeated[t]) -> List[t]:
+    spec = match argument:
+        Repeated.Underlying(spec): spec
+
+    convert = spec.convert
+
+    given = parsed
+        .texts(spec.name)
+        .get_or([])
+
+    var converted: List[t] = []
+
+    for text in given:
+        match convert(text):
+            Some(item): converted = converted.append(item)
+            None: void
+
+    converted

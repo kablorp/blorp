@@ -444,12 +444,10 @@ Landed in the commit that carries this section, on `68a578572`.
     the NaN test;
   - `minimum` using `<=` fails "keep the first";
   - `reverse` without its `.reverse()` fails "reduce and reverse".
-- **Gate.** `make -C blorp test` passed on `34104bd64`.
-  - An earlier run with `INSTRUCTION_CHECK=on`, on `2d287f4df`, failed 660
-    compile instruction ceilings by 6 to 15%. All but one were programs that
-    never import `non_empty_list`. The Makefile documents this: under memory
-    pressure, paging the test compiler adds up to 25%.
-  - The one real failure was the allocation count above.
+- **Gate.** `make -C blorp test` passed on `34104bd64`. An earlier
+  `INSTRUCTION_CHECK=on` run missed 660 instruction ceilings by 6 to 15%,
+  nearly all in programs that never import `non_empty_list`: paging under
+  memory pressure, which the Makefile documents.
 - **Cost.**
   - Hello world compiles with 53,709 allocations, against 53,707 on main.
   - The NonEmptyList fixture compiles with 95,800, against 95,048 (its
@@ -466,37 +464,41 @@ Landed in the commit that carries this section, on `68a578572`.
   - The Haskell aside in the docstrings stays, since it explains the name.
 - **Logs:** `build/library-revisions/` in the landing worktree.
 
-## Part B spike (2026-12-07)
+## Part B results (2026-12-07)
 
-The spike compiled and passed a rewritten suite: 9 tests, every case of the
-old one ported to handles. It also adds InvalidValue, typed options, and a
-handle never added.
+Landed in the commit that carries this section. A compiled spike set the line
+ceiling first.
 
-- **Short names need a trait.** A module may not define two functions with
-  one name, even for different receivers. So `.short("v")` is the one
-  method of a public trait, `ShortNamed`, implemented by `Flag`, `Valued[t]`
-  and `Repeated[t]`. Callers import only the handle types.
-- **Builders are not constants.** A builder holds each option's check as a
-  closure over its handle's converter, and a constant cannot hold one ("`SPEC`
-  would hold a function that captures `convert`"). Handles are constants, as
-  planned. A program builds its parser in a function, as pydead already does.
-- **`repeated_custom_option` is added.** pydead's repeated options name their
-  values `GLOB`, `PATH[:SYMBOL]` and `RULE`. `custom_option(..., Some)` and
-  `repeated_custom_option(..., Some)` keep its help text unchanged.
-- **Names share one namespace.** Options and positionals cannot share a name
-  (`DuplicateName`), so a parsed argument is one map from name to values.
-  `SpecificationError` cases now carry the name at fault. `ShortNameOnPositional`
-  replaces `DuplicatePositionalName`, which `DuplicateName` covers.
-- **Short clusters stop at the first non-ASCII byte** and report the rest of
-  the cluster as unknown: `-vé` gives "unknown option '-é'". No UTF-8 is
-  decoded by hand.
-- **Size audit.** The draft was 1,213 lines. After cuts (one generic handle
-  constructor, named converters, entry helpers, shorter docs) it is 1,179,
-  against 944.
-  - Code lines went from 701 to 784 (+83), within the plan's estimate of 60
-    to 120.
-  - Docs went up 54, comments 18, and blank lines 67, because the handles
-    add 14 declarations.
-- **Ceiling (coordinator, from the spike).** Part B's `argument_parser.brp` is
-  held to 1,180 lines, with code lines (not doc, comment or blank) at most
-  790.
+- **What the spike found.**
+  - A module may not define two functions with one name, so `.short("v")` is
+    the one method of a public trait, `ShortNamed`. Calling it needs no import.
+  - A builder holds closures over its handles' converters, so it cannot be a
+    constant. Handles can.
+  - `repeated_custom_option` keeps pydead's `GLOB`, `PATH[:SYMBOL]` and `RULE`
+    help text.
+  - Options and positionals share one namespace (`DuplicateName`).
+    `ShortNameOnPositional` replaces `DuplicatePositionalName`.
+  - Short clusters stop at the first non-ASCII byte: `-vé` gives "unknown
+    option '-é'". No UTF-8 is decoded by hand.
+- **Size.** `argument_parser.brp` is 1,167 lines against 944, and its code
+  lines went from 701 to 778. The coordinator set the ceiling from the spike
+  at 1,180 and 790. The suite went from 496 to 851 lines, in 9 tests.
+- **Mutations,** each caught by a named test: a converter's failure ignored,
+  `InvalidValue` for a flag, a repeated handle keeping only its last value,
+  `build()` dropping `DuplicateShortName`, and a second single-value option
+  accepted (D6).
+- **Gate.** `make -C blorp test` passed on `f2b4e5a2c`.
+- **Cost.** `self-compile-cost b90046d7c 7b3e85bb7 --rounds 3`: fixed-input
+  allocations and C identical, instructions +0.03%. Hello world compiles with 53,710 allocations,
+  against Part A's 53,709.
+- **Review.** 0 blockers or majors, 5 minors and 4 nits.
+  - Fixed: `ParserSpec` holds the checked `BuilderSpec`, and
+    `ParsedArguments` wraps its map directly (−12 lines). The README lists
+    `repeated_custom_option`, explains `ShortNamed`, and warns that readers
+    find values by name. Compiling its example showed missing imports.
+  - Left as follow-ups: `.short` on a positional is caught by `build()`, not
+    by its type, and help does not mark repeatable options.
+- **pydead.** Its migrated `cli.brp` passes pydead's CLI suite with no leaks
+  and prints the same `check` help. The rest of pydead no longer compiles on
+  main, because `2d287f4df` requires return types its lambdas omit.
+- **Logs:** `build/library-revisions/` in the landing worktree.

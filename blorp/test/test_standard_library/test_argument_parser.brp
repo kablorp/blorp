@@ -1,0 +1,851 @@
+---
+Argument parser standard library module: typed handles as constants and their
+readers, `build` rejecting every SpecificationError, parsing of flags, single
+and repeated options, short bundles, positionals, --, -, help handling, every
+ArgumentError including InvalidValue, and help_text.
+---
+import:
+    argument_parser as cli:
+        ArgumentError,
+        ArgumentParser,
+        ArgumentParserBuilder,
+        Flag,
+        ParseOutcome,
+        ParsedArguments,
+        Repeated,
+        SpecificationError,
+        Valued
+    string: from_codepoint
+    test: TestSuite
+
+
+private VERBOSE: Flag = cli
+    .flag("verbose", "show detailed progress")
+    .short("v")
+
+
+private FORCE: Flag = cli
+    .flag("force", "overwrite output")
+    .short("f")
+
+
+private OUTPUT: Valued[String] = cli
+    .string_option("output", "write report to FILE")
+    .short("o")
+
+
+private DELTA: Valued[Int] = cli
+    .int_option("delta", "signed threshold")
+    .short("d")
+
+
+private EXCLUDE: Repeated[String] = cli
+    .repeated_string_option("exclude", "skip matching paths")
+    .short("e")
+
+
+private TARGET: Valued[String] = cli.positional("target", "root directory to scan")
+
+private EXTRA: Repeated[String] = cli.variadic_positional("extra", "additional paths")
+
+
+private union Mode:
+    App
+    Library
+
+
+private pure func read_mode(text: String) -> Option[Mode]:
+    match text:
+        "app": Some(Mode.App)
+        "lib": Some(Mode.Library)
+        _: None
+
+
+private MODE: Valued[Mode] = cli.custom_option("mode", "rooting policy", "app|lib", read_mode)
+
+private RATIO: Valued[Float] = cli.float_option("ratio", "share to keep")
+
+
+-- Accepts any text, as pydead's globs do, and names it in help.
+private GLOBS: Repeated[String] = cli.repeated_custom_option("glob", "paths to match", "GLOB", Some)
+
+
+private LEVELS: Repeated[Int] = cli
+    .repeated_int_option("level", "levels to scan")
+    .short("l")
+
+
+-- Built in a function, not a constant: the builder holds each option's value
+-- check as a closure over its handle's converter.
+private pure func sample_builder() -> ArgumentParserBuilder:
+    cli
+        .argument_parser("pydead", "Find dead Python code.")
+        .with_flag(VERBOSE)
+        .with_flag(FORCE)
+        .with_valued(OUTPUT)
+        .with_valued(DELTA)
+        .with_repeated(EXCLUDE)
+        .with_valued(TARGET)
+        .with_repeated(EXTRA)
+
+
+private pure func outcome(
+    builder: ArgumentParserBuilder,
+    arguments: List[String]
+) -> Option[Result[ParseOutcome, ArgumentError]]:
+    match builder.build():
+        Ok(parser): Some(parser.parse(arguments))
+        Err(_): None
+
+
+private pure func parse_ok(
+    builder: ArgumentParserBuilder,
+    arguments: List[String]
+) -> Option[ParsedArguments]:
+    match outcome(builder, arguments):
+        Some(Ok(ParseOutcome.Parsed(parsed))): Some(parsed)
+        _: None
+
+
+private pure func rejects(
+    builder: ArgumentParserBuilder,
+    arguments: List[String],
+    expected: ArgumentError
+) -> Bool:
+    outcome(builder, arguments) == Some(Err(expected))
+
+
+private pure func help_of(builder: ArgumentParserBuilder) -> String:
+    match builder.build():
+        Ok(parser): parser.help_text()
+        Err(problem): "invalid builder: ${problem}"
+
+
+private pure func test_flags_options_repeated_and_bundles() -> Bool:
+    spec = sample_builder()
+    mortal_dir = "src" + "/app"
+    mortal_out = "report" + ".txt"
+
+    basic_ok: Bool = match parse_ok(spec, [
+        "-vf",
+        "--output",
+        mortal_out,
+        "--delta",
+        "-5",
+        "-e",
+        "*.pyc",
+        "--exclude=build/**",
+        mortal_dir,
+        "tests"
+    ]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(VERBOSE)
+                .and(parsed.is_set(FORCE))
+                .and(parsed.value(OUTPUT) == Some("report.txt"))
+                .and(parsed.value(DELTA) == Some(-5))
+                .and(parsed.values(EXCLUDE) == ["*.pyc", "build/**"])
+                .and(parsed.value(TARGET) == Some("src/app"))
+                .and(parsed.values(EXTRA) == ["tests"])
+
+    short_forms_ok: Bool = match parse_ok(spec, [
+        "-fo",
+        "out1",
+        "-d=-12",
+        "-e=*.tmp",
+        "-e*.bak",
+        "--exclude=",
+        "-e=",
+        "main.py"
+    ]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(FORCE)
+                .and(
+                    parsed
+                        .is_set(VERBOSE)
+                        .not()
+                )
+                .and(parsed.value(OUTPUT) == Some("out1"))
+                .and(parsed.value(DELTA) == Some(-12))
+                .and(parsed.values(EXCLUDE) == ["*.tmp", "*.bak", "", ""])
+                .and(parsed.value(TARGET) == Some("main.py"))
+                .and(parsed.values(EXTRA) == [])
+
+    bundle_valid_ok: Bool = match parse_ok(spec, ["-fo=out2", "--verbose", "--verbose", "root"]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(FORCE)
+                .and(parsed.is_set(VERBOSE))
+                .and(parsed.value(OUTPUT) == Some("out2"))
+                .and(parsed.value(DELTA) == None)
+                .and(parsed.values(EXCLUDE) == [])
+
+    attached_bundle_ok: Bool = match parse_ok(spec, ["-foout3", "root"]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(FORCE)
+                .and(parsed.value(OUTPUT) == Some("out3"))
+
+    empty_val_ok: Bool = match parse_ok(spec, ["--output=", "root"]):
+        None: False
+        Some(parsed): parsed.value(OUTPUT) == Some("")
+
+    empty_next_val_ok: Bool = match parse_ok(spec, ["--output", "", "root"]):
+        None: False
+        Some(parsed): parsed.value(OUTPUT) == Some("")
+
+    help_as_value_ok: Bool = match parse_ok(spec, ["--output", "--help", "root"]):
+        None: False
+        Some(parsed): parsed.value(OUTPUT) == Some("--help")
+
+    short_h_as_attached_ok: Bool = match parse_ok(spec, ["-oh", "root"]):
+        None: False
+        Some(parsed): parsed.value(OUTPUT) == Some("h")
+
+    short_h_as_inline_ok: Bool = match parse_ok(spec, ["-o=h", "root"]):
+        None: False
+        Some(parsed): parsed.value(OUTPUT) == Some("h")
+
+    basic_ok
+        .and(short_forms_ok)
+        .and(bundle_valid_ok)
+        .and(attached_bundle_ok)
+        .and(empty_val_ok)
+        .and(empty_next_val_ok)
+        .and(help_as_value_ok)
+        .and(short_h_as_attached_ok)
+        .and(short_h_as_inline_ok)
+
+
+private pure func test_typed_options_convert_their_values() -> Bool:
+    spec = cli
+        .argument_parser("typed", "")
+        .with_valued(MODE)
+        .with_valued(RATIO)
+        .with_repeated(LEVELS)
+        .with_repeated(GLOBS)
+
+    converted_ok: Bool = match parse_ok(spec, [
+        "--mode",
+        "lib",
+        "--ratio=0.5",
+        "-l",
+        "3",
+        "--glob",
+        "*.py",
+        "--level",
+        "-1",
+        "-l7",
+        "--glob="
+    ]):
+        None:
+            False
+        Some(parsed):
+            (parsed.value(MODE) == Some(Mode.Library))
+                .and(parsed.value(RATIO) == Some(0.5))
+                .and(parsed.values(LEVELS) == [3, -1, 7])
+                .and(parsed.values(GLOBS) == ["*.py", ""])
+
+    absent_ok: Bool = match parse_ok(spec, []):
+        None:
+            False
+        Some(parsed):
+            (parsed.value(MODE) == None)
+                .and(parsed.value(RATIO) == None)
+                .and(parsed.values(LEVELS) == [])
+                .and(parsed.values(GLOBS) == [])
+
+    converted_ok.and(absent_ok)
+
+
+-- A handle never added to the builder reads as not given, even when the
+-- arguments name it.
+private pure func test_a_handle_never_added_reads_as_absent() -> Bool:
+    spec = cli
+        .argument_parser("small", "")
+        .with_flag(VERBOSE)
+        .with_valued(OUTPUT)
+
+    match parse_ok(spec, ["-v", "--output", "x"]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(FORCE)
+                .not()
+                .and(parsed.value(DELTA) == None)
+                .and(parsed.values(EXCLUDE) == [])
+                .and(parsed.value(TARGET) == None)
+                .and(parsed.values(EXTRA) == [])
+                .and(parsed.is_set(VERBOSE))
+                .and(parsed.value(OUTPUT) == Some("x"))
+
+
+private pure func test_positionals_interleaving_double_dash_and_lone_dash() -> Bool:
+    quiet = cli
+        .flag("quiet", "quiet mode")
+        .short("q")
+
+    mode = cli
+        .string_option("mode", "run mode")
+        .short("m")
+
+    input = cli.positional("input", "input path")
+    output = cli.optional_positional("output", "optional output path")
+
+    spec = cli
+        .argument_parser("tool", "")
+        .with_flag(quiet)
+        .with_valued(mode)
+        .with_valued(input)
+        .with_valued(output)
+
+    interleaved_ok: Bool = match parse_ok(spec, ["in.py", "-q", "out.py", "--mode", "fast"]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(quiet)
+                .and(parsed.value(mode) == Some("fast"))
+                .and(parsed.value(input) == Some("in.py"))
+                .and(parsed.value(output) == Some("out.py"))
+
+    optional_absent_ok: Bool = match parse_ok(spec, ["-"]):
+        None: False
+        Some(parsed): (parsed.value(input) == Some("-")).and(parsed.value(output) == None)
+
+    empty_positional_ok: Bool = match parse_ok(spec, [""]):
+        None: False
+        Some(parsed): parsed.value(input) == Some("")
+
+    double_dash_ok: Bool = match parse_ok(spec, ["--", "--help", "-q"]):
+        None:
+            False
+        Some(parsed):
+            parsed
+                .is_set(quiet)
+                .not()
+                .and(parsed.value(input) == Some("--help"))
+                .and(parsed.value(output) == Some("-q"))
+
+    items = cli.variadic_positional("items", "raw items")
+
+    double_dash_specials_ok: Bool = match parse_ok(
+        cli.argument_parser("dd", "").with_repeated(items),
+        ["--", "-", "", "--"]
+    ):
+        None: False
+        Some(parsed): parsed.values(items) == ["-", "", "--"]
+
+    -- Optional followed by variadic: 0, 1, and multiple args.
+    first = cli.optional_positional("first", "first optional")
+    rest = cli.variadic_positional("rest", "remaining")
+
+    opt_var_spec = cli
+        .argument_parser("ov", "")
+        .with_valued(first)
+        .with_repeated(rest)
+
+    opt_var_zero: Bool = match parse_ok(opt_var_spec, []):
+        None: False
+        Some(parsed): (parsed.value(first) == None).and(parsed.values(rest) == [])
+
+    opt_var_one: Bool = match parse_ok(opt_var_spec, ["a"]):
+        None: False
+        Some(parsed): (parsed.value(first) == Some("a")).and(parsed.values(rest) == [])
+
+    opt_var_many: Bool = match parse_ok(opt_var_spec, ["a", "b", "c"]):
+        None: False
+        Some(parsed): (parsed.value(first) == Some("a")).and(parsed.values(rest) == ["b", "c"])
+
+    -- Builder value semantics: adding a flag to a copy does not change `spec`.
+    extra = cli.flag("extra", "extra flag")
+    extended = spec.with_flag(extra)
+
+    branching_ok: Bool = match (
+        outcome(spec, ["--extra", "a"]),
+        parse_ok(extended, ["--extra", "a"])
+    ):
+        (Some(Err(ArgumentError.UnknownOption("--extra"))), Some(parsed)): parsed.is_set(extra)
+        _: False
+
+    interleaved_ok
+        .and(optional_absent_ok)
+        .and(empty_positional_ok)
+        .and(double_dash_ok)
+        .and(double_dash_specials_ok)
+        .and(opt_var_zero)
+        .and(opt_var_one)
+        .and(opt_var_many)
+        .and(branching_ok)
+
+
+private pure func test_help_requests_and_help_text_formatting() -> Bool:
+    spec = sample_builder()
+    expected_help = help_of(spec)
+    bare_help = help_of(cli.argument_parser("minimal", ""))
+    e_acute = from_codepoint(233).get_or("")
+
+    help_requested: Option[Result[ParseOutcome, ArgumentError]] = Some(
+        Ok(ParseOutcome.HelpRequested(expected_help))
+    )
+
+    -- Long-only option, empty help, empty program, and non-ASCII alignment.
+    edge_help = help_of(
+        cli.argument_parser("", "")
+            .with_flag(cli.flag("long-only", ""))
+            .with_valued(cli.string_option("config", "config path"))
+            .with_valued(cli.positional("caf" + e_acute, "coffee"))
+            .with_valued(cli.positional("file", "plain"))
+    )
+
+    typed_help = help_of(
+        cli.argument_parser("typed", "")
+            .with_valued(MODE)
+            .with_valued(RATIO)
+            .with_repeated(LEVELS)
+            .with_repeated(GLOBS)
+    )
+
+    long_help_ok: Bool = outcome(spec, ["--help"]) == help_requested
+    short_help_ok: Bool = outcome(spec, ["-h"]) == help_requested
+    bundle_help_ok: Bool = outcome(spec, ["-vh"]) == help_requested
+    leading_h_bundle_ok: Bool = outcome(spec, ["-hv"]) == help_requested
+
+    -- Even when preceded by an unknown, duplicate or invalid option, -h/--help
+    -- still surfaces help.
+    help_over_error_ok: Bool = (outcome(spec, ["--bogus", "--help"]) == help_requested)
+        .and(outcome(spec, ["--output", "a", "--output", "b", "--help"]) == help_requested)
+        .and(outcome(spec, ["--delta", "x", "--help"]) == help_requested)
+
+    -- `--help` consumed as an option value does NOT trigger help.
+    help_consumed_ok: Bool = rejects(
+        spec,
+        ["--output", "--help"],
+        ArgumentError.MissingPositional("target")
+    ).and(
+        rejects(
+            spec,
+            ["--output", "a", "--output", "--help"],
+            ArgumentError.DuplicateOption("--output")
+        )
+    )
+
+    help_format_ok = expected_help
+        .starts_with("usage: pydead [options] <target> [extra...]")
+        .and(expected_help.contains("\n\nFind dead Python code.\n\narguments:\n"))
+        .and(expected_help.contains("  <target>"))
+        .and(expected_help.contains("  [extra...]"))
+        .and(expected_help.contains("\n\noptions:\n"))
+        .and(expected_help.contains("  -v, --verbose"))
+        .and(expected_help.contains("  -o, --output <TEXT>"))
+        .and(expected_help.contains("  -d, --delta <INT>"))
+        .and(expected_help.contains("  -e, --exclude <TEXT>"))
+        .and(expected_help.contains("  -h, --help"))
+        .and(
+            expected_help
+                .ends_with("\n")
+                .not()
+        )
+
+    bare_format_ok = bare_help
+        .starts_with("usage: minimal [options]\n\noptions:\n")
+        .and(
+            bare_help
+                .contains("arguments:")
+                .not()
+        )
+        .and(bare_help.contains("  -h, --help"))
+        .and(
+            bare_help
+                .ends_with("\n")
+                .not()
+        )
+
+    -- Both `<café>` and `<file>` are 6 code points wide, so both align with
+    -- exactly 2 spaces.
+    edge_format_ok = edge_help
+        .starts_with("usage: [options] <caf" + e_acute + "> <file>\n\narguments:\n")
+        .and(edge_help.contains("  <caf" + e_acute + ">  coffee\n  <file>  plain"))
+        .and(edge_help.contains("      --long-only\n"))
+        .and(edge_help.contains("      --config <TEXT>  config path\n"))
+        .and(edge_help.contains("  -h, --help"))
+        .and(
+            edge_help
+                .ends_with("\n")
+                .not()
+        )
+
+    typed_format_ok = typed_help
+        .contains("      --mode <app|lib>")
+        .and(typed_help.contains("      --ratio <FLOAT>"))
+        .and(typed_help.contains("  -l, --level <INT>"))
+        .and(typed_help.contains("      --glob <GLOB>"))
+
+    long_help_ok
+        .and(short_help_ok)
+        .and(bundle_help_ok)
+        .and(leading_h_bundle_ok)
+        .and(help_over_error_ok)
+        .and(help_consumed_ok)
+        .and(help_format_ok)
+        .and(bare_format_ok)
+        .and(edge_format_ok)
+        .and(typed_format_ok)
+
+
+private pure func rejected(builder: ArgumentParserBuilder, expected: SpecificationError) -> Bool:
+    match builder.build():
+        Err(problem): problem == expected
+        Ok(_): False
+
+
+private pure func test_build_rejects_every_specification_error() -> Bool:
+    base = cli.argument_parser("app", "desc")
+    e_acute = from_codepoint(233).get_or("")
+
+    rejected(base.with_flag(cli.flag("", "bad")), SpecificationError.EmptyOptionName)
+        .and(
+            rejected(
+                base.with_flag(cli.flag("-bad", "bad")),
+                SpecificationError.InvalidOptionName("-bad")
+            )
+        )
+        .and(
+            rejected(
+                base.with_flag(cli.flag("_bad", "bad")),
+                SpecificationError.InvalidOptionName("_bad")
+            )
+        )
+        .and(
+            rejected(
+                base.with_valued(cli.string_option("bad=name", "bad")),
+                SpecificationError.InvalidOptionName("bad=name")
+            )
+        )
+        .and(
+            rejected(
+                base.with_repeated(cli.repeated_int_option("bad name", "bad")),
+                SpecificationError.InvalidOptionName("bad name")
+            )
+        )
+        .and(
+            rejected(
+                base.with_flag(cli.flag("caf" + e_acute, "bad")),
+                SpecificationError.InvalidOptionName("caf" + e_acute)
+            )
+        )
+        .and(
+            rejected(
+                base.with_flag(cli.flag("x", "bad").short("")),
+                SpecificationError.InvalidShortName("")
+            )
+        )
+        .and(
+            rejected(
+                base.with_flag(cli.flag("x", "bad").short("ab")),
+                SpecificationError.InvalidShortName("ab")
+            )
+        )
+        .and(
+            rejected(
+                base.with_valued(cli.int_option("x", "bad").short("-")),
+                SpecificationError.InvalidShortName("-")
+            )
+        )
+        .and(
+            rejected(
+                base.with_flag(cli.flag("x", "bad").short(e_acute)),
+                SpecificationError.InvalidShortName(e_acute)
+            )
+        )
+        .and(rejected(base.with_flag(cli.flag("help", "bad")), SpecificationError.ReservedHelpName))
+        .and(
+            rejected(
+                base.with_flag(cli.flag("header", "bad").short("h")),
+                SpecificationError.ReservedHelpName
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_flag(cli.flag("dup", "one"))
+                    .with_valued(cli.string_option("dup", "two")),
+                SpecificationError.DuplicateName("dup")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_flag(cli.flag("file", "one"))
+                    .with_valued(cli.positional("file", "two")),
+                SpecificationError.DuplicateName("file")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_flag(cli.flag("one", "one").short("x"))
+                    .with_repeated(cli.repeated_string_option("two", "two").short("x")),
+                SpecificationError.DuplicateShortName("x")
+            )
+        )
+        .and(
+            rejected(
+                base.with_valued(cli.positional("", "bad")),
+                SpecificationError.EmptyPositionalName
+            )
+        )
+        .and(
+            rejected(
+                base.with_valued(cli.positional("file", "one").short("f")),
+                SpecificationError.ShortNameOnPositional("file")
+            )
+        )
+        .and(
+            rejected(
+                base.with_repeated(cli.variadic_positional("rest", "one").short("r")),
+                SpecificationError.ShortNameOnPositional("rest")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_valued(cli.positional("file", "one"))
+                    .with_valued(cli.optional_positional("file", "two")),
+                SpecificationError.DuplicateName("file")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_valued(cli.optional_positional("opt", "one"))
+                    .with_valued(cli.positional("req", "two")),
+                SpecificationError.RequiredAfterOptional("req")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_repeated(cli.variadic_positional("rest", "one"))
+                    .with_valued(cli.optional_positional("after", "two")),
+                SpecificationError.PositionalAfterVariadic("after")
+            )
+        )
+        .and(
+            rejected(
+                base
+                    .with_repeated(cli.variadic_positional("rest", "one"))
+                    .with_repeated(cli.variadic_positional("more", "two")),
+                SpecificationError.PositionalAfterVariadic("more")
+            )
+        )
+        .and(
+            sample_builder()
+                .build()
+                .is_ok()
+        )
+
+
+private pure func test_specification_error_messages() -> Bool:
+    ("${SpecificationError.EmptyOptionName}" == "an option's long name cannot be empty")
+        .and(
+            (
+                "${SpecificationError.InvalidOptionName("-x")}"
+                == "option name '-x' must start with an ASCII letter or digit and contain only letters, digits, '-' or '_'"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.InvalidShortName("ab")}"
+                == "short option name 'ab' must be a single ASCII letter or digit"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.ReservedHelpName}"
+                == "'-h' and '--help' are reserved for built-in help"
+            )
+        )
+        .and("${SpecificationError.DuplicateName("dup")}" == "two arguments are named 'dup'")
+        .and(
+            (
+                "${SpecificationError.DuplicateShortName("x")}"
+                == "two options have the short name '-x'"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.EmptyPositionalName}"
+                == "a positional argument's name cannot be empty"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.ShortNameOnPositional("file")}"
+                == "positional argument 'file' cannot have a short name"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.RequiredAfterOptional("req")}"
+                == "required positional argument 'req' cannot follow an optional one"
+            )
+        )
+        .and(
+            (
+                "${SpecificationError.PositionalAfterVariadic("more")}"
+                == "positional argument 'more' cannot follow the variadic one"
+            )
+        )
+
+
+private pure func test_every_argument_error() -> Bool:
+    spec = sample_builder()
+
+    fixed_pos = cli
+        .argument_parser("one", "")
+        .with_valued(cli.positional("first", "first arg"))
+
+    typed = cli
+        .argument_parser("typed", "")
+        .with_valued(MODE)
+        .with_valued(RATIO)
+        .with_repeated(LEVELS)
+
+    e_acute = from_codepoint(233).get_or("")
+
+    rejects(spec, ["--unknown", "root"], ArgumentError.UnknownOption("--unknown"))
+        .and(rejects(spec, ["--=foo", "root"], ArgumentError.UnknownOption("--=foo")))
+        .and(rejects(spec, ["--=", "root"], ArgumentError.UnknownOption("--=")))
+        .and(rejects(spec, ["-=foo", "root"], ArgumentError.UnknownOption("-=")))
+        .and(rejects(spec, ["-z", "root"], ArgumentError.UnknownOption("-z")))
+        .and(rejects(spec, ["-vz", "root"], ArgumentError.UnknownOption("-z")))
+        .and(rejects(spec, ["-zh", "root"], ArgumentError.UnknownOption("-z")))
+        .and(rejects(spec, ["-" + e_acute, "root"], ArgumentError.UnknownOption("-" + e_acute)))
+        .and(
+            rejects(
+                spec,
+                ["-v" + e_acute + "f", "root"],
+                ArgumentError.UnknownOption("-" + e_acute + "f")
+            )
+        )
+        .and(rejects(spec, ["--output"], ArgumentError.MissingValue("--output")))
+        .and(rejects(spec, ["-o"], ArgumentError.MissingValue("-o")))
+        .and(rejects(spec, ["-fo"], ArgumentError.MissingValue("-o")))
+        .and(rejects(spec, ["--verbose=1", "root"], ArgumentError.UnexpectedValue("--verbose")))
+        .and(rejects(spec, ["-v=1", "root"], ArgumentError.UnexpectedValue("-v")))
+        .and(rejects(spec, ["-vh=1", "root"], ArgumentError.UnexpectedValue("-h")))
+        .and(rejects(spec, ["--help=1"], ArgumentError.UnexpectedValue("--help")))
+        .and(rejects(spec, ["-h=1"], ArgumentError.UnexpectedValue("-h")))
+        .and(
+            rejects(
+                spec,
+                ["--output", "a", "--output", "b", "root"],
+                ArgumentError.DuplicateOption("--output")
+            )
+        )
+        .and(
+            rejects(
+                spec,
+                ["--output", "a", "-o", "b", "root"],
+                ArgumentError.DuplicateOption("-o")
+            )
+        )
+        .and(
+            rejects(
+                spec,
+                ["--delta", "x", "root"],
+                ArgumentError.InvalidValue("--delta", "x", "INT")
+            )
+        )
+        .and(rejects(spec, ["-d1.5", "root"], ArgumentError.InvalidValue("-d", "1.5", "INT")))
+        .and(rejects(spec, ["--delta=", "root"], ArgumentError.InvalidValue("--delta", "", "INT")))
+        .and(
+            rejects(
+                typed,
+                ["--mode", "both"],
+                ArgumentError.InvalidValue("--mode", "both", "app|lib")
+            )
+        )
+        .and(
+            rejects(
+                typed,
+                ["--ratio", "half"],
+                ArgumentError.InvalidValue("--ratio", "half", "FLOAT")
+            )
+        )
+        .and(
+            rejects(
+                typed,
+                ["-l", "1", "--level", "two", "-l", "3"],
+                ArgumentError.InvalidValue("--level", "two", "INT")
+            )
+        )
+        -- The first error wins, in command-line order.
+        .and(
+            rejects(
+                spec,
+                ["--delta", "x", "--unknown"],
+                ArgumentError.InvalidValue("--delta", "x", "INT")
+            )
+        )
+        .and(rejects(spec, ["--unknown", "--delta", "x"], ArgumentError.UnknownOption("--unknown")))
+        .and(rejects(spec, [], ArgumentError.MissingPositional("target")))
+        .and(rejects(fixed_pos, ["a", "b"], ArgumentError.UnexpectedPositional("b")))
+
+
+private pure func test_argument_error_messages() -> Bool:
+    ("${ArgumentError.UnknownOption("--x")}" == "unknown option '--x'")
+        .and("${ArgumentError.MissingValue("--out")}" == "option '--out' requires a value")
+        .and("${ArgumentError.UnexpectedValue("--v")}" == "option '--v' does not take a value")
+        .and("${ArgumentError.DuplicateOption("--out")}" == "option '--out' may only be given once")
+        .and(
+            (
+                "${ArgumentError.InvalidValue("--level", "x", "INT")}"
+                == "option '--level' expects INT, got 'x'"
+            )
+        )
+        .and(
+            (
+                "${ArgumentError.MissingPositional("target")}"
+                == "missing required argument '<target>'"
+            )
+        )
+        .and(
+            (
+                "${ArgumentError.UnexpectedPositional("extra")}"
+                == "unexpected positional argument 'extra'"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "Argument parser handles, build checks, parsing, errors, and help",
+    tests = [
+        (
+            "flags, options, repeated options, and short bundles",
+            test_flags_options_repeated_and_bundles
+        ),
+        ("typed options convert their values", test_typed_options_convert_their_values),
+        ("a handle never added reads as absent", test_a_handle_never_added_reads_as_absent),
+        (
+            "positionals, interleaving, --, lone -, and builder value semantics",
+            test_positionals_interleaving_double_dash_and_lone_dash
+        ),
+        ("help requests and deterministic help_text", test_help_requests_and_help_text_formatting),
+        ("build rejects every SpecificationError", test_build_rejects_every_specification_error),
+        ("SpecificationError messages", test_specification_error_messages),
+        ("every ArgumentError, including InvalidValue", test_every_argument_error),
+        ("ArgumentError messages", test_argument_error_messages)
+    ]
+}

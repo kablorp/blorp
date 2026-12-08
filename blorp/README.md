@@ -1901,8 +1901,9 @@ print `missing input`, `unknown operation`, `invalid integer` or
 in order, and ignore extra arguments.
 
 For structured flags, options, positionals, and automatic `-h`/`--help` text,
-import `argparse` and pass `args.drop(1)` to `spec.parse(arguments)` (see the
-[standard library README](standard_library/README.md#argparse)).
+import `argument_parser`, build a parser from typed argument handles, and pass
+`args.drop(1)` to `parser.parse(arguments)` (see the
+[standard library README](standard_library/README.md#argument-parser)).
 
 #### Current directory
 
