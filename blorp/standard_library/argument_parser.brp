@@ -178,15 +178,23 @@ union ArgumentParser:
     private Underlying(ParserSpec)
 
 
+-- What `parse` found for one name, in the kind the parser was built with: a
+-- flag, the one value of a single option or positional, or the values of a
+-- repeated option or the variadic positional in command-line order. A handle
+-- reads only its own kind, so one of another kind reads it as not given.
+private union GivenArgument:
+    GivenFlag
+    GivenValue(String)
+    GivenValues(List[String])
+
+
 ---
 The arguments `parse` found, read through the handles the parser was built
 from: `is_set`, `value` and `values`.
 ---
 union ParsedArguments:
-    -- Every argument given, by name: a flag maps to `[]`, an option or
-    -- positional to its values in command-line order. `build` keeps the names
-    -- distinct.
-    private Underlying(Dict[String, List[String]])
+    -- Every argument given, by name; `build` keeps the names distinct.
+    private Underlying(Dict[String, GivenArgument])
 
 
 ---
@@ -796,7 +804,7 @@ pure func help_text(parser: ArgumentParser) -> String:
 
 
 private record ParseState {
-    found: Dict[String, List[String]],
+    found: Dict[String, GivenArgument],
     positionals: List[String],
     help_requested: Bool,
     first_error: Option[ArgumentError]
@@ -809,18 +817,19 @@ private pure func record_error(state: ParseState, error: ArgumentError) -> Parse
         None: { state | first_error = Some(error) }
 
 
+-- Records `given` for `long` when `rule` accepts `text`, the value just read.
 private pure func record_checked_value(
     state: ParseState,
     long: String,
     rule: ValueRule,
     display_name: String,
-    text: String
+    text: String,
+    given: GivenArgument
 ) -> ParseState:
     accepts = rule.accepts
 
     if accepts(text):
-        existing = state.found.get_or(long, [])
-        { state | found = state.found.set(long, existing.append(text)) }
+        { state | found = state.found.set(long, given) }
     else:
         state.record_error(ArgumentError.InvalidValue(display_name, text, rule.expects))
 
@@ -836,15 +845,33 @@ private pure func record_option_value(
             if state.found.contains(option.long):
                 state.record_error(ArgumentError.DuplicateOption(display_name))
             else:
-                state.record_checked_value(option.long, rule, display_name, text)
+                state.record_checked_value(
+                    option.long,
+                    rule,
+                    display_name,
+                    text,
+                    GivenArgument.GivenValue(text)
+                )
         OptionKind.RepeatedOption(rule):
-            state.record_checked_value(option.long, rule, display_name, text)
+            -- `build` keeps names distinct, so this name can hold only this
+            -- option's earlier values.
+            earlier = match state.found.get(option.long):
+                Some(GivenArgument.GivenValues(texts)): texts
+                _: []
+
+            state.record_checked_value(
+                option.long,
+                rule,
+                display_name,
+                text,
+                GivenArgument.GivenValues(earlier.append(text))
+            )
         OptionKind.FlagOption:
             state
 
 
 private pure func record_flag(state: ParseState, option: OptionEntry) -> ParseState:
-    { state | found = state.found.set(option.long, []) }
+    { state | found = state.found.set(option.long, GivenArgument.GivenFlag) }
 
 
 private pure func takes_value(option: OptionEntry) -> Bool:
@@ -989,8 +1016,8 @@ private pure func parse_short_cluster(
 private pure func bind_positionals(
     positionals: List[PositionalEntry],
     raw: List[String],
-    initial: Dict[String, List[String]]
-) -> Result[Dict[String, List[String]], ArgumentError]:
+    initial: Dict[String, GivenArgument]
+) -> Result[Dict[String, GivenArgument], ArgumentError]:
     var found = initial
     var cursor = 0
     var failure: Option[ArgumentError] = None
@@ -1000,7 +1027,7 @@ private pure func bind_positionals(
             PositionalKind.RequiredPositional:
                 match raw.get(cursor):
                     Some(text):
-                        found = found.set(entry.name, [text])
+                        found = found.set(entry.name, GivenArgument.GivenValue(text))
                         cursor = cursor + 1
                     None:
                         failure = Some(ArgumentError.MissingPositional(entry.name))
@@ -1008,12 +1035,12 @@ private pure func bind_positionals(
             PositionalKind.OptionalPositional:
                 match raw.get(cursor):
                     Some(text):
-                        found = found.set(entry.name, [text])
+                        found = found.set(entry.name, GivenArgument.GivenValue(text))
                         cursor = cursor + 1
                     None:
                         void
             PositionalKind.VariadicPositional:
-                found = found.set(entry.name, raw.drop(cursor))
+                found = found.set(entry.name, GivenArgument.GivenValues(raw.drop(cursor)))
                 cursor = raw.length()
 
     match failure:
@@ -1106,26 +1133,27 @@ pure func parse(
                     Ok(found): Ok(ParseOutcome.Parsed(ParsedArguments.Underlying(found)))
 
 
-private pure func texts(parsed: ParsedArguments, name: String) -> Option[List[String]]:
+private pure func given_argument(parsed: ParsedArguments, name: String) -> Option[GivenArgument]:
     match parsed:
         ParsedArguments.Underlying(found): found.get(name)
 
 
 ---
-Whether `flag` was given. A flag the parser was not built with reads as not
-given.
+Whether `flag` was given. A flag the parser was not built with, or a flag
+named like a valued or repeated argument, reads as not given.
 ---
 pure func is_set(parsed: ParsedArguments, argument: Flag) -> Bool:
     match argument:
         Flag.Underlying(spec):
-            parsed
-                .texts(spec.long)
-                .is_some()
+            match parsed.given_argument(spec.long):
+                Some(GivenArgument.GivenFlag): True
+                _: False
 
 
 ---
 The value given for `argument`, read through its converter, or `None` when it
-was not given. An argument the parser was not built with reads as not given.
+was not given. An argument the parser was not built with, or one named like a
+flag or a repeated argument, reads as not given.
 ---
 pure func value(parsed: ParsedArguments, argument: Valued[t]) -> Option[t]:
     spec = match argument:
@@ -1133,19 +1161,15 @@ pure func value(parsed: ParsedArguments, argument: Valued[t]) -> Option[t]:
 
     convert = spec.convert
 
-    match parsed.texts(spec.name):
-        Some(given):
-            given
-                .last()
-                .and_then(convert)
-        None:
-            None
+    match parsed.given_argument(spec.name):
+        Some(GivenArgument.GivenValue(text)): convert(text)
+        _: None
 
 
 ---
 Every value given for `argument` in command-line order, read through its
-converter, or `[]` when none was. An argument the parser was not built with
-reads as none given.
+converter, or `[]` when none was. An argument the parser was not built with,
+or one named like a flag or a single-value argument, reads as none given.
 ---
 pure func values(parsed: ParsedArguments, argument: Repeated[t]) -> List[t]:
     spec = match argument:
@@ -1153,9 +1177,9 @@ pure func values(parsed: ParsedArguments, argument: Repeated[t]) -> List[t]:
 
     convert = spec.convert
 
-    given = parsed
-        .texts(spec.name)
-        .get_or([])
+    given = match parsed.given_argument(spec.name):
+        Some(GivenArgument.GivenValues(texts)): texts
+        _: []
 
     var converted: List[t] = []
 

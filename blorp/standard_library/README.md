@@ -1513,9 +1513,11 @@ Pass `args.drop(1)` (without `argv[0]`) to `parser.parse(arguments)`, then read
   an `Option`, because a handle can be read from a parser it was never added
   to.
 - **Read with the handles the parser was built from.** A reader finds values
-  by name, so another handle with the same name reads the same text through
-  its own converter: `int_option("level")` gives `None` for a `--level abc`
-  that `string_option("level")` accepted.
+  by name and kind (flag, single value, repeated values). A handle of another
+  kind reads as absent: `flag("level")` gives `False` for a `--level 3`. One of
+  the same kind reads the same text through its own converter:
+  `int_option("level")` gives `None` for a `--level abc` that
+  `string_option("level")` accepted.
 
 | Handle | Made by | Added with | Read with |
 | --- | --- | --- | --- |
