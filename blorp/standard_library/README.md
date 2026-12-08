@@ -24,7 +24,6 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `non_empty_list` | `NonEmptyList`, a List statically guaranteed to hold at least one element; an explicit import, not in the prelude | pure | none |
 | `set` | `Set[t: Hashable]`, an insertion-ordered hash set; an explicit import, not in the prelude | pure | none |
 | `sorted_list` | `SortedList`, a List kept in ascending order and searched by bisection; an explicit import, not in the prelude | pure | none |
-| `validate` | `Validated`, `Predicate`, and `Validator` for pure, error-agnostic data validation with `private_create` outcomes; an explicit import, not in the prelude | pure | none |
 | `style` | terminal text styles as data, and the SGR sequences that write them; an explicit import, not in the prelude | pure | none |
 | `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
 | `display_width` | terminal columns of text: `display_width`, `truncate_to_width`, `pad_to_width`, `codepoint_width` | pure | none |
@@ -554,69 +553,6 @@ compile of a small program that calls it once. The tables are two String
 constants of hex digits that each lookup bisects, which costs about 25
 nanoseconds per code point; a List constant would measure four times faster
 but cost 81% to compile.
-
-### validate
-
-An explicit-import module for pure, error-agnostic data validation over any
-user-defined error type `e`. Prefer a module alias alongside the core types so
-combinator and predicate names stay clear at call sites:
-
-```blorp
-import:
-    validate as v: Predicate, Validated(Invalid, Valid), Validator
-```
-
-You may also select functions directly (such as `make_validator`,
-`combine2_with`, or `at_least`).
-
-- **`Validated[a, e]`** declares both `private_create Valid(a)` and
-  `private_create Invalid(e)`: any module can match both arms exhaustively,
-  while direct construction (`Valid(...)`, `Invalid(...)`, or passing them as
-  functions) is rejected outside `validate`. Every `Validated` is
-  produced by running a `Validator`. It gets automatic structural `Equatable`
-  and omits `Hashable` (matching `Option` and `Result`).
-- **`Predicate[a, e]`** is a public record `{ check: pure (a) -> Bool, error: e }`
-  so callers can inspect `predicate.error` directly as metadata before running
-  validation. Build unannotated predicates with `v.predicate(check, error)`. To
-  invoke a predicate's check directly, bind it to a local first
-  (`check = p.check`, then `check(x)` on the next line), because `p.check(x)` parses as a UFCS call.
-- **`Validator[a, b, e]`** is a single-variant `private` union erased to its
-  underlying callable at runtime. Build custom validators from any pure
-  `Result`-returning function with `v.make_validator(check)`.
-
-```blorp
-age_rules = [v.at_least(0, TooYoung(0)), v.at_most(150, TooOld(150))]
-
-person_validator = v.combine2(name_v, age_v, make_person).map_err(PersonError.FieldErrors)
-```
-
-| Function | Meaning |
-| --- | --- |
-| `make_validator(check)` | Lifts `pure (a) -> Result[b, e]` into `Validator[a, b, e]`. |
-| `predicate(check, error)` | Builds `Predicate[a, e]` without needing a record-literal annotation. |
-| `from_predicate(pred)` | Single-predicate `Validator[a, a, e]`. |
-| `from_predicates(preds)` | Runs all predicates in order, accumulating failures into `NonEmptyList[e]`. |
-| `validate(validator, input)` | Runs `validator` on `input`, producing `Validated[b, e]`. |
-| `is_valid`, `is_invalid`, `get_or`, `to_option`, `to_result` | `Validated` helpers (`get_or` evaluates `default` eagerly). |
-| `then(first, second)` | Fail-fast sequential composition (`a -> b -> c`). |
-| `preprocess(validator, transform)` | Contravariant input transform (`v.preprocess(f).preprocess(g)` runs `g`, then `f`, then `v`). |
-| `map(validator, transform)` / `map_err(validator, transform)` | Transforms `Valid` outputs or `Invalid` errors (works directly with union constructor functions like `.map_err(FieldErrors)`). |
-| `with_predicates(validator, preds)` | Runs `validator`, lifting base failure to `non_empty_list(err, [])` or running all `preds` on success into `NonEmptyList[e]`. |
-| `optional(validator)` | Lifts to `Option`: `None -> Valid(None)`, `Some(x)` delegates to `validator`. |
-| `list_of(validator)` | Validates every element, returning `Valid(List[b])` or `Invalid(NonEmptyList[(Int, e)])`. |
-| `one_of(validators)` | Takes `NonEmptyList[Validator[a, b, e]]`; returns first `Valid`, or all errors in order. |
-| `combine2_with`..`combine4_with` | Runs 2–4 validators on the same input; builds output when all succeed or folds failures left-to-right with `merge_err`. |
-| `combine2`..`combine4` | Shorthand for `combine*_with` using `NonEmptyList.concat`. Nest `combine2(combine3(...), combine2(...), ...)` for 5+ fields. |
-| `string_min_length`, `string_max_length`, `string_not_empty`, `string_starts_with` | `String` predicates; `string_min_length`/`string_max_length` count Unicode scalar values (`"é"` and `"😀"` have length 1), unlike `String.length()` which counts UTF-8 bytes. |
-| `list_min_length`, `list_max_length`, `list_not_empty` | `List[a]` predicates (annotate standalone bindings, as `a` is return-only). |
-| `at_least`, `at_most`, `in_range`, `equal_to` | Polymorphic `Orderable`/`Equatable` predicates (`Float` NaN fails all checks; `in_range` is inclusive). |
-
-**Usage notes:** Combinators and predicates return capturing closures, so define
-reusable validators in `pure func` helpers rather than top-level module
-constants; evaluating a validator in CTFE to store a `Validated` constant
-is supported. Standalone bindings of `make_validator(Ok)` or `list_*` predicates
-need a type annotation because one type parameter appears only in the return
-type.
 
 ### UInt8, Int32 and Float32
 
