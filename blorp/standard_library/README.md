@@ -16,7 +16,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
 | `_display_width_tables` | the generated code point ranges that `display_width` bisects; Unicode 18.0.0 | internal, pure | none |
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure | none |
-| `bool`, `float`, `float32`, `int`, `int32`, `uint8` | number, bit and Boolean operations | pure | none |
+| `bool`, `float32`, `float64`, `int32`, `int64`, `uint8` | number, bit and Boolean operations; `int64` and `float64` hold `Int` and `Float`, which are 64-bit, named for their width beside `int32` and `float32` | pure | none |
 | `bytes`, `string` | byte sequences and text | pure | none |
 | `binary` | fixed-width integers in `Bytes`, in either byte order | pure | none |
 | `debug` | `debug.log` (stderr logging, elided in `--release`) and `debug.to_string` (debug formatting of any value); provided by the prelude as `debug` | pure | none |
@@ -94,7 +94,7 @@ counts, but the embedded library records only `.brp` files, so a folder with non
 
 Library modules receive no prelude. Apart from the methods of Option, Result
 and Bool, which `_methods.brp` supplies, each one imports what it uses,
-including base types, for example `_base: Int, Bool` in `int.brp`.
+including base types, for example `_base: Int, Bool` in `int64.brp`.
 Public types, traits, constants and functions in user-facing library modules
 use `---` documentation blocks; `--` comments stay for file headers, internal
 helpers, `implements` blocks and test-only protocol decoders/encoders.
@@ -105,7 +105,7 @@ so aliases and contextual callable references dispatch by the actual receiver.
 `Orderable` requires `less_than` and defaults `greater_than`, `less_than_or_equal`
 and `greater_than_or_equal` from it; the defaults assume a total order. A library
 module may implement a trait declared in `_base`, or the canonical Equatable, for
-a type declared in `_base`: `int.brp`, `int32.brp`, `float.brp` and
+a type declared in `_base`: `int64.brp`, `int32.brp`, `float64.brp` and
 `float32.brp` implement Equatable, Orderable, Stringable and the seven
 arithmetic traits (plus `Hashable` on `Int` and `Int32`, and `Bitwise` on
 `Int`), `uint8.brp` implements Equatable, Orderable, Hashable, Stringable,
@@ -136,7 +136,7 @@ method. On other receivers the names stay available.
 They import only other library modules and `_base`, never user modules.
 
 For example, `(42 + 1).to_string().length()` needs no imports. Direct calls
-still require named imports such as `int: add`; `add` selected from both `int`
+still require named imports such as `int64: add`; `add` selected from both `int64`
 and `string` names the one Addable family. IO remains explicit.
 Int implements `Orderable` with one signed64 `less_than` builtin and the trait's
 defaults. `not_equals` uses the canonical
@@ -150,7 +150,7 @@ The [imports design](../README.md#modules-imports-and-the-prelude) defines the f
 native returns the path as a String or an Int code of the file protocol, which a
 decoder in the module (public for its test, not API) turns into the union. Neither branch prints.
 
-`int.brp` adapts the legacy
+`int64.brp` adapts the legacy
 [`standard_library/src/int.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/int.brp). Its
 arithmetic implementations have builtin bodies except `negate`, which is
 `subtract(0, value)` and so wraps `INT_MIN` to itself; `abs` wraps `INT_MIN` to
@@ -162,7 +162,7 @@ Its six `_checked` functions are ordinary pure functions returning
 operands with `INT_MIN` and `INT_MAX` without wrapping; `multiply_checked`
 detects a wrapped product by dividing it back; `divide_checked`,
 `remainder_checked` and `negate_checked` test for 0, -1 and `INT_MIN`.
-`MathError` is a fixed union and implements `Stringable` in `int.brp`
+`MathError` is a fixed union and implements `Stringable` in `int64.brp`
 (`"division by zero"`, `"integer overflow"`). The prelude selects `MathError`
 by type name alone, so `MathError.Overflow` and `MathError.DivisionByZero` work
 without an import while bare `Overflow` and `DivisionByZero` stay free for user
@@ -177,7 +177,7 @@ Float implements `Orderable`: every comparison with NaN is false, so
 it writes its own `less_than_or_equal` and `greater_than_or_equal`.
 `Hashable` is an ordinary foundation trait with the pure method
 `hash(value: Self) -> Int`. The prelude supplies the trait name and Int's method
-route; direct calls use `int: hash`. Int's written implementation returns its
+route; direct calls use `int64: hash`. Int's written implementation returns its
 value unchanged, including negative values and `INT_MIN`. Hashes may be any
 signed Int. For values compared by equality, equal values must have equal hashes;
 distinct values may collide. Hashable requires Equatable, written or
@@ -201,16 +201,16 @@ The original modules are preserved in the legacy
 
 `blorp compile` embeds `blorp/standard_library` by default; pass
 `--library-root <dir>` to override it with a library directory on disk (tests
-and the build pass `--library-root blorp/standard_library`). Bare `int: add`
+and the build pass `--library-root blorp/standard_library`). Bare `int64: add`
 imports resolve from the active library root; relative imports resolve beside
 their importer.
 
-`float.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
+`float64.brp` has the Float functions `square_root`, `sin`, `cos`, `tan`, `atan2`,
 `log` and the constants `PI` and `E`, and the saturating conversions to Int `floor`,
-`ceiling`, `round` and `truncate`; `int.brp` has the nearest `to_float(Int)`; see
+`ceiling`, `round` and `truncate`; `int64.brp` has the nearest `to_float(Int)`; see
 [Numbers and operators](../README.md#numbers-and-operators).
 
-`_base.brp` declares the `Bitwise` trait, which `int.brp` implements on an
+`_base.brp` declares the `Bitwise` trait, which `int64.brp` implements on an
 Int's 64 bits and `uint8.brp` on a UInt8's 8: `bit_and`, `bit_or`, `bit_xor`,
 `bit_not`, `shift_left` and the logical `shift_right`. A shift count outside
 the width gives 0.
@@ -559,7 +559,7 @@ but cost 81% to compile.
 
 `UInt8`, `Int32` and `Float32` are declared by `_base.brp` and implemented in
 `uint8.brp`, `int32.brp` and `float32.brp`. Conversions live on their receiver's
-module (`int.brp`, `uint8.brp`, `int32.brp`, `float.brp`, `float32.brp`) and
+module (`int64.brp`, `uint8.brp`, `int32.brp`, `float64.brp`, `float32.brp`) and
 parsers (`parse_uint8`, `parse_int32`) live on `String` in `string.brp`; the
 prelude selects each module's own receiver methods, so all of these work
 everywhere:
@@ -590,9 +590,9 @@ everywhere:
   `square_root`, `sin`, `cos`, `tan`, `atan2`, `log` and the `Int`-returning
   roundings `truncate`, `floor`, `ceiling` and `round` all run natively in
   `Float32` without widening to `Float`.
-- **Float bits (`float.brp`, `float32.brp`):** `to_bits` reads IEEE bits as a
+- **Float bits (`float64.brp`, `float32.brp`):** `to_bits` reads IEEE bits as a
   signed `Int` (preserving NaN sign and payload on x86-64 and arm64); explicit
-  imports `float: float_from_bits` and `float32: float32_from_bits` reconstruct
+  imports `float64: float_from_bits` and `float32: float32_from_bits` reconstruct
   a value from an `Int` (low 32 bits for `Float32`).
 
 A fixed-width number in bytes, such as a big-endian 16-bit field, is read with the
@@ -807,8 +807,8 @@ import:
 
 `Foo methods` requires the exact Foo type independently visible in the
 caller. It imports no type or constructors and cannot make bare function calls
-available. A module offers only the types it declares, so `int: Int` is
-rejected and `int: Int methods` uses `int`'s functions on Int; no module
+available. A module offers only the types it declares, so `int64: Int` is
+rejected and `int64: Int methods` uses `int64`'s functions on Int; no module
 reexports another module's types or methods. The prelude is a compiler input and
 cannot be imported explicitly.
 

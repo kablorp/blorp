@@ -400,7 +400,7 @@ which return `Result[Int, MathError]` (see the
 prelude selects `MathError` by type name (so `MathError.Overflow` and
 `MathError.DivisionByZero` work without an import, and `"${error}"` formats it);
 bare `Overflow` and `DivisionByZero` require `_base: MathError(DivisionByZero, Overflow)`.
-`int: INT_MIN, INT_MAX` imports the limits, and `int` also provides `abs` (wrapping `INT_MIN` to `INT_MIN`)
+`int64: INT_MIN, INT_MAX` imports the limits, and `int64` also provides `abs` (wrapping `INT_MIN` to `INT_MIN`)
 and `is_between(value, low, high)` (both ends included; `False` when `low` exceeds `high`).
 
 Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
@@ -415,11 +415,11 @@ first precision from 6 to 17 significant digits that round-trips:
 `(6.5 * 2.0).to_string()` is `13` and `0.1 + 0.2` prints as
 `0.30000000000000004`.
 
-The `float` module has the Float functions and the conversions to Int, and
-`int` has `to_float`, all from C's math library. The prelude makes them
+The `float64` module has the Float functions and the conversions to Int, and
+`int64` has `to_float`, all from C's math library. The prelude makes them
 methods, so `x.square_root()`, `x.floor()` and `count.to_float()` need no
 import. The constants `PI` and `E`, and a function called with call syntax such
-as `atan2(dy, dx)`, are imported from `float`, as in `float: E, PI, atan2`:
+as `atan2(dy, dx)`, are imported from `float64`, as in `float64: E, PI, atan2`:
 
 - `square_root` (NaN below zero);
 - the conversions to Int, each named by its direction: `floor` toward negative
@@ -553,7 +553,7 @@ and available everywhere:
   `parse_float32` yet; `text.parse_float()` followed by `to_float32()` rounds
   twice in rare halfway cases.
 - `x.to_bits()` reads a `Float`'s or `Float32`'s IEEE bits as a signed `Int`
-  (preserving NaN sign and payload on x86-64 and arm64); `float: float_from_bits`
+  (preserving NaN sign and payload on x86-64 and arm64); `float64: float_from_bits`
   and `float32: float32_from_bits` reconstruct from an `Int` (using the low 32
   bits for `Float32`).
 
@@ -1631,7 +1631,7 @@ level.
 - Operators and interpolation call methods of the prelude's traits, which
   must be pure.
 
-A method name names a family across receivers: importing `int: equals` makes
+A method name names a family across receivers: importing `int64: equals` makes
 `equals` available for every type with an implementation, not only Int. Two
 traits that declare the same method name are different families and need an
 alias to be used together. A user module cannot also declare a free function
@@ -1640,8 +1640,8 @@ named after a method of a prelude trait, such as `add`, `negate`, `equals` or
 can its own trait declare a method named after a prelude function, such as
 Float's `log`; the error names the trait and points at what the prelude
 declares. A method can be a function value when the expected callable type
-determines `Self`: with `int: hash` imported,
-`callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int: to_string`
+determines `Self`: with `int64: hash` imported,
+`callback: pure (Int) -> Int = hash` is Int's `hash`, and with `int64: to_string`
 imported, `ratios.map(to_string)` converts a List of Float.
 
 A generic implementation declares its bounded type parameters in
@@ -1787,7 +1787,7 @@ row names one module:
 - Selections may continue on an indented block of lines under `module:`.
 
 A module offers only its own public declarations and never reexports what it
-imports, so `int: Int` is rejected while `int: Int methods` works. Each module
+imports, so `int64: Int` is rejected while `int64: Int methods` works. Each module
 is imported once per file, a selection appears once, and there are no
 wildcards. Imported functions resolve names in their own module. Every
 declaration has one identity, so same-named declarations in two modules are
