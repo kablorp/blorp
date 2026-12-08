@@ -22,7 +22,17 @@ import:
     float64: copysign
     int64: to_uint8
     list: drop, repeat, take
-    string: append_int, byte_at, from_codepoint, length, parse_float, parse_int, slice
+    string:
+        append_int,
+        byte_at,
+        byte_length,
+        byte_slice,
+        codepoint_at,
+        from_codepoint,
+        length,
+        parse_float,
+        parse_int,
+        slice
     uint8: to_int
     ../../analysis/check/check:
         CheckedNames,
@@ -576,26 +586,6 @@ private pure func option_value(
 -- against PRIMITIVE_BUILTINS and its signature against the contract, so a
 -- renamed or changed primitive fails here loudly. The seed must host each
 -- label (CTFE_PLAN.md, "Changing a primitive").
-private pure func host_byte_length(text: String) -> Int:
-    builtin("string.byte_length")
-
-
-private pure func host_byte_slice(text: String, start: Int, end: Int) -> Option[String]:
-    builtin("string.byte_slice")
-
-
-private pure func host_codepoint_length(text: String) -> Int:
-    builtin("string.codepoint_length")
-
-
-private pure func host_codepoint_slice(text: String, start: Int, end: Int) -> String:
-    builtin("string.codepoint_slice")
-
-
-private pure func host_codepoint_at(text: String, index: Int) -> Option[Int]:
-    builtin("string.codepoint_at")
-
-
 private pure func host_to_bytes(text: String) -> List[UInt8]:
     builtin("string.to_bytes")
 
@@ -837,19 +827,6 @@ private pure func string_length(
         _: mismatched(span)
 
 
-private pure func string_slice(
-    operands: List[ConstantValue],
-    option: DesignatedOption[VariantInstanceId],
-    cut: pure (String, Int, Int) -> Option[String],
-    span: Span
-) -> Applied:
-    match operands:
-        [StringConstant(text), Int64Constant(start), Int64Constant(end)]:
-            cut(text, start, end).optional(option, string_value)
-        _:
-            mismatched(span)
-
-
 -- One runtime operation, delegated: each arm calls the host operation of the
 -- same label (CTFE_PLAN.md, "Primitives: delegated"). An operation that grows
 -- a value checks the result's length against `limit` before the host builds
@@ -948,16 +925,14 @@ private pure func apply_operation(
         -- remain unhosted in constant evaluation.
         builtins.IntegerBitwise(_, _) | builtins.FloatUnary(_, _) | builtins.FloatBinary(_, _) | builtins.FloatToInt(_) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
             operation.not_hosted(span)
-        builtins.StringLength:
-            operands.string_length(pure func(text) -> Int: text.length(), span)
         builtins.StringByteLength:
-            operands.string_length(host_byte_length, span)
+            operands.string_length(byte_length, span)
         builtins.StringCodepointLength:
-            operands.string_length(host_codepoint_length, span)
+            operands.string_length(length, span)
         builtins.StringConcat:
             match operands:
                 [StringConstant(left), StringConstant(right)]:
-                    if host_byte_length(left) + host_byte_length(right) > limit:
+                    if left.byte_length() + right.byte_length() > limit:
                         AppliedProblem(ValueTooLarge(span))
                     else:
                         AppliedValue(StringConstant(left + right))
@@ -966,7 +941,9 @@ private pure func apply_operation(
         builtins.StringAppendInt:
             match operands:
                 [StringConstant(text), Int64Constant(value)]:
-                    if host_byte_length(text) + host_byte_length(value.to_string()) > limit:
+                    digits = value.to_string()
+
+                    if text.byte_length() + digits.byte_length() > limit:
                         AppliedProblem(ValueTooLarge(span))
                     else:
                         AppliedValue(StringConstant(text.append_int(value)))
@@ -1003,21 +980,23 @@ private pure func apply_operation(
         builtins.StringCodepointAt(option):
             match operands:
                 [StringConstant(text), Int64Constant(index)]:
-                    host_codepoint_at(text, index).optional(option, int_value)
+                    text
+                        .codepoint_at(index)
+                        .optional(option, int_value)
                 _:
                     mismatched(span)
-        builtins.StringSlice(option):
-            operands.string_slice(
-                option,
-                pure func(text, start, end) -> Option[String]: text.slice(start, end),
-                span
-            )
         builtins.StringByteSlice(option):
-            operands.string_slice(option, host_byte_slice, span)
+            match operands:
+                [StringConstant(text), Int64Constant(start), Int64Constant(end)]:
+                    text
+                        .byte_slice(start, end)
+                        .optional(option, string_value)
+                _:
+                    mismatched(span)
         builtins.StringCodepointSlice:
             match operands:
                 [StringConstant(text), Int64Constant(start), Int64Constant(end)]:
-                    AppliedValue(StringConstant(host_codepoint_slice(text, start, end)))
+                    AppliedValue(StringConstant(text.slice(start, end)))
                 _:
                     mismatched(span)
         builtins.StringEquals(boolean):
@@ -1120,9 +1099,7 @@ private HEX_DIGITS: String = "0123456789abcdef"
 
 
 private pure func hex_digit(nibble: Int) -> String:
-    HEX_DIGITS
-        .slice(nibble, nibble + 1)
-        .get_or("0")
+    HEX_DIGITS.slice(nibble, nibble + 1)
 
 
 -- Exact quoted byte length before allocating, matching `blorp_debug_quote_string`
@@ -1130,7 +1107,7 @@ private pure func hex_digit(nibble: Int) -> String:
 private pure func debug_quoted_length(text: String) -> Int:
     var out = 2
     var index = 0
-    total = text.length()
+    total = text.byte_length()
 
     while index < total:
         byte = match text.byte_at(index):
@@ -1157,7 +1134,7 @@ private pure func debug_quote_constant(text: String) -> String:
     var out = "\""
     var run_start = 0
     var index = 0
-    total = text.length()
+    total = text.byte_length()
 
     while index < total:
         byte = match text.byte_at(index):
@@ -1191,7 +1168,7 @@ private pure func debug_quote_constant(text: String) -> String:
                     out = (
                         out
                         + text
-                            .slice(run_start, index)
+                            .byte_slice(run_start, index)
                             .get_or("")
                     )
 
@@ -1206,7 +1183,7 @@ private pure func debug_quote_constant(text: String) -> String:
         out = (
             out
             + text
-                .slice(run_start, total)
+                .byte_slice(run_start, total)
                 .get_or("")
         )
 
@@ -2132,7 +2109,7 @@ private pure func published_problem(value: ConstantValue, limit: Int) -> Option[
 
         children: List[ConstantValue] = match current:
             Some(StringConstant(text)):
-                held = held + host_byte_length(text)
+                held = held + text.byte_length()
                 []
             Some(ListConstant(elements)):
                 held = held + elements.length()
@@ -2233,7 +2210,6 @@ private pure func grouped(count: Int) -> String:
         group = (1000 + count % 1000)
             .to_string()
             .slice(1, 4)
-            .get_or("")
 
         "${grouped(count / 1000)},${group}"
 

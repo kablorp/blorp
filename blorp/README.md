@@ -572,7 +572,8 @@ type, and it needs no storage or ownership.
 ### Strings
 
 A `String` is an immutable sequence of valid UTF-8 bytes. `length` counts
-bytes, so `"é".length()` is 2; text is never normalized. A quoted literal
+Unicode code points, as Python does, so `"é".length()` is 1 and
+`"é".byte_length()` is 2; text is never normalized. A quoted literal
 stays on one line and accepts the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\"`,
 `\'`, `\{`, `\}` and `\u{X}`, with one to six hex digits naming a Unicode
 scalar. Raw control bytes, DEL, malformed UTF-8 and unknown escapes are
@@ -612,12 +613,24 @@ evaluation shares it. Single-quoted Char literals are lexed but rejected
 
 #### String operations
 
-The `string` module works on byte offsets and never cuts a scalar:
+The `string` module counts code points, and its `byte_` functions count UTF-8
+bytes. Every String stores both counts, so `length` and `byte_length` are O(1),
+and no function cuts a scalar:
 
-- `slice(value, start, end) -> Option[String]` takes half-open byte offsets and
-  returns `None` unless `0 <= start <= end <= length` and both ends are scalar
-  boundaries: `slice("éx", 0, 2)` is `Some("é")`, `slice("éx", 1, 2)` is `None`.
-- `is_empty(text) -> Bool` is `True` when `text` has no bytes, and
+- `slice(value, start, end) -> String` takes half-open code point indices,
+  clamped into `0..length`, so it cannot fail: `slice("aé世", 1, 3)` is `"é世"`,
+  `slice("ab", 1, 9)` is `"b"`, and `start >= end` gives `""`.
+- `codepoint_at(value, index) -> Option[Int]` is the scalar value at a code
+  point index (`codepoint_at("aé", 1)` is `Some(233)`), or `None` out of range.
+  `codepoints(text) -> List[Int]` lists every scalar in one pass.
+- `slice` and `codepoint_at` are O(1) when `is_ascii(text)` holds and otherwise
+  scan from the start, so walk non-ASCII text with `codepoints` rather than by
+  index.
+- `byte_slice(value, start, end) -> Option[String]` takes half-open byte offsets
+  and returns `None` unless `0 <= start <= end <= byte_length` and both ends are
+  scalar boundaries: `byte_slice("éx", 0, 2)` is `Some("é")`,
+  `byte_slice("éx", 1, 2)` is `None`.
+- `is_empty(text) -> Bool` is `True` when `text` has no code points, and
   `is_blank(text) -> Bool` is `True` when it holds only the ASCII whitespace
   `trim` removes.
 - `starts_with(value, prefix) -> Bool`, `ends_with(value, suffix) -> Bool`, and
@@ -2418,7 +2431,7 @@ compile cost instead.
 
 The explicit [`json` module](standard_library/README.md#json) parses and
 renders pure JSON values, preserving exact numeric spelling and distinguishing
-absent object names from null. Parse errors report UTF-8 byte offsets.
+absent object names from null. Parse errors report code point offsets.
 The explicit [`toml` module](standard_library/README.md#toml) parses and
 renders pure TOML v1.0.0 documents with validated RFC 3339 date/time types.
 The explicit [`base64` and `hex` modules](standard_library/README.md#base64-and-hex)

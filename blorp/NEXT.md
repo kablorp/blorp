@@ -218,13 +218,13 @@ done.
     signatures), project-wide references, or a simplification audit of
     `src/lsp/`.
 - **String code points:** [`STRING_PLAN.md`](STRING_PLAN.md).
-  - **Status:** approved on 2026-11-10: `length` counts code points, from a
-    count stored in each String, and byte work uses `byte_*` functions. L1
-    landed on 2026-11-12: every String keeps its count, the compiler knows the
-    five byte and code point operations, and strict runs recount each String
-    on release. The recount now counts eight bytes per step, and L2 pinned a
-    seed that carries it (2026-11-12).
-  - **Next:** L3, the breaking switch, starting with its census.
+  - **Status:** done. `length` counts code points, from a count stored in
+    each String, and byte work uses `byte_*` functions. L1 and L2 landed on
+    2026-11-12. L3, the breaking switch, landed on 2026-12-08: `slice`
+    clamps and counts code points, the `string.length` and `string.slice`
+    labels are gone, and json and toml error offsets count code points.
+  - **Next:** nothing planned. L4 (an `Ascii` type, a code point index) and a
+    shared byte-offset-to-index helper wait for a consumer.
 - **Filesystem:** [`FILESYSTEM_DECISIONS.md`](FILESYSTEM_DECISIONS.md).
   - **Status:** Part 1 has landed through `fold_lines`. Part 2, lent
     resources, has a consumer: bounded-memory binary copy and streaming writes.

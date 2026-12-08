@@ -759,20 +759,20 @@ Data arguments evaluate eagerly. Inputs are borrowed and returned managed values
 remain independently owned, including bypass payloads. Void payloads are supported.
 
 The String adapter exposes strict counted-byte `parse_int`, `parse_float`,
-`length`, `byte_at`, `from_codepoint`, `append_int`, `equals` and `add`
-operations. Their builtin bodies name only the operation; results refer to the
+`length`, `byte_length`, `slice`, `byte_slice`, `codepoint_at`, `byte_at`,
+`from_codepoint`, `append_int`, `equals` and `add` operations. Their builtin bodies name only the operation; results refer to the
 foundation's designated Bool and Option, found by name in `_base.brp`, and
 layout follows the unions' declaration order.
 
 `String` implements `Orderable` by lexicographic unsigned UTF-8 byte order
 (Unicode scalar order). `string.is_empty`, `is_blank`, `starts_with`,
 `ends_with`, `contains`, `count`, `strip_prefix`, `strip_suffix`, `split`,
-`split_once`, `trim`, `trim_start`, `trim_end`, `replace` and `lines` are
-ordinary pure helpers:
+`split_once`, `trim`, `trim_start`, `trim_end`, `replace`, `lines`, `codepoints`
+and `is_ascii` are ordinary pure helpers:
 
 | Function | Contract |
 | --- | --- |
-| `is_empty(text) -> Bool` | True when `text` has no bytes. |
+| `is_empty(text) -> Bool` | True when `text` has no code points. |
 | `is_blank(text) -> Bool` | True when `text` is empty or holds only the ASCII whitespace `trim` removes. |
 | `starts_with(value, prefix) -> Bool` | True when `value` begins with `prefix`; every string starts with `""`. |
 | `ends_with(value, suffix) -> Bool` | True when `value` ends with `suffix`; every string ends with `""`. |
@@ -785,11 +785,16 @@ ordinary pure helpers:
 | `trim`, `trim_start`, `trim_end(text) -> String` | Strip ASCII whitespace (` `, `\t`, `\n`, `\r`); return `text` unchanged when nothing is trimmed. |
 | `replace(text, needle, replacement) -> String` | Replace every leftmost non-overlapping `needle` without re-scanning `replacement`; unchanged when `needle` is empty or absent. |
 | `lines(text) -> List[String]` | Split at each LF, dropping an immediately preceding CR; trailing line without LF kept; empty text gives `[]`. |
+| `codepoints(text) -> List[Int]` | The scalar value of every code point, in order, in one pass. |
+| `is_ascii(text) -> Bool` | True when every code point is one byte, so `slice` and `codepoint_at` are O(1). |
 
-`string.slice(String, Int, Int) -> Option[String]` uses half-open UTF-8 byte
-offsets: invalid bounds or an endpoint inside a scalar return None. A valid
-empty or full slice returns Some with an independently owned String, preserving
-NUL bytes and source aliases. See the
+`length` counts code points and `byte_length` UTF-8 bytes; both are stored, so
+O(1). `string.slice(String, Int, Int) -> String` takes half-open code point
+indices clamped into `0..length`, so it cannot fail and `start >= end` gives
+`""`. `string.byte_slice(String, Int, Int) -> Option[String]` uses half-open
+UTF-8 byte offsets: invalid bounds or an endpoint inside a scalar return None.
+A valid empty or full byte slice returns Some with an independently owned
+String, preserving NUL bytes and source aliases. See the
 [String contracts](../README.md#string-operations).
 
 The current [calculator](../README.md#command-line-input) and
@@ -888,7 +893,9 @@ getters of the same names, so a module that reads both formats selects one
 module's getters by name and reaches the other's through a module alias, as in
 `.and_then(toml_format.get_text)`, the way `parse` already works.
 
-`ParseError` has `offset: Int`, a zero-based UTF-8 byte offset, and
+`ParseError` has `offset: Int`, a zero-based code point offset (so
+`source.slice(offset, ...)` finds the error, and end of input is
+`source.length()`), and
 `kind: ParseErrorKind`. Match on the kind; `error.to_string()` and
 `"${error}"` give its fixed wording, such as `expected a JSON value`, without the
 offset. The kinds are `ExpectedValue`, `ExpectedNull`, `ExpectedTrue`,
@@ -982,7 +989,8 @@ Unescaped control characters `< 0x20` (other than tab) and `0x7F` (DEL) are
 rejected in all strings and comments. Decimal floats that overflow binary64
 reject with `FloatOverflow`.
 
-`ParseError` carries a zero-based UTF-8 byte `offset` in the raw input and a
+`ParseError` carries a zero-based code point `offset` in the raw input, as
+json's does, and a
 `kind: ParseErrorKind`; both implement `Stringable`. The kinds are
 `ExpectedKey`, `ExpectedEquals`, `ExpectedValue`, `ExpectedNewline`,
 `ExpectedTableClose`, `ExpectedArrayDelimiter`, `ExpectedInlineTableDelimiter`,

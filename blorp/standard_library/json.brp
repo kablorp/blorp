@@ -85,7 +85,7 @@ fixed union ParseErrorKind:
 
 
 ---
-A JSON parse failure with its zero-based UTF-8 byte `offset` and `kind`.
+A JSON parse failure with its zero-based code point `offset` and `kind`.
 ---
 fixed record ParseError {
     offset: Int,
@@ -151,6 +151,9 @@ private LOWER_N: UInt8 = 110
 private LOWER_R: UInt8 = 114
 private LOWER_T: UInt8 = 116
 private LOWER_U: UInt8 = 117
+-- UTF-8 continuation bytes, 10xxxxxx, start no code point.
+private CONTINUATION_FIRST: UInt8 = 128
+private CONTINUATION_LAST: UInt8 = 191
 private OPEN_BRACE: UInt8 = 123
 private CLOSE_BRACE: UInt8 = 125
 private HIGH_SURROGATE_FIRST: Int = 55296
@@ -221,14 +224,14 @@ private pure func reading(status: ScanStatus) -> Bool:
 -- these private ranges.
 private pure func segment(text: String, start: Int, end: Int) -> String:
     text
-        .slice(start, end)
+        .byte_slice(start, end)
         .get_or("")
 
 
 private pure func whitespace(text: String, start: Int) -> Int:
     var position = start
 
-    while position < text.length():
+    while position < text.byte_length():
         -- RFC 8259 permits exactly space, tab, LF and CR.
         if (
             text
@@ -308,13 +311,40 @@ private pure func parse_number(text: String, start: Int) -> Result[Parsed[JsonNu
     Ok({ value = JsonNumber.Underlying(segment(text, start, end)), next = end })
 
 
+-- The scanner counts bytes. A public offset counts code points, so that
+-- `text.slice(offset, ...)` finds the error; it is converted once, on failure.
+private pure func in_code_points(
+    scanned: Result[t, ParseError],
+    text: String
+) -> Result[t, ParseError]:
+    match scanned:
+        Ok(value):
+            Ok(value)
+        Err(error):
+            var code_points = 0
+
+            for position in 0..error.offset:
+                continues = text.byte_within(position, CONTINUATION_FIRST, CONTINUATION_LAST)
+
+                if continues.not():
+                    code_points = code_points + 1
+
+            Err({ error | offset = code_points })
+
+
 ---
 Validates `text` as a whole JSON number lexeme without surrounding whitespace.
 ---
 pure func number(text: String) -> Result[JsonNumber, ParseError]:
+    text
+        .number_lexeme()
+        .in_code_points(text)
+
+
+private pure func number_lexeme(text: String) -> Result[JsonNumber, ParseError]:
     parsed ?= parse_number(text, 0)
 
-    if parsed.next == text.length():
+    if parsed.next == text.byte_length():
         Ok(parsed.value)
     else:
         Err({ offset = parsed.next, kind = TrailingNumberData })
@@ -428,7 +458,11 @@ private pure func hex_quad(text: String, start: Int) -> Result[Int, ParseError]:
             Some(value):
                 point = point * 16 + value
             None:
-                failure = Some({ offset = position.min(text.length()), kind = ExpectedHexDigits })
+                failure = Some({
+                    offset = position.min(text.byte_length()),
+                    kind = ExpectedHexDigits
+                })
+
                 break
 
     match failure:
@@ -482,7 +516,7 @@ private pure func parse_escape(text: String, slash: Int) -> Result[Parsed[String
     -- RFC 8259 section 7's short escapes; all other spellings reject.
     match text.byte_at(slash + 1):
         None:
-            Err({ offset = text.length(), kind = ExpectedEscape })
+            Err({ offset = text.byte_length(), kind = ExpectedEscape })
         Some(escape):
             escaped: Option[String] = if escape == QUOTE:
                 Some("\"")
@@ -546,7 +580,7 @@ private pure func parse_string(text: String, start: Int) -> Result[Parsed[String
 
     match status:
         Failed(error): Err(error)
-        Reading: Err({ offset = text.length(), kind = UnclosedString })
+        Reading: Err({ offset = text.byte_length(), kind = UnclosedString })
         Complete: Ok({ value = decoded, next = position })
 
 
@@ -559,16 +593,16 @@ private pure func parse_literal(
 ) -> Result[Parsed[Json], ParseError]:
     var offset = 0
 
-    while offset < spelling.length():
+    while offset < spelling.byte_length():
         if text.byte_at(start + offset) != spelling.byte_at(offset):
             break
 
         offset = offset + 1
 
-    if offset == spelling.length():
+    if offset == spelling.byte_length():
         Ok({ value = value, next = start + offset })
     else:
-        Err({ offset = (start + offset).min(text.length()), kind = mismatch })
+        Err({ offset = (start + offset).min(text.byte_length()), kind = mismatch })
 
 
 -- `depth` counts the containers already open around this array.
@@ -585,7 +619,7 @@ private pure func parse_array(
         position = position + 1
         status = Complete
 
-    while reading(status).and(position < text.length()):
+    while reading(status).and(position < text.byte_length()):
         match parse_value(text, position, depth + 1):
             Err(error):
                 status = Failed(error)
@@ -621,7 +655,7 @@ private pure func parse_object(
         position = position + 1
         status = Complete
 
-    while reading(status).and(position < text.length()):
+    while reading(status).and(position < text.byte_length()):
         if (
             text
                 .byte_is(position, QUOTE)
@@ -713,15 +747,21 @@ private pure func parse_value(
 ---
 Parses RFC 8259 JSON text into a `Json` value.
 
-Error offsets count UTF-8 bytes, with EOF at `text.length()`. Duplicate decoded
+Error offsets count code points, with EOF at `text.length()`. Duplicate decoded
 object names and unpaired UTF-16 surrogate escapes are rejected. Containers
 nested deeper than `MAX_NESTING_DEPTH` fail with `TooDeep`.
 ---
 pure func parse(text: String) -> Result[Json, ParseError]:
+    text
+        .parse_document()
+        .in_code_points(text)
+
+
+private pure func parse_document(text: String) -> Result[Json, ParseError]:
     parsed ?= parse_value(text, 0, 0)
     end = whitespace(text, parsed.next)
 
-    if end == text.length():
+    if end == text.byte_length():
         Ok(parsed.value)
     else:
         Err({ offset = end, kind = TrailingData })
@@ -776,7 +816,7 @@ private pure func append_quoted(output: String, text: String) -> String:
 
         position = position + 1
 
-    rendered + segment(text, literal_start, text.length()) + "\""
+    rendered + segment(text, literal_start, text.byte_length()) + "\""
 
 
 -- One output accumulator flows through nesting and sibling loops. No

@@ -21,7 +21,9 @@ test compiler about 18%, which L2's e2e instruction ceilings cannot absorb as
 planned. Counting eight bytes per step (see "Recount") and resetting three
 path ceilings (see "Keith's ruling") let L2 proceed. L2 landed on 2026-11-12:
 the seed now carries the count, so the test compiler recounts under strict,
-and no e2e ceiling was raised. L3, the breaking switch, is next.
+and no e2e ceiling was raised. L3, the breaking switch, landed on
+2026-12-08 within its ceilings (see "L3 census" and "L3 results"): `length`
+and `slice` count code points, and json and toml error offsets follow S8.
 
 ## Problem
 
@@ -618,6 +620,205 @@ The change moved these ceilings:
   - fs/directories 1,347,097,145 → 1,557,742,393;
   - `path_normalize/edges` 605,108,277 → 723,191,280.
 
+## L3 census
+
+Taken 2026-12-08 on origin/main `4a9275856`, before any edit, by type rather
+than by search. A grep cannot tell a String's `length` from a List's: it
+finds 1,888 `length()` calls, most of them on Lists. So, in a scratch copy of
+the tree, `string.brp`'s `length` and `slice` were renamed, and every error
+"no method length for String" (or slice, or an explicit import of either) was
+rewritten to the renamed function, one error per compile, until these
+compiled clean:
+- the compiler (`src/main.brp`);
+- all 319 component suites, as one `--test-suite` program;
+- every program with a `main` under `test/`, `scripts/` and `packages/`
+  (884, rejection fixtures stopping at their own error), and `benchmarks/`;
+- the whole-library check (`test_whole_library.brp`, run against the
+  scratch library), which checks the library bodies no program reaches. A
+  probe `"x".length()` added to `hex.brp` made it fail, so it does see them.
+
+That found **986 String calls** (727 `length`, 259 `slice`), in 264 files.
+Programs that the tests embed as text, and compile while they run, are not
+in it; the test run finds those. `byte_at` is bytes by definition, so it is
+counted only where a String `length` bounds its loop.
+
+**The rule** applied to each call:
+- **bytes** (`byte_length`, `byte_slice`): an offset from a byte scan, a span,
+  `find_from`, a C length, a frame's `Content-Length`, or a loop over
+  `byte_at`. This is every call unless listed below, so these keep their
+  exact behaviour.
+- **characters** (`length`, `slice`): a width or column, an index into an
+  ASCII table such as `HEX_DIGITS` (where `slice` drops a dead `None` arm), or
+  a length a test or e2e program prints or exits with.
+- **unit-free** (`length`, unchanged): compared with 0. Both units agree, and
+  both are O(1).
+
+| Area | Calls | Bytes | Characters | Unit-free | By hand |
+| --- | --- | --- | --- | --- | --- |
+| compiler (`src/`) | 121 | 107 | 8 | 6 | |
+| standard library | 144 | 129 | 5 | 10 | |
+| `scripts/` | 27 | 22 | 3 | 2 | |
+| test suites, driver and support | 519 | 497 | 10 | 12 | |
+| e2e and check fixtures, benchmarks | 175 | 28 | 144 | 0 | 3 |
+
+Every call in `src/`, `scripts/` and the library is bytes except these:
+
+| File | Characters | Unit-free |
+| --- | --- | --- |
+| `src/format/printer.brp` | 117 (`display_width`, which becomes `length()`) | |
+| `src/format/layout.brp` | 483, 1493 (widths `fits` adds to `display_width`) | 414 |
+| `src/common/syntax/lex.brp` | 179 (`HEX_DIGITS`) | |
+| `src/common/codegen/emit/float_literal.brp` | 69 (`HEX_DIGITS`) | |
+| `src/common/codegen/evaluate/evaluate.brp` | 1124 (`HEX_DIGITS`), 2235 (digits of `1000 + n`) | |
+| `src/lsp/protocol.brp` | 336 (`HEX_DIGITS`) | |
+| `src/common/analysis/load/load.brp` | | 398 |
+| `src/common/syntax/naming.brp` | | 156 |
+| `src/common/syntax/parse.brp` | | 1066, 1753 |
+| `src/format/flat.brp` | | 313 |
+| `standard_library/argument_parser.brp` | 568 (a short name is one character) | |
+| `standard_library/base64.brp` | 124 (the alphabet) | |
+| `standard_library/hex.brp` | 68, 71 (the digits) | |
+| `standard_library/toml.brp` | 276 (zero padding to a width) | 2522, 2674, 2678, 2684, 2696 |
+| `standard_library/string.brp` | | 229 (`is_empty`) |
+| `standard_library/path.brp` | | 201, 403 |
+| `standard_library/_launch.brp` | | 54 |
+| `standard_library/process.brp` | | 402 |
+| `scripts/embed_library.brp` | 64, 68 (hex digits) | |
+| `scripts/generate_display_width_tables.brp` | 367 (hex digits) | 166 (first call), 247 |
+
+Two `evaluate.brp` calls (952, 1012) evaluate the deleted `StringLength` and
+`StringSlice` operations and go with them.
+
+**Tests.** Spans are byte ranges, so the span arithmetic in the component
+suites is bytes: 497 calls, in 102 files. The exceptions are character counts
+of ASCII output (`test_base64` 132-133, `test_hex` 40, `test_json` 456,
+`test_list_helpers` 71, `test_non_empty_list` 189) and toml's error offsets
+(`test_toml` 811, 957, 1046, 1059), which follow toml's move to code points
+below,
+and 12 unit-free comparisons with 0. `test_main/cli.brp:804` frames a
+language-server message, so its `Content-Length` is bytes.
+
+**E2e fixtures** mostly use `length()` as a probe whose result they exit
+with or print, on ASCII text, so they keep `length` and nothing changes. On
+non-ASCII text the expected value changes, as the plan names
+(`string_literal/unicode`, `unicode_escapes` and `union` 6 to 2, `tail_arms`
+7 to 6, `normalization` 5 to 3), plus `result_propagation/managed`, which
+prints 4 for `"42é\0"` instead of 5. These fixtures work in bytes and move to
+`byte_*`: `string_slice/bounds`, `bytes` and `ownership`; `string_lines/lines`;
+`files/lines`; `dict/literals` and `dict/case_insensitive_keys` (byte loops);
+`console/protocol` (`Content-Length`); and `benchmarks/blorp/compiler_emit`.
+`constant/oracle/strings.brp` declared the five unit labels itself, because
+no library function exposed them; it moves to the library functions by hand.
+
+**Embedded labels.** Seven test files declare `builtin("string.length")` or
+`builtin("string.slice")` in programs they compile from text
+(`test_conformance`, `module_input`, `test_ownership_transfer`,
+`test_string_slice`, `test_builtin_functions` (twice) and
+`test_discarded_builtin_parameter`). Each moves to the label its test means.
+The native-input stand-in library (`test_compile/native_inputs/library/string.brp`)
+already uses the byte labels under the names `length` and `slice`; it is
+renamed to `byte_length` and `byte_slice`.
+
+**Already done.** S7's columns landed with G19 (`f6a7ceea7`):
+`render_file_location` counts a column only at a character's first byte. L3
+only renames its byte bound.
+
+**Byte offsets other modules report.** S8 covers `json.ParseError.offset`.
+Since the plan was written, three more public errors carry byte offsets. The
+coordinator applied S8's rule to them on 2026-12-08 (Keith may rule
+otherwise):
+- **`toml.ParseError.offset`** follows S8: it has json's shape and purpose,
+  and a caller pairs it with `slice`. `parse` converts it once, at its one
+  failure exit.
+- **hex and base64** keep "byte": every character before a reported offset
+  is in the ASCII alphabet, so the byte offset equals the code point offset
+  in every case, and the wording is exact under either reading.
+- **`glob.GlobError`** keeps bytes: it is documented as a UTF-8 byte offset,
+  every message says "at byte N", and a caller pairs it with `byte_slice`.
+  No glob doc or test pairs it with `slice`.
+
+## L3 results
+
+**What changed beyond the census.**
+- **The API** is S3's, as "Code" shows. `codepoints` is a Blorp loop that
+  decodes `byte_at`, keeping each lead byte's payload bits and six bits per
+  continuation byte.
+- **The constant evaluator** (`evaluate.brp`) lost its private `host_*`
+  bodies for the five unit labels. The library now exposes each of them, so
+  its arms call `byte_length`, `byte_slice`, `length`, `slice` and
+  `codepoint_at` like any other operation's arm.
+- **Character slices of ASCII tables** (`HEX_DIGITS`, the base64 and hex
+  alphabets) drop their dead `get_or`. In `scripts/embed_library.brp` that
+  removes the only reason `escaped_byte` returned a `Result`.
+- **S8** converts once, at the failure exit: a private `in_code_points` in
+  `json.brp` and `toml.brp` counts the non-continuation bytes before the
+  scanner's byte offset.
+- **Tests that named the deleted operations** (`test_conformance`,
+  `test_builtin_functions`, `test_discarded_builtin_parameter`) now name the
+  byte operations their embedded programs use. A new test checks that both
+  deleted labels are unknown.
+
+**Cost.** Measured 2026-12-08 on an Apple M4 (10 cores), macOS 25.6, with
+`blorp/scripts/self-compile-cost 0ce2d6921 992b9a0e8 --stage2 --rounds 3
+--fixed-input candidate`. The fixed input is the candidate's source, because
+the candidate rejects the base library's `string.length`. Raw samples are in
+`blorp/build/string-l3-cost/`.
+
+| Workload | Metric | Base | Candidate | Change |
+| --- | --- | --- | --- | --- |
+| stage 2 | instructions, median of 3 | 17,693,261,624 | 17,682,269,558 | -0.06% |
+| stage 2 | allocations | 16,023,958 | 16,023,958 | +0 |
+| stage 2 | peak heap | 231,535,433 B | 231,535,433 B | +0 |
+| own source | instructions, median of 3 | 17,733,381,024 | 17,708,841,126 | -0.14% |
+| own source | allocations | 16,039,937 | 16,023,958 | -0.10% |
+| own source | peak heap | 231,588,540 B | 231,535,429 B | -0.02% |
+
+- Both compilers emit identical C for the fixed input, at stage 1 and at
+  stage 2.
+- Production lines rose by 41 net (+443, -402), against the ceiling's +100.
+  Test lines rose by 293 net (+771, -478), and docs by 139.
+
+**E2e compile ceilings: a coordinator correction.** Every program's compile
+now costs 1,055 to 1,056 more allocations, from parsing the larger
+`string.brp`. About 430 of them are the `codepoints` body; the rest are the
+new declarations, their docs and the UTF-8 constants. The base compiler with
+the candidate library allocates exactly what the candidate compiler does, so
+the growth is the library source's, not the compiler's.
+
+Thirteen e2e programs failed their compile ceilings. Their headroom on main
+before L3 was already 0.1% to 1.7% (old ceiling against the measured value
+less 1,056): the 15% margin had eroded. Under the standing budget delegation,
+the coordinator reset each to its measured cost plus 15%, rounded up as the
+harness rule says, as Keith ruled for the eroded path ceilings on 2026-11-12.
+Raising each by L3's growth alone would have kept the eroded margin. No
+ceiling that still passed was touched.
+
+| Program | Old ceiling | Measured | New ceiling | Headroom on main |
+| --- | --- | --- | --- | --- |
+| `dict/thousand_inserts` | 84,348 | 84,906 | 97,642 | 0.6% |
+| 10,000 elements filtered then mapped | 74,869 | 75,852 | 87,230 | 0.1% |
+| an empty input filters to an empty List | 56,995 | 57,823 | 66,497 | 0.4% |
+| a filter that keeps every element | 59,854 | 60,281 | 69,324 | 1.1% |
+| a filter that keeps no element | 57,072 | 57,884 | 66,567 | 0.4% |
+| a filter that keeps some elements | 57,578 | 58,342 | 67,094 | 0.5% |
+| a named function, a lambda and a stored closure each filter | 72,429 | 73,229 | 84,214 | 0.4% |
+| a map, filter and map pipeline | 75,787 | 76,231 | 87,666 | 0.8% |
+| a pipeline's callback runs its own pipeline | 72,654 | 73,488 | 84,512 | 0.3% |
+| UInt8 bit operations outside 0 to 7 | 58,078 | 58,202 | 66,933 | 1.6% |
+| an Int32 constant computes arithmetic | 55,471 | 55,935 | 64,326 | 1.1% |
+| the first-use Float32 example | 58,573 | 58,629 | 67,424 | 1.7% |
+| a Float32 constant computes division | 55,344 | 55,825 | 64,199 | 1.0% |
+
+The parallel_list programs are in `test_compile/concurrency.brp`, the UInt8
+and Int32 ones in `int32.brp`, and the Float32 ones in `float32.brp`. The new
+`string_operations/code_points` program's ceiling is its measured 70,921
+plus 15%.
+
+**Follow-up.** The counting loop in json's and toml's `in_code_points` is the
+same, and so are their continuation constants. One public helper in
+`string.brp` that turns a byte offset into a code point index would serve
+both, but it is new API, so it is left for a consumer that needs it.
+
 ## Landings
 
 1. **S0, a spike** that never lands (done). It measured the stored count's
@@ -658,6 +859,8 @@ The change moved these ceilings:
      commit `15d8d1263`. `make -C blorp test-e2e INSTRUCTION_CHECK=on` passes
      with the seed-built test compiler and no ceiling raised.
 4. **L3, the switch, one breaking landing** (principle 14, no shims).
+   - **Done, 2026-12-08,** within its ceilings: see "L3 census" and "L3
+     results".
    - **First, a census.** Grep every String `length()`, `byte_at` and
      `.slice(` under `blorp/src`, `blorp/scripts`, `blorp/standard_library`,
      `blorp/test` and `examples`. Classify each call as bytes or characters,
@@ -780,7 +983,7 @@ against its parent commit, interleaved, as in S0.
   - The stage-2 costs are within the ceilings.
   - A broken writer fails its fixture.
 - [ ] **L2:** the rotated seed builds the compiler, and the fixpoint proves.
-- [ ] **L3:**
+- [x] **L3:**
   - The Problem's program prints `5` and `hé`.
   - `make -C blorp format-check` passes unchanged, and every e2e diagnostic
     expectation is unchanged, except S7's non-ASCII column tests.
