@@ -542,6 +542,11 @@ done.
 
 None of these is planned yet. Each wants its own short design or brief.
 
+- **Hex constants in `string.brp` and `dict.brp`** (`INTEGER_LITERALS_PLAN.md`,
+  "Results"). The compiler imports both modules and the pinned seed rejects
+  `0x`, so their hash constants stay decimal until the next seed rotation.
+  The plan's "First consumers" spells the constants. Any other module the
+  compiler imports has the same limit.
 - **From finished plans** (deleted on 2026-12-01; read them with
   `git show 0f7c79c9c:blorp/<NAME>.md`):
   - **Private variants** (`PRIVATE_VARIANTS_PLAN.md`): memoized erasure,

@@ -333,6 +333,13 @@ Each rewrite keeps the generated C identical, except the SHA constants: their
 computation moves from evaluation to literals, so their compile cost is
 reported.
 
+**`string.brp` and `dict.brp` wait for a seed rotation.** The compiler
+imports both, so the pinned seed compiles them, and the seed rejects `0x`
+(`dict.brp:17:35: error: numeric literals cannot have suffixes or
+separators`). Step 2 rewrites the other two modules; the two waiting
+rewrites are kept as a patch in the landing's worktree, under
+`build/integer-literals/step2b/`, for the first rotation after this lands.
+
 ## Acceptance
 
 Run `make -C blorp test` on the landing commit, and dispatch `blorp.yml`,
@@ -411,6 +418,38 @@ step:
 - **Step 2 (consumers):** report the compile instructions of a program that
   imports `sha256`, before and after. No ceiling is set, because the
   direction is expected to be down.
+
+## Results
+
+Apple M4, macOS 26.7.1, Apple clang 21.0.0. Raw samples are under
+`build/integer-literals/` (ignored) in the landing's worktree.
+
+- **Step 1,** after review and replayed on main `d2ee6d390`, whose `length`
+  counts code points, `self-compile-cost d2ee6d390 <step 1> --rounds 5`:
+  - review made a byte in a bit pattern that is not a digit or separator an
+    error rather than skipping it, and made `INT64_BITS` in `syntax.brp` the
+    one width of Int for the parser and checking; the replay counts literal
+    offsets with `byte_length` and `byte_slice`;
+  - fixed input: allocations 16,023,985 to 16,023,988 (+0.0000%),
+    instructions 17,743,925,294 to 17,752,352,635 (+0.048%), C identical;
+  - a 3-round run beside the full gate read +0.19%; run alone, the base's
+    own samples spread 0.4%, so that reading was load;
+  - own source: allocations +0.35% and instructions +0.40%, from the larger
+    compiler source;
+  - hello-world compile allocations 55,334 on main and with step 1, from
+    each side's own-source C linked with memory diagnostics;
+  - production lines in `blorp/src` +592 and -136, net +456, under the
+    +480 ceiling.
+- **Step 2,** measured on main `8f0299333`, before the replay. Of the files
+  step 2 touches, the replay changed only `hex_words`, which step 2 deletes,
+  and `display_width`'s byte offsets. A program printing the SHA-256 and
+  SHA-1 of `"abc"`, compiled
+  by one compiler against each step's library: instructions, median of 5,
+  370,558,531 to 206,470,487 (-44.3%), and allocations 214,303 to 140,286
+  (-34.5%). `hex_words` and its helpers no longer reach the C; the
+  constants' C is unchanged. A program using `display_width` emits
+  identical C. `self-compile-cost <step 1> <step 2> --rounds 3`: fixed-input
+  C identical, allocations equal, instructions +0.05%, which is noise.
 
 ## Out of scope
 

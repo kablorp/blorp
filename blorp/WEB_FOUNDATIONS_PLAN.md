@@ -230,11 +230,10 @@ named consumer; until then a published checksum is compared as hex text.
 
 **The computation:** 32-bit words in `Int`, masked to their low 32 bits
 after each addition and rotation, as Int32 does not reach the library
-until W5's L3. The round constants are spelled in hexadecimal, as FIPS
-180-4 prints them, and converted once while compiling, since Blorp has no
-hexadecimal literal. The constant evaluator has no shifts yet, so the
-conversion adds each digit as `word * 16 + digit` (see "Follow-ups").
-Whole 64-byte blocks are read in place from the input; only the last one
+until W5's L3. The round constants are hexadecimal literals, spelled as
+FIPS 180-4 prints them. Until Blorp had those literals, `hex_words`
+converted hex text while compiling, adding each digit as
+`word * 16 + digit`. Whole 64-byte blocks are read in place from the input; only the last one
 or two blocks, holding the padding and length, are built. Each block's
 message schedule is one List, updated in place.
 
@@ -428,7 +427,8 @@ reverted whole.
   dead arm does not stay.
 - **Shifts in constants.** The constant evaluator has no bit operations
   (`int.shift_left is not yet available while compiling a constant`), so
-  landing 2 reads its hex constants with `word * 16 + digit`. Bitwise landed
+  landing 2 read its hex constants with `word * 16 + digit` until hexadecimal
+  literals replaced them. Bitwise landed
   after the evaluator's operation table; adding them is compiler work.
 - **The LSP's percent-coding.** `src/lsp/protocol.brp` has private
   `percent_encoded` and `percent_decoded`, which could use landing 3's.
