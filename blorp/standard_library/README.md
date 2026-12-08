@@ -1126,26 +1126,30 @@ prelude, zero OS dependency):
 
 ```blorp
 import:
-    wav: WavAudio, WavError, decode, duration, encode_float32, encode_pcm16, frame_count
+    wav: WavAudio, WavError, decode, duration, encode_float32, encode_pcm16, frame_count, wav_audio
 ```
 
 `WavAudio` holds `sample_rate: Int`, `channels: Int`, and interleaved
 `samples: List[Float32]` normalized to `[-1.0, 1.0]` (`frame * channels + channel`).
+It is a `private_create record`: other modules read its fields and compare it with `==`, but
+build one only with `wav_audio` or `decode`, so every value has 1 to 65535 channels, a sample
+rate of 1 to 4294967295 Hz and a whole number of frames.
 
 | Function | Contract |
 | --- | --- |
+| `wav_audio(sample_rate: Int, channels: Int, samples: List[Float32]) -> Result[WavAudio, WavError]` | Builds audio, or returns `InvalidChannelCount` (not 1 to 65535), `InvalidSampleRate` (not 1 to 4294967295) or `MisalignedData` (a partial frame) |
 | `decode(data: Bytes) -> Result[WavAudio, WavError]` | Decodes RIFF/WAVE PCM (8/16/24/32-bit), IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) PCM/float streams; skips unknown chunks respecting RIFF word-alignment padding and stops after the first `data` chunk |
 | `encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 16-bit signed PCM payload; `NaN` becomes `0`, non-NaN values (including `±inf`) clamp to `[-1.0, 1.0]` and scale asymmetrically (`-32768..32767`) |
 | `encode_float32(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 32-bit IEEE float payload preserving every sample's exact `Float32` bit pattern |
-| `frame_count(audio: WavAudio) -> Int` | Complete multi-channel frames (`0` when `channels <= 0`) |
-| `duration(audio: WavAudio) -> Duration` | Overflow-safe playback duration (`0` when `sample_rate <= 0` or `frame_count <= 0`, saturating at `INT_MAX` nanoseconds) |
+| `frame_count(audio: WavAudio) -> Int` | Complete multi-channel frames |
+| `duration(audio: WavAudio) -> Duration` | Playback duration, saturating at `INT_MAX` nanoseconds |
 
 Decoding bounds every chunk strictly by `min(data.length(), 8 + riff_size)`
 using overflow-safe subtraction, rejects duplicate `fmt ` chunks before `data`,
 and for `WAVE_FORMAT_EXTENSIBLE` requires `chunk_size >= 40`, `cbSize >= 22`,
 `valid_bits_per_sample <= bits_per_sample` (with `0` meaning full container
 width), and the standard PCM or IEEE float `SubFormat` GUID (striding and
-normalizing by the container `bits_per_sample`). Encoding validates every RIFF
+normalizing by the container `bits_per_sample`). Encoding validates every width-dependent RIFF
 header bound by division before multiplying so wrapping `Int` arithmetic cannot
 bypass 16-bit `block_align` (`<= 65535`) or 32-bit `byte_rate` / container
 size (`<= 4294967295`) limits.

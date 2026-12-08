@@ -627,12 +627,13 @@ Zero compiler changes, zero OS dependency, zero prelude cost (explicit import
 ```blorp
 import:
     _base: Int, UInt8, Int32, Float32, String, List, Bool, Option, Result, Stringable
+    binary: Bytes methods
     bytes: Bytes, from_list, to_list
     float32: Float32 methods, float32_from_bits
     int: Int methods
     time: Duration, nanoseconds
 
-record WavAudio {
+private_create record WavAudio {
     sample_rate: Int,
     channels: Int,
     samples: List[Float32]    -- interleaved, normalized [-1.0, 1.0]
@@ -654,6 +655,7 @@ fixed union WavError:
 
 implements Stringable for WavError: ...   -- actionable messages with exact bounds
 
+pure func wav_audio(sample_rate: Int, channels: Int, samples: List[Float32]) -> Result[WavAudio, WavError]
 pure func decode(data: Bytes) -> Result[WavAudio, WavError]
 pure func encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]
 pure func encode_float32(audio: WavAudio) -> Result[Bytes, WavError]
@@ -662,9 +664,9 @@ pure func duration(audio: WavAudio) -> Duration
 ```
 
 **Exact parsing & encoding rules (safe on arbitrary untrusted `Bytes`):**
-- All RIFF integers are unsigned little-endian (`u16_le`, `u32_le`) read into
-  64-bit `Int`; all signed LE byte writes use logical `shift_right` +
-  `wrapped_to_uint8` (never `/` or `%` on negative values).
+- All RIFF integers are read with `binary`'s checked `Bytes` readers
+  (`uint16_le_at`, `uint32_le_at`, ...), and a missing read is an explicit
+  `Err`; writes use `binary`'s `append_*_le`.
 - Header requires `>= 12` bytes (`"RIFF"` + `riff_size >= 4` + `"WAVE"`).
   Set `limit = min(data.length(), 8 + riff_size)`.
 - Walk chunks from offset 12 while `offset + 8 <= limit`:
@@ -691,26 +693,26 @@ pure func duration(audio: WavAudio) -> Duration
   - PCM 32-bit signed: `s32.to_float32() / 2147483648.0`
   - IEEE float 32-bit: exact via `float32_from_bits(u32_le)`
 - Encode header & sample bounds (`encode_pcm16` / `encode_float32`):
-  - Validate by division **before** multiplying (Blorp `Int` wraps mod 2^64):
-    `sample_rate >= 1`, `channels >= 1`,
+  - `wav_audio` owns the width-independent limits: `1 <= channels <= 65535`,
+    `1 <= sample_rate <= 4294967295`, `samples.length() % channels == 0`.
+    The encoders then validate by division **before** multiplying (Blorp `Int`
+    wraps mod 2^64):
     **`channels <= 65535 / bytes_per_sample`** (`InvalidChannelCount`, then
     compute `block_align = channels * bytes_per_sample`),
     **`sample_rate <= 4294967295 / block_align`** (`InvalidSampleRate`, then
-    compute `byte_rate = sample_rate * block_align`),
-    `samples.length() % channels == 0` (`MisalignedData`), and
+    compute `byte_rate = sample_rate * block_align`), and
     `samples.length() <= (4294967295 - 36) / bytes_per_sample` (`TooLarge`).
   - `encode_pcm16`: `NaN -> 0`; clamp every non-NaN value (including `+inf -> 1.0`,
     `-inf -> -1.0`) to `[-1.0, 1.0]`; scale asymmetric full-scale
     (`clamped < 0.0` -> `(clamped * 32768.0).round()`, else
-    `(clamped * 32767.0).round()`), clamped to `[-32768, 32767]`, serialized
-    with bitwise `shift_right` + `wrapped_to_uint8`.
-  - `encode_float32`: exact `sample.to_bits()` serialized with logical
-    `shift_right` + `wrapped_to_uint8`.
-- `frame_count`: `0` if `channels <= 0`, else `samples.length() / channels`.
-- `duration`: `0` if `rate <= 0` or `frames <= 0`; otherwise overflow-safe
-  nanoseconds (saturating to `INT_MAX` nanoseconds if `frames / rate` would
-  overflow `Int`, and computing the sub-second remainder without wrapping even
-  for synthetic `rate > INT_MAX / 1_000_000_000`).
+    `(clamped * 32767.0).round()`), clamped to `[-32768, 32767]`, written
+    with `binary`'s `append_int16_le`.
+  - `encode_float32`: exact `sample.to_bits()` written with `binary`'s
+    `append_int32_le`.
+- `frame_count`: `samples.length() / channels`.
+- `duration`: `seconds(frames / rate) + nanoseconds((frames % rate) * 10^9 / rate)`;
+  the remainder is below the rate (at most 2^32 - 1), so the product stays
+  below `INT_MAX`, and `seconds` saturates.
 
 ---
 
@@ -1077,3 +1079,66 @@ branch CI including 3-platform Seed fixpoint proof.
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh`: exit 0 (`40 tests passed`, including `packages/*/src` vs `packages/*/examples` Makefile prerequisite checks).
 - `scripts/blorp-fixpoint --prove`: exit 0 (`seed == a == b == c` SHA-256 `304da35621b530b8969581db7ca3bf1429954780ce26d214557ea5ec7bfd9db2`, `845/845` maintained fixtures identical under A and B; log: `blorp/build/p2b-rebase-fixpoint.log`).
 - `make -C blorp test`: exit 0 (`format-check` clean, `4,810` `[PASS]`, `0` `[FAIL]`, `0` ceiling failures, `0` leaks, 100% silent; log: `blorp/build/p2b-rebase-test.log`).
+
+
+---
+
+## WAV fixes results (2026-12-08)
+
+`WavAudio` became a `private_create record` built by `wav_audio`, and `wav.brp`
+reads and writes through `binary` instead of its own list arithmetic.
+
+**Provenance**
+- Host: `Darwin 25.6.0 arm64`; C compiler `Apple clang version 21.0.0 (clang-2100.3.34.2)`.
+- Base: `d2ee6d390`. Measured on commit A as first written (`5b26da340`, checked
+  reads and appenders) and the tip that followed it (`5c5b4332c`), both on the base.
+  They landed rebased onto `43e2a3e1f`, a parser change, with `wav.brp`, its tests
+  and the probe unchanged.
+- Probe: encode then decode 10 s of 44.1 kHz stereo (882,000 samples) with
+  `blorp compile both.brp -o cand.c`, then
+  `clang -O2 -DBLORP_MEMORY_DIAGNOSTICS=0 -w cand.c -o cand -lm -lpthread`, run five times
+  serially under `/usr/bin/time -l`. The probe programs are in the main checkout's
+  ignored `blorp/build/wav-fixes/`.
+
+**Speed (retired instructions)**
+- Base: 178.1M median of 5, 7.62 MB peak footprint.
+- Commit A: 198.84M, 199.40M, 198.04M, 198.05M, 197.71M; median 198.0M (+11.2%); 7.57 to 7.62 MB.
+- Tip: 197.94M, 197.86M, 197.77M, 197.66M, 197.89M; median 197.86M (+11.1%); 7.62 MB.
+- Split (encode-only probe): encode is unchanged, 123.1M on base and 123.5M on commit A.
+  Decode went from about 55M to 74.5M (+35%).
+- Ceiling correction, made by the coordinator under the standing budget delegation:
+  old 196M, new 200M. The cost comes from fix 3 as approved: checked reads through
+  `binary` cost more per sample than the unchecked list read, and the original +10%
+  estimate did not account for that. The tip is within the new ceiling.
+
+**Round-trip compile ceiling** (`test/test_compile/wav.brp`): measured 179,569 allocations
+against the old ceiling 172,817 (more of `binary` is compiled in). Reset to 206,504
+(measured + 15%); the allocation count is deterministic. Commit A alone measures
+182,026 with the same compiler (the tip's `blorp-test` with commit A's library), so the
+reset lands in commit A, which first exceeds the old ceiling.
+
+**Oracle break.** With the sample reader made to fall back to a 0 sample on a
+missing read instead of returning `TruncatedData`, all 14 `test_wav.brp` cases at
+commit A still passed. The read cannot be reached: `chunk_size` is bounded by the RIFF limit,
+which is at most `data.length()`, and `size` is a multiple of `block_align`, so
+every sample read lies inside the data. The checked read is the explicit error
+path at the read site, not behaviour a test can reach.
+
+**Tests.** Commit A adds "decode reads stop at the RIFF limit". It passes on base
+too: commit A is a refactor, so it is a regression guard, not a failing-first test.
+Commit B turns the invalid literals into `wav_audio` rejection tests (exact variants
+and `to_string` text, the 65535 and 65536 channel and the 4294967295 and 4294967296
+rate boundaries, a partial frame) and adds a `duration` case at rate 4294967295.
+
+**Review.** Land with fixes: no blockers or majors. Fixed: two stale notes in
+this plan, and the compile-ceiling reset moved into commit A, where the `binary`
+reads that raise the cost arrive. Declined nits: `parse_tag` and `parse_extensible`
+read their fields before testing `size`, because `?=` cannot run inside an `if`
+block (the reads are bounds-checked, and the result is discarded when `size`
+fails, with the same `TruncatedData`); the unreachable `truncated` path in
+`wav_data` stays, as the explicit error fix 3 asks for; and the test helpers
+stay as they are.
+
+**Found, not done.** `binary`'s `read_little` reads byte by byte with `fits` and
+`get_or`, which costs about 20M instructions per 882,000 16-bit reads. Speeding it
+up (for example a specialised 16-bit reader) is a separate change to `binary`.

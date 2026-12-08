@@ -1,5 +1,5 @@
 -- Pure RIFF/WAVE decode (PCM 8/16/24/32, IEEE float32, extensible) and PCM16/float32 encode.
--- Import as `wav: WavAudio, WavError, decode, encode_pcm16, encode_float32, frame_count, duration`.
+-- Import as `wav: WavAudio, WavError, wav_audio, decode, encode_pcm16, encode_float32, frame_count, duration`.
 import:
     _base:
         Int,
@@ -23,8 +23,10 @@ import:
 
 ---
 Interleaved audio samples normalized to `[-1.0, 1.0]` (`frame * channels + channel`).
+Build one with `wav_audio` or `decode`; every value has 1 to 65535 channels, a sample rate of
+1 to 4294967295 Hz and a whole number of frames.
 ---
-record WavAudio {
+private_create record WavAudio {
     sample_rate: Int,
     channels: Int,
     samples: List[Float32]
@@ -32,7 +34,27 @@ record WavAudio {
 
 
 ---
-Why `decode`, `encode_pcm16` or `encode_float32` rejected its input.
+Returns audio with `channels` interleaved channels at `sample_rate` Hz, or why WAV cannot
+represent it: 1 to 65535 channels, 1 to 4294967295 Hz, and a sample count that is a whole
+number of frames.
+---
+pure func wav_audio(
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32]
+) -> Result[WavAudio, WavError]:
+    if (channels < 1).or(channels > UINT16_MAX):
+        Err(InvalidChannelCount(channels))
+    else if (sample_rate < 1).or(sample_rate > UINT32_MAX):
+        Err(InvalidSampleRate(sample_rate))
+    else if samples.length() % channels != 0:
+        Err(MisalignedData)
+    else:
+        Ok({ sample_rate = sample_rate, channels = channels, samples = samples })
+
+
+---
+Why `wav_audio`, `decode`, `encode_pcm16` or `encode_float32` rejected its input.
 ---
 fixed union WavError:
     TruncatedHeader
@@ -69,11 +91,11 @@ implements Stringable for WavError:
             UnsupportedBitDepth(bits):
                 "unsupported WAV bit depth ${bits}: PCM supports 8, 16, 24 or 32 bits and IEEE float supports 32 bits"
             InvalidSampleRate(rate):
-                "invalid WAV sample rate ${rate}: must be at least 1 Hz and keep byte rate within 4294967295 bytes/s"
+                "invalid WAV sample rate ${rate}: must be from 1 to 4294967295 Hz and keep the byte rate within 4294967295 bytes/s"
             InvalidChannelCount(channels):
-                "invalid WAV channel count ${channels}: must be at least 1 and keep block alignment within 65535 bytes"
+                "invalid WAV channel count ${channels}: must be from 1 to 65535 and keep block alignment within 65535 bytes"
             MisalignedData:
-                "WAV data or block alignment is misaligned with the channel count and sample width"
+                "WAV samples are misaligned: the sample count must be a whole number of frames, and data and block alignment must match the channel count and sample width"
             TooLarge:
                 "WAV payload exceeds the 4294967295-byte RIFF container limit"
 
@@ -289,7 +311,7 @@ private pure func wav_data(
         if truncated:
             Err(TruncatedData)
         else:
-            Ok({ sample_rate = fmt.sample_rate, channels = fmt.channels, samples = samples })
+            wav_audio(fmt.sample_rate, fmt.channels, samples)
 
 
 -- The id and size of the chunk header at `offset`.
@@ -379,17 +401,13 @@ private pure func header(audio: WavAudio, tag: Int, width: Int) -> Result[Bytes,
     channels = audio.channels
     count = audio.samples.length()
 
-    if rate < 1:
-        Err(InvalidSampleRate(rate))
-    else if (channels < 1).or(channels > UINT16_MAX / width):
+    if channels > UINT16_MAX / width:
         Err(InvalidChannelCount(channels))
     else:
         block_align = channels * width
 
         if rate > UINT32_MAX / block_align:
             Err(InvalidSampleRate(rate))
-        else if count % channels != 0:
-            Err(MisalignedData)
         else if count > (UINT32_MAX - 36) / width:
             Err(TooLarge)
         else:
@@ -452,48 +470,18 @@ pure func encode_float32(audio: WavAudio) -> Result[Bytes, WavError]:
 
 
 ---
-Returns the number of complete frames in `audio`, or `0` when `audio.channels <= 0`.
+Returns the number of complete frames in `audio`.
 ---
 pure func frame_count(audio: WavAudio) -> Int:
-    if audio.channels <= 0:
-        0
-    else:
-        audio.samples.length() / audio.channels
-
-
--- Adds `delta` (0 <= delta < rate) into `(quotient, carry)` modulo `rate` without overflow.
-private pure func add_mod(state: (Int, Int), delta: Int, rate: Int) -> (Int, Int):
-    (quotient, carry) = state
-
-    if carry >= rate - delta:
-        (quotient + 1, carry - (rate - delta))
-    else:
-        (quotient, carry + delta)
+    audio.samples.length() / audio.channels
 
 
 ---
-Playback duration saturating at `INT_MAX` ns (`0` if `sample_rate <= 0` or `frame_count <= 0`).
+Playback duration, saturating at `INT_MAX` ns.
 ---
 pure func duration(audio: WavAudio) -> Duration:
     frames = audio.frame_count()
     rate = audio.sample_rate
 
-    if (rate <= 0).or(frames <= 0):
-        nanoseconds(0)
-    else:
-        -- Binary long division for floor((frames % rate) * 10^9 / rate); mask = 2^29 (MSB of 10^9).
-        remainder = frames % rate
-        var state = (0, 0)
-        var mask = 536870912
-
-        while mask > 0:
-            (quotient, carry) = state
-            state = add_mod((quotient * 2, carry), carry, rate)
-
-            if NANOSECONDS_PER_SECOND.bit_and(mask) != 0:
-                state = add_mod(state, remainder, rate)
-
-            mask = mask / 2
-
-        (sub_ns, _) = state
-        seconds(frames / rate) + nanoseconds(sub_ns)
+    -- The remainder is below the rate (at most 2^32 - 1), so the product stays under INT_MAX.
+    seconds(frames / rate) + nanoseconds((frames % rate) * NANOSECONDS_PER_SECOND / rate)

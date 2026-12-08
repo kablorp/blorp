@@ -470,7 +470,7 @@ done.
 
 - **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
   - **Open:** a census of standard library records whose functions guard their
-    own fields (`wav.brp`'s `WavAudio` is wav fix 1), each a candidate for the
+    own fields, each a candidate for the
     mark; and the language server, which still completes field names inside a
     foreign literal that checking rejects.
 

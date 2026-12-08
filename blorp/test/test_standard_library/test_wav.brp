@@ -1,15 +1,16 @@
 ---
 WAV codec (`standard_library/wav`): PCM 8/16/24/32, IEEE float32 and
 WAVE_FORMAT_EXTENSIBLE decoding, PCM16 and float32 encoding and round-trips,
-frame_count and overflow-safe duration, unknown chunk skipping with RIFF odd
+wav_audio construction limits, frame_count and duration, unknown chunk skipping with RIFF odd
 pad bytes, RIFF limit and overflow bounds, and WavError.to_string wording.
 ---
 import:
     bytes: Bytes, from_list, to_list, String methods
     float32: float32_from_bits
     int64: INT_MAX
+    list: repeat
     test: TestSuite
-    time: milliseconds, nanoseconds, seconds, to_nanoseconds
+    time: Duration, milliseconds, nanoseconds, seconds, to_nanoseconds
     wav:
         WavAudio,
         WavError(
@@ -30,7 +31,8 @@ import:
         duration,
         encode_float32,
         encode_pcm16,
-        frame_count
+        frame_count,
+        wav_audio
 
 
 private pure func push_u16(bytes: List[UInt8], value: Int) -> List[UInt8]:
@@ -144,6 +146,59 @@ private pure func near32(actual: Float32, expected: Float32, tolerance: Float32)
 
 private pure func samples_equal(actual: List[Float32], expected: List[Float32]) -> Bool:
     actual == expected
+
+
+-- Runs `check` on audio the constructor accepts; False when it rejects the arguments.
+private pure func with_audio(
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32],
+    check: pure (WavAudio) -> Bool
+) -> Bool:
+    match wav_audio(sample_rate, channels, samples):
+        Ok(audio): check(audio)
+        Err(_): False
+
+
+-- Encodes as PCM16 whatever the constructor accepts; the constructor's error otherwise.
+private pure func encoded_pcm16(
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32]
+) -> Result[Bytes, WavError]:
+    match wav_audio(sample_rate, channels, samples):
+        Ok(audio): encode_pcm16(audio)
+        Err(error): Err(error)
+
+
+private pure func encoded_float32(
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32]
+) -> Result[Bytes, WavError]:
+    match wav_audio(sample_rate, channels, samples):
+        Ok(audio): encode_float32(audio)
+        Err(error): Err(error)
+
+
+-- The constructor's error text, or "accepted".
+private pure func rejection_text(sample_rate: Int, channels: Int, samples: List[Float32]) -> String:
+    match wav_audio(sample_rate, channels, samples):
+        Ok(_): "accepted"
+        Err(error): error.to_string()
+
+
+-- Whether `wav_audio` accepts the arguments and the audio has `frames` frames and lasts `expected`.
+private pure func has_frames_and_duration(
+    sample_rate: Int,
+    channels: Int,
+    samples: List[Float32],
+    frames: Int,
+    expected: Duration
+) -> Bool:
+    match wav_audio(sample_rate, channels, samples):
+        Ok(audio): (audio.frame_count() == frames).and(audio.duration() == expected)
+        Err(_): False
 
 
 private pure func test_decode_pcm8_unsigned() -> Bool:
@@ -342,14 +397,8 @@ private pure func test_decode_extensible_pcm_and_float() -> Bool:
         .and(decode(riff_wave(bad_sub_tail.concat(pcm16_data))) == Err(UnsupportedFormat(65534)))
 
 
-private pure func test_encode_pcm16_round_trip_and_clamping() -> Bool:
-    audio: WavAudio = {
-        sample_rate = 48000,
-        channels = 2,
-        samples = [-1.0, -0.5, -1.0 / 32768.0, 0.0, 0.5, 1.0]
-    }
-
-    encoded_ok: Bool = match encode_pcm16(audio):
+private pure func check_pcm16_round_trip(audio: WavAudio) -> Bool:
+    match encode_pcm16(audio):
         Err(_):
             False
         Ok(encoded):
@@ -383,18 +432,10 @@ private pure func test_encode_pcm16_round_trip_and_clamping() -> Bool:
 
             bytes_ok.and(round_trip_ok)
 
-    -- Special values: NaN -> 0, +inf -> 1.0 (32767), -inf -> -1.0 (-32768),
-    -- out-of-range clamped, -0.0 -> 0.
-    neg_zero: Float32 = -0.0
-    inf = infinity32()
 
-    special: WavAudio = {
-        sample_rate = 44100,
-        channels = 1,
-        samples = [nan32(), inf, -inf, 2.5, -2.5, neg_zero]
-    }
-
-    special_ok: Bool = match encode_pcm16(special):
+private pure func check_pcm16_special_values(special: WavAudio) -> Bool:
+    -- NaN -> 0, +inf -> 1.0 (32767), -inf -> -1.0 (-32768), out-of-range clamped, -0.0 -> 0.
+    match encode_pcm16(special):
         Err(_):
             False
         Ok(encoded):
@@ -413,29 +454,31 @@ private pure func test_encode_pcm16_round_trip_and_clamping() -> Bool:
 
                     decoded.samples == expected_special
 
-    -- Empty samples round-trip cleanly (44-byte WAV).
-    empty: WavAudio = { sample_rate = 48000, channels = 2, samples = [] }
 
-    empty_ok: Bool = match encode_pcm16(empty):
+private pure func check_pcm16_empty(empty: WavAudio) -> Bool:
+    -- Empty samples round-trip cleanly (44-byte WAV).
+    match encode_pcm16(empty):
         Err(_): False
         Ok(encoded): (encoded.length() == 44).and(decode(encoded) == Ok(empty))
 
-    encoded_ok
-        .and(special_ok)
-        .and(empty_ok)
 
-
-private pure func test_encode_float32_exact_bit_round_trip() -> Bool:
+private pure func test_encode_pcm16_round_trip_and_clamping() -> Bool:
     neg_zero: Float32 = -0.0
     inf = infinity32()
-    quiet_nan = float32_from_bits(2143289345)
 
-    audio: WavAudio = {
-        sample_rate = 44100,
-        channels = 2,
-        samples = [-1.0, neg_zero, 0.0, 0.125, 1.0, 2.5, inf, -inf, quiet_nan, -0.75]
-    }
+    with_audio(48000, 2, [-1.0, -0.5, -1.0 / 32768.0, 0.0, 0.5, 1.0], check_pcm16_round_trip)
+        .and(
+            with_audio(
+                44100,
+                1,
+                [nan32(), inf, -inf, 2.5, -2.5, neg_zero],
+                check_pcm16_special_values
+            )
+        )
+        .and(with_audio(48000, 2, [], check_pcm16_empty))
 
+
+private pure func check_float32_exact_bits(audio: WavAudio) -> Bool:
     match encode_float32(audio):
         Err(_):
             False
@@ -466,83 +509,71 @@ private pure func test_encode_float32_exact_bit_round_trip() -> Bool:
             size_ok.and(bits_ok)
 
 
-private pure func test_frame_count_and_overflow_safe_duration() -> Bool:
-    stereo_one_second: WavAudio = {
-        sample_rate = 4,
-        channels = 2,
-        samples = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    }
+private pure func test_encode_float32_exact_bit_round_trip() -> Bool:
+    neg_zero: Float32 = -0.0
+    inf = infinity32()
+    quiet_nan = float32_from_bits(2143289345)
 
-    half_second: WavAudio = { sample_rate = 4, channels = 1, samples = [0.0, 0.0] }
+    with_audio(
+        44100,
+        2,
+        [-1.0, neg_zero, 0.0, 0.125, 1.0, 2.5, inf, -inf, quiet_nan, -0.75],
+        check_float32_exact_bits
+    )
 
-    bad_channels: WavAudio = { sample_rate = 48000, channels = 0, samples = [0.0, 0.0] }
-    neg_channels: WavAudio = { sample_rate = 48000, channels = -2, samples = [0.0, 0.0] }
-    bad_rate: WavAudio = { sample_rate = 0, channels = 1, samples = [0.0] }
-    neg_rate: WavAudio = { sample_rate = -48000, channels = 1, samples = [0.0] }
-    empty: WavAudio = { sample_rate = 48000, channels = 2, samples = [] }
 
-    -- Synthetic rates > INT_MAX / 1_000_000_000 must not wrap.
-    ten_ghz: WavAudio = {
-        sample_rate = 10000000000,
-        channels = 1,
-        samples = [
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0
-        ]
-    }
+private pure func test_frame_count_and_duration() -> Bool:
+    zeros8: List[Float32] = repeat(0.0, 8)
 
-    max_rate: WavAudio = { sample_rate = INT_MAX, channels = 1, samples = [0.0, 0.0, 0.0] }
-    slow_rate: WavAudio = { sample_rate = 1, channels = 1, samples = [0.0, 0.0, 0.0] }
-    one_third: WavAudio = { sample_rate = 3, channels = 1, samples = [0.0] }
-    two_thirds: WavAudio = { sample_rate = 3, channels = 1, samples = [0.0, 0.0] }
+    has_frames_and_duration(4, 2, zeros8, 4, seconds(1))
+        .and(has_frames_and_duration(4, 1, [0.0, 0.0], 2, milliseconds(500)))
+        .and(has_frames_and_duration(48000, 2, [], 0, nanoseconds(0)))
+        .and(has_frames_and_duration(1, 1, [0.0, 0.0, 0.0], 3, seconds(3)))
+        .and(has_frames_and_duration(3, 1, [0.0], 1, nanoseconds(333333333)))
+        .and(has_frames_and_duration(3, 1, [0.0, 0.0], 2, nanoseconds(666666666)))
+        -- 1000 frames at the highest rate: 1000 * 10^9 / 4294967295 = 232.83 ns, floored.
+        .and(has_frames_and_duration(4294967295, 1, repeat(0.0, 1000), 1000, nanoseconds(232)))
+        .and(has_frames_and_duration(4294967295, 1, [0.0, 0.0, 0.0], 3, nanoseconds(0)))
 
-    (stereo_one_second.frame_count() == 4)
-        .and(stereo_one_second.duration() == seconds(1))
-        .and(half_second.frame_count() == 2)
-        .and(half_second.duration() == milliseconds(500))
-        .and(bad_channels.frame_count() == 0)
-        .and(bad_channels.duration() == nanoseconds(0))
-        .and(neg_channels.frame_count() == 0)
-        .and(neg_channels.duration() == nanoseconds(0))
-        .and(bad_rate.duration() == nanoseconds(0))
-        .and(neg_rate.duration() == nanoseconds(0))
-        .and(empty.frame_count() == 0)
-        .and(empty.duration() == nanoseconds(0))
+
+private pure func test_wav_audio_limits() -> Bool:
+    -- 2^62 + 1 wraps when multiplied by 2 or 4 in 64-bit signed Int.
+    wrap_attack: Int = 4611686018427387905
+    two_zeros: List[Float32] = [0.0, 0.0]
+
+    (wav_audio(48000, 0, two_zeros) == Err(InvalidChannelCount(0)))
+        .and(wav_audio(48000, -2, two_zeros) == Err(InvalidChannelCount(-2)))
+        .and(wav_audio(48000, 65536, []) == Err(InvalidChannelCount(65536)))
+        .and(wav_audio(48000, wrap_attack, []) == Err(InvalidChannelCount(wrap_attack)))
+        .and(wav_audio(48000, 65535, []).is_ok())
+        .and(wav_audio(0, 1, [0.0]) == Err(InvalidSampleRate(0)))
+        .and(wav_audio(-48000, 1, [0.0]) == Err(InvalidSampleRate(-48000)))
+        .and(wav_audio(4294967296, 1, [0.0]) == Err(InvalidSampleRate(4294967296)))
+        .and(wav_audio(10000000000, 1, [0.0]) == Err(InvalidSampleRate(10000000000)))
+        .and(wav_audio(INT_MAX, 1, [0.0]) == Err(InvalidSampleRate(INT_MAX)))
+        .and(wav_audio(4294967295, 1, [0.0]).is_ok())
+        .and(wav_audio(48000, 2, [0.0, 0.5, 1.0]) == Err(MisalignedData))
+        .and(wav_audio(48000, 3, two_zeros) == Err(MisalignedData))
+        .and(wav_audio(48000, 2, two_zeros).is_ok())
         .and(
             (
-                ten_ghz
-                    .duration()
-                    .to_nanoseconds()
-                == 2
+                rejection_text(48000, 0, two_zeros)
+                == "invalid WAV channel count 0: must be from 1 to 65535 and keep block alignment within 65535 bytes"
             )
         )
-        .and(max_rate.duration() == nanoseconds(0))
-        .and(slow_rate.duration() == seconds(3))
-        .and(one_third.duration() == nanoseconds(333333333))
-        .and(two_thirds.duration() == nanoseconds(666666666))
+        .and(
+            (
+                rejection_text(0, 1, two_zeros)
+                == "invalid WAV sample rate 0: must be from 1 to 4294967295 Hz and keep the byte rate within 4294967295 bytes/s"
+            )
+        )
+        .and(
+            (
+                rejection_text(48000, 2, [0.0, 0.5, 1.0])
+                == "WAV samples are misaligned: the sample count must be a whole number of frames, and data and block alignment must match the channel count and sample width"
+            )
+        )
+        .and(rejection_text(48000, 2, two_zeros) == "accepted")
 
 
 private pure func test_unknown_chunks_odd_pad_byte_and_stop_after_first_data() -> Bool:
@@ -692,82 +723,13 @@ private pure func test_decode_reads_stop_at_the_riff_limit() -> Bool:
 
 
 private pure func test_encode_rejections_and_overflow_bounds() -> Bool:
-    -- 2^62 + 1 wraps when multiplied by 2 or 4 in 64-bit signed Int.
-    wrap_attack: Int = 4611686018427387905
-
-    (encode_pcm16({ sample_rate = 0, channels = 1, samples = [] }) == Err(InvalidSampleRate(0)))
-        .and(
-            (
-                encode_pcm16({ sample_rate = -1, channels = 1, samples = [] })
-                == Err(InvalidSampleRate(-1))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 48000, channels = 0, samples = [] })
-                == Err(InvalidChannelCount(0))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 48000, channels = -2, samples = [] })
-                == Err(InvalidChannelCount(-2))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 48000, channels = 40000, samples = [] })
-                == Err(InvalidChannelCount(40000))
-            )
-        )
-        .and(
-            (
-                encode_float32({ sample_rate = 48000, channels = 16384, samples = [] })
-                == Err(InvalidChannelCount(16384))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 48000, channels = wrap_attack, samples = [] })
-                == Err(InvalidChannelCount(wrap_attack))
-            )
-        )
-        .and(
-            (
-                encode_float32({ sample_rate = 48000, channels = wrap_attack, samples = [] })
-                == Err(InvalidChannelCount(wrap_attack))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 1073741824, channels = 2, samples = [] })
-                == Err(InvalidSampleRate(1073741824))
-            )
-        )
-        .and(
-            (
-                encode_float32({ sample_rate = 536870912, channels = 2, samples = [] })
-                == Err(InvalidSampleRate(536870912))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = wrap_attack, channels = 2, samples = [] })
-                == Err(InvalidSampleRate(wrap_attack))
-            )
-        )
-        .and(
-            (
-                encode_pcm16({ sample_rate = 48000, channels = 2, samples = [0.0, 0.5, 1.0] })
-                == Err(MisalignedData)
-            )
-        )
-        .and(
-            (
-                encode_float32({ sample_rate = 48000, channels = 2, samples = [0.0, 0.5, 1.0] })
-                == Err(MisalignedData)
-            )
-        )
+    -- Limits that depend on the sample width: the constructor accepts all of these audios.
+    (encoded_pcm16(48000, 40000, []) == Err(InvalidChannelCount(40000)))
+        .and(encoded_float32(48000, 16384, []) == Err(InvalidChannelCount(16384)))
+        .and(encoded_pcm16(1073741824, 2, []) == Err(InvalidSampleRate(1073741824)))
+        .and(encoded_float32(536870912, 2, []) == Err(InvalidSampleRate(536870912)))
+        .and(encoded_pcm16(48000, 32767, []).is_ok())
+        .and(encoded_float32(48000, 16383, []).is_ok())
 
 
 private pure func test_wav_error_messages() -> Bool:
@@ -807,19 +769,19 @@ private pure func test_wav_error_messages() -> Bool:
         .and(
             (
                 WavError.InvalidSampleRate(0).to_string()
-                == "invalid WAV sample rate 0: must be at least 1 Hz and keep byte rate within 4294967295 bytes/s"
+                == "invalid WAV sample rate 0: must be from 1 to 4294967295 Hz and keep the byte rate within 4294967295 bytes/s"
             )
         )
         .and(
             (
                 WavError.InvalidChannelCount(40000).to_string()
-                == "invalid WAV channel count 40000: must be at least 1 and keep block alignment within 65535 bytes"
+                == "invalid WAV channel count 40000: must be from 1 to 65535 and keep block alignment within 65535 bytes"
             )
         )
         .and(
             (
                 WavError.MisalignedData.to_string()
-                == "WAV data or block alignment is misaligned with the channel count and sample width"
+                == "WAV samples are misaligned: the sample count must be a whole number of frames, and data and block alignment must match the channel count and sample width"
             )
         )
         .and(
@@ -841,7 +803,8 @@ TESTS: TestSuite = {
         ("decode WAVE_FORMAT_EXTENSIBLE PCM and float", test_decode_extensible_pcm_and_float),
         ("encode PCM16 round-trip and clamping", test_encode_pcm16_round_trip_and_clamping),
         ("encode float32 exact bit round-trip", test_encode_float32_exact_bit_round_trip),
-        ("frame_count and overflow-safe duration", test_frame_count_and_overflow_safe_duration),
+        ("wav_audio construction limits", test_wav_audio_limits),
+        ("frame_count and duration", test_frame_count_and_duration),
         (
             "unknown chunks, odd pad byte and stop after first data",
             test_unknown_chunks_odd_pad_byte_and_stop_after_first_data
