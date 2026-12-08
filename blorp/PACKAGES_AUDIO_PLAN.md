@@ -703,10 +703,10 @@ pure func duration(audio: WavAudio) -> Duration
     compute `byte_rate = sample_rate * block_align`), and
     `samples.length() <= (4294967295 - 36) / bytes_per_sample` (`TooLarge`).
   - `encode_pcm16`: `NaN -> 0`; clamp every non-NaN value (including `+inf -> 1.0`,
-    `-inf -> -1.0`) to `[-1.0, 1.0]`; scale asymmetric full-scale
-    (`clamped < 0.0` -> `(clamped * 32768.0).round()`, else
-    `(clamped * 32767.0).round()`), clamped to `[-32768, 32767]`, written
-    with `binary`'s `append_int16_le`.
+    `-inf -> -1.0`) to `[-1.0, 1.0]`; scale by 32768, as decoding does,
+    `(clamped * 32768.0).round()`, clamped to `[-32768, 32767]`, so a
+    decoded PCM16 file encodes back to the same samples; written with
+    `binary`'s `append_int16_le`.
   - `encode_float32`: exact `sample.to_bits()` written with `binary`'s
     `append_int32_le`.
 - `frame_count`: `samples.length() / channels`.

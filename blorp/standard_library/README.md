@@ -1139,7 +1139,7 @@ rate of 1 to 4294967295 Hz and a whole number of frames.
 | --- | --- |
 | `wav_audio(sample_rate: Int, channels: Int, samples: List[Float32]) -> Result[WavAudio, WavError]` | Builds audio, or returns `InvalidChannelCount` (not 1 to 65535), `InvalidSampleRate` (not 1 to 4294967295) or `MisalignedData` (a partial frame) |
 | `decode(data: Bytes) -> Result[WavAudio, WavError]` | Decodes RIFF/WAVE PCM (8/16/24/32-bit), IEEE float32, and `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) PCM/float streams; skips unknown chunks respecting RIFF word-alignment padding and stops after the first `data` chunk |
-| `encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 16-bit signed PCM payload; `NaN` becomes `0`, non-NaN values (including `±inf`) clamp to `[-1.0, 1.0]` and scale asymmetrically (`-32768..32767`) |
+| `encode_pcm16(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 16-bit signed PCM payload; `NaN` becomes `0`, non-NaN values (including `±inf`) clamp to `[-1.0, 1.0]`, scale by 32768 as `decode` does and clamp to `-32768..32767`, so a decoded PCM16 file encodes back to the same samples |
 | `encode_float32(audio: WavAudio) -> Result[Bytes, WavError]` | Writes a canonical 44-byte header + 32-bit IEEE float payload preserving every sample's exact `Float32` bit pattern |
 | `frame_count(audio: WavAudio) -> Int` | Complete multi-channel frames |
 | `duration(audio: WavAudio) -> Duration` | Playback duration, saturating at `INT_MAX` nanoseconds |
