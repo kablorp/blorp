@@ -456,33 +456,38 @@ ordering operator.
 
 ### non_empty_list
 
-Importing `non_empty_list: NonEmptyList, non_empty_list, singleton, to_non_empty_list`
+Importing `non_empty_list: NonEmptyList, non_empty_list, to_non_empty_list`
 brings in `record NonEmptyList[t] { head: t, tail: List[t] }`, a list statically
 guaranteed to hold at least one element. Because the invariant is structural,
-`values.head`, `last`, and `reduce` are infallible without panics, and `is_empty`
-is intentionally omitted (`values.length() >= 1` always).
+`values.head`, `last`, `reduce`, `maximum` and `minimum` need no `Option`, and
+`is_empty` is intentionally omitted (`values.length() >= 1` always).
 
-Build unannotated values with `singleton(x)` or `non_empty_list(x, xs)` (bare
-record literals require an expected `NonEmptyList[t]` type), or convert a `List`
-with `values.to_non_empty_list()`. If `singleton`, `non_empty_list`, or
-`to_non_empty_list` clash with local names, import via a module alias instead:
-`non_empty_list as nel: NonEmptyList`. Iterate in a `for` loop via
-`for item in values.to_list():`.
+The module keeps only what non-emptiness is good at: those total operations,
+and the ones whose result is non-empty too. For anything else, such as `get`,
+`contains`, `find`, `filter`, `fold` or `join`, call `values.to_list()` first.
+That copies, O(n), so keep a plain `List` for code that reads by index.
+
+Build unannotated values with `non_empty_list(x, xs)`, and one element with
+`non_empty_list(x, [])` (bare record literals require an expected
+`NonEmptyList[t]` type), or convert a `List` with `values.to_non_empty_list()`.
+If `non_empty_list` or `to_non_empty_list` clash with local names, import via a
+module alias instead: `non_empty_list as nel: NonEmptyList`. To loop without a
+copy, handle `values.head` and then loop over `values.tail`; for a longer loop
+body, loop over `values.to_list()`.
 
 | Function | Cost | Meaning |
 | --- | --- | --- |
-| `singleton(value)` | O(1) | One-element `NonEmptyList`. |
 | `non_empty_list(head, tail)` | O(1) | Builds `{ head = head, tail = tail }` without needing an annotation. |
 | `to_non_empty_list(values)` | O(1) for len 0–1; O(n) for len >= 2 | `Some(NonEmptyList)` when non-empty, `None` for `[]`. |
 | `to_list(values)` | O(n) | All elements as a `List` in order. |
-| `length`, `last`, `get`, `get_or` | O(1) | `length` is always >= 1; `last` returns `t` directly; `get_or` evaluates `default` eagerly. |
-| `contains`, `index_of`, `find`, `any`, `all` | O(n) | Short-circuiting searches and predicates matching `List`. |
+| `length`, `last` | O(1) | `length` is always >= 1; `last` returns `t` directly. |
+| `maximum`, `minimum` | O(n) | The largest or smallest element, the first of equals, as `max` and `min` pick between two. A NaN never replaces the element held: `[nan, 1.0]` gives NaN, `[1.0, nan]` gives 1.0. |
 | `append(values, value)` | amortized O(1) | Adds `value` at the end (COW in place when unique). |
 | `prepend(values, value)` | O(n) | Adds `value` at the front; repeated `prepend` is O(n^2) — prefer `append` or `non_empty_list`. |
 | `concat`, `concat_list` | O(m + n) | Joins two `NonEmptyList`s or a `NonEmptyList` and a `List` (amortized O(1) when `left` is unique and `right` has one element; O(1) when `List` is empty). |
-| `map`, `flat_map`, `filter` | O(n) / O(total) | `map` and `flat_map` preserve non-emptiness; `filter` returns `List[t]`. |
-| `reduce`, `fold` | O(n) | Left-to-right; `reduce` needs no initial value (e.g. `xs.reduce(max)`, `xs.reduce(min)`). `fold`'s callback borrows its accumulator (build `List`s in a `for` loop instead). |
-| `reverse`, `sort`, `sort_by`, `join` | O(n) / O(n log n) | Non-emptiness-preserving `reverse`/`sort`/`sort_by`, and `String` `join`. |
+| `map`, `flat_map` | O(n) / O(total) | Both preserve non-emptiness. |
+| `reduce` | O(n) | Left-to-right, with no initial value. |
+| `reverse`, `sort`, `sort_by` | O(n) / O(n log n) | Non-emptiness-preserving. |
 
 `NonEmptyList[t]` gets automatic structural `Equatable` and implements
 lexicographic `Orderable` (with `Float` NaN returning `False` for every ordering
@@ -596,7 +601,7 @@ person_validator = v.combine2(name_v, age_v, make_person).map_err(PersonError.Fi
 | `then(first, second)` | Fail-fast sequential composition (`a -> b -> c`). |
 | `preprocess(validator, transform)` | Contravariant input transform (`v.preprocess(f).preprocess(g)` runs `g`, then `f`, then `v`). |
 | `map(validator, transform)` / `map_err(validator, transform)` | Transforms `Valid` outputs or `Invalid` errors (works directly with union constructor functions like `.map_err(FieldErrors)`). |
-| `with_predicates(validator, preds)` | Runs `validator`, lifting base failure to `singleton(err)` or running all `preds` on success into `NonEmptyList[e]`. |
+| `with_predicates(validator, preds)` | Runs `validator`, lifting base failure to `non_empty_list(err, [])` or running all `preds` on success into `NonEmptyList[e]`. |
 | `optional(validator)` | Lifts to `Option`: `None -> Valid(None)`, `Some(x)` delegates to `validator`. |
 | `list_of(validator)` | Validates every element, returning `Valid(List[b])` or `Invalid(NonEmptyList[(Int, e)])`. |
 | `one_of(validators)` | Takes `NonEmptyList[Validator[a, b, e]]`; returns first `Valid`, or all errors in order. |

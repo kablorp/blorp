@@ -735,7 +735,8 @@ and remove nothing, and `from_ascending` gives `None` for any list holding one
 working.
 
 For a list guaranteed by its type to hold at least one element (`head` plus
-`tail`, with infallible `last` and `reduce`), import `non_empty_list`; see
+`tail`, with infallible `last`, `reduce`, `maximum` and `minimum`), import
+`non_empty_list`; see
 [standard_library/README.md#non_empty_list](standard_library/README.md#non_empty_list).
 
 ### Display width
