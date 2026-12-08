@@ -295,8 +295,60 @@ private COMMENT_AFTER_VALUE: ErrorText = {
 
 
 private NUMERIC_SUFFIX: ErrorText = {
-    message = "numeric literals cannot have suffixes or separators",
-    help = "write decimal digits with an optional fractional part or exponent; use no underscores or type suffixes"
+    message = "numeric literals cannot have suffixes",
+    help = "a literal takes its type from its context, as in mask: UInt8 = 0xFF"
+}
+
+
+private MISPLACED_SEPARATOR: ErrorText = {
+    message = "an underscore goes between two digits",
+    help = "write 1_000, 0xFFFF_FFFF or 0b1010_0101"
+}
+
+
+private PATTERN_FRACTION: ErrorText = {
+    message = "hexadecimal and binary literals have no fraction",
+    help = "write a Float in decimal, such as 12.0"
+}
+
+
+private OCTAL_LITERAL: ErrorText = {
+    message = "octal literals are not supported",
+    help = "write the value in hexadecimal, binary or decimal, such as 0xF, 0b1111 or 15"
+}
+
+
+private UPPERCASE_PREFIX: ErrorText = {
+    message = "write the prefix in lowercase",
+    help = "write 0x or 0b, as in 0x1F"
+}
+
+
+-- A base written after a `0` and a letter, and the words its errors use.
+private record PrefixedBase {
+    digits: ByteClass,
+    prefix: String,
+    name: String,
+    example: String,
+    digit_help: String
+}
+
+
+private HEXADECIMAL: PrefixedBase = {
+    digits = HexadecimalDigit,
+    prefix = "0x",
+    name = "hexadecimal",
+    example = "0xFF",
+    digit_help = "hexadecimal digits are 0 to 9 and A to F"
+}
+
+
+private BINARY: PrefixedBase = {
+    digits = BinaryDigit,
+    prefix = "0b",
+    name = "binary",
+    example = "0b1010",
+    digit_help = "binary digits are 0 and 1"
 }
 
 
@@ -427,6 +479,7 @@ private ASCII_COMMA: UInt8 = 44
 private ASCII_MINUS: UInt8 = 45
 private ASCII_DOT: UInt8 = 46
 private ASCII_SLASH: UInt8 = 47
+private ASCII_ONE: UInt8 = 49
 private ASCII_COLON: UInt8 = 58
 private ASCII_EXCLAMATION: UInt8 = 33
 private ASCII_LESS: UInt8 = 60
@@ -434,14 +487,21 @@ private ASCII_EQUALS: UInt8 = 61
 private ASCII_GREATER: UInt8 = 62
 private ASCII_QUESTION: UInt8 = 63
 private ASCII_AT_SIGN: UInt8 = 64
+private ASCII_UPPER_B: UInt8 = 66
 private ASCII_UPPER_E: UInt8 = 69
+private ASCII_UPPER_F: UInt8 = 70
+private ASCII_UPPER_X: UInt8 = 88
 private ASCII_LEFT_BRACKET: UInt8 = 91
 private ASCII_BACKSLASH: UInt8 = 92
 private ASCII_RIGHT_BRACKET: UInt8 = 93
 private ASCII_CARET: UInt8 = 94
+private ASCII_LOWER_B: UInt8 = 98
 private ASCII_LOWER_E: UInt8 = 101
+private ASCII_LOWER_F: UInt8 = 102
+private ASCII_LOWER_O: UInt8 = 111
 private ASCII_LOWER_R: UInt8 = 114
 private ASCII_LOWER_W: UInt8 = 119
+private ASCII_LOWER_X: UInt8 = 120
 private ASCII_LEFT_BRACE: UInt8 = 123
 private ASCII_BAR: UInt8 = 124
 private ASCII_RIGHT_BRACE: UInt8 = 125
@@ -505,6 +565,10 @@ private fixed union ByteClass:
     TabByte
     IndentationByte
     DecimalDigit
+    HexadecimalDigit
+    BinaryDigit
+    -- `_`, which may stand between two digits of a number.
+    SeparatorByte
     IdentifierStart
     IdentifierByte
 
@@ -548,6 +612,15 @@ private pure func in_class(code: UInt8, class: ByteClass) -> Bool:
             (code == ASCII_SPACE).or(code == ASCII_TAB)
         DecimalDigit:
             code.within(ASCII_ZERO, ASCII_NINE)
+        HexadecimalDigit:
+            code
+                .in_class(DecimalDigit)
+                .or(code.within(ASCII_UPPER_A, ASCII_UPPER_F))
+                .or(code.within(ASCII_LOWER_A, ASCII_LOWER_F))
+        BinaryDigit:
+            (code == ASCII_ZERO).or(code == ASCII_ONE)
+        SeparatorByte:
+            code == ASCII_UNDERSCORE
         IdentifierStart:
             code
                 .within(ASCII_LOWER_A, ASCII_LOWER_Z)
@@ -855,13 +928,17 @@ private pure func char_token(text: SourceText, start: Int) -> Result[Token, Diag
         Err(error_at(text, start, after, CHAR_WIDTH))
 
 
+-- A misplaced separator is reported before the suffix check, which would
+-- otherwise take `_` for the start of a name.
 private pure func numeric_token_end(
     text: SourceText,
     start: Int,
     end: Int,
     is_float: Bool
 ) -> Result[Token, Diagnostic]:
-    if text.byte_in(end, IdentifierStart):
+    if text.byte_in(end, SeparatorByte):
+        Err(text.misplaced_separator(end))
+    else if text.byte_in(end, IdentifierStart):
         Err(error_at(text, start, text.run_end(end, IdentifierByte), NUMERIC_SUFFIX))
     else:
         -- The numeric scan stays within its ASCII run, so neither end splits a scalar.
@@ -882,6 +959,25 @@ private pure func name_follows(text: SourceText, position: Int) -> Bool:
     text.byte_in(text.run_end(position, SpaceByte), IdentifierStart)
 
 
+-- Whether the dot at `position` would start a fraction: `0..n` is an integer
+-- and a range symbol, and `1.abs()` or `0xFF.abs()` a receiver call.
+private pure func fraction_dot(text: SourceText, position: Int) -> Bool:
+    after_dot = position + 1
+
+    text
+        .byte_is(position, ASCII_DOT)
+        .and(
+            text
+                .byte_is(after_dot, ASCII_DOT)
+                .not()
+        )
+        .and(
+            text
+                .name_follows(after_dot)
+                .not()
+        )
+
+
 private pure func exponent_token(
     text: SourceText,
     start: Int,
@@ -899,31 +995,71 @@ private pure func exponent_token(
         sign
 
     if text.byte_in(digits, DecimalDigit):
-        text.numeric_token_end(start, text.run_end(digits, DecimalDigit), True)
+        text.numeric_token_end(start, text.digits_end(digits, DecimalDigit), True)
+    else if text.byte_in(digits, SeparatorByte):
+        Err(text.misplaced_separator(digits))
     else:
         Err(error_at(text, start, digits, MISSING_EXPONENT))
+
+
+-- The end of the digits of `digits` from `start`, where `_` may stand between
+-- two digits. A run ends at any other `_`, which the caller rejects.
+private pure func digits_end(text: SourceText, start: Int, digits: ByteClass) -> Int:
+    var end = text.run_end(start, digits)
+
+    while (
+        text
+            .byte_in(end, SeparatorByte)
+            .and(text.byte_in(end + 1, digits))
+    ):
+        end = text.run_end(end + 1, digits)
+
+    end
+
+
+-- The underscores at `position`, which do not stand between two digits.
+private pure func misplaced_separator(text: SourceText, position: Int) -> Diagnostic:
+    error_at(text, position, text.run_end(position, SeparatorByte), MISPLACED_SEPARATOR)
+
+
+-- A number starts at a decimal digit. `0x` and `0b` start a hexadecimal or
+-- binary literal; anything else is decimal.
+private pure func numeric_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    marker = start + 1
+
+    if (
+        text
+            .byte_is(start, ASCII_ZERO)
+            .not()
+    ):
+        text.decimal_token(start)
+    else if text.byte_is(marker, ASCII_LOWER_X):
+        text.prefixed_token(start, HEXADECIMAL)
+    else if text.byte_is(marker, ASCII_LOWER_B):
+        text.prefixed_token(start, BINARY)
+    else if (
+        text
+            .byte_is(marker, ASCII_UPPER_X)
+            .or(text.byte_is(marker, ASCII_UPPER_B))
+    ):
+        Err(error_at(text, start, marker + 1, UPPERCASE_PREFIX))
+    else if text.byte_is(marker, ASCII_LOWER_O):
+        Err(error_at(text, start, text.run_end(marker, IdentifierByte), OCTAL_LITERAL))
+    else:
+        text.decimal_token(start)
 
 
 -- Only a dot followed immediately by a digit belongs to a number. An integer
 -- receiver's UFCS dot remains an ordinary symbol token when a name follows it;
 -- any other dot directly after an integer is a Float missing its fraction.
-private pure func numeric_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
-    integer_end = text.run_end(start, DecimalDigit)
+private pure func decimal_token(text: SourceText, start: Int) -> Result[Token, Diagnostic]:
+    integer_end = text.digits_end(start, DecimalDigit)
     after_dot = integer_end + 1
-
-    -- `0..n` is an integer and a range symbol, not a Float missing its fraction.
-    dotted = text
-        .byte_is(integer_end, ASCII_DOT)
-        .and(
-            text
-                .byte_is(after_dot, ASCII_DOT)
-                .not()
-        )
-
+    dotted = text.fraction_dot(integer_end)
     fraction = dotted.and(text.byte_in(after_dot, DecimalDigit))
 
     mantissa_end = if fraction:
-        text.run_end(after_dot, DecimalDigit)
+        text.digits_end(after_dot, DecimalDigit)
     else:
         integer_end
 
@@ -933,23 +1069,59 @@ private pure func numeric_token(text: SourceText, start: Int) -> Result[Token, D
             .or(text.byte_is(mantissa_end, ASCII_UPPER_E))
     ):
         text.exponent_token(start, mantissa_end)
+    else if dotted.and(fraction.not()):
+        Err(error_at(text, start, after_dot, MISSING_FRACTION))
     else:
-        missing_fraction_digits = match dotted:
-            True:
-                match fraction.not():
-                    True:
-                        text
-                            .name_follows(after_dot)
-                            .not()
-                    False:
-                        False
-            False:
-                False
+        text.numeric_token_end(start, mantissa_end, fraction)
 
-        if missing_fraction_digits:
-            Err(error_at(text, start, after_dot, MISSING_FRACTION))
+
+-- `0x` or `0b`, then digits of `base`, in which `0x1E5`'s `E` is a digit.
+-- There is no fraction or exponent, but a dot follows the integer rule:
+-- `0x0..0xF` is a range and `0xFF.abs()` a call.
+private pure func prefixed_token(
+    text: SourceText,
+    start: Int,
+    base: PrefixedBase
+) -> Result[Token, Diagnostic]:
+    first = start + 2
+
+    if text.byte_in(first, base.digits):
+        end = text.digits_end(first, base.digits)
+
+        -- A decimal digit outside the base is the mistake, even after a
+        -- separator, as in `0b102` and `0b1_2`; a letter after a digit is a
+        -- suffix.
+        stray = text.run_end(end, SeparatorByte)
+
+        if text.byte_in(stray, DecimalDigit):
+            Err(text.digit_error(stray, base))
+        else if text.fraction_dot(end):
+            Err(error_at(text, start, end + 1, PATTERN_FRACTION))
         else:
-            text.numeric_token_end(start, mantissa_end, fraction)
+            text.numeric_token_end(start, end, False)
+    else if text.byte_in(first, SeparatorByte):
+        Err(text.misplaced_separator(first))
+    else if text.byte_in(first, IdentifierByte):
+        Err(text.digit_error(first, base))
+    else:
+        Err(
+            error_at(text, start, first, {
+                message = "${base.prefix} needs ${base.name} digits",
+                help = "write digits after the prefix, such as ${base.example}"
+            })
+        )
+
+
+-- The ASCII letter or digit at `position`, which is not a digit of `base`.
+private pure func digit_error(text: SourceText, position: Int, base: PrefixedBase) -> Diagnostic:
+    character = text.bytes
+        .byte_slice(position, position + 1)
+        .get_or("")
+
+    byte_error(text, position, {
+        message = "${character} is not a ${base.name} digit",
+        help = base.digit_help
+    })
 
 
 -- Every reserved word stays a keyword token, including unsupported forms.

@@ -7,6 +7,7 @@ published TypeRefs.
 import:
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format),
+        IntegerLiteral(SignedLiteral),
         FloatFormat(Float64Format),
         WrittenFloat,
         in_format,
@@ -80,7 +81,7 @@ import:
         TraitId,
         RecordId,
         constant_number
-    ../namespace/builtins as builtins: RuntimeOperation, effect_purity, integer_fits
+    ../namespace/builtins as builtins: RuntimeOperation, effect_purity, literal_value
     ../namespace/namespace:
         AliasedModule,
         NamedValue(
@@ -204,7 +205,6 @@ import:
             ExpressionTypeMismatch,
             EmptyDictNeedsType,
             DictLiteralRequiresDict,
-            IntegerLiteralOutOfRange,
             FloatLiteralOutOfRange
         ),
         MethodError(NoApplicableMethod, MethodReceiverNeedsType),
@@ -220,6 +220,7 @@ import:
         call_error,
         record_error,
         value_error,
+        literal_misfit_error,
         UnsupportedForm(RangeValue, IfValue, MatchInExpression, PermissionInExpression),
         QualifiedError(BareModuleAlias, QualifiedNotOffered),
         qualified_error,
@@ -247,6 +248,7 @@ import:
             PendingCapture,
             AcceptedFloat,
             AcceptedInteger,
+            ResolvedInteger,
             AcceptedString,
             AcceptedConstant,
             AcceptedVoid,
@@ -770,7 +772,7 @@ private pure func schedule_resumed_plan(
                 None: Ok({ items = items, uses = NoUses, slots = slots })
         PlannedDict(reserve, set, entries, dict_hint):
             count: ValueExpression = {
-                base = IntegerExpression(entries.length()),
+                base = IntegerExpression(SignedLiteral(entries.length())),
                 base_span = span,
                 applications = [],
                 parentheses = [],
@@ -1308,8 +1310,8 @@ private pure func plan_base(
             Ok(PlannedLeaf(AcceptedString(value), StringType, NoUses))
         InterpolatedString(parts):
             Ok(PlannedInterpolation(parts))
-        IntegerExpression(value):
-            value.plan_integer_literal(expectation, slots, body.base_span)
+        IntegerExpression(literal):
+            literal.plan_integer_literal(expectation, slots, body.base_span)
         FloatExpression(value):
             value.plan_float_literal(expectation, slots, body.base_span)
         TupleExpression(elements):
@@ -1322,7 +1324,7 @@ private pure func plan_base(
 -- for an unsolved variable to decide one, and is otherwise Int, so that a
 -- mismatch reads as it did before literals had more than one type.
 private pure func plan_integer_literal(
-    value: Int,
+    literal: IntegerLiteral,
     expectation: Option[InferenceType],
     slots: List[InferenceSlot],
     span: Span
@@ -1330,16 +1332,23 @@ private pure func plan_integer_literal(
     match expectation:
         Some(hint):
             match hint.inference_head(slots, span):
-                Err(error):
-                    Err(error)
-                Ok(AcceptedType(IntegerType(format))):
-                    Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(format), NoUses))
-                Ok(CallVariable(_)):
-                    Ok(PlannedLiteral(DeferredInteger(value)))
-                Ok(_):
-                    Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
+                Err(error): Err(error)
+                Ok(AcceptedType(IntegerType(format))): literal.resolved_integer(format, span)
+                Ok(CallVariable(_)): Ok(PlannedLiteral(DeferredInteger(literal)))
+                Ok(_): literal.resolved_integer(Int64Format, span)
         None:
-            Ok(PlannedLeaf(AcceptedInteger(value), IntegerType(Int64Format), NoUses))
+            literal.resolved_integer(Int64Format, span)
+
+
+-- A literal whose format is known resolves its value now, once.
+private pure func resolved_integer(
+    literal: IntegerLiteral,
+    format: IntegerFormat,
+    span: Span
+) -> Result[PlannedBase, CheckError]:
+    match literal.literal_value(format):
+        Ok(value): Ok(PlannedLeaf(ResolvedInteger(value), IntegerType(format), NoUses))
+        Err(misfit): Err(literal_misfit_error(span, misfit, format))
 
 
 -- A Float literal takes the Float format it is expected to have, waits for an
@@ -2143,10 +2152,13 @@ private pure func pending_tuple_index(
 
     elements ?= element_result
 
+    -- An index is an Int, so `t[0x1]` is index 1.
     position_result: Result[Int, CheckError] = match index.base:
-        IntegerExpression(value):
+        IntegerExpression(literal):
             if index.applications.is_empty():
-                Ok(value)
+                match literal.literal_value(Int64Format):
+                    Ok(value): Ok(value)
+                    Err(misfit): Err(literal_misfit_error(index.span, misfit, Int64Format))
             else:
                 Err(value_error(index.span, TupleIndexMustBeLiteral))
         _:
@@ -2879,7 +2891,9 @@ private pure func elaborate_value(
                                                 -- The capacity is the entry count, an Int at the literal; a
                                                 -- repeated key only over-reserves.
                                                 count: ValueExpression = {
-                                                    base = IntegerExpression(entries.length()),
+                                                    base = IntegerExpression(
+                                                        SignedLiteral(entries.length())
+                                                    ),
                                                     base_span = written.base_span,
                                                     applications = [],
                                                     parentheses = [],
@@ -5262,8 +5276,19 @@ private pure func freeze_pending_form(
                 .map(pure func(choice): MakeCallable(choice))
         AcceptedVoid:
             Ok(LiteralVoid)
-        AcceptedInteger(integer):
+        ResolvedInteger(integer):
             Ok(LiteralInteger(integer))
+        -- A deferred integer literal's format, and so its value, is fixed only now.
+        AcceptedInteger(literal):
+            match value.base_type.publish_inference_type(slots, CompleteInference, value.base_span):
+                Ok(IntegerType(format)):
+                    match literal.literal_value(format):
+                        Ok(integer): Ok(LiteralInteger(integer))
+                        Err(misfit): Err(literal_misfit_error(value.base_span, misfit, format))
+                Ok(_):
+                    Err(checker_invariant(value.base_span, InvalidInferenceWorklist))
+                Err(error):
+                    Err(error)
         -- A Float literal's format, and so its value, is fixed only now.
         AcceptedFloat(literal):
             match value.base_type.publish_inference_type(slots, CompleteInference, value.base_span):
@@ -5368,20 +5393,6 @@ private pure func finish_pending_value(
 
     -- A record literal or constructor takes its type from an expected type
     -- that is already proved.
-    _: Void ?= match base:
-        -- A deferred literal's format is fixed only now.
-        LiteralInteger(integer):
-            match base_type:
-                IntegerType(format):
-                    if integer_fits(format, integer):
-                        Ok(void)
-                    else:
-                        Err(value_error(value.base_span, IntegerLiteralOutOfRange(integer, format)))
-                _:
-                    Err(checker_invariant(value.base_span, InvalidInferenceWorklist))
-        _:
-            Ok(void)
-
     var current: CheckedExpr = { form = base, value_type = base_type, span = value.base_span }
     var failure: Option[CheckError] = None
 

@@ -356,14 +356,24 @@ constants obey privacy, cannot be shadowed and take no part in UFCS.
 
 ### Numbers and operators
 
-`Int` is a signed 64-bit integer. Literals are decimal, from
+`Int` is a signed 64-bit integer. A decimal literal runs from
 `-9223372036854775808` to `9223372036854775807`; a minus written directly
-before a literal folds into it. Leading zeros and a prefix `+` are rejected.
-`Float` is IEEE binary64. A Float literal needs a fraction with digits on both
-sides of the point, an exponent, or both: `6.5`, `1e2`, `2.5e-3`, `-0.0`.
-`.5`, `1.`, hexadecimal and digit separators are rejected, and a literal must
-round to a finite value. Nothing converts implicitly: `1 + 2.0` is a type
-mismatch.
+before a literal folds into it. Decimal leading zeros and a prefix `+` are
+rejected. `Float` is IEEE binary64. A Float literal needs a fraction with
+digits on both sides of the point, an exponent, or both: `6.5`, `1e2`,
+`2.5e-3`, `-0.0`. `.5` and `1.` are rejected, and a literal must round to a
+finite value. Nothing converts implicitly: `1 + 2.0` is a type mismatch.
+
+Hexadecimal (`0xFF`) and binary (`0b1010`) literals name bits, and `_` may
+separate the digits of any number: `1_000_000`, `0xFFFF_FFFF`. A hex or
+binary literal fits any type with enough bits, so `0xFF` is 255 as a `UInt8`
+or an `Int`. Leading zeros don't count: `0x00FF` needs 8 bits. In a signed
+type, a pattern that reaches the top bit is negative: `0xFFFF_FFFF` is -1 as
+an `Int32` but 4294967295 as an `Int`. A decimal literal, or any literal under
+a minus, is a value that must fit: `-0x80` is -128, and `-0xFFFF_FFFF` does
+not fit an `Int32`. There are no octal, suffix or hexadecimal Float forms. The
+`hex` module is different: it converts hex text to `Bytes` while a program
+runs.
 
 Operators, from lowest to highest precedence:
 

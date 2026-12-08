@@ -9,7 +9,10 @@ import:
     ../../../../src/common/analysis/check/check: checked_functions
     ../../../../src/common/analysis/check/model as model
     ../../../../src/common/syntax/source: label_text, module_source, root_module_id
-    ../../../../src/common/syntax/syntax: IntegerFormat(Int64Format, UInt8Format, Int32Format)
+    ../../../../src/common/syntax/syntax:
+        IntegerFormat(Int64Format, UInt8Format, Int32Format),
+        LiteralPattern(ExactInt)
+    ../../../support/input: checked_tail_join
     ../../../support/integer_inputs: checked_integers, integer_rejection
     ../../../support/text_search: find_text
 
@@ -595,6 +598,260 @@ func test_int32_and_uint8_mixing_names_the_total_widening() -> Bool:
         )
 
 
+-- What a literal of the plan's worked table is in one format: its value, or
+-- the message and help that reject it.
+private union Cell:
+    Holds(Int)
+    Rejected(String, String)
+    -- Rejected by the parser, before any format is known.
+    Unparsed
+
+
+private record WorkedRow {
+    literal: String,
+    uint8: Cell,
+    int32: Cell,
+    int: Cell
+}
+
+
+private pure func too_wide(bit_count: Int, format: String) -> Cell:
+    width = match format:
+        "UInt8": 8
+        _: 32
+
+    help = match format:
+        "UInt8": "UInt8 holds 0x00 to 0xFF; use Int32 or Int for a wider pattern"
+        _: "Int32 holds 0x0000_0000 to 0xFFFF_FFFF; use Int for a wider pattern"
+
+    Rejected("this literal needs ${bit_count} bits, but ${format} has ${width}", help)
+
+
+private pure func misfit(value: Int, format: String) -> Cell:
+    help = match format:
+        "UInt8": RANGE_HELP
+        _: INT32_RANGE_HELP
+
+    Rejected("${value} does not fit in ${format}", help)
+
+
+-- INTEGER_LITERALS_PLAN.md's worked table, row by row.
+private WORKED_TABLE: List[WorkedRow] = [
+    { literal = "0b11", uint8 = Holds(3), int32 = Holds(3), int = Holds(3) },
+    {
+        literal = "0b1_1111_1111",
+        uint8 = too_wide(9, "UInt8"),
+        int32 = Holds(511),
+        int = Holds(511)
+    },
+    { literal = "0xFFF", uint8 = too_wide(12, "UInt8"), int32 = Holds(4095), int = Holds(4095) },
+    { literal = "0x00FF", uint8 = Holds(255), int32 = Holds(255), int = Holds(255) },
+    {
+        literal = "0xFFFF_FFFF",
+        uint8 = too_wide(32, "UInt8"),
+        int32 = Holds(-1),
+        int = Holds(4294967295)
+    },
+    {
+        literal = "0x8000_0000",
+        uint8 = too_wide(32, "UInt8"),
+        int32 = Holds(-2147483648),
+        int = Holds(2147483648)
+    },
+    {
+        literal = "0xCBF2_9CE4_8422_2325",
+        uint8 = too_wide(64, "UInt8"),
+        int32 = too_wide(64, "Int32"),
+        int = Holds(-3750763034362895579)
+    },
+    { literal = "-0x80", uint8 = misfit(-128, "UInt8"), int32 = Holds(-128), int = Holds(-128) },
+    {
+        literal = "-0xFFFF_FFFF",
+        uint8 = misfit(-4294967295, "UInt8"),
+        int32 = misfit(-4294967295, "Int32"),
+        int = Holds(-4294967295)
+    },
+    {
+        literal = "-0x8000_0000_0000_0000",
+        uint8 = misfit(-9223372036854775808, "UInt8"),
+        int32 = misfit(-9223372036854775808, "Int32"),
+        int = Holds(-9223372036854775808)
+    },
+    { literal = "-0xFFFF_FFFF_FFFF_FFFF", uint8 = Unparsed, int32 = Unparsed, int = Unparsed }
+]
+
+
+-- Each format's spelling, type and cell in `row`.
+private pure func row_cells(row: WorkedRow) -> List[(String, model.TypeRef, Cell)]:
+    [("UInt8", uint8(), row.uint8), ("Int32", int32(), row.int32), ("Int", int(), row.int)]
+
+
+-- The resolved value of each literal pattern of the root module's `describe`.
+private func pattern_values(source: String) -> List[Int]:
+    match checked_integers(GENERICS + source):
+        Err(diagnostic):
+            print_error("rejected: ${diagnostic.message} / ${diagnostic.help}")
+            []
+        Ok(checked):
+            var values: List[Int] = []
+
+            for function in checked_functions(checked).functions:
+                if label_text(function.label) == "module_0.describe":
+                    match function.elaboration:
+                        model.ElaboratedBody(elaborated) | model.ElaboratedBuiltin(_, elaborated):
+                            match checked_tail_join(elaborated.body):
+                                Some(join):
+                                    for node in join.selection.nodes:
+                                        match node:
+                                            model.TestLiteral(_, ExactInt(value), _, _):
+                                                values = values.append(value)
+                                            _:
+                                                void
+                                None:
+                                    void
+                        model.BodyNotReached:
+                            void
+
+            values
+
+
+-- The parser's diagnostic for the first `literal` in `source`: a negated
+-- 64-bit pattern other than the minimum.
+private func unparsed_at(source: String, literal: String) -> Bool:
+    whole = GENERICS + source
+
+    match (checked_integers(whole), find_text(whole, literal, GENERICS.byte_length())):
+        (Err(diagnostic), Some(start)):
+            (diagnostic.span.start == start)
+                .and(diagnostic.span.end == start + literal.byte_length())
+                .and(diagnostic.message == "integer literal is outside the Int64 range")
+                .and(
+                    (
+                        diagnostic.help
+                        == "use a value from -9223372036854775808 to 9223372036854775807"
+                    )
+                )
+        _:
+            False
+
+
+-- Every cell of the worked table in the expression `context` gives, from a
+-- literal and a format's spelling, a source whose function `name` holds it.
+private func table_holds_in(context: pure (String, String) -> String, name: String) -> Bool:
+    var all_hold: Bool = True
+
+    for row in WORKED_TABLE:
+        for (spelling, format, cell) in row_cells(row):
+            source = context(row.literal, spelling)
+
+            holds = match cell:
+                Holds(value): expect_literals(source, name, [(value, format)])
+                Rejected(message, help): rejects_at(source, row.literal, message, help)
+                Unparsed: unparsed_at(source, row.literal)
+
+            if holds.not():
+                print_error("${row.literal} as ${spelling}")
+
+            all_hold = all_hold.and(holds)
+
+    all_hold
+
+
+func test_the_worked_table_holds_for_an_annotated_literal() -> Bool:
+    allow Console:
+        table_holds_in(
+            pure func(literal: String, format: String) -> String: "pure func values() -> ${format}:\n    value: ${format} = ${literal}\n    value\n",
+            "values"
+        )
+
+
+-- The literal comes first, so it waits for the operator's type.
+func test_the_worked_table_holds_for_a_deferred_literal_through_an_operand() -> Bool:
+    allow Console:
+        table_holds_in(
+            pure func(literal: String, format: String) -> String: "pure func values(other: ${format}) -> ${format}:\n    ${literal} - other\n",
+            "values"
+        )
+
+
+func test_the_worked_table_holds_for_a_list_element() -> Bool:
+    allow Console:
+        table_holds_in(
+            pure func(literal: String, format: String) -> String: "pure func values() -> List[${format}]:\n    [${literal}]\n",
+            "values"
+        )
+
+
+func test_the_worked_table_holds_for_a_match_pattern() -> Bool:
+    allow Console:
+        var all_hold: Bool = True
+
+        for row in WORKED_TABLE:
+            for (spelling, _, cell) in row_cells(row):
+                source = "pure func describe(value: ${spelling}) -> Int:\n    match value:\n        ${row.literal}: 1\n        _: 2\n"
+
+                holds = match cell:
+                    Holds(value): pattern_values(source) == [value]
+                    Rejected(message, help): rejects_at(source, row.literal, message, help)
+                    Unparsed: unparsed_at(source, row.literal)
+
+                if holds.not():
+                    print_error("${row.literal} as a ${spelling} pattern")
+
+                all_hold = all_hold.and(holds)
+
+        all_hold
+
+
+-- An index is an Int: only the row whose Int is 3 selects the String.
+func test_the_worked_table_holds_for_a_tuple_index() -> Bool:
+    allow Console:
+        var all_hold: Bool = True
+
+        for row in WORKED_TABLE:
+            source = "pure func pick(row: (Int, Int, Int, String)) -> String:\n    row[${row.literal}]\n"
+
+            holds = match row.int:
+                Holds(3):
+                    checked_integers(GENERICS + source).is_ok()
+                Holds(_):
+                    rejects_at(
+                        source,
+                        row.literal,
+                        "tuple index is out of range",
+                        "use a literal index from 0 through 3"
+                    )
+                Rejected(message, help):
+                    rejects_at(source, row.literal, message, help)
+                Unparsed:
+                    unparsed_at(source, row.literal)
+
+            if holds.not():
+                print_error("${row.literal} as a tuple index")
+
+            all_hold = all_hold.and(holds)
+
+        all_hold
+
+
+-- A pattern that nothing constrains is Int, whether planned without an
+-- expected type or deferred until a call's variable defaults.
+func test_an_unconstrained_bit_pattern_is_int() -> Bool:
+    allow Console:
+        source: String =
+            |pure func values() -> Int:
+            |    planned = 0xFFFF_FFFF
+            |    paired = same(0xFFFF_FFFF, 0x8000_0000)
+            |    planned
+            |
+
+        expect_literals(source, "values", [
+            (4294967295, int()),
+            (4294967295, int()),
+            (2147483648, int())
+        ])
+
+
 TESTS: TestSuite = {
     description = "Blorp integer literal formats",
     tests = [
@@ -710,6 +967,24 @@ TESTS: TestSuite = {
         (
             "a local whose literal does not fit gets no annotation",
             test_a_local_whose_literal_does_not_fit_gets_no_annotation
-        )
+        ),
+        (
+            "the worked table holds for an annotated literal",
+            test_the_worked_table_holds_for_an_annotated_literal
+        ),
+        (
+            "the worked table holds for a deferred literal through an operand",
+            test_the_worked_table_holds_for_a_deferred_literal_through_an_operand
+        ),
+        (
+            "the worked table holds for a List element",
+            test_the_worked_table_holds_for_a_list_element
+        ),
+        (
+            "the worked table holds for a match pattern",
+            test_the_worked_table_holds_for_a_match_pattern
+        ),
+        ("the worked table holds for a tuple index", test_the_worked_table_holds_for_a_tuple_index),
+        ("an unconstrained bit pattern is Int", test_an_unconstrained_bit_pattern_is_int)
     ]
 }

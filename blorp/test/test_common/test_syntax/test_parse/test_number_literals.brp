@@ -1,0 +1,236 @@
+---
+How the parser reads the written form of a number. A decimal literal, and any
+literal under a folded minus, is a signed value; a hexadecimal or binary
+literal is a bit pattern, with the count of bits it needs, until checking
+gives it a type. Separators group digits and add none.
+---
+import:
+    int64: INT_MIN
+    list: repeat
+    test: TestSuite
+    ../../../../src/common/syntax/lex: lex
+    ../../../../src/common/syntax/names: PROGRAM_NAMES
+    ../../../../src/common/syntax/parse: ParsedModule, module_contents, parse_module
+    ../../../../src/common/syntax/source: module_source, root_module_id
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        ExpressionBase(IntegerExpression, FloatExpression),
+        IntegerLiteral(SignedLiteral, BitPatternLiteral),
+        ParsedBody(ParsedValueBody, ParsedMatchBody),
+        ParsedLiteralPattern(ParsedExactInt),
+        ParsedPattern(PatternLiteral)
+    ../../../support/parse_function_inputs: free_functions
+
+
+-- 20 bytes, so a body written as "\t..." starts its expression at byte 21.
+private HEADER: String = "func main() -> Int:\n"
+
+
+private OUT_OF_RANGE: String = "integer literal is outside the Int64 range"
+
+
+private OUT_OF_RANGE_HELP: String = "use a value from -9223372036854775808 to 9223372036854775807"
+
+
+private TOO_WIDE_HELP: String = "write at most 16 hexadecimal or 64 binary digits after leading zeros"
+
+
+private pure func parse_source(source: String) -> Result[ParsedModule, Diagnostic]:
+    tokens ?= lex(module_source(root_module_id()), source, PROGRAM_NAMES.names).map_err(
+        pure func(failure) -> Diagnostic: failure.error
+    )
+
+    parse_module(tokens, root_module_id())
+
+
+private pure func described(literal: IntegerLiteral) -> String:
+    match literal:
+        SignedLiteral(value): "value ${value}"
+        BitPatternLiteral(pattern): "bits ${pattern.bits} of ${pattern.bit_count}"
+
+
+-- The integer literal that is the whole body of `main`, described, or the
+-- reason there is none.
+private pure func body_literal(written: String) -> String:
+    match parse_source(HEADER + "\t" + written + "\n"):
+        Err(error):
+            "rejected: ${error.message}"
+        Ok(parsed):
+            match (
+                free_functions(module_contents(parsed).functions)
+                    .get(0)
+                    .map(pure func(function) -> ParsedBody: function.body)
+            ):
+                Some(ParsedValueBody(body)):
+                    match body.base:
+                        IntegerExpression(literal): described(literal)
+                        _: "not an integer literal"
+                _:
+                    "no value body"
+
+
+private func reads_as(written: String, expected: String) -> Bool:
+    allow Console:
+        found = body_literal(written)
+
+        if found != expected:
+            print_error("${written}: ${found}")
+
+        found == expected
+
+
+-- The single diagnostic for `main`'s body `written`, which starts at byte 21.
+private func rejects(written: String, end: Int, message: String, help: String) -> Bool:
+    allow Console:
+        match parse_source(HEADER + "\t" + written + "\n"):
+            Ok(_):
+                print_error("${written}: parsed")
+                False
+            Err(error):
+                exact = (error.span.start == 21)
+                    .and(error.span.end == end)
+                    .and(error.message == message)
+                    .and(error.help == help)
+
+                if exact.not():
+                    print_error(
+                        "${written}: ${error.span.start}..${error.span.end} ${error.message} / ${error.help}"
+                    )
+
+                exact
+
+
+func test_a_decimal_literal_is_a_signed_value() -> Bool:
+    reads_as("1_000_000", "value 1000000").and(reads_as("0", "value 0"))
+
+
+func test_hexadecimal_and_binary_literals_are_bit_patterns() -> Bool:
+    reads_as("0xFF", "bits 255 of 8")
+        .and(reads_as("0x1E5", "bits 485 of 9"))
+        .and(reads_as("0xcbF2", "bits 52210 of 16"))
+        .and(reads_as("0b1010_0101", "bits 165 of 8"))
+
+
+func test_leading_zeros_of_a_pattern_need_no_bits() -> Bool:
+    reads_as("0x00FF", "bits 255 of 8")
+        .and(reads_as("0b0000_0011", "bits 3 of 2"))
+        .and(reads_as("0x0", "bits 0 of 0"))
+
+
+-- 64 bits wrap into an Int, so a pattern with the top bit set is negative.
+func test_a_64_bit_pattern_wraps_into_an_int() -> Bool:
+    reads_as("0xFFFF_FFFF_FFFF_FFFF", "bits -1 of 64")
+        .and(reads_as("0x8000_0000_0000_0000", "bits ${INT_MIN} of 64"))
+        .and(reads_as("0xCBF2_9CE4_8422_2325", "bits -3750763034362895579 of 64"))
+        .and(reads_as("0b" + repeat("1", 64).join(""), "bits -1 of 64"))
+
+
+func test_a_pattern_wider_than_int_is_rejected() -> Bool:
+    message = "this literal needs 65 bits, but the widest integer, Int, has 64"
+    binary = "0b1" + repeat("0", 64).join("")
+
+    rejects("0x1_0000_0000_0000_0000", 44, message, TOO_WIDE_HELP)
+        .and(rejects("0x0001_0000_0000_0000_0000", 47, message, TOO_WIDE_HELP))
+        .and(rejects(binary, 21 + binary.byte_length(), message, TOO_WIDE_HELP))
+
+
+func test_a_folded_minus_makes_any_literal_a_value() -> Bool:
+    reads_as("-0b1", "value -1")
+        .and(reads_as("-0x80", "value -128"))
+        .and(reads_as("-0x0", "value 0"))
+        .and(reads_as("-0x8000_0000_0000_0000", "value ${INT_MIN}"))
+
+
+-- Its wrapped bits are -1, which would otherwise negate to 1.
+func test_a_negated_64_bit_pattern_other_than_the_minimum_is_rejected() -> Bool:
+    rejects("-0xFFFF_FFFF_FFFF_FFFF", 43, OUT_OF_RANGE, OUT_OF_RANGE_HELP).and(
+        rejects("-0x8000_0000_0000_0001", 43, OUT_OF_RANGE, OUT_OF_RANGE_HELP)
+    )
+
+
+func test_decimal_leading_zeros_are_rejected_with_or_without_separators() -> Bool:
+    message = "integer literals cannot have leading zeros"
+    help = "remove the leading zeros; Blorp has no octal, and only 0x and 0b literals keep leading zeros"
+
+    rejects("007", 24, message, help).and(rejects("0_1", 24, message, help))
+
+
+-- The value ignores separators; the spelling, which diagnostics quote, keeps them.
+func test_a_float_reads_its_digits_without_separators() -> Bool:
+    match parse_source(HEADER + "\t1_000.000_1\n"):
+        Ok(parsed):
+            match (
+                free_functions(module_contents(parsed).functions)
+                    .get(0)
+                    .map(pure func(function) -> ParsedBody: function.body)
+            ):
+                Some(ParsedValueBody(body)):
+                    match body.base:
+                        FloatExpression(written):
+                            (written.nearest.float64 == 1000.0001).and(
+                                written.spelling == "1_000.000_1"
+                            )
+                        _:
+                            False
+                _:
+                    False
+        Err(_):
+            False
+
+
+-- A pattern keeps the written form for checking to resolve against the
+-- scrutinee's format; a folded minus makes it a value.
+func test_a_literal_pattern_keeps_its_written_form() -> Bool:
+    source = "func f(value: Int) -> Int:\n\tmatch value:\n\t\t0xFF: 1\n\t\t-0x80: 2\n\t\t7: 3\n\t\t_: 4\n"
+
+    match parse_source(source):
+        Ok(parsed):
+            match (
+                free_functions(module_contents(parsed).functions)
+                    .get(0)
+                    .map(pure func(function) -> ParsedBody: function.body)
+            ):
+                Some(ParsedMatchBody(body)):
+                    var found: List[String] = []
+
+                    for arm in body.arms:
+                        match arm.pattern:
+                            PatternLiteral(ParsedExactInt(literal), _):
+                                found = found.append(described(literal))
+                            _:
+                                void
+
+                    found == ["bits 255 of 8", "value -128", "value 7"]
+                _:
+                    False
+        Err(_):
+            False
+
+
+TESTS: TestSuite = {
+    description = "Blorp number literals as parsed",
+    tests = [
+        ("a decimal literal is a signed value", test_a_decimal_literal_is_a_signed_value),
+        (
+            "hexadecimal and binary literals are bit patterns",
+            test_hexadecimal_and_binary_literals_are_bit_patterns
+        ),
+        ("leading zeros of a pattern need no bits", test_leading_zeros_of_a_pattern_need_no_bits),
+        ("a 64-bit pattern wraps into an Int", test_a_64_bit_pattern_wraps_into_an_int),
+        ("a pattern wider than Int is rejected", test_a_pattern_wider_than_int_is_rejected),
+        ("a folded minus makes any literal a value", test_a_folded_minus_makes_any_literal_a_value),
+        (
+            "a negated 64-bit pattern other than the minimum is rejected",
+            test_a_negated_64_bit_pattern_other_than_the_minimum_is_rejected
+        ),
+        (
+            "decimal leading zeros are rejected with or without separators",
+            test_decimal_leading_zeros_are_rejected_with_or_without_separators
+        ),
+        (
+            "a Float reads its digits without separators",
+            test_a_float_reads_its_digits_without_separators
+        ),
+        ("a literal pattern keeps its written form", test_a_literal_pattern_keeps_its_written_form)
+    ]
+}

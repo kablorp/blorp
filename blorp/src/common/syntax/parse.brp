@@ -32,6 +32,7 @@ import:
     ./source: ModuleId
     ./syntax:
         Diagnostic,
+        INT64_BITS,
         TUPLE_MINIMUM_ELEMENTS,
         TUPLE_MAXIMUM_ELEMENTS,
         DiagnosticNote(PreviousDeclaration),
@@ -154,7 +155,9 @@ import:
             PatternLiteral,
             PatternChar
         ),
-        LiteralPattern(ExactBytes, ExactInt),
+        ParsedLiteralPattern(ParsedExactBytes, ParsedExactInt),
+        IntegerLiteral(SignedLiteral, BitPatternLiteral),
+        BitPattern,
         PatternHead(BareHead, QualifiedHead, UnionVariantHead),
         ParsedRecord,
         ParsedRecordField,
@@ -418,6 +421,11 @@ private MAX_UNICODE_HEX_DIGITS: Int = 6
 
 private HEX_RADIX: Int = 16
 
+private BINARY_RADIX: Int = 2
+
+-- `0x` or `0b`, which the lexer has checked.
+private PATTERN_PREFIX_LENGTH: Int = 2
+
 -- ASCII codes used by literal decoding.
 private ZERO_BYTE: UInt8 = 48
 private NINE_BYTE: UInt8 = 57
@@ -426,12 +434,14 @@ private UPPER_F_BYTE: UInt8 = 70
 private UPPER_Z_BYTE: UInt8 = 90
 private UNDERSCORE_BYTE: UInt8 = 95
 private LOWER_A_BYTE: UInt8 = 97
+private LOWER_B_BYTE: UInt8 = 98
 private LOWER_F_BYTE: UInt8 = 102
 private ASCII_CASE_OFFSET: UInt8 = 32
 private LOWER_N_BYTE: UInt8 = 110
 private LOWER_R_BYTE: UInt8 = 114
 private LOWER_T_BYTE: UInt8 = 116
 private LOWER_U_BYTE: UInt8 = 117
+private LOWER_X_BYTE: UInt8 = 120
 private BACKSLASH_BYTE: UInt8 = 92
 private OPEN_BRACE_BYTE: UInt8 = 123
 private CLOSE_BRACE_BYTE: UInt8 = 125
@@ -1028,33 +1038,39 @@ private pure func hexadecimal_digit(byte: UInt8) -> Option[Int]:
 
 
 -- Accumulates negatively against `limit`, checking before multiplication, so
--- the minimum needs no overflowing positive magnitude.
+-- the minimum needs no overflowing positive magnitude. A separator adds no
+-- digit.
 private pure func accumulate_digit(
     spelling: String,
     span: Span,
     limit: Int,
     scan: DigitScan
 ) -> Result[DigitScan, Diagnostic]:
-    shifted_value = scan.value * DECIMAL_RADIX
+    if spelling.byte_is(scan.position, UNDERSCORE_BYTE):
+        Ok({ scan | position = scan.position + 1 })
+    else:
+        shifted_value = scan.value * DECIMAL_RADIX
 
-    possible_digit = match spelling.byte_at(scan.position):
-        Some(byte): byte.decimal_digit()
-        None: None
+        possible_digit = match spelling.byte_at(scan.position):
+            Some(byte): byte.decimal_digit()
+            None: None
 
-    match possible_digit:
-        None:
-            Err(invalid_integer(span))
-        Some(digit):
-            if (scan.value < limit / DECIMAL_RADIX).or(shifted_value < limit + digit):
-                Err(
-                    diagnostic(
-                        span,
-                        "integer literal is outside the Int64 range",
-                        "use a value from -9223372036854775808 to 9223372036854775807"
-                    )
-                )
-            else:
-                Ok({ position = scan.position + 1, value = shifted_value - digit })
+        match possible_digit:
+            None:
+                Err(invalid_integer(span))
+            Some(digit):
+                if (scan.value < limit / DECIMAL_RADIX).or(shifted_value < limit + digit):
+                    Err(integer_out_of_range(span))
+                else:
+                    Ok({ position = scan.position + 1, value = shifted_value - digit })
+
+
+private pure func integer_out_of_range(span: Span) -> Diagnostic:
+    diagnostic(
+        span,
+        "integer literal is outside the Int64 range",
+        "use a value from -9223372036854775808 to 9223372036854775807"
+    )
 
 
 -- `negative` is a folded prefix minus, so the range check sees the sign and
@@ -1071,7 +1087,7 @@ private pure func integer_value(
             diagnostic(
                 span,
                 "integer literals cannot have leading zeros",
-                "write 0 or -0, or remove the leading zeros"
+                "remove the leading zeros; Blorp has no octal, and only 0x and 0b literals keep leading zeros"
             )
         )
     else:
@@ -1104,15 +1120,146 @@ private pure func integer_value(
                 Err(error)
 
 
--- Negating keeps `-0.0` negative zero.
+-- The radix of a hexadecimal or binary literal, from its prefix; None for a
+-- decimal one, whose second byte is a digit or a separator.
+private pure func pattern_radix(spelling: String) -> Option[Int]:
+    if spelling.byte_is(1, LOWER_X_BYTE):
+        Some(HEX_RADIX)
+    else if spelling.byte_is(1, LOWER_B_BYTE):
+        Some(BINARY_RADIX)
+    else:
+        None
+
+
+-- The position of the highest 1 bit of `value`, which is at least zero, plus
+-- one; 0 for zero.
+private pure func bit_length(value: Int) -> Int:
+    var length = 0
+    var rest = value
+
+    while rest > 0:
+        length = length + 1
+        rest = rest / BINARY_RADIX
+
+    length
+
+
+-- The value of the digit at `position` of a literal in `radix`, or None for a
+-- byte that is not one of that base's digits.
+private pure func pattern_digit(spelling: String, position: Int, radix: Int) -> Option[Int]:
+    possible_digit = match spelling.byte_at(position):
+        Some(byte): byte.hexadecimal_digit()
+        None: None
+
+    match possible_digit:
+        Some(digit):
+            if digit < radix:
+                Some(digit)
+            else:
+                None
+        None:
+            None
+
+
+-- The bits a hexadecimal or binary literal names, and how many it needs. The
+-- lexer admits only the base's digits and separators after the prefix, so any
+-- other byte is an invalid literal rather than one to skip. Bits past 64 wrap
+-- away, but the count then rejects the literal.
+private pure func bit_pattern(
+    spelling: String,
+    radix: Int,
+    span: Span
+) -> Result[BitPattern, Diagnostic]:
+    digit_bits = (radix - 1).bit_length()
+    var bits = 0
+    var bit_count = 0
+    var digits_valid: Bool = True
+
+    for position in PATTERN_PREFIX_LENGTH..spelling.byte_length():
+        if spelling.byte_is(position, UNDERSCORE_BYTE):
+            continue
+
+        match spelling.pattern_digit(position, radix):
+            Some(digit):
+                bits = bits * radix + digit
+
+                -- Leading zeros do not count.
+                bit_count = if bit_count == 0:
+                    digit.bit_length()
+                else:
+                    bit_count + digit_bits
+            None:
+                digits_valid = False
+                break
+
+    if digits_valid.not():
+        Err(invalid_integer(span))
+    else if bit_count > INT64_BITS:
+        hexadecimal_digits = INT64_BITS / (HEX_RADIX - 1).bit_length()
+
+        Err(
+            diagnostic(
+                span,
+                "this literal needs ${bit_count} bits, but the widest integer, Int, has ${INT64_BITS}",
+                "write at most ${hexadecimal_digits} hexadecimal or ${INT64_BITS} binary digits after leading zeros"
+            )
+        )
+    else:
+        Ok({ bits = bits, bit_count = bit_count })
+
+
+-- An integer literal as written: a decimal value, or a hexadecimal or binary
+-- bit pattern, whose value waits for its type.
+private pure func integer_literal(
+    spelling: String,
+    span: Span
+) -> Result[IntegerLiteral, Diagnostic]:
+    match spelling.pattern_radix():
+        Some(radix):
+            match spelling.bit_pattern(radix, span):
+                Ok(pattern): Ok(BitPatternLiteral(pattern))
+                Err(error): Err(error)
+        None:
+            match spelling.integer_value(False, span):
+                Ok(value): Ok(SignedLiteral(value))
+                Err(error): Err(error)
+
+
+-- Under a folded minus every literal is a value, whatever its base, so
+-- `-0x80` is -128. A pattern folds only when its negation is an Int: below 64
+-- bits, or `-0x8000_0000_0000_0000`, which is INT_MIN. Any other 64-bit
+-- pattern, such as `-0xFFFF_FFFF_FFFF_FFFF`, whose wrapped bits are -1, would
+-- otherwise negate to 1.
+private pure func negated_literal(spelling: String, span: Span) -> Result[Int, Diagnostic]:
+    match spelling.pattern_radix():
+        Some(radix):
+            match spelling.bit_pattern(radix, span):
+                Ok(pattern):
+                    if pattern.bit_count < INT64_BITS:
+                        Ok(0 - pattern.bits)
+                    else if pattern.bits == INT_MIN:
+                        Ok(INT_MIN)
+                    else:
+                        Err(integer_out_of_range(span))
+                Err(error):
+                    Err(error)
+        None:
+            spelling.integer_value(True, span)
+
+
+-- Negating keeps `-0.0` negative zero. Separators group the digits for a
+-- reader, so the value, and the leading zero of `0_1.5`, are read without
+-- them; the spelling keeps them for diagnostics.
 private pure func float_value(
     spelling: String,
     negative: Bool,
     span: Span
 ) -> Result[WrittenFloat, Diagnostic]:
+    digits = spelling.replace("_", "")
+
     -- Only forged zero-only Float spellings treat an absent second byte as a digit.
-    leading_zero: Bool = if spelling.byte_is(0, ZERO_BYTE):
-        match spelling.byte_at(1):
+    leading_zero: Bool = if digits.byte_is(0, ZERO_BYTE):
+        match digits.byte_at(1):
             Some(byte):
                 match byte.decimal_digit():
                     Some(_): True
@@ -1131,7 +1278,7 @@ private pure func float_value(
             )
         )
     else:
-        match spelling.parse_float():
+        match digits.parse_float():
             Some(value):
                 if value.is_finite():
                     Ok(spelling.written_float(value, negative))
@@ -1842,9 +1989,11 @@ private pure func consume_base(start: ParserState, token: Token) -> Result[Parse
                 Ok(value): Ok({ base = FloatExpression(value), span = token.span, next = after })
                 Err(error): Err(error)
         IntegerLiteral(spelling):
-            match spelling.integer_value(False, token.span):
-                Ok(value): Ok({ base = IntegerExpression(value), span = token.span, next = after })
-                Err(error): Err(error)
+            match spelling.integer_literal(token.span):
+                Ok(literal):
+                    Ok({ base = IntegerExpression(literal), span = token.span, next = after })
+                Err(error):
+                    Err(error)
         QuotedString(raw):
             match raw.string_value(
                 { token.span | start = token.span.start + 1, end = token.span.end - 1 }
@@ -2413,12 +2562,12 @@ private pure func consume_minus(start: ParserState) -> Result[ParsedValue, Diagn
 
             match token.kind:
                 IntegerLiteral(digits):
-                    match digits.integer_value(True, span):
+                    match digits.negated_literal(span):
                         Ok(value):
                             start.fold_negative_literal(
                                 token.span,
                                 digits,
-                                IntegerExpression(value)
+                                IntegerExpression(SignedLiteral(value))
                             )
                         Err(error):
                             Err(error)
@@ -4281,7 +4430,7 @@ private pure func literal_pattern(state: ParserState) -> Option[Result[PatternRe
                     ):
                         Ok(bytes):
                             Ok({
-                                pattern = PatternLiteral(ExactBytes(bytes), token.span),
+                                pattern = PatternLiteral(ParsedExactBytes(bytes), token.span),
                                 span = token.span,
                                 next = state.shifted(1)
                             })
@@ -4292,10 +4441,10 @@ private pure func literal_pattern(state: ParserState) -> Option[Result[PatternRe
                 IntegerLiteral(spelling):
                     Some(
                         spelling
-                            .integer_value(False, token.span)
+                            .integer_literal(token.span)
                             .map(
-                                pure func(value): {
-                                    pattern = PatternLiteral(ExactInt(value), token.span),
+                                pure func(literal): {
+                                    pattern = PatternLiteral(ParsedExactInt(literal), token.span),
                                     span = token.span,
                                     next = state.shifted(1)
                                 }
@@ -4348,10 +4497,13 @@ private pure func negative_literal_pattern(
                 IntegerLiteral(spelling):
                     Some(
                         spelling
-                            .integer_value(True, span)
+                            .negated_literal(span)
                             .map(
                                 pure func(value): {
-                                    pattern = PatternLiteral(ExactInt(value), span),
+                                    pattern = PatternLiteral(
+                                        ParsedExactInt(SignedLiteral(value)),
+                                        span
+                                    ),
                                     span = span,
                                     next = state.shifted(2)
                                 }
