@@ -98,7 +98,7 @@ import:
             ProvidedThere
         ),
         module_names
-    ./check: CheckFailure
+    ./check: CheckFailure, FailureScope
     ./errors as errors
     ./model as check:
         BodyOwner(InitializerBody),
@@ -116,7 +116,7 @@ private record RenderContext {
     parsed: ParsedContents,
     functions: List[AcceptedFunction],
     implementation_headers: List[check.ImplementationHeader],
-    namespace: Option[Namespace]
+    scope: Option[FailureScope]
 }
 
 
@@ -126,7 +126,7 @@ pure func render_failure(failure: CheckFailure) -> Diagnostics:
         failure.check_errors(),
         failure.failure_functions(),
         failure.failure_implementation_headers(),
-        failure.failure_namespace()
+        failure.failure_scope()
     )
 
 
@@ -135,13 +135,13 @@ private pure func render_errors(
     failures: errors.CheckErrors,
     functions: List[AcceptedFunction],
     implementation_headers: List[check.ImplementationHeader],
-    namespace: Option[Namespace]
+    scope: Option[FailureScope]
 ) -> Diagnostics:
     context: RenderContext = {
         parsed = program.parsed_contents(),
         functions = functions,
         implementation_headers = implementation_headers,
-        namespace = namespace
+        scope = scope
     }
 
     var remaining: List[Diagnostic] = []
@@ -405,7 +405,7 @@ pure func render_check_error(program: ParsedProgram, error: errors.CheckError) -
             parsed = program.parsed_contents(),
             functions = [],
             implementation_headers = [],
-            namespace = None
+            scope = None
         },
         error
     )
@@ -973,32 +973,82 @@ private pure func shown_reason(reason: Unoffered, context: RenderContext) -> Uno
             reason
 
 
--- Whether `value_type` is `owner`'s union, or has it among its type arguments
--- or parts: a value of it cannot be had without one.
-private pure func mentions_union(value_type: check.TypeRef, owner: UnionId) -> Bool:
-    var mentioned: Bool = match value_type:
-        check.NominalType(check.UnionAggregate(found), _): found == owner
-        _: False
+-- Whether `value_type` is `aggregate`'s union or record, or has it among its
+-- type arguments or parts: a value of it cannot be had without one.
+private pure func mentions_aggregate(
+    value_type: check.TypeRef,
+    aggregate: check.AggregateId
+) -> Bool:
+    var mentioned: Bool = value_type.is_aggregate(aggregate)
 
     for child in value_type.type_children():
-        if child.mentions_union(owner):
+        if child.mentions_aggregate(aggregate):
             mentioned = True
             break
 
     mentioned
 
 
--- How another module gets `id`'s union instead of building the private
--- variant: through the first public function `module` declares that returns
--- the union without taking one, when there is one. A function that takes the
--- union only transforms one, so it is no example.
-private pure func build_help(
-    id: VariantId,
-    module: String,
+-- Whether a function returning `value_type` gives back `aggregate`: directly,
+-- or as the value of an `Option` or the success of a `Result`. A failure
+-- before the namespace is built has no scope, so only a direct return counts.
+private pure func returns_aggregate(
+    value_type: check.TypeRef,
+    aggregate: check.AggregateId,
+    scope: Option[FailureScope]
+) -> Bool:
+    match (value_type, scope):
+        (check.NominalType(check.UnionAggregate(wrapper), [success, ..._]), Some(known)):
+            wraps = (wrapper == known.designated.option.some.variant_owner()).or(
+                wrapper == known.designated.result.ok.variant_owner()
+            )
+
+            value_type
+                .is_aggregate(aggregate)
+                .or(wraps.and(success.is_aggregate(aggregate)))
+        _:
+            value_type.is_aggregate(aggregate)
+
+
+-- Whether `value_type` is `aggregate` itself, whatever its arguments.
+private pure func is_aggregate(value_type: check.TypeRef, aggregate: check.AggregateId) -> Bool:
+    match value_type:
+        check.NominalType(found, _): found == aggregate
+        _: False
+
+
+-- What a diagnostic offers in place of creating a value: functions the type's
+-- module exports that give back a new value (`Builders`, which take none) or
+-- a changed one (`Changers`, which take one).
+private fixed union CreationHelp:
+    Builders
+    Changers
+
+
+-- The name and declaring module of a union or record.
+private record AggregateHome {
+    name: String,
+    module: ModuleId
+}
+
+
+-- The two arms bind with `?=`, which a `match` arm cannot hold, so each is
+-- its own function.
+private pure func aggregate_home(
+    aggregate: check.AggregateId,
     context: RenderContext,
     span: Span
-) -> Result[String, Diagnostic]:
-    owner = id.variant_owner()
+) -> Result[AggregateHome, Diagnostic]:
+    match aggregate:
+        check.UnionAggregate(owner): owner.union_home(context, span)
+        check.RecordAggregate(owner): owner.record_home(context, span)
+
+
+private pure func union_home(
+    owner: UnionId,
+    context: RenderContext,
+    span: Span
+) -> Result[AggregateHome, Diagnostic]:
     declared ?= owner.union_spelling(context, span)
 
     row ?= context.parsed.declarations
@@ -1006,44 +1056,125 @@ private pure func build_help(
         .get(owner.union_number())
         .or_render_fault(span, errors.InvalidResolvedUnion(owner))
 
+    Ok({ name = declared.name, module = row.module })
+
+
+private pure func record_home(
+    owner: RecordId,
+    context: RenderContext,
+    span: Span
+) -> Result[AggregateHome, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_records()
+        .get(owner.record_number())
+        .or_render_fault(span, errors.InvalidRecordDeclaration(owner))
+
+    name ?= row.declaration.type_name.id.parsed_spelling(context.parsed.names, span)
+    Ok({ name = name, module = row.declaration.module })
+
+
+-- The first three public free functions `home.module` declares, in order,
+-- that give back `aggregate` and do (`Changers`) or do not (`Builders`) take
+-- a value of it. A function that takes one only transforms it, so it is no
+-- builder; a trait method is reached as a method, not as a function the
+-- module exports.
+private pure func creation_examples(
+    aggregate: check.AggregateId,
+    home: AggregateHome,
+    help: CreationHelp,
+    context: RenderContext,
+    span: Span
+) -> Result[List[String], Diagnostic]:
     inventory = context.parsed.declarations.inventory_functions()
-    var example: Option[WrittenName] = None
+    var examples: List[WrittenName] = []
 
     for function in context.functions:
-        returns_union: Bool = match function.signature.return_type.value_type:
-            check.NominalType(check.UnionAggregate(returned), _): returned == owner
-            _: False
+        returns_it = function.signature.return_type.value_type.returns_aggregate(
+            aggregate,
+            context.scope
+        )
 
-        -- A trait method is reached as a method, not as a function the module
-        -- exports.
         free: Bool = match inventory.get(function.id.function_number()):
             Some(found): found.role == FreeFunctionBody
             None: False
 
         public = function.declaration.visibility == Public
-        exported = (function.declaration.module == row.module).and(public)
+        exported = (function.declaration.module == home.module).and(public)
 
-        takes_union = function.signature.parameters.any(
-            pure func(parameter): parameter.value_type.mentions_union(owner)
+        takes_it = function.signature.parameters.any(
+            pure func(parameter): parameter.value_type.mentions_aggregate(aggregate)
         )
 
+        wanted = match help:
+            Builders: takes_it.not()
+            Changers: takes_it
+
         if (
-            returns_union
+            returns_it
                 .and(free.and(exported))
-                .and(takes_union.not())
+                .and(wanted)
         ):
-            example = Some(function.declaration.function_name)
-            break
+            examples = examples.append(function.declaration.function_name)
 
-    generic = "build the ${declared.name} with a function ${module} exports"
+            if examples.length() == MAX_HELP_EXAMPLES:
+                break
 
-    match example:
-        Some(name):
-            name.id
-                .parsed_spelling(context.parsed.names, span)
-                .map(pure func(spelled): "${generic}, such as ${spelled}")
-        None:
-            Ok("only ${module} builds ${declared.name} values; use the ones its functions give you")
+    examples.translated_list(
+        pure func(name: WrittenName) -> Result[String, Diagnostic]: name.id.parsed_spelling(
+            context.parsed.names,
+            span
+        )
+    )
+
+
+private MAX_HELP_EXAMPLES: Int = 3
+
+
+-- "a", "a or b" or "a, b or c": the names `creation_examples` collects.
+private pure func such_as(examples: List[String]) -> String:
+    match examples:
+        [first, second]: "${first} or ${second}"
+        [first, second, third]: "${first}, ${second} or ${third}"
+        _: examples.comma_separated()
+
+
+-- How another module gets a value of `aggregate` instead of creating one
+-- itself, through the functions `module` exports (D3 of the private_create
+-- records plan): `Builders` for a literal or a private variant, `Changers`
+-- for a record update, which falls back to the builders when the module
+-- exports no changer.
+private pure func creation_help(
+    aggregate: check.AggregateId,
+    help: CreationHelp,
+    module: String,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    home ?= aggregate.aggregate_home(context, span)
+    builders ?= aggregate.creation_examples(home, Builders, context, span)
+
+    changers ?= match help:
+        Changers: aggregate.creation_examples(home, Changers, context, span)
+        Builders: Ok([])
+
+    -- A `Builders` request has no changers.
+    match (changers, builders, help):
+        ([], [], _):
+            Ok(
+                "only ${module} creates ${home.name} values, and it exports no function that returns one"
+            )
+        ([], _, Builders):
+            Ok(
+                "build ${home.name} values with a function ${module} exports, such as ${builders.such_as()}"
+            )
+        ([], _, Changers):
+            Ok(
+                "${module} exports no function that changes ${home.name} values; build new ones with a function it exports, such as ${builders.such_as()}"
+            )
+        _:
+            Ok(
+                "change ${home.name} values with a function ${module} exports, such as ${changers.such_as()}"
+            )
 
 
 -- What to write instead of a private variant `id`, by how it was used.
@@ -1055,8 +1186,10 @@ private pure func private_variant_help(
     span: Span
 ) -> Result[String, Diagnostic]:
     match use:
-        errors.Built: id.build_help(module, context, span)
-        errors.Matched: Ok(use.private_variant_use_help(module))
+        errors.Built:
+            check.UnionAggregate(id.variant_owner()).creation_help(Builders, module, context, span)
+        errors.Matched:
+            Ok(use.private_variant_use_help(module))
 
 
 -- What to write when no one union names the fix: a `match` covers private
@@ -1079,14 +1212,25 @@ private pure func union_module(
         .get(owner.union_number())
         .or_render_fault(span, errors.InvalidResolvedUnion(owner))
 
-    match context.caller_path(span.source.source_module(), row.module):
+    row.module.module_text(context, span, errors.InvalidResolvedUnion(owner))
+
+
+-- `declaring` as the diagnostic's own module writes its path; `fault` names
+-- the declaration that held `declaring` should the module table lack it.
+private pure func module_text(
+    declaring: ModuleId,
+    context: RenderContext,
+    span: Span,
+    fault: errors.CheckerInvariant
+) -> Result[String, Diagnostic]:
+    match context.caller_path(span.source.source_module(), declaring):
         Some(path):
             path.module_path_spelling(context, span)
         None:
             context.parsed.modules
-                .get(row.module.module_number())
-                .or_render_fault(span, errors.InvalidResolvedUnion(owner))
-                .map(pure func(declaring): declaring.stem.stem_text())
+                .get(declaring.module_number())
+                .or_render_fault(span, fault)
+                .map(pure func(found): found.stem.stem_text())
 
 
 -- A name that several public variants of `module` share. An import selects
@@ -2087,7 +2231,12 @@ private pure func render_constructor_error(
                     .union_module(context, span)
             ):
                 (Ok(variant), Ok(module)):
-                    match id.build_help(module, context, span):
+                    match check.UnionAggregate(id.variant_owner()).creation_help(
+                        Builders,
+                        module,
+                        context,
+                        span
+                    ):
                         Ok(help):
                             rendered(
                                 span,
@@ -2098,6 +2247,10 @@ private pure func render_constructor_error(
                             error
                 (Err(error), _) | (_, Err(error)):
                     error
+        errors.ForeignRecordCreation(id, form):
+            match id.foreign_creation(form, context, span):
+                Ok(creation): creation
+                Err(error): error
         errors.PayloadFreeVariantCalled(_):
             rendered(
                 span,
@@ -2113,6 +2266,27 @@ private pure func render_constructor_error(
             )
         errors.VariantNotInExpectedType(_, expected):
             type_diagnostic(span, "variant does not belong to the expected type", expected, context)
+
+
+-- A literal or update of the `private_create` record `id` outside its module.
+private pure func foreign_creation(
+    id: RecordId,
+    form: errors.RecordCreationForm,
+    context: RenderContext,
+    span: Span
+) -> Result[Diagnostic, Diagnostic]:
+    aggregate = check.RecordAggregate(id)
+    home ?= aggregate.aggregate_home(context, span)
+
+    module ?= home.module.module_text(context, span, errors.InvalidRecordDeclaration(id))
+
+    marked: (String, CreationHelp) = match form:
+        errors.LiteralCreation: ("", Builders)
+        errors.UpdateCreation: (", and a record update creates a new ${home.name}", Changers)
+
+    (suffix, offered) = marked
+    help ?= aggregate.creation_help(offered, module, context, span)
+    Ok(rendered(span, "${home.name} can only be created in module ${module}${suffix}", help))
 
 
 private pure func render_record_error(
@@ -4156,11 +4330,11 @@ private pure func visible_concrete_type_hint(
     ):
         None
     else:
-        match (context.namespace, source_module(span.source)):
-            (Some(namespace), Some(module)):
+        match (context.scope, source_module(span.source)):
+            (Some(scope), Some(module)):
                 var found: Option[String] = None
 
-                for entry in namespace.module_names(module):
+                for entry in scope.namespace.module_names(module):
                     match entry.entity:
                         Type(_):
                             match context.parsed.names.name_spelling(entry.name.id):

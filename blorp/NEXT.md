@@ -468,6 +468,12 @@ done.
     `GAMES_PLAN.md`'s planned `cbor.as_int`, whose name the getter decision
     now argues against.
 
+- **`private_create record` follow-ups:** [`PRIVATE_CREATE_RECORDS_PLAN.md`](PRIVATE_CREATE_RECORDS_PLAN.md).
+  - **Open:** a census of standard library records whose functions guard their
+    own fields (`wav.brp`'s `WavAudio` is wav fix 1), each a candidate for the
+    mark; and the language server, which still completes field names inside a
+    foreign literal that checking rejects.
+
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
     ergonomics review; amended on 2026-12-03 (`PERMISSIONS_PLAN.md`, C5) to

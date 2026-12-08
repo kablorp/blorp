@@ -259,6 +259,7 @@ import:
         ValueExpression,
         Visibility(Public, Private),
         VariantVisibility(PublicVariant, PrivateCreateVariant, HiddenVariant),
+        RecordVisibility(PublicRecord, PrivateCreateRecord, PrivateRecord),
         WrittenName,
         diagnostic,
         internal_error,
@@ -7270,12 +7271,35 @@ private record ParsedRecordResult {
 }
 
 
+-- `state` is at `record` or `fixed record`. `fixed record` promises inline
+-- storage with no counted child. The parser rejects its type parameters;
+-- checking rejects managed fields and recursion.
+private pure func consume_record_declaration(
+    state: ParserState,
+    declaration_start: Span,
+    module: ModuleId,
+    visibility: RecordVisibility
+) -> Result[DeclarationResult, Diagnostic]:
+    fixed = state
+        .at_keyword(RecordKeyword)
+        .not()
+
+    keyword = if fixed:
+        state.shifted(1)
+    else:
+        state
+
+    match keyword.consume_record(declaration_start, module, visibility, fixed):
+        Ok(parsed): Ok({ declaration = RecordDeclaration(parsed.declaration), next = parsed.next })
+        Err(error): Err(error)
+
+
 -- `start` is at the `record` keyword.
 private pure func consume_record(
     start: ParserState,
     declaration_start: Span,
     module: ModuleId,
-    visibility: Visibility,
+    visibility: RecordVisibility,
     fixed: Bool
 ) -> Result[ParsedRecordResult, Diagnostic]:
     name ?= start
@@ -8101,12 +8125,84 @@ private pure func consume_declaration(
                 Err(error)
     else if state.at_at_sign():
         state.consume_annotated_function(module)
+    else if state.at_private_create():
+        state.consume_private_create_declaration(module)
     else if state.at_private():
-        state
-            .shifted(1)
-            .consume_visible_declaration(module, Private(state.parser_span()))
+        state.consume_private_declaration(module)
     else:
         state.consume_visible_declaration(module, Public)
+
+
+-- `state` is at `private`.
+private pure func consume_private_declaration(
+    state: ParserState,
+    module: ModuleId
+) -> Result[DeclarationResult, Diagnostic]:
+    after = state.shifted(1)
+
+    if (
+        after
+            .at_private_create()
+            .and(
+                after
+                    .shifted(1)
+                    .at_record_header()
+            )
+    ):
+        Err(record_marks_conflict(after))
+    else:
+        after.consume_visible_declaration(module, Private(state.parser_span()))
+
+
+-- `state` is at `private_create`: the mark of a record, the name of a constant,
+-- or the start of a declaration it cannot mark.
+private pure func consume_private_create_declaration(
+    state: ParserState,
+    module: ModuleId
+) -> Result[DeclarationResult, Diagnostic]:
+    mark = state.parser_span()
+    after = state.shifted(1)
+
+    if after.at_record_header():
+        after.consume_record_declaration(mark, module, PrivateCreateRecord(mark))
+    else if (
+        after
+            .at_private()
+            .and(
+                after
+                    .shifted(1)
+                    .at_record_header()
+            )
+    ):
+        Err(record_marks_conflict(after))
+    else:
+        state.consume_visible_declaration(module, Public)
+
+
+-- `state` is at the second of the marks `private` and `private_create` that
+-- one record carries.
+private pure func record_marks_conflict(state: ParserState) -> Diagnostic:
+    diagnostic(
+        state.parser_span(),
+        "a record is either private or private_create",
+        "private hides the type from other modules; private_create shares it and keeps creating it here. Keep one"
+    )
+
+
+-- Whether `state` is at `record` or `fixed record`.
+private pure func at_record_header(state: ParserState) -> Bool:
+    if state.at_keyword(RecordKeyword):
+        True
+    else if state.at_word(state.recognized_words().fixed_word):
+        state
+            .shifted(1)
+            .at_keyword(RecordKeyword)
+    else:
+        False
+
+
+private pure func at_private_create(state: ParserState) -> Bool:
+    state.at_word(state.recognized_words().private_create_word)
 
 
 -- An annotated free function starts at its annotation, which sits above any
@@ -8180,33 +8276,12 @@ private pure func consume_visible_declaration(
                 })
             Err(error):
                 Err(error)
-    else if state.at_keyword(RecordKeyword):
-        match state.consume_record(declaration_start, module, visibility, False):
-            Ok(parsed):
-                Ok({ declaration = RecordDeclaration(parsed.declaration), next = parsed.next })
-            Err(error):
-                Err(error)
-    -- `fixed record` promises inline storage with no counted child. The parser
-    -- rejects its type parameters; checking rejects managed fields and
-    -- recursion.
-    else if (
-        state
-            .at_word(state.recognized_words().fixed_word)
-            .and(
-                state
-                    .shifted(1)
-                    .at_keyword(RecordKeyword)
-            )
-    ):
-        match (
-            state
-                .shifted(1)
-                .consume_record(declaration_start, module, visibility, True)
-        ):
-            Ok(parsed):
-                Ok({ declaration = RecordDeclaration(parsed.declaration), next = parsed.next })
-            Err(error):
-                Err(error)
+    else if state.at_record_header():
+        record_visibility: RecordVisibility = match visibility:
+            Private(keyword): PrivateRecord(keyword)
+            Public: PublicRecord
+
+        state.consume_record_declaration(declaration_start, module, record_visibility)
     else if (
         state
             .at_identifier()
@@ -8261,12 +8336,22 @@ private pure func consume_remaining_declaration(
                 "write fixed record Name { field: Int } or fixed union Choice:"
             )
         )
-    else if state.at_word(state.recognized_words().private_create_word):
+    else if state.at_private_create():
+        help = match (
+            state
+                .shifted(1)
+                .union_header()
+        ):
+            Some(_):
+                "mark each variant that only this module may build, as in private_create Valid(String)"
+            None:
+                "remove private_create; write private to keep a function, trait or constant in this module"
+
         Err(
             diagnostic(
                 state.parser_span(),
-                "private_create applies only to union variants",
-                "move private_create onto the variant lines inside the union"
+                "private_create applies only to records and union variants",
+                help
             )
         )
     else:

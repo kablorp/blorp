@@ -5,7 +5,10 @@ import:
     ../../../../src/common/syntax/names: PROGRAM_NAMES, name_spelling
     ../../../../src/common/syntax/parse: ParsedModule, module_contents, module_names, parse_module
     ../../../../src/common/syntax/source: module_source, root_module_id
-    ../../../../src/common/syntax/syntax: Diagnostic, ParsedRecord, Visibility(Public, Private)
+    ../../../../src/common/syntax/syntax:
+        Diagnostic,
+        ParsedRecord,
+        RecordVisibility(PublicRecord, PrivateCreateRecord, PrivateRecord)
 
 
 private pure func parsed(source: String) -> Result[ParsedModule, Diagnostic]:
@@ -36,8 +39,9 @@ private pure func rejects(
 
 private pure func is_private(declaration: ParsedRecord) -> Bool:
     match declaration.visibility:
-        Public: False
-        Private(_): True
+        PublicRecord: False
+        PrivateCreateRecord(_): False
+        PrivateRecord(_): True
 
 
 -- `record` and `fixed record` both declare a record, public or private, in
@@ -137,6 +141,119 @@ pure func test_imports_precede_records() -> Bool:
     )
 
 
+-- `private_create record` and `private_create fixed record` keep the mark's
+-- span, and the declaration starts at the mark; the other two forms keep theirs.
+pure func test_private_create_marks_a_record() -> Bool:
+    source = "private_create record First { a: Int }\nprivate_create fixed record Second { b: Int }\nprivate record Third { c: Int }\nrecord Fourth { d: Int }\n"
+
+    match parsed(source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).records:
+                [first, second, third, fourth]:
+                    marked = match first.visibility:
+                        PrivateCreateRecord(mark): and(mark.start == 0, mark.end == 14)
+                        _: False
+
+                    fixed_marked = match second.visibility:
+                        PrivateCreateRecord(mark): and(mark.start == 39, mark.end == 53)
+                        _: False
+
+                    and(
+                        and(marked, first.start.start == 0),
+                        and(fixed_marked, and(second.start.start == 39, second.fixed))
+                    ).and(
+                        and(
+                            third.is_private(),
+                            fourth
+                                .is_private()
+                                .not()
+                        )
+                    )
+                _:
+                    False
+
+
+-- `private_create` is read before `record`, `fixed record` and `:`; before a
+-- union header or anything else it is the one rejection that says what it
+-- applies to.
+private CREATE_MESSAGE: String = "private_create applies only to records and union variants"
+
+
+pure func test_private_create_before_a_union_header_is_rejected() -> Bool:
+    help = "mark each variant that only this module may build, as in private_create Valid(String)"
+
+    rejects("private_create union Choice:\n    First\n", 0, 14, CREATE_MESSAGE, help)
+        .and(
+            rejects("private_create fixed union Choice:\n    First\n", 0, 14, CREATE_MESSAGE, help)
+        )
+        .and(
+            rejects(
+                "private_create resource union Token:\n    private Underlying(Int)\n",
+                0,
+                14,
+                CREATE_MESSAGE,
+                help
+            )
+        )
+        .and(
+            rejects(
+                "private private_create union Choice:\n    First\n",
+                8,
+                22,
+                CREATE_MESSAGE,
+                help
+            )
+        )
+
+
+pure func test_private_create_before_anything_else_is_rejected() -> Bool:
+    help = "remove private_create; write private to keep a function, trait or constant in this module"
+
+    rejects("private_create func main() -> Int:\n    0\n", 0, 14, CREATE_MESSAGE, help).and(
+        rejects(
+            "private_create trait Named:\n    pure func name(value: Self) -> String\n",
+            0,
+            14,
+            CREATE_MESSAGE,
+            help
+        )
+    )
+
+
+pure func test_private_and_private_create_on_one_record_are_rejected() -> Bool:
+    message = "a record is either private or private_create"
+    help = "private hides the type from other modules; private_create shares it and keeps creating it here. Keep one"
+
+    rejects("private private_create record Pair { a: Int }\n", 8, 22, message, help)
+        .and(rejects("private_create private record Pair { a: Int }\n", 15, 22, message, help))
+        .and(rejects("private private_create fixed record Pair { a: Int }\n", 8, 22, message, help))
+        .and(
+            rejects("private_create private fixed record Pair { a: Int }\n", 15, 22, message, help)
+        )
+
+
+pure func test_fixed_before_private_create_keeps_its_error() -> Bool:
+    rejects(
+        "fixed private_create record Pair { a: Int }\n",
+        6,
+        20,
+        "expected 'record' or 'union' after 'fixed'",
+        "write fixed record Name { field: Int } or fixed union Choice:"
+    )
+
+
+pure func test_private_create_is_still_a_constant_name() -> Bool:
+    rejects(
+        "private_create: Int = 1\n",
+        0,
+        14,
+        "a constant is written in UPPER_SNAKE_CASE",
+        "write `PRIVATE_CREATE`"
+    )
+
+
 TESTS: TestSuite = {
     description = "Blorp record declarations",
     tests = [
@@ -145,6 +262,24 @@ TESTS: TestSuite = {
         ("record declares type parameters", test_record_declares_type_parameters),
         ("record header requires a name", test_record_header_requires_a_name),
         ("record header requires a brace", test_record_header_requires_a_brace),
-        ("imports precede records", test_imports_precede_records)
+        ("imports precede records", test_imports_precede_records),
+        ("private_create marks a record", test_private_create_marks_a_record),
+        (
+            "private_create before a union header is rejected",
+            test_private_create_before_a_union_header_is_rejected
+        ),
+        (
+            "private_create before anything else is rejected",
+            test_private_create_before_anything_else_is_rejected
+        ),
+        (
+            "private and private_create on one record are rejected",
+            test_private_and_private_create_on_one_record_are_rejected
+        ),
+        (
+            "fixed before private_create keeps its error",
+            test_fixed_before_private_create_keeps_its_error
+        ),
+        ("private_create is still a constant name", test_private_create_is_still_a_constant_name)
     ]
 }

@@ -805,6 +805,55 @@ once, then the fields the update reads are projected, then the replacements
 run in written order, then the record is built. An update needs at least one
 replacement; `{ first : 7 }` reports a missing update bar.
 
+A record marked `private_create` shares its type and fields with every module
+but keeps its literals and updates in the module that declares it, so that
+module can promise what its values hold:
+
+```blorp
+-- audio.brp
+private_create record Audio { sample_rate: Int, channels: Int }
+
+pure func audio(sample_rate: Int, channels: Int) -> Option[Audio]:
+    if (sample_rate > 0).and(channels > 0):
+        Some({ sample_rate = sample_rate, channels = channels })
+    else:
+        None
+```
+
+```blorp
+-- main.brp
+import:
+    ./audio: Audio, audio
+func main() -> Int:
+    match audio(48000, 2):
+        Some(first):
+            first.channels
+        None:
+            0
+```
+
+Another module names `Audio`, reads `.channels` and compares two values with
+`==`, as the [two-file example](test/test_compile/fixtures/records/audio_use.brp)
+does. Writing `broken: Audio = { sample_rate = -1, channels = 0 }` there is a
+compile error, which names the module and the function that builds one:
+
+```
+error: Audio can only be created in module ./audio
+help: build Audio values with a function ./audio exports, such as audio
+```
+
+An update is a creation too, since any valid value would otherwise be a
+template for an invalid one: `{ audio | channels = 0 }` outside the module is
+rejected, and its help names the functions the module exports that take an
+`Audio` and give one back. The rule is where the code is written, not where it
+runs: a constant, an `implements` block or a test in another module builds
+values through the module's functions, and a module that wants a shared
+constant exports it. A constructor function, a generic function or a trait
+default method written in the declaring module creates values for every caller.
+The declaring module is the one that certifies the record. `private_create
+fixed record` is allowed; `private` and `private_create` together are
+rejected, because a `private record` is already built only in its module.
+
 `record Box[t] { value: t }` declares type parameters. A receiving `Box[t]`
 annotation is enough context for `{ value = 7 }` to infer `Int`.
 
@@ -1027,10 +1076,11 @@ example](test/test_compile/fixtures/variants/validate_use.brp), while any
 attempt to construct `Valid` outside its declaring module is a compile error.
 Because callers bind its payloads in `match`, a `private_create` variant's
 payloads must be public types. Like `private`, `private_create` is rejected
-inside a `private union`, cannot be combined with `private`, and applies only
-to union variants (not to unions, records, or `resource union` variants, which
-must be `private`). A single-variant `private_create` union with one payload
-still erases to that payload at runtime.
+inside a `private union`, cannot be combined with `private`, and applies to
+union variants and to records (see Records), not to whole unions or
+`resource union` variants, which must be `private`. A single-variant
+`private_create` union with one payload still erases to that payload at
+runtime.
 
 ### Resources and private declarations
 
