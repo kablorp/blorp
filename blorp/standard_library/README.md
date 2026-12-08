@@ -154,7 +154,8 @@ decoder in the module (public for its test, not API) turns into the union. Neith
 [`standard_library/src/int.brp`](https://github.com/kablorp/blorp/blob/ee9e001c6de8911ee486fd992419bef5bc628e8b/standard_library/src/int.brp). Its
 arithmetic implementations have builtin bodies except `negate`, which is
 `subtract(0, value)` and so wraps `INT_MIN` to itself; `abs` wraps `INT_MIN` to
-itself in the same way; `to_string` implements
+itself in the same way; `is_between(value, low, high)` includes both ends and
+is False when `low` exceeds `high`; `to_string` implements
 `Stringable` with a builtin body.
 Its six `_checked` functions are ordinary pure functions returning
 `Result[Int, MathError]`. `add_checked` and `subtract_checked` compare the
@@ -729,7 +730,9 @@ all owned by `_base.brp`; user modules receive `Bool`, `Option` and `Result`
 with their constructors and `MathError` by type name through the prelude.
 `option.brp` provides `is_some`, `is_none`, eager `get_or`, eager `to_result`,
 `map` and `and_then`; `result.brp` provides `is_ok`, `is_err`, eager `get_or`,
-`to_option`, `map`, `map_err` and `and_then`, plus `Equatable` and `Hashable`
+`to_option`, `map`, `map_err`, `and_then` and `errors` (a
+`Result[t, List[e]]`'s errors, or `[]` on `Ok`, so several results' errors
+concatenate into one report), plus `Equatable` and `Hashable`
 for `Void` (unlocking equality on `Result[Void, e: Equatable]`, `Option[Void]`
 and `List[Void]`). These are ordinary generic pure functions over the existing
 base unions. The prelude selects both modules' methods, so a user module calls
@@ -762,16 +765,19 @@ foundation's designated Bool and Option, found by name in `_base.brp`, and
 layout follows the unions' declaration order.
 
 `String` implements `Orderable` by lexicographic unsigned UTF-8 byte order
-(Unicode scalar order). `string.is_empty`, `starts_with`, `ends_with`,
-`contains`, `strip_prefix`, `strip_suffix`, `split`, `split_once`, `trim`,
-`trim_start`, `trim_end`, `replace` and `lines` are ordinary pure helpers:
+(Unicode scalar order). `string.is_empty`, `is_blank`, `starts_with`,
+`ends_with`, `contains`, `count`, `strip_prefix`, `strip_suffix`, `split`,
+`split_once`, `trim`, `trim_start`, `trim_end`, `replace` and `lines` are
+ordinary pure helpers:
 
 | Function | Contract |
 | --- | --- |
 | `is_empty(text) -> Bool` | True when `text` has no bytes. |
+| `is_blank(text) -> Bool` | True when `text` is empty or holds only the ASCII whitespace `trim` removes. |
 | `starts_with(value, prefix) -> Bool` | True when `value` begins with `prefix`; every string starts with `""`. |
 | `ends_with(value, suffix) -> Bool` | True when `value` ends with `suffix`; every string ends with `""`. |
 | `contains(value, needle) -> Bool` | True when `needle` occurs anywhere in `value`; every string contains `""`. |
+| `count(text, part) -> Int` | Occurrences of `part`, leftmost and non-overlapping as `split` finds them; an empty `part` occurs zero times. |
 | `strip_prefix(text, prefix) -> Option[String]` | `text` without a leading `prefix`, or `None` when absent. |
 | `strip_suffix(text, suffix) -> Option[String]` | `text` without a trailing `suffix`, or `None` when absent. |
 | `split(text, separator) -> List[String]` | Leftmost non-overlapping split; empty separator gives `[text]` and `""` gives `[""]`, preserving `text.split(sep).join(sep) == text`. |

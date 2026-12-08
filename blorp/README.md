@@ -400,7 +400,8 @@ which return `Result[Int, MathError]` (see the
 prelude selects `MathError` by type name (so `MathError.Overflow` and
 `MathError.DivisionByZero` work without an import, and `"${error}"` formats it);
 bare `Overflow` and `DivisionByZero` require `_base: MathError(DivisionByZero, Overflow)`.
-`int: INT_MIN, INT_MAX` imports the limits, and `int` also provides `abs` (wrapping `INT_MIN` to `INT_MIN`).
+`int: INT_MIN, INT_MAX` imports the limits, and `int` also provides `abs` (wrapping `INT_MIN` to `INT_MIN`)
+and `is_between(value, low, high)` (both ends included; `False` when `low` exceeds `high`).
 
 Float division and remainder by zero give `0.0`; other arithmetic follows IEEE,
 including infinities and NaN. Both sides of a Float `^` are Floats, as they are
@@ -616,7 +617,9 @@ The `string` module works on byte offsets and never cuts a scalar:
 - `slice(value, start, end) -> Option[String]` takes half-open byte offsets and
   returns `None` unless `0 <= start <= end <= length` and both ends are scalar
   boundaries: `slice("éx", 0, 2)` is `Some("é")`, `slice("éx", 1, 2)` is `None`.
-- `is_empty(text) -> Bool` is `True` when `text` has no bytes.
+- `is_empty(text) -> Bool` is `True` when `text` has no bytes, and
+  `is_blank(text) -> Bool` is `True` when it holds only the ASCII whitespace
+  `trim` removes.
 - `starts_with(value, prefix) -> Bool`, `ends_with(value, suffix) -> Bool`, and
   `contains(value, needle) -> Bool` compare exact UTF-8 bytes; an empty prefix,
   suffix or needle is `True`.
@@ -627,7 +630,9 @@ The `string` module works on byte offsets and never cuts a scalar:
   non-overlapping occurrence (`""` separator returns `[text]`, and `""` split on
   any separator returns `[""]`, preserving `text.split(sep).join(sep) == text`).
   `split_once(text, separator) -> Option[(String, String)]` splits at the first
-  occurrence (`None` when empty or absent).
+  occurrence (`None` when empty or absent). `count(text, part) -> Int` counts
+  the same leftmost non-overlapping occurrences; an empty `part` occurs zero
+  times.
 - `trim(text)`, `trim_start(text)` and `trim_end(text)` remove ASCII whitespace
   (` `, `\t`, `\n`, `\r`), returning `text` unchanged when nothing is trimmed.
 - `replace(text, needle, replacement) -> String` replaces every leftmost
