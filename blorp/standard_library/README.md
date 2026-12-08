@@ -870,11 +870,23 @@ Duplicate decoded object names also reject, including `"a"` and `"\u0061"`
 in the same object; nested objects have independent names. There are no
 comments, trailing commas, non-JSON whitespace or byte order mark extensions.
 
-`as_int(number) -> Option[Int]` is `Some` only when the whole lexeme is an
-optional minus and decimal digits that fit Int64; `-0` is `Some(0)`. A
+`number_int(number) -> Option[Int]` is `Some` only when the whole lexeme is
+an optional minus and decimal digits that fit Int64; `-0` is `Some(0)`. A
 fraction or exponent makes it `None` even when the value is whole (`1.0`,
 `1e3`), as does a value outside Int64 (`9223372036854775808`). It never
 rounds, and `number_text` still returns the exact spelling.
+`number_float(number) -> Option[Float]` is the nearest Float for any spelling,
+or `None` when the value is too large for a finite Float (`1E400`).
+
+Getters read one variant's payload: `get_boolean`, `get_number`, `get_text`,
+`get_array` and `get_object` return `Some` for `Boolean`, `Number`, `Text`,
+`Array` and `Object` respectively, and `None` for every other variant. None of
+them converts; `Text("7").get_number()` is `None`. They make a lookup and its
+expected type one chain, as in
+`fields.get("age").and_then(get_number).and_then(number_int)`. `toml` has
+getters of the same names, so a module that reads both formats selects one
+module's getters by name and reaches the other's through a module alias, as in
+`.and_then(toml_format.get_text)`, the way `parse` already works.
 
 `ParseError` has `offset: Int`, a zero-based UTF-8 byte offset, and
 `kind: ParseErrorKind`. Match on the kind; `error.to_string()` and
@@ -929,6 +941,12 @@ document into its top-level table. `Toml` carries `Boolean(Bool)`,
 equality with IEEE 754 `Float` comparison (`nan != nan`, `-0.0 == 0.0`),
 component equality on `OffsetDateTime`, and unordered `Dict` equality on
 `Table`.
+
+Getters read one variant's payload: `get_boolean`, `get_integer`,
+`get_floating`, `get_text`, `get_array` and `get_table` return `Some` for
+`Boolean`, `Integer`, `Floating`, `Text`, `Array` and `Table` respectively, and
+`None` for every other variant. None of them converts: `Integer(1)` is not a
+`Floating`, so a setting that accepts either matches both variants.
 
 Three validated `fixed union` temporal types back the RFC 3339 date/time
 variants so every constructible `Toml` value renders infallibly:

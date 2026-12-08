@@ -440,6 +440,34 @@ done.
   - **Next:** B2, `binary`'s floats, unblocked now that W5's L1c, L2
     and L3 have landed.
 
+- **Validation:** no plan; settled with Keith on 2026-12-07 after a design
+  study, kept in the main checkout's ignored
+  `build/validation-study-2026-12-07/`.
+  - **Decision:** the library ships no validation framework and no notion of
+    fields or paths. A program writes its own validation module: its error
+    type, its rules as functions returning their errors, and, when it wants
+    proof, its own `Validated` built with `private_create` (README, "Private
+    variants"). The `validate` module is removed. The helpers programs kept
+    rebuilding live in their types' modules: `string.is_blank` and `count`,
+    `int.is_between`, `result.errors`, and getters that return one variant's
+    payload without converting, such as `json.get_text` and
+    `toml.get_integer`. Keith rejected `as_` names because they suggest
+    coercion. Character limits wait for `STRING_PLAN.md`'s code-point
+    `length`.
+  - **Cost:** the prelude helpers add 551 compile allocations to every program
+    (`concurrency/filter_callbacks` 71,462 -> 72,013 against main's library),
+    so that program's ceiling and `filter_nested`'s rise by exactly that:
+    71,878 -> 72,429 and 72,103 -> 72,654; every other ceiling still has room.
+    A prelude function also reserves its name for user trait methods, so a
+    resource fixture's `Counted.count` became `tally`, and a format test's
+    `String` helper `count` became `count_label`.
+  - **Open, each its own proposal when taken up:** a form of `?=` that
+    collects every error instead of stopping at the first; keyword Boolean
+    operators (AGENTS.md principle 11 against the README); type aliases;
+    passing a bare constructor where a generic parameter expects one; and
+    `GAMES_PLAN.md`'s planned `cbor.as_int`, whose name the getter decision
+    now argues against.
+
 - **The FFI:** [`FFI_PLAN.md`](FFI_PLAN.md), `GAMES_PLAN.md` W2's own plan.
   - **Status:** proposed on 2026-12-02, after a parser, a soundness and an
     ergonomics review; amended on 2026-12-03 (`PERMISSIONS_PLAN.md`, C5) to
