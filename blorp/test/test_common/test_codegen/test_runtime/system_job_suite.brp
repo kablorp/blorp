@@ -1,120 +1,142 @@
+-- The generated jobs (native_jobs.brp): a probe of every native's fragment, as
+-- an emitted program that called every native would have them, with the
+-- scheduler and the job of every native that has one, built under -Werror.
+-- A job that names a body no fragment defines, or drops an argument, fails the
+-- build. Then each case of fixtures/system_job_test.c runs once in place and
+-- once on a fiber, as its jobs, and must print the same result after the same
+-- allocations (FIBERS_PLAN.md, "S2 results").
 import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    path: Path, PathError, to_path
     test: TestSuite
+    ../../../../src/common/codegen/runtime/audio: AUDIO_BACKEND_RUNTIME, AUDIO_RING_RUNTIME
     ../../../../src/common/codegen/runtime/blocking: BLOCKING_RUNTIME
     ../../../../src/common/codegen/runtime/fiber: KERNEL_LOCK_RUNTIME, FIBER_RUNTIME
-    ../../../../src/common/codegen/runtime/fs: fs_jobs_runtime
     ../../../../src/common/codegen/runtime/list:
         list_runtime,
         list_element_key,
         list_c_type,
         LIST_SHARED_RUNTIME
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/native_jobs:
+        CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
+        NativeJob,
+        native_call_symbol,
+        native_job,
+        native_jobs_runtime
     ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
-    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/scheduler: SCHEDULER_RUNTIME
+    ../../../../src/common/codegen/runtime/string:
+        STRING_PRINT_ERROR_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_RUNTIME
     ../../../../src/common/codegen/runtime/system:
         NativeListTypes,
         SHARED_FRAGMENTS,
         SharedFragment,
-        SystemJob(InPlace, Bounded, Unbounded, Cancellable, FileRead),
         shared_fragment_runtime,
-        system_job,
         system_runtime
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME
     ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType, StringType)
     ../../../../src/common/syntax/syntax:
+        AUDIO_OPERATIONS,
+        AudioOperation,
         IntegerFormat(UInt8Format),
         SYSTEM_OPERATIONS,
         SystemOperation
     ../../../driver/file_access: write_file
-    ../../../driver/harness: CCompiler, isolated, reported, run_expecting
+    ../../../driver/harness:
+        CCompiler,
+        isolated,
+        platform_audio_link_flags,
+        reported,
+        run_expecting,
+        strict_leak_check
+    ../../../driver/reports: report_allocations
 
 
 private COMPILE_TIMEOUT_MS: Int = 600000
+private RUN_TIMEOUT_MS: Int = 60000
 
 
--- The C symbol of the body that runs the operation as a job, when its kind
--- names one.
-private pure func job_body(operation: SystemOperation) -> Option[String]:
-    match system_job(operation):
-        InPlace | Bounded | Unbounded: None
-        Cancellable(body): Some(body)
-        FileRead(body): Some(body)
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/system_job_test.c"
 
 
-private record NamedBody {
-    operation: SystemOperation,
-    body: String
-}
+-- Every native a call site can name.
+private pure func every_native() -> List[CalledNative]:
+    SYSTEM_OPERATIONS
+        .map(pure func(operation: SystemOperation) -> CalledNative: SystemCallNative(operation))
+        .concat(
+            AUDIO_OPERATIONS.map(
+                pure func(operation: AudioOperation) -> CalledNative: AudioCallNative(operation)
+            )
+        )
+        .concat([PrintNative, PrintErrorNative])
 
 
--- The operations whose job kind names a body, with it.
-private pure func named_bodies() -> List[NamedBody]:
-    var named: List[NamedBody] = []
+-- The probe's runtime, in an emitted program's order, then the list types the
+-- cases name, and the address of every job's call, which keeps each in use.
+private pure func probe_runtime() -> String:
+    lists: NativeListTypes = {
+        strings = list_c_type(list_element_key(StringType)),
+        bytes = list_c_type(list_element_key(IntegerType(UInt8Format)))
+    }
 
-    for operation in SYSTEM_OPERATIONS:
-        match job_body(operation):
-            Some(body): named = named.concat([{ operation = operation, body = body }])
-            None: named = named
+    var jobs: List[NativeJob] = []
 
-    named
+    for native in every_native():
+        match native.native_job():
+            Some(job): jobs = jobs.append(job)
+            None: void
 
-
--- A program that includes every fragment the operations with a named body use, as an
--- emitted program does, then the pool and the jobs' fragment, and takes each
--- body's address, with the kernel's queue the pool calls stubbed. A body no
--- fragment defines is a compile or link error, so the table cannot name a
--- body that is not C.
-private pure func probe_source() -> String:
-    string_list_type = list_c_type(list_element_key(StringType))
-    byte_list_type = list_c_type(list_element_key(IntegerType(UInt8Format)))
-    lists: NativeListTypes = { strings = string_list_type, bytes = byte_list_type }
-
-    named = named_bodies()
-    users = named.map(pure func(entry: NamedBody) -> SystemOperation: entry.operation)
-
-    shared = SHARED_FRAGMENTS.filter(pure func(fragment: SharedFragment) -> Bool:
-        users.any(pure func(operation: SystemOperation) -> Bool:
-            system_runtime(operation, lists).shared.contains(fragment)
+    calls = jobs.map(
+        pure func(job: NativeJob) -> String: (
+            "(void (*)(void))"
+            + job.native.native_call_symbol(True)
         )
     )
 
-    (
-        PROCESS_POSIX_PRELUDE
-        + MEMORY_RUNTIME
-        + STRING_RUNTIME
-        + "\n"
-        + LIST_SHARED_RUNTIME
-        + list_runtime(
+    [
+        PROCESS_POSIX_PRELUDE,
+        MEMORY_RUNTIME,
+        STRING_RUNTIME,
+        "\n",
+        LIST_SHARED_RUNTIME,
+        list_runtime(
             list_element_key(StringType),
             "struct blorp_string*",
             "blorp_string_retain(element);",
             "blorp_string_release(element);",
             None
-        )
-        + list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None)
-        + shared
+        ),
+        list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None),
+        THREAD_RUNTIME,
+        AUDIO_RING_RUNTIME,
+        AUDIO_BACKEND_RUNTIME,
+        SHARED_FRAGMENTS
             .map(pure func(fragment: SharedFragment) -> String: shared_fragment_runtime(fragment))
-            .join("")
-        + users
+            .join(""),
+        KERNEL_LOCK_RUNTIME,
+        FIBER_RUNTIME,
+        BLOCKING_RUNTIME,
+        SCHEDULER_RUNTIME,
+        STRING_PRINT_RUNTIME,
+        STRING_PRINT_ERROR_RUNTIME,
+        SYSTEM_OPERATIONS
             .map(
                 pure func(operation: SystemOperation) -> String: system_runtime(operation, lists).fragment
             )
-            .join("")
-        + THREAD_RUNTIME
-        + KERNEL_LOCK_RUNTIME
-        + FIBER_RUNTIME
-        + BLOCKING_RUNTIME
-        + fs_jobs_runtime(string_list_type, byte_list_type)
-        + "void blorp_kernel_queue(struct blorp_fiber *fiber){(void)fiber;}\nint main(void){\nvoid (*const bodies[])(void)={"
-        + named
-            .map(pure func(entry: NamedBody) -> String: "(void (*)(void))" + entry.body)
-            .join(",")
-        + "};\nreturn bodies[0]==0;\n}\n"
-    )
+            .join(""),
+        native_jobs_runtime(jobs, lists),
+        "typedef ${lists.bytes} probe_bytes;\ntypedef ${lists.strings} probe_strings;\n",
+        "void (*const blorp_probe_calls[])(void)={${calls.join(",")}};\n"
+    ].join("")
 
 
-private func build_probe(c_compiler: CCompiler, directory: String) -> Result[Void, String]:
-    _ ?= write_file(directory + "/system_job_probe.c", probe_source())
+private func build_probe(c_compiler: CCompiler, directory: String) -> Result[String, String]:
+    _ ?= write_file(directory + "/system_job_runtime.c", probe_runtime())
+    audio ?= platform_audio_link_flags()
+    executable = directory + "/system_job_test"
 
     build ?= isolated(
         c_compiler.path,
@@ -126,32 +148,118 @@ private func build_probe(c_compiler: CCompiler, directory: String) -> Result[Voi
             "-pedantic",
             "-pthread",
             c_compiler.stack_probe,
+            "-O0",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             "-DBLORP_MEMORY_DIAGNOSTICS=1",
             "-I",
             directory,
-            directory + "/system_job_probe.c",
+            PROBE_SOURCE,
             "-o",
-            directory + "/system_job_probe",
+            executable,
             "-lm"
-        ],
+        ].concat(audio),
         COMPILE_TIMEOUT_MS
     )
 
     built ?= run_expecting("system job probe build", build, 0)
 
     if built.stderr == "":
-        Ok(void)
+        Ok(executable)
     else:
         Err("system job probe build: " + built.stderr)
 
 
+-- What `case` prints in `mode`, in a directory of its own under `parent`, and
+-- the allocations of its strict run.
+private func run_mode(
+    probe: String,
+    case: String,
+    mode: String,
+    parent: Path
+) -> Result[(String, Int), String]:
+    with_temporary_directory(
+        parent,
+        "system-job",
+        func(directory: Path) -> Result[(String, Int), String]: run_in(
+            probe,
+            case,
+            mode,
+            directory
+        ),
+        pure func(error: TemporaryDirectoryError) -> String: "${case} ${mode}: ${error}"
+    )
+
+
+private func run_in(
+    probe: String,
+    case: String,
+    mode: String,
+    directory: Path
+) -> Result[(String, Int), String]:
+    command ?= isolated(probe, ["run", case, mode, directory.to_string()], RUN_TIMEOUT_MS)
+    ran ?= run_expecting("${case} ${mode}", { command | environment = strict_leak_check() }, 0)
+
+    allocations ?= report_allocations(ran.stderr).map_err(
+        pure func(error: String) -> String: "${case} ${mode}: ${error}"
+    )
+
+    Ok((ran.stdout, allocations))
+
+
+-- `case` prints the same, after the same allocations, on a fiber as in place.
+private func same_on_fiber(probe: String, case: String, parent: Path) -> Result[Void, String]:
+    in_place ?= run_mode(probe, case, "inplace", parent)
+    on_fiber ?= run_mode(probe, case, "job", parent)
+
+    if in_place == on_fiber:
+        Ok(void)
+    else:
+        Err(
+            "${case}: in place ${in_place[0]} after ${in_place[1]} allocations; on a fiber ${on_fiber[0]} after ${on_fiber[1]}"
+        )
+
+
+private func run_table(probe: String, directory: String) -> Result[Void, String]:
+    parent ?= directory
+        .to_path()
+        .map_err(pure func(error: PathError) -> String: "${directory}: ${error}")
+
+    command ?= isolated(probe, ["cases"], RUN_TIMEOUT_MS)
+    listed ?= run_expecting("system job cases", command, 0)
+    var outcome: Result[Void, String] = Ok(void)
+
+    for case in listed.stdout.split("\n"):
+        match outcome:
+            Ok(_):
+                if case != "":
+                    outcome = same_on_fiber(probe, case, parent)
+            Err(_):
+                void
+
+    outcome
+
+
+-- The table's runs, which need the probe built.
+private func runs_alike(built: Result[String, String], directory: String) -> Bool:
+    match built:
+        Ok(probe): reported(run_table(probe, directory))
+        Err(_): False
+
+
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    built = build_probe(c_compiler, directory)
+
     {
-        description = "system job table",
+        description = "generated system jobs",
         tests = [
             (
-                "every body the table names is defined by the fragments the operations use",
-                func(): reported(build_probe(c_compiler, directory))
+                "every native's job compiles under -Werror with the fragments an emitted program has",
+                func(): reported(built.map(pure func(_: String) -> Void: void))
+            ),
+            (
+                "each job that can run harmlessly prints the same on a fiber as in place, after the same allocations",
+                func(): runs_alike(built, directory)
             )
         ]
     }

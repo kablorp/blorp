@@ -1,0 +1,160 @@
+-- 129 captures wait at once, the 128 leaves' and their coordinator's, each a
+-- job on its own blocking helper, under macOS's default limit of 256 open
+-- files. Each helper holds two descriptors and each waiting capture two more,
+-- so the helpers alone pass the limit, and all fit only once the pool has
+-- raised it. Nested two-task blocks, seven deep, make the leaves, and 256
+-- fibers are live while they wait. Each capture forks the whole program, so
+-- the test is no larger than this needs: at 256 leaves, CI's macOS runner took
+-- more than the run's 10 s.
+--
+-- A readiness handshake makes the wait one: each leaf's child reports its
+-- arrival on the arrivals FIFO and reads one line from the gate FIFO. The
+-- coordinator, a capture of its own, counts the 128 arrivals and only then
+-- writes a line for each child. A leaf whose capture fails says so at once on
+-- standard error, since its siblings' children then wait until the run's
+-- timeout ends the program.
+--
+-- No child outlives the program, even one killed mid-wait. The program holds
+-- the lifeline FIFO open for reading, and never reads it, until the block has
+-- ended. Each child opens the gate and arrivals FIFOs for reading and writing,
+-- which never waits, and hands those writers to a `cat /dev/zero` into the
+-- lifeline, keeping only what it reads itself. That `cat` is not load: it
+-- fills the lifeline once and then blocks, and it is there to end. A process
+-- can only learn that the program has gone from a pipe the program holds, and
+-- the program can hold only a FIFO's reading end, so its death reaches a child
+-- as SIGPIPE to a blocked writer. Once the program closes the lifeline or
+-- dies, every `cat` ends, the gate and arrivals have no writers left, and each
+-- child's read ends.
+import:
+    files/read: ReadError, Reader, with_reader
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    list: get
+    path: Path, join_segment, to_path
+    process: capture, command
+
+
+private DEPTH: Int = 7
+
+
+private LEAVES: Int = 128
+
+
+private LIFELINE: String =
+    |exec 5<>"$1/lifeline" 6>"$1/lifeline" 5<&- 7<>"$1/gate" 8<>"$1/arrivals"
+    |cat /dev/zero >&6 2>/dev/null &
+    |exec 6>&-
+
+
+private COORDINATOR: String =
+    |${LIFELINE}
+    |exec 4<"$1/arrivals" 8>&-
+    |head -c "$2" <&4 >/dev/null
+    |printf "%$2s" "" | tr " " "\n" >&7
+    |echo opened
+
+
+private LEAF: String =
+    |${LIFELINE}
+    |exec 3<"$1/gate" 7>&-
+    |printf x >&8
+    |exec 8>&-
+    |read -r line <&3 && echo in
+
+
+-- What `script` prints, run by the shell with the directory and `count` as $1
+-- and $2, or why it could not run.
+func shell(directory: Path, script: String, count: Int) -> Result[String, String]:
+    match "/bin/sh".to_path():
+        Err(error):
+            Err("${error}")
+        Ok(sh):
+            match capture(
+                command(sh, ["-c", script, "sh", directory.to_string(), count.to_string()])
+            ):
+                Ok(captured): Ok(captured.stdout)
+                Err(error): Err("${error}")
+
+
+-- 1 once the leaf's child has waited at the gate with every other.
+func leaf(directory: Path) -> Int:
+    match directory.shell(LEAF, LEAVES):
+        Ok("in\n"):
+            1
+        Ok(other):
+            print_error("leaf printed ${other}")
+            0
+        Err(error):
+            print_error("leaf: ${error}")
+            0
+
+
+-- How many of the 2^depth leaves below waited at the gate.
+func spread(directory: Path, depth: Int) -> Int:
+    if depth == 0:
+        directory.leaf()
+    else:
+        concurrent:
+            left = directory.spread(depth - 1)
+            right = directory.spread(depth - 1)
+
+        left + right
+
+
+-- What the coordinator and the leaves report, run while the program holds the
+-- lifeline.
+func wait_together(directory: Path) -> String:
+    concurrent:
+        opened = directory.shell(COORDINATOR, LEAVES)
+        waited = directory.spread(DEPTH)
+
+    match opened:
+        Ok(printed): "${printed}${waited} leaves waited together"
+        Err(error): "coordinator: ${error}"
+
+
+func gather(directory: Path) -> Result[String, TemporaryDirectoryError]:
+    made = match directory.shell("mkfifo \"$1/gate\" \"$1/arrivals\" \"$1/lifeline\"", LEAVES):
+        Ok(printed): printed
+        Err(error): error
+
+    held = match directory.join_segment("lifeline"):
+        Err(error):
+            "lifeline: ${error}"
+        Ok(lifeline):
+            match with_reader(
+                lifeline,
+                func(_: Reader) -> Result[String, ReadError]: Ok(directory.wait_together()),
+                pure func(error: ReadError) -> ReadError: error
+            ):
+                Ok(report): report
+                Err(error): "lifeline: ${error}"
+
+    Ok("${made}${held}")
+
+
+func main(arguments: List[String]) -> Int:
+    allow Console, FileRead, FileWrite, Process:
+        match get(arguments, 1):
+            None:
+                print("missing directory")
+                2
+            Some(text):
+                match text.to_path():
+                    Err(error):
+                        print("${text}: ${error}")
+                        2
+                    Ok(parent):
+                        match with_temporary_directory(
+                            parent,
+                            "captures",
+                            func(directory: Path) -> Result[String, TemporaryDirectoryError]: gather(
+                                directory
+                            ),
+                            pure func(error: TemporaryDirectoryError) -> TemporaryDirectoryError: error
+                        ):
+                            Ok(report):
+                                print(report)
+                                0
+                            Err(error):
+                                print("temporary directory: ${error}")
+                                1

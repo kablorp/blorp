@@ -86,7 +86,8 @@ import:
         Span,
         compiler_span,
         SystemOperation(ClockElapsed),
-        AudioDirectOperation(AudioPushFrames)
+        AudioDirectOperation(AudioPushFrames),
+        AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio)
     ../../utils/results: translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
@@ -153,7 +154,6 @@ import:
         AUDIO_BACKEND_RUNTIME,
         AUDIO_LINK_HEADER,
         AUDIO_RING_RUNTIME,
-        audio_direct_symbol,
         audio_push_frames_runtime
     ../runtime/blocking: BLOCKING_RUNTIME
     ../runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
@@ -192,6 +192,13 @@ import:
         release_kind,
         RELEASE_RUNTIME,
         top_level_drop
+    ../runtime/native_jobs:
+        CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
+        NativeJob,
+        native_call_symbol,
+        native_job,
+        native_jobs_runtime,
+        native_symbol
     ../runtime/process: PROCESS_POSIX_PRELUDE
     ../runtime/scheduler: SCHEDULER_RUNTIME
     ../runtime/string:
@@ -211,8 +218,7 @@ import:
         SystemRuntime,
         SHARED_FRAGMENTS,
         shared_fragment_runtime,
-        system_runtime,
-        system_symbol
+        system_runtime
     ../runtime/thread: THREAD_RUNTIME
     ../specialize/specialize as specialized:
         CallTarget(
@@ -334,7 +340,9 @@ private pure func append_owner_name(output: String, id: OwnerId) -> String:
 
 -- Designated-Bool operations and system calls use statement dispatch and
 -- constructor publication, not the ordinary expression-callable symbol path.
-private pure func c_callable(target: CallTarget) -> Option[String]:
+-- In a program with fiber blocks, a blocking native's call names its job's
+-- `_call` (native_jobs.brp).
+private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[String]:
     match target:
         JoinTasks(_) | StartFibers(_):
             None
@@ -359,9 +367,14 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
         RuntimeFunction(operation):
             match operation:
                 StringPrint:
-                    Some("blorp_string_print")
-                StringPrintError | DebugLogLine:
-                    Some("blorp_string_print_error")
+                    Some(PrintNative.native_call_symbol(fiber_blocks))
+                StringPrintError:
+                    Some(PrintErrorNative.native_call_symbol(fiber_blocks))
+                -- debug.log calls the native in place even beside fibers: pure
+                -- code runs off a fiber, where a job's call would find fibers
+                -- live and stop the program (choice 1).
+                DebugLogLine:
+                    Some(PrintErrorNative.native_symbol())
                 DebugQuoteString:
                     Some("blorp_debug_quote_string")
                 IntegerAdd(Int64Format):
@@ -484,7 +497,7 @@ private pure func c_callable(target: CallTarget) -> Option[String]:
                 ListConcat(element):
                     Some(ConcatUpdate.list_update_name(element.list_element_key()))
                 AudioCall(audio):
-                    Some(audio.audio_direct_symbol())
+                    Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes a conversion as a C cast.
                 StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
                     None
@@ -1486,7 +1499,8 @@ private pure func append_operation(
     operation: OwnedValueOperation,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    span: Span
+    span: Span,
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     match operation:
         ConstructRecordDefinition(owner, fields, cell):
@@ -1642,7 +1656,7 @@ private pure func append_operation(
                         Some(helper): Ok(helper)
                         None: Err(render(span, MissingInPlaceHelper(id)))
                 _:
-                    match target.c_callable():
+                    match target.c_callable(fiber_blocks):
                         Some(callable): Ok(callable)
                         None: Err(render(span, StatementOnlyValue(id)))
 
@@ -2375,9 +2389,9 @@ private pure func append_fiber_job(
 
 -- A fiber block's call (FIBERS_PLAN.md, "Impure tasks"): it opens a scope,
 -- starts each fiber, runs beside on the opener, then waits, and the tuple
--- takes the results the trampolines stored, moved. Beside runs before any
--- fiber has started, since 5a runs a scope's fibers only from its wait:
--- choice 5 waits for 5c, whose blocking jobs make the overlap real.
+-- takes the results the trampolines stored, moved. With a beside, the started
+-- fibers first run to their first wait (choice 5), so beside overlaps the
+-- blocking jobs they wait on.
 private pure func append_fiber_start(
     output: String,
     id: ValueId,
@@ -2406,6 +2420,10 @@ private pure func append_fiber_start(
         started = started.concat(
             "blorp_scope_start(&${scope},&${slots}.task_${index},${job}_${index},&${slots});"
         )
+
+    -- Choice 5: the started fibers run to their first wait before beside does.
+    if block.beside.is_some():
+        started = started.concat("blorp_scope_run_started(&${scope});")
 
     -- Beside's value, which the tuple's last field takes: its one task's
     -- result, or the pair of its join's.
@@ -2737,7 +2755,8 @@ private pure func append_value(
     operation: OwnedValueOperation,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    span: Span
+    span: Span,
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     match operation:
         CallDefinition(target, arguments):
@@ -2815,7 +2834,7 @@ private pure func append_value(
 
                     output.append_result_call(
                         id,
-                        system.system_symbol(),
+                        SystemCallNative(system).native_call_symbol(fiber_blocks),
                         signature.success,
                         signature.error,
                         result,
@@ -2826,7 +2845,7 @@ private pure func append_value(
                 RuntimeFunction(AudioOpenOutput(result)):
                     output.append_result_call(
                         id,
-                        "blorp_audio_open_output",
+                        AudioCallNative(OpenOutput).native_call_symbol(fiber_blocks),
                         IntPayload,
                         IntPayload,
                         result,
@@ -2840,7 +2859,7 @@ private pure func append_value(
                         boolean,
                         arguments,
                         unions,
-                        "blorp_audio_is_connected",
+                        AudioCallNative(IsConnected).native_call_symbol(fiber_blocks),
                         span
                     )
                 RuntimeFunction(AudioWaitOutput(boolean)):
@@ -2849,7 +2868,7 @@ private pure func append_value(
                         boolean,
                         arguments,
                         unions,
-                        "blorp_audio_wait_output",
+                        AudioCallNative(WaitOutput).native_call_symbol(fiber_blocks),
                         span
                     )
                 RuntimeFunction(StringEquals(boolean)):
@@ -2866,11 +2885,27 @@ private pure func append_value(
                 RuntimeFunction(FloatLessThan(_, boolean)):
                     output.append_comparison(id, boolean, arguments, unions, ScalarLessThan, span)
                 _:
-                    output.append_regular_value(id, value_type, operation, unions, records, span)
+                    output.append_regular_value(
+                        id,
+                        value_type,
+                        operation,
+                        unions,
+                        records,
+                        span,
+                        fiber_blocks
+                    )
         ConstructListDefinition(payloads):
             output.append_list_construction(id, value_type, payloads, span)
         _:
-            output.append_regular_value(id, value_type, operation, unions, records, span)
+            output.append_regular_value(
+                id,
+                value_type,
+                operation,
+                unions,
+                records,
+                span,
+                fiber_blocks
+            )
 
 
 -- Literals reserve exactly their known number of element slots; `[]` instead
@@ -3007,7 +3042,8 @@ private pure func append_regular_value(
     operation: OwnedValueOperation,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    span: Span
+    span: Span,
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     prepared = match operation:
         StringDefinition(bytes): output.append_static_string(id.c_literal_name(), bytes)
@@ -3018,7 +3054,7 @@ private pure func append_regular_value(
     value ?= declared
         .append_local_name(id)
         .concat("=")
-        .append_operation(id, value_type, operation, unions, records, span)
+        .append_operation(id, value_type, operation, unions, records, span, fiber_blocks)
 
     Ok(
         value
@@ -3055,7 +3091,8 @@ private pure func append_owned_definition(
     output: String,
     definition: OwnedDefinition,
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     value ?= output.append_value(
         definition.id,
@@ -3063,7 +3100,8 @@ private pure func append_owned_definition(
         definition.operation,
         unions,
         records,
-        definition.span
+        definition.span,
+        fiber_blocks
     )
 
     match definition.result:
@@ -3378,15 +3416,16 @@ private pure func append_ownership_operation(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     match operation:
         DefineValue(definition):
-            output.append_owned_definition(definition, unions, records)
+            output.append_owned_definition(definition, unions, records, fiber_blocks)
         ExecuteJoin(matched_join):
-            output.append_join(matched_join, unions, types, records, nearest)
+            output.append_join(matched_join, unions, types, records, nearest, fiber_blocks)
         ExecuteLoop(loop):
-            output.append_loop(loop, unions, types, records)
+            output.append_loop(loop, unions, types, records, fiber_blocks)
         AcquireOwner(owner, borrowed, span):
             match types.get(owner.owner_number()):
                 Some(value_type):
@@ -3457,11 +3496,12 @@ private pure func append_ownership_operations(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     operations
         .translated_list(pure func(operation: OwnershipOperation) -> Result[String, Diagnostic]:
-            "".append_ownership_operation(operation, unions, types, records, nearest)
+            "".append_ownership_operation(operation, unions, types, records, nearest, fiber_blocks)
         )
         .map(
             pure func(emitted: List[String]) -> String: [output]
@@ -3689,7 +3729,8 @@ private pure func append_selection_edge(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     arm: SelectionEmissionArm ?= match arms.get(edge.arm.match_arm_number()):
         Some(found): Ok(found)
@@ -3700,7 +3741,8 @@ private pure func append_selection_edge(
         unions,
         types,
         records,
-        nearest
+        nearest,
+        fiber_blocks
     )
 
     var result = operations
@@ -3758,7 +3800,8 @@ private pure func append_selection_node(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     match node:
         own.TestVariant(place, variant, yes, no):
@@ -3815,7 +3858,16 @@ private pure func append_selection_node(
                                 )
                             )
         own.EnterArm(edge):
-            "".append_selection_edge(scope, edge, arms, unions, types, records, nearest)
+            "".append_selection_edge(
+                scope,
+                edge,
+                arms,
+                unions,
+                types,
+                records,
+                nearest,
+                fiber_blocks
+            )
 
 
 private pure func append_selection(
@@ -3826,7 +3878,8 @@ private pure func append_selection(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     var result = output
     var failure: Option[Diagnostic] = None
@@ -3851,7 +3904,16 @@ private pure func append_selection(
     var position = 0
 
     for node in selection.nodes:
-        match scope.append_selection_node(selection, node, arms, unions, types, records, nearest):
+        match scope.append_selection_node(
+            selection,
+            node,
+            arms,
+            unions,
+            types,
+            records,
+            nearest,
+            fiber_blocks
+        ):
             Ok(emitted):
                 result = result
                     .append_selection_scope_name(scope)
@@ -3871,7 +3933,7 @@ private pure func append_selection(
         None: Ok(void)
 
     for arm in arms:
-        match scope.append_selection_body(arm, unions, types, records, nearest):
+        match scope.append_selection_body(arm, unions, types, records, nearest, fiber_blocks):
             Ok(body):
                 result = result.concat(body)
             Err(error):
@@ -3889,14 +3951,24 @@ private pure func append_selection_body(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     opening = ""
         .append_selection_arm_name(scope, arm.id)
         .concat(":{")
 
     inputs ?= opening.append_input_owners(arm.inputs, unions)
-    body ?= inputs.append_ownership_operations(arm.operations, unions, types, records, nearest)
+
+    body ?= inputs.append_ownership_operations(
+        arm.operations,
+        unions,
+        types,
+        records,
+        nearest,
+        fiber_blocks
+    )
+
     Ok("${body}${arm.ending}}")
 
 
@@ -3982,17 +4054,19 @@ private pure func append_loop_block(
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
     types: List[TypeRef],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     body ?= output.append_ownership_operations(
         block.operations,
         unions,
         types,
         records,
-        Some(context)
+        Some(context),
+        fiber_blocks
     )
 
-    body.append_loop_tail(block.tail, context, scope, unions, types, records)
+    body.append_loop_tail(block.tail, context, scope, unions, types, records, fiber_blocks)
 
 
 private pure func append_loop_tail(
@@ -4002,13 +4076,14 @@ private pure func append_loop_tail(
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
     types: List[TypeRef],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     match tail:
         own.ExitLoop(exit):
             output.append_loop_exit(exit, context, unions)
         own.MatchLoop(matched):
-            output.append_loop_match(matched, context, scope, unions, types, records)
+            output.append_loop_match(matched, context, scope, unions, types, records, fiber_blocks)
 
 
 private pure func append_loop_match(
@@ -4018,7 +4093,8 @@ private pure func append_loop_match(
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
     types: List[TypeRef],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     var arms: List[SelectionEmissionArm] = []
     var failure: Option[Diagnostic] = None
@@ -4026,7 +4102,7 @@ private pure func append_loop_match(
     for arm in matched.arms:
         child = { scope | path = scope.path.append(arm.id) }
 
-        match "".append_loop_block(arm.body, context, child, unions, types, records):
+        match "".append_loop_block(arm.body, context, child, unions, types, records, fiber_blocks):
             Err(error):
                 failure = Some(error)
                 break
@@ -4042,7 +4118,16 @@ private pure func append_loop_match(
         Some(error): Err(error)
         None: Ok(void)
 
-    output.append_selection(scope, matched.selection, arms, unions, types, records, Some(context))
+    output.append_selection(
+        scope,
+        matched.selection,
+        arms,
+        unions,
+        types,
+        records,
+        Some(context),
+        fiber_blocks
+    )
 
 
 private pure func append_loop(
@@ -4050,7 +4135,8 @@ private pure func append_loop(
     loop: own.OwnedLoop,
     unions: List[ConcreteUnion],
     types: List[TypeRef],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     parameters = [loop.result].concat(loop.carried)
     output_declarations ?= "".append_input_declarations(parameters, unions)
@@ -4123,7 +4209,8 @@ private pure func append_loop(
             unions,
             types,
             records,
-            None
+            None,
+            fiber_blocks
         ):
             Ok(acquired):
                 entered = acquired
@@ -4137,7 +4224,16 @@ private pure func append_loop(
 
     -- Acquisitions precede header initialization, which may move their aliases.
     declared = entered.concat(declarations)
-    body ?= snapshots.append_loop_block(loop.body, context, scope, unions, types, records)
+
+    body ?= snapshots.append_loop_block(
+        loop.body,
+        context,
+        scope,
+        unions,
+        types,
+        records,
+        fiber_blocks
+    )
 
     -- Both labels have lexical uses even for a loop with only one exit kind.
     -- A sealed body always transfers before the final, unreachable goto.
@@ -4156,7 +4252,8 @@ private pure func append_join(
     unions: List[ConcreteUnion],
     types: List[TypeRef],
     records: List[ConcreteRecord],
-    nearest: Option[LoopEmissionContext]
+    nearest: Option[LoopEmissionContext],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     parameter = matched_join.result.join_parameter()
     parameters = [matched_join.result].concat(matched_join.carried)
@@ -4206,7 +4303,8 @@ private pure func append_join(
                             { root = scope.root, path = scope.path.append(arm.id) },
                             unions,
                             types,
-                            records
+                            records,
+                            fiber_blocks
                         )
             own.Yield(outputs):
                 var transferred = ""
@@ -4260,7 +4358,8 @@ private pure func append_join(
         unions,
         types,
         records,
-        nearest
+        nearest,
+        fiber_blocks
     )
 
     -- Every output is named, Void and unused ones included, exactly as an arm
@@ -4311,7 +4410,8 @@ private pure func append_function(
     function: OwnedFunction,
     index: Int,
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     header ?= "".append_signature(function, index, unions)
 
@@ -4320,7 +4420,8 @@ private pure func append_function(
         unions,
         function.owner_types,
         records,
-        None
+        None,
+        fiber_blocks
     )
 
     -- The comment names the source function in profiles of the generated program.
@@ -4614,6 +4715,63 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | audio_output = True }
 
     requirements
+
+
+-- The native a runtime call names, if it may wait: the prints and every system
+-- and audio call. A new operation is a compile error here.
+private pure func called_native(
+    operation: RuntimeOperation[VariantInstanceId, TypeRef]
+) -> Option[CalledNative]:
+    match operation:
+        StringPrint:
+            Some(PrintNative)
+        StringPrintError:
+            Some(PrintErrorNative)
+        SystemCall(system, _):
+            Some(SystemCallNative(system))
+        AudioOpenOutput(_):
+            Some(AudioCallNative(OpenOutput))
+        AudioIsConnected(_):
+            Some(AudioCallNative(IsConnected))
+        AudioWaitOutput(_):
+            Some(AudioCallNative(WaitOutput))
+        AudioCall(audio):
+            Some(AudioCallNative(DirectAudio(audio)))
+        -- debug.log's line stays in place on any thread: pure tasks write it off a
+        -- fiber, where a `_call` would find fibers live and stop the program (choice 1).
+        DebugLogLine:
+            None
+        -- Pure computations, which never wait.
+        IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString:
+            None
+        -- Specialization lowers these away, so emission never sees them.
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+            None
+
+
+-- The job of each blocking native the program calls, once, in first-call
+-- order, which a program with fiber blocks emits.
+private pure func native_jobs(inventory: ProgramInventory) -> List[NativeJob]:
+    var natives: List[CalledNative] = []
+    var jobs: List[NativeJob] = []
+
+    for operation in inventory.runtime_calls:
+        match operation.called_native():
+            Some(native):
+                if (
+                    natives
+                        .contains(native)
+                        .not()
+                ):
+                    natives = natives.append(native)
+
+                    match native.native_job():
+                        Some(job): jobs = jobs.append(job)
+                        None: void
+            None:
+                void
+
+    jobs
 
 
 -- Each system operation the program calls, once, in first-call order; each
@@ -6025,8 +6183,8 @@ pure func emit_program(
         if selected:
             fragments = fragments.append(shared.shared_fragment_runtime())
 
-    -- The scheduler, which needs the blocking pool to compile though 5b
-    -- submits no job to it, follows the process helpers the pool calls.
+    -- The scheduler, which submits a fiber's blocking natives to the pool, follows
+    -- the process helpers the pool calls.
     if requirements.fibers:
         fragments = fragments
             .append(KERNEL_LOCK_RUNTIME)
@@ -6044,6 +6202,17 @@ pure func emit_program(
 
     for runtime in system:
         fragments = fragments.append(runtime.fragment)
+
+    -- A program with fiber blocks runs each blocking native its call sites name
+    -- through a job, whose C names the native, so it follows every fragment.
+    fiber_blocks = requirements.fibers
+
+    if fiber_blocks:
+        fragments = fragments.append(
+            inventory
+                .native_jobs()
+                .native_jobs_runtime(native_lists)
+        )
 
     var index: Int = 0
     var failure: Option[Diagnostic] = None
@@ -6129,7 +6298,7 @@ pure func emit_program(
 
         for function in checked.functions:
             if inventory.initializers.get(index) != Some(True):
-                match function.append_function(index, checked.unions, records):
+                match function.append_function(index, checked.unions, records, fiber_blocks):
                     Err(error):
                         failure = Some(error)
                         break
@@ -6175,7 +6344,14 @@ pure func emit_program(
             else:
                 ""
 
-            start = "blorp_memory_start();${pool_start}${clock_start}"
+            -- A program with fiber blocks starts its blocking pool on main,
+            -- before any job, recording main's signal mask for its helpers.
+            blocking_start = if fiber_blocks:
+                "blorp_blocking_start();"
+            else:
+                ""
+
+            start = "blorp_memory_start();${blocking_start}${pool_start}${clock_start}"
 
             wrapper = match checked.entrypoint:
                 NoArguments(_, IntegerExitStatus):

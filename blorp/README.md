@@ -1455,9 +1455,16 @@ func main() -> Int:
 
 This prints `fetch a` and `fetch bb`, in either order, then `1 2 9`. Every
 fiber runs on one thread, the one that waits for the outermost block, so
-fibers take turns rather than run at once, and a call such as `print` holds
-that thread until it returns. While a block's fibers are live, no impure code
-runs outside them, since the code that started them waits for them all.
+fibers take turns rather than run at once. A call that can wait, such as
+`print`, a file read or `process.capture`, runs as its fiber's job on a
+blocking helper thread: the fiber waits and the others run, so one fiber's
+`capture` can wait on a pipe that another fiber's opens. A block's fibers each
+run to their first wait before its pure tasks start. The console's reads,
+`terminal.read_input` and `process.run` take the console one fiber at a time,
+in the order they asked, so two fibers never split each other's lines.
+`debug.log` writes in place, from pure code too, since pure tasks run off the
+fibers. While a block's fibers are live, no impure code runs outside them,
+since the code that started them waits for them all.
 
 A task in a pure function is pure, so a block of only pure tasks may stand in
 a pure function. Each task is checked as its function's body, and its rules
@@ -1577,8 +1584,8 @@ copies it.
 
 #### Limits
 
-The pool's threads, and the fibers that impure tasks will run on once the
-concurrency runtime lands, have these practical limits, measured in
+The pool's threads, and the fibers that impure tasks run on, have these
+practical limits, measured in
 `CONCURRENCY_PLAN.md` at the default stack limit, `RLIMIT_STACK` (`ulimit -s`)
 of 8 MiB, which sets each stack's size:
 
@@ -1597,11 +1604,16 @@ of 8 MiB, which sets each stack's size:
   ("Landing 4b results").
 - **The stack cache.** Up to 64 stacks of ended fibers are kept, with the pages
   their fibers touched, for the next fibers: at most 512 MiB of address space.
-- **The helper pool.** Blocking natives (files, the console, processes) run on
-  helper threads, at most 16 bounded jobs at once. Helpers never exit, and each
-  holds two descriptors, so macOS's default of 256 open files allows 126
-  helpers; the 127th stops the program with "error: cannot start a blocking
-  helper: pipe failed: Too many open files" ("Landing 4c results").
+- **The helper pool.** A fiber's blocking natives (files, the console,
+  processes) run on helper threads, at most 16 bounded jobs at once. Helpers
+  never exit, and each holds two descriptors. So a program with fiber blocks
+  raises its soft limit on open files to its hard limit when it starts (on
+  macOS, to `kern.maxfilesperproc` at most), and more fibers can wait on a
+  `capture` at once than macOS's default soft limit of 256 would hold. The
+  processes it starts inherit the raised soft limit. A helper that still cannot
+  start stops the program with "error: cannot start a blocking helper: pipe
+  failed: Too many open files" ("Landing 4c results", `FIBERS_PLAN.md`'s "5c1
+  results").
 
 ### Generics and declaration bounds
 
@@ -2043,7 +2055,8 @@ The prelude also provides the `debug` module alias without an import:
   be placed inline or on its own statement line. Arguments to `debug.log` must
   be pure even when called from an impure function, because `--release` elides
   `debug.log` calls (erasing discarded calls and their arguments completely, and
-  reducing value-position `debug.log(expr)` to `expr`).
+  reducing value-position `debug.log(expr)` to `expr`). It writes in place, on
+  the calling thread, even beside fibers, where `print_error` waits as a job.
 
 #### Command-line input
 

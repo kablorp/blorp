@@ -835,9 +835,9 @@ static void a_cancel_in_the_wait(void) {
     leave();
 }
 
-/* A cancellable read never waits for the line lock: landing 5's kernel admits one console reader at a time. */
+/* A cancellable read never waits for the line lock: console admission runs one console user's job at a time. */
 static const char LOCK_REFUSAL[] = "error: console invariant broken: a cancellable console read found the line lock "
-                                   "held: the kernel admits one console reader at a time\n";
+                                   "held: console admission runs one console user's job at a time\n";
 
 static void *hold_line_lock(void *unused) {
     (void)unused;

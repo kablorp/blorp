@@ -1130,7 +1130,7 @@ static void expect_file_text(int descriptor, const char *expected) {
 /* A child whose in-place read holds the line lock, waiting for the rest of "par", starts
  * a cancellable read: the program must stop with the refusal, before its alarm. */
 static const char LOCK_REFUSAL[] = "error: console invariant broken: a cancellable console read found the line lock "
-                                   "held: the kernel admits one console reader at a time\n";
+                                   "held: console admission runs one console user's job at a time\n";
 static void *hold_line_lock(void *argument) {
     (void)argument;
     bytes_list line = NULL;
@@ -1351,97 +1351,24 @@ static int high_cancel_descriptor(void) {
 
 /* ---- the console's blocking jobs ---- */
 
-/* A job's bytes and its in-place native's are the same; drops both. */
-static void expect_same_bytes(bytes_list from_job, bytes_list in_place) {
-    assert(from_job->length == in_place->length);
-    assert(memcmp(from_job->values, in_place->values, (size_t)in_place->length) == 0);
-    blorp_list_drop_0_b(from_job);
-    blorp_list_drop_0_b(in_place);
-}
-
-/* Each job, run once in place and then through the pool on the same input, with its kind.
- * Both output streams go to one file, in place first, so it holds every text twice. */
-static void console_jobs(struct task *task) {
-    struct blorp_fiber *const self = task->fiber;
-    int64_t error = -1;
-    bytes_list in_place = NULL;
-    feed_text("line\n");
-    const uint8_t line_result = blorp_console_read_line(&in_place, &error);
-    feed_text("line\n");
-    struct blorp_console_read_line_job read_line;
-    blorp_console_read_line_job_init(&read_line);
-    assert(read_line.job.kind == BLORP_JOB_CANCELLABLE);
-    run_job(self, &read_line.job);
-    assert(read_line.succeeded == line_result);
-    expect_same_bytes(read_line.line, in_place);
-
-    feed_text("abcdef");
-    const uint8_t exact_result = blorp_console_read_exact(6, &in_place, &error);
-    feed_text("abcdef");
-    struct blorp_console_read_exact_job read_exact;
-    blorp_console_read_exact_job_init(&read_exact, 6);
-    assert(read_exact.job.kind == BLORP_JOB_CANCELLABLE);
-    run_job(self, &read_exact.job);
-    assert(read_exact.succeeded == exact_result);
-    expect_same_bytes(read_exact.bytes, in_place);
-
-    FILE *out = tmpfile();
-    const int saved_error = dup(STDERR_FILENO);
-    assert(out != NULL && saved_error >= 0);
-    assert(dup2(fileno(out), STDOUT_FILENO) == STDOUT_FILENO);
-    assert(dup2(fileno(out), STDERR_FILENO) == STDERR_FILENO);
-    bytes_list data = bytes_of("bytes ", 6);
-    struct blorp_string *text = blorp_string_from_bytes("text", 4);
-    const uint8_t wrote = blorp_console_write(data, &error);
-    struct blorp_console_write_job write_job;
-    blorp_console_write_job_init(&write_job, data);
-    assert(write_job.job.kind == BLORP_JOB_UNBOUNDED);
-    run_job(self, &write_job.job);
-    assert(write_job.succeeded == wrote);
-    (void)blorp_string_print(text);
-    struct blorp_string_print_job print;
-    blorp_string_print_job_init(&print, text);
-    assert(print.job.kind == BLORP_JOB_UNBOUNDED);
-    run_job(self, &print.job);
-    const uint8_t flushed = blorp_console_flush(&error);
-    struct blorp_console_flush_job flush;
-    blorp_console_flush_job_init(&flush);
-    assert(flush.job.kind == BLORP_JOB_UNBOUNDED);
-    run_job(self, &flush.job);
-    assert(flush.succeeded == flushed);
-
-    const uint8_t wrote_error = blorp_console_write_error(data, &error);
-    struct blorp_console_write_job write_error;
-    blorp_console_write_error_job_init(&write_error, data);
-    assert(write_error.job.kind == BLORP_JOB_UNBOUNDED);
-    run_job(self, &write_error.job);
-    assert(write_error.succeeded == wrote_error);
-    (void)blorp_string_print_error(text);
-    struct blorp_string_print_job print_error;
-    blorp_string_print_error_job_init(&print_error, text);
-    assert(print_error.job.kind == BLORP_JOB_UNBOUNDED);
-    run_job(self, &print_error.job);
-    assert(dup2(saved_error, STDERR_FILENO) == STDERR_FILENO);
-    close(saved_error);
-    clearerr(stderr);
-    expect_file_text(fileno(out), "bytes bytes text\ntext\nbytes bytes text\ntext\n");
-    blorp_string_release(text);
-    blorp_list_drop_0_b(data);
-    fclose(out);
-}
-static int jobs_on_helpers(void) {
-    blorp_blocking_start();
-    use_carriers(1);
-    spawn(0, console_jobs);
-    run_carriers();
-    return 0;
+/* A read_line job, as native_jobs.brp generates one: its body is the cancellable read, given its helper's cancel. The
+ * generated jobs run on a fiber are system_job_suite's. */
+struct read_line_job {
+    struct blorp_blocking_job job; /* first, so that the job's run finds the rest */
+    bytes_list line;
+    int64_t error;
+    uint8_t succeeded;
+};
+static void read_line_run(struct blorp_blocking_job *job, int cancel) {
+    struct read_line_job *const self = (struct read_line_job *)job;
+    self->succeeded = blorp_console_read_line_cancellable(&self->line, &self->error, cancel);
 }
 
 /* A read_line job waiting on a pipe holding "par" is signalled, ends its wait with the end
  * of input, and leaves "par" for the next reader. */
-static struct blorp_console_read_line_job waiting_read;
+static struct read_line_job waiting_read;
 static void wait_for_line(struct task *task) {
-    blorp_console_read_line_job_init(&waiting_read);
+    waiting_read.job = (struct blorp_blocking_job){.run = read_line_run, .kind = BLORP_JOB_CANCELLABLE};
     run_job(task->fiber, &waiting_read.job);
     assert(waiting_read.succeeded == BLORP_FS_SUCCEEDED && waiting_read.line->length == 0);
     blorp_list_drop_0_b(waiting_read.line);
@@ -1589,8 +1516,6 @@ int main(int argc, char **argv) {
         failed = devtty_cancel();
     } else if (strcmp(name, "high_cancel_descriptor") == 0) {
         failed = high_cancel_descriptor();
-    } else if (strcmp(name, "jobs_on_helpers") == 0) {
-        failed = jobs_on_helpers();
     } else if (strcmp(name, "job_cancel_reaches_read") == 0) {
         failed = job_cancel_reaches_read();
     }

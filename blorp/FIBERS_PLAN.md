@@ -200,7 +200,7 @@ Keith may overturn any of these.
 | `ConcurrencyFiberMap`, `FiberEach`, `Simulate`, `Cancelled` | builtin labels, with decision 12's authority | check's contracts and permissions; specialize |
 | A task's and a deadline's permissions | check's `permissions.brp` | the block's site ("Permissions") |
 | `StartFibers`, `RaceTasks`, `FiberMap`, `FiberEach`, `SimulateBody` | specialize | own, verify, emit; evaluate refuses them |
-| `SystemJob`'s `Timer`, `Launch` and `JobBody` | `runtime/system.brp` | emit's jobs; `system_job_suite` |
+| `SystemJob`'s `Timer` and `Launch`, and `FileReadBody` | `runtime/system.brp` | emit's jobs; `system_job_suite` |
 | `RuntimeRequirements.fibers` | emit's inventory | fragment selection |
 | `blorp_scheduler`, `blorp_scope`, `blorp_task` | `SCHEDULER_RUNTIME` | emitted calls; `blorp_kernel_queue` |
 
@@ -897,9 +897,12 @@ first ran under, as it stays on its thread.
 **Lock order.** A task's leave lock comes before the blocking pool's lock,
 and before a `run` call's kill lock. The pool's and the kill lock are never
 held together.
-- **The fork lock** is innermost: nothing is taken under it, and only the fs
-  readers' ended-pipe mutex is held when it is taken. A helper's cancel pipe
-  is made after the pool's lock is released.
+- **The fork lock:** no kernel lock is taken under it. Under its write
+  side, `run` and `exit_interrupted` take only the terminal's claim, and
+  nothing takes the fork lock under the claim, nor a stdio lock under
+  either. Only the fs readers' ended-pipe mutex may be held when it is
+  taken, so a helper's cancel pipe is made after the pool's lock is
+  released (corrected in 5c1, "5c1 results").
 - **Leaves:** the inbox lock, the console line lock and the fiber cache
   lock. The ready queue, timers and admission queue are the carrier's
   alone and take no lock. A per-thread count of held kernel locks makes a
@@ -976,15 +979,19 @@ union SystemJob:
     Bounded
     Unbounded
     Timer -- parks on the scheduler's clock
-    Cancellable(JobBody) -- was Cancellable(String)
-    FileRead(JobBody) -- was FileRead(String)
-    Launch(JobBody) -- capture, run: cancellable while waiting, and start nothing once cancelled
+    Cancellable(String) -- its body, which its native's fragment defines
+    FileRead(FileReadBody) -- was FileRead(String)
+    Launch(String) -- capture, run: cancellable while waiting, and start nothing once cancelled
 
 
-record JobBody {
-    symbol: String,
-    fragment: JobFragment -- selects only the fragments a program's bodies need
-}
+-- A file read's body, whose symbol and fragment both follow from it, so a
+-- program emits only the bodies its jobs need (5c1's review replaced
+-- JobBody's separate symbol and fragment).
+fixed union FileReadBody:
+    FileReadTextBody
+    FileReadBytesBody
+    FileNextLinesBody
+    FileReadChunkBody
 ```
 
 **Other natives.**
@@ -1061,7 +1068,8 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5r | Remove the kernel (decision 1) | −800, −2,200 (at most −600, −1,800) | kernel fixtures only | no |
 | 5a | Scheduler core, direct-C suite | +450, +900 (+500, +1,000) | none | no |
 | 5b | Impure tasks as fibers | +520, +950 (+860, +1,050; production corrected from +580, see "5b results"); ±0.3%, corrected to +0.35% | pool programs: the stack floor moves into `THREAD_RUNTIME` | no |
-| 5c | Natives as generated jobs; admission | +450, +850 (+500, +950) | programs with fibers: each job operation's call site and its generated job (S2). A program without fibers keeps its C, the compiler's included. `capture` and `run` programs only if 5c's mask probe needs a reset | no |
+| 5c1 | Natives as generated jobs; admission; choice 5's overlap; the descriptor limit | +370, +1,050 (+540, +1,400, corrected from +460, +1,150, and +560, +1,430 for review growth, see "5c1 results"; split from 5c's +500, +950 on 2026-12-08, see below) | programs with fibers: each job operation's call site and its generated job (S2), `blorp_blocking_start()` in `main`, and a `beside`'s call of choice 5's entry. A program without fibers keeps its C, except the compiler's own and four console programs without fibers, by the renamed line-lock refusal (review) | no |
+| 5c2 | S3's exits; idle helper retirement; `jobs/child_mask` | +60, +750 (+100, +850; split from 5c) | `capture` and `run` programs only if 5c2's mask probe needs a reset | no |
 | 5d | Timers, `sleep` and `simulate` | +560, +950 (+620, +1,050) | pool programs: the serial check | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
@@ -1084,12 +1092,22 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   5h's seed, built from 5g, hosts all three.
 - **5e's estimate** follows landing 2, whose `concurrent:` front end was
   +1,076.
-- **5c's compiler C** is held to allocations +0, peak heap +0.01% and
-  instructions ±0.15%, with stage 2 reported, and 5f's and 5s's the same
-  way, since the compiler reads `process` and `terminal` (2026-12-07). S2
-  found that a program without fibers keeps its C, so 5c's should not
+- **5c's split** (a coordinator correction, 2026-12-08). 5c's line
+  estimate came to about +430 production and +1,800 tests against ceilings
+  of +500 and +950 (`build/concurrency/landing5/5c/estimate.md`): the test
+  sets added on 2026-12-08, S2's run table and S3's exit cases, are about
+  +1,200 of it. So 5c became 5c1, the brief's §1 to §3 and the descriptor
+  limit (+460, +1,150), and 5c2, S3's exits, retirement and
+  `jobs/child_mask` (+100, +850). 5c2 follows 5c1, since S3's cases call
+  the generated `fault` and `exit_interrupted` jobs. A cheaper run table,
+  as e2e fixtures, was rejected: it would no longer compare allocations
+  per operation, which is its point.
+- **5c1's compiler C** is held to allocations +0, peak heap +0.01% and
+  instructions ±0.15%, with stage 2 reported, and 5c2's, 5f's and 5s's the
+  same way, since the compiler reads `process` and `terminal` (2026-12-07).
+  S2 found that a program without fibers keeps its C, so 5c1's should not
   change.
-- **5c's read-path ceilings** (S2), per call, on S2's bench (`bench.sh` on
+- **5c1's read-path ceilings** (S2), per call, on S2's bench (`bench.sh` on
   `spike/s2-job-shapes`): allocations +0 for every job operation; in a
   program with fibers, off a fiber, instructions +0.15% for a write or
   `entry_kind` and +1.0% for a console read; and a console read on a fiber
@@ -1144,31 +1162,24 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   admits the captured callable, and `run_lambda` walking tasks too, which
   refuses the narrowing `disallow`.
 
-**5c. Natives as jobs.**
-- **Contents:** generated jobs, `JobBody`, `Launch`, the
-  `fs_jobs_runtime` split and print jobs; admission;
-  job lifetimes, publication after submit, and the leave lock; the
-  descriptor limit. From 2026-12-07 ("Other natives"): the print jobs'
-  SIGPIPE guard on the helper; `debug.log` kept in place; audio's waits as
-  jobs.
+**5c1. Natives as jobs, admission and choice 5.**
+- **Contents:** generated jobs, `FileReadBody` (first `JobBody`), the
+  `fs_jobs_runtime` split and print jobs; admission; job lifetimes; the
+  descriptor limit. Publication after submit and the leave lock wait for
+  5e, since nothing cancels a job until then. From 2026-12-07 ("Other natives"): the
+  print jobs' SIGPIPE guard on the helper; `debug.log` kept in place;
+  audio's waits as jobs. `Launch` moves to 5f ("5c1 results").
 - **Choice 5's overlap (from 5b).** 5b runs a mixed block's `beside` between
   the fibers' starts and the scope's wait, so before any fiber has run, which
   changes only timing while natives run in place. Once natives are jobs, a
-  fiber's first wait is real, so 5c lets each started fiber run to its first
-  wait before `beside`: a short scheduler entry with its own direct-C case.
-- **Exits (S3).** `ProcessFault` and `ProcessExitInterrupted` stay
-  unbounded jobs. `fault` never flushes or takes a stdio lock.
-  `exit_interrupted` holds stdout's and stderr's stdio locks from before its
-  flush to its raise. Its lock order is the stdio locks, then the fork lock,
-  then the terminal's claim. Helpers need no quiescing at exit, and the
-  runtime calls `exit()` only before the first fiber.
+  fiber's first wait is real, so 5c1 lets each started fiber run to its
+  first wait before `beside`: a short scheduler entry with its own direct-C
+  case.
 - **Tests:**
   - `jobs/overlap`: task A's `capture` waits for a file that task B creates,
     a readiness handshake;
   - `jobs/console_readers`: each line arrives once and whole;
-  - `jobs/many_captures`: 200 at once on macOS's default limit;
-  - `jobs/child_mask`: a child forked by a helper reports its mask, and a
-    reset is added only if it differs;
+  - `jobs/many_captures`: 128 at once on macOS's default limit;
   - `system_job_suite`, with `-Werror` on Apple Clang, Clang 18 and GCC 15,
     and each job that can run harmlessly run once on a fiber, its result
     and allocations equal to its in-place call's (S2's run table);
@@ -1176,8 +1187,8 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
     and the program ends with its own status;
   - `jobs/debug_log_beside_fibers`: a pure task's `debug.log` while fibers
     are live;
-  - S3's exit cases, in a direct-C suite with `alarm()` as the inner bound
-    ("S3 results", "Tests for 5c").
+  - direct C: choice 5's entry, off a fiber and on one; admission's order
+    and its hand-on, including a holder whose park finds its wait ended.
 - **Bites:**
   - jobs in place, so `overlap` times out;
   - no admission, so lines tear;
@@ -1185,11 +1196,31 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - the SIGPIPE handler never installed, so a print job's SIGPIPE ends the
     program on macOS;
   - `debug.log` given a job, so choice 1's check stops the program;
+  - choice 5's `beside` running first;
+  - the generator dropping an argument.
+
+**5c2. Exits and retirement.**
+- **Contents:** S3's exits. `ProcessFault` and `ProcessExitInterrupted`
+  stay unbounded jobs. `fault` never flushes or takes a stdio lock.
+  `exit_interrupted` holds stdout's and stderr's stdio locks from before its
+  flush to its raise. Its lock order is the stdio locks, then the fork lock,
+  then the terminal's claim. Helpers need no quiescing at exit, and the
+  runtime calls `exit()` only before the first fiber. Idle helper
+  retirement ("Before 5b: fiber safety, and a 5c addition"). The helpers'
+  mask, with a reset only if `jobs/child_mask` finds it differs.
+- **Tests:**
+  - `jobs/child_mask`: a child forked by a helper reports its mask, and a
+    reset is added only if it differs;
+  - S3's exit cases, in a direct-C suite with `alarm()` as the inner bound
+    ("S3 results", "Tests for 5c2");
+  - direct C: retirement after idle; submit racing retirement (TSan).
+- **Bites:**
   - `fault` flushing first, so it hangs beside a blocked print;
   - `exit_interrupted` without its stdio locks, so a racing print's long
     line is cut;
   - helpers that record a mask other than `main`'s, so SIGINT's end
-    changes.
+    changes;
+  - retiring a helper that a submit already took.
 
 **5d. Timers, `sleep` and `simulate`.**
 - **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and
@@ -1251,8 +1282,9 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   rules, `First`'s designation from decision 11's home with
   `DesignatedRace`, `cancelled()` and the `detach` and `select` messages;
   `RaceTasks`' permissions arm and the deadline's `Clock` (2026-12-07);
-  `RaceTasks` through every phase; the race scope, cancel walk and ties.
-  Natives are not cancelled yet, so a loser blocked in one delays the
+  `RaceTasks` through every phase; the race scope, cancel walk and ties;
+  4c's publication of a job to cancellers only after its submit, and the
+  leave lock a canceller holds. Natives are not cancelled yet, so a loser blocked in one delays the
   block, as the plan allows. README: `first:`, `cancelled` and the
   cancellation idioms.
 - **Tests,** under `simulate`:
@@ -1462,21 +1494,22 @@ terminal.
 | `sleep` parks; `simulate`; virtual `elapsed` with its origin; `Duration` reused | MVP | 5d |
 | Cancellable `capture`, `output`, `run`; `Command.timeout` deleted; `run` reaping through the reservation; a cancelled native's child | MVP, 4a | 5f |
 | `concurrently` | MVP | 5g to 5i |
-| Every job generated, the bodies' wrappers too; 4d's console jobs and `.kind` replaced; the prints; fragment selection; the `fs_jobs_runtime` split | MVP, 4h | 5c |
+| Every job generated, the bodies' wrappers too; 4d's console jobs and `.kind` replaced; the prints; fragment selection; the `fs_jobs_runtime` split | MVP, 4h | 5c1 |
 | `next_lines`' cut when cancelled; `read_input`'s discard; a signalled read that returns a line | MVP, 4h, 4d | 5f (decision 6) |
 | Impure-callback help; pooled-callback marking | MVP, 3b | 5g (choice 8) |
-| Spike K's changes 1, 2, 3; 5; 6 | Spike K | 5a; 5e; 5c and 5e |
+| Spike K's changes 1, 2, 3; 5; 6 | Spike K | 5a; 5e; 5c1 and 5e |
 | No kernel step parks; named steps; the cycle rule | 4g | 5r, or landing 6; C analogue 5a |
 | Impure tasks by call target, no lookup | MVP | 5b, 5e, 5g |
-| A child's mask; `exit_interrupted`'s raise | 4a, 4c | 5c (the raise is settled by 4h's helper mask) |
+| A child's mask; `exit_interrupted`'s raise | 4a, 4c | 5c2 (the raise is settled by 4h's helper mask) |
 | Two runs share the terminal; `ChildRunning`; two entries on one stop | 4a, 4d | 5f |
-| Helpers idle at exit | 4a | 5c, S3 |
+| Helpers idle at exit | 4a | 5c2, S3 |
 | The map-count message; carriers outlive fibers | 4b | 5a |
 | `THREAD_RUNTIME` once; the `PTHREAD_STACK_MIN` floor | 4b, 4c | 5b |
 | A repeatable TSan gate | 4b, 4c | deferred; by hand per step |
-| The pool started from main; publish after submit; the leave lock; the descriptor limit | 4c | 5c |
+| The pool started from main; the descriptor limit | 4c | 5c1 |
+| Publish after submit; the leave lock (moot until a cancel exists) | 4c | 5e |
 | `blorp_kernel_queue`; park once per wait; no touch after destroy | 4c | 5a |
-| One console user at a time, the next after the last job ends; console jobs from a fiber, kept alive; the flush; `read_input` among readers | 4d, 4e-1 | 5c |
+| One console user at a time, the next after the last job ends; console jobs from a fiber, kept alive; the flush; `read_input` among readers | 4d, 4e-1 | 5c1 |
 | A cancel ending an admission wait | 4d | 5e |
 | No in-place read while readers are admitted | 4d | 5a (choice 1) |
 | `Terminal` refused in tasks | 4d | 5b |
@@ -1486,7 +1519,7 @@ terminal.
 | `First`'s designated home, and `Duration`'s | `744bca53e`, `21d38006e` | decision 11; 5d, 5e |
 | Each surface under permissions; the scheduler natives' authority | `PERMISSIONS_PLAN.md` | 5b, 5d, 5e, 5g; decision 12 |
 | `ChildRunning` for every terminal scope; a losing read keeps `Resized` | B0, TU-E0 | 5f; 5k |
-| The print jobs' SIGPIPE guard; `debug.log` in place; audio's waits as jobs | `5ef527f3e`, `5f88b74f6`, `f77c1758c` | 5c |
+| The print jobs' SIGPIPE guard; `debug.log` in place; audio's waits as jobs | `5ef527f3e`, `5f88b74f6`, `f77c1758c` | 5c1 |
 | `process.capture`'s contract, which the seed reads | `67dd91df9` | 5f, 5h, 5s |
 
 ## 5a results
@@ -1835,7 +1868,7 @@ before 5b, since user code runs on fibers from 5b on:
   which derives each threaded suite's TSan runs from its racing cases.
   Landed as `7ff659573`, with CI's "Linux x64 Clang ThreadSanitizer" job.
 
-**5c gains idle helper retirement.** Blocking helpers never exit and each
+**5c gains idle helper retirement** (5c2 since the split). Blocking helpers never exit and each
 keeps two descriptors, so a burst raises the footprint for good, and macOS's
 default limit of 256 descriptors caps them near 127.
 
@@ -1891,7 +1924,7 @@ the main checkout's ignored `build/concurrency/landing5/s2/`.
   call per job. It caught no more breaks: each shape compiled one dropped
   argument silently. It is harder to read in a debugger.
 - **No table change.** `SystemJob` needs no new variant for the shapes, and
-  5c's `JobBody` replaces the body's `String` as planned.
+  5c1's `FileReadBody` replaces a file read's body `String`.
 
 **Arguments outlive the job.** No operation's caller releases an argument
 before the call returns, and `blorp_task_run_job` returns only after the
@@ -2023,7 +2056,8 @@ S3 ran on 2026-12-08.
 **Not root-caused.** Under TSan alone, `fault` beside a blocked print hangs
 until its alarm, where `-O2` and ASan end by SIGABRT.
 
-**Tests for 5c.** Each case below, with its bite, as listed under 5c:
+**Tests for 5c2** (5c before the split). Each case below, with its bite, as
+listed under 5c2:
 - `fault_in_place_mid_print` and `fault_job_mid_print`;
 - `fault_beside_blocked_print`;
 - `exit_interrupted_job_mid_print`;
@@ -2427,3 +2461,431 @@ and +1,050:
 - **A block in a `pure func` lambda** with an impure task is told to
   "remove pure from the function", though the pure body is the lambda;
   `render_task_rule` has no word for which body holds the block.
+
+
+## 5c1 results
+
+**What landed:** a fiber's blocking natives run as generated jobs on the
+blocking pool, console users take admission one at a time, a block's
+started fibers run to their first wait before its beside, and a program
+with fiber blocks starts its pool from `main`, raising its limit on open
+files.
+- **The generator** (`runtime/native_jobs.brp`). `CalledNative` names
+  what a call site calls: a system operation, an audio operation, `print`
+  or `print_error`. `NativeJob` is `private_create`, and `native_job`, its
+  only maker, derives its kind, its admission and its `CallShape` from the
+  native alone, so none of them can disagree with it; a native that runs
+  in place has none. The shape comes from `system_signature`, from
+  `audio_wait_shape` or from the prints' row. Each job has S2's shape: a
+  struct that embeds `struct blorp_blocking_job`, a run function and a
+  `_call`. Audio's four waits (`open_output`, `wait_output`,
+  `close_output`, `drain_output`) are unbounded jobs, its ring's
+  operations stay in place, and `audio_wait_shape` lists every operation,
+  so a new one is a compile error.
+- **`FileReadBody` and the `fs_jobs_runtime` split.** `Cancellable`
+  carries its body's symbol, which its native's fragment defines.
+  `FileRead` carries a `FileReadBody`, from which both its symbol and its
+  fragment follow, so they cannot disagree. A program emits only the
+  bodies its jobs name, after `FS_READ_JOB_RUNTIME`, and
+  `FS_READ_PATH_JOB_RUNTIME` only with a whole-path read's body. 4d's
+  hand-written `console_jobs_runtime` is gone: the console's reads are
+  generated like the rest. The two bodies GCC 15 flagged in S2 initialize
+  `source`.
+- **Call sites.** In a program with fiber blocks, a blocking native's call
+  names its `_call`. `debug.log` names the native itself: pure code runs
+  off a fiber, where a `_call` would find fibers live and stop the program
+  (choice 1). Emit passes "this program has fiber blocks" down as a `Bool`
+  from `append_function` to `c_callable`, since no record already threaded
+  through those functions could carry it, and the coordinator ruled out
+  refactoring emit's parameter lists in 5c1 (see the follow-ups).
+- **Admission (choice 4).** `blorp_task_run_console_job` admits one console
+  user at a time: `read_line`, `read_exact`, `terminal.read_input` and
+  `process.run`, which `console_user` lists in a match beside
+  `system_job`. The carrier owns the holder and a queue of waiting users.
+  Admission passes on as soon as the holder's job wait ends, before the
+  holder resumes, in one of two places: when the carrier routes the job's
+  completion from the inbox, or when the holder's own park finds its wait
+  already ended. That park returns `BLORP_FIBER_STOP_YIELDED`, which is how
+  5c1 read "finds its wait already ended"; the coordinator accepted the
+  reading, `blorp_carrier_pass` says so where admission passes on, and a
+  direct-C case covers it.
+- **Choice 5's overlap.** `blorp_scope_run_started`, called between a mixed
+  block's starts and its beside, runs the started fibers to their first
+  wait. Off a fiber, it runs one carrier pass over the ready queue; on a
+  fiber, the opener ends its own wait and parks, so it yields behind them.
+- **The pool's start and the descriptor limit.** In a program with fiber
+  blocks only, `main` calls `blorp_blocking_start()` first. Its once-only
+  body records the signal mask, as before, and raises the soft limit on
+  open files to the hard limit, which on macOS it clamps to
+  `kern.maxfilesperproc`, as Go's runtime does. A refusal keeps the limit.
+- **A program without fibers keeps its C,** the compiler's included: no
+  `_call`, no job, no `blorp_task_current` and no `blorp_blocking_start`.
+  The review's renamed line-lock refusal is the one exception: it changes
+  the compiler's own C and four console programs' ("Review
+  measurements").
+
+**The `Launch` reading.** 5c's Contents named `Launch`, but 5f's own
+Contents make `capture`, `output` and `run` `Launch`, whose body exists only
+to wait beside a cancel and to start nothing once cancelled. Nothing
+cancels a task until 5e. So in 5c1 `capture` and `run` stay `Unbounded`
+jobs, which hold a helper for the child's life, and 5f adds the variant
+with its behavior.
+
+**The lock order, corrected.** This note and `scheduler.brp` said the fork
+lock was innermost, with nothing taken under it. `run` and
+`exit_interrupted` take the terminal's claim under the fork lock's write
+side, so the rule is now: no kernel lock is taken under the fork lock; under
+its write side, `run` and `exit_interrupted` take only the terminal's claim;
+nothing takes the fork lock under the claim, nor a stdio lock under either;
+and only the fs readers' ended-pipe mutex may be held when the fork lock is
+taken. The comment in `scheduler.brp` says the same, and so does "Lock
+order" above.
+
+**The window until 5c2.** In 5c1, `exit_interrupted` on a fiber is a job,
+and the carrier runs other fibers during it, whose print jobs can write
+between its flush and its raise. So a racing print's line longer than
+stdio's buffer can be cut, which S3 measured in 57 to 297 of 300 runs with
+5,000-byte lines ("S3 results"). 5c2 holds the stdio locks from the flush
+to the raise, which S3 found closes it.
+
+**The split and its corrections,** each a coordinator correction under the
+standing delegation (2026-12-08):
+1. **The split.** 5c's estimate came to about +430 production and +1,800
+   tests against +500 and +950, so 5c became 5c1 (+460, +1,150) and 5c2
+   (+100, +850) ("The landing sequence").
+2. **After a growth audit:** 5c1's production ceiling +460 → +540 and its
+   test ceiling +1,150 → +1,300. The emit flag costs 81 lines, most of
+   them the formatter wrapping argument lists that the flag pushes past
+   width 100: a copy of `emit.brp` without it formats to 6,289 lines
+   against 6,370. The generator's exhaustive `audio_job` and `NativeJob`'s
+   construction rule cost the rest of production's excess. In tests, the
+   e2e suite needs shell cases for standard input and a closed standard
+   output, which the harness's `NativeRun` cannot express.
+3. **Tests +1,300 → +1,400.** The coordinator's three additions, the two
+   `test_emit` cases, the orphan-free `many_captures` and its hard-limit
+   check, cost 149 lines, and the ceiling leaves room for a review round's
+   test or two.
+
+**Lines before review,** from `6cc4873e4`, against ceilings of +540 and
++1,400 (corrected, above):
+- **production:** +769 and −244, so +525 net: `native_jobs.brp` +259,
+  `emit.brp` +164, `system.brp` +90, `scheduler.brp` +68, `fs.brp` +21,
+  `blocking.brp` +21, and `console.brp` −98, its hand-written jobs gone;
+- **tests:** +1,510 and −178, so +1,332 net: `system_job_test.c` +435,
+  `jobs.brp` +283 and its five fixtures +325, `scheduler_test.c` +176,
+  `system_job_suite.brp` +108, `test_runtime_requirements.brp` +59,
+  `console_test.c` −75 and the rest +21.
+
+**`many_captures` leaves no child behind.** Its 256 leaves and its
+coordinator are shell children waiting on FIFOs, and two runs aborted
+mid-wait left 427 of them blocked for good. Blorp's file API can hold a
+FIFO only as a reader, since a reader opens with `O_NONBLOCK` and a writer
+replaces its file, and `capture` writes a child's input eagerly and closes
+it. So the program holds a lifeline FIFO open for reading, and never reads
+it, until the block has ended. Each child opens the gate and arrivals FIFOs
+for reading and writing, which never waits, and hands those writers to a
+`cat /dev/zero` into the lifeline, keeping only what it reads itself. The
+`cat` fills the lifeline once and blocks; it is there to end. When the
+program closes the lifeline or dies, every `cat` dies by SIGPIPE, the FIFOs
+lose their writers, and every child's read ends. A probe confirmed that a
+writer blocked on a full FIFO on macOS dies by SIGPIPE when the reader
+closes. Runs killed at 15 to 220 ms, and aborts at hard limits of 256, 600
+and 1,000, left no process behind.
+
+**The descriptor limit.**
+- **What `many_captures` needs.** Its 257 helpers hold two descriptors
+  each, and its 257 captures two each while they wait and more while
+  they start their children. Lowering the hard limit on macOS, runs failed
+  at 1,040 three times in three, failed once in three at 1,060 and 1,100,
+  and passed from 1,150. Near the floor, a leaf's capture fails with
+  EMFILE and the barrier waits for the run's timeout.
+- **So the test checks first.** `jobs.brp` requires a hard limit of
+  2,048 (1,024 since the test shrank, in "`many_captures` on CI" below),
+  and a lower one fails the test with "many_captures needs a hard limit of
+  at least 2048 open files, since the pool raises its soft limit to it;
+  this host's is 1500".
+- **The harness lowers only the soft limit** (`ulimit -S -n`), so a program
+  with fiber blocks can raise it. A descriptor limit in a native run now
+  bounds only a program without them; `files/lines` and
+  `streaming/compare`, the two runs that set one, have none.
+- **Hard limits seen:** this Mac, unlimited (`kern.maxfilesperproc`
+  122,880); the Docker image `blorp-test-linux26-amd64:product-forwarding`,
+  1,048,576, soft and hard. CI's GitHub-hosted runners (ubuntu-latest,
+  ubuntu-24.04-arm, macos-15) were not read: only a CI run can show them.
+
+**Tests:**
+- e2e (`test_compile/jobs.brp`): `jobs/overlap`, `jobs/many_captures`,
+  `jobs/debug_log_beside_fibers`, `jobs/console_readers` and
+  `jobs/print_closed_pipe`, each with exact output and strict allocations;
+- `system_job_suite`: every native's job compiled under `-Werror` with an
+  emitted program's fragments, and S2's run table, 15 cases each run in
+  place and on a fiber with the same output and allocations;
+- direct C (`scheduler_suite`): admission's order, its hand-on when the
+  holder's park yields, and choice 5's entry off a fiber and on one;
+- `test_emit`: a fiber program's blocking native calls its job's `_call`
+  and emits the job; a program without fibers emits no `_call`, no job and
+  no `blorp_task_current`.
+
+**Bites** (`build/concurrency/landing5/5c/bites/summary.log`), each built on
+its own:
+
+| Bite | Failed |
+| --- | --- |
+| The flag forced off | `test_emit`'s fiber case |
+| The flag forced on | `test_emit`'s no-fiber case, and the clock origin's |
+| Jobs in place | `overlap` timed out, and `many_captures` |
+| No raised limit | `many_captures`: "cannot start a blocking helper: pipe failed: Too many open files" |
+| The SIGPIPE handler never installed | `print_closed_pipe` on macOS: exit 141, not 7 |
+| `debug.log` given a job | `debug_log_beside_fibers`: "scheduler invariant broken: impure code ran off a fiber while fibers are live" |
+| The generator dropping an argument | `system_job_suite`'s build: "too few arguments" |
+| No admission | `admission_order`: "two console jobs ran at once" |
+| No pass on a yield | `admission_yielded`'s holder assertion |
+| Beside first | `started_first`'s assertion |
+
+**Measurements,** on an Apple M4 under macOS 26.7.1, with the logs in
+`build/concurrency/landing5/5c/`:
+- **The gate** (`gate-1.log`), on `b658098b6`: exit 0, 5,078 passed and
+  none failed. `make -C blorp test-runtime-tsan` (`tsan-1.log`): exit 0,
+  52 passed, `admission_order`, `admission_yielded` and `started_first`
+  among them.
+- **The compiler's cost** (`cost-1.log`, `self-compile-cost 6cc4873e4
+  b658098b6 --rounds 3 --stage2`): the compiler's C is identical, for the
+  fixed input and at stage 2 (`525c4f026d945f3a`), so `--rounds 5` was not
+  needed.
+
+| Row | Base | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | 16,263,206 | 16,263,206 | +0.0000% |
+| Fixed-input peak heap | 234,719,094 | 234,719,094 | +0.0000% |
+| Fixed-input instructions | 17,955,038,822 | 17,962,765,432 | +0.0430% |
+| Stage-2 allocations | 16,263,206 | 16,263,206 | +0.0000% |
+| Stage-2 peak heap | 234,719,097 | 234,719,097 | +0.0000% |
+| Stage-2 instructions | 17,947,245,820 | 17,955,148,493 | +0.0440% |
+| Own-source allocations | 16,263,206 | 16,336,503 | +0.4507% |
+| Own-source instructions | 17,946,029,057 | 18,046,198,964 | +0.5582% |
+
+  Own source is the compiler compiling itself, so its rows grow with the
+  525 lines it adds.
+- **The read path** (`bench/`, `bench-3.txt`), on S2's bench adapted to
+  the generated jobs: `-O2`, N = 200,000, whole-process instructions from
+  `/usr/bin/time -l`, per operation, less the median of an N = 0 run in
+  every round.
+
+| Operation | Native | Its `_call` | Change | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| `write` of a 13-byte line, off a fiber | 5,353.4 | 5,357.6 | +0.080% | +0.15% |
+| `entry_kind`, off a fiber | 13,071.4 | 13,077.8 | +0.049% | +0.15% |
+| `read_line`, off a fiber | 5,928.4 | 5,933.8 | +0.091% | +1.0% |
+
+  `read_line` on a fiber, never spinning, took 36,451 instructions
+  (`bench-2.txt`, 7 rounds; ceiling 40,000; S2 measured 36,598), and
+  782.8 ns while spinning. The branch costs 4.2 to 6.4 instructions a call;
+  S2 found 4 to 6. Every job's allocations equal its in-place run's in the gate's
+  `system_job_suite` run table ("after the same allocations").
+- **How the bench was settled.** Two earlier runs read higher, and both are
+  kept. The first (`bench-1.txt`: write +0.421%, `entry_kind` +0.198%)
+  passed each native through a function pointer, which S2's driver does
+  not, so the native and the branch could not inline. The second
+  (`bench-2.txt`, S2's direct calls: write +0.204%, `entry_kind` +0.044%)
+  subtracted one N = 0 run per operation, as S2's `bench.sh` does, and
+  the native's ran high: 28.09M instructions, where 28 of the third run's
+  30 fell between 27.39M and 27.68M. That is 3.5 instructions an
+  operation, most of what the branch costs. The third run takes an N = 0
+  run in every round, over 15 rounds.
+- **Fixture C** (`compare-1.txt`), every fixture compiled by each side:
+  697 identical, 149 refused by both with the same message, 5 new (the
+  `jobs/` fixtures), and 4 fiber programs changed (`impure_generic`,
+  `impure_tasks`, `mixed_tasks`, `nested_impure`). Each of those adds
+  `blorp_string_print`'s job, names its `_call` at the call site, calls
+  `blorp_blocking_start` once and `blorp_scope_run_started` 2, 0, 2 and 1
+  times. Their other 131 changed lines are the same runtime fragments in
+  all four. A program without fiber blocks compiles to the same C.
+- **GCC 15** (`gcc15-1.log`), in `blorp-test-linux26-amd64:product-forwarding`
+  (GCC 15.2.0) with `-std=c11 -Wall -Wextra -Werror -pedantic -pthread
+  -fstack-clash-protection`: `system_job_test.c` with every native's job,
+  `scheduler_test.c`, and the nine fiber fixtures' C each built clean at
+  `-O0` and `-O2`, 22 builds; and the run table's 15 cases, built with GCC
+  at `-O2`, printed the same in place and on a fiber.
+- **`-Wnewline-eof`** (`newline-eof-1.log`): the same sources pass
+  `clang -Wnewline-eof -Werror`, and every runtime file they include ends
+  in a newline; a fragment without one fails it.
+
+**Review fixes.** The review found 2 blockers, 4 minors and 4 nits, and
+5c1 fixes them all:
+- **File read jobs without a whole-path read** (blocker). Every file read
+  body came after `blorp_fs_read_path_job`, which calls
+  `blorp_fs_read_descriptor`, and only `read_text`'s and `read_bytes`'
+  fragment defines that. So a fiber program that read with `fold_lines`
+  or `read_chunk`, but neither of those, failed to compile its C. The
+  helper is now `FS_READ_PATH_JOB_RUNTIME`, emitted only with those two
+  bodies, and both helpers are `static`. The suites missed it because
+  `system_job_suite` and `fs_suite` compile every body and every fragment
+  together, and no e2e fixture read a file on a fiber. `jobs/file_readers`
+  does: two fibers count a file's lines with `fold_lines` while a third
+  reads its first chunk.
+- **`called_native` is exhaustive** (blocker): its seven native arms;
+  `DebugLogLine`, kept in place by choice 1; one arm for the pure
+  computations; and one for the four that specialization lowers away. A
+  new operation is a compile error there. A wildcard cannot be bitten
+  except by compiling, which the build does.
+- **Admission refuses a claim other than `QUEUE`:** a waiting user parked
+  in the run that queued it, and nothing else ends an admission wait, so
+  `blorp_admission_pass` stops the program with "an admission wait was
+  ended by another party", as `blocking.brp` does on `LOST`.
+  `scheduler_suite`'s `admission_lost` case checks that message: the
+  third of three console users ends the second's admission wait, then
+  releases the first's job. With the old `== QUEUE` test the program stops
+  later, as stuck, so the case fails.
+- **`NativeJob` from its native alone,** and `FileReadBody` in place of
+  `JobBody`'s symbol and fragment ("What landed").
+- **Docs:** "Lock order" above now matches `scheduler.brp`; "The window
+  until 5c2" above; 4c's publication after submit and leave lock move to
+  5e in the obligations, since nothing cancels a job before it; the README
+  says that children inherit the raised soft limit.
+- **The console's trylock refusal** names console admission, not the
+  removed kernel: "a cancellable console read found the line lock held:
+  console admission runs one console user's job at a time". The console
+  and terminal suites assert the new text.
+- **Nits:** emit's stale "5b submits no job" comment; `started_first`'s
+  job waits on `admission_yielded`'s condition variable instead of
+  spinning on `sched_yield`; `CallShape` and `JobField` records replace
+  the generator's tuples, and audio's three handle waits are named; emit
+  writes `blorp_scope_run_started` once, before any beside, and the flag
+  is `fiber_blocks` everywhere.
+
+**Review measurements,** on `0db8e0af0`, rebased on `33cff5089`, and on
+`5a691bf78`, which adds the admission case, with the logs in
+`build/concurrency/landing5/5c/`:
+- **Lines,** from `33cff5089`: production +793 and −248, so +545 net, and
+  tests +1,581 and −181, so +1,400 net. The review fixes added 20
+  production lines, within the +560 the coordinator allowed for review
+  growth (2026-12-08): `emit.brp` +12 (`called_native`'s arms),
+  `native_jobs.brp` +12 (`CallShape`, `JobField`), `fs.brp` +6 and
+  `scheduler.brp` +2, against `system.brp` −12 (`JobBody` gone). Tests
+  grew by 93: `jobs/file_readers` +49, `scheduler_test.c` +25 (the
+  condition variable and the admission case), `jobs.brp` +12 and
+  `scheduler_suite.brp` +7. At `5a691bf78` tests are +1,606 and −181, so
+  +1,425 net.
+- **Test ceiling +1,400 → +1,430,** a coordinator correction for review
+  growth (2026-12-08): every refusal needs a test that checks its message,
+  and the admission case, about 25 lines, did not fit under +1,400.
+- **The gate** (`gate-3.log`, on `0db8e0af0`): exit 0, 5,099 passed and
+  none failed. `make -C blorp test-runtime-tsan` (`tsan-2.log`): exit 0, 52
+  passed. On `5a691bf78`, the last code commit: the gate (`gate-4.log`)
+  exit 0, 5,100 passed and none failed, `admission_lost` among them, and
+  `test-runtime-tsan` (`tsan-3.log`) exit 0, 52 passed, since
+  `admission_yielded` now shares the case's setup.
+- **The compiler's cost** (`cost-2.log`, `self-compile-cost 33cff5089
+  0db8e0af0 --rounds 3 --stage2`):
+
+| Row | Base | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | 16,264,557 | 16,264,557 | +0.0000% |
+| Fixed-input peak heap | 236,861,033 | 236,861,033 | +0.0000% |
+| Fixed-input instructions | 18,031,912,113 | 18,045,619,261 | +0.0760% |
+| Stage-2 allocations | 16,264,557 | 16,264,557 | +0.0000% |
+| Stage-2 peak heap | 236,861,036 | 236,861,036 | +0.0000% |
+| Stage-2 instructions | 18,048,198,618 | 18,038,613,962 | −0.0531% |
+
+  The stage-2 C is identical. The fixed-input C differs in 8 lines, all of
+  them the console line lock's comment and its trylock refusal, which the
+  compiler's own console reads include: the renamed refusal of review
+  item 6. Nothing else in the compiler's C changed, and the coordinator
+  accepted the difference (2026-12-08). `5a691bf78` changes only tests, so
+  the compiler is unchanged and this run stands for it.
+- **Fixture C** (`compare-2.txt`, against `33cff5089`): 693 identical, 149
+  refused by both with the same message, 6 new (the `jobs/` fixtures, with
+  `file_readers`), the same 4 fiber programs changed, now by 133 runtime
+  lines each (the admission refusal's 2 more), and 4 programs without
+  fibers (`console/lines`, `console/prompt`, `console/protocol`,
+  `terminal/input`) changed only by that refusal's 8 lines, which the
+  coordinator accepted.
+- **GCC 15** (`gcc15-2.log`): `system_job_test.c`, `scheduler_test.c` and
+  the ten fiber fixtures, `file_readers` among them, each built clean at
+  `-O0` and `-O2`; the run table's 15 cases printed the same in place and
+  on a fiber; `file_readers` printed `3 3 14`; and `admission_order`,
+  `admission_yielded` and `started_first` passed. `-Wnewline-eof`
+  (`newline-eof-2.log`) is clean.
+- **Bites** (`bites/summary.log`): with the file read fix reverted,
+  `jobs/file_readers`' C fails to build on "call to undeclared function
+  'blorp_fs_read_descriptor'"; with the old admission test,
+  `admission_lost` stops as stuck instead; and with an arm dropped from `called_native`,
+  the compiler's own build fails on "non-exhaustive match", which is the
+  only way to bite an exhaustive match.
+
+**`many_captures` on CI.** Seed CI on `baef580c6` (run 48235608446)
+failed one test: `jobs/many_captures`' normal binary timed out after 10 s
+on the macOS ARM64 runner, with nothing on standard error, so no leaf's
+capture had failed. Its hard-limit check passed there, so that runner's
+hard limit is at least 2,048. On this Mac the run takes 0.8 s.
+- **How it scales,** on an Apple M4 under macOS 26.7.1, built as the
+  harness builds its normal binary (ASan and UBSan, `-O0`) and at `-O2`
+  without sanitizers, each run under `ulimit -S -n 256`, medians of three
+  (`build/concurrency/landing5/5c/scale/`):
+
+| Leaves | Build | Real | User | Sys | Max RSS | Forks, time in `fork` |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 64 | ASan `-O0` | 0.18 s | 0.14 s | 0.42 s | 121 MB | not measured |
+| 128 | ASan `-O0` | 0.38 s | 0.30 s | 1.00 s | 156 MB | 130, 257–286 ms |
+| 256 | ASan `-O0` | 0.82 s | 0.59 s | 2.31 s | 220 MB | 258, 597–651 ms |
+| 64 | `-O2` | 0.07 s | 0.10 s | 0.19 s | 9 MB | not measured |
+| 128 | `-O2` | 0.15 s | 0.19 s | 0.42 s | 16 MB | 130, 75–78 ms |
+| 256 | `-O2` | 0.32 s | 0.38 s | 0.92 s | 29 MB | 258, 186–197 ms |
+
+- **Where the time goes.** `capture` forks the whole program under the
+  fork lock, one fork at a time, and a fork costs more as the program
+  grows: 2.3 to 2.5 ms each at 256 leaves under ASan, whose map has about
+  5,500 regions, against 0.75 ms at `-O2`. At 256 leaves the forks alone
+  take 0.6 s of the 0.8 s run, and halving the leaves more than halves
+  the run. CI's runner took more than 12 times as long as this Mac; at
+  that ratio 128 leaves take about 4.6 s there, but only a CI run can
+  show it.
+- **Descriptors.** `lsof`, while the 256 leaves waited, showed 1,028
+  pipes: two for each of the 257 helpers and two, standard output's and
+  standard error's, for each waiting capture. A capture holds five more
+  while it starts its child: the child's ends of those two pipes, the
+  exec report's pipe and `/dev/null` for its input.
+- **Where the 220 MB is.** While the 256 leaves wait, `vmmap` finds the
+  ASan build 197 MB resident. 100 MB of it is the process's own: ASan's
+  regions 67 MB, the 512 fibers' stacks 12 MB (about 24 KB touched of
+  each 8 MiB), the 258 threads' stacks 4 MB and page tables 5.5 MB. The
+  rest is shared library pages. The peak comes later, as fibers end:
+  ASan's poisoning of each of the 64 cached stacks writes 1 MiB of
+  shadow, and without it the peak falls from 223 MB to 157–160 MB. The
+  `-O2` build's own footprint is 16.7 MB, 8 MB of it fiber stacks and
+  4 MB thread stacks. Nothing here is out of proportion for 512 fibers.
+- **The new size.** Seven deep, 128 leaves and the coordinator wait on
+  129 helpers, more than the 126 that fit under 256 descriptors
+  ("Descriptors on a default macOS", `CONCURRENCY_PLAN.md`), so the
+  helpers' 258 descriptors alone pass the limit, and with the captures'
+  `lsof` finds 516 pipes while they wait. Six deep, 65 helpers and captures
+  would need about 260, at the limit's edge. Lowering the hard limit, runs
+  at 128 leaves failed three times in three at 500 to 520, once in three
+  at 530 and 560, and passed all 24 from 570 to 700, so `jobs.brp` now
+  requires 1,024, about the margin 2,048 gave 256 leaves. The fixture's
+  strict run makes 1,963 allocations, and its compile ceiling is 227,810.
+- **The bite still bites.** With `blorp_blocking_raise_descriptors`
+  returning first, the 128-leaf run is killed by SIGABRT with "error:
+  cannot start a blocking helper: pipe failed: Too many open files"
+  (`bites/no_raised_limit_128.log`).
+- **Lines:** the fixture's header says why it is no larger, 3 lines more,
+  so tests are +1,609 and −181 from `33cff5089`, +1,428 net, within
+  +1,430; production is unchanged at +545.
+
+**Follow-ups:**
+- **`capture` without a fork of the whole program.** Each `capture` forks
+  the program, one at a time under the fork lock, so a program with many
+  fibers and helpers pays for its whole address space in every capture:
+  2.3 ms each at 256 leaves under ASan here, and more than 10 s for 257
+  on CI's macOS runner. `posix_spawn` would avoid the copy, on macOS and
+  on Linux, where glibc spawns with `CLONE_VM`. The child's setup would
+  move to spawn attributes and file actions, and its working directory
+  needs `posix_spawn_file_actions_addchdir_np`, an extension on both.
+- **An emit context record.** One record for what every `append_` function
+  threads (`unions`, `records`, `types`, `nearest`, and now
+  `fiber_blocks`) would pay back the flag's 81 lines and shorten each
+  signature.
+- **A child's descriptor limit.** A program with fiber blocks raises its
+  soft limit, and the children it starts inherit the raised limit. Go
+  restores the original in each child; 5c2 or 5f could do the same.
+- **The flush's cost,** S2's finding, is still open.

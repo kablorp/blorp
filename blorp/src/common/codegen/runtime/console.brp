@@ -120,12 +120,12 @@ CONSOLE_INPUT_RUNTIME: String =
         |fprintf(stderr,"error: console invariant broken: %s\n",rule);
         |abort();
         |}
-        |/* Held for a whole read. An in-place read, with no kernel running, may wait for it. A cancellable read never may:
-        |   landing 5's kernel admits one console reader at a time, through a wait a cancel ends, and a read that waited
-        |   here could not see its cancel until the one ahead of it finished. */
+        |/* Held for a whole read. An in-place read, with no fiber live, may wait for it. A cancellable read never may:
+        |   console admission (choice 4) runs one console user's job at a time, through a wait a cancel will end, and a read
+        |   that waited here could not see its cancel until the one ahead of it finished. */
         |void blorp_console_lock_line(int cancel){
         |const int code=cancel<0?pthread_mutex_lock(&blorp_console_input.line):pthread_mutex_trylock(&blorp_console_input.line);
-        |if(code==EBUSY)blorp_console_broken("a cancellable console read found the line lock held: the kernel admits one console reader at a time");
+        |if(code==EBUSY)blorp_console_broken("a cancellable console read found the line lock held: console admission runs one console user's job at a time");
         |if(code!=0)blorp_console_broken("the console's line lock failed");
         |}
         |void blorp_console_unlock_line(void){
@@ -216,9 +216,9 @@ CONSOLE_INPUT_RUNTIME: String =
 -- so a line read then an exact read continue where the other stopped. Each
 -- flushes stdout first, so a prompt shows before the program waits; that
 -- failure is the next write's to report. An error after some bytes drops them:
--- the Result has room for one or the other. A blocking job runs each read's
--- cancellable body with its helper's cancel descriptor (console_jobs_runtime),
--- and the native calls it in place with -1.
+-- the Result has room for one or the other. A fiber's job runs each read's
+-- cancellable body with its helper's cancel descriptor (native_jobs.brp), and
+-- the native calls it in place with -1.
 --
 -- The line includes its LF. Any line takes at least that, so an empty result is
 -- end of input and "\n" stays distinct from it.
@@ -378,103 +378,5 @@ pure func terminal_read_input_runtime(byte_list_type: String) -> String:
     |}
     |uint8_t blorp_terminal_read_input(int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
     |return blorp_terminal_read_input_cancellable(nanoseconds,reply,error,-1);
-    |}
-    |
-
-
--- The seven console natives as blocking jobs (runtime/blocking.brp), print and
--- print_error included. The reads are cancellable; the writes, the flush and
--- the prints are unbounded, since a write to a full pipe can block without
--- bound. It comes after BLOCKING_RUNTIME, the console fragments,
--- CONSOLE_INPUT_RUNTIME and both prints. Nothing emits it yet: landing 5 is its
--- first user. The initializers are external, as BLOCKING_RUNTIME's functions
--- are, so nothing warns as unused.
-pure func console_jobs_runtime(byte_list_type: String) -> String:
-    |/* A console native's call as a blocking job. The waiting fiber owns it, usually in its frame, and fills the waiter
-    |   and the generation before it submits it. Its arguments are borrowed from the fiber, whose frame outlives the wait.
-    |   Its run writes the results, which the waiter reads once its wait ends. Each initializer zeroes the job, so it is
-    |   unsubmitted, and gives it its run, its kind and its arguments. The job comes first in each, so the pool's pointer
-    |   is the call's. */
-    |struct blorp_console_read_line_job {
-    |    struct blorp_blocking_job job;
-    |    ${byte_list_type} line;
-    |    int64_t error;
-    |    uint8_t succeeded;
-    |};
-    |static void blorp_console_read_line_run(struct blorp_blocking_job *job,int cancel){
-    |struct blorp_console_read_line_job *const call=(struct blorp_console_read_line_job *)job;
-    |call->succeeded=blorp_console_read_line_cancellable(&call->line,&call->error,cancel);
-    |}
-    |void blorp_console_read_line_job_init(struct blorp_console_read_line_job *call){
-    |*call=(struct blorp_console_read_line_job){.job={.run=blorp_console_read_line_run,.kind=BLORP_JOB_CANCELLABLE}};
-    |}
-    |struct blorp_console_read_exact_job {
-    |    struct blorp_blocking_job job;
-    |    int64_t count;
-    |    ${byte_list_type} bytes;
-    |    int64_t error;
-    |    uint8_t succeeded;
-    |};
-    |static void blorp_console_read_exact_run(struct blorp_blocking_job *job,int cancel){
-    |struct blorp_console_read_exact_job *const call=(struct blorp_console_read_exact_job *)job;
-    |call->succeeded=blorp_console_read_exact_cancellable(call->count,&call->bytes,&call->error,cancel);
-    |}
-    |void blorp_console_read_exact_job_init(struct blorp_console_read_exact_job *call,int64_t count){
-    |*call=(struct blorp_console_read_exact_job){.job={.run=blorp_console_read_exact_run,.kind=BLORP_JOB_CANCELLABLE},.count=count};
-    |}
-    |/* write's and write_error's. */
-    |struct blorp_console_write_job {
-    |    struct blorp_blocking_job job;
-    |    ${byte_list_type} data;
-    |    int64_t error;
-    |    uint8_t succeeded;
-    |};
-    |static void blorp_console_write_run(struct blorp_blocking_job *job,int cancel){
-    |(void)cancel;
-    |struct blorp_console_write_job *const call=(struct blorp_console_write_job *)job;
-    |call->succeeded=blorp_console_write(call->data,&call->error);
-    |}
-    |static void blorp_console_write_error_run(struct blorp_blocking_job *job,int cancel){
-    |(void)cancel;
-    |struct blorp_console_write_job *const call=(struct blorp_console_write_job *)job;
-    |call->succeeded=blorp_console_write_error(call->data,&call->error);
-    |}
-    |void blorp_console_write_job_init(struct blorp_console_write_job *call,${byte_list_type} data){
-    |*call=(struct blorp_console_write_job){.job={.run=blorp_console_write_run,.kind=BLORP_JOB_UNBOUNDED},.data=data};
-    |}
-    |void blorp_console_write_error_job_init(struct blorp_console_write_job *call,${byte_list_type} data){
-    |*call=(struct blorp_console_write_job){.job={.run=blorp_console_write_error_run,.kind=BLORP_JOB_UNBOUNDED},.data=data};
-    |}
-    |struct blorp_console_flush_job {
-    |    struct blorp_blocking_job job;
-    |    int64_t error;
-    |    uint8_t succeeded;
-    |};
-    |static void blorp_console_flush_run(struct blorp_blocking_job *job,int cancel){
-    |(void)cancel;
-    |struct blorp_console_flush_job *const call=(struct blorp_console_flush_job *)job;
-    |call->succeeded=blorp_console_flush(&call->error);
-    |}
-    |void blorp_console_flush_job_init(struct blorp_console_flush_job *call){
-    |*call=(struct blorp_console_flush_job){.job={.run=blorp_console_flush_run,.kind=BLORP_JOB_UNBOUNDED}};
-    |}
-    |/* print's and print_error's, which return nothing. */
-    |struct blorp_string_print_job {
-    |    struct blorp_blocking_job job;
-    |    const struct blorp_string *text;
-    |};
-    |static void blorp_string_print_run(struct blorp_blocking_job *job,int cancel){
-    |(void)cancel;
-    |(void)blorp_string_print(((struct blorp_string_print_job *)job)->text);
-    |}
-    |static void blorp_string_print_error_run(struct blorp_blocking_job *job,int cancel){
-    |(void)cancel;
-    |(void)blorp_string_print_error(((struct blorp_string_print_job *)job)->text);
-    |}
-    |void blorp_string_print_job_init(struct blorp_string_print_job *call,const struct blorp_string *text){
-    |*call=(struct blorp_string_print_job){.job={.run=blorp_string_print_run,.kind=BLORP_JOB_UNBOUNDED},.text=text};
-    |}
-    |void blorp_string_print_error_job_init(struct blorp_string_print_job *call,const struct blorp_string *text){
-    |*call=(struct blorp_string_print_job){.job={.run=blorp_string_print_error_run,.kind=BLORP_JOB_UNBOUNDED},.text=text};
     |}
     |

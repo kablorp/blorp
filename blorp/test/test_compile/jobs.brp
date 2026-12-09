@@ -1,0 +1,295 @@
+-- Native cases for natives on fibers (FIBERS_PLAN.md, landing 5c1): a blocking
+-- native that a fiber calls runs as its task's job on a blocking helper while
+-- the carrier runs other fibers, console users wait for admission one at a
+-- time, and a block's fibers run to their first wait before its beside. Each
+-- program compiles once within its ceiling, then runs its normal and its
+-- strict binary with exact stdout and stderr and a balanced report of exactly
+-- its strict allocations. Two programs run through the shell, which the
+-- harness's own runs cannot do: one is given standard input, the other a
+-- standard output whose reader has gone.
+import:
+    test: TestSuite
+    ../driver/harness:
+        CCompiler,
+        CompileCeiling,
+        NativeRun,
+        Program,
+        StrictReport(BalancedAllocations),
+        build_program,
+        fixture_program,
+        isolated,
+        reported,
+        run_expecting,
+        strict_leak_check,
+        verify_program
+    ../driver/reports: report_allocations
+
+
+private RUN_TIMEOUT_MS: Int = 10000
+
+
+private SHELL: String = "/bin/sh"
+
+
+-- macOS's default soft limit on open files, which many_captures starts under.
+private MACOS_DEFAULT_DESCRIPTORS: Int = 256
+
+
+-- The hard limit on open files that many_captures needs, since the pool raises
+-- the soft limit to it. Its 129 helpers hold two descriptors each and its 129
+-- captures two each while they wait, and more while they start their
+-- children: lowering the limit, runs on macOS sometimes failed at 560 and
+-- always passed from 570. 1,024 leaves room for the starts.
+private MANY_CAPTURES_HARD_DESCRIPTORS: Int = 1024
+
+
+-- Prints nothing when the hard limit on open files, which every run here
+-- inherits, is unlimited or at least $1, and otherwise says what it is.
+private HARD_LIMIT_CHECK: String =
+    |hard=$(ulimit -H -n)
+    |[ "$hard" = unlimited ] || [ "$hard" -ge "$1" ] || echo "many_captures needs a hard" \
+    |    "limit of at least $1 open files, since the pool raises its soft limit to it;" \
+    |    "this host's is $hard"
+
+
+-- Each ceiling is the compile's measured cost plus 15%.
+private OVERLAP_CEILING: CompileCeiling = { allocations = 193226 }
+private MANY_CAPTURES_CEILING: CompileCeiling = { allocations = 227810 }
+private DEBUG_LOG_CEILING: CompileCeiling = { allocations = 66589 }
+private CONSOLE_READERS_CEILING: CompileCeiling = { allocations = 120117 }
+private CLOSED_PIPE_CEILING: CompileCeiling = { allocations = 74747 }
+private FILE_READERS_CEILING: CompileCeiling = { allocations = 143307 }
+
+
+-- The lines console_readers is given: "line 0" to "line 1999".
+private READER_LINES: Int = 2000
+
+
+-- Runs the program, $1, with its standard output a pipe whose reader, `:`,
+-- exits at once, and prints the program's status on the shell's own output.
+private CLOSED_STDOUT: String = "exec 3>&1; (\"$1\" 3>&-; echo \"exit $?\" >&3) | :"
+
+
+-- A run through the shell: `script` runs with the binary as $1 and `stdin` as
+-- its standard input. The shell exits 0, and the program writes nothing to
+-- standard error but its strict report.
+record ShellCase {
+    script: String,
+    stdin: String,
+    stdout: String,
+    allocations: Int
+}
+
+
+-- What the run wrote to standard error is as `case` expects: nothing on the
+-- normal binary, and on the strict one a report of exactly its allocations.
+private pure func expected_stderr(
+    stderr: String,
+    strict: Bool,
+    case: ShellCase
+) -> Result[Void, String]:
+    if strict:
+        match report_allocations(stderr):
+            Err(error):
+                Err(error)
+            Ok(counted):
+                if counted == case.allocations:
+                    Ok(void)
+                else:
+                    Err("expected ${case.allocations} strict allocations; got ${counted}")
+    else if stderr == "":
+        Ok(void)
+    else:
+        Err("expected no stderr; got ${stderr}")
+
+
+private func run_shell_case(binary: String, strict: Bool, case: ShellCase) -> Result[Void, String]:
+    started ?= isolated(SHELL, ["-c", case.script, "sh", binary], RUN_TIMEOUT_MS)
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(
+        binary,
+        { started | stdin = Some(case.stdin), environment = environment },
+        0
+    )
+
+    _ ?= expected_stderr(ran.stderr, strict, case).map_err(
+        pure func(error: String) -> String: "${binary}: ${error}"
+    )
+
+    if ran.stdout == case.stdout:
+        Ok(void)
+    else:
+        Err("${binary}: expected stdout ${case.stdout}; got ${ran.stdout}")
+
+
+-- Builds the fixture with no runs of its own, then runs `case` on the normal
+-- binary and then the strict one.
+private func verify_shell_case(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program,
+    case: ShellCase
+) -> Result[Void, String]:
+    binaries ?= build_program(compiler, c_compiler, work_directory, program)
+    _ ?= run_shell_case(binaries.normal, False, case)
+
+    run_shell_case(binaries.strict, True, case)
+
+
+-- One run with `arguments` that prints `stdout` and `stderr`.
+private pure func run_given(
+    arguments: List[String],
+    descriptor_limit: Option[Int],
+    stdout: String,
+    stderr: String,
+    allocations: Int
+) -> List[NativeRun]:
+    [
+        {
+            label = None,
+            arguments = arguments,
+            directory = None,
+            descriptor_limit = descriptor_limit,
+            environment = {},
+            status = 0,
+            stdout = stdout,
+            stderr = stderr,
+            report = BalancedAllocations(allocations)
+        }
+    ]
+
+
+-- Ok when the hard limit on open files reaches `required`, or an error that
+-- names both.
+private func hard_descriptor_limit_reaches(required: Int) -> Result[Void, String]:
+    check ?= isolated(SHELL, ["-c", HARD_LIMIT_CHECK, "sh", required.to_string()], RUN_TIMEOUT_MS)
+    ran ?= run_expecting("the hard limit's check", check, 0)
+
+    if ran.stdout == "":
+        Ok(void)
+    else:
+        Err(ran.stdout)
+
+
+-- many_captures, once the hard limit can hold it.
+private func verify_many_captures(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    _ ?= hard_descriptor_limit_reaches(MANY_CAPTURES_HARD_DESCRIPTORS)
+
+    verify_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        fixture_program(
+            "jobs_many_captures",
+            "jobs/many_captures",
+            MANY_CAPTURES_CEILING,
+            run_given(
+                [work_directory],
+                Some(MACOS_DEFAULT_DESCRIPTORS),
+                "opened\n128 leaves waited together\n",
+                "",
+                1963
+            )
+        )
+    )
+
+
+private pure func reader_input() -> String:
+    var input = ""
+
+    for number in 0..READER_LINES:
+        input = "${input}line ${number}\n"
+
+    input
+
+
+func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
+    run_program = func(program: Program) -> Bool: reported(
+        verify_program(compiler, c_compiler, work_directory, program)
+    )
+
+    run_shell = func(program: Program, case: ShellCase) -> Bool: reported(
+        verify_shell_case(compiler, c_compiler, work_directory, program, case)
+    )
+
+    {
+        description = "Blorp natives on fibers",
+        tests = [
+            (
+                "one task's capture waits on a FIFO that another task's capture opens, each on its own helper",
+                func(): run_program(
+                    fixture_program(
+                        "jobs_overlap",
+                        "jobs/overlap",
+                        OVERLAP_CEILING,
+                        run_given([work_directory], None, "heard go\nsaid []\n", "", 52)
+                    )
+                )
+            ),
+            (
+                "more captures wait at once than macOS's default limit of open files holds, since the pool raises it",
+                func(): reported(verify_many_captures(compiler, c_compiler, work_directory))
+            ),
+            (
+                "two fibers' fold_lines and a fiber's read_chunk run as file read jobs, in a program with no whole-path read",
+                func(): run_program(
+                    fixture_program(
+                        "jobs_file_readers",
+                        "jobs/file_readers",
+                        FILE_READERS_CEILING,
+                        run_given([work_directory], None, "3 3 14\n", "", 29)
+                    )
+                )
+            ),
+            (
+                "a pure task beside a live fiber logs through debug.log's native in place",
+                func(): run_program(
+                    fixture_program(
+                        "jobs_debug_log_beside_fibers",
+                        "jobs/debug_log_beside_fibers",
+                        DEBUG_LOG_CEILING,
+                        run_given([], None, "hello fiber\n5 42\n", "traced 21\n", 5)
+                    )
+                )
+            ),
+            (
+                "four fibers reading lines each get whole lines, and every line reaches one of them",
+                func(): run_shell(
+                    fixture_program(
+                        "jobs_console_readers",
+                        "jobs/console_readers",
+                        CONSOLE_READERS_CEILING,
+                        []
+                    ),
+                    {
+                        script = "exec \"$1\"",
+                        stdin = reader_input(),
+                        stdout = "${READER_LINES} lines, each once and whole: True\n",
+                        allocations = 10015
+                    }
+                )
+            ),
+            (
+                "a fiber's print to a pipe whose reader has gone returns, and the program ends with its own status",
+                func(): run_shell(
+                    fixture_program(
+                        "jobs_print_closed_pipe",
+                        "jobs/print_closed_pipe",
+                        CLOSED_PIPE_CEILING,
+                        []
+                    ),
+                    { script = CLOSED_STDOUT, stdin = "", stdout = "exit 7\n", allocations = 2 }
+                )
+            )
+        ]
+    }

@@ -80,8 +80,9 @@ done.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
       ten decisions. Sub-landings 5a (the scheduler core), 5r (the kernel's
-      removal) and 5b (impure tasks as fibers, "5b results") have landed; 5c
-      to 5k follow. The 2026-12-07 refresh added
+      removal), 5b (impure tasks as fibers, "5b results") and 5c1 (natives
+      as generated jobs, console admission and choice 5's overlap, "5c1
+      results") have landed; 5c2 to 5k follow. The 2026-12-07 refresh added
       decisions 11 to 14 (`First`'s home, the scheduler natives' authority,
       whether 5f still deletes `Command.timeout`, and a task's permission
       scope), and Keith accepted them as recommended. Fiber safety's stack
@@ -90,8 +91,8 @@ done.
       "S3 results", "S4 results"). S3 found macOS's SIGPIPE killing pool
       programs that print to a closed pipe, fixed by `8f0299333`. S4 found
       that a nested `simulate` can run on its calling fiber with no refusal
-      loosened, which 5d takes. 5c, natives as generated jobs and
-      admission, is next.
+      loosened, which 5d takes. 5c2, S3's exit rules, idle helper
+      retirement and `jobs/child_mask`, is next.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

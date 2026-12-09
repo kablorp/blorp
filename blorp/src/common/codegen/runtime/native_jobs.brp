@@ -1,0 +1,271 @@
+-- Natives as their fiber's blocking jobs (FIBERS_PLAN.md, "Other natives"): the
+-- C a program with fiber blocks emits for each blocking native it calls,
+-- generated from system_job, system_symbol and system_signature (Keith,
+-- 2026-11-29), and for audio's waits and the prints from their rows here. Each
+-- job has S2's shape ("S2 results"): a struct that embeds struct
+-- blorp_blocking_job and holds the borrowed arguments and the caller's
+-- out-parameters, a run function, and a `_call` that runs the native in place
+-- off a fiber and as its task's job on one. A program without fiber blocks
+-- names each native itself and emits none of this. Emit selects and calls.
+import:
+    ../../analysis/namespace/builtins:
+        SystemParameter(IntParameter, StringParameter, StringListParameter, UInt8ListParameter),
+        SystemPayload(IntPayload, StringPayload, StringListPayload, UInt8ListPayload, VoidPayload),
+        system_signature
+    ../../syntax/syntax:
+        AudioDirectOperation(
+            AudioCloseOutput,
+            AudioOutputSampleRate,
+            AudioOutputChannels,
+            AudioOutputBufferFrames,
+            AudioWritableFrames,
+            AudioQueuedFrames,
+            AudioUnderruns,
+            AudioPushFrames,
+            AudioDrainOutput,
+            AudioPauseOutput,
+            AudioResumeOutput,
+            AudioClearOutput
+        ),
+        AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
+        SystemOperation
+    ./audio: audio_direct_symbol
+    ./system:
+        BlockingJob(Bounded, Unbounded, Cancellable, FileRead),
+        FileReadBody,
+        NativeListTypes,
+        SystemJob(InPlace, Blocking),
+        console_user,
+        file_read_body_symbol,
+        job_body_runtime,
+        system_job,
+        system_symbol
+
+
+-- A native that a call site names, as its job sees it.
+fixed union CalledNative:
+    SystemCallNative(SystemOperation)
+    AudioCallNative(AudioOperation)
+    PrintNative
+    PrintErrorNative
+
+
+-- A blocking native's call: its borrowed arguments, in order, and the payloads
+-- its out-parameters point to, success first, where a Void payload has none.
+record CallShape {
+    parameters: List[SystemParameter],
+    results: List[SystemPayload]
+}
+
+
+-- A blocking native's job. Only native_job makes one, from the native alone, so
+-- its kind, its admission and its shape are always the native's.
+private_create record NativeJob {
+    native: CalledNative,
+    kind: BlockingJob,
+    console_user: Bool, -- waits for console admission before its job (choice 4)
+    shape: CallShape
+}
+
+
+-- A field of a job's struct: its declared C type and its name.
+record JobField {
+    c_type: String,
+    name: String
+}
+
+
+-- The C function that runs `native` in place.
+pure func native_symbol(native: CalledNative) -> String:
+    match native:
+        SystemCallNative(operation): operation.system_symbol()
+        AudioCallNative(OpenOutput): "blorp_audio_open_output"
+        AudioCallNative(IsConnected): "blorp_audio_is_connected"
+        AudioCallNative(WaitOutput): "blorp_audio_wait_output"
+        AudioCallNative(DirectAudio(operation)): operation.audio_direct_symbol()
+        PrintNative: "blorp_string_print"
+        PrintErrorNative: "blorp_string_print_error"
+
+
+-- The C function a call of `native` names: in a program with fiber blocks, a
+-- blocking native's `_call`, which asks whether it runs on a fiber, and
+-- otherwise the native itself.
+pure func native_call_symbol(native: CalledNative, fiber_blocks: Bool) -> String:
+    if fiber_blocks:
+        match native.native_job():
+            Some(_): native.native_symbol() + "_call"
+            None: native.native_symbol()
+    else:
+        native.native_symbol()
+
+
+-- Audio's operations on a fiber, beside system_job, as audio_authority sits
+-- beside system_authority: the four that wait on the device are unbounded jobs
+-- of these shapes, and the ring's operations, which never wait, stay in place.
+-- A new operation is a compile error here.
+private pure func audio_wait_shape(operation: AudioOperation) -> Option[CallShape]:
+    match operation:
+        -- open_output returns a Result, as a system operation does.
+        OpenOutput:
+            Some({
+                parameters = [IntParameter, IntParameter, IntParameter],
+                results = [IntPayload, IntPayload]
+            })
+        -- The other waits take the output's handle.
+        WaitOutput | DirectAudio(AudioCloseOutput) | DirectAudio(AudioDrainOutput):
+            Some({ parameters = [IntParameter], results = [] })
+        IsConnected | DirectAudio(AudioOutputSampleRate) | DirectAudio(AudioOutputChannels) | DirectAudio(AudioOutputBufferFrames):
+            None
+        DirectAudio(AudioWritableFrames) | DirectAudio(AudioQueuedFrames) | DirectAudio(AudioUnderruns) | DirectAudio(AudioPushFrames):
+            None
+        DirectAudio(AudioPauseOutput) | DirectAudio(AudioResumeOutput) | DirectAudio(AudioClearOutput):
+            None
+
+
+private pure func parameter_c_type(parameter: SystemParameter, lists: NativeListTypes) -> String:
+    match parameter:
+        IntParameter: "int64_t"
+        StringParameter: "const struct blorp_string*"
+        StringListParameter: lists.strings
+        UInt8ListParameter: lists.bytes
+
+
+-- The pointee of a Result payload's out-parameter, which a Void payload has none of.
+private pure func payload_c_types(payload: SystemPayload, lists: NativeListTypes) -> List[String]:
+    match payload:
+        IntPayload: ["int64_t"]
+        StringPayload: ["struct blorp_string*"]
+        StringListPayload: [lists.strings]
+        UInt8ListPayload: [lists.bytes]
+        VoidPayload: []
+
+
+-- `native`'s job, or None when it runs in place on a fiber too. A system
+-- operation's shape is its signature's.
+pure func native_job(native: CalledNative) -> Option[NativeJob]:
+    match native:
+        SystemCallNative(operation):
+            match operation.system_job():
+                InPlace:
+                    None
+                Blocking(kind):
+                    signature = operation.system_signature()
+
+                    Some({
+                        native = native,
+                        kind = kind,
+                        console_user = operation.console_user(),
+                        shape = {
+                            parameters = signature.parameters,
+                            results = [signature.success, signature.error]
+                        }
+                    })
+        AudioCallNative(operation):
+            operation
+                .audio_wait_shape()
+                .map(
+                    pure func(shape: CallShape) -> NativeJob: {
+                        native = native,
+                        kind = Unbounded,
+                        console_user = False,
+                        shape = shape
+                    }
+                )
+        -- Choice 3: print and print_error are unbounded jobs on a fiber.
+        PrintNative | PrintErrorNative:
+            Some({
+                native = native,
+                kind = Unbounded,
+                console_user = False,
+                shape = { parameters = [StringParameter], results = [] }
+            })
+
+
+private pure func job_kind(job: BlockingJob) -> String:
+    match job:
+        Bounded: "BLORP_JOB_BOUNDED"
+        Unbounded: "BLORP_JOB_UNBOUNDED"
+        Cancellable(_): "BLORP_JOB_CANCELLABLE"
+        FileRead(_): "BLORP_JOB_FILE_READ"
+
+
+-- The job's C: its struct, its run on a helper, and its `_call`. The run calls
+-- a Cancellable body with the cancel, a FileRead body with the job and then the
+-- cancel, and a bounded or unbounded native as its own body. The `_call` parks
+-- only through blorp_task_run_job, after the job's address is in the pool,
+-- which keeps GCC 15's -Wdangling-pointer quiet ("S2 results").
+pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
+    symbol = job.native.native_symbol()
+
+    pointees = job.shape.results.fold(
+        [],
+        pure func(pointees: List[String], payload: SystemPayload) -> List[String]: pointees.concat(
+            payload.payload_c_types(lists)
+        )
+    )
+
+    -- The arguments, then the out-parameters.
+    var fields: List[JobField] = []
+
+    for (index, parameter) in job.shape.parameters.enumerate():
+        fields = fields.append({
+            c_type = parameter.parameter_c_type(lists),
+            name = "argument_${index}"
+        })
+
+    for (index, pointee) in pointees.enumerate():
+        fields = fields.append({ c_type = "${pointee}*", name = "result_${index}" })
+
+    declarations = fields.map(pure func(field: JobField) -> String: "${field.c_type} ${field.name}")
+    names = fields.map(pure func(field: JobField) -> String: field.name)
+    held = names.map(pure func(name: String) -> String: "self->${name}")
+    initializers = names.map(pure func(name: String) -> String: ".${name}=${name}")
+
+    (body, cancel_unused) = match job.kind:
+        Bounded | Unbounded:
+            ("${symbol}(${held.join(",")})", "(void)cancel;")
+        Cancellable(called):
+            ("${called}(${held.append("cancel").join(",")})", "")
+        FileRead(called):
+            (
+                "${called.file_read_body_symbol()}(${held.append("job").append("cancel").join(",")})",
+                ""
+            )
+
+    run = if job.console_user:
+        "blorp_task_run_console_job"
+    else:
+        "blorp_task_run_job"
+
+    [
+        "struct ${symbol}_job{struct blorp_blocking_job job;${declarations.join(";")};uint8_t ok;};",
+        "static void ${symbol}_job_run(struct blorp_blocking_job *job,int cancel){",
+        "struct ${symbol}_job *const self=(struct ${symbol}_job *)job;${cancel_unused}",
+        "self->ok=${body};",
+        "}",
+        "static uint8_t ${symbol}_call(${declarations.join(",")}){",
+        "struct blorp_task *const task=blorp_task_current();",
+        "if(task==NULL)return ${symbol}(${names.join(",")});",
+        "struct ${symbol}_job self={.job={.run=${symbol}_job_run,.kind=${job.kind.job_kind()}},${initializers.join(",")}};",
+        "${run}(task,&self.job);",
+        "return self.ok;",
+        "}\n"
+    ].join("\n")
+
+
+-- The C a program with fiber blocks emits for `jobs`: the bodies its file
+-- reads need, then each job.
+pure func native_jobs_runtime(jobs: List[NativeJob], lists: NativeListTypes) -> String:
+    var bodies: List[FileReadBody] = []
+
+    for job in jobs:
+        match job.kind:
+            FileRead(body): bodies = bodies.append(body)
+            Bounded | Unbounded | Cancellable(_): void
+
+    (
+        bodies.job_body_runtime(lists)
+        + jobs
+            .map(pure func(job: NativeJob) -> String: job.native_job_runtime(lists))
+            .join("")
+    )

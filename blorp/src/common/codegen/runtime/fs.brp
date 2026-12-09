@@ -1521,38 +1521,55 @@ FS_CLOSE_RUNTIME: String =
         |
 
 
--- The four file reads as blocking jobs (`system_job`'s FileRead; runtime/blocking.brp).
--- A body is its native's shape plus the job and, last, the cancel. It classifies
--- as its native does, leaves the cap once it finds a stream, and then reads with
--- the cancel, so only a file's read counts against the cap. A whole-path read
--- closes the descriptor it opened; a reader's body closes nothing. It is a
--- fragment of its own because it calls the pool, which a program that reads a
--- file without a fiber has no use for. It comes after BLOCKING_RUNTIME and every
--- fs read fragment, and nothing emits it yet: landing 5 is its first user.
-pure func fs_jobs_runtime(string_list_type: String, byte_list_type: String) -> String:
-    |/* Whether a read of `source` can wait without bound, so that its job leaves the cap. */
-    |static int blorp_fs_source_is_stream(enum blorp_fs_source source){
-    |return source==BLORP_FS_SOURCE_FIFO||source==BLORP_FS_SOURCE_STREAM;
-    |}
-    |/* The whole-path reads' open and read, with the job's one uncap between them. */
-    |static int64_t blorp_fs_read_path_job(const struct blorp_string *path,struct blorp_blocking_job *job,int cancel,char **contents,size_t *length,uint8_t *cancelled){
-    |int descriptor;
-    |enum blorp_fs_source source;
-    |int64_t failure=blorp_fs_open_reading(path,&descriptor,&source);
-    |if(failure!=0){return failure;}
-    |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
-    |failure=blorp_fs_read_descriptor(descriptor,source,cancel,contents,length,cancelled);
-    |(void)close(descriptor);
-    |return failure;
-    |}
-    |uint8_t blorp_fs_read_text_body(const struct blorp_string *path,struct blorp_string **text,int64_t *error,struct blorp_blocking_job *job,int cancel){
-    |char *contents=NULL;
-    |size_t length=0;
-    |uint8_t cancelled=0;
-    |const int64_t failure=blorp_fs_read_path_job(path,job,cancel,&contents,&length,&cancelled);
-    |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
-    |return blorp_fs_text_from_contents(contents,length,cancelled,text,error);
-    |}
+-- The four file reads as blocking jobs (system.brp's FileRead, and
+-- runtime/blocking.brp). A body is its native's shape plus the job and, last,
+-- the cancel. It classifies as its native does, leaves the cap once it finds a
+-- stream, and then reads with the cancel, so only a file's read counts against
+-- the cap. A whole-path read closes the descriptor it opened; a reader's body
+-- closes nothing. Each body is a fragment of its own, which only a program with
+-- fiber blocks emits, since it calls the pool, after BLOCKING_RUNTIME and every
+-- fs read fragment. This one comes first, since every body calls it.
+FS_READ_JOB_RUNTIME: String =
+    raw
+        |/* Whether a read of `source` can wait without bound, so that its job leaves the cap. */
+        |static int blorp_fs_source_is_stream(enum blorp_fs_source source){
+        |return source==BLORP_FS_SOURCE_FIFO||source==BLORP_FS_SOURCE_STREAM;
+        |}
+        |
+
+
+-- Only the whole-path reads' bodies call this, and only their natives select
+-- FS_READ_RUNTIME, which defines blorp_fs_read_descriptor.
+FS_READ_PATH_JOB_RUNTIME: String =
+    raw
+        |/* The whole-path reads' open and read, with the job's one uncap between them. */
+        |static int64_t blorp_fs_read_path_job(const struct blorp_string *path,struct blorp_blocking_job *job,int cancel,char **contents,size_t *length,uint8_t *cancelled){
+        |int descriptor;
+        |enum blorp_fs_source source;
+        |int64_t failure=blorp_fs_open_reading(path,&descriptor,&source);
+        |if(failure!=0){return failure;}
+        |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
+        |failure=blorp_fs_read_descriptor(descriptor,source,cancel,contents,length,cancelled);
+        |(void)close(descriptor);
+        |return failure;
+        |}
+        |
+
+
+FS_READ_TEXT_BODY_RUNTIME: String =
+    raw
+        |uint8_t blorp_fs_read_text_body(const struct blorp_string *path,struct blorp_string **text,int64_t *error,struct blorp_blocking_job *job,int cancel){
+        |char *contents=NULL;
+        |size_t length=0;
+        |uint8_t cancelled=0;
+        |const int64_t failure=blorp_fs_read_path_job(path,job,cancel,&contents,&length,&cancelled);
+        |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
+        |return blorp_fs_text_from_contents(contents,length,cancelled,text,error);
+        |}
+        |
+
+
+pure func fs_read_bytes_body_runtime(byte_list_type: String) -> String:
     |uint8_t blorp_fs_read_bytes_body(const struct blorp_string *path,${byte_list_type} *bytes,int64_t *error,struct blorp_blocking_job *job,int cancel){
     |char *contents=NULL;
     |size_t length=0;
@@ -1561,17 +1578,27 @@ pure func fs_jobs_runtime(string_list_type: String, byte_list_type: String) -> S
     |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
     |return blorp_fs_bytes_from_contents(contents,length,bytes);
     |}
+    |
+
+
+-- `source` starts set, since GCC 15 with a high -finline-limit reads it as
+-- used before blorp_fs_reader_source sets it (FIBERS_PLAN.md, "S2 results").
+pure func fs_next_lines_body_runtime(string_list_type: String) -> String:
     |uint8_t blorp_fs_next_lines_body(int64_t descriptor,const struct blorp_string *carried,${string_list_type} *lines,int64_t *error,struct blorp_blocking_job *job,int cancel){
     |if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_errno_code_within(EBADF,BLORP_FS_READ_KINDS);return BLORP_FS_FAILED;}
-    |enum blorp_fs_source source;
+    |enum blorp_fs_source source=BLORP_FS_SOURCE_FILE;
     |const int64_t failure=blorp_fs_reader_source((int)descriptor,&source);
     |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
     |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}
     |return blorp_fs_next_lines_reading((int)descriptor,source,cancel,carried,lines,error);
     |}
+    |
+
+
+pure func fs_read_chunk_body_runtime(byte_list_type: String) -> String:
     |uint8_t blorp_fs_read_chunk_body(int64_t descriptor,${byte_list_type} *bytes,int64_t *error,struct blorp_blocking_job *job,int cancel){
     |if(!blorp_fs_is_descriptor(descriptor)){*error=blorp_fs_other_os_code(EBADF);return BLORP_FS_FAILED;}
-    |enum blorp_fs_source source;
+    |enum blorp_fs_source source=BLORP_FS_SOURCE_FILE;
     |const int64_t failure=blorp_fs_reader_source((int)descriptor,&source);
     |if(failure!=0){*error=failure;return BLORP_FS_FAILED;}
     |if(blorp_fs_source_is_stream(source)){blorp_blocking_uncap(job);}

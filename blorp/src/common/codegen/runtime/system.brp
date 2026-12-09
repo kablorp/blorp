@@ -77,7 +77,13 @@ import:
         FS_CREATE_TEMPORARY_DIRECTORY_RUNTIME,
         FS_OPEN_READ_RUNTIME,
         fs_next_lines_runtime,
-        FS_CLOSE_RUNTIME
+        FS_CLOSE_RUNTIME,
+        FS_READ_JOB_RUNTIME,
+        FS_READ_PATH_JOB_RUNTIME,
+        FS_READ_TEXT_BODY_RUNTIME,
+        fs_read_bytes_body_runtime,
+        fs_next_lines_body_runtime,
+        fs_read_chunk_body_runtime
     ./process:
         PROCESS_HELPERS_RUNTIME,
         PROCESS_LAUNCH_RUNTIME,
@@ -204,17 +210,42 @@ pure func system_symbol(operation: SystemOperation) -> String:
         TerminalSize: "blorp_terminal_size"
 
 
--- How a system operation's call runs once a fiber makes it a blocking job
--- (BLOCKING_RUNTIME's kinds). Landing 5's emitter generates each job from this
--- and the operation's one shape (system_symbol). A body has the native's shape
--- plus a trailing `int cancel`; a file read's adds `struct blorp_blocking_job
--- *job` before it, so that it can leave the cap.
+-- How a system operation's call runs on a fiber (FIBERS_PLAN.md, "The C
+-- runtime"): in place, or as a blocking job that native_jobs.brp generates from
+-- this and the operation's one shape (system_symbol).
 union SystemJob:
     InPlace -- never waits on a device or the file system
+    Blocking(BlockingJob)
+
+
+-- A blocking job's kind (BLOCKING_RUNTIME's). A body has the native's shape plus
+-- a trailing `int cancel`; a file read's adds `struct blorp_blocking_job *job`
+-- before it, so that it can leave the cap.
+union BlockingJob:
     Bounded -- counts against the cap, and may queue
     Unbounded -- may wait without bound, never queues, and runs to its end
-    Cancellable(String) -- its body, which waits beside the cancel
-    FileRead(String) -- its body, which classifies, and leaves the cap on a stream
+    -- Its body, which waits beside the cancel, is this C function, defined beside
+    -- its native in the fragment every program that calls it emits.
+    Cancellable(String)
+    FileRead(FileReadBody) -- its body classifies, and leaves the cap on a stream
+
+
+-- A file read's job body. It calls the pool to leave the cap, so only a program
+-- with fiber blocks emits it, after the pool and the fs fragments. Its C symbol
+-- and its fragment both follow from it (file_read_body_symbol, job_body_runtime).
+fixed union FileReadBody:
+    FileReadTextBody
+    FileReadBytesBody
+    FileNextLinesBody
+    FileReadChunkBody
+
+
+pure func file_read_body_symbol(body: FileReadBody) -> String:
+    match body:
+        FileReadTextBody: "blorp_fs_read_text_body"
+        FileReadBytesBody: "blorp_fs_read_bytes_body"
+        FileNextLinesBody: "blorp_fs_next_lines_body"
+        FileReadChunkBody: "blorp_fs_read_chunk_body"
 
 
 -- The kind of job each operation is, and why (CONCURRENCY_PLAN.md, "Landing 4h
@@ -222,45 +253,65 @@ union SystemJob:
 pure func system_job(operation: SystemOperation) -> SystemJob:
     match operation:
         FsReadText:
-            FileRead("blorp_fs_read_text_body")
+            Blocking(FileRead(FileReadTextBody))
         FsReadBytes:
-            FileRead("blorp_fs_read_bytes_body")
+            Blocking(FileRead(FileReadBytesBody))
         FsNextLines:
-            FileRead("blorp_fs_next_lines_body")
+            Blocking(FileRead(FileNextLinesBody))
         FsReadChunk:
-            FileRead("blorp_fs_read_chunk_body")
+            Blocking(FileRead(FileReadChunkBody))
         ConsoleReadLine:
-            Cancellable("blorp_console_read_line_cancellable")
+            Blocking(Cancellable("blorp_console_read_line_cancellable"))
         ConsoleReadExact:
-            Cancellable("blorp_console_read_exact_cancellable")
+            Blocking(Cancellable("blorp_console_read_exact_cancellable"))
         -- The third reader of the console's buffer, waiting beside the cancel as
         -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
         TerminalReadInput:
-            Cancellable("blorp_terminal_read_input_cancellable")
+            Blocking(Cancellable("blorp_terminal_read_input_cancellable"))
         -- They may wait without bound and nothing cancels them yet (landing 5
         -- makes capture and run cancellable, and sleep a park). Fault and
         -- exit_interrupted write to standard error and output, which can block.
         ProcessCapture | ProcessRun | ProcessFault | ProcessExitInterrupted:
-            Unbounded
+            Blocking(Unbounded)
         ConsoleWrite | ConsoleWriteError | ConsoleFlush | ClockSleep:
-            Unbounded
+            Blocking(Unbounded)
         -- Each flushes standard output first, which can block, and entry waits for
         -- the foreground, or for a stop in flight after a leave.
         TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave:
-            Unbounded
+            Blocking(Unbounded)
         -- They never wait on a device or the file system; the size is one ioctl.
         RandomSeed | ClockElapsed | TerminalSize:
             InPlace
         -- The file system: a write replaces a regular file through a new one beside
         -- it and refuses anything else, and an open never waits for a FIFO's writer.
         CurrentDirectory | ProcessFindProgram | FsOpenRead | FsClose | FsEntryKind | FsListDirectory:
-            Bounded
+            Blocking(Bounded)
         FsWriteText | FsWriteBytes | FsWriterBegin | FsWriterWriteAll | FsWriterFinish | FsWriterDiscard:
-            Bounded
+            Blocking(Bounded)
         FsCreateDirectory | FsCreateDirectories | FsRemoveFile | FsRemoveDirectory | FsRename:
-            Bounded
+            Blocking(Bounded)
         FsRemoveDirectoryTree | FsCreateTemporaryDirectory:
-            Bounded
+            Blocking(Bounded)
+
+
+-- Whether an operation is a console user (choice 4): on a fiber its call waits
+-- for console admission before its job, so one user at a time reads the
+-- console's input or lends the terminal to a child. A new operation is a
+-- compile error here.
+pure func console_user(operation: SystemOperation) -> Bool:
+    match operation:
+        ConsoleReadLine | ConsoleReadExact | TerminalReadInput | ProcessRun:
+            True
+        CurrentDirectory | ProcessCapture | ProcessFindProgram | ProcessFault | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
+            False
+        FsReadText | FsReadBytes | FsWriteText | FsWriteBytes | FsEntryKind | FsListDirectory | FsCreateDirectory | FsCreateDirectories:
+            False
+        FsRemoveFile | FsRemoveDirectory | FsRename | FsRemoveDirectoryTree | FsCreateTemporaryDirectory | FsOpenRead | FsNextLines | FsClose:
+            False
+        FsReadChunk | FsWriterBegin | FsWriterWriteAll | FsWriterFinish | FsWriterDiscard | ConsoleWrite | ConsoleWriteError | ConsoleFlush:
+            False
+        TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave | TerminalSize:
+            False
 
 
 -- C that more than one system operation's fragment calls, emitted once, in
@@ -535,3 +586,30 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
             }
         TerminalSize:
             { fragment = TERMINAL_SIZE_RUNTIME, shared = [FsHelpers] }
+
+
+-- The C of `bodies`, the file reads' job bodies a program with fiber blocks
+-- needs, for after the pool and every native's fragment: the shared C each body
+-- calls, once, then each body. Only the whole-path reads call
+-- blorp_fs_read_path_job, which needs their natives' fragment.
+pure func job_body_runtime(bodies: List[FileReadBody], lists: NativeListTypes) -> String:
+    var shared = FS_READ_JOB_RUNTIME
+    var fragments: List[String] = []
+
+    for body in bodies:
+        match body:
+            FileReadTextBody:
+                shared = FS_READ_JOB_RUNTIME + FS_READ_PATH_JOB_RUNTIME
+                fragments = fragments.append(FS_READ_TEXT_BODY_RUNTIME)
+            FileReadBytesBody:
+                shared = FS_READ_JOB_RUNTIME + FS_READ_PATH_JOB_RUNTIME
+                fragments = fragments.append(fs_read_bytes_body_runtime(lists.bytes))
+            FileNextLinesBody:
+                fragments = fragments.append(fs_next_lines_body_runtime(lists.strings))
+            FileReadChunkBody:
+                fragments = fragments.append(fs_read_chunk_body_runtime(lists.bytes))
+
+    if fragments.is_empty():
+        ""
+    else:
+        shared + fragments.join("")

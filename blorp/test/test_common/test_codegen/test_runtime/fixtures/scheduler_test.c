@@ -1,5 +1,5 @@
 /* Native probe of SCHEDULER_RUNTIME, built with the unmodified production fragments: scopes, spawn and join, the
- * carrier, wakes from helpers through the inbox, and the refusals. The suite writes memory_runtime.c, thread_runtime.c,
+ * carrier, wakes from helpers through the inbox, console admission, choice 5's entry, and the refusals. The suite writes memory_runtime.c, thread_runtime.c,
  * fiber_runtime.c, process_helpers_runtime.c, blocking_runtime.c and scheduler_runtime.c. Each case is the only argument.
  * A case that passes returns the strict leak check's status and prints only its report; a refusal stops the program. */
 #define _POSIX_C_SOURCE 200809L
@@ -45,7 +45,23 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 #include "fiber_runtime.c"
 #include "process_helpers_runtime.c"
 #include "blocking_runtime.c"
+/* The scheduler submits through this, which completes a job whose run is ended_at_submit at once, on the submitting
+ * fiber, so its park finds its wait already ended and yields; every other job goes to the pool. */
+static void ended_at_submit(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+}
+static void probe_submit(struct blorp_blocking_job *job) {
+    if (job->run != ended_at_submit) {
+        blorp_blocking_submit(job);
+        return;
+    }
+    job->run(job, -1);
+    assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_COMPLETED) == BLORP_WAIT_WOKEN);
+}
+#define blorp_blocking_submit probe_submit
 #include "scheduler_runtime.c"
+#undef blorp_blocking_submit
 #undef mmap
 #undef mprotect
 
@@ -276,6 +292,174 @@ static int helper_wake(void) {
     return blorp_memory_finish(0);
 }
 
+/* ---- console admission ---------------------------------------------------------------------- */
+
+/* READERS console users, each READS jobs in turn: no two of their jobs run at once, the first round is admitted in the
+ * order the users arrived, and each user finds admission passed on, or released, when it resumes after its job, so
+ * the next user's job never waited for it to resume. */
+enum { READERS = 6, READS = 300, READ_JITTER = 0xFFF };
+struct reader {
+    struct blorp_blocking_job job; /* first, so that the job's run finds its reader */
+    struct blorp_task task;
+    uint64_t random;
+    int index;
+};
+static atomic_int reading;  /* console jobs running now */
+static atomic_int admitted; /* console jobs run so far */
+static int first_round[READERS];
+static void read_job(struct blorp_blocking_job *job, int cancel) {
+    (void)cancel;
+    struct reader *const self = (struct reader *)job;
+    if (atomic_fetch_add(&reading, 1) != 0) {
+        fprintf(stderr, "two console jobs ran at once\n");
+        _exit(1);
+    }
+    const int order = atomic_fetch_add(&admitted, 1);
+    if (order < READERS) first_round[order] = self->index;
+    jitter(&self->random, READ_JITTER);
+    atomic_fetch_sub(&reading, 1);
+}
+static void reader_entry(void *argument) {
+    struct reader *const self = argument;
+    for (int round = 0; round < READS; round++) {
+        self->job = (struct blorp_blocking_job){.run = read_job, .kind = BLORP_JOB_CANCELLABLE};
+        jitter(&self->random, READ_JITTER);
+        blorp_task_run_console_job(&self->task, &self->job);
+        assert(blorp_admission.holder != &self->task);
+    }
+}
+static int admission_order(void) {
+    static struct reader readers[READERS];
+    blorp_blocking_start();
+    alarm(ALARM_SECONDS);
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < READERS; index++) {
+        readers[index].random = RANDOM_SEED * (uint64_t)(index + 1);
+        readers[index].index = index;
+        blorp_scope_start(&scope, &readers[index].task, reader_entry, &readers[index]);
+    }
+    blorp_scope_wait(&scope);
+    assert(atomic_load(&admitted) == READERS * READS);
+    for (int index = 0; index < READERS; index++) assert(first_round[index] == index);
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL);
+    return blorp_memory_finish(0);
+}
+
+/* The holder's park finds its job's wait already ended and yields, and admission passes on there: the first user's job
+ * runs on the pool until both others wait for admission; the second's job ends at its submit; the third must then be
+ * admitted before the second resumes, or it waits for good and the carrier stops the program. */
+static pthread_mutex_t arrivals_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t arrivals_changed = PTHREAD_COND_INITIALIZER;
+static int arrivals;
+struct user {
+    struct blorp_blocking_job job;
+    struct blorp_task task;
+    int index;
+};
+static struct user users[3];
+static void held_until_both_wait(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    pthread_mutex_lock(&arrivals_lock);
+    while (arrivals < 2) pthread_cond_wait(&arrivals_changed, &arrivals_lock);
+    pthread_mutex_unlock(&arrivals_lock);
+}
+/* Each arrival is counted before its user waits for admission; the carrier routes the first job's completion only
+ * when it next looks for work, after the user that counted last has parked. */
+static void user_entry(void *argument) {
+    struct user *const self = argument;
+    if (self->index > 0) {
+        pthread_mutex_lock(&arrivals_lock);
+        arrivals++;
+        pthread_cond_signal(&arrivals_changed);
+        pthread_mutex_unlock(&arrivals_lock);
+    }
+    self->job = (struct blorp_blocking_job){.run = self->index == 0 ? held_until_both_wait : ended_at_submit,
+                                            .kind = BLORP_JOB_CANCELLABLE};
+    blorp_task_run_console_job(&self->task, &self->job);
+    /* The third user left the queue, admitted, when the second's park yielded. */
+    if (self->index == 1) assert(blorp_admission.holder != &self->task && blorp_admission.waiting.head == NULL);
+}
+/* Three users, each running `entry`, in one block. */
+static void run_users(void (*entry)(void *)) {
+    blorp_blocking_start();
+    alarm(ALARM_SECONDS);
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < 3; index++) {
+        users[index].index = index;
+        blorp_scope_start(&scope, &users[index].task, entry, &users[index]);
+    }
+    blorp_scope_wait(&scope);
+}
+static int admission_yielded(void) {
+    run_users(user_entry);
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL);
+    return blorp_memory_finish(0);
+}
+
+/* ---- choice 5's entry -------------------------------------------------------------------------- */
+
+/* A block of STARTED tasks and beside, off a fiber and on one: each task but the last marks that it ran and waits on
+ * a job that beside releases, and the last finishes without waiting, so beside finds every job submitted and the last
+ * task counted out. Beside running first would find none marked. */
+enum { STARTED = 4 };
+struct starter {
+    struct blorp_blocking_job job;
+    struct blorp_task task;
+    int index;
+};
+static int released; /* under arrivals_lock, as admission_yielded's arrivals are */
+static int reached;
+static void held_until_released(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    pthread_mutex_lock(&arrivals_lock);
+    while (!released) pthread_cond_wait(&arrivals_changed, &arrivals_lock);
+    pthread_mutex_unlock(&arrivals_lock);
+}
+static void set_released(int value) {
+    pthread_mutex_lock(&arrivals_lock);
+    released = value;
+    pthread_cond_broadcast(&arrivals_changed);
+    pthread_mutex_unlock(&arrivals_lock);
+}
+static void starter_entry(void *argument) {
+    struct starter *const self = argument;
+    reached++;
+    if (self->index == STARTED - 1) return;
+    self->job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_UNBOUNDED};
+    blorp_task_run_job(&self->task, &self->job);
+}
+static void block_with_beside(void *argument) {
+    (void)argument;
+    struct starter starters[STARTED];
+    reached = 0;
+    set_released(0);
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < STARTED; index++) {
+        starters[index].index = index;
+        blorp_scope_start(&scope, &starters[index].task, starter_entry, &starters[index]);
+    }
+    blorp_scope_run_started(&scope);
+    /* Beside. */
+    assert(reached == STARTED && scope.children == STARTED - 1);
+    assert(starters[STARTED - 1].task.fiber == NULL);
+    set_released(1);
+    blorp_scope_wait(&scope);
+}
+static int started_first(void) {
+    blorp_blocking_start();
+    alarm(ALARM_SECONDS);
+    block_with_beside(NULL);
+    struct blorp_task task;
+    run_in_scope(&task, block_with_beside, NULL);
+    assert(atomic_load(&blorp_scheduler.live) == 0 && blorp_scheduler.jobs == 0);
+    return blorp_memory_finish(0);
+}
+
 /* ---- the lazy carrier ---------------------------------------------------------------------- */
 
 static void note_thread(void *argument) { *(pthread_t *)argument = pthread_self(); }
@@ -348,6 +532,18 @@ static void join_nothing(void *argument) {
     run_in_scope(&task, nothing, NULL);
 }
 static void expect_current(void *argument) { assert(blorp_task_current() == argument); }
+/* The second of three console users waits for admission; the third ends that wait and then releases the first user's
+ * job, whose completion passes admission to a wait another party ended. */
+static void end_admission_wait(void *argument) {
+    struct user *const self = argument;
+    if (self->index == 2) {
+        (void)blorp_wait_end(users[1].task.fiber, users[1].task.admission, 0);
+        set_released(1);
+        return;
+    }
+    self->job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_CANCELLABLE};
+    blorp_task_run_console_job(&self->task, &self->job);
+}
 
 int main(int argc, char **argv) {
     blorp_memory_start();
@@ -364,6 +560,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "finish_on_carrier") == 0) return finish_on_carrier();
     if (strcmp(mode, "helper_wake") == 0) return helper_wake();
     if (strcmp(mode, "lazy_carrier") == 0) return lazy_carrier();
+    if (strcmp(mode, "admission_order") == 0) return admission_order();
+    if (strcmp(mode, "admission_yielded") == 0) return admission_yielded();
+    if (strcmp(mode, "started_first") == 0) return started_first();
     /* The rest must stop the program with a message. */
     alarm(ALARM_SECONDS);
     struct blorp_task task;
@@ -383,6 +582,8 @@ int main(int argc, char **argv) {
         blorp_scope_start(&scope, &tasks[0], nothing, NULL);
         blorp_scope_start(&other, &tasks[1], join_nothing, NULL);
         blorp_scope_wait(&scope);
+    } else if (strcmp(mode, "admission_lost") == 0) {
+        run_users(end_admission_wait);
     } else if (strcmp(mode, "map_limit_message") == 0) {
         static struct blorp_task tasks[4];
         protects_left = 3;

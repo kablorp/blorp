@@ -1,0 +1,435 @@
+/* The system job table's run table (FIBERS_PLAN.md, "S2 results"), adapted from spike S2's driver: each case calls
+ * generated `_call`s, which run the native in place off a fiber and as the task's job on one. The suite writes
+ * system_job_runtime.c: every native's fragment, the scheduler, every generated job, and probe_bytes and
+ * probe_strings, the byte and String list types.
+ *   system_job_test cases                     lists the cases
+ *   system_job_test run CASE inplace|job DIR  prints the case's result, which must be the same in both modes, in a DIR
+ *                                             of its own; on a fiber each case runs at least one job on a helper */
+#include "system_job_runtime.c"
+#include <assert.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+
+/* ---- values ---------------------------------------------------------------------------------------------------- */
+
+static probe_bytes bytes_of(const void *data, size_t length) {
+    probe_bytes result = blorp_memory_allocate(sizeof *result + length);
+    assert(result != NULL);
+    atomic_init(&result->references, 1);
+    result->length = (int64_t)length;
+    result->capacity = length;
+    if (length > 0) memcpy(result->values, data, length);
+    return result;
+}
+static struct blorp_string *text_of(const char *text) { return blorp_string_from_bytes(text, (int64_t)strlen(text)); }
+static struct blorp_string *path_in(const char *directory, const char *name) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    return text_of(buffer);
+}
+
+static char summary[8192];
+static size_t summary_length;
+static void note(const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    summary_length += (size_t)vsnprintf(summary + summary_length, sizeof summary - summary_length, format, arguments);
+    va_end(arguments);
+}
+/* Text on one line: a byte outside printable ASCII is its hex escape. */
+static void note_text(const char *text, size_t length) {
+    for (size_t index = 0; index < length; index++) {
+        const unsigned char byte = (unsigned char)text[index];
+        if (byte < 0x20 || byte > 0x7e) note("\\x%02x", byte);
+        else note("%c", byte);
+    }
+}
+static void note_bytes(probe_bytes value) {
+    note("bytes[");
+    for (int64_t index = 0; index < value->length; index++) note("%02x", value->values[index]);
+    note("]");
+}
+static void note_strings(probe_strings value) {
+    note("strings[");
+    for (int64_t index = 0; index < value->length; index++) {
+        if (index > 0) note("|");
+        note_text(value->values[index]->bytes, (size_t)value->values[index]->length);
+    }
+    note("]");
+}
+static void note_status(uint8_t ok, int64_t error) {
+    if (ok) note("ok");
+    else note("err=%lld", (long long)error);
+}
+/* A file's text, or that it is absent, read with stdio so that a write's effect is seen without the natives. */
+static void note_file(const char *directory, const char *name) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    FILE *file = fopen(buffer, "rb");
+    if (file == NULL) {
+        note(" %s:absent", name);
+        return;
+    }
+    char text[256];
+    const size_t length = fread(text, 1, sizeof text - 1, file);
+    fclose(file);
+    note(" %s:[", name);
+    note_text(text, length);
+    note("]");
+}
+static void note_exists(const char *directory, const char *name) {
+    char buffer[1024];
+    struct stat status;
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    note(" %s:%s", name, stat(buffer, &status) == 0 ? (S_ISDIR(status.st_mode) ? "dir" : "file") : "absent");
+}
+
+/* ---- fixtures: plain stdio, so that the natives under test make no part of them ------------------------------------ */
+
+static void make_file(const char *directory, const char *name, const char *text) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    FILE *file = fopen(buffer, "wb");
+    assert(file != NULL);
+    fputs(text, file);
+    fclose(file);
+}
+static void make_directory(const char *directory, const char *name) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    assert(mkdir(buffer, 0777) == 0);
+}
+static void prepare(const char *directory) {
+    make_file(directory, "r.txt", "alpha\nbeta\ngamma");
+    make_file(directory, "old.txt", "old");
+    make_file(directory, "gone.txt", "gone");
+    make_directory(directory, "list");
+    make_file(directory, "list/a", "1");
+    make_file(directory, "list/b", "2");
+    make_directory(directory, "emptied");
+    make_directory(directory, "tree");
+    make_directory(directory, "tree/sub");
+    make_file(directory, "tree/sub/f", "x");
+    make_directory(directory, "parent");
+}
+/* Descriptor `target` becomes a file of the directory holding `text`, or an empty one to write to. */
+static void redirect_from(int target, const char *directory, const char *name, const char *text) {
+    char buffer[1024];
+    snprintf(buffer, sizeof buffer, "%s/%s", directory, name);
+    FILE *file = fopen(buffer, "w+b");
+    assert(file != NULL);
+    fputs(text, file);
+    fflush(file);
+    assert(fseek(file, 0, SEEK_SET) == 0);
+    assert(dup2(fileno(file), target) == target);
+    fclose(file);
+}
+
+/* ---- the cases -------------------------------------------------------------------------------------------------- */
+
+#define CASE(name) static void case_##name(const char *directory)
+
+CASE(current_directory) {
+    (void)directory;
+    struct blorp_string *value = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_system_current_directory_call(&value, &error);
+    note_status(ok, error);
+    if (ok) {
+        char expected[1024];
+        assert(getcwd(expected, sizeof expected) != NULL);
+        note(" matches_getcwd=%d", (int64_t)strlen(expected) == value->length && memcmp(expected, value->bytes, (size_t)value->length) == 0);
+        blorp_string_release(value);
+    }
+}
+CASE(process_find_program) {
+    (void)directory;
+    struct blorp_string *name = text_of("sh"), *value = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_process_find_program_call(name, &value, &error);
+    note_status(ok, error);
+    if (ok) {
+        note(" ");
+        note_text(value->bytes, (size_t)value->length);
+        blorp_string_release(value);
+    }
+    blorp_string_release(name);
+}
+CASE(fs_read_text) {
+    struct blorp_string *path = path_in(directory, "r.txt"), *missing = path_in(directory, "none.txt"), *value = NULL;
+    int64_t error = 0;
+    uint8_t ok = blorp_fs_read_text_call(path, &value, &error);
+    note_status(ok, error);
+    if (ok) {
+        note(" ");
+        note_text(value->bytes, (size_t)value->length);
+        blorp_string_release(value);
+    }
+    ok = blorp_fs_read_text_call(missing, &value, &error);
+    note(" missing:");
+    note_status(ok, error);
+    blorp_string_release(path);
+    blorp_string_release(missing);
+}
+CASE(fs_read_bytes) {
+    struct blorp_string *path = path_in(directory, "r.txt");
+    probe_bytes value = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_fs_read_bytes_call(path, &value, &error);
+    note_status(ok, error);
+    if (ok) {
+        note_bytes(value);
+        blorp_list_drop_0_b(value);
+    }
+    blorp_string_release(path);
+}
+CASE(fs_write) {
+    struct blorp_string *text_path = path_in(directory, "w.txt"), *bytes_path = path_in(directory, "w.bin"), *text = text_of("written\n");
+    probe_bytes data = bytes_of("\x01\x02\x03", 3);
+    int64_t error = 0;
+    note_status(blorp_fs_write_text_call(text_path, text, &error), error);
+    note_status(blorp_fs_write_bytes_call(bytes_path, data, &error), error);
+    note_file(directory, "w.txt");
+    note_file(directory, "w.bin");
+    blorp_list_drop_0_b(data);
+    blorp_string_release(text);
+    blorp_string_release(text_path);
+    blorp_string_release(bytes_path);
+}
+CASE(fs_entry_kind) {
+    const char *const names[] = {"r.txt", "list", "none"};
+    for (int index = 0; index < 3; index++) {
+        struct blorp_string *path = path_in(directory, names[index]);
+        int64_t kind = -1, error = 0;
+        const uint8_t ok = blorp_fs_entry_kind_call(path, &kind, &error);
+        note(" %s:", names[index]);
+        note_status(ok, error);
+        if (ok) note("/kind=%lld", (long long)kind);
+        blorp_string_release(path);
+    }
+}
+CASE(fs_list_directory) {
+    struct blorp_string *path = path_in(directory, "list");
+    probe_strings value = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_fs_list_directory_call(path, &value, &error);
+    note_status(ok, error);
+    if (ok) {
+        note_strings(value);
+        blorp_list_drop_0_s(value);
+    }
+    blorp_string_release(path);
+}
+/* Each changes the tree, which is then noted. */
+CASE(fs_change_tree) {
+    struct blorp_string *made = path_in(directory, "made"), *nested = path_in(directory, "x/y/z"),
+                        *gone = path_in(directory, "gone.txt"), *emptied = path_in(directory, "emptied"),
+                        *old = path_in(directory, "old.txt"), *renamed = path_in(directory, "new.txt"),
+                        *tree = path_in(directory, "tree");
+    int64_t error = 0;
+    note_status(blorp_fs_create_directory_call(made, &error), error);
+    note_status(blorp_fs_create_directories_call(nested, &error), error);
+    note_status(blorp_fs_remove_file_call(gone, &error), error);
+    note_status(blorp_fs_remove_directory_call(emptied, &error), error);
+    note_status(blorp_fs_rename_call(old, renamed, &error), error);
+    note_status(blorp_fs_remove_directory_tree_call(tree, &error), error);
+    const char *const names[] = {"made", "x/y/z", "gone.txt", "emptied", "old.txt", "new.txt", "tree"};
+    for (size_t index = 0; index < sizeof names / sizeof names[0]; index++) note_exists(directory, names[index]);
+    struct blorp_string *const paths[] = {made, nested, gone, emptied, old, renamed, tree};
+    for (size_t index = 0; index < sizeof paths / sizeof paths[0]; index++) blorp_string_release(paths[index]);
+}
+CASE(fs_create_temporary_directory) {
+    struct blorp_string *parent = path_in(directory, "parent"), *prefix = text_of("tmp-"), *value = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_fs_create_temporary_directory_call(parent, prefix, &value, &error);
+    note_status(ok, error);
+    if (ok) {
+        struct stat status;
+        note(" under_parent=%d exists=%d", strstr(value->bytes, "/parent/tmp-") != NULL,
+             stat(value->bytes, &status) == 0 && S_ISDIR(status.st_mode));
+        blorp_string_release(value);
+    }
+    blorp_string_release(parent);
+    blorp_string_release(prefix);
+}
+CASE(fs_reader) {
+    struct blorp_string *path = path_in(directory, "r.txt"), *carried = text_of("");
+    int64_t descriptor = -1, error = 0;
+    uint8_t ok = blorp_fs_open_read_call(path, &descriptor, &error);
+    note("open:");
+    note_status(ok, error);
+    if (ok) {
+        probe_strings lines = NULL;
+        ok = blorp_fs_next_lines_call(descriptor, carried, &lines, &error);
+        note(" lines:");
+        note_status(ok, error);
+        if (ok) {
+            note_strings(lines);
+            blorp_list_drop_0_s(lines);
+        }
+        probe_bytes bytes = NULL;
+        ok = blorp_fs_read_chunk_call(descriptor, &bytes, &error);
+        note(" chunk:");
+        note_status(ok, error);
+        if (ok) {
+            note_bytes(bytes);
+            blorp_list_drop_0_b(bytes);
+        }
+        note(" close:");
+        note_status(blorp_fs_close_call(descriptor, &error), error);
+    }
+    blorp_string_release(path);
+    blorp_string_release(carried);
+}
+CASE(fs_writer) {
+    struct blorp_string *path = path_in(directory, "wr.txt"), *discarded = path_in(directory, "wd.txt");
+    probe_bytes data = bytes_of("streamed", 8);
+    int64_t handle = -1, error = 0;
+    uint8_t ok = blorp_fs_writer_begin_call(path, &handle, &error);
+    note("begin:");
+    note_status(ok, error);
+    if (ok) {
+        note(" write:");
+        note_status(blorp_fs_writer_write_all_call(handle, data, &error), error);
+        note(" finish:");
+        note_status(blorp_fs_writer_finish_call(handle, &error), error);
+    }
+    ok = blorp_fs_writer_begin_call(discarded, &handle, &error);
+    if (ok) {
+        note(" discard:");
+        note_status(blorp_fs_writer_discard_call(handle, &error), error);
+    }
+    note_file(directory, "wr.txt");
+    note_exists(directory, "wd.txt");
+    blorp_list_drop_0_b(data);
+    blorp_string_release(path);
+    blorp_string_release(discarded);
+}
+/* Standard output and error go to files of the directory, then back, so that the strict report reaches the suite. */
+CASE(console_write) {
+    const int saved_output = dup(STDOUT_FILENO), saved_error = dup(STDERR_FILENO);
+    assert(saved_output >= 0 && saved_error >= 0);
+    redirect_from(STDOUT_FILENO, directory, "out.txt", "");
+    redirect_from(STDERR_FILENO, directory, "err.txt", "");
+    probe_bytes out = bytes_of("to out\n", 7), err = bytes_of("to err\n", 7);
+    struct blorp_string *line = text_of("printed");
+    int64_t error = 0;
+    note("write:");
+    note_status(blorp_console_write_call(out, &error), error);
+    note(" write_error:");
+    note_status(blorp_console_write_error_call(err, &error), error);
+    (void)blorp_string_print_call(line);
+    (void)blorp_string_print_error_call(line);
+    note(" flush:");
+    note_status(blorp_console_flush_call(&error), error);
+    assert(dup2(saved_output, STDOUT_FILENO) == STDOUT_FILENO && dup2(saved_error, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_output);
+    close(saved_error);
+    note_file(directory, "out.txt");
+    note_file(directory, "err.txt");
+    blorp_string_release(line);
+    blorp_list_drop_0_b(out);
+    blorp_list_drop_0_b(err);
+}
+CASE(console_read_line) {
+    redirect_from(STDIN_FILENO, directory, "in.txt", "one\ntwo\nlast");
+    for (int read = 0; read < 4; read++) {
+        probe_bytes line = NULL;
+        int64_t error = 0;
+        const uint8_t ok = blorp_console_read_line_call(&line, &error);
+        note(" ");
+        note_status(ok, error);
+        if (ok) {
+            note_bytes(line);
+            blorp_list_drop_0_b(line);
+        }
+    }
+}
+/* Then the terminal's read of standard input that is not a terminal. */
+CASE(console_read_exact) {
+    redirect_from(STDIN_FILENO, directory, "in.txt", "abcdefgh");
+    const int64_t counts[] = {3, 10, 1};
+    for (int read = 0; read < 3; read++) {
+        probe_bytes bytes = NULL;
+        int64_t error = 0;
+        const uint8_t ok = blorp_console_read_exact_call(counts[read], &bytes, &error);
+        note(" ");
+        note_status(ok, error);
+        if (ok) {
+            note_bytes(bytes);
+            blorp_list_drop_0_b(bytes);
+        }
+    }
+    probe_bytes reply = NULL;
+    int64_t error = 0;
+    const uint8_t ok = blorp_terminal_read_input_call(0, &reply, &error);
+    note(" terminal:");
+    note_status(ok, error);
+    if (ok) {
+        note_bytes(reply);
+        blorp_list_drop_0_b(reply);
+    }
+}
+CASE(clock_sleep) {
+    (void)directory;
+    int64_t error = 0;
+    note_status(blorp_clock_sleep_call(0, &error), error);
+}
+
+struct case_entry {
+    const char *name;
+    void (*run)(const char *directory);
+};
+#define ENTRY(name) {#name, case_##name}
+static const struct case_entry cases[] = {
+    ENTRY(current_directory), ENTRY(process_find_program), ENTRY(fs_read_text), ENTRY(fs_read_bytes), ENTRY(fs_write),
+    ENTRY(fs_entry_kind), ENTRY(fs_list_directory), ENTRY(fs_change_tree), ENTRY(fs_create_temporary_directory),
+    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact),
+    ENTRY(clock_sleep)};
+
+/* ---- on a fiber ------------------------------------------------------------------------------------------------- */
+
+struct run {
+    const struct case_entry *entry;
+    const char *directory;
+};
+static void run_case(void *argument) {
+    const struct run *const run = argument;
+    run->entry->run(run->directory);
+}
+static int helpers_started(void) {
+    int count = 0;
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    for (const struct blorp_helper *helper = blorp_blocking_pool.idle; helper != NULL; helper = helper->next_idle) count++;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return count;
+}
+
+int main(int argc, char **argv) {
+    blorp_memory_start();
+    blorp_blocking_start();
+    if (argc == 2 && strcmp(argv[1], "cases") == 0) {
+        for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);
+        return 0;
+    }
+    if (argc != 5 || strcmp(argv[1], "run") != 0) return 2;
+    const int on_fiber = strcmp(argv[3], "job") == 0;
+    struct run run = {NULL, argv[4]};
+    for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++)
+        if (strcmp(cases[index].name, argv[2]) == 0) run.entry = &cases[index];
+    if (run.entry == NULL) return 2;
+    prepare(run.directory);
+    if (on_fiber) {
+        struct blorp_task task;
+        struct blorp_scope scope;
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &task, run_case, &run);
+        blorp_scope_wait(&scope);
+        assert(helpers_started() > 0);
+    } else {
+        run_case(&run);
+        assert(helpers_started() == 0);
+    }
+    printf("%s\n", summary);
+    return blorp_memory_finish(0);
+}

@@ -7,8 +7,8 @@
 -- pipe, so only a job, or the canceller that withdrew it, ends a native's wait
 -- (Spike K's design change 6, as "Landing 4c results" refines it). It comes
 -- after FIBER_RUNTIME and PROCESS_HELPERS_RUNTIME, whose fork lock and private
--- descriptors its pipes use. A program with a fiber block emits it, since
--- SCHEDULER_RUNTIME needs it to compile, though no job is submitted until 5c.
+-- descriptors its pipes use. A program with a fiber block emits it, and runs
+-- each blocking native its fibers call as a job (native_jobs.brp).
 BLOCKING_RUNTIME: String =
     raw
         |
@@ -21,7 +21,11 @@ BLOCKING_RUNTIME: String =
         |#include <stdio.h>
         |#include <stdlib.h>
         |#include <string.h>
+        |#include <sys/resource.h>
         |#include <unistd.h>
+        |#if defined(__APPLE__)
+        |#include <sys/sysctl.h>
+        |#endif
         |/* At most this many helpers run bounded natives, reads and writes of regular files, at once; the rest wait in order.
         |   libuv's 4 is a known bottleneck for programs heavy in files, and Tokio allows 512. Nothing measures it yet, so it is
         |   conservative: 16 helpers' cancel pipes are 32 descriptors, an eighth of macOS's default limit of 256. */
@@ -94,17 +98,34 @@ BLOCKING_RUNTIME: String =
         |fprintf(stderr,"error: blocking pool invariant broken: %s\n",rule);
         |abort();
         |}
-        |static void blorp_blocking_record_mask(void){
+        |/* Raises the descriptor limit to the hard limit, as Go has done since 1.19: each helper holds two descriptors, so a
+        |   default macOS soft limit of 256 allows about 126 helpers (CONCURRENCY_PLAN.md, "Landing 4c results"). On macOS the
+        |   hard limit is unlimited, and an older macOS refuses that, so there it is kern.maxfilesperproc, as Go's
+        |   adjustFileLimit takes. A refusal keeps the limit, as before: a helper that then cannot make its pipe stops the
+        |   program, naming the failure. */
+        |static void blorp_blocking_raise_descriptors(void){
+        |struct rlimit limit;
+        |if(getrlimit(RLIMIT_NOFILE,&limit)!=0||limit.rlim_cur==limit.rlim_max)return;
+        |limit.rlim_cur=limit.rlim_max;
+        |#if defined(__APPLE__)
+        |int most=0;
+        |size_t size=sizeof most;
+        |if(sysctlbyname("kern.maxfilesperproc",&most,&size,NULL,0)==0&&most>0&&limit.rlim_cur>(rlim_t)most)limit.rlim_cur=(rlim_t)most;
+        |#endif
+        |(void)setrlimit(RLIMIT_NOFILE,&limit);
+        |}
+        |static void blorp_blocking_start_once(void){
         |const int code=pthread_sigmask(SIG_SETMASK,NULL,&blorp_blocking_mask);
         |if(code!=0)blorp_blocking_fail("pthread_sigmask",code);
+        |blorp_blocking_raise_descriptors();
         |atomic_store_explicit(&blorp_blocking_started,1,memory_order_release);
         |}
-        |/* Records the calling thread's signal mask, which every helper then sets for itself. A child inherits the mask of the
-        |   thread that forks it, and natives on helpers will fork, so a helper must not keep a mask its creator had blocked for
-        |   a moment, as the SIGPIPE guard does (runtime/sigpipe.brp). Landing 5 calls this from the main thread, before any
-        |   submit; a later call does nothing. */
+        |/* Records the calling thread's signal mask, which every helper then sets for itself, and raises the descriptor limit.
+        |   A child inherits the mask of the thread that forks it, and natives on helpers fork, so a helper must not keep a mask
+        |   its creator had blocked for a moment, as the SIGPIPE guard does (runtime/sigpipe.brp). A program with fiber blocks
+        |   calls this first thing in main, before any submit and outside any guard; a later call does nothing. */
         |void blorp_blocking_start(void){
-        |pthread_once(&blorp_blocking_once,blorp_blocking_record_mask);
+        |pthread_once(&blorp_blocking_once,blorp_blocking_start_once);
         |}
         |/* Under the lock. */
         |static void blorp_blocking_give(struct blorp_helper *helper,struct blorp_blocking_job *job){
