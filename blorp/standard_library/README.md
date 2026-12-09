@@ -31,6 +31,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `toml` | TOML v1.0.0 with RFC 3339 date/time types | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
+| `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1118,6 +1119,55 @@ compare a secret, such as a received MAC, with it.
 SHA-1 is broken for collision resistance. It is here for protocols that
 require it, such as the WebSocket handshake (RFC 6455); use SHA-256 for
 anything new. There is no streaming form yet: the whole message is one `Bytes`.
+
+### URLs
+
+Import `url` to take a URL apart, resolve a relative reference, or read a
+query string:
+
+```blorp
+import:
+    url: UrlError, PercentError, to_url, from_query
+
+
+-- "https://example.com:8443/search?q=blorp+lang#top" has scheme "https",
+-- authority Some({ user_info = None, host = "example.com", port = Some(8443) }),
+-- path "/search", query Some("q=blorp+lang") and fragment Some("top"), so
+-- its terms are [("q", "blorp lang")].
+pure func search_terms(text: String) -> Result[List[(String, String)], String]:
+    address ?= text.to_url().map_err(pure func(error: UrlError) -> String: "${error}")
+    address.query.get_or("").from_query().map_err(pure func(error: PercentError) -> String: "${error}")
+```
+
+It follows RFC 3986 strictly, not the WHATWG URL Standard that browsers
+implement, so it refuses what browsers accept: a non-ASCII host
+(`https://bücher.example/`; write its `xn--` form), a backslash, a space, and a
+tab or newline inside the text. It has no IRIs (RFC 3987), no IDNA and no IPv6
+zone identifiers (RFC 6874), and a port above 65535 is an error. Query strings
+read the WHATWG `application/x-www-form-urlencoded` format, strictly: where the
+standard keeps a malformed `%` and substitutes U+FFFD for invalid UTF-8, this
+returns an error with its offset.
+
+| Function | Result |
+| --- | --- |
+| `text.to_url()` | `Result[Url, UrlError]`: RFC 3986's `URI`, every part validated against its grammar, IPv6 and IPvFuture literals included |
+| `base.resolve(reference)` | `Result[Url, UrlError]`: a `URI-reference` resolved by section 5.2's strict algorithm, dot segments removed |
+| `"${url}"` | the parts joined again (section 5.3) |
+| `url.path_segments()` | `Option[List[String]]`: the path split at `/`, then each segment decoded; None when a segment is not UTF-8 |
+| `text.percent_encode()`, `data.percent_encode_bytes()` | every byte but `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_` and `~` as `%XX`, uppercase |
+| `text.percent_decode()`, `text.percent_decode_bytes()` | `Result[String, PercentError]` and `Result[Bytes, PercentError]`; `+` stays `+` |
+| `query.from_query()`, `pairs.to_query()` | the form encoding: `&` separates pairs, `+` is a space, the first `=` splits a pair |
+
+A `Url` is built only by `to_url` and `resolve`, so every `Url` is a valid
+URI. Its parts stay percent-encoded, after case normalization (the scheme
+and host in lowercase, escapes' hex digits in uppercase), so `"${url}"` parses
+back to an equal `Url`; decoding is the caller's, per component, since a
+decoded `/` in a path segment means something else. `resolve` writes a
+result with no authority and a path starting `//` with `/.` in front, so it
+parses back to itself. Errors count code points from the start of the text
+parsed (for `resolve`, the reference), and each error's `to_string` carries a
+hint. `UrlError` and `PercentError` share `InvalidEscape`: a module importing
+both writes `UrlError.InvalidEscape`.
 
 ### WAV
 

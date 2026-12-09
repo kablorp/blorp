@@ -1,0 +1,1099 @@
+-- URLs, RFC 3986 strictly: `to_url` parses a URI and `resolve` resolves a
+-- relative reference against one (section 5), each part validated against its
+-- section 3 grammar. Percent-coding (section 2.1) and query strings, in the
+-- `application/x-www-form-urlencoded` format, come with it. Not here: IRIs, host
+-- names beyond ASCII, IPv6 zone identifiers, and the WHATWG URL Standard's
+-- leniency. Import it as `url: Url, UrlError, to_url, from_query`; for example
+-- `"http://example.com/a?b=1".to_url()`.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    list: List methods, repeat
+    string: String methods, from_codepoint
+    uint8: UInt8 methods
+
+
+---
+A URI (RFC 3986, section 3). Build one with `to_url` or `resolve`. Each part is as
+written, still percent-encoded, after section 6.2.2.1's case normalization: the
+scheme and host in lowercase, and the two hex digits of every escape in uppercase.
+Writing a `Url` and parsing the text gives back an equal `Url`.
+---
+private_create record Url {
+    scheme: String,
+    -- None unless `//` follows the scheme.
+    authority: Option[Authority],
+    -- May be "" ("http://example.com" has path ""). With an authority it is "" or
+    -- starts with "/"; without one it never starts with "//". A String, not a `Path`.
+    path: String,
+    -- After `?`; Some("") for a bare `?`.
+    query: Option[String],
+    -- After `#`.
+    fragment: Option[String]
+}
+
+
+---
+A URI's authority (RFC 3986, section 3.2): `user_info@host:port`.
+---
+private_create record Authority {
+    -- Before `@`. Section 3.2.1 deprecates a password here; it is kept, not
+    -- interpreted.
+    user_info: Option[String],
+    -- A registered name, an IPv4 address, or an IP literal with its brackets; ""
+    -- in file:///etc/hosts.
+    host: String,
+    -- 0 to 65535. None when absent or empty ("http://h:/"); leading zeros are not
+    -- kept, so ":0080" is Some(80).
+    port: Option[Int]
+}
+
+
+---
+Why `to_url` or `resolve` refused a text. An offset counts code points from the
+start of the text that was parsed: for `resolve`, the reference. Every character
+before the first fault is ASCII, so it is also the byte offset.
+---
+fixed union UrlError:
+    -- No `:` ends a scheme before the first `/`, `?` or `#`. Only `to_url` reports
+    -- it, since a reference may be relative.
+    MissingScheme
+    -- The scheme does not start with a letter, or holds a character other than a
+    -- letter, digit, `+`, `-` or `.`, at this offset.
+    InvalidScheme(Int)
+    -- A character its part cannot hold, such as a space, a backslash, a second `#`
+    -- or any non-ASCII character.
+    InvalidCharacter(Int)
+    -- A `%` without two hex digits after it.
+    InvalidEscape(Int)
+    -- An IP literal that breaks section 3.2.2's grammar, or a `[` that no `]`
+    -- closes, at the `[`.
+    InvalidHost(Int)
+    -- A port that is not digits from 0 to 65535, at its first character.
+    InvalidPort(Int)
+
+
+---
+Why `percent_decode`, `percent_decode_bytes` or `from_query` refused a text. An
+offset counts code points from the start of that text.
+---
+fixed union PercentError:
+    -- A `%` without two hex digits after it.
+    InvalidEscape(Int)
+    -- The escapes starting at this offset decode to bytes that are not UTF-8.
+    -- `percent_decode_bytes` never reports it.
+    NotUtf8(Int)
+
+
+implements Stringable for UrlError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            MissingScheme:
+                "no scheme: write http://host/path; a request target such as /search?q=x is not a URL"
+            InvalidScheme(offset):
+                "invalid scheme at offset ${offset}: a scheme starts with a letter and holds only letters, digits, +, - and ."
+            InvalidCharacter(offset):
+                "the character at offset ${offset} is not allowed here: write a space as %20 and other characters as UTF-8 escapes; a non-ASCII host needs its xn-- form"
+            UrlError.InvalidEscape(offset):
+                "invalid escape at offset ${offset}: write % itself as %25"
+            InvalidHost(offset):
+                "invalid host at offset ${offset}: an IPv6 host is written [::1], with no zone identifier"
+            InvalidPort(offset):
+                "invalid port at offset ${offset}: a port is digits from 0 to 65535"
+
+
+implements Stringable for PercentError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            PercentError.InvalidEscape(offset):
+                "invalid escape at offset ${offset}: write % itself as %25"
+            NotUtf8(offset):
+                "the escapes at offset ${offset} are not UTF-8: the escapes must spell UTF-8; use percent_decode_bytes for other bytes"
+
+
+implements Stringable for Authority:
+    pure func to_string(value: Self) -> String:
+        user = match value.user_info:
+            Some(text): "${text}@"
+            None: ""
+
+        port = match value.port:
+            Some(number): ":${number}"
+            None: ""
+
+        "${user}${value.host}${port}"
+
+
+-- Section 5.3: the parts joined again.
+implements Stringable for Url:
+    pure func to_string(value: Self) -> String:
+        authority = match value.authority:
+            Some(parts): "//${parts}"
+            None: ""
+
+        query = match value.query:
+            Some(text): "?${text}"
+            None: ""
+
+        fragment = match value.fragment:
+            Some(text): "#${text}"
+            None: ""
+
+        "${value.scheme}:${authority}${value.path}${query}${fragment}"
+
+
+-- A URI-reference without its scheme: what follows `scheme ":"`, or a whole
+-- relative reference.
+private record Parts {
+    authority: Option[Authority],
+    path: String,
+    query: Option[String],
+    fragment: Option[String]
+}
+
+
+private COLON: UInt8 = 58
+private SLASH: UInt8 = 47
+private QUESTION: UInt8 = 63
+private HASH: UInt8 = 35
+private AT: UInt8 = 64
+private LEFT_BRACKET: UInt8 = 91
+private RIGHT_BRACKET: UInt8 = 93
+private PERCENT: UInt8 = 37
+private SPACE: UInt8 = 32
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_F: UInt8 = 70
+private UPPER_Z: UInt8 = 90
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+-- Lowercase `a` is 32 above `A`.
+private CASE_OFFSET: UInt8 = 32
+-- A letter digit's value is its distance from `a` or `A`, plus ten.
+private FIRST_LETTER_VALUE: UInt8 = 10
+private HEX_BASE: UInt8 = 16
+private BYTE_VALUES: Int = 256
+private ASCII_VALUES: Int = 128
+private DECIMAL_BASE: Int = 10
+private MAX_PORT: Int = 65535
+private MAX_OCTET: Int = 255
+private MAX_GROUP_DIGITS: Int = 4
+-- RFC 3986's `IPv6address` has eight 16-bit groups; "::" stands for one or more.
+private IPV6_GROUPS: Int = 8
+private IPV4_GROUPS_WORTH: Int = 2
+private IPV4_OCTETS: Int = 4
+private ESCAPE_LENGTH: Int = 3
+-- Written before a path that starts "//" when there is no authority.
+private NO_AUTHORITY_PREFIX: String = "/."
+
+private ALPHA: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+private DIGIT: String = "0123456789"
+-- Section 2.3.
+private UNRESERVED: String = ALPHA + DIGIT + "-._~"
+-- Section 2.2.
+private SUB_DELIMITERS: String = "!$&'()*+,;="
+-- The form encoding leaves `*` and these unreserved characters as they are, and
+-- not `~`.
+private FORM_KEPT: String = ALPHA + DIGIT + "*-._"
+private HEX_DIGITS: String = "0123456789ABCDEF"
+
+-- What each byte may be in the parts of a URI, indexed by the byte; `%` is read
+-- before these, and every non-ASCII byte is False.
+private SCHEME_START: List[Bool] = membership(ALPHA)
+private SCHEME_REST: List[Bool] = membership(ALPHA + DIGIT + "+-.")
+-- Also the tail of an IPvFuture literal.
+private USER_INFO: List[Bool] = membership(UNRESERVED + SUB_DELIMITERS + ":")
+private REG_NAME: List[Bool] = membership(UNRESERVED + SUB_DELIMITERS)
+private PATH: List[Bool] = membership(UNRESERVED + SUB_DELIMITERS + ":@/")
+-- A query and a fragment hold the same characters.
+private QUERY: List[Bool] = membership(UNRESERVED + SUB_DELIMITERS + ":@/?")
+
+-- "%00" to "%FF", indexed by the byte they spell.
+private ESCAPES: List[String] = escape_spellings()
+-- What each byte becomes in a percent-encoded component, and in a form-encoded
+-- query. Indexed by the byte.
+private COMPONENT_ENCODINGS: List[String] = encodings(UNRESERVED, False)
+private FORM_ENCODINGS: List[String] = encodings(FORM_KEPT, True)
+
+private AUTHORITY_END: List[UInt8] = [SLASH, QUESTION, HASH]
+
+
+private pure func membership(characters: String) -> List[Bool]:
+    var table = repeat(False, BYTE_VALUES)
+
+    for byte in (
+        characters
+            .to_bytes()
+            .to_list()
+    ):
+        table = table.set(byte.to_int(), True)
+
+    table
+
+
+private pure func escape_spellings() -> List[String]:
+    var spellings: List[String] = []
+
+    for value in 0..BYTE_VALUES:
+        high = value / HEX_BASE.to_int()
+        low = value % HEX_BASE.to_int()
+
+        spellings = spellings.append(
+            "%" + HEX_DIGITS.slice(high, high + 1) + HEX_DIGITS.slice(low, low + 1)
+        )
+
+    spellings
+
+
+private pure func encodings(kept: String, space_is_plus: Bool) -> List[String]:
+    var table: List[String] = []
+
+    for value in 0..BYTE_VALUES:
+        -- Past ASCII this is a longer String, which `kept` never contains.
+        character = from_codepoint(value).get_or("")
+
+        if (value < ASCII_VALUES).and(kept.contains(character)):
+            table = table.append(character)
+        else if space_is_plus.and(value == SPACE.to_int()):
+            table = table.append("+")
+        else:
+            -- Every byte has an escape, so `get_or` keeps it.
+            table = table.append(ESCAPES.get_or(value, ""))
+
+    table
+
+
+private pure func byte_is(text: String, offset: Int, expected: UInt8) -> Bool:
+    match text.byte_at(offset):
+        Some(byte): byte == expected
+        None: False
+
+
+-- The byte at `position`, or NUL past the end: NUL is no delimiter, digit or
+-- character of any part, so a scanner that stays below the end never sees the
+-- difference.
+private pure func byte_value(text: String, position: Int) -> UInt8:
+    text
+        .byte_at(position)
+        .get_or(0)
+
+
+-- Whether `byte` is one of `table`'s characters.
+private pure func allows(table: List[Bool], byte: UInt8) -> Bool:
+    table.get_or(byte.to_int(), False)
+
+
+-- The text from byte `start` up to `end`. Callers pass offsets at ASCII bytes or
+-- at the ends, which are always on a character boundary, so `get_or` keeps it.
+private pure func piece(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+-- The byte offset of the first byte in `stops` from `start`, or `end` if none.
+private pure func first_of(text: String, start: Int, end: Int, stops: List[UInt8]) -> Int:
+    var position = start
+
+    while position < end:
+        if stops.contains(text.byte_value(position)):
+            break
+
+        position = position + 1
+
+    position
+
+
+private pure func decimal_value(byte: UInt8) -> Option[UInt8]:
+    if (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE):
+        Some(byte - DIGIT_ZERO)
+    else:
+        None
+
+
+private pure func hex_value(byte: UInt8) -> Option[UInt8]:
+    if (byte >= UPPER_A).and(byte <= UPPER_F):
+        Some(byte - UPPER_A + FIRST_LETTER_VALUE)
+    else if (byte >= LOWER_A).and(byte <= LOWER_F):
+        Some(byte - LOWER_A + FIRST_LETTER_VALUE)
+    else:
+        decimal_value(byte)
+
+
+private pure func is_hex(byte: UInt8) -> Bool:
+    hex_value(byte).is_some()
+
+
+-- Whether every byte of `text` is accepted; `text` may be empty.
+private pure func every_byte(text: String, accepts: pure (UInt8) -> Bool) -> Bool:
+    text
+        .to_bytes()
+        .to_list()
+        .all(accepts)
+
+
+-- The byte that the `%XX` at `offset` spells, or None when `offset` is not a `%`
+-- followed by two hex digits.
+private pure func escape_at(text: String, offset: Int) -> Option[UInt8]:
+    if text.byte_is(offset, PERCENT):
+        text.escape_digits_at(offset + 1)
+    else:
+        None
+
+
+private pure func escape_digits_at(text: String, offset: Int) -> Option[UInt8]:
+    high ?= text
+        .byte_at(offset)
+        .and_then(hex_value)
+
+    low ?= text
+        .byte_at(offset + 1)
+        .and_then(hex_value)
+
+    Some(high * HEX_BASE + low)
+
+
+private pure func lower_byte(byte: UInt8) -> UInt8:
+    if (byte >= UPPER_A).and(byte <= UPPER_Z):
+        byte + CASE_OFFSET
+    else:
+        byte
+
+
+-- `text` must be ASCII, as every caller's is once validated; the bytes then
+-- stay valid UTF-8, so `get_or` keeps the result.
+private pure func ascii_lowercase(text: String) -> String:
+    text
+        .to_bytes()
+        .to_list()
+        .map(lower_byte)
+        .from_list()
+        .to_text()
+        .get_or(text)
+
+
+-- Validates the bytes from `start` up to `end` as `allowed` characters and escapes,
+-- and returns them with each escape's digits in uppercase, and the rest in
+-- lowercase when `lower_case`. Offsets are bytes, which equal code points up to
+-- the first fault, since everything before it is ASCII.
+private pure func component(
+    text: String,
+    start: Int,
+    end: Int,
+    allowed: List[Bool],
+    lower_case: Bool
+) -> Result[String, UrlError]:
+    var written = ""
+    -- Bytes from here up to `position` are valid and not yet in `written`.
+    var copied = start
+    var position = start
+    var failure: Option[UrlError] = None
+
+    while position < end:
+        if text.byte_is(position, PERCENT):
+            match text.escape_at(position):
+                Some(byte):
+                    written = (
+                        written
+                        + text
+                            .piece(copied, position)
+                            .lowercased_if(lower_case)
+                        -- Every byte has an escape, so `get_or` keeps it.
+                        + ESCAPES.get_or(byte.to_int(), "")
+                    )
+
+                    position = position + ESCAPE_LENGTH
+                    copied = position
+                None:
+                    failure = Some(UrlError.InvalidEscape(position))
+                    break
+        else if allowed.allows(text.byte_value(position)):
+            position = position + 1
+        else:
+            failure = Some(InvalidCharacter(position))
+            break
+
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            Ok(
+                (
+                    written
+                    + text
+                        .piece(copied, end)
+                        .lowercased_if(lower_case)
+                )
+            )
+
+
+private pure func lowercased_if(text: String, lower_case: Bool) -> String:
+    if lower_case:
+        ascii_lowercase(text)
+    else:
+        text
+
+
+-- What starts a URI-reference: a scheme, or no scheme at all.
+private union Prefix:
+    -- The scheme, lowercased, and the offset after its `:`.
+    Scheme(String, Int)
+    -- A relative reference: its parts start at offset 0.
+    Relative
+
+
+-- Where the scheme ends: the first `:`, `/`, `?` or `#`, and a `:` ends one.
+private pure func scheme_split(text: String) -> Result[Prefix, UrlError]:
+    size = text.byte_length()
+    colon = text.first_of(0, size, [COLON, SLASH, QUESTION, HASH])
+
+    if text.byte_is(colon, COLON):
+        var failure: Option[UrlError] = None
+
+        for position in 0..colon:
+            table = if position == 0:
+                SCHEME_START
+            else:
+                SCHEME_REST
+
+            if (
+                table
+                    .allows(text.byte_value(position))
+                    .not()
+            ):
+                failure = Some(InvalidScheme(position))
+                break
+
+        match failure:
+            Some(error):
+                Err(error)
+            None:
+                if colon == 0:
+                    Err(InvalidScheme(0))
+                else:
+                    Ok(Scheme(ascii_lowercase(text.piece(0, colon)), colon + 1))
+    else:
+        Ok(Relative)
+
+
+-- The digits of a port from `start` up to `end`, which is None when there are
+-- none. Each digit is checked against the maximum as it is read, so a long digit
+-- string cannot overflow `Int`.
+private pure func port_in(text: String, start: Int, end: Int) -> Result[Option[Int], UrlError]:
+    var value = 0
+    var valid = True
+
+    for position in start..end:
+        match (
+            text
+                .byte_at(position)
+                .and_then(decimal_value)
+        ):
+            Some(digit):
+                value = value * DECIMAL_BASE + digit.to_int()
+
+                if value > MAX_PORT:
+                    valid = False
+                    break
+            None:
+                valid = False
+                break
+
+    if valid.not():
+        Err(InvalidPort(start))
+    else if start == end:
+        Ok(None)
+    else:
+        Ok(Some(value))
+
+
+-- RFC 3986's `dec-octet`: 0 to 255 without a leading zero, which is the one
+-- spelling that reads back as itself.
+private pure func is_octet(text: String) -> Bool:
+    match text.parse_int():
+        Some(value):
+            (value >= 0)
+                .and(value <= MAX_OCTET)
+                .and("${value}" == text)
+        None:
+            False
+
+
+private pure func is_ipv4(text: String) -> Bool:
+    octets = text.split(".")
+
+    (octets.length() == IPV4_OCTETS).and(octets.all(is_octet))
+
+
+private pure func is_hex_group(text: String) -> Bool:
+    (text.byte_length() >= 1)
+        .and(text.byte_length() <= MAX_GROUP_DIGITS)
+        .and(text.every_byte(is_hex))
+
+
+private pure func groups_of(side: String) -> List[String]:
+    if side == "":
+        []
+    else:
+        side.split(":")
+
+
+-- RFC 3986's `IPv6address`, section 3.2.2, over the text between the brackets:
+-- groups of one to four hex digits, one "::" at most, and an IPv4 address in
+-- place of the last two groups. Without "::" there are eight groups; with it,
+-- seven or fewer, since it stands for at least one.
+private pure func is_ipv6(inside: String) -> Bool:
+    sides = inside.split("::")
+    compressed = sides.length() == 2
+    left = groups_of(sides.get_or(0, ""))
+    right = groups_of(sides.get_or(1, ""))
+    groups = left.concat(right)
+    last = groups.get_or(groups.length() - 1, "")
+
+    -- An address is the last thing in the text, which "1.2.3.4::" leaves it not.
+    has_ipv4 = last
+        .contains(".")
+        .and(
+            compressed
+                .and(right.is_empty())
+                .not()
+        )
+
+    hex_groups = if has_ipv4:
+        groups.take(groups.length() - 1)
+    else:
+        groups
+
+    weight = if has_ipv4:
+        hex_groups.length() + IPV4_GROUPS_WORTH
+    else:
+        hex_groups.length()
+
+    fits = if compressed:
+        weight < IPV6_GROUPS
+    else:
+        weight == IPV6_GROUPS
+
+    (sides.length() <= 2)
+        .and(fits)
+        .and(hex_groups.all(is_hex_group))
+        .and(
+            has_ipv4
+                .not()
+                .or(is_ipv4(last))
+        )
+
+
+-- `IPvFuture`: "v", hex digits, ".", then unreserved characters, sub-delimiters
+-- and ":". Nothing is defined for it; the grammar keeps room for later address
+-- formats.
+private pure func is_ip_future(inside: String) -> Bool:
+    match inside.split_once("."):
+        Some((version, tail)):
+            digits = version.slice(1, version.length())
+
+            version
+                .starts_with("v")
+                .or(version.starts_with("V"))
+                .and(digits != "")
+                .and(digits.every_byte(is_hex))
+                .and(tail != "")
+                .and(tail.every_byte(pure func(byte: UInt8): USER_INFO.allows(byte)))
+        None:
+            False
+
+
+-- A host from `start` up to `end`, which holds no `]` unless it is an IP literal's.
+-- Returns it as it is written, and the offset where it ends.
+private pure func host_in(text: String, start: Int, end: Int) -> Result[(String, Int), UrlError]:
+    if text.byte_is(start, LEFT_BRACKET):
+        close = text.first_of(start, end, [RIGHT_BRACKET])
+        inside = text.piece(start + 1, close)
+
+        if (close == end).or(
+            is_ipv6(inside)
+                .or(is_ip_future(inside))
+                .not()
+        ):
+            Err(InvalidHost(start))
+        else if (close + 1 < end).and(
+            text
+                .byte_is(close + 1, COLON)
+                .not()
+        ):
+            Err(InvalidCharacter(close + 1))
+        else:
+            Ok(("[${ascii_lowercase(inside)}]", close + 1))
+    else:
+        host_end = text.first_of(start, end, [COLON])
+
+        text
+            .component(start, host_end, REG_NAME, True)
+            .map(pure func(host: String): (host, host_end))
+
+
+-- The part from `start` up to `end` validated as `allowed`, when `present`; None
+-- otherwise. For the parts a delimiter introduces: user info, query and fragment.
+private pure func optional_component(
+    text: String,
+    present: Bool,
+    start: Int,
+    end: Int,
+    allowed: List[Bool]
+) -> Result[Option[String], UrlError]:
+    if present:
+        text
+            .component(start, end, allowed, False)
+            .map(Some)
+    else:
+        Ok(None)
+
+
+-- `[user_info "@"] host [":" port]`, from `start` up to `end`.
+private pure func authority_in(text: String, start: Int, end: Int) -> Result[Authority, UrlError]:
+    at = text.first_of(start, end, [AT])
+    has_user_info = at < end
+    user_info ?= text.optional_component(has_user_info, start, at, USER_INFO)
+
+    host_start = if has_user_info:
+        at + 1
+    else:
+        start
+
+    located ?= text.host_in(host_start, end)
+    (host, host_end) = located
+
+    port ?= if host_end < end:
+        text.port_in(host_end + 1, end)
+    else:
+        Ok(None)
+
+    Ok({ user_info = user_info, host = host, port = port })
+
+
+-- A URI-reference's parts after its scheme, from byte `start`.
+private pure func parts_in(text: String, start: Int) -> Result[Parts, UrlError]:
+    size = text.byte_length()
+
+    has_authority = text
+        .byte_is(start, SLASH)
+        .and(text.byte_is(start + 1, SLASH))
+
+    authority_end = if has_authority:
+        text.first_of(start + 2, size, AUTHORITY_END)
+    else:
+        start
+
+    authority ?= if has_authority:
+        text
+            .authority_in(start + 2, authority_end)
+            .map(Some)
+    else:
+        Ok(None)
+
+    path_end = text.first_of(authority_end, size, [QUESTION, HASH])
+    query_end = text.first_of(path_end, size, [HASH])
+    path ?= text.component(authority_end, path_end, PATH, False)
+
+    query ?= text.optional_component(
+        text.byte_is(path_end, QUESTION),
+        path_end + 1,
+        query_end,
+        QUERY
+    )
+
+    fragment ?= text.optional_component(text.byte_is(query_end, HASH), query_end + 1, size, QUERY)
+    Ok({ authority = authority, path = path, query = query, fragment = fragment })
+
+
+private pure func url_from(scheme: String, parts: Parts) -> Url:
+    {
+        scheme = scheme,
+        authority = parts.authority,
+        path = parts.path,
+        query = parts.query,
+        fragment = parts.fragment
+    }
+
+
+---
+Parses `text` as an RFC 3986 URI (section 3), validating the scheme, user info, host,
+port, path, query and fragment. Parts stay percent-encoded; the scheme and host are
+lowercased and each escape's digits uppercased. The first fault, left to right,
+is the error, after `MissingScheme`.
+---
+pure func to_url(text: String) -> Result[Url, UrlError]:
+    split ?= text.scheme_split()
+
+    match split:
+        Scheme(scheme, start):
+            text
+                .parts_in(start)
+                .map(pure func(parts: Parts): url_from(scheme, parts))
+        Relative:
+            Err(MissingScheme)
+
+
+-- The first segment of a path, as section 5.2.4's step E takes it: a leading "/",
+-- if any, and the characters up to the next "/".
+private pure func first_segment(path: String) -> String:
+    rooted = path.starts_with("/")
+
+    rest = if rooted:
+        path.slice(1, path.length())
+    else:
+        path
+
+    head = rest
+        .split("/")
+        .get_or(0, rest)
+
+    if rooted:
+        "/" + head
+    else:
+        head
+
+
+-- RFC 3986, section 5.2.4: removes "." and ".." segments from a path that may be
+-- relative. Steps A to E are the RFC's, in its order. Every character is ASCII,
+-- so `slice` and `length` count bytes.
+private pure func remove_dot_segments(path: String) -> String:
+    var input = path
+    var output: List[String] = []
+
+    while input != "":
+        if input.starts_with("../"):
+            input = input.slice("../".length(), input.length())
+        else if input.starts_with("./"):
+            input = input.slice("./".length(), input.length())
+        else if input.starts_with("/./"):
+            -- Keeps the second "/", which starts the next segment.
+            input = input.slice("/.".length(), input.length())
+        else if input == "/.":
+            input = "/"
+        else if input.starts_with("/../"):
+            input = input.slice("/..".length(), input.length())
+            output = output.take(output.length() - 1)
+        else if input == "/..":
+            input = "/"
+            output = output.take(output.length() - 1)
+        else if (input == ".").or(input == ".."):
+            input = ""
+        else:
+            segment = first_segment(input)
+            output = output.append(segment)
+            input = input.slice(segment.length(), input.length())
+
+    output.join("")
+
+
+-- Section 5.2.3: the reference's relative path after the last "/" of the base's.
+private pure func merge(base: Url, relative: String) -> String:
+    if (
+        base.authority
+            .is_some()
+            .and(base.path == "")
+    ):
+        "/" + relative
+    else:
+        directories = base.path.split("/")
+
+        directories
+            .take(directories.length() - 1)
+            .concat([relative])
+            .join("/")
+
+
+-- Section 5.2.2, strict: a reference with a scheme is not read against the base's.
+private pure func resolved(base: Url, scheme: Option[String], target: Parts) -> Url:
+    absolute = target.path.remove_dot_segments()
+
+    -- An empty path keeps the base's query unless the reference has its own.
+    empty_reference_query = match target.query:
+        Some(_): target.query
+        None: base.query
+
+    parts = if (
+        scheme
+            .is_some()
+            .or(target.authority.is_some())
+    ):
+        { target | path = absolute }
+    else if target.path == "":
+        {
+            authority = base.authority,
+            path = base.path,
+            query = empty_reference_query,
+            fragment = target.fragment
+        }
+    else if target.path.starts_with("/"):
+        { target | authority = base.authority, path = absolute }
+    else:
+        { target |
+            authority = base.authority,
+            path = merge(base, target.path).remove_dot_segments()
+        }
+
+    -- Section 3.3 forbids a path starting "//" when there is no authority: written
+    -- out, it would read as one. `NO_AUTHORITY_PREFIX` leaves the same resource.
+    path = if (
+        parts.authority
+            .is_none()
+            .and(parts.path.starts_with("//"))
+    ):
+        NO_AUTHORITY_PREFIX + parts.path
+    else:
+        parts.path
+
+    url_from(scheme.get_or(base.scheme), { parts | path = path })
+
+
+---
+Parses `reference` as an RFC 3986 URI-reference (section 4.1), absolute or relative,
+and resolves it against `base` by section 5.2's strict algorithm, removing dot
+segments (5.2.4). Offsets in the error count the reference's code points. A result
+with no authority and a path that would start with `//` gets `/.` in front, as the
+WHATWG URL Standard writes it, so that the written URL parses back to itself.
+---
+pure func resolve(base: Url, reference: String) -> Result[Url, UrlError]:
+    split ?= reference.scheme_split()
+
+    match split:
+        Scheme(scheme, start):
+            reference
+                .parts_in(start)
+                .map(pure func(target: Parts): base.resolved(Some(scheme), target))
+        Relative:
+            reference
+                .parts_in(0)
+                .map(pure func(target: Parts): base.resolved(None, target))
+
+
+---
+The path split at `/`, then each segment percent-decoded, so `%2F` stays inside its
+segment. `""` gives `[]`, `"/"` gives `[""]`, `"/a/"` gives `["a", ""]`, and a
+rootless `"a/b"` splits like `"/a/b"`: read `path.starts_with("/")` to tell them
+apart. None when a segment's bytes are not UTF-8; a `Url`'s escapes are well formed.
+---
+pure func path_segments(url: Url) -> Option[List[String]]:
+    if url.path == "":
+        Some([])
+    else:
+        rooted = url.path
+            .strip_prefix("/")
+            .get_or(url.path)
+
+        var segments: List[String] = []
+        var decodable = True
+
+        for segment in rooted.split("/"):
+            match segment.percent_decode():
+                Ok(decoded):
+                    segments = segments.append(decoded)
+                Err(_):
+                    decodable = False
+                    break
+
+        if decodable:
+            Some(segments)
+        else:
+            None
+
+
+private pure func encode_with(table: List[String], data: Bytes) -> String:
+    var text = ""
+
+    for byte in data.to_list():
+        -- Every byte indexes the 256 spellings, so `get_or` keeps them.
+        text = text + table.get_or(byte.to_int(), "")
+
+    text
+
+
+---
+Percent-encodes `text` (RFC 3986, sections 2.1 and 2.3): each UTF-8 byte except the
+unreserved `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_` and `~` becomes `%XX` in
+uppercase. Use it for a path segment or any component; `to_query` is for queries.
+---
+pure func percent_encode(text: String) -> String:
+    COMPONENT_ENCODINGS.encode_with(text.to_bytes())
+
+
+---
+Percent-encodes any bytes, as `percent_encode` does text.
+---
+pure func percent_encode_bytes(data: Bytes) -> String:
+    COMPONENT_ENCODINGS.encode_with(data)
+
+
+-- A failure's offset counts code points, but the scanners count bytes: `%` is
+-- ASCII, so the text before a byte offset at one is a whole number of characters.
+private pure func code_points_before(text: String, byte_offset: Int) -> Int:
+    text
+        .piece(0, byte_offset)
+        .length()
+
+
+---
+Decodes each `%XX`, in either case, to its byte, and reads the bytes as UTF-8.
+Text between escapes stays as it is, `+` included. The first fault, left to right,
+is the error. Offsets count code points.
+
+An escape run is checked on its own: a literal character is a whole UTF-8 sequence,
+so no sequence continues from a literal into an escape, and runs are valid exactly
+when the whole result is.
+---
+pure func percent_decode(text: String) -> Result[String, PercentError]:
+    size = text.byte_length()
+    var decoded = ""
+    -- Bytes before this offset are already in `decoded`.
+    var copied = 0
+    var position = 0
+    var failure: Option[PercentError] = None
+
+    while position < size:
+        if text.byte_is(position, PERCENT):
+            var run: List[UInt8] = []
+            var run_end = position
+
+            while True:
+                match text.escape_at(run_end):
+                    Some(byte):
+                        run = run.append(byte)
+                        run_end = run_end + ESCAPE_LENGTH
+                    None:
+                        break
+
+            match from_list(run).to_text():
+                Some(spelled):
+                    decoded = decoded + text.piece(copied, position) + spelled
+                    copied = run_end
+                None:
+                    failure = Some(NotUtf8(text.code_points_before(position)))
+                    break
+
+            -- The run stopped at a `%` that no two hex digits follow.
+            if text.byte_is(run_end, PERCENT):
+                failure = Some(PercentError.InvalidEscape(text.code_points_before(run_end)))
+                break
+
+            position = run_end
+        else:
+            position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(decoded + text.piece(copied, size))
+
+
+---
+Decodes each `%XX`, in either case, to its byte, without a UTF-8 check: RFC 3986
+lets an escape carry any byte (`%FF`). Text between escapes keeps its UTF-8 bytes.
+---
+pure func percent_decode_bytes(text: String) -> Result[Bytes, PercentError]:
+    size = text.byte_length()
+    var values: List[UInt8] = []
+    var position = 0
+    var failure: Option[PercentError] = None
+
+    while position < size:
+        if text.byte_is(position, PERCENT):
+            match text.escape_at(position):
+                Some(byte):
+                    values = values.append(byte)
+                    position = position + ESCAPE_LENGTH
+                None:
+                    failure = Some(PercentError.InvalidEscape(text.code_points_before(position)))
+                    break
+        else:
+            values = values.append(text.byte_value(position))
+
+            position = position + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(values.from_list())
+
+
+-- The same error, `by` code points further along: from a part's offset to the
+-- whole query's.
+private pure func moved(error: PercentError, by: Int) -> PercentError:
+    match error:
+        PercentError.InvalidEscape(offset): PercentError.InvalidEscape(offset + by)
+        NotUtf8(offset): NotUtf8(offset + by)
+
+
+-- One side of a pair: `+` is a space, then it is percent-decoded.
+private pure func form_decoded(side: String, offset: Int) -> Result[String, PercentError]:
+    side
+        .replace("+", " ")
+        .percent_decode()
+        .map_err(pure func(error: PercentError): error.moved(offset))
+
+
+private pure func query_pair(pair: String, offset: Int) -> Result[(String, String), PercentError]:
+    (name, value) = match pair.split_once("="):
+        Some(sides): sides
+        None: (pair, "")
+
+    decoded_name ?= name.form_decoded(offset)
+    decoded_value ?= value.form_decoded(offset + name.length() + 1)
+    Ok((decoded_name, decoded_value))
+
+
+---
+Reads `application/x-www-form-urlencoded` text, strictly: `&` separates pairs, empty
+pairs are skipped, the first `=` splits name from value (a pair without one has
+value `""`), `+` is a space, then each side is percent-decoded. Order and repeats
+are kept. Where the WHATWG URL Standard keeps a malformed `%` and substitutes
+U+FFFD for invalid UTF-8, this refuses with the offset in `query`.
+---
+pure func from_query(query: String) -> Result[List[(String, String)], PercentError]:
+    var pairs: List[(String, String)] = []
+    -- The code-point offset of the current pair in `query`.
+    var offset = 0
+    var failure: Option[PercentError] = None
+
+    for pair in query.split("&"):
+        if pair != "":
+            match pair.query_pair(offset):
+                Ok(decoded):
+                    pairs = pairs.append(decoded)
+                Err(error):
+                    failure = Some(error)
+                    break
+
+        offset = offset + pair.length() + 1
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(pairs)
+
+
+---
+Writes pairs as form-encoded text, joined by `&`: `A`-`Z`, `a`-`z`, `0`-`9`, `*`, `-`,
+`.` and `_` stay, a space is `+`, and every other UTF-8 byte is `%XX` in uppercase.
+---
+pure func to_query(pairs: List[(String, String)]) -> String:
+    var written: List[String] = []
+
+    for (name, value) in pairs:
+        written = written.append(
+            (
+                FORM_ENCODINGS.encode_with(name.to_bytes())
+                + "="
+                + FORM_ENCODINGS.encode_with(value.to_bytes())
+            )
+        )
+
+    written.join("&")

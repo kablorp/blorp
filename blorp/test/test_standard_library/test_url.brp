@@ -1,0 +1,802 @@
+---
+URLs: RFC 3986's own examples, section 5.4's resolution table, IP literals, case
+normalization, ports, the refusals of strict parsing, percent-coding, path
+segments, the form encoding, the order of errors and the wording of each error.
+---
+import:
+    bytes: Bytes, from_list, String methods
+    test: TestSuite
+    url:
+        Url,
+        UrlError(MissingScheme, InvalidScheme, InvalidCharacter, InvalidHost, InvalidPort),
+        PercentError(NotUtf8),
+        to_url,
+        resolve,
+        path_segments,
+        percent_encode,
+        percent_encode_bytes,
+        percent_decode,
+        percent_decode_bytes,
+        from_query,
+        to_query
+
+
+-- The plan's example, as written.
+pure func search_terms(text: String) -> Result[List[(String, String)], String]:
+    address ?= text
+        .to_url()
+        .map_err(pure func(error: UrlError) -> String: "${error}")
+
+    address.query
+        .get_or("")
+        .from_query()
+        .map_err(pure func(error: PercentError) -> String: "${error}")
+
+
+private pure func quoted(part: Option[String]) -> String:
+    match part:
+        Some(text): "\"${text}\""
+        None: "none"
+
+
+-- Every part of a URL on one line, so a test compares exact text: scheme,
+-- authority as (user info, host, port), path, query and fragment.
+private pure func shape(address: Url) -> String:
+    authority = match address.authority:
+        Some(parts):
+            port = match parts.port:
+                Some(number): "${number}"
+                None: "none"
+
+            "(${quoted(parts.user_info)} \"${parts.host}\" ${port})"
+        None:
+            "none"
+
+    "${address.scheme} ${authority} \"${address.path}\" ${quoted(address.query)} ${quoted(address.fragment)}"
+
+
+private pure func shape_of(text: String) -> String:
+    match text.to_url():
+        Ok(address): shape(address)
+        Err(error): "error ${error}"
+
+
+private pure func fault(text: String) -> Option[UrlError]:
+    match text.to_url():
+        Ok(_): None
+        Err(error): Some(error)
+
+
+private pure func resolved(base: String, reference: String) -> String:
+    match base.to_url():
+        Ok(address):
+            match address.resolve(reference):
+                Ok(result): "${result}"
+                Err(error): "error ${error}"
+        Err(error):
+            "bad base ${error}"
+
+
+private pure func resolve_fault(base: String, reference: String) -> Option[UrlError]:
+    match base.to_url():
+        Ok(address):
+            match address.resolve(reference):
+                Ok(_): None
+                Err(error): Some(error)
+        Err(_):
+            None
+
+
+-- The input of the first case whose transformed text is not the expected one, or
+-- "" when every case matches, so a failing run can name its case.
+private pure func first_mismatch(
+    cases: List[(String, String)],
+    transform: pure (String) -> String
+) -> String:
+    var mismatch = ""
+
+    for (input, expected) in cases:
+        if (mismatch == "").and(transform(input) != expected):
+            mismatch = "${input} gave ${transform(input)}"
+
+    mismatch
+
+
+private pure func round_trips(text: String) -> Bool:
+    match text.to_url():
+        Ok(address): "${address}".to_url() == Ok(address)
+        Err(_): False
+
+
+private pure func test_rfc_3986_section_1_1_2_examples_parse_exactly() -> Bool:
+    cases = [
+        (
+            "ftp://ftp.is.co.za/rfc/rfc1808.txt",
+            "ftp (none \"ftp.is.co.za\" none) \"/rfc/rfc1808.txt\" none none"
+        ),
+        (
+            "http://www.ietf.org/rfc/rfc2396.txt",
+            "http (none \"www.ietf.org\" none) \"/rfc/rfc2396.txt\" none none"
+        ),
+        (
+            "ldap://[2001:db8::7]/c=GB?objectClass?one",
+            "ldap (none \"[2001:db8::7]\" none) \"/c=GB\" \"objectClass?one\" none"
+        ),
+        ("mailto:John.Doe@example.com", "mailto none \"John.Doe@example.com\" none none"),
+        (
+            "news:comp.infosystems.www.servers.unix",
+            "news none \"comp.infosystems.www.servers.unix\" none none"
+        ),
+        ("tel:+1-816-555-1212", "tel none \"+1-816-555-1212\" none none"),
+        ("telnet://192.0.2.16:80/", "telnet (none \"192.0.2.16\" 80) \"/\" none none"),
+        (
+            "urn:oasis:names:specification:docbook:dtd:xml:4.1.2",
+            "urn none \"oasis:names:specification:docbook:dtd:xml:4.1.2\" none none"
+        )
+    ]
+
+    first_mismatch(cases, shape_of) == ""
+
+
+private pure func test_the_plans_example_function_reads_a_query() -> Bool:
+    expected: Result[List[(String, String)], String] = Ok([("q", "blorp lang")])
+
+    ("https://example.com:8443/search?q=blorp+lang#top".search_terms() == expected)
+        .and(
+            (
+                "https://example.com:8443/search?q=blorp+lang#top".shape_of()
+                == "https (none \"example.com\" 8443) \"/search\" \"q=blorp+lang\" \"top\""
+            )
+        )
+        .and("https://example.com/".search_terms() == Ok([]))
+        .and(
+            (
+                "not a url".search_terms()
+                == Err(
+                    "no scheme: write http://host/path; a request target such as /search?q=x is not a URL"
+                )
+            )
+        )
+
+
+private pure func test_user_info_and_an_empty_authority_parse() -> Bool:
+    cases = [
+        ("http://user:secret@host:81/p", "http (\"user:secret\" \"host\" 81) \"/p\" none none"),
+        ("file:///etc/hosts", "file (none \"\" none) \"/etc/hosts\" none none"),
+        ("http://example.com", "http (none \"example.com\" none) \"\" none none"),
+        ("http://h?#", "http (none \"h\" none) \"\" \"\" \"\""),
+        ("x:a/b", "x none \"a/b\" none none")
+    ]
+
+    first_mismatch(cases, shape_of) == ""
+
+
+private BASE: String = "http://a/b/c/d;p?q"
+
+
+-- RFC 3986 section 5.4.1.
+private pure func test_normal_resolution_examples() -> Bool:
+    cases = [
+        ("g:h", "g:h"),
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//g", "http://g"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q#s"),
+        ("g#s", "http://a/b/c/g#s"),
+        ("g?y#s", "http://a/b/c/g?y#s"),
+        (";x", "http://a/b/c/;x"),
+        ("g;x", "http://a/b/c/g;x"),
+        ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../..", "http://a/"),
+        ("../../", "http://a/"),
+        ("../../g", "http://a/g")
+    ]
+
+    first_mismatch(cases, pure func(reference: String): resolved(BASE, reference)) == ""
+
+
+-- RFC 3986 section 5.4.2; "http:g" is the strict parser's answer.
+private pure func test_abnormal_resolution_examples() -> Bool:
+    cases = [
+        ("../../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"),
+        ("g.", "http://a/b/c/g."),
+        (".g", "http://a/b/c/.g"),
+        ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"),
+        ("./../g", "http://a/b/g"),
+        ("./g/.", "http://a/b/c/g/"),
+        ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"),
+        ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/./x", "http://a/b/c/g?y/./x"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("g#s/./x", "http://a/b/c/g#s/./x"),
+        ("g#s/../x", "http://a/b/c/g#s/../x"),
+        ("http:g", "http:g")
+    ]
+
+    first_mismatch(cases, pure func(reference: String): resolved(BASE, reference)) == ""
+
+
+private pure func test_resolution_keeps_a_result_writable_and_parses_back() -> Bool:
+    -- Dot removal leaves "//g" with no authority, which would read as one.
+    (resolved("x:/a", "/.//g") == "x:/.//g")
+        .and(shape_of("x:/.//g") == "x none \"/.//g\" none none")
+        .and(round_trips("x:/.//g"))
+        .and(resolved("x:/a", "/./g") == "x:/g")
+        .and(resolved("x:/a", "//h//g") == "x://h//g")
+        .and(resolved("http://a", "g") == "http://a/g")
+        .and(resolved("HTTP://A/b", "G:H/%c3") == "g:H/%C3")
+
+
+-- A reference with an authority or a scheme has its dot segments removed too.
+private pure func test_dot_segments_go_from_references_with_an_authority_or_scheme() -> Bool:
+    (resolved(BASE, "//h/x/../y") == "http://h/y")
+        .and(resolved(BASE, "y:/p/./q/../r") == "y:/p/r")
+        .and(resolved(BASE, "//h/../../x") == "http://h/x")
+
+
+-- Section 5.2.3's merge when the base has no authority, or no path.
+private pure func test_merge_against_a_base_without_an_authority() -> Bool:
+    (resolved("mailto:a/b", "c") == "mailto:a/c")
+        .and(resolved("x:a/b/c", "../d") == "x:a/d")
+        .and(resolved("x:", "a") == "x:a")
+        .and(resolved("x:a", "b") == "x:b")
+
+
+private pure func test_resolution_reports_reference_offsets() -> Bool:
+    (resolve_fault(BASE, "g h") == Some(InvalidCharacter(1)))
+        .and(resolve_fault(BASE, "1x:y") == Some(InvalidScheme(0)))
+        .and(resolve_fault(BASE, "//h:99999") == Some(InvalidPort(4)))
+        .and(resolve_fault(BASE, "/ü") == Some(InvalidCharacter(1)))
+        .and(resolve_fault(BASE, "a/%zz") == Some(UrlError.InvalidEscape(2)))
+        .and(resolve_fault(BASE, "//[::1") == Some(InvalidHost(2)))
+        .and(resolve_fault(BASE, "g") == None)
+
+
+private pure func test_ip_literals_are_accepted_and_lowercased() -> Bool:
+    cases = [
+        ("http://[::1]/", "http (none \"[::1]\" none) \"/\" none none"),
+        ("http://[2001:db8::7]/", "http (none \"[2001:db8::7]\" none) \"/\" none none"),
+        ("http://[2001:DB8::7]/", "http (none \"[2001:db8::7]\" none) \"/\" none none"),
+        ("http://[::ffff:192.0.2.1]/", "http (none \"[::ffff:192.0.2.1]\" none) \"/\" none none"),
+        ("http://[v1.x]/", "http (none \"[v1.x]\" none) \"/\" none none"),
+        ("http://[V1.X:y]/", "http (none \"[v1.x:y]\" none) \"/\" none none"),
+        ("http://[::]:80/", "http (none \"[::]\" 80) \"/\" none none"),
+        ("http://[1:2:3:4:5:6:7:8]/", "http (none \"[1:2:3:4:5:6:7:8]\" none) \"/\" none none"),
+        ("http://[1:2:3:4:5:6:7::]/", "http (none \"[1:2:3:4:5:6:7::]\" none) \"/\" none none"),
+        (
+            "http://[1:2:3:4:5:6:1.2.3.4]/",
+            "http (none \"[1:2:3:4:5:6:1.2.3.4]\" none) \"/\" none none"
+        ),
+        ("http://[::1.2.3.4]/", "http (none \"[::1.2.3.4]\" none) \"/\" none none"),
+        ("http://999.1.1.1/", "http (none \"999.1.1.1\" none) \"/\" none none")
+    ]
+
+    first_mismatch(cases, shape_of) == ""
+
+
+-- Every case is an IP literal that breaks section 3.2.2, reported at the `[`.
+private pure func test_malformed_ip_literals_are_invalid_hosts_at_the_bracket() -> Bool:
+    var correct = True
+
+    for literal in [
+        "[::1",
+        "[1:2:3:4:5:6:7:8:9]",
+        "[g::]",
+        "[1::2::3]",
+        "[fe80::1%25en0]",
+        "[]",
+        "[:::]",
+        "[1:2:3:4:5:6:7:8::]",
+        "[1.2.3.4::]",
+        "[::256.1.1.1]",
+        "[::01.1.1.1]",
+        "[::1.2.3]",
+        "[12345::]",
+        "[:1:2:3:4:5:6:7]",
+        "[1:2:3:4:5:6:7]",
+        "[v.x]",
+        "[v1.]",
+        "[vg.x]",
+        "[x1.y]",
+        "[not-an-address]",
+        "[::é]"
+    ]:
+        correct = correct.and(fault("http://${literal}/") == Some(InvalidHost(7)))
+
+    correct
+
+
+private pure func test_a_zone_identifier_is_refused_whole() -> Bool:
+    (fault("http://[fe80::1%25en0]/") == Some(InvalidHost(7)))
+        .and(fault("http://[fe80::1%en0]/") == Some(InvalidHost(7)))
+        .and(fault("http://[fe80::1]/") == None)
+
+
+-- Decision: a character other than `:` after `]` is an InvalidCharacter at it.
+private pure func test_a_character_after_an_ip_literal_is_invalid() -> Bool:
+    (fault("http://[::1]x/") == Some(InvalidCharacter(12)))
+        .and(fault("http://[::1]:80/") == None)
+        .and(fault("http://[::1]/") == None)
+        .and(fault("http://[::1]") == None)
+
+
+private pure func test_case_is_normalized_in_the_scheme_host_and_escapes() -> Bool:
+    cases = [
+        ("HTTP://Example.COM/A%c3%bc", "http (none \"example.com\" none) \"/A%C3%BC\" none none"),
+        (
+            "http://U%c3@Host%aA/p%2f?q%2f#f%2f",
+            "http (\"U%C3\" \"host%AA\" none) \"/p%2F\" \"q%2F\" \"f%2F\""
+        ),
+        ("a+b-c.d://h/", "a+b-c.d (none \"h\" none) \"/\" none none")
+    ]
+
+    first_mismatch(cases, shape_of) == ""
+
+
+private pure func test_ports() -> Bool:
+    cases = [
+        ("http://h:/", "http (none \"h\" none) \"/\" none none"),
+        ("http://h:0/", "http (none \"h\" 0) \"/\" none none"),
+        ("http://h:65535/", "http (none \"h\" 65535) \"/\" none none"),
+        ("http://h:0080/", "http (none \"h\" 80) \"/\" none none"),
+        ("http://h:00000000000000000000000080/", "http (none \"h\" 80) \"/\" none none"),
+        ("http://h:8080", "http (none \"h\" 8080) \"\" none none"),
+        ("http://u@h:1?q", "http (\"u\" \"h\" 1) \"\" \"q\" none")
+    ]
+
+    (first_mismatch(cases, shape_of) == "")
+        .and(fault("http://h:65536/") == Some(InvalidPort(9)))
+        .and(fault("http://h:99999999999999999999999999/") == Some(InvalidPort(9)))
+        .and(fault("http://h:-1/") == Some(InvalidPort(9)))
+        .and(fault("http://h:8a/") == Some(InvalidPort(9)))
+
+
+-- Decision: a non-digit in a port is InvalidPort at the port's first character,
+-- also when it is not ASCII or when a second `:` follows.
+private pure func test_a_bad_port_is_reported_at_its_first_character() -> Bool:
+    (fault("http://h:1x/") == Some(InvalidPort(9)))
+        .and(fault("http://h:é/") == Some(InvalidPort(9)))
+        .and(fault("http://h:1:2/") == Some(InvalidPort(9)))
+        .and(fault("http://[::1]:x/") == Some(InvalidPort(13)))
+        .and(fault("http://u@h:x/") == Some(InvalidPort(11)))
+
+
+-- RFC 3986 allows only ASCII; every offset counts code points, which equal bytes
+-- up to the first fault since everything before it is ASCII.
+private pure func test_strict_refusals_report_code_point_offsets() -> Bool:
+    (fault("https://bücher.example/") == Some(InvalidCharacter(9)))
+        .and(fault("http://é/é") == Some(InvalidCharacter(7)))
+        .and(fault("http://h/é") == Some(InvalidCharacter(9)))
+        .and(fault("http://h/a?é") == Some(InvalidCharacter(11)))
+        .and(fault("http://h/a#é") == Some(InvalidCharacter(11)))
+        .and(fault("http://u é@h/") == Some(InvalidCharacter(8)))
+        .and(fault("http://h\\x/") == Some(InvalidCharacter(8)))
+        .and(fault("http://h/a\\b") == Some(InvalidCharacter(10)))
+        .and(fault("http://h/a b") == Some(InvalidCharacter(10)))
+        .and(fault("http://h/\t") == Some(InvalidCharacter(9)))
+        .and(fault("http://h/\n") == Some(InvalidCharacter(9)))
+        .and(fault(" http://h/") == Some(InvalidScheme(0)))
+        .and(fault("http://h/#a#b") == Some(InvalidCharacter(11)))
+        .and(fault("http://u@v@h/") == Some(InvalidCharacter(10)))
+        .and(fault("http://h/[") == Some(InvalidCharacter(9)))
+        .and(fault("http://h/<") == Some(InvalidCharacter(9)))
+
+
+private pure func test_escapes_must_have_two_hex_digits() -> Bool:
+    (fault("http://h/%") == Some(UrlError.InvalidEscape(9)))
+        .and(fault("http://h/%4") == Some(UrlError.InvalidEscape(9)))
+        .and(fault("http://h/%zz") == Some(UrlError.InvalidEscape(9)))
+        .and(fault("http://h/a?%4#") == Some(UrlError.InvalidEscape(11)))
+        .and(fault("http://h%/") == Some(UrlError.InvalidEscape(8)))
+        .and(fault("http://%g1@h/") == Some(UrlError.InvalidEscape(7)))
+        .and(fault("http://h/%e9") == None)
+
+
+private pure func test_scheme_faults() -> Bool:
+    (fault("") == Some(MissingScheme))
+        .and(fault("//h/p") == Some(MissingScheme))
+        .and(fault("/search?q=x:y") == Some(MissingScheme))
+        .and(fault("a b") == Some(MissingScheme))
+        .and(fault("1http://h/") == Some(InvalidScheme(0)))
+        .and(fault("ht_tp://h/") == Some(InvalidScheme(2)))
+        .and(fault("-a:b") == Some(InvalidScheme(0)))
+        .and(fault("hé:b") == Some(InvalidScheme(1)))
+        .and(fault("a:") == None)
+
+
+-- Decision: a first delimiter `:` makes a scheme, so a colon with nothing before
+-- it is an invalid scheme, in a URL and in a reference.
+private pure func test_a_colon_with_no_scheme_before_it_is_an_invalid_scheme() -> Bool:
+    (fault(":foo") == Some(InvalidScheme(0)))
+        .and(fault("://h/") == Some(InvalidScheme(0)))
+        .and(resolve_fault(BASE, ":foo") == Some(InvalidScheme(0)))
+        .and(resolve_fault(BASE, "./a:b") == None)
+
+
+-- The first fault, left to right, wins; MissingScheme comes before any other.
+private pure func test_a_text_with_two_faults_reports_the_earlier() -> Bool:
+    (fault("http://h:x/ ") == Some(InvalidPort(9)))
+        .and(fault("http://h/ %") == Some(InvalidCharacter(9)))
+        .and(fault("http://h/%?\\") == Some(UrlError.InvalidEscape(9)))
+        .and(fault("1x://h/ ") == Some(InvalidScheme(0)))
+        .and(fault("a b?c\\") == Some(MissingScheme))
+        .and(fault("http://u é@h:x/") == Some(InvalidCharacter(8)))
+        .and(fault("http://[::1/é") == Some(InvalidHost(7)))
+        .and(fault("http://h/a#é#") == Some(InvalidCharacter(11)))
+
+
+private pure func test_every_valid_example_round_trips() -> Bool:
+    var correct = True
+
+    for text in [
+        "ftp://ftp.is.co.za/rfc/rfc1808.txt",
+        "ldap://[2001:db8::7]/c=GB?objectClass?one",
+        "mailto:John.Doe@example.com",
+        "tel:+1-816-555-1212",
+        "telnet://192.0.2.16:80/",
+        "urn:oasis:names:specification:docbook:dtd:xml:4.1.2",
+        "HTTP://Example.COM:0080/A%c3%bc?q=%e9#f%2f",
+        "http://u:p@h:/",
+        "file:///etc/hosts",
+        "http://h?#",
+        "x:",
+        "x:/./a/../b"
+    ]:
+        correct = correct.and(round_trips(text))
+
+    correct
+
+
+private pure func written(text: String) -> String:
+    match text.to_url():
+        Ok(address): "${address}"
+        Err(error): "error ${error}"
+
+
+-- Writing a normalized text gives it back.
+private pure func test_a_normalized_text_is_written_back_unchanged() -> Bool:
+    var correct = True
+
+    for text in [
+        "http://u:p@example.com:8080/a/b%2F?x=1&y=%C3%BC#top",
+        "http://[::1]/",
+        "file:///etc/hosts",
+        "mailto:John.Doe@example.com",
+        "http://example.com",
+        "http://h?#",
+        "x:/./a/../b"
+    ]:
+        correct = correct.and(written(text) == text)
+
+    -- Not normalized: an empty port and case.
+    correct.and(written("HTTP://H:/%c3") == "http://h/%C3")
+
+
+private pure func every_byte() -> List[UInt8]:
+    var values: List[UInt8] = []
+
+    for value in 0..256:
+        values = values.append(
+            value
+                .to_uint8()
+                .get_or(0)
+        )
+
+    values
+
+
+private pure func test_every_byte_value_encodes_and_decodes() -> Bool:
+    unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    var correct = True
+
+    for byte in every_byte():
+        data = from_list([byte])
+        text = data.percent_encode_bytes()
+        kept = unreserved.contains(text)
+
+        -- An unreserved byte is itself; any other is three characters, `%XX`.
+        expected_length = if kept:
+            1
+        else:
+            3
+
+        correct = correct
+            .and(text.percent_decode_bytes() == Ok(data))
+            .and(text.length() == expected_length)
+
+    all_bytes = from_list(every_byte())
+    encoded = all_bytes.percent_encode_bytes()
+
+    correct
+        .and(encoded.percent_decode_bytes() == Ok(all_bytes))
+        .and(encoded.starts_with("%00%01%02"))
+        .and(encoded.ends_with("%FD%FE%FF"))
+        .and(
+            (
+                from_list([0, 31, 32, 127, 128, 160, 255]).percent_encode_bytes()
+                == "%00%1F%20%7F%80%A0%FF"
+            )
+        )
+
+
+private pure func test_percent_encode_writes_uppercase_escapes_for_utf8_bytes() -> Bool:
+    ("a b/c?d#e%f".percent_encode() == "a%20b%2Fc%3Fd%23e%25f")
+        .and("é".percent_encode() == "%C3%A9")
+        .and("€".percent_encode() == "%E2%82%AC")
+        .and("😀".percent_encode() == "%F0%9F%98%80")
+        .and("A-._~z09".percent_encode() == "A-._~z09")
+        .and("!*'();:@&=+$,".percent_encode() == "%21%2A%27%28%29%3B%3A%40%26%3D%2B%24%2C")
+        .and("".percent_encode() == "")
+
+
+private pure func test_percent_decode_reads_either_case_and_keeps_plus() -> Bool:
+    (("%c3%A9".percent_decode()) == Ok("é"))
+        .and("a+b".percent_decode() == Ok("a+b"))
+        .and("a%2Bb%2bc".percent_decode() == Ok("a+b+c"))
+        .and("ü%20x".percent_decode() == Ok("ü x"))
+        .and("%F0%9F%98%80".percent_decode() == Ok("😀"))
+        .and("".percent_decode() == Ok(""))
+        .and("abc".percent_decode() == Ok("abc"))
+
+
+private pure func test_percent_decode_bytes_carries_any_byte() -> Bool:
+    ("%FF".percent_decode_bytes() == Ok(from_list([255])))
+        .and("a%00b".percent_decode_bytes() == Ok(from_list([97, 0, 98])))
+        .and("é%80".percent_decode_bytes() == Ok(from_list([195, 169, 128])))
+        .and("".percent_decode_bytes() == Ok(from_list([])))
+
+
+private pure func test_percent_decode_errors_carry_code_point_offsets() -> Bool:
+    ("%".percent_decode() == Err(PercentError.InvalidEscape(0)))
+        .and("ab%4".percent_decode() == Err(PercentError.InvalidEscape(2)))
+        .and("é%zz".percent_decode() == Err(PercentError.InvalidEscape(1)))
+        .and("😀é%g0".percent_decode_bytes() == Err(PercentError.InvalidEscape(2)))
+        .and("%FF".percent_decode() == Err(NotUtf8(0)))
+        .and("é%FFx".percent_decode() == Err(NotUtf8(1)))
+        .and("%C3".percent_decode() == Err(NotUtf8(0)))
+        .and("a%C3%28".percent_decode() == Err(NotUtf8(1)))
+        .and("%E2%82".percent_decode() == Err(NotUtf8(0)))
+        .and("%C3%A9%C3%A9".percent_decode() == Ok("éé"))
+
+
+-- Decision: UTF-8 is checked per maximal run of escapes, left to right. A literal
+-- character is a whole sequence, so it never continues one begun by an escape.
+private pure func test_not_utf8_is_reported_per_run_of_escapes_left_to_right() -> Bool:
+    ("%FF%zz".percent_decode() == Err(NotUtf8(0)))
+        .and("%C3x%A9".percent_decode() == Err(NotUtf8(0)))
+        .and("ok%C3%A9%FF".percent_decode() == Err(NotUtf8(2)))
+        .and("%C3%A9z%zz".percent_decode() == Err(PercentError.InvalidEscape(7)))
+        .and("%C3%A9%zz".percent_decode() == Err(PercentError.InvalidEscape(6)))
+        .and("é%80".percent_decode() == Err(NotUtf8(1)))
+
+
+private pure func test_path_segments_decode_after_splitting() -> Bool:
+    cases = [
+        ("http://h/a%2Fb/c", Some(["a/b", "c"])),
+        ("http://h", Some([])),
+        ("http://h/", Some([""])),
+        ("http://h/a/", Some(["a", ""])),
+        ("x:a/b", Some(["a", "b"])),
+        ("x:/a/b", Some(["a", "b"])),
+        ("http://h//a", Some(["", "a"])),
+        ("http://h/%C3%A9", Some(["é"])),
+        ("http://h/a%FF", None)
+    ]
+
+    var correct = True
+
+    for (text, expected) in cases:
+        segments = match text.to_url():
+            Ok(address): address.path_segments()
+            Err(_): Some(["not a url"])
+
+        correct = correct.and(segments == expected)
+
+    correct
+
+
+private pure func test_from_query_reads_the_form_encoding() -> Bool:
+    expected: Result[List[(String, String)], PercentError] = Ok([("q", "blorp lang")])
+
+    (("q=blorp+lang").from_query() == expected)
+        .and("q=a%2Bb+c".from_query() == Ok([("q", "a+b c")]))
+        .and("a=1&&b".from_query() == Ok([("a", "1"), ("b", "")]))
+        .and("=x".from_query() == Ok([("", "x")]))
+        .and("a".from_query() == Ok([("a", "")]))
+        .and("a=1&a=2&b=3&a=1".from_query() == Ok([("a", "1"), ("a", "2"), ("b", "3"), ("a", "1")]))
+        .and("a=b=c".from_query() == Ok([("a", "b=c")]))
+        .and("q=ü".from_query() == Ok([("q", "ü")]))
+        .and("a+b=%C3%A9".from_query() == Ok([("a b", "é")]))
+        .and("".from_query() == Ok([]))
+        .and("&".from_query() == Ok([]))
+        .and("a=".from_query() == Ok([("a", "")]))
+
+
+private pure func test_from_query_refusals_carry_offsets_in_the_query() -> Bool:
+    ("a=1&b=%zz".from_query() == Err(PercentError.InvalidEscape(6)))
+        .and("x=%FF".from_query() == Err(NotUtf8(2)))
+        .and("%zz=1".from_query() == Err(PercentError.InvalidEscape(0)))
+        .and("&&a=%".from_query() == Err(PercentError.InvalidEscape(4)))
+        .and("ü=%zz".from_query() == Err(PercentError.InvalidEscape(2)))
+        .and("a=1&%FF".from_query() == Err(NotUtf8(4)))
+        .and("a=1&b=2&c=%C3".from_query() == Err(NotUtf8(10)))
+        .and("ok=1&ü=2&%".from_query() == Err(PercentError.InvalidEscape(9)))
+
+
+private pure func test_to_query_writes_the_form_encoding_and_round_trips() -> Bool:
+    pairs = [("a b", "c&d"), ("é", "~"), ("k*-._", "x=y"), ("", ""), ("a", "1"), ("a", "2")]
+    text = pairs.to_query()
+
+    (text == "a+b=c%26d&%C3%A9=%7E&k*-._=x%3Dy&=&a=1&a=2")
+        .and(text.from_query() == Ok(pairs))
+        .and(([]).to_query() == "")
+        .and([("+", " %")].to_query() == "%2B=+%25")
+        .and(
+            (
+                "😀=🙂"
+                    .from_query()
+                    .get_or([])
+                    .to_query()
+                == "%F0%9F%98%80=%F0%9F%99%82"
+            )
+        )
+
+
+private pure func test_errors_explain_themselves() -> Bool:
+    (UrlError.MissingScheme.to_string() == "no scheme: write http://host/path; a request target such as /search?q=x is not a URL")
+        .and(
+            (
+                UrlError.InvalidScheme(2).to_string()
+                == "invalid scheme at offset 2: a scheme starts with a letter and holds only letters, digits, +, - and ."
+            )
+        )
+        .and(
+            (
+                UrlError.InvalidCharacter(3).to_string()
+                == "the character at offset 3 is not allowed here: write a space as %20 and other characters as UTF-8 escapes; a non-ASCII host needs its xn-- form"
+            )
+        )
+        .and(
+            (
+                UrlError.InvalidEscape(4).to_string()
+                == "invalid escape at offset 4: write % itself as %25"
+            )
+        )
+        .and(
+            (
+                UrlError.InvalidHost(5).to_string()
+                == "invalid host at offset 5: an IPv6 host is written [::1], with no zone identifier"
+            )
+        )
+        .and(
+            (
+                UrlError.InvalidPort(6).to_string()
+                == "invalid port at offset 6: a port is digits from 0 to 65535"
+            )
+        )
+        .and(
+            (
+                PercentError.InvalidEscape(7).to_string()
+                == "invalid escape at offset 7: write % itself as %25"
+            )
+        )
+        .and(
+            (
+                PercentError.NotUtf8(8).to_string()
+                == "the escapes at offset 8 are not UTF-8: the escapes must spell UTF-8; use percent_decode_bytes for other bytes"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "url",
+    tests = [
+        (
+            "RFC 3986 section 1.1.2 examples parse exactly",
+            test_rfc_3986_section_1_1_2_examples_parse_exactly
+        ),
+        (
+            "the plan's example function reads a query",
+            test_the_plans_example_function_reads_a_query
+        ),
+        ("user info and an empty authority parse", test_user_info_and_an_empty_authority_parse),
+        ("section 5.4.1 normal resolution examples", test_normal_resolution_examples),
+        ("section 5.4.2 abnormal resolution examples", test_abnormal_resolution_examples),
+        (
+            "resolution keeps a result writable and parses back",
+            test_resolution_keeps_a_result_writable_and_parses_back
+        ),
+        (
+            "dot segments go from references with an authority or scheme",
+            test_dot_segments_go_from_references_with_an_authority_or_scheme
+        ),
+        (
+            "merge against a base without an authority",
+            test_merge_against_a_base_without_an_authority
+        ),
+        ("resolution reports reference offsets", test_resolution_reports_reference_offsets),
+        ("IP literals are accepted and lowercased", test_ip_literals_are_accepted_and_lowercased),
+        (
+            "malformed IP literals are invalid hosts at the bracket",
+            test_malformed_ip_literals_are_invalid_hosts_at_the_bracket
+        ),
+        ("a zone identifier is refused whole", test_a_zone_identifier_is_refused_whole),
+        (
+            "a character after an IP literal is invalid",
+            test_a_character_after_an_ip_literal_is_invalid
+        ),
+        (
+            "case is normalized in the scheme, host and escapes",
+            test_case_is_normalized_in_the_scheme_host_and_escapes
+        ),
+        ("ports", test_ports),
+        (
+            "a bad port is reported at its first character",
+            test_a_bad_port_is_reported_at_its_first_character
+        ),
+        (
+            "strict refusals report code point offsets",
+            test_strict_refusals_report_code_point_offsets
+        ),
+        ("escapes must have two hex digits", test_escapes_must_have_two_hex_digits),
+        ("scheme faults", test_scheme_faults),
+        (
+            "a colon with no scheme before it is an invalid scheme",
+            test_a_colon_with_no_scheme_before_it_is_an_invalid_scheme
+        ),
+        (
+            "a text with two faults reports the earlier",
+            test_a_text_with_two_faults_reports_the_earlier
+        ),
+        ("every valid example round-trips", test_every_valid_example_round_trips),
+        (
+            "a normalized text is written back unchanged",
+            test_a_normalized_text_is_written_back_unchanged
+        ),
+        ("every byte value encodes and decodes", test_every_byte_value_encodes_and_decodes),
+        (
+            "percent_encode writes uppercase escapes for UTF-8 bytes",
+            test_percent_encode_writes_uppercase_escapes_for_utf8_bytes
+        ),
+        (
+            "percent_decode reads either case and keeps plus",
+            test_percent_decode_reads_either_case_and_keeps_plus
+        ),
+        ("percent_decode_bytes carries any byte", test_percent_decode_bytes_carries_any_byte),
+        (
+            "percent_decode errors carry code point offsets",
+            test_percent_decode_errors_carry_code_point_offsets
+        ),
+        (
+            "NotUtf8 is reported per run of escapes, left to right",
+            test_not_utf8_is_reported_per_run_of_escapes_left_to_right
+        ),
+        ("path_segments decode after splitting", test_path_segments_decode_after_splitting),
+        ("from_query reads the form encoding", test_from_query_reads_the_form_encoding),
+        (
+            "from_query refusals carry offsets in the query",
+            test_from_query_refusals_carry_offsets_in_the_query
+        ),
+        (
+            "to_query writes the form encoding and round-trips",
+            test_to_query_writes_the_form_encoding_and_round_trips
+        ),
+        ("errors explain themselves", test_errors_explain_themselves)
+    ]
+}

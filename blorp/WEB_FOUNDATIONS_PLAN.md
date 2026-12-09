@@ -2,9 +2,8 @@
 
 Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
 landed on 2026-12-02. Revised on 2026-12-08 after a standards review, with
-Keith's decisions W1 to W4 ("Standards"): landing 3's brief is below, and
-landings 4 and 5 state the standards their briefs must meet. Landing 3,
-URLs, is next. Step 2 of
+Keith's decisions W1 to W4 ("Standards"). Landing 3, URLs, landed; landing 4
+is next; landings 4 and 5 state the standards their briefs must meet. Step 2 of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
 with no compiler, runtime or prelude change. Five landings, each with its
 own tests, review and gates. This document holds the API every landing adds,
@@ -307,8 +306,8 @@ import:
 -- path "/search", query Some("q=blorp+lang") and fragment Some("top"), so
 -- its terms are [("q", "blorp lang")].
 pure func search_terms(text: String) -> Result[List[(String, String)], String]:
-    address ?= text.to_url().map_err(pure func(error: UrlError): "${error}")
-    address.query.get_or("").from_query().map_err(pure func(error: PercentError): "${error}")
+    address ?= text.to_url().map_err(pure func(error: UrlError) -> String: "${error}")
+    address.query.get_or("").from_query().map_err(pure func(error: PercentError) -> String: "${error}")
 ```
 
 **The types.** A `Url` is RFC 3986's `URI`,
@@ -422,8 +421,8 @@ Each union implements `Stringable`, every variant with a hint:
   such as /search?q=x is not a URL";
 - `InvalidScheme`: "a scheme starts with a letter and holds only letters,
   digits, +, - and .";
-- `InvalidCharacter`: "RFC 3986 allows only ASCII: write a space as %20 and
-  other characters as UTF-8 escapes; a non-ASCII host needs its xn-- form";
+- `InvalidCharacter`: "this character is not allowed here: write a space as
+  %20 and other characters as UTF-8 escapes; a non-ASCII host needs its xn-- form";
 - `InvalidEscape`: "write % itself as %25";
 - `InvalidHost`: "an IPv6 host is written [::1], with no zone identifier";
 - `InvalidPort`: "a port is digits from 0 to 65535";
@@ -944,6 +943,86 @@ reverted whole.
 
 Each landing's record. Host: Apple M4, arm64, macOS. Raw logs and samples
 are under `build/libweb/` (ignored) in the landing's worktree.
+
+### Landing 3: URLs
+
+Base `7a529b74b`, one commit on `claude/url`. Logs are under `build/liburl/`
+in the landing's worktree.
+
+- **Gate:** `make -C blorp test` passed on `095a8e4f4`, exit 0, 5,053
+  passes and no failures (`make-test.log`), with the dispatched CI run
+  `48199779957` on the same commit. Replayed onto `ff2b2fe8e` as main
+  moved, the gate passed again: 5,056 passes, no failures
+  (`make-test-rebased.log`).
+- **`self-compile-cost 7a529b74b 095a8e4f4 --rounds 5`,** against the
+  ceilings set before implementation:
+
+  | | base | candidate | change | ceiling |
+  | --- | ---: | ---: | ---: | ---: |
+  | fixed-input allocations | 16,081,072 | 16,081,072 | +0.0000% | +0.05% |
+  | fixed-input peak heap, bytes | 232,178,407 | 232,178,407 | +0.0000% | |
+  | fixed-input instructions, median of 5 | 17,692,211,754 | 17,690,639,832 | -0.0089% | +0.3% |
+  | own-source allocations | 16,081,072 | 16,082,905 | +0.0114% | +0.1% |
+  | own-source peak heap, bytes | 232,178,406 | 232,256,269 | +0.0335% | |
+  | own-source instructions, median of 5 | 17,721,708,442 | 17,742,810,518 | +0.1191% | +0.3% |
+
+  The fixed-input C is identical (`97e76ae00ff981f0`). Raw samples are
+  under `build/self-compile-cost/7a529b74b-095a8e4f4/`.
+- **Lines:** `url.brp` 1,099 formatted; `test_url.brp` 802.
+- **Line ceiling, a coordinator correction (2026-12-08).** `url.brp` was
+  set at 800 lines from an uncompiled estimate of about 650. The draft
+  reached 876 lines with the percent-coding and query functions still to
+  write, a projected 1,000, so it stopped for a growth audit. The growth
+  comes from how Blorp is written, not from extra machinery:
+  - `and`, `or` and `not` are calls, and the formatter puts each call of a
+    chain on its own line, so every test with several clauses becomes a
+    column;
+  - `?=` is allowed only among a body's top-level statements, which forces
+    small helpers;
+  - full section 3 validation, IPv6 and IPvFuture included (about 100
+    lines), is the plan's decision.
+
+  Cutting IPv6 would undo that decision, and a second module would change
+  the plan. The ceiling became 1,050 lines. The finished draft measured
+  1,088: the percent-coding and query half took 212 lines, not the 120
+  projected, mostly loops that record a failure and `break`, since `?=`
+  cannot sit in a loop. The coordinator raised the ceiling again, to
+  1,100, rather than split out a module that Python's `urllib.parse` and
+  Go's `net/url` both keep with URLs. With the review's fixes the module
+  is 1,099 lines.
+- **Tests:** 34 cases, narrow suite passing (`narrow.log`): RFC 3986
+  sections 1.1.2, 5.4.1 and 5.4.2 exactly, the `//` case, dot
+  removal for a reference with an authority or scheme, merge against a base
+  without an authority, IP literals,
+  case, ports, W1's refusals, round trips, percent-coding with every byte,
+  `path_segments`, the form encoding with offsets, precedence, error text,
+  the plan's example, and one case for each of four decisions made in the
+  implementation: a character after `]` other than `:` is
+  `InvalidCharacter` at it; a bad port is `InvalidPort` at its first
+  character, non-ASCII included; `NotUtf8` is per maximal run of escapes,
+  left to right; `:foo` is `InvalidScheme(0)`.
+- **Mutations** (seven), each reverted, each failing only tests about its own
+  subject (`mut1.log` to `mut6.log`):
+  - dot-segment removal disabled: the two section 5.4 cases, the
+    writable-result case, which also removes dots, and the two new resolution
+    cases;
+  - the `/.` prefix removed: the writable-result case;
+  - zone identifiers accepted: the malformed-literal case and the
+    zone-identifier case;
+  - the 65535 bound removed: "ports" and the resolution-offsets case, which
+    holds a `//h:99999` reference;
+  - `+` left as `+` in `from_query`: the plan's example, `from_query` and
+    `to_query` cases;
+  - lowercase hex in `percent_encode`: the every-byte, uppercase-escape and
+    `to_query` cases;
+  - dot removal dropped from the branch for a reference with a scheme or
+    authority: only "dot segments go from references with an authority or
+    scheme".
+- **Hello world:** the test compiler (`BLORP_LEAK_CHECK=strict`) compiling a
+  hello-world program takes 55,373 allocations on main (55,374 on a rerun)
+  and 55,373 with `url.brp`, with byte-identical C.
+- **Deviation:** the plan's example now writes `-> String` on its lambdas,
+  which the compiler requires.
 
 ### Landing 2: SHA-1, SHA-256 and HMAC-SHA256
 

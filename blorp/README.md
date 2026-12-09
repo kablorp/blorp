@@ -2450,6 +2450,9 @@ write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
 union for each refusal.
 The [`sha1` and `sha256` modules](standard_library/README.md#sha-1-sha-256-and-hmac-sha256)
 hash `Bytes` and sign them with HMAC-SHA256, in Blorp.
+The [`url` module](standard_library/README.md#urls) parses RFC 3986 URLs,
+resolves relative references, and reads and writes percent-encoding and
+query strings.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,
