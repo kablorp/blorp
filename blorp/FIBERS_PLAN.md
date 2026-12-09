@@ -899,10 +899,16 @@ and before a `run` call's kill lock. The pool's and the kill lock are never
 held together.
 - **The fork lock:** no kernel lock is taken under it. Under its write
   side, `run` and `exit_interrupted` take only the terminal's claim, and
-  nothing takes the fork lock under the claim, nor a stdio lock under
-  either. Only the fs readers' ended-pipe mutex may be held when it is
-  taken, so a helper's cancel pipe is made after the pool's lock is
-  released (corrected in 5c1, "5c1 results").
+  nothing takes the fork lock under the claim. Besides `exit_interrupted`'s
+  stdio locks, only the fs readers' ended-pipe mutex and the terminal's
+  set-up mutex may be held when it is taken, so a helper's cancel pipe is
+  made after the pool's lock is released (corrected in 5c1, "5c1
+  results", and in 5c2).
+- **The stdio locks come first:** stdout's and stderr's, then the fork
+  lock, then the terminal's claim. `exit_interrupted` holds both stdio
+  locks from before its flush until the fork lock is released, so nothing
+  may take a stdio lock under the fork lock or the claim, and a defect
+  found under either is reported after its release (5c2, "5c2 results").
 - **Leaves:** the inbox lock, the console line lock and the fiber cache
   lock. The ready queue, timers and admission queue are the carrier's
   alone and take no lock. A per-thread count of held kernel locks makes a
@@ -1069,7 +1075,7 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5a | Scheduler core, direct-C suite | +450, +900 (+500, +1,000) | none | no |
 | 5b | Impure tasks as fibers | +520, +950 (+860, +1,050; production corrected from +580, see "5b results"); ±0.3%, corrected to +0.35% | pool programs: the stack floor moves into `THREAD_RUNTIME` | no |
 | 5c1 | Natives as generated jobs; admission; choice 5's overlap; the descriptor limit | +370, +1,050 (+540, +1,400, corrected from +460, +1,150, and +560, +1,430 for review growth, see "5c1 results"; split from 5c's +500, +950 on 2026-12-08, see below) | programs with fibers: each job operation's call site and its generated job (S2), `blorp_blocking_start()` in `main`, and a `beside`'s call of choice 5's entry. A program without fibers keeps its C, except the compiler's own and four console programs without fibers, by the renamed line-lock refusal (review) | no |
-| 5c2 | S3's exits; idle helper retirement; `jobs/child_mask` | +60, +750 (+100, +850; split from 5c) | `capture` and `run` programs only if 5c2's mask probe needs a reset | no |
+| 5c2 | S3's exits; idle helper retirement; `jobs/child_mask` | +60, +750 (+100, +930, tests corrected from +850 and +900, see "5c2 results"; split from 5c) | programs with fiber blocks, by the blocking pool's retirement; every program that calls `exit_interrupted` or `run`, the compiler's own included, by the stdio locks and `run`'s leave; programs that enter a terminal scope, by a comment (corrected in 5c2, see "5c2 results") | no |
 | 5d | Timers, `sleep` and `simulate` | +560, +950 (+620, +1,050) | pool programs: the serial check | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
@@ -1201,26 +1207,31 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
 
 **5c2. Exits and retirement.**
 - **Contents:** S3's exits. `ProcessFault` and `ProcessExitInterrupted`
-  stay unbounded jobs. `fault` never flushes or takes a stdio lock.
-  `exit_interrupted` holds stdout's and stderr's stdio locks from before its
-  flush to its raise. Its lock order is the stdio locks, then the fork lock,
-  then the terminal's claim. Helpers need no quiescing at exit, and the
-  runtime calls `exit()` only before the first fiber. Idle helper
+  stay unbounded jobs. `fault` never flushes, and takes no stdio lock but
+  stderr's, for its own line (corrected in 5c2). `exit_interrupted` holds
+  stdout's and stderr's stdio locks from before its flush until the fork
+  lock is released. Its lock order is the stdio locks, then the fork lock,
+  then the terminal's claim, and `run` reports its leave's defect after the
+  fork lock is released (added in 5c2). Helpers need no quiescing at exit,
+  and the runtime calls `exit()` only before the first fiber. Idle helper
   retirement ("Before 5b: fiber safety, and a 5c addition"). The helpers'
-  mask, with a reset only if `jobs/child_mask` finds it differs.
+  mask, with a reset only if `jobs/child_mask` finds it differs; it did
+  not. The child's descriptor limit moved to 5f (2026-12-09).
 - **Tests:**
-  - `jobs/child_mask`: a child forked by a helper reports its mask, and a
-    reset is added only if it differs;
+  - `jobs/child_mask`: a child forked by a helper reports the signals it
+    holds back, and a reset is added only if they differ;
   - S3's exit cases, in a direct-C suite with `alarm()` as the inner bound
     ("S3 results", "Tests for 5c2");
-  - direct C: retirement after idle; submit racing retirement (TSan).
+  - direct C: retirement after idle; submit racing retirement and notify
+    racing retirement (TSan).
 - **Bites:**
   - `fault` flushing first, so it hangs beside a blocked print;
   - `exit_interrupted` without its stdio locks, so a racing print's long
     line is cut;
   - helpers that record a mask other than `main`'s, so SIGINT's end
     changes;
-  - retiring a helper that a submit already took.
+  - retiring a helper that a submit already took;
+  - freeing a retired helper's record, which a late notify still touches.
 
 **5d. Timers, `sleep` and `simulate`.**
 - **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and
@@ -1326,7 +1337,12 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
     `process` (with its encoder test and `zero_timeout_case`), `fs`,
     `fiber`, `blocking`, `pool`, `scheduler` and `allocation_sites` suites;
   - README, `standard_library/README.md` and `PROCESS_DECISIONS.md`: the
-    cancelling-natives table and the field's removal.
+    cancelling-natives table and the field's removal;
+  - a child's descriptor limit: a program with fiber blocks raises its
+    soft limit, and the children it starts inherit the raised limit. Each
+    child gets back the soft limit the program started with, as Go
+    restores it, in the child setup that 5f's launches change (moved from
+    "5c1 results" on 2026-12-09).
 - **The seed** (2026-12-07). `process.capture` cannot lose `timeout_ms` in
   place: a label has one contract (`validate_builtin_body`,
   `signatures.brp:818`), and since `blorp run` (`67dd91df9`) the seed reads
@@ -2887,5 +2903,249 @@ hard limit is at least 2,048. On this Mac the run takes 0.8 s.
   signature.
 - **A child's descriptor limit.** A program with fiber blocks raises its
   soft limit, and the children it starts inherit the raised limit. Go
-  restores the original in each child; 5c2 or 5f could do the same.
+  restores the original in each child; 5f does the same (moved there on
+  2026-12-09).
 - **The flush's cost,** S2's finding, is still open.
+
+## 5c2 results
+
+**What landed:** `exit_interrupted` holds the stdio locks, `run` reports its
+leave's defect after the fork lock is released, blocking helpers retire
+after ten idle seconds, and S3's exit cases and `jobs/child_mask` are
+tests.
+- **`exit_interrupted`'s stdio locks.** It takes stdout's and then stderr's
+  lock before its flush, and releases them once the fork lock is released.
+  `print` writes its line and newline under one `flockfile`, so a print job
+  racing the call either writes its whole line before the flush or does not
+  begin until the process has ended. A print blocked on a full pipe holds
+  its stream's lock, so the call waits behind it, as it waits at that print
+  in place.
+- **`fault` is unchanged.** It never flushes, and takes no stdio lock but
+  stderr's, for its own line; the 5c2 entry said "or takes a stdio lock",
+  which was too strong (corrected there).
+- **`run`'s leave.** `blorp_process_leave_interrupts` reported an
+  unbalanced leave, a runtime defect, with `fprintf(stderr)` under the fork
+  lock's write side. Beside `exit_interrupted`, which holds stderr's lock
+  while it waits for that side, the defect would hang instead of aborting.
+  The leave now sets an `unbalanced` out-parameter, and `run` reports the
+  defect once it has released the lock (the lock-order audit's one
+  finding; the coordinator chose this fix, 2026-12-09).
+- **Retirement.** A helper with no job waits on its idle with
+  `blorp_idle_wait_for`, which spins as `blorp_idle_wait` does and then
+  waits on its condition variable until a deadline. The deadline is on
+  `CLOCK_REALTIME`, which `pthread_cond_timedwait` uses on macOS, where
+  `pthread_condattr_setclock` does not exist; a step of the wall clock
+  only moves it. At the deadline, `blorp_blocking_retire` takes the pool's
+  lock and retires the helper only if no submit has handed it a job, which
+  it otherwise runs. A retiring helper is unlinked from the idle list,
+  where it must be, or the pool stops as broken; it goes on a `retired`
+  list, its cancel pipe is closed after the lock is released, from a copy,
+  and its thread returns. `blorp_blocking_choose` takes an idle helper,
+  then a retired one, then a new one.
+- **Why ten seconds** (`BLORP_HELPER_IDLE_MILLISECONDS`): tokio's blocking
+  pool keeps an idle thread that long. A program whose blocking calls come
+  in a steady rhythm keeps its helpers, and a burst's helpers, two
+  descriptors each, are given back. A suite may define it smaller, as it
+  may `BLORP_IDLE_SPINS`.
+- **Why retired records are kept:** a submit notifies the helper it handed
+  a job after releasing the pool's lock, so that notify can still be inside
+  `blorp_idle_notify`, on the helper's mutex and condition variable, after
+  the helper has run the job, waited out its idle and retired. A freed
+  record would make that a use-after-free, which a bite shows under ASan.
+  A kept record keeps its idle wait, so its reuse makes none, and the list
+  holds at most the peak number of helpers; the thread and its two
+  descriptors are what retirement gives back.
+- **Cancels:** a cancel writes a job's helper's cancel pipe only under the
+  pool's lock while the job runs, and a helper retires only from its own
+  loop, with no job, so no cancel reaches a closed pipe.
+- **The helpers' mask needs no reset.** `jobs/child_mask` finds that a
+  child a fiber's `capture` starts holds back the same signals as one
+  started outside any block, on macOS and on Linux (below).
+
+**The lock-order audit.** The order is the stdio locks, then the fork lock,
+then the terminal's claim. A deadlock needs a stdio lock taken while the
+fork lock or the claim is held; the brief stated the rule the other way
+round (corrected, below). Both directions were checked:
+- **A stdio lock held, then the fork lock taken:** only by
+  `exit_interrupted`, by design. `print` takes its SIGPIPE guard, whose
+  first-use install is a `sigaction` under `pthread_once`, before its
+  stream's lock, and holds that lock only around its write.
+- **The fork lock or the claim held, then a stdio lock taken:** only by
+  `run`'s leave defect, now reported after the release.
+  - `run` and `capture` flush before the write side, and under it make
+    only `sigaction` calls, the claim and `fork`. Both children's setup
+    between `fork` and `exec` is async-signal-safe and uses no stdio.
+  - The claim and the give-back write with `write(2)`. The terminal
+    flushes before every claim: its entry, its leave and its exit handler.
+    Its signal handlers use no stdio.
+  - The read side's holders use none: `blorp_process_pipe`, the terminal's
+    set-up, the fs readers' `end_fifo` and the blocking spawn's pipe.
+  - The fork lock's own failures, and `end_fifo`'s `fcntl` failure, call
+    `abort()`, whose macOS flush skips a stream another thread has locked.
+- **`fork()`** does not wait on a stdio lock another thread holds, on macOS
+  or on glibc 2.43: "fork took 1 ms" with both locks held for 500 ms.
+  Nothing takes glibc's stdio list lock while fibers are live: the
+  runtime's only `fopen` and `fclose` are the allocation-sites report's,
+  at start and finish, and stdout's close at exit, all on `main`.
+
+**The exit audit.** The runtime calls `exit()` only before `main`'s code,
+and `_exit()` only in a child:
+- `join.brp:259`, the `BLORP_THREADS` refusal: emitted `main` calls
+  `blorp_join_requested_threads()` before any program code, and nothing in
+  the compiler or the library sets the environment, so a later read finds
+  the value already accepted;
+- `memory.brp:235`, `:240` and `:270`: the leak check's and the
+  allocation-sites report's refusals, in `blorp_memory_start`, `main`'s
+  first call;
+- `process.brp:462`: `_exit` in a forked child whose `exec` failed.
+
+`terminal.brp:400`'s comment named join's refusal as an `exit()` that skips
+a scope's leave; it now says the runtime calls `exit()` only before
+`main`'s code.
+
+**Tests:**
+- **The exit suite** (`exit_suite.brp`, `fixtures/exit_test.c`). Each of
+  S3's twelve cases runs in a child under `alarm()`, on the system job
+  suite's runtime, and its own test, named by the fixture's table, runs it
+  on an ASan and UBSan probe whose idle waits never spin and on an `-O2`
+  probe. ThreadSanitizer runs every case but two: `fault_beside_blocked_print`,
+  which hangs under it alone (S3, "Not root-caused"), and
+  `normal_exit_closed_stdout` (see "Found, not done"). The probe checks
+  how the child ended, its stderr exactly, every line whole and in order,
+  a pty cooked again, and, from an exit handler registered first, that
+  every helper started is on the idle list, or on the retired one once its
+  idle wait gave up, with no job handed and none queued. Wrappers stall a printer's line between its
+  halves, open a gate once `exit_interrupted`'s flush is done for a print
+  that writes half its line and waits (the deterministic `whole_lines`,
+  which fails unless that print writes its half line or reaches stdout's
+  lock within the gate), stall a helper in its last completion's tail, and
+  check that a scope's report drain and give-back run on `main` with no
+  fiber live.
+- **The tail stall.** A helper goes back on the idle list before its
+  completion's tail, so a stall in a mid-program tail delays the next job
+  handed to that helper, not the exit. `normal_exit_tail_stalled` arms
+  the stall for the program's last job, once the carrier sleeps, and the
+  exit comes before the stall ends.
+- **Retirement, in direct C:** `helper_retires_after_idle`,
+  `submit_races_retirement` and `notify_races_retirement`, on the ASan,
+  `-O2` and ThreadSanitizer probes. Wrappers land a submit exactly when an
+  idle wait gives up, and stall a notify, on the thread that submitted,
+  until the helper it reaches has retired. That helper's deadline is held
+  until the notify, so a late carrier cannot miss the race (review), and
+  a missed race says so rather than hang.
+- **`jobs/child_mask`:** a shell reports each signal whose trap never ran
+  after it sent the signal to itself, so blocked or ignored, since macOS's
+  `ps` shows no mask. Outside any block and on two fibers the reports are
+  equal; with SIGINT and SIGUSR1 blocked and SIGUSR2 ignored, all three
+  read "held back: INT USR1 USR2", on macOS and on Linux. Its compile
+  ceiling is 171,037 (148,728 measured), and its strict run makes 43
+  allocations.
+- **The probes' builder** puts a probe's flags after its source, so they
+  may name libraries, as the exit probe's audio link flags do.
+
+**Bites** (`build/concurrency/landing5/5c2/bites/summary.log`):
+
+| Bite | Fails |
+| --- | --- |
+| `fault` flushes first | `fault_beside_blocked_print` hangs until its alarm |
+| `exit_interrupted` without its stdio locks (the base) | `exit_interrupted_whole_lines`: a cut line at the end, on `-O2`, ASan and ThreadSanitizer |
+| helpers record a mask with SIGINT toggled | `exit_interrupted_sigint_blocked_job` ends by SIGINT; `exit_interrupted_job_mid_print` exits 0; `jobs/child_mask`'s reports differ |
+| retirement without the `handed` check | `submit_races_retirement` stops with "a retiring helper with no job was not on the idle list" |
+| retirement frees the record | `notify_races_retirement`: ASan's heap-use-after-free in `blorp_idle_notify`; the `-O2` and ThreadSanitizer probes fail its reuse checks |
+
+**Decisions on the brief,** each the coordinator's (2026-12-09):
+1. **`run`'s leave reports its defect after the release** (option A),
+   the lock-order audit's one finding.
+2. **The audit rule's direction.** The brief said no path may take the fork
+   lock while it holds a stdio lock, which `exit_interrupted` does by
+   design. The deadlocking direction is a stdio lock taken while the fork
+   lock or the claim is held; "Lock order" and `scheduler.brp` now say so.
+3. **`terminal.brp:400`'s stale example,** fixed in place, since the exit
+   audit found it.
+
+The child's descriptor limit moved to 5f, as the brief asked, since 5f's
+launches change the child's setup.
+
+**Budget corrections,** each the coordinator's under the standing
+delegation (2026-12-09):
+1. **The C that changes.** The compiler's own C differs in
+   `blorp_process_exit_interrupted` and in `run`'s leave, so the cost
+   step's condition reads "the compiler's C differs only in those two",
+   and the table's column adds every `run` program. The cost ceilings are
+   unchanged. The column also names programs that enter a terminal scope,
+   whose C changes only by `terminal.brp:400`'s comment.
+2. **The test ceiling,** +850 → +900. S3's twelve exit cases each get a
+   test of their own, listed from the probe itself, so no hand-kept list
+   can drift; the listing costs about 35 lines over one test per probe, the
+   system job suite's precedent. Nothing is compressed and no coverage is
+   dropped. Production stays at +100.
+3. **Review growth,** tests +900 → +930, as in 5c1: the review's fixes
+   (the notify race's held deadline, `whole_lines`' check that its print
+   raced, the refused empty listing and the second case left out of
+   ThreadSanitizer) took tests from +891 to +925.
+
+**Measurements,** with the logs in `build/concurrency/landing5/5c2/`:
+- **Lines,** from `79643505a`, after the review's fixes: production +119
+  and −32, so +87 net (ceiling +100); tests +941 and −16, so +925 net
+  (ceiling +930, corrected twice).
+- **Cost** (`self-compile-cost 79643505a fefbcaba8 --rounds 3 --stage2`,
+  `cost-1.log`), on macOS arm64:
+
+  | Measure | Base | Candidate | Change |
+  | --- | --- | --- | --- |
+  | Fixed-input allocations | 16,357,624 | 16,357,624 | +0 |
+  | Fixed-input peak heap | 237,920,135 | 237,920,451 | +0.0001% |
+  | Fixed-input instructions, median of 3 | 18,096,147,117 | 18,093,252,435 | −0.016% |
+  | Stage 2 allocations | 16,357,624 | 16,357,624 | +0 |
+  | Stage 2 peak heap | 237,920,138 | 237,920,138 | +0 |
+  | Stage 2 instructions, median of 3 | 18,073,685,942 | 18,076,518,441 | +0.016% |
+
+  The fixed-input C differs only in `blorp_process_exit_interrupted` and
+  `run`'s leave (`compiler-c-fixed-input.diff`); stage 2's is identical.
+  Each instruction change is far inside ±0.15%, so three rounds sufficed.
+- **Fixture C** (`compare-1.txt`): 694 fixtures keep their C and 149 are
+  refused by both with the same message. The ten fiber programs share one
+  change, 89 lines of retirement, the timed idle wait and the lock-order
+  comment. Without fibers, `process/run_exit_interrupted` changes by the
+  stdio locks and `run`'s leave, `process/run_terminal` by `run`'s leave,
+  and `terminal/input` by the comment. `jobs/child_mask` is new.
+- **Gates:** `make -C blorp compiler && make -C blorp test` on
+  `fefbcaba8` exited 0, 5,173 tests passing and none failing
+  (`gate-1.log`); `make -C blorp test-runtime-tsan` exited 0, 56 runs
+  (`tsan-1.log`). After the review's fixes, on `6b84b8689`: the gate
+  exited 0, 5,173 passing and none failing (`gate-2.log`), and
+  `test-runtime-tsan` exited 0, 56 runs (`tsan-2.log`). The compiler
+  built there emits the cost run's fixed-input C byte for byte
+  (`compiler-c-2.txt`); its own `build/blorp.c` differs from
+  `fefbcaba8`'s only in the three fragments it carries as text.
+- **The notify race** (`notify_races_retirement`, `-O2`, 10,000 rounds
+  a run): 200 runs, eight at once beside twice the cores' `yes` load,
+  none failing (`flake-stress-2.log`). With the review's 40 ms delay
+  before the second submit it passed 5 of 5; without the held deadline
+  it stops at its assert, "the second submit did not notify the sleeping
+  helper" (`flake-delayed-2.log`).
+- **GCC 15** (`blorp-test-linux26-amd64`, glibc 2.43, emulated x86-64,
+  `docker-gcc15-1.log`): the exit and blocking probes and
+  `jobs/child_mask`'s C build under `-Werror` at `-O0` with ASan and UBSan
+  and at `-O2`. Every exit case and the three retirement cases pass on
+  both, with LeakSanitizer active (`docker-lsan-check.log` shows it
+  reports a leak there), and `jobs/child_mask` passes on both, plainly and
+  with signals blocked and ignored. Apple clang's `-Wnewline-eof` finds
+  nothing in the new C or the runtimes they include (`newline-eof-1.log`).
+
+**Found, not done:**
+- Under ThreadSanitizer alone, `fault` beside a blocked print still hangs
+  (S3, "Not root-caused"); the suite leaves that case out of its
+  ThreadSanitizer run.
+- Under ThreadSanitizer on macOS, `normal_exit_closed_stdout` ended by
+  SIGABRT in 2 runs of 30: "ThreadSanitizer: CHECK failed:
+  tsan_interceptors_posix.cpp:2184 ((thr->slot)) != (0)", in its signal
+  handler, called while `blorp_fiber_destroy`'s `__tsan_destroy_fiber`
+  finished the fiber's thread state. macOS sends a write's SIGPIPE to the
+  process, so it can land on `main` there; Linux sends it to the writer,
+  whose guard blocks it. It is ThreadSanitizer's own check, so the suite
+  leaves that case out of its ThreadSanitizer run too; the other probes
+  run it.
+- A helper stalled in a completion's tail is on the idle list, so the next
+  job handed to it waits for the stall (see "Tests"). It costs a
+  preempted helper's delay, not correctness.

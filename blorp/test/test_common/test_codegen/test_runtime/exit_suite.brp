@@ -1,0 +1,155 @@
+---
+How a program with fibers ends: S3's exit cases (FIBERS_PLAN.md, "S3 results"),
+in direct C. fixtures/exit_test.c runs each case in a child of its own, on the
+system job suite's runtime, and checks how the child ended, what it printed and
+the terminal it left. Each case runs on an ASan and UBSan probe, whose idle waits
+never spin, and on a probe built at -O2 as a program is; the table of cases,
+and what each checks, is the fixture's.
+---
+import:
+    process: CaptureError, Exit(Exited), capture
+    test: TestSuite
+    ../../../driver/harness: CCompiler, ending, isolated, platform_audio_link_flags, reported
+    ./system_job_suite: system_job_runtime
+    ./threaded_probes: RuntimeProbe, build_probe, run_with, thread_sanitized, write_runtimes
+
+
+-- The bound on one run of the probe: one case, or the listing. The case's
+-- child ends within ten seconds, by its own alarm if not before, and the rest
+-- is the probe's own work, slower under ASan on a loaded host. The
+-- ThreadSanitizer run of every case but one is bounded by threaded_probes.
+private RUN_TIMEOUT_MS: Int = 60000
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_IDLE_SPINS=0"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+-- The cases the ThreadSanitizer run leaves out. Under it alone, fault beside a
+-- print blocked on a full pipe hangs until its alarm, where the other probes
+-- end by SIGABRT (S3, "Not root-caused"). And on macOS, where a write's SIGPIPE
+-- goes to the process, a print to a closed pipe can deliver it to main while
+-- ThreadSanitizer destroys a fiber's thread state, and its own handler's check
+-- fails (2 runs in 30 here; FIBERS_PLAN.md, "5c2 results").
+private LEFT_OUT_OF_THREAD_SANITIZER: List[String] = [
+    "fault_beside_blocked_print",
+    "normal_exit_closed_stdout"
+]
+
+
+private pure func probe() -> RuntimeProbe:
+    {
+        name = "exit_probe",
+        source = "blorp/test/test_common/test_codegen/test_runtime/fixtures/exit_test.c",
+        runtimes = [("exit_runtime.c", system_job_runtime())]
+    }
+
+
+private record Probes {
+    sanitized: String,
+    optimized: String,
+    -- Each case's name and what it checks, from the fixture's table.
+    cases: List[(String, String)]
+}
+
+
+-- One of the fixture's "name<TAB>checks" lines as a pair.
+private pure func case_of(line: String) -> (String, String):
+    match line.split("\t"):
+        [name, checks]: (name, checks)
+        _: (line, "a case the fixture listed without what it checks: ${line}")
+
+
+private func ready(c_compiler: CCompiler, directory: String) -> Result[Probes, String]:
+    _ ?= write_runtimes(directory, probe())
+    audio ?= platform_audio_link_flags()
+    sanitized ?= build_probe(c_compiler, directory, probe(), "", SANITIZED.concat(audio))
+    optimized ?= build_probe(c_compiler, directory, probe(), "_optimized", OPTIMIZED.concat(audio))
+    listing ?= listed(optimized, ["cases"])
+
+    cases = listing
+        .split("\n")
+        .filter(pure func(line: String) -> Bool: line != "")
+        .map(case_of)
+
+    if cases.is_empty():
+        Err("the exit probe listed no cases")
+    else:
+        Ok({ sanitized = sanitized, optimized = optimized, cases = cases })
+
+
+-- What a run of `arguments` printed, once it exited 0 with nothing on stderr.
+private func listed(executable: String, arguments: List[String]) -> Result[String, String]:
+    run ?= isolated(executable, arguments, RUN_TIMEOUT_MS)
+    label = arguments.join(" ")
+
+    captured ?= capture(run).map_err(pure func(error: CaptureError) -> String: "${label}: ${error}")
+
+    if (captured.exit == Exited(0)).and(captured.stderr == ""):
+        Ok(captured.stdout)
+    else:
+        Err(
+            "${label}: expected exit 0 and nothing on stderr; got ${captured.exit.ending(run.timeout)}, stderr [${captured.stderr}] and stdout [${captured.stdout}]"
+        )
+
+
+-- A case passes when its run exits 0 and prints nothing.
+private func passes(executable: String, name: String) -> Result[Void, String]:
+    printed ?= listed(executable, [name])
+
+    if printed == "":
+        Ok(void)
+    else:
+        Err("${name}: expected no output; got stdout [${printed}]")
+
+
+-- `name` passes on both probes, each reporting its own failure.
+private func passes_on_both(probes: Probes, name: String) -> Bool:
+    reported(passes(probes.sanitized, name)).and(reported(passes(probes.optimized, name)))
+
+
+-- Every case but those left out, in one run under ThreadSanitizer.
+func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    match platform_audio_link_flags():
+        Err(error):
+            {
+                description = "Program exits under ThreadSanitizer",
+                tests = [("the audio link flags are known", func(): reported(Err(error)))]
+            }
+        Ok(audio):
+            thread_sanitized(
+                "Program exits under ThreadSanitizer",
+                c_compiler,
+                directory,
+                probe(),
+                audio,
+                [run_with(["every_but"].concat(LEFT_OUT_OF_THREAD_SANITIZER))]
+            )
+
+
+func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
+    match ready(c_compiler, directory):
+        Err(error):
+            {
+                description = "Program exits setup",
+                tests = [
+                    ("the exit probes build and list their cases", func(): reported(Err(error)))
+                ]
+            }
+        Ok(probes):
+            {
+                description = "Program exits",
+                tests = probes.cases.map(
+                    pure func(case: (String, String)): (
+                        case[1],
+                        func(): passes_on_both(probes, case[0])
+                    )
+                )
+            }

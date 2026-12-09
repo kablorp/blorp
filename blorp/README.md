@@ -1605,15 +1605,16 @@ of 8 MiB, which sets each stack's size:
 - **The stack cache.** Up to 64 stacks of ended fibers are kept, with the pages
   their fibers touched, for the next fibers: at most 512 MiB of address space.
 - **The helper pool.** A fiber's blocking natives (files, the console,
-  processes) run on helper threads, at most 16 bounded jobs at once. Helpers
-  never exit, and each holds two descriptors. So a program with fiber blocks
-  raises its soft limit on open files to its hard limit when it starts (on
-  macOS, to `kern.maxfilesperproc` at most), and more fibers can wait on a
-  `capture` at once than macOS's default soft limit of 256 would hold. The
-  processes it starts inherit the raised soft limit. A helper that still cannot
-  start stops the program with "error: cannot start a blocking helper: pipe
-  failed: Too many open files" ("Landing 4c results", `FIBERS_PLAN.md`'s "5c1
-  results").
+  processes) run on helper threads, at most 16 bounded jobs at once. Each helper
+  holds two descriptors, and helpers retire after ten idle seconds
+  (`FIBERS_PLAN.md`'s "5c2 results"). Since a burst still starts a helper for
+  each waiting job, a program with fiber blocks raises its soft limit on open
+  files to its hard limit when it starts (on macOS, to `kern.maxfilesperproc` at
+  most), and more fibers can wait on a `capture` at once than macOS's default
+  soft limit of 256 would hold. The processes it starts inherit the raised soft
+  limit. A helper that still cannot start stops the program with "error: cannot
+  start a blocking helper: pipe failed: Too many open files" ("Landing 4c
+  results", `FIBERS_PLAN.md`'s "5c1 results").
 
 ### Generics and declaration bounds
 

@@ -85,6 +85,7 @@ FIBER_RUNTIME: String =
         |#include <stdlib.h>
         |#include <string.h>
         |#include <sys/mman.h>
+        |#include <time.h>
         |#if defined(__has_feature)
         |#if __has_feature(address_sanitizer)
         |#define BLORP_FIBER_ASAN 1
@@ -150,22 +151,47 @@ FIBER_RUNTIME: String =
         |uint64_t blorp_idle_epoch(struct blorp_idle *idle){
         |return atomic_load_explicit(&idle->epoch,memory_order_acquire);
         |}
+        |/* Whether the epoch moved from `observed` within BLORP_IDLE_SPINS rounds of spinning. */
+        |static int blorp_idle_spin(struct blorp_idle *idle,uint64_t observed){
+        |for(int round=0;round<BLORP_IDLE_SPINS;round++){
+        |if(atomic_load_explicit(&idle->epoch,memory_order_acquire)!=observed)return 1;
+        |blorp_thread_pause();
+        |}
+        |return 0;
+        |}
         |/* Spins, then sleeps, until the epoch moves from `observed`. The sleeper count and the epoch are Spike K's Dekker
         |   pair, its sleeping flag counted so that any number of threads may wait: a waiter counts itself, then reads the
         |   epoch, and a notify moves the epoch, then reads the count, all four sequentially consistent. So one sees the
         |   other's write: the waiter finds the epoch moved and does not sleep, or the notify finds it counted and wakes it,
         |   once the waiter has released the mutex by sleeping. */
         |void blorp_idle_wait(struct blorp_idle *idle,uint64_t observed){
-        |for(int round=0;round<BLORP_IDLE_SPINS;round++){
-        |if(atomic_load_explicit(&idle->epoch,memory_order_acquire)!=observed)return;
-        |blorp_thread_pause();
-        |}
+        |if(blorp_idle_spin(idle,observed))return;
         |pthread_mutex_lock(&idle->sleep);
         |atomic_fetch_add_explicit(&idle->sleepers,1,memory_order_seq_cst);
         |while(atomic_load_explicit(&idle->epoch,memory_order_seq_cst)==observed)pthread_cond_wait(&idle->wake,&idle->sleep);
         |/* Relaxed: a notify that still counts this waiter only takes the mutex for nothing. */
         |atomic_fetch_sub_explicit(&idle->sleepers,1,memory_order_relaxed);
         |pthread_mutex_unlock(&idle->sleep);
+        |}
+        |/* As blorp_idle_wait, but gives up once `milliseconds` have passed: 1 once the epoch moved, 0 at the deadline. The
+        |   deadline is on CLOCK_REALTIME, which pthread_cond_timedwait uses on macOS, where pthread_condattr_setclock does
+        |   not exist; a step of the wall clock only moves the deadline. */
+        |enum {BLORP_IDLE_MS_PER_SECOND=1000,BLORP_IDLE_NS_PER_MS=1000000,BLORP_IDLE_NS_PER_SECOND=1000000000};
+        |int blorp_idle_wait_for(struct blorp_idle *idle,uint64_t observed,long milliseconds){
+        |if(blorp_idle_spin(idle,observed))return 1;
+        |struct timespec deadline;
+        |(void)clock_gettime(CLOCK_REALTIME,&deadline);
+        |deadline.tv_sec+=milliseconds/BLORP_IDLE_MS_PER_SECOND;
+        |deadline.tv_nsec+=(milliseconds%BLORP_IDLE_MS_PER_SECOND)*BLORP_IDLE_NS_PER_MS;
+        |if(deadline.tv_nsec>=BLORP_IDLE_NS_PER_SECOND){deadline.tv_sec++;deadline.tv_nsec-=BLORP_IDLE_NS_PER_SECOND;}
+        |pthread_mutex_lock(&idle->sleep);
+        |atomic_fetch_add_explicit(&idle->sleepers,1,memory_order_seq_cst);
+        |int expired=0;
+        |while(!expired&&atomic_load_explicit(&idle->epoch,memory_order_seq_cst)==observed)expired=pthread_cond_timedwait(&idle->wake,&idle->sleep,&deadline)==ETIMEDOUT;
+        |const int moved=atomic_load_explicit(&idle->epoch,memory_order_seq_cst)!=observed;
+        |atomic_fetch_sub_explicit(&idle->sleepers,1,memory_order_relaxed);
+        |pthread_mutex_unlock(&idle->sleep);
+        |return moved;
         |}
         |/* After making work visible. */
         |void blorp_idle_notify(struct blorp_idle *idle){

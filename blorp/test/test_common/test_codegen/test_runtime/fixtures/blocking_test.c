@@ -24,9 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The pool's thread starts and pipes go through these, which count helpers, hold a new helper before it runs while
- * `hold_helpers` is set, and fail on request. */
-static atomic_int helpers_started, hold_helpers;
+/* The pool's thread starts and pipes go through these, which count helpers and their threads' ends, hold a new helper
+ * before it runs while `hold_helpers` is set, and fail on request. */
+static atomic_int helpers_started, helpers_ended, hold_helpers;
 static int fail_thread, fail_pipe;
 struct held {
     void *(*routine)(void *);
@@ -36,7 +36,50 @@ static void *held_start(void *argument) {
     const struct held held = *(struct held *)argument;
     free(argument);
     while (atomic_load(&hold_helpers)) sched_yield();
-    return held.routine(held.argument);
+    void *const result = held.routine(held.argument);
+    atomic_fetch_add(&helpers_ended, 1);
+    return result;
+}
+/* How long a helper idles before it retires: long enough that no helper of a case before retirement's retires, and
+ * set short by retirement's cases. */
+enum { LONG_IDLE_MILLISECONDS = 60000, SHORT_IDLE_MILLISECONDS = 20 };
+static long idle_milliseconds = LONG_IDLE_MILLISECONDS;
+#define BLORP_HELPER_IDLE_MILLISECONDS idle_milliseconds
+/* Retirement's races, each made one interleaving.
+ * - While `holding_deadlines` is set, an idle wait that reaches its deadline holds its mutex until it is cleared, so
+ *   its helper cannot retire before a submit hands it a job.
+ * - The next lock of `stalled_mutex` by the thread that set it, a submit's notify, first ends the hold and then waits
+ *   until a helper's thread has ended.
+ * - A helper whose idle wait gave up, while `landing` is armed, waits after its wait's unlock, just before it would
+ *   retire, until a submit has `landed`. */
+static atomic_int holding_deadlines, landing, retiring, landed;
+static _Thread_local pthread_mutex_t *stalled_mutex;
+static _Thread_local int gave_up;
+static int probe_pthread_mutex_lock(pthread_mutex_t *mutex) {
+    if (mutex == stalled_mutex) {
+        stalled_mutex = NULL;
+        const int ended = atomic_load(&helpers_ended);
+        atomic_store(&holding_deadlines, 0);
+        while (atomic_load(&helpers_ended) == ended) sched_yield();
+        /* The sanitizers see nothing inside the lock, so its first touch of the mutex is made here. */
+        (void)*(volatile const char *)mutex;
+    }
+    return pthread_mutex_lock(mutex);
+}
+static int probe_pthread_cond_timedwait(pthread_cond_t *wake, pthread_mutex_t *mutex, const struct timespec *deadline) {
+    const int result = pthread_cond_timedwait(wake, mutex, deadline);
+    while (result == ETIMEDOUT && atomic_load(&holding_deadlines)) sched_yield();
+    gave_up = result == ETIMEDOUT;
+    return result;
+}
+static int probe_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+    const int result = pthread_mutex_unlock(mutex);
+    if (gave_up && atomic_exchange(&landing, 0)) {
+        atomic_store(&retiring, 1);
+        while (!atomic_load(&landed)) sched_yield();
+    }
+    gave_up = 0;
+    return result;
 }
 static int probe_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
     if (fail_thread) return EAGAIN;
@@ -53,6 +96,9 @@ static int probe_pipe(int ends[2]) {
 }
 #define pthread_create probe_pthread_create
 #define pipe probe_pipe
+#define pthread_mutex_lock probe_pthread_mutex_lock
+#define pthread_mutex_unlock probe_pthread_mutex_unlock
+#define pthread_cond_timedwait probe_pthread_cond_timedwait
 
 #include "thread_runtime.c"
 #include "fiber_runtime.c"
@@ -60,6 +106,9 @@ static int probe_pipe(int ends[2]) {
 #include "blocking_runtime.c"
 #undef pthread_create
 #undef pipe
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+#undef pthread_cond_timedwait
 #include "carrier_harness.h"
 
 /* Signals 1 to 31, which Linux and macOS both define. */
@@ -104,11 +153,11 @@ static int readable(int descriptor) {
     struct pollfd poll_descriptor = {descriptor, POLLIN, 0};
     return poll(&poll_descriptor, 1, 0) == 1;
 }
-/* Jobs that record that they ran; that wait for the cancel; and that wait for `go`. */
+/* Jobs that count their runs; that wait for the cancel; and that wait for `go`. */
 static void note_run(struct blorp_blocking_job *job, int cancel) {
     struct probe_job *const probe = (struct probe_job *)job;
     probe->cancel = cancel;
-    atomic_store(&probe->ran, 1);
+    atomic_fetch_add(&probe->ran, 1);
 }
 static void await_cancel(struct blorp_blocking_job *job, int cancel) {
     struct probe_job *const probe = (struct probe_job *)job;
@@ -520,6 +569,121 @@ static int cancel_counted_read(int uncaps) {
     return 0;
 }
 
+/* ---- retirement ------------------------------------------------------------------ */
+
+/* More helpers than any case starts, so a list that loops counts past it. */
+enum { LIST_LIMIT = 4 * TOTAL_JOBS };
+/* The idle and retired lists' lengths, read under the pool's lock, and the newest retired struct. */
+static struct blorp_helper *list_lengths(int *idle, int *retired) {
+    *idle = *retired = 0;
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    for (const struct blorp_helper *at = blorp_blocking_pool.idle; at != NULL && *idle < LIST_LIMIT; at = at->next_idle) (*idle)++;
+    for (const struct blorp_helper *at = blorp_blocking_pool.retired; at != NULL && *retired < LIST_LIMIT; at = at->next_idle) (*retired)++;
+    struct blorp_helper *const newest = blorp_blocking_pool.retired;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return newest;
+}
+/* Until `count` helper threads have ended, as retirements end them; the program stops after WATCHDOG_MS. */
+static void until_ended(int count) {
+    const struct timespec tick = {0, (long)WATCHDOG_TICK_MS * 1000000};
+    for (int waited = 0; atomic_load(&helpers_ended) < count; waited += WATCHDOG_TICK_MS) {
+        if (waited > WATCHDOG_MS) {
+            fprintf(stderr, "%d of %d helpers retired\n", atomic_load(&helpers_ended), count);
+            _exit(WATCHDOG_EXIT);
+        }
+        nanosleep(&tick, NULL);
+    }
+}
+static struct probe_job later;
+static void submit_later(struct task *task) {
+    submit(task->fiber, &later, BLORP_JOB_UNBOUNDED, note_run);
+    assert(await(&later) == BLORP_BLOCKING_COMPLETED);
+}
+/* After a burst of TOTAL_JOBS helpers, each retires once idle: its thread ends, its cancel pipe is closed and its struct
+ * waits on the retired list. A later submit takes the newest retired struct, starts a thread for it and runs. */
+static int retires_after_idle(void) {
+    static unsigned char before[MAX_DESCRIPTOR];
+    (void)opened(before, NULL);
+    idle_milliseconds = SHORT_IDLE_MILLISECONDS;
+    blorp_blocking_start();
+    use_carriers(1);
+    for (int index = 0; index < TOTAL_JOBS; index++) spawn(index, submit_unbounded);
+    run_carriers();
+    until_ended(TOTAL_JOBS);
+    int idle, retired, all_private = 1;
+    struct blorp_helper *const newest = list_lengths(&idle, &retired);
+    assert(idle == 0 && retired == TOTAL_JOBS && opened(before, &all_private) == 0 && all_private);
+    spawn(0, submit_later);
+    run_carriers();
+    assert(atomic_load(&later.ran) == 1 && later.job.helper == newest && atomic_load(&helpers_started) == TOTAL_JOBS + 1);
+    until_ended(TOTAL_JOBS + 1);
+    (void)list_lengths(&idle, &retired);
+    assert(idle == 0 && retired == TOTAL_JOBS && opened(before, &all_private) == 0 && all_private);
+    return 0;
+}
+/* A submit that lands after a helper's idle wait has given up and before the helper takes the pool's lock to retire.
+ * It takes the helper from the idle list and hands it the job, so the helper runs it rather than retire. */
+static struct probe_job landing_jobs[2];
+static void land_at_deadline(struct task *task) {
+    submit(task->fiber, &landing_jobs[0], BLORP_JOB_UNBOUNDED, note_run);
+    assert(await(&landing_jobs[0]) == BLORP_BLOCKING_COMPLETED);
+    until(&retiring);
+    submit(task->fiber, &landing_jobs[1], BLORP_JOB_UNBOUNDED, note_run);
+    atomic_store(&landed, 1);
+    assert(await(&landing_jobs[1]) == BLORP_BLOCKING_COMPLETED);
+}
+static int submit_races_retirement(void) {
+    idle_milliseconds = SHORT_IDLE_MILLISECONDS;
+    atomic_store(&landing, 1);
+    blorp_blocking_start();
+    use_carriers(1);
+    spawn(0, land_at_deadline);
+    run_carriers();
+    until_ended(1);
+    int idle, retired;
+    (void)list_lengths(&idle, &retired);
+    assert(atomic_load(&landing_jobs[0].ran) == 1 && atomic_load(&landing_jobs[1].ran) == 1);
+    assert(landing_jobs[1].job.helper == landing_jobs[0].job.helper && atomic_load(&helpers_started) == 1);
+    assert(idle == 0 && retired == 1);
+    return 0;
+}
+/* Rounds that each hand a sleeping helper a job and end with its retirement, while the submit's notify, which has moved
+ * the helper's epoch, waits to lock its wait's mutex until the helper's thread has ended. The helper's deadline is held
+ * until that notify, so it is still idle when the submit chooses it, however late the carrier runs. The struct outlives
+ * its thread, so the late notify finds it whole, and each round's first job reuses it. */
+enum { NOTIFY_ROUNDS = 3 };
+static struct probe_job round_jobs[NOTIFY_ROUNDS][2];
+static void notify_after_retirement(struct task *task) {
+    struct blorp_helper *kept = NULL;
+    for (int round = 0; round < NOTIFY_ROUNDS; round++) {
+        struct probe_job *const first = &round_jobs[round][0], *const second = &round_jobs[round][1];
+        atomic_store(&holding_deadlines, 1);
+        submit(task->fiber, first, BLORP_JOB_UNBOUNDED, note_run);
+        assert(await(first) == BLORP_BLOCKING_COMPLETED);
+        struct blorp_helper *const helper = first->job.helper;
+        assert(kept == NULL || helper == kept);
+        kept = helper;
+        while (atomic_load(&helper->idle.sleepers) == 0) sched_yield();
+        stalled_mutex = &helper->idle.sleep;
+        submit(task->fiber, second, BLORP_JOB_UNBOUNDED, note_run);
+        assert(await(second) == BLORP_BLOCKING_COMPLETED);
+        assert(stalled_mutex == NULL && atomic_load(&helpers_started) == round + 1 &&
+               "the second submit did not notify the sleeping helper, so the race was not made");
+        assert(atomic_load(&helpers_ended) == round + 1);
+    }
+}
+static int notify_races_retirement(void) {
+    idle_milliseconds = SHORT_IDLE_MILLISECONDS;
+    blorp_blocking_start();
+    use_carriers(1);
+    spawn(0, notify_after_retirement);
+    run_carriers();
+    int idle, retired;
+    (void)list_lengths(&idle, &retired);
+    assert(atomic_load(&helpers_started) == NOTIFY_ROUNDS && idle == 0 && retired == 1);
+    return 0;
+}
+
 /* ---- refusals ------------------------------------------------------------------ */
 
 /* The main thread runs one fiber that submits `refused`, then waits for the program to stop. */
@@ -552,6 +716,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "uncap_passes_place") == 0) return file_reads(1);
     if (strcmp(mode, "cancel_before_uncap") == 0) return cancel_counted_read(1);
     if (strcmp(mode, "file_read_ignores_cancel") == 0) return cancel_counted_read(0);
+    if (strcmp(mode, "helper_retires_after_idle") == 0) return retires_after_idle();
+    if (strcmp(mode, "submit_races_retirement") == 0) return submit_races_retirement();
+    if (strcmp(mode, "notify_races_retirement") == 0) return notify_races_retirement();
     /* The rest must stop the program with a message. */
     if (strcmp(mode, "cancel_unsubmitted") == 0) return (int)blorp_blocking_cancel(&refused.job);
     if (strcmp(mode, "thread_fails") == 0) {

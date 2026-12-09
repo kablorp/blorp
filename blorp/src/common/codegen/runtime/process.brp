@@ -888,11 +888,13 @@ private RUN_SUPPORT: String =
         |    return number;
         |}
         |/* The last run out restores the caller's. Under the fork lock's write side. Returns 0, or
-        | * the errno of the first failure. */
-        |static int blorp_process_leave_interrupts(void) {
+        | * the errno of the first failure. Sets `unbalanced` when no run had ignored them, a
+        | * defect the caller reports once it has released the lock. */
+        |static int blorp_process_leave_interrupts(int *unbalanced) {
         |    struct blorp_process_interrupts *swap = &blorp_process_interrupt_swap;
-        |    if (swap->holders <= 0) {
-        |        blorp_process_defect("a run restored SIGINT and SIGQUIT that no run had ignored");
+        |    *unbalanced = swap->holders <= 0;
+        |    if (*unbalanced) {
+        |        return 0;
         |    }
         |    swap->holders--;
         |    return swap->holders == 0 ? blorp_process_restore_interrupts(&swap->saved) : 0;
@@ -976,9 +978,15 @@ private RUN_BODY: String =
         |        number = waited == child ? 0 : errno;
         |    }
         |    if (entered) {
+        |        int unbalanced = 0;
         |        blorp_process_fork_lock_write();
-        |        const int problem = blorp_process_leave_interrupts();
+        |        const int problem = blorp_process_leave_interrupts(&unbalanced);
         |        blorp_process_fork_lock_release();
+        |        /* After the release, so the defect line never takes stderr's lock under the fork
+        |         * lock, which exit_interrupted takes after it (scheduler.brp's "Lock order"). */
+        |        if (unbalanced) {
+        |            blorp_process_defect("a run restored SIGINT and SIGQUIT that no run had ignored");
+        |        }
         |        number = number != 0 ? number : problem;
         |    }
         |    /* The child is gone and the descriptor is nonblocking, so one read takes the report or
@@ -1081,9 +1089,17 @@ PROCESS_FAULT_RUNTIME: String =
 -- blocked, until the caller's mask is put back, so it ends the process with the claim
 -- kept, and the claim is released only if it did not: a caller that had SIGINT
 -- blocked keeps it blocked.
+-- It holds stdout's and stderr's locks from before its flush until the fork lock is
+-- released, so no print job on another helper writes between the flush and the raise:
+-- print writes its line and newline under one flockfile, so a racing line is whole or
+-- not begun (FIBERS_PLAN.md, "S3 results"). They come before the fork lock, as
+-- scheduler.brp's "Lock order" gives. A print blocked on a full pipe holds its stream's
+-- lock, so this waits behind it, as a call in place waits at that print.
 PROCESS_EXIT_INTERRUPTED_RUNTIME: String =
     raw
         |uint8_t blorp_process_exit_interrupted(int64_t *error) {
+        |    flockfile(stdout);
+        |    flockfile(stderr);
         |    (void)blorp_console_flush_stream(stdout);
         |    (void)fflush(stderr);
         |    struct sigaction default_action;
@@ -1108,6 +1124,8 @@ PROCESS_EXIT_INTERRUPTED_RUNTIME: String =
         |    }
         |    blorp_terminal_release_blocked(was == BLORP_TERMINAL_HELD ? BLORP_TERMINAL_IDLE : was, &caller);
         |    blorp_process_fork_lock_release();
+        |    funlockfile(stderr);
+        |    funlockfile(stdout);
         |    *error = number;
         |    return BLORP_PROCESS_ERROR;
         |}
