@@ -36,6 +36,11 @@ TEST_COMPILER_LIBRARIES := -lm -lpthread
 # and ignores it, which the fiber suite's large-frame case reports. Set
 # STACK_PROBE_FLAG on the command line for another compiler.
 STACK_PROBE_FLAG := $(if $(filter Darwin,$(shell uname -s)),-fstack-check,-fstack-clash-protection)
+# The component and e2e tests run with the 8 MiB stack a user's program gets by
+# default. Apple's make raises the soft stack limit to the hard one, 64 MiB, for
+# its recipes, which hides on macOS a stack overflow that Linux and a user's
+# shell hit.
+DEFAULT_STACK_KIB := 8192
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
@@ -165,6 +170,7 @@ build-test-driver:
 # on any test_*.brp that selection leaves out.
 test-target-components: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
+		ulimit -S -s $(DEFAULT_STACK_KIB); \
 		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" components "$$compiler_path" "$$cc_path" \
 			"$(STACK_PROBE_FLAG)" $(TEST_COMPILER_LIBRARIES) -- $(TARGET_COMPONENT_SOURCES)
 
@@ -181,6 +187,7 @@ link-test-compiler:
 test-e2e: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
+		ulimit -S -s $(DEFAULT_STACK_KIB); \
 		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
 			"$$temporary_parent"
 
