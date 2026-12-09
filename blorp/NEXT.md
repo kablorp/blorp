@@ -521,6 +521,17 @@ done.
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
     the concurrency plan's to decide.
 
+- **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-09, every decision as
+    recommended. GitHub suspended the account that day; landings merge to
+    `main` here and push to mac-studio and GitLab (`origin`). One Ubuntu
+    26.04 image runs every Linux job, here or on mac-studio; `scripts/land`
+    runs the short jobs before landing and starts the rest, with the Seed
+    qualification and releases, on mac-studio after it.
+  - **Landed:** the TOML stack fix the containers found (`7b2ca33b2`).
+  - **Next:** L1, the image and the two Linux seeds re-pinned in
+    `bootstrap.env`; then `scripts/ci` (L2).
+
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions
   model's: the Permissions entry's "Later" item names manifests with

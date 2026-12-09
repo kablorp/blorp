@@ -1,0 +1,445 @@
+# Run CI in Docker, land with one script, qualify after landing
+
+Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
+recommended; he settled D2 himself the same day. The plan answers a
+soundness review's 6 major and 6 minor findings. L1 is next.
+
+## Problem
+
+GitHub suspended the project's account on 2026-12-09. Since then:
+
+- **Nothing runs CI.** The Linux lanes (x64 and ARM64, Clang and GCC), the
+  ThreadSanitizer job and the Seed job, which qualified and published a seed
+  after every push to `main`, ran only on GitHub's runners. A landing has
+  one gate, `make -C blorp test` on macOS.
+- **No seed can be fetched.** The bootstrap downloads each target's pinned
+  seed from a GitHub release, and those answer 404. No Linux seed was cached
+  anywhere, so no Linux machine could build the compiler.
+- **Landing is by hand.** A task lands by merging to `main` here, then
+  `git push mac-studio main` and `git push origin main`, where `origin` is
+  now GitLab. mac-studio's remote is a fresh clone, `~/blorp`, set to
+  accept pushes to its checked-out `main` (D2, decided).
+
+CI was also slow before the suspension. At `334d30d43`, before
+TEST_SPEED_PLAN's T1, a landing's run took about 45 minutes: the test jobs
+(the slowest 18.8 minutes), then the Seed jobs (the slowest 25.3). e2e ran
+seven times per landing, and the landing waited for all of it.
+
+Keith asked for CI that runs locally "(and potentially remote), but always
+run via docker", made faster, "potentially not running e2e tests very
+often". He then sketched a land script:
+
+1. offer a rebase onto `mac-studio/main`;
+2. test the task's branch;
+3. merge to local `main` and create a release;
+4. push both to mac-studio;
+5. queue an e2e run for afterward, adding "Not sure how we'd find out about
+   failures."
+
+## Background
+
+**Measured with the C1 image, Ubuntu 26.04,** at `79643505a`, on
+mac-studio's Docker (18 CPUs, 48 GB), the three lanes at once. Each lane
+built its compiler from the stored seed, mounted read-only with no network,
+and got the source by `docker cp` of `git archive`, which is C2's mechanism.
+Logs are in `build/ci-2026-12-09/` in the main checkout.
+
+| Phase | arm64 clang 21 | arm64 GCC 15 | amd64 clang 21 |
+| --- | ---: | ---: | ---: |
+| Build the compiler from the seed | 73 s | 106 s | 115 s |
+| Build the test driver | 20 s | 36 s | 27 s |
+| Format check | 2 s | 3 s | 3 s |
+| Components | 269 s, TOML crash | 382 s, pass | 389 s, TOML crash |
+| e2e | 324 s, pass | 328 s, pass | 1,983 s, pass |
+
+- **GCC 15.2 and clang 21 build everything under `-Werror`,** and every lane
+  passed e2e. The clang lanes' one failure is the TOML stack overflow the
+  containers found. At `7b2ca33b2`, which fixed it, the arm64 clang lane
+  passes everything in 636 s: compiler 64 s, driver 18 s, format 2 s,
+  components 252 s, e2e 299 s.
+- **The image needs `libclang-rt-dev` and `python3`,** for clang's sanitizer
+  runtimes and the allocation-site suite. The first run lacked both.
+- **amd64 compiles at about native speed, but its e2e takes six times as
+  long.** e2e starts thousands of processes, which the emulation slows:
+  300 starts of `/bin/true` take 2.6 s in an amd64 container, 0.08 s in an
+  arm64 one.
+- **ThreadSanitizer passes on arm64 Linux** (85 s, Ubuntu 24.04 on the M4),
+  though the workflow's comment says it needs x86-64.
+- **For comparison,** the native macOS `make test` took 811 s in
+  TEST_SPEED_PLAN's T1 results, with a cold e2e of 592 s.
+
+The e2e phase by suite, arm64, 324 s:
+
+| Group | Suites | Time |
+| --- | --- | ---: |
+| Language fixtures | surface, calls, records, control flow, strings, lists, operators, dict, Float32, Int32, TOML, WAV, debug, permissions | 195 s |
+| Platform | the runtime C suites, the `blorp` command, current directory, and the compiled fs, concurrency, fiber and process suites | 98 s |
+| Memory layout | release, static objects, strings, peak heap, allocation sites, reuse, recursive unions | 3 s |
+
+**The compiler's C is portable.** Platform differences in the runtime are
+preprocessor branches. The macOS seed and a Linux build of the same
+compiler emit byte-identical C for `blorp/src/main.brp` and the embedded
+library. The same C can still behave differently: stack size, libc
+formatting, undefined behaviour, and each C compiler's warnings.
+
+**The Linux seeds, rebuilt.** The macOS seed pinned for
+`blorp-seed-43e2a3e1f6f4` is cached. Its C, linked as the Seed job links a
+seed (Ubuntu 24.04, clang 18.1.3), gives Linux seeds that rebuild their own
+C byte for byte and relink to the same digest. They do not match the
+digests pinned in `bootstrap.env`: GitHub's runners linked with a toolchain
+that differed in some detail. They are stored with their C and provenance
+in `~/blorp-seeds` here and on mac-studio, in the bootstrap cache's layout.
+A verified cache hit writes nothing, so containers mount the store
+read-only.
+
+## Proposed solution
+
+Every Linux job runs in one pinned image (C1), started by one script (C2),
+here or on mac-studio. Landing runs a short set of jobs before the merge
+and the rest after it (C3). After landing, the Seed job's qualification
+runs as before and publishes a release (C4). A land script does the steps
+in order (C5).
+
+### C1. One image
+
+`scripts/ci-image/Dockerfile`:
+
+```dockerfile
+# The one environment for every Linux CI job: here, on mac-studio, or on a
+# hosted runner. Built per platform on whichever Docker daemon runs the job,
+# and tagged by this file's hash, so a change here rebuilds it.
+FROM ubuntu:26.04
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+# clang and GCC are the two C compilers the lanes test, and libclang-rt-dev
+# holds clang's sanitizer runtimes, which the test driver links. python3 runs
+# blorp/scripts/allocation-sites for its e2e suite; gdb is for a failed run's
+# backtrace. Nothing a job runs needs the network.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        binutils clang gcc gdb libc6-dev libclang-rt-dev make python3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home ci
+USER ci
+WORKDIR /home/ci
+```
+
+Ubuntu 26.04 ships clang 21 and GCC 15.2, the GCC that GitHub's runners had
+moved to (D1). Apt packages move between image builds, so every job logs its
+compiler versions.
+
+### C2. One CI script: `scripts/ci`
+
+```sh
+scripts/ci                                 # the before-landing jobs, for HEAD, here
+scripts/ci --host mac-studio               # the same, on mac-studio's Docker
+scripts/ci --host mac-studio --after main  # the after-landing jobs, for main
+scripts/ci --job linux-arm64-gcc           # one job
+scripts/ci status                          # mac-studio's latest after-landing runs
+```
+
+- **What it tests is a commit.** `git archive <commit>` is streamed into a
+  created container with `docker cp -` and lands at `/src`, owned by root.
+  The job copies it into its home and works there. Nothing is bind-mounted
+  from the checkout, so a job never writes the host's `blorp/build`, and a
+  remote daemon works exactly like the local one. An archive has no `.git`,
+  so the job receives the commit as `BLORP_CI_COMMIT` for its provenance.
+- **The compiler is built from the seed** by the ordinary
+  `make -C blorp test-compiler`. The seed store is mounted read-only as the
+  bootstrap's cache (`BLORP_COMPILER_BOOTSTRAP_CACHE_DIR`). It is the
+  `~/blorp-seeds` of the machine that runs Docker, so its absolute path is
+  read from that machine.
+- **The jobs:**
+
+  ```bash
+  # name               platform     C compiler  runs
+  JOBS=(
+      "linux-arm64-clang linux/arm64 clang      test"
+      "linux-arm64-gcc   linux/arm64 gcc        test"
+      "linux-amd64-gcc   linux/amd64 gcc        test"
+      "tsan              linux/arm64 clang      tsan"
+      "bootstrap         linux/arm64 clang      bootstrap"
+      "seed-arm64        linux/arm64 clang      seed"
+      "seed-amd64        linux/amd64 clang      seed"
+  )
+  ```
+
+  - `test` is `make -C blorp test`, or the part of it C3 runs before
+    landing.
+  - `tsan` is `test-compiler` then `test-runtime-tsan`.
+  - `bootstrap` is `blorp/test/test_bootstrap/test_bootstrap.sh`.
+  - `seed` is C4's qualification.
+- **The jobs of a run start together,** each in its own container. There is
+  no cap: a VM that runs out of memory fails its job with exit 137, and the
+  run reports it.
+- **A run's record** is a folder: a log per job, compiler versions first;
+  `summary.txt` with each job's result and time; and `status`, which is
+  `running`, `passed` or `failed`. A run here writes it to
+  `build/ci/<commit12>/`. The script exits nonzero when a job failed.
+- **`--host <name>`** sets `DOCKER_HOST=ssh://<name>`, which replaces the
+  removed `scripts/docker-gate`'s snapshot commits and remote checkout.
+
+The macOS jobs are native `make` targets, since Docker cannot run macOS.
+
+### C3. Before landing and after landing
+
+Following Keith's outline, the language fixtures move after landing:
+
+| Run | Jobs |
+| --- | --- |
+| Before landing, on the branch's tip; the landing waits | macOS, native: format check, components, platform e2e. `linux-arm64-clang` and `linux-arm64-gcc`: format check, components, platform e2e. `tsan`. |
+| After landing, on mac-studio; nothing waits | Every job in C2's table, with all of e2e. |
+
+This changes what guards a landing:
+
+- The components, which compile and check programs through every phase, still
+  run before landing on every lane.
+- The 14 language-fixture suites no longer guard landing on any platform. A
+  regression that only a fixture shows lands, and the after-landing run
+  reports it later (D4). That covers wrong emitted C, and also a GCC warning
+  on emitted C or a platform difference in behaviour.
+- The fixtures stop running on macOS in CI altogether. A developer's
+  `make -C blorp test` still runs them.
+- After landing, clang e2e runs under the seed jobs' compiler B, as the Seed
+  job did. GCC e2e runs under the test lanes' compiler, on both platforms.
+
+The driver names its two groups. Today `run_native_suites` in
+`blorp/test/driver/driver.brp` runs 46 suites in one list. It becomes two
+explicit lists, not derived from names or folders, and each group gets a
+target:
+
+```make
+# The e2e suites whose results can differ by platform or C compiler: runtime
+# C and the natives that call the OS. Every lane runs them before landing.
+test-e2e-platform: build-test-driver
+	... "$(TEST_DRIVER)" e2e-platform ...
+
+# The language fixtures: the C the compiler emits, which is the same on every
+# platform. They run after landing.
+test-e2e-language: build-test-driver
+	... "$(TEST_DRIVER)" e2e-language ...
+
+# Both groups: what `make test` runs, unchanged.
+test-e2e: test-e2e-platform test-e2e-language
+```
+
+**Time before landing.** The GCC lane is the slower arm64 one: 106 + 36 +
+3 + 382 s, plus about 100 s of platform e2e, so about 10.5 minutes. The
+macOS jobs take about 46 + 15 + 158 s plus their platform e2e, which L4
+measures. Both run at once. Before, a landing took the local `make test`
+(13.5 minutes cold) plus 45 minutes of GitHub CI.
+
+**Time after landing.** The slowest jobs run under Rosetta. The amd64 clang
+lane took 42 minutes, and `linux-amd64-gcc` should be about the same.
+`seed-amd64` is not measured. On GitHub's native runners the Seed job took
+up to 25 minutes, and its e2e under Rosetta adds about 28 minutes more than
+native, so it may approach an hour (D6).
+
+### C4. Seed qualification and releases
+
+On GitHub, every push to `main` ran the Seed job on three targets and
+published the qualified seeds as release `blorp-seed-<commit12>`. These
+steps are in `.github/workflows/blorp-seed.yml`:
+
+1. build reference A from the pinned seed;
+2. A emits the compiler's C, linked as B (normal, diagnostic, and with ASan
+   and UBSan);
+3. B reproduces that C byte for byte;
+4. A and B agree on every fixture;
+5. strict accounting under the sanitized B, and a sanitized smoke program;
+6. the components and all of e2e under the diagnostic B;
+7. provenance;
+8. the normal B and the gzipped C as the seed.
+
+Steps 1 to 8 move, unchanged, from the workflow's YAML into
+`scripts/blorp-seed-qualify`, which takes the commit and a work folder. The
+`seed` jobs run it in the image, and the workflow will call it when GitHub
+is back. It replaces nothing else: `scripts/blorp-fixpoint` stays a local
+tool, as it is today.
+
+A release is what the Seed job published, made the same way. When an
+after-landing run passes, it writes three things on mac-studio:
+
+- the two Linux seeds and the C into `~/blorp-releases/blorp-seed-<commit12>/`,
+  about 30 MB;
+- the run's record;
+- the tag `blorp-seed-<commit12>` on the landed commit (D7).
+
+The darwin seed is qualified natively here, by the same script, only when
+a rotation needs it. A rotation then re-pins `bootstrap.env` to a release
+and copies its seeds into the store.
+
+The rebuilt Linux seeds become the pinned ones, relinked once in the C1
+image (D3).
+
+### C5. One land script: `scripts/land`
+
+Run from the task's worktree, with its branch reviewed and squashed:
+
+1. **Is main green?** It reads the latest after-landing run on mac-studio.
+   On `failed` it prints the failed jobs and their logs, then stops, unless
+   `--fixes blorp-seed-<commit12>` names the failure this landing fixes
+   (D8). On `running`, it says so and goes on. A run whose recorded process
+   is gone while its status says `running` counts as `died`, which is a
+   failure. If mac-studio cannot be reached, the landing stops.
+2. **Is the branch on top of main?** It runs `git fetch mac-studio`. If the
+   branch does not contain `mac-studio/main`:
+   - on a terminal, it asks "Rebase onto mac-studio/main?", runs the rebase,
+     and stops at a conflict;
+   - without a terminal, as when an agent runs it, it stops and prints the
+     command.
+3. **Is the tree the commit?** The worktree must be clean, so the jobs test
+   the commit that lands.
+4. **Before landing.** The macOS jobs here and `scripts/ci --host mac-studio`
+   run at once on the branch's tip. Any failure stops the landing.
+5. **Push.** `git push mac-studio <commit>:refs/heads/main`, then the same
+   to `origin`, which is GitLab now. Git refuses a push that is not a
+   fast-forward. If another landing reached mac-studio first, the script
+   says to run it again from step 2. mac-studio is pushed first because the
+   after-landing run starts there. If the GitLab push fails after that, the
+   script says so, and the next landing's push carries the commit.
+6. **Merge.** It fast-forwards `main` in the main checkout to the commit.
+   - That checkout must have `main` checked out.
+   - Git refuses if uncommitted edits there touch the same files. The
+     landing has then happened on mac-studio, and the script says so; the
+     next landing's fetch brings local `main` up.
+   - Pushing before merging is the reverse of Keith's outline. A refused
+     push then leaves nothing to undo.
+7. **After landing.** Over ssh it starts the after-landing run on mac-studio
+   itself, detached with `nohup`, so this Mac sleeping does not stop it. The
+   run records into `~/blorp-ci/<commit12>/` there, along with its process
+   id. The script prints that folder and `scripts/ci status`, and does not
+   wait.
+
+There is no lock: of two landings at once, step 5 refuses the second, and
+it stops with a message.
+
+**Finding out about failures.** A failed run is seen in three places:
+
+- `scripts/ci status` lists the latest runs, with died runs marked;
+- the next landing stops on it, so nothing lands on top of a red `main`
+  unseen;
+- a flaky job is retried by running `scripts/ci --host mac-studio --after
+  <commit>` again, which records a new run.
+
+## Code
+
+The examples above are the new code. The existing code that moves is the
+Seed workflow's steps (`.github/workflows/blorp-seed.yml:90-311`), unchanged
+in behaviour, into `scripts/blorp-seed-qualify`. One step changes: its
+`git rev-parse` provenance takes the commit from the caller.
+
+## Scope and non-goals
+
+- **Parallel cases inside a lane** (TEST_SPEED_PLAN's T4) stays as Keith
+  chose it, `concurrently` in the driver after concurrency landing 5. It
+  would pay well here: the components, on one CPU, are the largest part of
+  a lane.
+- **Sharding a lane across containers** is not proposed. Each shard would
+  link its own compiler and driver, and T4 is the chosen route.
+- **The macOS seed's qualification** runs only at a rotation. Each landing
+  still runs the macOS jobs before it lands.
+- **No queue:** two landings close together give two after-landing runs at
+  once, and mac-studio has the CPUs for that.
+- **GitLab as host.** GitLab, now `origin`, could run the same jobs in GitLab
+  CI and host seeds as release files. Either would be its own decision,
+  after this plan's scripts exist (L6).
+
+## Risks and unknowns
+
+- **Unmeasured:** `seed-amd64`'s time, and the macOS platform e2e. Each
+  owning landing measures it first. If `seed-amd64` exceeds 90 minutes, D6
+  is revisited before L5.
+- **Apt drift:** a rebuilt image can bring a new compiler version. The
+  versions are logged, and a lane that breaks after an image rebuild points
+  there first.
+- **Docker Desktop's memory:** the jobs share the VM, and a job killed for
+  memory fails with exit 137. That is reported, not retried.
+
+## Dependencies
+
+- **The TOML fix,** without which no clang lane passes, landed as
+  `7b2ca33b2`.
+
+## Release strategy
+
+| Landing | Content | Ceiling |
+| --- | --- | --- |
+| L1 (D1, D3) | the C1 Dockerfile; the two Linux seeds relinked in it and re-pinned in `bootstrap.env`; their provenance in the store | none for the Dockerfile; two lines in `bootstrap.env` |
+| L2 | `scripts/ci` with today's jobs (`make test` per lane, `tsan`, `bootstrap`), `--host` and `status` | 300 lines of shell |
+| L3 | `scripts/blorp-seed-qualify`, with the `seed` jobs | 40 lines net, beyond the moved steps |
+| L4 | the two e2e groups and the before and after runs | 60 lines in the driver |
+| L5 | `scripts/land`, the after-landing run on mac-studio, releases | 250 lines of shell |
+| L6, when hosted CI is wanted | GitLab CI, or GitHub's workflows if the account returns, runs `scripts/ci`'s jobs in the C1 image | |
+
+Docs:
+
+- `blorp/AGENTS.md`'s gates section names `scripts/ci` from L2.
+- `AGENTS.md`'s landing rule names `scripts/land` from L5.
+- `scripts/README.md` describes each script as it lands.
+
+Each landing is backed out by reverting its commit. L1's revert restores
+GitHub's digests, which no machine can fetch.
+
+## Acceptance criteria
+
+- **L1:**
+  - linking the stored seed C twice in the image gives the pinned digest
+    both times, on both platforms;
+  - `test_bootstrap.sh` passes;
+  - the bootstrap finds each seed in a read-only mounted store with no
+    network;
+  - `make -C blorp test` passes here.
+- **L2:**
+  - `scripts/ci --host mac-studio` and `scripts/ci` pass every job on the
+    landing's commit;
+  - the host's `blorp/build` is unchanged by a run;
+  - a job made to fail turns `status` to `failed` and the exit nonzero.
+- **L3:** both `seed` jobs pass and produce byte-identical `compiler.c`. Its
+  steps' logs match the workflow's step for step.
+- **L4:** `make -C blorp test-e2e` runs the same cases before and after, and
+  the two groups' counts add up to it.
+- **L5, with a test branch:**
+  - a branch behind `mac-studio/main` stops without a terminal;
+  - a push refused after a concurrent push stops with the rerun message;
+  - an after-landing run records `passed` and publishes the release;
+  - killing its process makes `scripts/ci status` say `died`;
+  - a red run stops the next landing, and `--fixes` lets the fix through.
+
+## Decisions
+
+Keith took every recommendation on 2026-12-09.
+
+
+- **D1. The image's Ubuntu.** Recommendation: 26.04, with clang 21 and GCC
+  15.2. All three lanes built and passed e2e, with the packages above. The
+  alternative is 24.04, with clang 18 and GCC 13.3. The Linux seeds are
+  relinked in whichever image this picks.
+- **D2. How landings reach mac-studio.** Decided by Keith on 2026-12-09: a
+  fresh clone, `~/blorp`, set to `receive.denyCurrentBranch=updateInstead`.
+  A push updates its `main` and its files together, so nobody works in that
+  clone; runs archive from it, and the after-landing runs tag it.
+- **D3. The Linux seeds.** Recommendation: (a) re-pin `bootstrap.env`'s two
+  Linux digests to the rebuilt seeds, relinked in the C1 image. (b) Pin one
+  portable C file instead of three binaries, and link a seed locally (about
+  10 s). That is simpler in the long run, but it changes the bootstrap's
+  format and needs its own plan. (c) Keep the pins, and give the containers
+  C generated on macOS. That works for tests, but no Linux machine could
+  then build the compiler or run the Seed qualification.
+- **D4. Language fixtures after landing.** Recommendation: as in C3,
+  following your outline. The alternative keeps them before landing on
+  `linux-arm64-clang` (about 200 s more), so such regressions never land.
+- **D5. When the after-landing run starts.** Recommendation: after every
+  landing, as your outline says. The alternative is nightly or on demand:
+  fewer runs, but a failure points at a range of landings.
+- **D6. amd64.** Recommendation: after landing only, under Rosetta on
+  mac-studio, which nothing waits for. The alternative is to drop amd64
+  until an x86-64 machine or GitHub is back.
+- **D7. When a release is created.** Recommendation: as on GitHub, by the
+  after-landing run when it passes, so a release is always a qualified seed.
+  Your outline creates it at landing. That is also possible, as a tag that
+  is unqualified until the run passes.
+- **D8. A failed after-landing run.** Recommendation: the next landing
+  stops on it, with `--fixes` for the fix, as in C5. The alternative is a
+  printed warning only: simpler, but agents land many changes a day, and
+  each would land on top of the failure. Either way, a notification when the
+  run ends would need an ssh key from mac-studio back to this Mac.
