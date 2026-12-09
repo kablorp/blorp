@@ -1,0 +1,427 @@
+---
+Media types: RFC 9110 section 8.3.1's equivalent examples, quoting, empty
+parameters, every error with its offset, the order of errors, `get_parameter`, and
+the extension table.
+---
+import:
+    media_type:
+        MediaType,
+        MediaTypeError(InvalidCharacter, UnexpectedEnd, UnclosedQuote, RepeatedParameter),
+        to_media_type,
+        get_parameter,
+        media_type_for_extension
+    path: to_path, extension
+    test: TestSuite
+
+
+-- The README's example, as written.
+pure func upload_boundary(content_type: String) -> Option[String]:
+    match content_type.to_media_type():
+        Err(_):
+            None
+        Ok(media):
+            if (media.main_type == "multipart").and(media.subtype == "form-data"):
+                media.get_parameter("boundary")
+            else:
+                None
+
+
+-- A media type on one line: type and subtype, then each parameter as `name=<value>`.
+private pure func shape(media: MediaType) -> String:
+    var shown = "${media.main_type} ${media.subtype}"
+
+    for (name, value) in media.parameters:
+        shown = "${shown} ${name}=<${value}>"
+
+    shown
+
+
+private pure func shape_of(text: String) -> String:
+    match text.to_media_type():
+        Ok(media): shape(media)
+        Err(error): "error ${error}"
+
+
+private pure func fault(text: String) -> Option[MediaTypeError]:
+    match text.to_media_type():
+        Ok(_): None
+        Err(error): Some(error)
+
+
+private pure func parsed(text: String) -> Option[MediaType]:
+    match text.to_media_type():
+        Ok(media): Some(media)
+        Err(_): None
+
+
+private pure func written(text: String) -> String:
+    match text.to_media_type():
+        Ok(media): "${media}"
+        Err(error): "error ${error}"
+
+
+private pure func round_trips(text: String) -> Bool:
+    match text.to_media_type():
+        Ok(media): "${media}".to_media_type() == Ok(media)
+        Err(_): False
+
+
+private pure func test_rfc_9110_section_8_3_1_examples_parse_to_one_type() -> Bool:
+    cases = [
+        ("text/html;charset=utf-8", "text html charset=<utf-8>", "text/html;charset=utf-8"),
+        ("text/html;charset=UTF-8", "text html charset=<UTF-8>", "text/html;charset=UTF-8"),
+        ("Text/HTML;Charset=\"utf-8\"", "text html charset=<utf-8>", "text/html;charset=utf-8"),
+        ("text/html; charset=\"utf-8\"", "text html charset=<utf-8>", "text/html;charset=utf-8")
+    ]
+
+    var failures = ""
+
+    for (text, expected_shape, expected_text) in cases:
+        if (shape_of(text) != expected_shape).or(written(text) != expected_text):
+            failures = "${failures} ${text}"
+
+    (failures == "")
+        .and(
+            (
+                "text/html;charset=utf-8".to_media_type()
+                == "Text/HTML;Charset=\"utf-8\"".to_media_type()
+            )
+        )
+        .and("text/html;charset=utf-8".to_media_type() != "text/html;charset=UTF-8".to_media_type())
+
+
+private pure func test_a_boundary_that_needs_quotes_is_read_and_written_quoted() -> Bool:
+    text = "multipart/form-data; boundary=\"a b:c\""
+
+    (shape_of(text) == "multipart form-data boundary=<a b:c>")
+        .and(upload_boundary(text) == Some("a b:c"))
+        .and(written(text) == "multipart/form-data;boundary=\"a b:c\"")
+        .and(round_trips(text))
+        .and(upload_boundary("multipart/mixed;boundary=x") == None)
+        .and(upload_boundary("multipart/form-data") == None)
+        .and(upload_boundary("multipart/form-data;boundary=\"x") == None)
+        .and(upload_boundary("multipart/form-data;boundary=x") == Some("x"))
+
+
+private pure func test_quoted_pairs_unescape_and_are_written_escaped() -> Bool:
+    text = "text/plain;a=\"x\\\"y\\\\z\""
+
+    (shape_of(text) == "text plain a=<x\"y\\z>")
+        .and(written(text) == text)
+        .and(round_trips(text))
+        .and(shape_of("text/plain;a=\"\\q\"") == "text plain a=<q>")
+        .and(shape_of("text/plain;a=\"x\\\ty\"") == "text plain a=<x\ty>")
+        .and(written("text/plain;a=\"x\\\ty\"") == "text/plain;a=\"x\ty\"")
+        .and(written("text/plain;a=\"\"") == "text/plain;a=\"\"")
+        .and(shape_of("text/plain;a=\"\"") == "text plain a=<>")
+        .and(written("text/plain;a=\"b\"") == "text/plain;a=b")
+        .and(written("text/plain;a=\"b\tc\"") == "text/plain;a=\"b\tc\"")
+        .and(round_trips("text/plain;a=\"b\tc\""))
+
+
+private pure func test_empty_parameters_are_accepted_and_dropped() -> Bool:
+    (shape_of("text/plain;") == "text plain")
+        .and(shape_of("text/plain; ;charset=a") == "text plain charset=<a>")
+        .and(shape_of("text/plain;;;a=b;") == "text plain a=<b>")
+        .and(written("text/plain; ;charset=a;") == "text/plain;charset=a")
+        .and(shape_of("text/plain ; a=b ;c=d") == "text plain a=<b> c=<d>")
+        .and(shape_of("text/html;\ta=b") == "text html a=<b>")
+        .and(shape_of("text/html\t;\t a=b") == "text html a=<b>")
+
+
+private pure func test_whitespace_and_stray_characters_are_refused_at_their_offsets() -> Bool:
+    (fault("text /html") == Some(InvalidCharacter(4)))
+        .and(fault("text/ html") == Some(InvalidCharacter(5)))
+        .and(fault("text/html;a =b") == Some(InvalidCharacter(11)))
+        .and(fault("text/html;a= b") == Some(InvalidCharacter(12)))
+        .and(fault(" text/html") == Some(InvalidCharacter(0)))
+        .and(fault("text/html ") == Some(InvalidCharacter(9)))
+        .and(fault("text/html; ") == Some(InvalidCharacter(10)))
+        .and(fault("text/html;a=b \t") == Some(InvalidCharacter(13)))
+        .and(fault("text/html x") == Some(InvalidCharacter(10)))
+        .and(fault("text/html,") == Some(InvalidCharacter(9)))
+        .and(fault("text/html;a=b,c") == Some(InvalidCharacter(13)))
+        .and(fault("text/html;a=;b") == Some(InvalidCharacter(12)))
+        .and(fault("text/html;=b") == Some(InvalidCharacter(10)))
+        .and(fault("text/html/x") == Some(InvalidCharacter(9)))
+
+
+private pure func test_non_token_characters_are_refused_at_their_offsets() -> Bool:
+    (fault("te(xt/html") == Some(InvalidCharacter(2)))
+        .and(fault("/html") == Some(InvalidCharacter(0)))
+        .and(fault("text/h\"tml") == Some(InvalidCharacter(6)))
+        .and(fault("tëxt/html") == Some(InvalidCharacter(1)))
+        .and(fault("text/html;a=é") == Some(InvalidCharacter(12)))
+        .and(fault("text/html;a\u{0}=b") == Some(InvalidCharacter(11)))
+
+
+private pure func test_a_quoted_string_refuses_controls_and_non_ascii_at_their_offsets() -> Bool:
+    (fault("text/html;a=\"x\u{1}\"") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"x\n\"") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"x\u{7f}\"") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"é\"") == Some(InvalidCharacter(13)))
+        .and(fault("text/html;a=\"\\é\"") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"\\\u{1}\"") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"x\"y") == Some(InvalidCharacter(15)))
+
+
+private pure func test_a_text_that_ends_early_is_unexpected_end() -> Bool:
+    cases = ["", "text", "text/", "text/html;charset", "text/html;charset=", "text/html;a=b;c"]
+
+    var failures = ""
+
+    for text in cases:
+        if fault(text) != Some(UnexpectedEnd):
+            failures = "${failures} ${text}"
+
+    failures == ""
+
+
+private pure func test_an_unclosed_quote_is_reported_at_its_opening_quote() -> Bool:
+    (fault("text/html;a=\"x") == Some(UnclosedQuote(12)))
+        .and(fault("text/html;a=\"") == Some(UnclosedQuote(12)))
+        .and(fault("text/html;a=\"x\\") == Some(UnclosedQuote(12)))
+        .and(fault("text/html;a=\"x\\\"") == Some(UnclosedQuote(12)))
+        .and(fault("text/html;a=b;c=\"x") == Some(UnclosedQuote(16)))
+
+
+private pure func test_a_repeated_parameter_is_reported_at_its_second_name() -> Bool:
+    (fault("text/html;charset=a;Charset=b") == Some(RepeatedParameter(20)))
+        .and(fault("text/html;a=1;b=2;a=3") == Some(RepeatedParameter(18)))
+        .and(fault("text/html;a=1;;A=3") == Some(RepeatedParameter(15)))
+        .and(fault("text/html;a=\"1\";a=\"1\"") == Some(RepeatedParameter(16)))
+        .and(shape_of("text/html;a=1;b=1") == "text html a=<1> b=<1>")
+
+
+private pure func test_a_text_with_two_faults_reports_the_earlier() -> Bool:
+    (fault("te st/html;a=1;A=2") == Some(InvalidCharacter(2)))
+        .and(fault("text/html;a=1;A") == Some(RepeatedParameter(14)))
+        .and(fault("text/html;a=1;A=\"x") == Some(RepeatedParameter(14)))
+        .and(fault("text/html;a=\"x\u{1}") == Some(InvalidCharacter(14)))
+        .and(fault("text/html;a=\"é\\") == Some(InvalidCharacter(13)))
+        .and(fault("text/html;a=1;b=\"x\"y;a=2") == Some(InvalidCharacter(19)))
+
+
+private pure func test_get_parameter_ignores_the_names_case() -> Bool:
+    match "text/html;Charset=UTF-8;boundary=\"A b\"".to_media_type():
+        Ok(media):
+            (media.get_parameter("charset") == Some("UTF-8"))
+                .and(media.get_parameter("CHARSET") == Some("UTF-8"))
+                .and(media.get_parameter("Boundary") == Some("A b"))
+                .and(media.get_parameter("format") == None)
+                .and(media.get_parameter("") == None)
+        Err(_):
+            False
+
+
+private pure func test_a_type_from_an_extension_has_no_parameters() -> Bool:
+    match "html".media_type_for_extension():
+        Some(media): media.get_parameter("charset") == None
+        None: False
+
+
+-- Every extension with its type, written; the last three are unregistered.
+private pure func table_cases() -> List[(String, String)]:
+    [
+        ("html", "text/html"),
+        ("htm", "text/html"),
+        ("css", "text/css"),
+        ("js", "text/javascript"),
+        ("mjs", "text/javascript"),
+        ("txt", "text/plain"),
+        ("csv", "text/csv"),
+        ("md", "text/markdown"),
+        ("json", "application/json"),
+        ("xml", "application/xml"),
+        ("yaml", "application/yaml"),
+        ("yml", "application/yaml"),
+        ("toml", "application/toml"),
+        ("wasm", "application/wasm"),
+        ("pdf", "application/pdf"),
+        ("zip", "application/zip"),
+        ("gz", "application/gzip"),
+        ("webmanifest", "application/manifest+json"),
+        ("svg", "image/svg+xml"),
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"),
+        ("webp", "image/webp"),
+        ("avif", "image/avif"),
+        ("ico", "image/vnd.microsoft.icon"),
+        ("woff", "font/woff"),
+        ("woff2", "font/woff2"),
+        ("ttf", "font/ttf"),
+        ("otf", "font/otf"),
+        ("mp3", "audio/mpeg"),
+        ("ogg", "audio/ogg"),
+        ("oga", "audio/ogg"),
+        ("flac", "audio/flac"),
+        ("m4a", "audio/mp4"),
+        ("mp4", "video/mp4"),
+        ("ogv", "video/ogg"),
+        ("wav", "audio/wav"),
+        ("webm", "video/webm"),
+        ("tar", "application/x-tar"),
+        ("PNG", "image/png")
+    ]
+
+
+private pure func looked_up(extension_text: String) -> String:
+    match extension_text.media_type_for_extension():
+        Some(media): "${media}"
+        None: "none"
+
+
+private pure func test_every_extension_gives_its_registered_type_without_parameters() -> Bool:
+    var failures = ""
+
+    for (extension_text, expected) in table_cases():
+        found = extension_text.media_type_for_extension()
+
+        if (looked_up(extension_text) != expected).or(found != parsed(expected)):
+            failures = "${failures} ${extension_text}"
+
+    failures == ""
+
+
+private pure func test_an_extension_is_matched_without_regard_to_case() -> Bool:
+    (looked_up("HTML") == "text/html")
+        .and(looked_up("Json") == "application/json")
+        .and(looked_up("WebManifest") == "application/manifest+json")
+
+
+private pure func test_an_unknown_or_malformed_extension_is_none() -> Bool:
+    cases = ["", ".html", "html.", "xyz", ".wav", "htm l", "é", "text/html"]
+
+    var failures = ""
+
+    for extension_text in cases:
+        if extension_text.media_type_for_extension() != None:
+            failures = "${failures} ${extension_text}"
+
+    failures == ""
+
+
+private pure func test_path_extension_composes_with_the_table() -> Bool:
+    match "a/b.tar.gz".to_path():
+        Ok(file):
+            match file.extension():
+                Some(ending): looked_up(ending) == "application/gzip"
+                None: False
+        Err(_):
+            False
+
+
+private pure func test_the_plans_example_reads_a_boundary() -> Bool:
+    (upload_boundary("multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxk") == Some(
+        "----WebKitFormBoundary7MA4YWxk"
+    ))
+        .and(upload_boundary("Multipart/Form-Data;BOUNDARY=\"x y\"") == Some("x y"))
+        .and(upload_boundary("application/x-www-form-urlencoded") == None)
+        .and(upload_boundary("") == None)
+
+
+private pure func test_errors_explain_themselves() -> Bool:
+    (MediaTypeError.InvalidCharacter(3).to_string() == "invalid character at offset 3: a media type is type/subtype with optional ;name=value parameters, as text/html;charset=utf-8; quote a value that holds other characters, as boundary=\"a b\"")
+        .and(
+            (
+                MediaTypeError.UnexpectedEnd.to_string()
+                == "the media type ends too soon: a media type needs a type and subtype, as text/plain, and each parameter a name and value"
+            )
+        )
+        .and(
+            (
+                MediaTypeError.UnclosedQuote(12).to_string()
+                == "the quoted value at offset 12 is never closed: end the quoted value with \""
+            )
+        )
+        .and(
+            (
+                MediaTypeError.RepeatedParameter(20).to_string()
+                == "the parameter at offset 20 is given twice: give each parameter once"
+            )
+        )
+
+
+private pure func test_every_valid_example_round_trips() -> Bool:
+    cases = [
+        "text/html;charset=utf-8",
+        "Text/HTML;Charset=\"utf-8\"",
+        "multipart/form-data; boundary=\"a b:c\"",
+        "text/plain;a=\"x\\\"y\\\\z\"",
+        "text/plain;a=\"\";b=c",
+        "application/vnd.api+json",
+        "a/b;c=!#$%&'*+-.^_`|~"
+    ]
+
+    cases.all(round_trips)
+
+
+TESTS: TestSuite = {
+    description = "media_type",
+    tests = [
+        (
+            "RFC 9110 section 8.3.1 examples parse to one type",
+            test_rfc_9110_section_8_3_1_examples_parse_to_one_type
+        ),
+        (
+            "a boundary that needs quotes is read and written quoted",
+            test_a_boundary_that_needs_quotes_is_read_and_written_quoted
+        ),
+        (
+            "quoted pairs unescape and are written escaped",
+            test_quoted_pairs_unescape_and_are_written_escaped
+        ),
+        (
+            "empty parameters are accepted and dropped",
+            test_empty_parameters_are_accepted_and_dropped
+        ),
+        (
+            "whitespace and stray characters are refused at their offsets",
+            test_whitespace_and_stray_characters_are_refused_at_their_offsets
+        ),
+        (
+            "non-token characters are refused at their offsets",
+            test_non_token_characters_are_refused_at_their_offsets
+        ),
+        (
+            "a quoted string refuses controls and non-ASCII at their offsets",
+            test_a_quoted_string_refuses_controls_and_non_ascii_at_their_offsets
+        ),
+        ("a text that ends early is UnexpectedEnd", test_a_text_that_ends_early_is_unexpected_end),
+        (
+            "an unclosed quote is reported at its opening quote",
+            test_an_unclosed_quote_is_reported_at_its_opening_quote
+        ),
+        (
+            "a repeated parameter is reported at its second name",
+            test_a_repeated_parameter_is_reported_at_its_second_name
+        ),
+        (
+            "a text with two faults reports the earlier",
+            test_a_text_with_two_faults_reports_the_earlier
+        ),
+        ("get_parameter ignores the name's case", test_get_parameter_ignores_the_names_case),
+        (
+            "a type from an extension has no parameters",
+            test_a_type_from_an_extension_has_no_parameters
+        ),
+        (
+            "every extension gives its registered type without parameters",
+            test_every_extension_gives_its_registered_type_without_parameters
+        ),
+        (
+            "an extension is matched without regard to case",
+            test_an_extension_is_matched_without_regard_to_case
+        ),
+        (
+            "an unknown or malformed extension is none",
+            test_an_unknown_or_malformed_extension_is_none
+        ),
+        ("path extension composes with the table", test_path_extension_composes_with_the_table),
+        ("the example reads a boundary", test_the_plans_example_reads_a_boundary),
+        ("errors explain themselves", test_errors_explain_themselves),
+        ("every valid example round-trips", test_every_valid_example_round_trips)
+    ]
+}

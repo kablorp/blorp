@@ -32,6 +32,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
+| `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1168,6 +1169,57 @@ parses back to itself. Errors count code points from the start of the text
 parsed (for `resolve`, the reference), and each error's `to_string` carries a
 hint. `UrlError` and `PercentError` share `InvalidEscape`: a module importing
 both writes `UrlError.InvalidEscape`.
+
+### Media types
+
+Import `media_type` to read a `Content-Type`, write one, or name the type of a
+file:
+
+```blorp
+import:
+    media_type: to_media_type
+
+
+-- The `boundary` that splits a multipart/form-data upload, or None when the
+-- content type is another or does not parse.
+pure func upload_boundary(content_type: String) -> Option[String]:
+    match content_type.to_media_type():
+        Err(_): None
+        Ok(media):
+            if (media.main_type == "multipart").and(media.subtype == "form-data"):
+                media.get_parameter("boundary")
+            else:
+                None
+```
+
+It follows RFC 9110 section 8.3.1 strictly: `type "/" subtype` and then
+`;name=value` parameters, each value a token or a quoted string. It refuses
+whitespace beside `/` or `=`, whitespace before or after the text, as in `text/plain; `
+(a field value has none, section 5.5), octets above 0x7F in a quoted string (obsolete
+text), and a parameter name given twice (RFC 6838, section 4.3). An empty
+parameter, as in `text/plain;`, is accepted because the grammar allows it.
+
+| Function | Result |
+| --- | --- |
+| `text.to_media_type()` | `Result[MediaType, MediaTypeError]`: type and subtype lowercased, parameter names lowercased, values unquoted and as written |
+| `"${media}"` | `type/subtype`, then each parameter as `;name=value` with no space; a value is quoted unless it is a non-empty token, with `\` before each `"` and `\` |
+| `media.get_parameter(name)` | `Option[String]`: the value of the parameter, its name matched without regard to ASCII case |
+| `extension.media_type_for_extension()` | `Option[MediaType]`: the type in common use for an extension written without its dot, as `path`'s `extension` returns it, matched without regard to ASCII case |
+
+A `MediaType` is built only by `to_media_type` and `media_type_for_extension`,
+and writing one and parsing the text gives back an equal value. `==` compares
+values exactly, so `charset=UTF-8` and `charset=utf-8` differ; compare a value
+ignoring case where its parameter allows it. Errors count code points, and each
+`to_string` carries a hint: `InvalidCharacter(offset)`, `UnexpectedEnd`,
+`UnclosedQuote(offset)` and `RepeatedParameter(offset)`.
+
+The extension table holds the types in IANA's media type registry, each with
+its registered reference (checked 2026-12-08), and three more: `wav` is
+`audio/wav`, `webm` is `video/webm` and `tar` is `application/x-tar`. IANA
+registers no type for those formats, but these are the types in common use.
+Any other extension gives `None`, `""` and `.html` included. A server then
+sends `application/octet-stream` or no `Content-Type` (RFC 9110, section 8.3).
+The types carry no parameters; a text type's `charset` is the server's to add.
 
 ### WAV
 

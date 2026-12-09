@@ -21,6 +21,8 @@ Status: approved, 2026-12-02. Direction only: no landings yet.
 - **Revision 9,** 2026-12-03: Keith's C5 amendment (`PERMISSIONS_PLAN.md`)
   supersedes LD8's FFI-adapter placement for first-party devices and restricts
   `foreign func` to application code (see "Decisions").
+- **Revision 10,** 2026-12-08: Keith's rule for where HTTP uses resources:
+  only for streaming bodies and held connections (see "Decisions").
 
 Each domain gets its own plan, reviewed for soundness and ergonomics,
 before its first landing. Written against origin/main `0f7c79c9c`.
@@ -172,7 +174,9 @@ planned, with the legacy precedent in brackets.
 5. **Two tracks, beside each other:**
    - **Networking:** socket and DNS natives on the scheduler, from the
      legacy's typed surface; a server and a client; landing 8 once a
-     benchmark shows the blocking pool's limit; draining on SIGTERM.
+     benchmark shows the blocking pool's limit; draining on SIGTERM. HTTP
+     uses resources only for streaming bodies and held connections
+     (Keith, 2026-12-08, "Decisions").
    - **The FFI** (F0 to F3), then the reference adapters for audio and
      the window, outside the library (LD8).
 6. **Later, each on a named need:** TLS (LD3), WebSockets, SMTP, audio
@@ -530,3 +534,20 @@ GPU) will instead be core Blorp builtin libraries—avoiding FFI List-copying
 latency and exposing narrow device permissions (such as `Window` and
 `Audio`) with Policy 1 lent resources. Conditional runtime emission and
 linking keep non-device programs free of platform device libraries.
+
+**Keith, 2026-12-08:** "What are we doing about treat http locations as
+resources? Should we only do that for streaming?" On the recommendation
+below, which follows the file modules' split, he said "Yes, record it".
+The decision is the split; the examples illustrate it, and a future
+networking plan names the functions and chooses any size limit.
+- **A location is a value.** A `Url`, like a `Path`, is plain data, and so
+  are HTTP requests and responses (`WEB_FOUNDATIONS_PLAN.md`, landing 5).
+- **A whole-body exchange is a plain impure call,** as `read_bytes` is:
+  nothing stays open after it returns, and no resource is lent.
+- **Streaming is a lent resource in a `with_` scope,** as `with_reader` and
+  `with_atomic_writer` are, closed on every exit. A large download or an
+  upload, for example, is read or written in chunks through it. The
+  existing resource rules apply unchanged, LD4's included.
+- **A held connection is the same case:** a server's accepted connection,
+  as in LD4 (a)'s server, is lent within a scope, never returned as a
+  value.

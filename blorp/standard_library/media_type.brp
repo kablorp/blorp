@@ -1,0 +1,569 @@
+-- Media types, RFC 9110 section 8.3.1 strictly: `to_media_type` parses a `Content-Type`
+-- value, `"${media}"` writes it, and `media_type_for_extension` names a file's type
+-- from a table of the types in common use. Not here: content negotiation, MIME
+-- sniffing, multipart parsing, and the types browsers guess. Import it as
+-- `media_type: MediaType, MediaTypeError, to_media_type`.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    bytes: Bytes, from_list, String methods
+    list: List methods, repeat
+    string: String methods
+    uint8: UInt8 methods
+
+
+---
+A media type (RFC 9110, section 8.3.1), as `Content-Type` carries it:
+`text/html;charset=utf-8`. Build one with `to_media_type` or
+`media_type_for_extension`. Writing one and parsing the text gives back an equal
+`MediaType`. `==` compares the parameters in order and their values exactly, so
+`charset=UTF-8` and `charset=utf-8` differ, as the RFC's own examples do; use
+`get_parameter` and compare ignoring case where a parameter's meaning allows it.
+---
+private_create record MediaType {
+    -- Lowercased, as section 8.3.1 makes it case-insensitive: "text". Not `type`,
+    -- which is a keyword.
+    main_type: String,
+    -- Lowercased: "html".
+    subtype: String,
+    -- In order, each name lowercased and given once, each value unquoted and as
+    -- written: a value's case means what its parameter says (`charset` ignores
+    -- case; `boundary` does not).
+    parameters: List[(String, String)]
+}
+
+
+---
+Why `to_media_type` refused a text. An offset counts code points; every character
+before the first fault is ASCII, so it is also the byte offset.
+---
+fixed union MediaTypeError:
+    -- A character the grammar does not allow where it stands: a character outside
+    -- a token, whitespace beside `/` or `=`, anything but `;` and whitespace after
+    -- a subtype or parameter, trailing whitespace, or a control or non-ASCII
+    -- character in a quoted string.
+    InvalidCharacter(Int)
+    -- The text ends before a type, `/`, subtype, or a parameter's `=` and value.
+    UnexpectedEnd
+    -- A quoted string that no `"` closes, at its opening quote.
+    UnclosedQuote(Int)
+    -- A parameter name given a second time, at the second (RFC 6838, section 4.3),
+    -- compared without regard to case.
+    RepeatedParameter(Int)
+
+
+implements Stringable for MediaTypeError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidCharacter(offset):
+                "invalid character at offset ${offset}: a media type is type/subtype with optional ;name=value parameters, as text/html;charset=utf-8; quote a value that holds other characters, as boundary=\"a b\""
+            UnexpectedEnd:
+                "the media type ends too soon: a media type needs a type and subtype, as text/plain, and each parameter a name and value"
+            UnclosedQuote(offset):
+                "the quoted value at offset ${offset} is never closed: end the quoted value with \""
+            RepeatedParameter(offset):
+                "the parameter at offset ${offset} is given twice: give each parameter once"
+
+
+-- Section 8.3.1's preferred form: no space around `;`, a value bare when it is a
+-- non-empty token, and otherwise quoted with `\` before each `"` and `\` (section
+-- 5.6.4) and nothing else escaped.
+implements Stringable for MediaType:
+    pure func to_string(value: Self) -> String:
+        var written = "${value.main_type}/${value.subtype}"
+
+        for (name, text) in value.parameters:
+            written = "${written};${name}=${written_value(text)}"
+
+        written
+
+
+-- What follows a subtype or a parameter.
+private union Segment:
+    -- The text ended.
+    Finished
+    -- A `;` with no parameter, and where reading resumes.
+    Empty(Int)
+    -- A `;` and its parameter's name and value, and where reading resumes.
+    Named(String, String, Int)
+
+
+-- A token or quoted string read from the text: its content, and the offset after it.
+private record Value {
+    text: String,
+    end: Int
+}
+
+
+private SLASH: UInt8 = 47
+private SEMICOLON: UInt8 = 59
+private EQUALS: UInt8 = 61
+private QUOTE: UInt8 = 34
+private BACKSLASH: UInt8 = 92
+private SPACE: UInt8 = 32
+private TAB: UInt8 = 9
+private TILDE: UInt8 = 126
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+-- Lowercase `a` is 32 above `A`.
+private CASE_OFFSET: UInt8 = 32
+private BYTE_VALUES: Int = 256
+
+private ALPHA: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+private DIGIT: String = "0123456789"
+
+-- RFC 9110's `tchar` (section 5.6.2), indexed by the byte. Every non-ASCII byte is
+-- False.
+private TOKEN_BYTES: List[Bool] = membership(ALPHA + DIGIT + "!#$%&'*+-.^_`|~")
+
+
+private pure func membership(characters: String) -> List[Bool]:
+    var table = repeat(False, BYTE_VALUES)
+
+    for byte in (
+        characters
+            .to_bytes()
+            .to_list()
+    ):
+        table = table.set(byte.to_int(), True)
+
+    table
+
+
+-- The byte at `position`, or NUL past the end: NUL is no token character, blank or
+-- delimiter, so a scanner that checks the end never sees the difference.
+private pure func byte_value(text: String, position: Int) -> UInt8:
+    text
+        .byte_at(position)
+        .get_or(0)
+
+
+private pure func byte_is(text: String, position: Int, expected: UInt8) -> Bool:
+    text.byte_value(position) == expected
+
+
+private pure func is_blank(byte: UInt8) -> Bool:
+    (byte == SPACE).or(byte == TAB)
+
+
+-- What a `quoted-pair` may follow `\` with: HTAB, SP and VCHAR.
+-- Strict choice: no `obs-text`. RFC 9110 keeps octets above 0x7F in a quoted string
+-- as obsolete text; this refuses them, so everything accepted is ASCII.
+private pure func is_escapable(byte: UInt8) -> Bool:
+    (byte == TAB).or((byte >= SPACE).and(byte <= TILDE))
+
+
+-- `qdtext`: any of those but `"` and `\`.
+private pure func is_quoted_text(byte: UInt8) -> Bool:
+    is_escapable(byte)
+        .and(byte != QUOTE)
+        .and(byte != BACKSLASH)
+
+
+private pure func lower_byte(byte: UInt8) -> UInt8:
+    if (byte >= UPPER_A).and(byte <= UPPER_Z):
+        byte + CASE_OFFSET
+    else:
+        byte
+
+
+-- The bytes stay valid UTF-8, since only ASCII letters change, so `get_or` keeps
+-- the result.
+private pure func ascii_lowercase(text: String) -> String:
+    text
+        .to_bytes()
+        .to_list()
+        .map(lower_byte)
+        .from_list()
+        .to_text()
+        .get_or(text)
+
+
+-- The text from byte `start` up to `end`. Callers pass offsets at ASCII bytes or at
+-- the ends, which are on a character boundary, so `get_or` keeps it.
+private pure func piece(text: String, start: Int, end: Int) -> String:
+    text
+        .byte_slice(start, end)
+        .get_or("")
+
+
+private pure func is_token(text: String) -> Bool:
+    (text != "").and(
+        text
+            .to_bytes()
+            .to_list()
+            .all(pure func(byte: UInt8) -> Bool: TOKEN_BYTES.get_or(byte.to_int(), False))
+    )
+
+
+private pure func written_value(text: String) -> String:
+    if text.is_token():
+        text
+    else:
+        escaped = text
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+
+        "\"${escaped}\""
+
+
+-- The value of the parameter called `name` (already lowercase), if there is one.
+private pure func value_of(parameters: List[(String, String)], name: String) -> Option[String]:
+    var found: Option[String] = None
+
+    for (existing, value) in parameters:
+        if existing == name:
+            found = Some(value)
+            break
+
+    found
+
+
+---
+The value of the parameter called `name`, matched without regard to ASCII case:
+`"text/html;charset=utf-8".to_media_type()` has `charset` and `Charset` alike. The
+value is unquoted and as written.
+---
+pure func get_parameter(media: MediaType, name: String) -> Option[String]:
+    media.parameters.value_of(ascii_lowercase(name))
+
+
+-- The end of the token that starts at `start`, which is `start` for no token.
+private pure func token_end(text: String, start: Int) -> Int:
+    var position = start
+
+    while TOKEN_BYTES.get_or(
+        text
+            .byte_value(position)
+            .to_int(),
+        False
+    ):
+        position = position + 1
+
+    position
+
+
+-- The end of the blanks that start at `start`, which is `start` for none.
+private pure func blanks_end(text: String, start: Int) -> Int:
+    var position = start
+
+    while (
+        text
+            .byte_value(position)
+            .is_blank()
+    ):
+        position = position + 1
+
+    position
+
+
+-- The fault at `position`: the text ending there, or a character that cannot stand
+-- there.
+private pure func fault_at(text: String, position: Int) -> MediaTypeError:
+    if position >= text.byte_length():
+        UnexpectedEnd
+    else:
+        InvalidCharacter(position)
+
+
+-- The end of the non-empty token that starts at `start`.
+private pure func token_at(text: String, start: Int) -> Result[Int, MediaTypeError]:
+    end = text.token_end(start)
+
+    if end == start:
+        Err(text.fault_at(start))
+    else:
+        Ok(end)
+
+
+-- The offset after `expected`, which must be at `position`.
+private pure func expect_byte(
+    text: String,
+    position: Int,
+    expected: UInt8
+) -> Result[Int, MediaTypeError]:
+    if text.byte_is(position, expected):
+        Ok(position + 1)
+    else:
+        Err(text.fault_at(position))
+
+
+-- Where reading a quoted string stands.
+private union QuotedState:
+    -- No closing `"` yet.
+    Reading
+    Closed
+    Failed(MediaTypeError)
+
+
+-- Strict choice: the `quoted-string` is checked as it is read, so a fault before a
+-- missing closing quote is reported as the fault.
+private pure func quoted_at(text: String, open: Int) -> Result[Value, MediaTypeError]:
+    size = text.byte_length()
+    var content: List[UInt8] = []
+    var position = open + 1
+    var state: QuotedState = Reading
+
+    while position < size:
+        byte = text.byte_value(position)
+
+        if byte == QUOTE:
+            state = Closed
+            position = position + 1
+            break
+        else if byte == BACKSLASH:
+            match text.byte_at(position + 1):
+                Some(escaped):
+                    -- A quoted pair: the byte after `\` is kept when it is HTAB, SP
+                    -- or VCHAR.
+                    if is_escapable(escaped):
+                        content = content.append(escaped)
+                        position = position + 2
+                    else:
+                        state = Failed(InvalidCharacter(position + 1))
+                        break
+                None:
+                    -- Nothing follows, so no `"` closes the string.
+                    break
+        else if is_quoted_text(byte):
+            content = content.append(byte)
+            position = position + 1
+        else:
+            state = Failed(InvalidCharacter(position))
+            break
+
+    match state:
+        Reading:
+            Err(UnclosedQuote(open))
+        Closed:
+            Ok({
+                text = content
+                    .from_list()
+                    .to_text()
+                    .get_or(""),
+                end = position
+            })
+        Failed(error):
+            Err(error)
+
+
+-- `token / quoted-string` at `start`.
+private pure func value_at(text: String, start: Int) -> Result[Value, MediaTypeError]:
+    if text.byte_is(start, QUOTE):
+        text.quoted_at(start)
+    else:
+        match text.token_at(start):
+            Ok(end): Ok({ text = text.piece(start, end), end = end })
+            Err(error): Err(error)
+
+
+-- `name` is the name of no parameter in `found`.
+private pure func new_name(
+    found: List[(String, String)],
+    name: String,
+    offset: Int
+) -> Result[String, MediaTypeError]:
+    if (
+        found
+            .value_of(name)
+            .is_some()
+    ):
+        Err(RepeatedParameter(offset))
+    else:
+        Ok(name)
+
+
+-- `parameter = token "=" ( token / quoted-string )` at `start`, after the names in
+-- `found`.
+private pure func parameter_at(
+    text: String,
+    start: Int,
+    found: List[(String, String)]
+) -> Result[Segment, MediaTypeError]:
+    name_end ?= text.token_at(start)
+    -- Strict choice: a repeated name (RFC 6838, section 4.3) is reported when its
+    -- name ends, before anything after it.
+    name ?= found.new_name(ascii_lowercase(text.piece(start, name_end)), start)
+    value_start ?= text.expect_byte(name_end, EQUALS)
+    value ?= text.value_at(value_start)
+
+    Ok(Named(name, value.text, value.end))
+
+
+-- Strict choice: no whitespace beside `/` or `=`, which the grammar does not have.
+-- After the `;`, blanks may precede a parameter, another `;` or the end of the
+-- text, but a text never ends in whitespace.
+private pure func segment_after_semicolon(
+    text: String,
+    after: Int,
+    found: List[(String, String)]
+) -> Result[Segment, MediaTypeError]:
+    start = text.blanks_end(after)
+
+    if start >= text.byte_length():
+        if start > after:
+            Err(InvalidCharacter(after))
+        else:
+            Ok(Finished)
+    else if text.byte_is(start, SEMICOLON):
+        -- An empty parameter, which the grammar allows.
+        Ok(Empty(start))
+    else:
+        text.parameter_at(start, found)
+
+
+-- `*( OWS ";" OWS [ parameter ] )` from `position`, one segment at a time.
+private pure func segment_at(
+    text: String,
+    position: Int,
+    found: List[(String, String)]
+) -> Result[Segment, MediaTypeError]:
+    if position >= text.byte_length():
+        Ok(Finished)
+    else:
+        semicolon = text.blanks_end(position)
+
+        -- Strict choice: a field value has no trailing whitespace (section 5.5), so
+        -- blanks that end the text are a fault at the first.
+        if semicolon >= text.byte_length():
+            Err(InvalidCharacter(position))
+        else if text.byte_is(semicolon, SEMICOLON):
+            text.segment_after_semicolon(semicolon + 1, found)
+        else:
+            Err(InvalidCharacter(semicolon))
+
+
+private pure func parameters_from(
+    text: String,
+    start: Int
+) -> Result[List[(String, String)], MediaTypeError]:
+    var parameters: List[(String, String)] = []
+    var position = start
+    var segment = text.segment_at(position, parameters)
+
+    while True:
+        match segment:
+            Ok(Empty(next)):
+                position = next
+            Ok(Named(name, value, next)):
+                parameters = parameters.append((name, value))
+                position = next
+            _:
+                break
+
+        segment = text.segment_at(position, parameters)
+
+    match segment:
+        Err(error): Err(error)
+        Ok(_): Ok(parameters)
+
+
+---
+Parses a media type, RFC 9110 section 8.3.1: `type "/" subtype *( OWS ";" OWS
+[ parameter ] )`, with each value a token or a quoted string. It is strict: no
+whitespace beside `/` or `=`, none before or after the text, no obsolete text
+(octets above 0x7F) in a quoted string, and no parameter name twice. An empty
+parameter, as in `text/plain;`, is accepted.
+---
+pure func to_media_type(text: String) -> Result[MediaType, MediaTypeError]:
+    main_end ?= text.token_at(0)
+    subtype_start ?= text.expect_byte(main_end, SLASH)
+    subtype_end ?= text.token_at(subtype_start)
+    parameters ?= text.parameters_from(subtype_end)
+
+    Ok({
+        main_type = ascii_lowercase(text.piece(0, main_end)),
+        subtype = ascii_lowercase(text.piece(subtype_start, subtype_end)),
+        parameters = parameters
+    })
+
+
+-- The type of a lowercase extension, as (type, subtype). Each is in IANA's media
+-- type registry, with the reference its entry gives, except the last three.
+private pure func extension_type(extension: String) -> Option[(String, String)]:
+    match extension:
+        -- W3C.
+        "html": Some(("text", "html"))
+        "htm": Some(("text", "html"))
+        "css": Some(("text", "css"))
+        "wasm": Some(("application", "wasm"))
+        "webmanifest": Some(("application", "manifest+json"))
+        "svg": Some(("image", "svg+xml"))
+        "png": Some(("image", "png"))
+        -- RFC 9239.
+        "js": Some(("text", "javascript"))
+        "mjs": Some(("text", "javascript"))
+        -- RFC 2046.
+        "txt": Some(("text", "plain"))
+        "jpg": Some(("image", "jpeg"))
+        "jpeg": Some(("image", "jpeg"))
+        "gif": Some(("image", "gif"))
+        -- RFC 4180.
+        "csv": Some(("text", "csv"))
+        -- RFC 7763.
+        "md": Some(("text", "markdown"))
+        -- RFC 8259.
+        "json": Some(("application", "json"))
+        -- RFC 7303.
+        "xml": Some(("application", "xml"))
+        -- RFC 9512.
+        "yaml": Some(("application", "yaml"))
+        "yml": Some(("application", "yaml"))
+        -- RFC 8118.
+        "pdf": Some(("application", "pdf"))
+        -- RFC 6713.
+        "gz": Some(("application", "gzip"))
+        -- RFC 9649.
+        "webp": Some(("image", "webp"))
+        -- The IANA templates, with no RFC.
+        "toml": Some(("application", "toml"))
+        "zip": Some(("application", "zip"))
+        "ico": Some(("image", "vnd.microsoft.icon"))
+        -- Alliance for Open Media.
+        "avif": Some(("image", "avif"))
+        -- RFC 8081.
+        "woff": Some(("font", "woff"))
+        "woff2": Some(("font", "woff2"))
+        "ttf": Some(("font", "ttf"))
+        "otf": Some(("font", "otf"))
+        -- RFC 3003.
+        "mp3": Some(("audio", "mpeg"))
+        -- RFC 5334.
+        "ogg": Some(("audio", "ogg"))
+        "oga": Some(("audio", "ogg"))
+        "ogv": Some(("video", "ogg"))
+        -- RFC 9639.
+        "flac": Some(("audio", "flac"))
+        -- RFC 4337 and RFC 6381.
+        "m4a": Some(("audio", "mp4"))
+        "mp4": Some(("video", "mp4"))
+        -- Not in IANA's registry (checked 2026-12-08), but the types in common use;
+        -- added by decision.
+        "wav": Some(("audio", "wav"))
+        "webm": Some(("video", "webm"))
+        "tar": Some(("application", "x-tar"))
+        _: None
+
+
+---
+The media type in common use for a file extension written without its dot, as
+`path`'s `extension` returns it, matched without regard to ASCII case: `"html"` is
+`text/html`. The types are registered with IANA, except `audio/wav`, `video/webm`
+and `application/x-tar`, which are not. It is None for an extension the table
+lacks. The server then sends `application/octet-stream` or no `Content-Type` (RFC
+9110, section 8.3). The type has no parameters: a text type's `charset` is the
+server's to add.
+---
+pure func media_type_for_extension(extension: String) -> Option[MediaType]:
+    match extension_type(ascii_lowercase(extension)):
+        Some((main_type, subtype)):
+            Some({ main_type = main_type, subtype = subtype, parameters = [] })
+        None:
+            None

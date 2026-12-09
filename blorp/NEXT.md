@@ -409,8 +409,8 @@ done.
       landing with its own brief: the web foundations, in
       [`WEB_FOUNDATIONS_PLAN.md`](WEB_FOUNDATIONS_PLAN.md), five landings
       (base64 and hex, then SHA-1, SHA-256 and HMAC-SHA256, landed on
-      2026-12-02; URLs landed on 2026-12-08, media types next, then
-      HTTP messages; revised
+      2026-12-02; URLs and media types landed on 2026-12-08, HTTP
+      messages next; revised
       on 2026-12-08 to name the RFCs each follows, with Keith's decisions:
       RFC 3986 strictly, strict query parsing, and URL resolution in the
       URL landing); the

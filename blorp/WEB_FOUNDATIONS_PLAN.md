@@ -2,8 +2,8 @@
 
 Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
 landed on 2026-12-02. Revised on 2026-12-08 after a standards review, with
-Keith's decisions W1 to W4 ("Standards"). Landing 3, URLs, landed; landing 4
-is next; landings 4 and 5 state the standards their briefs must meet. Step 2 of
+Keith's decisions W1 to W4 ("Standards"). Landings 3, URLs, and 4, media types,
+landed; landing 5 is next and states the standards its brief must meet. Step 2 of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
 with no compiler, runtime or prelude change. Five landings, each with its
 own tests, review and gates. This document holds the API every landing adds,
@@ -539,9 +539,28 @@ are what HTTP allows a sender to write.
   `Content-Type`, leaving the recipient to assume
   `application/octet-stream` or examine the data (RFC 9110 section 8.3),
   or sends `application/octet-stream` itself; the server's brief chooses.
-  The table holds only IANA-registered types, each entry citing its
-  registration, so a common but unregistered type such as `audio/wav` is a
-  decision the brief puts to Keith.
+  The table holds the IANA-registered types, each entry citing its
+  registration, and three unregistered ones. Keith first decided
+  (2026-12-08) on registered types only: "We don't need any of that right
+  now. We need to fill in the blanks for web server and clients; not
+  browsers." Told that IANA registers no type for `wav`, `webm` or `tar`
+  and that these are the types in common use, he said "If it's just
+  inferring content type from file extension, I suppose we can fill that
+  out", then "Yes, add them". So `wav` is `audio/wav`, `webm` is
+  `video/webm` and `tar` is `application/x-tar`, kept together under a
+  comment that says so.
+- **Decisions made in the brief:**
+  - `MediaTypeError` is a `fixed union`: `InvalidCharacter(Int)`,
+    `UnexpectedEnd`, `UnclosedQuote(Int)` and `RepeatedParameter(Int)`,
+    offsets in code points, each with a hint.
+  - Written form: `type/subtype`, then `;name=value` with no space; a value
+    is bare when it is a non-empty token, else quoted with `\` before `"`
+    and `\` only; an empty value is `""`.
+  - Strict: no `obs-text` (so a byte offset is a code-point offset), no
+    whitespace beside `/` or `=`, none before or after the text (blanks
+    that end it are `InvalidCharacter` at the first), empty parameters
+    accepted, a repeated name reported when its name ends. `==` compares
+    parameter values exactly.
 - **Not here:** content negotiation (`Accept` and q-values, RFC 9110
   section 12.5.1), MIME sniffing, and multipart parsing (RFC 7578), each
   waiting for a named consumer.
@@ -943,6 +962,55 @@ reverted whole.
 
 Each landing's record. Host: Apple M4, arm64, macOS. Raw logs and samples
 are under `build/libweb/` (ignored) in the landing's worktree.
+
+### Landing 4: media types
+
+Base `6cc4873e4`, one commit on `claude/media-type`. Logs are under
+`build/libmedia/` in the landing's worktree.
+
+- **Gate:** `make -C blorp test` passed on `63ce1c777`, exit 0, 5,088
+  passes and no failures (`make-test.log`), with the dispatched CI run
+  `48218238341` on the same commit. Replayed onto `77664949c` as main
+  moved, the gate passed again: 5,088 passes, no failures
+  (`make-test-rebased.log`).
+- **`self-compile-cost 6cc4873e4 63ce1c777 --rounds 5`,** against the
+  ceilings set before implementation:
+
+  | | base | candidate | change | ceiling |
+  | --- | ---: | ---: | ---: | ---: |
+  | fixed-input allocations | 16,263,206 | 16,263,206 | +0.0000% | +0.05% |
+  | fixed-input peak heap, bytes | 234,725,382 | 234,725,382 | +0.0000% | |
+  | fixed-input instructions, median of 5 | 18,044,840,262 | 18,032,594,936 | -0.0679% | +0.3% |
+  | own-source allocations | 16,263,206 | 16,264,554 | +0.0083% | +0.1% |
+  | own-source peak heap, bytes | 234,725,381 | 236,867,678 | +0.9127% | |
+  | own-source instructions, median of 5 | 18,053,985,630 | 18,064,185,453 | +0.0565% | +0.3% |
+
+  The fixed-input C is identical (`525c4f026d945f3a`). Own-source peak
+  heap, which has no ceiling, rose 0.91% while its allocations rose
+  0.008%. Raw samples are under
+  `build/self-compile-cost/6cc4873e4-63ce1c777/`.
+- **Lines:** `media_type.brp` 569 formatted; `test_media_type.brp` 427.
+- **Line ceiling, a coordinator correction (2026-12-08).** `media_type.brp`
+  was set at 550 lines, allowing for Blorp's verbosity as landing 3
+  measured it. The first draft met it exactly, at 550, but only after
+  comments were shortened to make room for the three unregistered entries
+  Keith added after the ceiling was set. The review then asked for each
+  entry's correct registry reference, rewrapped text, and an outcome
+  union in place of two flags that could disagree. Compressing text to fit
+  would hide growth, which the repository's rules forbid, so the ceiling
+  became 580 lines.
+- **Tests:** 20 cases, narrow suite passing (`narrow.log`).
+- **Mutations** (six), each reverted, each failing only tests about its own
+  subject (`mut1.log` to `mut6.log`): type and subtype not lowercased; a
+  repeated parameter accepted; the writer never quoting; case-sensitive
+  extension lookup; quoted-pair unescaping skipped; obs-text accepted.
+- **Hello world** (`effects/hello.brp`, the candidate's test compiler, each
+  library as `--library-root`, `BLORP_LEAK_CHECK=strict`): 55,335
+  allocations with main's library and with the candidate's, 55,334 on a
+  rerun of each, and byte-identical C.
+- **Deviation:** the brief's test list said a tab in a quoted string is
+  refused, but its grammar (`qdtext`) allows HTAB, so a tab is accepted and
+  written quoted; other controls are refused.
 
 ### Landing 3: URLs
 
