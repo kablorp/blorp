@@ -1283,6 +1283,50 @@ union CallTarget:
     -- Two of a block's tasks, run by the join operation, possibly at once.
     -- Its value is the pair of their results.
     JoinTasks(BlockTask, BlockTask)
+    -- A block's impure tasks as fibers in one scope the call waits for.
+    -- Its value is the tuple of the fibers' results, then beside's.
+    StartFibers(BlockFibers)
+
+
+-- The tasks of a block with an impure task and some other task: the impure
+-- ones, in the block's order, at least one, and the call of the pure ones, run
+-- while the fibers run.
+record BlockFibers {
+    first: BlockTask,
+    more: List[BlockTask],
+    beside: Option[PureTasks]
+}
+
+
+-- What RunTask and JoinTasks run, without the block.
+union PureTasks:
+    OnePureTask(BlockTask)
+    JoinedPureTasks(BlockTask, BlockTask)
+
+
+-- A fiber block's tasks in its call's order: the fibers, then beside's.
+pure func fiber_block_tasks(block: BlockFibers) -> List[BlockTask]:
+    fibers = [block.first].concat(block.more)
+
+    match block.beside:
+        None:
+            fibers
+        Some(OnePureTask(only)):
+            fibers.append(only)
+        Some(JoinedPureTasks(left, right)):
+            fibers
+                .append(left)
+                .append(right)
+
+
+-- What `tasks` capture where their block is, in order.
+pure func block_captures(tasks: List[BlockTask]) -> List[CheckedExpr]:
+    var captures: List[CheckedExpr] = []
+
+    for task in tasks:
+        captures = captures.concat(task.captures)
+
+    captures
 
 
 -- UFCS places its receiver first; values and callbacks retain written order.
@@ -1746,7 +1790,11 @@ record CheckedLambda {
 -- reads. Only CheckedLambda rows pass the final Check publication boundary.
 record PendingLambdaRow {
     parent: BodyOwner,
-    captures: List[CheckedCapture]
+    captures: List[CheckedCapture],
+    -- Whether a task's body called an impure callee, which makes the task
+    -- impure (FIBERS_PLAN.md, "Impure tasks"). A written lambda declares its
+    -- purity, so nothing sets this for one.
+    calls_impure: Bool
 }
 
 
@@ -1900,10 +1948,18 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
                 .append(scope.value)
         InvokeFunction(call):
             var children: List[CheckedExpr] = match call.target:
-                ValueCall(callee): [callee]
-                RunTask(task): task.captures
-                JoinTasks(left, right): left.captures.concat(right.captures)
-                TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_): []
+                ValueCall(callee):
+                    [callee]
+                RunTask(task):
+                    task.captures
+                JoinTasks(left, right):
+                    left.captures.concat(right.captures)
+                StartFibers(block):
+                    block
+                        .fiber_block_tasks()
+                        .block_captures()
+                TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
+                    []
 
             for operand in call.operands:
                 match operand:

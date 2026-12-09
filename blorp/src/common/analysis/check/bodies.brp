@@ -61,7 +61,7 @@ import:
         ValueExpression,
         WrittenName,
         TypeSyntax,
-        Purity(Pure)
+        Purity(Pure, Impure)
     ../../utils/results: translated_list
     ../assemble: ParsedModuleRow
     ../ids:
@@ -182,9 +182,11 @@ import:
     ./expressions:
         CheckedValueResult,
         ResolvedBody,
+        adopt_captures,
         capture_operands,
         check_value,
         lambda_captures,
+        record_impure_call,
         synthesize_value
     ./model:
         BodyOwner(
@@ -223,6 +225,8 @@ import:
         ScopedBindingId,
         LambdaId,
         LambdaRow(CollectingLambda, CheckedLambdaRow),
+        PendingLambdaRow,
+        PureTasks(OnePureTask, JoinedPureTasks),
         lambda_id,
         lambda_number,
         CheckedConstant,
@@ -237,7 +241,8 @@ import:
             CallableParameter,
             ValueCall,
             RunTask,
-            JoinTasks
+            JoinTasks,
+            StartFibers
         ),
         CheckedArm,
         CheckedBody(CheckedMatchBody, CheckedValueBody),
@@ -2099,20 +2104,24 @@ private pure func as_sibling_error(
             error
 
 
--- A checked lambda of a block: what it returns, the values its environment
--- captures in the body that creates it, and the rows and uses after it.
+-- A checked lambda of a block: what it returns and the purity it published,
+-- the values its environment captures in the body that creates it, whether
+-- its body holds a permission scope, and the rows and uses after it.
 private record TaskLambda {
     id: LambdaId,
     result: TypeRef,
+    purity: Purity,
     environment: List[CheckedExpr],
+    has_permission_scope: Bool,
     lambdas: List[LambdaRow],
     uses: List[NameUse],
     span: Span
 }
 
 
--- The row of a pure `() -> T` lambda `id` whose statements are `prefix`'s and
--- which returns `value`, and the values that create it in `parent`.
+-- The row of a `() -> T` lambda `id` whose statements are `prefix`'s and
+-- which returns `value`, and the values that create it in `parent`. It is
+-- impure only when its body called an impure callee, which only a task's may.
 private pure func finished_lambda(
     id: LambdaId,
     parent: BodyOwner,
@@ -2123,7 +2132,10 @@ private pure func finished_lambda(
     context: ResolutionContext
 ) -> Result[TaskLambda, CheckError]:
     result = value.value_type
-    captures ?= prefix.lambdas.lambda_captures(id, span)
+
+    pending: PendingLambdaRow ?= match prefix.lambdas.get(id.lambda_number()):
+        Some(CollectingLambda(collecting)): Ok(collecting)
+        _: Err(checker_invariant(span, InvalidInferenceWorklist))
 
     resolved: ResolvedBody = {
         bindings = prefix.bindings,
@@ -2139,14 +2151,19 @@ private pure func finished_lambda(
     else:
         resolved
 
+    purity: Purity = if pending.calls_impure:
+        Impure
+    else:
+        Pure
+
     row: CheckedLambda = {
-        purity = Pure,
+        purity = purity,
         origin = origin,
         root = context.root,
         parameters = [],
         return_type = { value_type = result, span = span },
         bindings = body.bindings,
-        captures = captures,
+        captures = pending.captures,
         statements = body.statements,
         body = body.body
     }
@@ -2157,7 +2174,9 @@ private pure func finished_lambda(
     Ok({
         id = id,
         result = result,
+        purity = purity,
         environment = environment,
+        has_permission_scope = body.has_permission_scope,
         lambdas = rows,
         uses = body.uses,
         span = span
@@ -2185,7 +2204,9 @@ private pure func lambda_start(
     site: TaskSite
 ) -> ResolvedStatements:
     {
-        lambdas = lambdas.append(CollectingLambda({ parent = parent, captures = [] })),
+        lambdas = lambdas.append(
+            CollectingLambda({ parent = parent, captures = [], calls_impure = False })
+        ),
         bindings = [],
         scope = site.scope,
         statements = [],
@@ -2284,25 +2305,27 @@ private pure func task_value(made: List[LocalBinding], span: Span) -> CheckedExp
             { form = ConstructTuple(reads), value_type = TupleType(types), span = span }
 
 
--- A task's whole statement as the body of an unscoped pure `() -> T` lambda
--- created in `parent`.
+-- A task's whole statement as the body of an unscoped `() -> T` lambda
+-- created in `parent`, with the purity of the body that holds the block: a
+-- pure body's tasks are pure, and an impure body's task is impure once it
+-- calls an impure callee. Its lines are the block's, in the block's
+-- permission scope (FIBERS_PLAN.md, decision 14).
 private pure func task_lambda(
     task: ParsedStatement,
     parent: BodyOwner,
     lambdas: List[LambdaRow],
     site: TaskSite
-) -> Result[JoinOperand, CheckError]:
+) -> Result[CheckedTask, CheckError]:
     id = lambda_id(lambdas.length())
     span = { site.keyword | start = task.statement_start(), end = task.statement_end() }
 
-    task_scope: CompletionPermissionScope = match site.context.completion_scope:
-        NotCompletionProbe: NotCompletionProbe
-        _: PureCompletionScope
-
     task_context = { site.context |
-        caller = { body = LambdaBody(id), purity = Pure, concurrent_task = True },
-        in_source_loop = False,
-        completion_scope = task_scope
+        caller = {
+            body = LambdaBody(id),
+            purity = site.context.caller.purity,
+            concurrent_task = True
+        },
+        in_source_loop = False
     }
 
     resolved ?= task
@@ -2347,93 +2370,252 @@ private record TaskResult {
 }
 
 
--- The calls of a block's tasks, made in the body that holds the block, and
--- what each task binds, in the block's order.
-private record TaskChain {
-    call: CheckedExpr,
-    results: List[TaskResult],
-    lambdas: List[LambdaRow],
-    uses: List[NameUse]
-}
-
-
--- One task has nothing to run beside it, so the block calls it in place.
-private pure func run_task(
-    task: ParsedStatement,
-    parent: BodyOwner,
-    lambdas: List[LambdaRow],
-    site: TaskSite
-) -> Result[TaskChain, CheckError]:
-    checked ?= task.task_lambda(parent, lambdas, site)
-    lambda = checked.lambda
-
-    Ok({
-        call = task_call(RunTask(lambda.block_task()), lambda.result, site.keyword),
-        results = checked.results,
-        lambdas = lambda.lambdas,
-        uses = lambda.uses
-    })
-
-
--- What a block's call runs: a task's lambda, or a rest's, and what the tasks
--- it runs bind, which the block binds again after it.
-private record JoinOperand {
+-- A task of a block, checked in the body that holds the block, before the
+-- block places it: its lambda, and what it binds, which the block binds again
+-- after its call.
+private record CheckedTask {
     lambda: TaskLambda,
     results: List[TaskResult]
 }
 
 
--- The tasks from `first` on as the right-leaning chain
--- `join(t1, () -> join(t2, ... join(tn-1, tn)))` called in `parent`. With
--- work stealing a chain still runs every task at once, since each stolen rest
--- pushes its own rest, and a block has a handful of tasks.
-private pure func task_chain(
-    first: ParsedStatement,
-    second: ParsedStatement,
-    more: List[ParsedStatement],
-    parent: BodyOwner,
-    lambdas: List[LambdaRow],
-    site: TaskSite
-) -> Result[TaskChain, CheckError]:
-    left ?= first.task_lambda(parent, lambdas, site)
+-- A task or a rest as a join names it, with what it returns, what the tasks
+-- it runs bind, and the rows after it.
+private record PlacedOperand {
+    task: BlockTask,
+    result: TypeRef,
+    results: List[TaskResult],
+    lambdas: List[LambdaRow]
+}
 
-    side: Result[JoinOperand, CheckError] = match more:
-        []: second.task_lambda(parent, left.lambda.lambdas, site)
-        [third, ...rest]: second.rest_lambda(third, rest, parent, left.lambda.lambdas, site)
 
-    right ?= side
-    pair: TypeRef = TupleType([left.lambda.result, right.lambda.result])
-    held = left.results.map(pure func(result) -> TaskResult: { result | holds = pair })
+-- `operand` as the join made in `enclosing_rest`'s body names it. With no
+-- enclosing rest the join is made in the block's own body, where the task was
+-- checked; otherwise the rest adopts the task's captures, which the task then
+-- reads through it.
+private pure func placed_operand(
+    operand: CheckedTask,
+    enclosing_rest: Option[LambdaId],
+    lambdas: List[LambdaRow]
+) -> Result[PlacedOperand, CheckError]:
+    lambda = operand.lambda
+
+    rows: List[LambdaRow] ?= match enclosing_rest:
+        None:
+            Ok(lambdas)
+        Some(owner):
+            lambdas
+                .lambda_captures(lambda.id, lambda.span)
+                .and_then(pure func(captures) -> Result[List[LambdaRow], CheckError]:
+                    lambdas.adopt_captures(owner, captures)
+                )
+
+    environment: List[CheckedExpr] ?= match enclosing_rest:
+        None: Ok(lambda.environment)
+        Some(owner): capture_operands(lambda.id, LambdaBody(owner), rows, lambda.span)
 
     Ok({
-        call = task_call(
-            JoinTasks(left.lambda.block_task(), right.lambda.block_task()),
-            pair,
-            site.keyword
-        ),
-        results = held.concat(right.results),
-        lambdas = right.lambda.lambdas,
-        uses = left.lambda.uses.concat(right.lambda.uses)
+        task = { lambda = lambda.id, captures = environment, span = lambda.span },
+        result = lambda.result,
+        results = operand.results,
+        lambdas = rows
     })
 
 
--- The tasks from `first` on, run by a lambda of their own whose body is the
--- next join.
-private pure func rest_lambda(
-    first: ParsedStatement,
-    second: ParsedStatement,
-    more: List[ParsedStatement],
-    parent: BodyOwner,
+-- The call that runs a block's pure tasks, or its one task: what it runs,
+-- its value's type, what each task binds from that value, and the rows after
+-- it.
+private record TaskCall {
+    tasks: PureTasks,
+    value_type: TypeRef,
+    results: List[TaskResult],
+    lambdas: List[LambdaRow]
+}
+
+
+-- The call that runs `tasks` where the block is, outside any fiber.
+private pure func in_place_target(tasks: PureTasks) -> CallTarget:
+    match tasks:
+        OnePureTask(only): RunTask(only)
+        JoinedPureTasks(left, right): JoinTasks(left, right)
+
+
+-- The tasks from `first` on as the right-leaning chain
+-- `join(t1, () -> join(t2, ... join(tn-1, tn)))`, made in `enclosing_rest`'s
+-- body as its join, or in the block's own body when there is none. With work
+-- stealing a chain still runs every task at once, since each stolen rest
+-- pushes its own rest, and a block has a handful of tasks.
+private pure func task_chain(
+    first: CheckedTask,
+    second: CheckedTask,
+    more: List[CheckedTask],
+    enclosing_rest: Option[LambdaId],
     lambdas: List[LambdaRow],
     site: TaskSite
-) -> Result[JoinOperand, CheckError]:
+) -> Result[TaskCall, CheckError]:
+    left ?= first.placed_operand(enclosing_rest, lambdas)
+
+    side: Result[PlacedOperand, CheckError] = match more:
+        []: second.placed_operand(enclosing_rest, left.lambdas)
+        [third, ...others]: second.rest_lambda(third, others, enclosing_rest, left.lambdas, site)
+
+    right ?= side
+    pair: TypeRef = TupleType([left.result, right.result])
+    held = left.results.map(pure func(result) -> TaskResult: { result | holds = pair })
+
+    Ok({
+        tasks = JoinedPureTasks(left.task, right.task),
+        value_type = pair,
+        results = held.concat(right.results),
+        lambdas = right.lambdas
+    })
+
+
+-- The tasks from `first` on, run by a rest lambda of their own, whose body is
+-- the next join, made in `enclosing_rest`'s body, or in the block's own body
+-- when there is none.
+private pure func rest_lambda(
+    first: CheckedTask,
+    second: CheckedTask,
+    more: List[CheckedTask],
+    enclosing_rest: Option[LambdaId],
+    lambdas: List[LambdaRow],
+    site: TaskSite
+) -> Result[PlacedOperand, CheckError]:
     id = lambda_id(lambdas.length())
-    span = { site.keyword | start = first.statement_start(), end = site.end }
+
+    parent = match enclosing_rest:
+        None: site.context.caller.body
+        Some(owner): LambdaBody(owner)
+
+    span = { site.keyword | start = first.lambda.span.start, end = site.end }
     start = lambdas.lambda_start(parent, site)
-    inner ?= first.task_chain(second, more, LambdaBody(id), start.lambdas, site)
-    prefix = { start | lambdas = inner.lambdas, uses = inner.uses }
-    lambda ?= finished_lambda(id, parent, prefix, inner.call, BlockRest, span, site.context)
-    Ok({ lambda = lambda, results = inner.results })
+    inner ?= first.task_chain(second, more, Some(id), start.lambdas, site)
+    join = task_call(in_place_target(inner.tasks), inner.value_type, site.keyword)
+    prefix = { start | lambdas = inner.lambdas }
+    lambda ?= finished_lambda(id, parent, prefix, join, BlockRest, span, site.context)
+
+    Ok({
+        task = lambda.block_task(),
+        result = lambda.result,
+        results = inner.results,
+        lambdas = lambda.lambdas
+    })
+
+
+-- One pure task's call in place, which binds what the task binds from its
+-- value.
+private pure func one_task_call(operand: CheckedTask, lambdas: List[LambdaRow]) -> TaskCall:
+    {
+        tasks = OnePureTask(operand.lambda.block_task()),
+        value_type = operand.lambda.result,
+        results = operand.results,
+        lambdas = lambdas
+    }
+
+
+-- A block's pure tasks as one call, if it has any: the one called in place,
+-- or the chain the join runs.
+private pure func pure_call(
+    tasks: List[CheckedTask],
+    lambdas: List[LambdaRow],
+    site: TaskSite
+) -> Result[Option[TaskCall], CheckError]:
+    match tasks:
+        []:
+            Ok(None)
+        [only]:
+            Ok(Some(only.one_task_call(lambdas)))
+        [first, second, ...more]:
+            first
+                .task_chain(second, more, None, lambdas, site)
+                .map(pure func(chain) -> Option[TaskCall]: Some(chain))
+
+
+-- What the tasks a block runs in place bind from their call's value, whose
+-- type this is.
+private record InPlaceResults {
+    value_type: TypeRef,
+    results: List[TaskResult]
+}
+
+
+-- A block's call: what it runs, its value's type, and what the tasks bind
+-- from that value, the fibers' from their elements of the tuple, in order,
+-- and the in-place call's from the rest of it, or from all of it when there
+-- are no fibers.
+private record BlockCall {
+    target: CallTarget,
+    value_type: TypeRef,
+    fibers: List[TaskResult],
+    in_place: Option[InPlaceResults],
+    lambdas: List[LambdaRow]
+}
+
+
+-- What a call of pure tasks binds where the block is.
+private pure func in_place_results(call: TaskCall) -> InPlaceResults:
+    { value_type = call.value_type, results = call.results }
+
+
+-- Pure tasks are called in place, as one impure task alone is; otherwise the
+-- impure tasks are fibers, and the pure ones run beside them.
+private pure func block_call(
+    tasks: List[CheckedTask],
+    lambdas: List[LambdaRow],
+    site: TaskSite
+) -> Result[BlockCall, CheckError]:
+    impure = tasks.filter(pure func(task) -> Bool: task.lambda.purity == Impure)
+
+    beside ?= tasks
+        .filter(pure func(task) -> Bool: task.lambda.purity == Pure)
+        .pure_call(lambdas, site)
+
+    match (impure, beside):
+        ([], Some(call)):
+            Ok({
+                target = in_place_target(call.tasks),
+                value_type = call.value_type,
+                fibers = [],
+                in_place = Some(call.in_place_results()),
+                lambdas = call.lambdas
+            })
+        ([only], None):
+            Ok({
+                target = RunTask(only.lambda.block_task()),
+                value_type = only.lambda.result,
+                fibers = [],
+                in_place = Some({ value_type = only.lambda.result, results = only.results }),
+                lambdas = lambdas
+            })
+        -- The parser admits no block without a task.
+        ([], None):
+            Err(checker_invariant(site.keyword, InvalidInferenceWorklist))
+        ([first, ...more], _):
+            var fibers: List[TaskResult] = []
+
+            for task in impure:
+                fibers = fibers.concat(task.results)
+
+            types = fibers.map(pure func(fiber) -> TypeRef: fiber.result)
+
+            value_type: TypeRef = match beside:
+                Some(call): TupleType(types.append(call.value_type))
+                None: TupleType(types)
+
+            Ok({
+                target = StartFibers({
+                    first = first.lambda.block_task(),
+                    more = more.map(pure func(task) -> BlockTask: task.lambda.block_task()),
+                    beside = beside.map(pure func(call) -> PureTasks: call.tasks)
+                }),
+                value_type = value_type,
+                fibers = fibers,
+                in_place = beside.map(in_place_results),
+                lambdas = beside
+                    .map(pure func(call) -> List[LambdaRow]: call.lambdas)
+                    .get_or(lambdas)
+            })
 
 
 -- A binding a task made joins the enclosing scope after the block, bound once
@@ -2532,11 +2714,54 @@ private pure func rebind_results(
             Ok(block)
 
 
+-- The tasks' results, from `value`, the block call's: each fiber's from its
+-- element, then the in-place call's from the next, or from all of `value`
+-- when there are no fibers.
+private pure func rebind_block(
+    block: ResolvedStatements,
+    call: BlockCall,
+    value: CheckedExpr,
+    context: ResolutionContext
+) -> Result[ResolvedStatements, CheckError]:
+    var bound: Result[ResolvedStatements, CheckError] = Ok(block)
+    var position = 0
+
+    for fiber in call.fibers:
+        element: CheckedExpr = { value |
+            form = ReadTupleElement(value, position),
+            value_type = fiber.result
+        }
+
+        bound = bound.and_then(pure func(current) -> Result[ResolvedStatements, CheckError]:
+            current.rebind_task(fiber, element, context)
+        )
+
+        position = position + 1
+
+    match call.in_place:
+        Some(in_place):
+            rest = if call.fibers.is_empty():
+                value
+            else:
+                { value |
+                    form = ReadTupleElement(value, position),
+                    value_type = in_place.value_type
+                }
+
+            bound.and_then(pure func(current) -> Result[ResolvedStatements, CheckError]:
+                current.rebind_results(in_place.results, rest, context)
+            )
+        None:
+            bound
+
+
 -- A `concurrent:` block. Each task's statement is checked as the body of an
--- unscoped pure `() -> T` lambda. One task is called in place, and two or
--- more become a chain of join calls, so later phases see only calls and
--- lambdas. An unnamed binding holds the results until each name a task bound
--- is bound again.
+-- unscoped `() -> T` lambda, made in the body that holds the block, and the
+-- block's call places each by the purity it publishes (FIBERS_PLAN.md,
+-- "Impure tasks"), so later phases see only calls and lambdas. An unnamed
+-- binding holds the results until each name a task bound is bound again. A
+-- task's permission scope is the block's, and an impure task makes the task
+-- that holds its block impure.
 private pure func resolve_concurrent_block(
     written: ParsedConcurrentBlock,
     block: ResolvedStatements,
@@ -2550,34 +2775,59 @@ private pure func resolve_concurrent_block(
         context = context
     }
 
-    parent = context.caller.body
+    var tasks: List[CheckedTask] = []
+    var lambdas = block.lambdas
+    var uses = block.uses
+    var has_scope = block.has_permission_scope
+    var failure: Option[CheckError] = None
 
-    chained: Result[TaskChain, CheckError] = match written.tasks:
-        [only]: only.run_task(parent, block.lambdas, site)
-        [first, second, ...more]: first.task_chain(second, more, parent, block.lambdas, site)
-        -- The parser admits no block without a task.
-        []: Err(checker_invariant(written.keyword, InvalidInferenceWorklist))
+    for task in written.tasks:
+        match task.task_lambda(context.caller.body, lambdas, site):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(checked):
+                tasks = tasks.append(checked)
+                lambdas = checked.lambda.lambdas
+                uses = uses.concat(checked.lambda.uses)
+                has_scope = or(has_scope, checked.lambda.has_permission_scope)
 
-    chain ?= chained
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    call ?= tasks.block_call(lambdas, site)
+
+    rows: List[LambdaRow] ?= if tasks.any(pure func(task) -> Bool: task.lambda.purity == Impure):
+        call.lambdas.record_impure_call(context.caller, written.keyword)
+    else:
+        Ok(call.lambdas)
+
     id = binding_id(block.bindings.length())
-    results = chain.call.value_type
 
     definition: BindingDefinition = {
         origin = BodyLocal,
         mutable = False,
         named = False,
-        value_type = results,
+        value_type = call.value_type,
         span = written.keyword
     }
 
-    pairs: CheckedExpr = { form = ReadBinding(id), value_type = results, span = written.keyword }
+    value: CheckedExpr = {
+        form = ReadBinding(id),
+        value_type = call.value_type,
+        span = written.keyword
+    }
 
     { block |
-        lambdas = chain.lambdas,
+        lambdas = rows,
         bindings = block.bindings.append(definition),
-        statements = block.statements.append(InitializeBinding(id, chain.call)),
-        uses = block.uses.concat(chain.uses)
-    }.rebind_results(chain.results, pairs, context)
+        statements = block.statements.append(
+            InitializeBinding(id, task_call(call.target, call.value_type, written.keyword))
+        ),
+        uses = uses,
+        has_permission_scope = has_scope
+    }.rebind_block(call, value, context)
 
 
 -- Resolve a declaration's annotation before its initializer. Propagation stays
@@ -4230,7 +4480,7 @@ private pure func reach_calls(
                 reached = reached.append(id.function_number())
             TraitMethod(method):
                 reached = reached.reach_method(method, traits, members)
-            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _):
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_):
                 void
 
         for operand in call.operands:

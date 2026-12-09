@@ -1,7 +1,8 @@
 ---
-A `concurrent:` block checks each task as the body of a pure lambda and
-binds each task's result after the block, in the enclosing scope. Every rule
-a task breaks is worded for the task, never the lambda. A ParallelList
+A `concurrent:` block checks each task as the body of a lambda, pure in a
+pure body, places it by the purity it publishes, and binds each task's result
+after the block, in the enclosing scope. Every rule a task breaks, impure or
+pure, is worded for the task, never the lambda. A ParallelList
 `map` callback must be pure, and its rejection names the map, as `filter`'s
 names the filter. Programs load the library on disk, as `make test`
 does; each rejection marks the span of its one diagnostic with `[[` and `]]`.
@@ -17,7 +18,11 @@ import:
         SourceLoadFailure(LoadingFailed),
         load_program_with_sources
     ../../../../src/common/syntax/source: SourceFile
-    ../../../../src/common/syntax/syntax: Diagnostics, compiler_span, diagnostic
+    ../../../../src/common/syntax/syntax:
+        Diagnostics,
+        Purity(Pure, Impure),
+        compiler_span,
+        diagnostic
     ../../../support/marked_rejection: rejects_marked
     ../../../support/module_input: parse_modules
 
@@ -116,24 +121,158 @@ func test_one_task_runs_in_place() -> Bool:
         accepts(source)
 
 
-func test_an_impure_call_in_a_task_is_rejected() -> Bool:
+-- A pure function's tasks are pure, so the block names the impure call.
+func test_an_impure_call_in_a_pure_functions_task_is_rejected() -> Bool:
     allow Console, FileRead, Environment:
         marked: String =
             |func fetch() -> Int:
             |    1
             |
-            |func main() -> Int:
+            |pure func both() -> Int:
             |    concurrent:
             |        a = 1
             |        b = [[fetch]]()
             |    a + b
             |
+            |func main() -> Int:
+            |    both()
+            |
 
         rejects(
             marked,
-            "`fetch` is impure, and concurrent tasks must be pure until the concurrency runtime lands",
-            "call it before or after the concurrent block"
+            "`fetch` is impure, so this concurrent block cannot be in a pure function",
+            "remove pure from the function, or keep only pure tasks in the block"
         )
+
+
+-- Each rule a task breaks is refused in an impure task as in a pure one: the
+-- task calls `fetch`, which is impure, beside the use the rule refuses.
+func test_every_task_rule_holds_in_an_impure_task() -> Bool:
+    allow Console, FileRead, Environment:
+        header = "func fetch() -> Int:\n    1\n\npure func keep(callback: (Int) -> Void) -> Int:\n    0\n\n"
+
+        sibling: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        orders = fetch()
+            |        total = [[orders]] + fetch()
+            |    total
+            |
+
+        assigned: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        [[total]] = fetch()
+            |        other = 1
+            |    total + other
+            |
+
+        var_read: String =
+            |func main() -> Int:
+            |    var total = 0
+            |
+            |    concurrent:
+            |        doubled = [[total]] * fetch()
+            |        other = 1
+            |    doubled + other
+            |
+
+        writer: String =
+            |resource union Writer:
+            |    private Underlying(Int)
+            |
+            |func report(writer: Writer) -> Int:
+            |    concurrent:
+            |        a = 1
+            |        b = [ [[writer]] ].length() + fetch()
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        terminal: String =
+            |import:
+            |    terminal: Terminal, read_input
+            |    time: seconds
+            |
+            |func next_key(terminal: Terminal) -> Int:
+            |    concurrent:
+            |        key = [[terminal]].read_input(seconds(60))
+            |        count = fetch()
+            |    count
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        scoped_callable: String =
+            |func each(on_line: scoped (Int) -> Void) -> Int:
+            |    concurrent:
+            |        a = fetch()
+            |        b = keep([[on_line]])
+            |    a + b
+            |
+            |func main() -> Int:
+            |    0
+            |
+
+        unused: String =
+            |func main() -> Int:
+            |    concurrent:
+            |        a = 1
+            |        [[fetch()]]
+            |    a
+            |
+
+        cases: List[(String, String, String)] = [
+            (
+                sibling,
+                "orders is bound by this concurrent block, so the other tasks cannot use it",
+                "if a line needs orders, put it after the block"
+            ),
+            (
+                assigned,
+                "a concurrent task cannot assign total",
+                "bind the result to a new name in the task, and use that name after the block"
+            ),
+            (
+                var_read,
+                "a concurrent task cannot read var total",
+                "copy total to an immutable binding before the block"
+            ),
+            (
+                writer,
+                "writer is a resource, so a concurrent task cannot use it",
+                "use the resource before or after the block"
+            ),
+            (
+                terminal,
+                "terminal is a resource, so a concurrent task cannot use it",
+                "use the resource before or after the block"
+            ),
+            (
+                scoped_callable,
+                "on_line is scoped, so a concurrent task cannot use it",
+                "call it before or after the block"
+            ),
+            (unused, UNUSED_VALUE, UNUSED_VALUE_HELP)
+        ]
+
+        var held: Bool = True
+
+        for (marked, message, help) in cases:
+            source = if marked.starts_with("import:"):
+                marked + "\n" + header
+            else:
+                header + marked
+
+            if rejects(source, message, help).not():
+                held = False
+
+        held
 
 
 -- A task that names another task's binding hears why, not "unknown value".
@@ -481,6 +620,96 @@ pure func test_a_block_calls_its_task_lambdas() -> Bool:
             False
 
 
+-- A block places its tasks by the purity each publishes: pure tasks join, a
+-- single impure task runs in place, and otherwise the impure tasks are fibers
+-- and the pure ones run beside them, one in place or the rest joined.
+pure func test_a_block_places_its_tasks_by_purity() -> Bool:
+    source: String =
+        |func fetch() -> Int:
+        |    1
+        |
+        |func main() -> Int:
+        |    concurrent:
+        |        a = 1
+        |        b = 2
+        |    concurrent:
+        |        c = fetch()
+        |    concurrent:
+        |        d = fetch()
+        |        e = 3
+        |    concurrent:
+        |        f = fetch()
+        |        g = 4
+        |        h = fetch()
+        |        i = 5
+        |        j = 6
+        |    j
+        |
+
+    none: List[checked.CheckedLambda] = []
+    var lambdas = none
+    var targets: List[checked.CallTarget] = []
+
+    match parse_modules([{ source = source, targets = [] }]).map(check):
+        Ok(Ok(program)):
+            functions = checked_functions(program)
+            lambdas = functions.lambdas
+
+            -- The program's functions come first: `fetch`, then `main`.
+            match (
+                functions.functions
+                    .get(1)
+                    .map(pure func(main) -> checked.FunctionElaboration: main.elaboration)
+            ):
+                Some(checked.ElaboratedBody(body)):
+                    for statement in body.statements:
+                        match statement:
+                            checked.InitializeBinding(_, value):
+                                match value.form:
+                                    checked.InvokeFunction(call):
+                                        targets = targets.append(call.target)
+                                    _:
+                                        void
+                            _:
+                                void
+                _:
+                    void
+        _:
+            void
+
+    published_lambdas = lambdas
+
+    -- Each task's lambda: its purity and whether a block made it of a task or
+    -- of the tasks after one.
+    published = pure func(task: checked.BlockTask) -> Option[(Purity, checked.LambdaOrigin)]:
+        published_lambdas
+            .get(checked.lambda_number(task.lambda))
+            .map(
+                pure func(lambda) -> (Purity, checked.LambdaOrigin): (lambda.purity, lambda.origin)
+            )
+
+    pure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Pure, checked.BlockTask))
+    impure_task: Option[(Purity, checked.LambdaOrigin)] = Some((Impure, checked.BlockTask))
+
+    match targets:
+        [checked.JoinTasks(a, b), checked.RunTask(c), checked.StartFibers(one), checked.StartFibers(two)]:
+            match (one.more, one.beside, two.more, two.beside):
+                ([], Some(checked.OnePureTask(e)), [f], Some(checked.JoinedPureTasks(g, rest))):
+                    [
+                        [published(a), published(b), published(e), published(g)].all(
+                            pure func(found) -> Bool: found == pure_task
+                        ),
+                        [published(c), published(one.first), published(two.first), published(f)].all(
+                            pure func(found) -> Bool: found == impure_task
+                        ),
+                        published(rest) == Some((Pure, checked.BlockRest))
+                    ].all(pure func(held: Bool) -> Bool: held)
+                _:
+                    False
+        _:
+            False
+
+
 private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
 
 
@@ -715,7 +944,11 @@ TESTS: TestSuite = {
         ("bindings join the scope after the block", test_bindings_join_the_scope_after_the_block),
         ("a block in a pure function is accepted", test_a_block_in_a_pure_function_is_accepted),
         ("one task runs in place", test_one_task_runs_in_place),
-        ("an impure call in a task is rejected", test_an_impure_call_in_a_task_is_rejected),
+        (
+            "an impure call in a pure function's task is rejected",
+            test_an_impure_call_in_a_pure_functions_task_is_rejected
+        ),
+        ("every task rule holds in an impure task", test_every_task_rule_holds_in_an_impure_task),
         ("another task's binding is rejected", test_another_tasks_binding_is_rejected),
         (
             "a task's own binding is unknown inside it",
@@ -749,6 +982,7 @@ TESTS: TestSuite = {
         ("assigning an outer binding is rejected", test_assigning_an_outer_binding_is_rejected),
         ("an inherited default names the task", test_an_inherited_default_names_the_task),
         ("a block calls its task lambdas", test_a_block_calls_its_task_lambdas),
+        ("a block places its tasks by purity", test_a_block_places_its_tasks_by_purity),
         ("the join label is unknown", test_the_join_label_is_unknown),
         ("the kernel labels are unknown", test_the_kernel_labels_are_unknown),
         (

@@ -1425,14 +1425,47 @@ result. A task cannot see another task's binding, since the two may run at
 once: "orders is bound by this concurrent block, so the other tasks cannot use
 it". A block of one task runs it in place.
 
-Every task must be pure for now, so a block of impure work is rejected until
-the concurrency runtime lands, and a block may stand in a pure function. Each
-task is checked as a pure function's body, and its rules are worded for the
-task:
+In an impure function a task may call impure functions, and a task that does
+is an impure task. It runs as a fiber, a task with its own stack, which the
+block starts and waits for. The block's pure tasks run beside its fibers:
+
+```blorp
+import:
+    console/output: print
+
+
+func fetch(name: String) -> Int:
+    print("fetch ${name}")
+    name.length()
+
+
+pure func square(value: Int) -> Int:
+    value * value
+
+
+func main() -> Int:
+    allow Console:
+        concurrent:
+            a = fetch("a")
+            b = fetch("bb")
+            c = square(3)
+        print("${a} ${b} ${c}")
+    0
+```
+
+This prints `fetch a` and `fetch bb`, in either order, then `1 2 9`. Every
+fiber runs on one thread, the one that waits for the outermost block, so
+fibers take turns rather than run at once, and a call such as `print` holds
+that thread until it returns. While a block's fibers are live, no impure code
+runs outside them, since the code that started them waits for them all.
+
+A task in a pure function is pure, so a block of only pure tasks may stand in
+a pure function. Each task is checked as its function's body, and its rules
+are worded for the task:
 
 | A task may not | Rejection |
 | --- | --- |
-| call an impure function | `` `fetch` is impure, and concurrent tasks must be pure until the concurrency runtime lands `` |
+| call an impure function in a pure function | `` `fetch` is impure, so this concurrent block cannot be in a pure function `` |
 | use another task's binding | `orders is bound by this concurrent block, so the other tasks cannot use it` |
 | use a resource | `writer is a resource, so a concurrent task cannot use it` |
 | assign an outer binding | `a concurrent task cannot assign total` |
@@ -1443,9 +1476,17 @@ task:
 
 A loop inside a task keeps its own `break` and `continue`. Check makes each
 task a lambda. A block with one task calls it in place; a block with more
-runs them through the runtime's join, two at a time, a task and a lambda that
-runs the rest. No library function stands behind a block, so a block needs no
-module, and no declaration can name the join.
+pure tasks runs them through the runtime's join, two at a time, a task and a
+lambda that runs the rest; and a block with impure tasks starts each as a
+fiber, runs its pure tasks, and waits for the fibers. No library function
+stands behind a block, so a block needs no module, and no declaration can name
+the join.
+
+An impure task's lines are lines of its block for permissions. What a task
+calls is held to the scope where the block is, so an `allow` around the block
+covers its tasks. An `allow` inside an impure task nests in that scope and is
+refused inside another `allow` ("`allow` cannot be nested inside `allow`"),
+and a `disallow` inside one narrows the task.
 
 `parallel` runs a pure pipeline over a List on the same pool and returns the
 pipeline's List, in the order of the input. The prelude provides `parallel` and
@@ -1961,8 +2002,9 @@ Blorp has twelve permission names: `Console`, `Terminal`, `FileRead`,
   `disallow`ed.
 - **Placement rules**: `allow` and `disallow` are rejected in standard library
   and first-party package modules, in `pure` functions and `pure` lambdas, in
-  constant initializers, and inside `concurrent:` tasks (an `allow` block may
-  wrap a `concurrent:` block, or a pure task needs none).
+  constant initializers, and inside pure `concurrent:` tasks (an `allow` block may
+  wrap a `concurrent:` block, or a pure task needs none). An impure task's
+  `allow` and `disallow` follow these rules as any line of its block does.
 - **Higher-order and trait propagation**: the checker tracks required permissions
   through function values, closures, constants, records/unions carrying callables,
   generic functions, and trait implementations, and reports the full call chain

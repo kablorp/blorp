@@ -74,7 +74,7 @@ import:
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./errors as errors:
         CheckError,
-        CheckerInvariant(UnreachedBodyInPermissionCheck),
+        CheckerInvariant(InvalidBlockTask, UnreachedBodyInPermissionCheck),
         PermissionCallee(
             BuiltinPermissionCallee,
             CallbackPermissionCallee,
@@ -120,6 +120,7 @@ import:
             JoinTasks,
             RunTask,
             RuntimeFunction,
+            StartFibers,
             TraitMethod,
             UserFunction,
             ValueCall
@@ -195,8 +196,10 @@ import:
         binding_number,
         callable_position,
         capture_number,
+        capture_owner,
         child_expressions,
         contains_parameter,
+        fiber_block_tasks,
         lambda_number,
         method_body,
         method_identity,
@@ -314,10 +317,20 @@ private fixed union WalkMode:
     VerifyPermissions
 
 
+-- How a walk reads a capture.
+private union CaptureReads:
+    -- A lambda's own walk: capture `n` is the flow position `base + n`, which
+    -- the creating call's flows resolve.
+    CapturePositions(Int)
+    -- A block's task, walked where the block is: capture `n` of the task's
+    -- lambda is the summary of the value the block captured for it.
+    CapturedValues(LambdaId, List[ExprSummary])
+
+
 private record BodyContext {
     env: ProgramEnv,
     current_function: Option[FunctionId],
-    capture_base: Int,
+    captures: CaptureReads,
     track_params: Bool,
     is_entrypoint: Bool,
     module_role: ModuleKind,
@@ -2840,69 +2853,101 @@ private pure func eval_direct_function_call(
                 EmptyOutcome(state)
 
 
+-- A block's task, walked where the block is (FIBERS_PLAN.md, decision 14 B):
+-- its lines are the block's, in the block's permission scope, so what it calls
+-- is held to that scope and its `allow` and `disallow` nest in it. A capture
+-- reads the summary of the value the block captured, and the task's bindings
+-- are its own. A pure task refuses `allow` and `disallow`, and a rest, which
+-- only joins tasks, is walked as a task is. `run_lambda` skips both.
 private pure func eval_block_task(
     task: BlockTask,
     context: BodyContext,
     scope: ActiveScope,
     state: BodyState
 ) -> EvalOutcome:
-    match eval_exprs(task.captures, context, scope, state):
-        Err(error):
+    match (
+        eval_exprs(task.captures, context, scope, state),
+        context.env.lambdas.get(task.lambda.lambda_number())
+    ):
+        (Err(error), _):
             ErrorOutcome(error)
-        Ok((cap_summaries, after_caps)):
-            if context.mode == CheckScopeStructure:
-                EmptyOutcome(after_caps)
+        (Ok((captured, after_captures)), Some(lambda)):
+            pure_context: Option[PureScopeContext] = if (context.mode == CheckScopeStructure).and(
+                lambda.purity == Pure
+            ):
+                Some(PureTaskScope)
             else:
-                lambda_num = task.lambda.lambda_number()
+                context.pure_context
 
-                match context.env.lambdas.get(lambda_num):
-                    Some(lambda):
-                        l_summary = context.env.lambda_perms.get_or(
-                            lambda_num,
-                            EMPTY_FUNCTION_PERMISSIONS
-                        )
+            task_context = { context |
+                captures = CapturedValues(task.lambda, captured),
+                pure_context = pure_context,
+                definitions = lambda.bindings
+            }
 
-                        any_non_empty = cap_summaries.any(
-                            pure func(item: ExprSummary) -> Bool: is_empty_expr(item).not()
-                        )
+            own = initial_body_state(
+                lambda.bindings,
+                0,
+                context.track_params,
+                context.env.callable_facts,
+                context.mode
+            )
 
-                        should_activate = or(
-                            any_non_empty,
-                            type_may_carry_callable(
-                                context.env.callable_facts,
-                                lambda.return_type.value_type
-                            )
-                        )
+            enclosing = after_captures.bindings
 
-                        activated = if should_activate:
-                            after_caps.activate_lambda(context, lambda_num)
-                        else:
-                            after_caps
+            match (
+                eval_statements(
+                    lambda.statements,
+                    task_context,
+                    scope,
+                    { after_captures | bindings = own.bindings }
+                ),
+                lambda.body
+            ):
+                (Err(error), _):
+                    ErrorOutcome(error)
+                (Ok(walked), CheckedValueBody(ReturnExpression(value))):
+                    match eval_expr(value, task_context, scope, walked):
+                        ErrorOutcome(error):
+                            ErrorOutcome(error)
+                        EmptyOutcome(after):
+                            EmptyOutcome({ after | bindings = enclosing })
+                        SummaryOutcome(step):
+                            SummaryOutcome({
+                                summary = step.summary,
+                                state = { step.state | bindings = enclosing }
+                            })
+                _:
+                    ErrorOutcome(checker_invariant(task.span, InvalidBlockTask))
+        (Ok(_), None):
+            ErrorOutcome(checker_invariant(task.span, InvalidBlockTask))
 
-                        seed = if (l_summary.returned == EMPTY_VALUE).and(
-                            l_summary.returned_trait_calls.is_empty()
-                        ):
-                            EMPTY_EXPR
-                        else:
-                            { EMPTY_EXPR |
-                                value = l_summary.returned,
-                                trait_refs = l_summary.returned_trait_calls
-                            }
 
-                        apply_param_flows(
-                            l_summary.param_flows,
-                            lambda.parameters.length(),
-                            cap_summaries,
-                            True,
-                            task.span,
-                            CallbackPermissionCallee,
-                            seed,
-                            context,
-                            scope,
-                            activated
-                        )
-                    None:
-                        EmptyOutcome(after_caps)
+-- A block's tasks in its call's order: the call's value carries each one's.
+private pure func eval_block_tasks(
+    tasks: List[BlockTask],
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    var current = state
+    var merged = EMPTY_EXPR
+    var failure: Option[CheckError] = None
+
+    for task in tasks:
+        match eval_block_task(task, context, scope, current):
+            ErrorOutcome(error):
+                failure = Some(error)
+                break
+            EmptyOutcome(next):
+                current = next
+            SummaryOutcome(step):
+                merged = union_expr(merged, step.summary)
+                current = step.state
+
+    match failure:
+        Some(error): ErrorOutcome(error)
+        None: finish_eval(merged, current)
 
 
 private pure func summary_needs_args(summary: FunctionPermissions) -> Bool:
@@ -2956,7 +3001,7 @@ private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyConte
                         False
             CallableParameter(_) | ValueCall(_):
                 True
-            RunTask(_) | JoinTasks(_, _):
+            RunTask(_) | JoinTasks(_, _) | StartFibers(_):
                 False
 
 
@@ -2966,7 +3011,7 @@ private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyConte
 -- allocating a wrapper record per link.
 private pure func chained_operand(call: CheckedCall) -> Option[CheckedExpr]:
     match call.target:
-        ValueCall(_) | RunTask(_) | JoinTasks(_, _):
+        ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_):
             None
         TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
             match call.operands:
@@ -3361,22 +3406,9 @@ private pure func eval_call_target(
         RunTask(task):
             eval_block_task(task, context, scope, state)
         JoinTasks(left, right):
-            match eval_block_task(left, context, scope, state):
-                ErrorOutcome(error):
-                    ErrorOutcome(error)
-                EmptyOutcome(left_state):
-                    eval_block_task(right, context, scope, left_state)
-                SummaryOutcome(left_step):
-                    match eval_block_task(right, context, scope, left_step.state):
-                        ErrorOutcome(error):
-                            ErrorOutcome(error)
-                        EmptyOutcome(right_state):
-                            SummaryOutcome({ summary = left_step.summary, state = right_state })
-                        SummaryOutcome(right_step):
-                            SummaryOutcome({
-                                summary = union_expr(left_step.summary, right_step.summary),
-                                state = right_step.state
-                            })
+            eval_block_tasks([left, right], context, scope, state)
+        StartFibers(block):
+            eval_block_tasks(block.fiber_block_tasks(), context, scope, state)
 
 
 private pure func finish_value_call(
@@ -3596,15 +3628,35 @@ private pure func eval_expr(
             else:
                 finish_eval(state.bindings.get_or(id.binding_number(), EMPTY_EXPR), state)
         ReadCapture(id):
-            if context.track_params.and(context.mode != CheckScopeStructure):
-                SummaryOutcome({
-                    summary = { EMPTY_EXPR |
-                        direct_params = [context.capture_base + id.capture_number()]
-                    },
-                    state = state
-                })
-            else:
+            if context.mode == CheckScopeStructure:
                 EmptyOutcome(state)
+            else:
+                match context.captures:
+                    -- A task reads only its own captures, which its block made.
+                    CapturedValues(task, captured):
+                        found: Option[ExprSummary] = if (
+                            id
+                                .capture_owner()
+                                .lambda_number()
+                            == task.lambda_number()
+                        ):
+                            captured.get(id.capture_number())
+                        else:
+                            None
+
+                        match found:
+                            Some(summary): finish_eval(summary, state)
+                            None: ErrorOutcome(checker_invariant(expr.span, InvalidBlockTask))
+                    CapturePositions(base):
+                        if context.track_params:
+                            SummaryOutcome({
+                                summary = { EMPTY_EXPR |
+                                    direct_params = [base + id.capture_number()]
+                                },
+                                state = state
+                            })
+                        else:
+                            EmptyOutcome(state)
         ReadConstant(id):
             if context.mode == CheckScopeStructure:
                 EmptyOutcome(state)
@@ -4236,7 +4288,7 @@ private pure func run_body(
     context: BodyContext = {
         env = env,
         current_function = current_function,
-        capture_base = param_count,
+        captures = CapturePositions(param_count),
         track_params = track_params,
         is_entrypoint = is_entrypoint,
         module_role = module_role,
@@ -4659,39 +4711,43 @@ private pure func run_function(
             RunUnchanged
 
 
+-- A written lambda's walk. A block's task and rest are walked where the block
+-- is, by `eval_block_task`, so a walk of their own would hold them to no
+-- scope: it would refuse an impure task's `disallow` and report each error
+-- twice.
 private pure func run_lambda(
     lambda: CheckedLambda,
     existing: FunctionPermissions,
     mode: WalkMode,
     env: ProgramEnv
 ) -> RunOutcome:
-    module_role = if mode == CheckScopeStructure:
-        lambda_module_role(env.parsed, lambda.root)
-    else:
-        UserModule
+    match lambda.origin:
+        BlockTask | BlockRest:
+            RunUnchanged
+        WrittenLambda:
+            module_role = if mode == CheckScopeStructure:
+                lambda_module_role(env.parsed, lambda.root)
+            else:
+                UserModule
 
-    pure_ctx: Option[PureScopeContext] = match (mode, lambda.purity):
-        (CheckScopeStructure, Pure):
-            match lambda.origin:
-                BlockTask | BlockRest: Some(PureTaskScope)
-                WrittenLambda: Some(PureLambdaScope)
-        _:
-            None
+            pure_ctx: Option[PureScopeContext] = match (mode, lambda.purity):
+                (CheckScopeStructure, Pure): Some(PureLambdaScope)
+                _: None
 
-    run_body(
-        lambda.bindings,
-        lambda.statements,
-        lambda.body,
-        lambda.parameters.length(),
-        lambda.captures.length(),
-        None,
-        False,
-        module_role,
-        pure_ctx,
-        existing,
-        mode,
-        env
-    )
+            run_body(
+                lambda.bindings,
+                lambda.statements,
+                lambda.body,
+                lambda.parameters.length(),
+                lambda.captures.length(),
+                None,
+                False,
+                module_role,
+                pure_ctx,
+                existing,
+                mode,
+                env
+            )
 
 
 private pure func compute_trait_callable_returns(
@@ -5195,7 +5251,7 @@ pure func check_permissions(
                             const_ctx: BodyContext = {
                                 env = active_env,
                                 current_function = None,
-                                capture_base = 0,
+                                captures = CapturePositions(0),
                                 track_params = False,
                                 is_entrypoint = False,
                                 module_role = UserModule,
@@ -5311,7 +5367,7 @@ pure func check_permissions(
                 const_ctx: BodyContext = {
                     env = final_env,
                     current_function = None,
-                    capture_base = 0,
+                    captures = CapturePositions(0),
                     track_params = False,
                     is_entrypoint = False,
                     module_role = UserModule,

@@ -18,7 +18,7 @@ import:
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span
-    ../../utils/results: first_error
+    ../../utils/results: first_error, translated_list
     ../../utils/stack: push_at
     ../../utils/text: concat
     ../lower/lower: LoopTarget, ValueParameter, ValueId
@@ -80,9 +80,20 @@ import:
         StoredPayload(UnmanagedPayload, OwnedPayload),
         reuse_cell_number
     ../specialize/specialize:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements),
+        CallTarget(
+            UserFunction,
+            RuntimeFunction,
+            JoinTasks,
+            StartFibers,
+            MapElements,
+            FilterElements
+        ),
         MapCallback(DirectCallback, ClosureCallback),
+        FiberTasks,
+        PureTaskCall(JoinedPureCall),
         TaskJoin,
+        fiber_count,
+        fiber_instances,
         ConcretePatternPlace,
         ConcretePatternRoute(MatchRoot, UnionField, RecordField, ListElement),
         ConcreteConstant,
@@ -537,6 +548,8 @@ private pure func call_signature(
             operation.verify_runtime_signature(span, unions, records)
         JoinTasks(tasks):
             tasks.join_signature(value_type, span, functions, records)
+        StartFibers(block):
+            block.fiber_signature(value_type, span, functions, records)
         MapElements(callback):
             callback.map_signature(span, functions)
         FilterElements(callback, boolean):
@@ -596,6 +609,63 @@ private pure func join_signature(
         })
     else:
         Err(verification_error(span, "a join's result does not hold its tasks' results"))
+
+
+private pure func tuple_fields(
+    value_type: TypeRef,
+    records: List[ConcreteRecord]
+) -> Option[List[TypeRef]]:
+    match value_type:
+        RecordType(id):
+            records
+                .get(id.record_number())
+                .map(pure func(layout): layout.record_fields())
+        _:
+            None
+
+
+-- The arguments are the environments of the fibers' tasks, then of beside's;
+-- the result is the tuple of the fibers' results, then beside's: its one
+-- task's, or the pair of its join's.
+private pure func fiber_signature(
+    block: FiberTasks,
+    value_type: TypeRef,
+    span: Span,
+    functions: List[OwnedFunction],
+    records: List[ConcreteRecord]
+) -> Result[FunctionSignature, Diagnostic]:
+    slots ?= block
+        .fiber_instances()
+        .translated_list(pure func(task: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            task.task_slot(functions, span)
+        )
+
+    results = slots.map(pure func(slot) -> TypeRef: slot.return_type)
+    fibers = block.fiber_count()
+
+    holds = match (value_type.tuple_fields(records), block.beside):
+        (Some(found), Some(JoinedPureCall(_))):
+            joined = found
+                .get(fibers)
+                .and_then(pure func(pair) -> Option[List[TypeRef]]: pair.tuple_fields(records))
+
+            (found.take(fibers) == results.take(fibers))
+                .and(found.length() == fibers + 1)
+                .and(joined == Some(results.drop(fibers)))
+        (Some(found), _):
+            found == results
+        (None, _):
+            False
+
+    if holds:
+        var parameters: List[TypeRef] = []
+
+        for slot in slots:
+            parameters = parameters.concat(slot.parameters.map(parameter_type))
+
+        Ok({ parameters = parameters, return_type = value_type })
+    else:
+        Err(verification_error(span, "a fiber block's result does not hold its tasks' results"))
 
 
 -- A parallel map's arguments are its List, then what its pieces lend the
@@ -845,7 +915,7 @@ private pure func transferred_borrows(
         -- A join lends each environment to its task, and a parallel map or
         -- filter its List and its callback's environment or closure to its
         -- pieces.
-        JoinTasks(_) | MapElements(_) | FilterElements(_, _):
+        JoinTasks(_) | StartFibers(_) | MapElements(_) | FilterElements(_, _):
             Ok(arguments)
         UserFunction(id):
             match functions.get(id.function_number()):

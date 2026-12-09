@@ -2,13 +2,14 @@
 A join's trampolines call each task's instance directly, lending it the
 job's environment, and store its result in the pair, so own pins each task
 to the borrowed ABI and verification checks each task against its slot. A
-join that names the wrong instance is rejected at the call. The program
-loads the library on disk, as `make test` does, for its block.
+fiber block's job does the same for its fibers and beside. A join or a fiber
+block that names the wrong instance is rejected at the call. The programs
+load the library on disk, as `make test` does, for their blocks.
 ---
 import:
     test: TestSuite
     ../../../../src/common/codegen/own/own as own
-    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/specialize/specialize as specialized: fiber_instances
     ../../../../src/common/codegen/verify/verify: verify
     ../../../../src/common/syntax/syntax: Span
     ./native_call_inputs: borrows, called_instance, owned_program
@@ -205,6 +206,175 @@ func test_a_join_naming_an_instance_with_two_parameters_is_rejected() -> Bool:
                         False
 
 
+-- Two impure tasks and a pure one, which all capture `values`; the fibers'
+-- results are Ints and beside's a List, so putting a fiber in beside's place
+-- changes the tuple.
+private FIBER_SOURCE: String =
+    |func count(values: List[Int]) -> Int:
+    |    print("counting")
+    |    values.length()
+    |
+    |func main() -> Int:
+    |    values = [1, 2, 3]
+    |
+    |    allow Console:
+    |        concurrent:
+    |            longer = values.append(4)
+    |            size = count(values)
+    |            again = count(values)
+    |
+    |        longer.length() + size + again
+    |
+
+
+-- The program's one fiber block, and the span of its call.
+private record FoundFibers {
+    block: specialized.FiberTasks,
+    span: Span
+}
+
+
+private pure func found_fibers(program: own.OwnershipProgram) -> Option[FoundFibers]:
+    var found: Option[FoundFibers] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.StartFibers(block), _):
+                            found = Some({ block = block, span = definition.span })
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+-- Whether verifying `program` with its fiber block naming `block` instead
+-- fails at the block's call with `message`.
+private pure func refused_fibers(
+    program: own.OwnershipProgram,
+    found: FoundFibers,
+    block: specialized.FiberTasks,
+    message: String
+) -> Bool:
+    var functions: List[own.OwnedFunction] = []
+
+    for function in program.functions:
+        var operations: List[own.OwnershipOperation] = []
+
+        for operation in function.operations:
+            next: own.OwnershipOperation = match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.StartFibers(_), arguments):
+                            own.DefineValue(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.StartFibers(block),
+                                        arguments
+                                    )
+                                }
+                            )
+                        _:
+                            operation
+                _:
+                    operation
+
+            operations = operations.append(next)
+
+        functions = functions.append({ function | operations = operations })
+
+    match verify({ program | functions = functions }):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == "ownership verification failed: " + message).and(
+                error.span == found.span
+            )
+
+
+-- Labels that own every other parameter still lend each fiber and beside's
+-- task its environment, and the block verifies.
+func test_each_fiber_borrows_its_environment_when_every_other_parameter_owns() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, FIBER_SOURCE, own.AllOwnedExceptPinned):
+            None:
+                False
+            Some(program):
+                match program.found_fibers():
+                    Some(found):
+                        tasks = found.block
+                            .fiber_instances()
+                            .map(pure func(task) -> Option[own.OwnedFunction]:
+                                program.functions.get(specialized.function_number(task))
+                            )
+
+                        (tasks.length() == 3)
+                            .and(
+                                tasks.all(pure func(task) -> Bool:
+                                    match task:
+                                        Some(function):
+                                            (function.parameters.length() == 1).and(
+                                                borrows(function)
+                                            )
+                                        None:
+                                            False
+                                )
+                            )
+                            .and(verify(program).is_ok())
+                    None:
+                        False
+
+
+func test_a_fiber_in_besides_slot_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, FIBER_SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match program.found_fibers():
+                    Some(found):
+                        match (found.block.more, found.block.beside):
+                            ([second], Some(specialized.OnePureCall(beside))):
+                                program.refused_fibers(
+                                    found,
+                                    {
+                                        first = beside,
+                                        more = [second],
+                                        beside = Some(specialized.OnePureCall(found.block.first))
+                                    },
+                                    "a fiber block's result does not hold its tasks' results"
+                                )
+                            _:
+                                False
+                    None:
+                        False
+
+
+-- Every unpinned parameter owns, so `length`'s List parameter does.
+func test_a_fiber_naming_an_instance_that_owns_a_parameter_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, FIBER_SOURCE, own.AllOwnedExceptPinned):
+            None:
+                False
+            Some(program):
+                match (
+                    program.found_fibers(),
+                    program.called_instance(pure func(callee) -> Bool: borrows(callee).not())
+                ):
+                    (Some(found), Some(owning)):
+                        program.refused_fibers(
+                            found,
+                            { found.block | first = owning },
+                            "pinned instance has an owned parameter"
+                        )
+                    _:
+                        False
+
+
 TESTS: TestSuite = {
     description = "Verified task joins",
     tests = [
@@ -227,6 +397,15 @@ TESTS: TestSuite = {
         (
             "a join naming an instance with two parameters is rejected",
             test_a_join_naming_an_instance_with_two_parameters_is_rejected
+        ),
+        (
+            "each fiber borrows its environment when every other parameter owns",
+            test_each_fiber_borrows_its_environment_when_every_other_parameter_owns
+        ),
+        ("a fiber in beside's slot is rejected", test_a_fiber_in_besides_slot_is_rejected),
+        (
+            "a fiber naming an instance that owns a parameter is rejected",
+            test_a_fiber_naming_an_instance_that_owns_a_parameter_is_rejected
         )
     ]
 }

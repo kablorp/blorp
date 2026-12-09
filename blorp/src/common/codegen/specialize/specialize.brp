@@ -21,7 +21,9 @@ import:
         CaptureId,
         FieldId,
         LambdaId,
-        TypeParameterId
+        TypeParameterId,
+        block_captures,
+        fiber_block_tasks
     ../../analysis/ids as declared:
         ConstantId,
         FunctionId,
@@ -352,6 +354,44 @@ record TaskJoin {
 }
 
 
+-- A block's impure tasks, each its lambda's instance, at least one, started as
+-- fibers of one scope, which the call waits for, and the call of its pure
+-- tasks, run while they do. The call's arguments are the environment of each
+-- task whose instance takes one, the fibers' first, then beside's; its value
+-- is the tuple of the fibers' results, then beside's.
+record FiberTasks {
+    first: FunctionInstanceId,
+    more: List[FunctionInstanceId],
+    beside: Option[PureTaskCall]
+}
+
+
+-- What RunTask and JoinTasks run: one task's instance, or a join.
+union PureTaskCall:
+    OnePureCall(FunctionInstanceId)
+    JoinedPureCall(TaskJoin)
+
+
+-- How many fibers a fiber block starts.
+pure func fiber_count(block: FiberTasks) -> Int:
+    block.more.length() + 1
+
+
+-- A fiber block's instances in its call's order: the fibers, then beside's.
+pure func fiber_instances(block: FiberTasks) -> List[FunctionInstanceId]:
+    fibers = [block.first].concat(block.more)
+
+    match block.beside:
+        None:
+            fibers
+        Some(OnePureCall(only)):
+            fibers.append(only)
+        Some(JoinedPureCall(tasks)):
+            fibers
+                .append(tasks.left)
+                .append(tasks.right)
+
+
 -- A parallel map's or filter's callback: its own instance, called directly
 -- with its environment borrowed, or a stored closure the call lends, called
 -- through its operations, with its element and result types, which a direct
@@ -366,6 +406,7 @@ union CallTarget:
     UserFunction(FunctionInstanceId)
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
     JoinTasks(TaskJoin)
+    StartFibers(FiberTasks)
     -- Its value is the List of the callback's results.
     MapElements(MapCallback)
     -- Its value is the List of the elements the callback returns this
@@ -3344,7 +3385,7 @@ private record CallLink {
 -- called value's types precede the operands', so a value call ends a chain.
 private pure func chained_operand(call: model.CheckedCall) -> Option[CallLink]:
     match call.target:
-        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _):
+        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_):
             None
         model.TraitMethod(_) | model.UserFunction(_, _) | model.CallableParameter(_) | model.RuntimeFunction(_):
             match call.operands:
@@ -3477,6 +3518,13 @@ private pure func append_node_types(
                         types = types.append_value_types(capture)
                 model.JoinTasks(left, right):
                     for capture in left.captures.concat(right.captures):
+                        types = types.append_value_types(capture)
+                model.StartFibers(block):
+                    for capture in (
+                        block
+                            .fiber_block_tasks()
+                            .block_captures()
+                    ):
                         types = types.append_value_types(capture)
                 _:
                     void
@@ -4584,6 +4632,15 @@ private pure func prepare_call(
                 .and_then(pure func(first) -> Result[PreparedInstances, Diagnostic]:
                     first.prepare_task(right, request, storage_arguments, checked)
                 )
+        model.StartFibers(block):
+            var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
+
+            for task in block.fiber_block_tasks():
+                each = each.and_then(pure func(current) -> Result[PreparedInstances, Diagnostic]:
+                    current.prepare_task(task, request, storage_arguments, checked)
+                )
+
+            each
         -- Unlike a join's task, a parallel map's or filter's callback may be a
         -- stored closure: the native calls it as a body calls a callable
         -- parameter.
@@ -5254,12 +5311,12 @@ private pure func translate_call(
                 .map(pure func(id): UserFunction(id))
         model.JoinTasks(left, right):
             context
-                .task_instance(left)
-                .and_then(pure func(first) -> Result[CallTarget, Diagnostic]:
-                    context
-                        .task_instance(right)
-                        .map(pure func(second): JoinTasks({ left = first, right = second }))
-                )
+                .task_join(left, right)
+                .map(pure func(tasks): JoinTasks(tasks))
+        model.StartFibers(block):
+            context
+                .fiber_tasks(block)
+                .map(pure func(tasks): StartFibers(tasks))
         model.RuntimeFunction(builtins.ConcurrencyParallelMap(types)):
             context
                 .pooled_callback(call, types)
@@ -5595,6 +5652,42 @@ private pure func task_instance(
         context.substitution.values,
         task.span
     )
+
+
+private pure func fiber_tasks(
+    context: TranslationContext,
+    block: model.BlockFibers
+) -> Result[FiberTasks, Diagnostic]:
+    first ?= context.task_instance(block.first)
+
+    more ?= block.more.translated_list(
+        pure func(task: model.BlockTask) -> Result[FunctionInstanceId, Diagnostic]:
+            context.task_instance(task)
+    )
+
+    beside: Option[PureTaskCall] ?= match block.beside:
+        None:
+            Ok(None)
+        Some(model.OnePureTask(only)):
+            context
+                .task_instance(only)
+                .map(pure func(id): Some(OnePureCall(id)))
+        Some(model.JoinedPureTasks(left, right)):
+            context
+                .task_join(left, right)
+                .map(pure func(tasks): Some(JoinedPureCall(tasks)))
+
+    Ok({ first = first, more = more, beside = beside })
+
+
+private pure func task_join(
+    context: TranslationContext,
+    left: model.BlockTask,
+    right: model.BlockTask
+) -> Result[TaskJoin, Diagnostic]:
+    first ?= context.task_instance(left)
+    second ?= context.task_instance(right)
+    Ok({ left = first, right = second })
 
 
 -- A block's call passes the environment of each task that captures, in order.
@@ -6318,6 +6411,8 @@ private pure func translate_call_arguments(
             context.task_environments([task])
         model.JoinTasks(left, right):
             context.task_environments([left, right])
+        model.StartFibers(block):
+            context.task_environments(block.fiber_block_tasks())
         model.TraitMethod(_) | model.RuntimeFunction(_) | model.UserFunction(_, _) | model.ValueCall(_):
             Ok(values)
 
@@ -7387,6 +7482,10 @@ private pure func expression_steps(
                     [CallsInstance(id, call.span)]
                 JoinTasks(tasks):
                     [CallsInstance(tasks.left, call.span), CallsInstance(tasks.right, call.span)]
+                StartFibers(block):
+                    block
+                        .fiber_instances()
+                        .map(pure func(id): CallsInstance(id, call.span))
                 MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.

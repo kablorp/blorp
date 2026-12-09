@@ -224,7 +224,7 @@ new text:
 
 | Before | After |
 | --- | --- |
-| `` `fetch` is impure, and concurrent tasks must be pure until the concurrency runtime lands `` | `fetch(url) is impure, so this concurrent block cannot be in a pure function` / `remove pure from the function, or keep only pure tasks in the block` |
+| `` `fetch` is impure, and concurrent tasks must be pure until the concurrency runtime lands `` | `` `fetch` is impure, so this concurrent block cannot be in a pure function `` / `remove pure from the function, or keep only pure tasks in the block` |
 
 **The rewrite places tasks by purity.**
 - All pure tasks keep `RunTask` or `JoinTasks`.
@@ -837,14 +837,20 @@ landings, never across one.
 - **The carrier's static state, one per process in the MVP:** the inbox of
   wakes from helpers, under its lock, and its `blorp_idle`.
 - **`struct blorp_scheduler`,** the carrier's alone: the ready queue,
-  linked through the task records, a timer heap, counts of live fibers and of jobs in flight, the clock, and a PRNG.
+  linked through the task records, a timer heap, its own counts of live
+  tasks and of jobs in flight, the clock, a PRNG, and its carrier task: the
+  task that called `simulate`, or none on a thread's own context (S4).
   The real one is static; a simulated one lives in `simulate`'s frame.
-- **`struct blorp_scope`,** in its opener's frame: its kind, parent task,
-  children and count, a cancelled flag, and for a race the winner and the
-  deadline's timer node.
-- **`struct blorp_task`,** per fiber: its `blorp_fiber`, scheduler, scope,
-  innermost open scope and count of open scopes, cancelled flag, its wait's kind (join, timer, job or
-  admission), its job, and its timer node.
+- **A process-wide count** of every scheduler's live tasks, which choice
+  1's check reads on any thread. The outermost check reads its own
+  scheduler's count, since a suspended scheduler's tasks stay live (S4).
+- **`struct blorp_scope`,** in its opener's frame: its kind, scheduler,
+  parent task, children and count, a cancelled flag, and for a race the
+  winner and the deadline's timer node.
+- **`struct blorp_task`,** per fiber: its `blorp_fiber`, scope (whose
+  scheduler is the task's), innermost open scope and count of open scopes,
+  cancelled flag, its wait's kind (join, timer, job or admission), its job,
+  and its timer node.
 
 **The carrier (choice 1).** On a fiber, `blorp_scope_wait` arms a join wait
 and parks. With no current task, it runs the loop on its own stack until its
@@ -855,11 +861,22 @@ scope's count is zero. Each pass:
 4. runs the ready fibers;
 5. idles until the next deadline when nothing is ready.
 
+A simulated scheduler's loop runs on the context that called `simulate`:
+the thread's own off a fiber, or the calling task's fiber (S4). So a fiber
+carries fibers, and `blorp_fiber_run` takes its carrier's context.
+
 If every fiber waits with no timer, job or pool work pending, it stops the
 program: `scheduler invariant broken: every fiber waits and nothing can
-wake one`. The scheduler's other refusals: a task counted out of its scope
-on a fiber, a task that finishes without waiting for a scope it opened, and
-an outermost scope's wait that returns with other fibers live.
+wake one`. It counts only its own scheduler's jobs. The scheduler's other
+refusals:
+- a task counted out of its scope anywhere but on its scheduler's carrier;
+- a task that finishes without waiting for a scope it opened;
+- an outermost scope's wait that returns with other fibers of its
+  scheduler live;
+- a task run under a scheduler other than its own.
+
+The fiber layer adds one more: a fiber must stay under the carrier it
+first ran under, as it stays on its thread.
 
 **Lifetimes.**
 - **Spike K's changes 1 to 3.** A child is counted down on the carrier after
@@ -904,10 +921,16 @@ held together.
 
 A task started in a cancelled scope starts cancelled.
 - **`simulate` from a fiber.** It opens its root scope as its caller's open
-  scope, so a caller already cancelled starts the root cancelled. The outer
-  scheduler is suspended while the nested loop runs, since there is one
-  carrier, so no outer cancel can arrive meanwhile.
-- **The nested loop** also routes the outer scheduler's completions.
+  scope, so a caller already cancelled starts the root cancelled. The
+  calling fiber runs the nested loop, so the outer scheduler is suspended
+  until `simulate` returns, and no outer cancel can arrive meanwhile.
+  `simulate` behaves as a call: the caller continues as soon as the body's
+  tasks have finished (S4).
+- **The nested loop** also routes the outer scheduler's completions, each
+  to its own scheduler's queue, where it waits until that scheduler
+  resumes.
+- **No kernel lock across `simulate`.** The calling fiber's switch to a
+  nested fiber is a fiber's switch away, which the lock check refuses.
 
 **Console admission.** One process-wide queue admits one console user at a
 time: `read_line`, `read_exact`, `read_input` and a terminal `run` (choice
@@ -918,15 +941,18 @@ time: `read_line`, `read_exact`, `read_input` and a terminal `run` (choice
 - **Who gets it.** It goes to the first waiting user whose scheduler is
   running. A user whose scheduler is suspended under a nested `simulate`
   keeps its place, and its scheduler offers free admission again when it
-  resumes. So neither an outer job nor an outer waiter ever holds a
-  simulated reader.
+  resumes, which is when `simulate` returns, before its caller continues.
+  So neither an outer job nor an outer waiter ever holds a simulated
+  reader.
 - **The line lock.** Admission passes only after the previous job's wait has
   ended, and choice 1 bars in-place reads while fibers live. So whenever
   admission is free, the line lock is free too, and a cancellable body's
   trylock (`console.brp:127`) never finds it held.
-- **The flush.** The flush before a read moves out of the cancellable bodies
-  into their callers. In place it stays a flush; on a fiber it is its own
-  unbounded job.
+- **The flush.** The flush before a read stays in the cancellable bodies,
+  so on a fiber it runs on the read's helper, before the read, in the same
+  job. No cancel reaches it there, as none would reach a flush job of its
+  own, which is `Unbounded`; a separate job would cost a second round trip
+  (S2).
 
 **Natives in a cancelled task.** The plan's rule (`CONCURRENCY_PLAN.md:554-555`)
 is "returns that result at once, without starting anything". It is applied
@@ -974,12 +1000,13 @@ record JobBody {
   lock, before the reap.
 - **A failed `mprotect`** names `vm.max_map_count` (4b).
 - **Prints** (2026-12-07). `print` and `print_error` block SIGPIPE around
-  their write (`5ef527f3e`), and a pipe write's SIGPIPE goes to the writing
-  thread on Linux and to the process on macOS, where the first guarded write's
-  no-op handler (`sigpipe.brp`) catches it on whichever thread takes it, so a
-  print job still runs the guard on its helper. `print_inline` and
-  `print_error_inline` (`69cafa80f`) use `console.write` and
-  `console.write_error`, already console jobs.
+  their write (`5ef527f3e`), so a print job runs the guard on its helper.
+  On Linux a pipe write's SIGPIPE goes to the writing thread, which the
+  guard lets consume it. On macOS it goes to the process, so since
+  `8f0299333` (S3) the first guarded write also installs a handler that
+  does nothing, which catches it on whichever thread takes it.
+  `print_inline` and `print_error_inline` (`69cafa80f`) use `console.write`
+  and `console.write_error`, already console jobs.
 - **`debug.log` stays in place** (2026-12-07). It is pure and shares
   `print_error`'s C (`5f88b74f6`), and pure tasks run it on the pool, or on
   the carrier under choice 5, while fibers live, where asking
@@ -1033,8 +1060,8 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | --- | --- | --- | --- | --- |
 | 5r | Remove the kernel (decision 1) | −800, −2,200 (at most −600, −1,800) | kernel fixtures only | no |
 | 5a | Scheduler core, direct-C suite | +450, +900 (+500, +1,000) | none | no |
-| 5b | Impure tasks as fibers | +520, +950 (+580, +1,050); ±0.3% | pool programs: the stack floor moves into `THREAD_RUNTIME` | no |
-| 5c | Natives as generated jobs; admission | +450, +850 (+500, +950) | console-reading and terminal (`read_input`) programs, the compiler's included (fixed-input and stage-2): the flush moves to the callers. `capture` and `run` programs only if 5c's mask probe needs a reset | no |
+| 5b | Impure tasks as fibers | +520, +950 (+860, +1,050; production corrected from +580, see "5b results"); ±0.3%, corrected to +0.35% | pool programs: the stack floor moves into `THREAD_RUNTIME` | no |
+| 5c | Natives as generated jobs; admission | +450, +850 (+500, +950) | programs with fibers: each job operation's call site and its generated job (S2). A program without fibers keeps its C, the compiler's included. `capture` and `run` programs only if 5c's mask probe needs a reset | no |
 | 5d | Timers, `sleep` and `simulate` | +560, +950 (+620, +1,050) | pool programs: the serial check | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
@@ -1059,7 +1086,14 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   +1,076.
 - **5c's compiler C** is held to allocations +0, peak heap +0.01% and
   instructions ±0.15%, with stage 2 reported, and 5f's and 5s's the same
-  way, since the compiler reads `process` and `terminal` (2026-12-07).
+  way, since the compiler reads `process` and `terminal` (2026-12-07). S2
+  found that a program without fibers keeps its C, so 5c's should not
+  change.
+- **5c's read-path ceilings** (S2), per call, on S2's bench (`bench.sh` on
+  `spike/s2-job-shapes`): allocations +0 for every job operation; in a
+  program with fibers, off a fiber, instructions +0.15% for a write or
+  `entry_kind` and +1.0% for a console read; and a console read on a fiber
+  one round trip, at most 40,000 instructions without spinning.
 
 **5r. Remove the kernel,** as "The kernel" lists. It rewrites the stale
 `ConcurrencyModule` comment (`src/common/syntax/source.brp:23`).
@@ -1112,11 +1146,22 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
 
 **5c. Natives as jobs.**
 - **Contents:** generated jobs, `JobBody`, `Launch`, the
-  `fs_jobs_runtime` split and print jobs; admission and the flush move;
+  `fs_jobs_runtime` split and print jobs; admission;
   job lifetimes, publication after submit, and the leave lock; the
   descriptor limit. From 2026-12-07 ("Other natives"): the print jobs'
   SIGPIPE guard on the helper; `debug.log` kept in place; audio's waits as
   jobs.
+- **Choice 5's overlap (from 5b).** 5b runs a mixed block's `beside` between
+  the fibers' starts and the scope's wait, so before any fiber has run, which
+  changes only timing while natives run in place. Once natives are jobs, a
+  fiber's first wait is real, so 5c lets each started fiber run to its first
+  wait before `beside`: a short scheduler entry with its own direct-C case.
+- **Exits (S3).** `ProcessFault` and `ProcessExitInterrupted` stay
+  unbounded jobs. `fault` never flushes or takes a stdio lock.
+  `exit_interrupted` holds stdout's and stderr's stdio locks from before its
+  flush to its raise. Its lock order is the stdio locks, then the fork lock,
+  then the terminal's claim. Helpers need no quiescing at exit, and the
+  runtime calls `exit()` only before the first fiber.
 - **Tests:**
   - `jobs/overlap`: task A's `capture` waits for a file that task B creates,
     a readiness handshake;
@@ -1124,15 +1169,27 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - `jobs/many_captures`: 200 at once on macOS's default limit;
   - `jobs/child_mask`: a child forked by a helper reports its mask, and a
     reset is added only if it differs;
-  - `system_job_suite`, with `-Werror` on Apple Clang, Clang 18 and GCC 13;
+  - `system_job_suite`, with `-Werror` on Apple Clang, Clang 18 and GCC 15,
+    and each job that can run harmlessly run once on a fiber, its result
+    and allocations equal to its in-place call's (S2's run table);
   - `jobs/print_closed_pipe`: a fiber's `print` to a closed pipe returns,
     and the program ends with its own status;
   - `jobs/debug_log_beside_fibers`: a pure task's `debug.log` while fibers
-    are live.
-- **Bites:** jobs in place (`overlap` times out); no admission (torn lines);
-  no raised limit (EMFILE); the handler never installed (a print job's
-  SIGPIPE ends the program on macOS); `debug.log` given a job (choice 1's check
-  stops the program).
+    are live;
+  - S3's exit cases, in a direct-C suite with `alarm()` as the inner bound
+    ("S3 results", "Tests for 5c").
+- **Bites:**
+  - jobs in place, so `overlap` times out;
+  - no admission, so lines tear;
+  - no raised limit, so EMFILE;
+  - the SIGPIPE handler never installed, so a print job's SIGPIPE ends the
+    program on macOS;
+  - `debug.log` given a job, so choice 1's check stops the program;
+  - `fault` flushing first, so it hangs beside a blocked print;
+  - `exit_interrupted` without its stdio locks, so a racing print's long
+    line is cut;
+  - helpers that record a mask other than `main`'s, so SIGINT's end
+    changes.
 
 **5d. Timers, `sleep` and `simulate`.**
 - **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and
@@ -1145,12 +1202,31 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   `names.brp` beside `fault`, never reserved, since `emit.brp:5061` binds
   `scheduler`; the parser's authority list and its teaching errors; the
   formatter's round trip; and `RuntimeScheduler` in `OperationAuthority`.
+  From S4, the runtime's carrier on a fiber:
+  - a fiber's context records its carrier, and `blorp_fiber_run(carrier,
+    fiber)` takes it, in place of the thread's context, at every call;
+  - a carrier's `resumer` is put back after each run;
+  - park checks the carrier, not the thread;
+  - the scope names its scheduler, and a scheduler holds its carrier task
+    and its own counts, with a process-wide live count for choice 1;
+  - the loop routes each completion to its own scheduler and refuses
+    another's.
 - **Tests:**
   - `time/sleep_yields`: a task that prints at once comes before one that
     sleeps first, whatever the timing;
   - under `simulate`: `virtual_sleep` (exactly `seconds(5)`),
     `same_seed_same_order`, `seeds_differ` (50 seeds, at least two orders),
     `nested_clock`, `pure_tasks_serial`, and a call from a fiber;
+  - S4's direct-C cases ("S4 results"):
+    - in `scheduler_test.c`, `simulate_off_fiber`, `simulate_on_fiber`,
+      `simulate_nested_twice`, `outer_job_during_simulate` and
+      `nested_job`, and the refusals `nested_stuck`,
+      `outer_run_while_suspended`, `simulated_two_roots`,
+      `simulate_holding_lock`, `simulate_off_fiber_live` and
+      `impure_off_fiber_under_simulate`;
+    - in `fiber_test.c`, `nested_carried`, also under TSan, and the
+      refusals `nested_parked_by_outer`, `nested_run_by_outer` and
+      `run_on_fiber`;
   - `nested_console_admission`:
     - outer reader A's job is in flight, and outer task B is queued behind
       it;
@@ -1160,9 +1236,15 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - permissions: a `sleep` inside `simulate` in `main`, outside
     `allow Clock:`, refused at the `simulate` call; `simulate` itself needs
     no `allow`.
-- **Bites:** a `sleep` that blocks the carrier; a clock that never jumps; an
-  ignored seed; a shared clock; admission handed to a suspended user, which
-  makes `nested_console_admission` stop with "every fiber waits".
+- **Bites:**
+  - a `sleep` that blocks the carrier; a clock that never jumps; an
+    ignored seed; a shared clock;
+  - admission handed to a suspended user, which makes
+    `nested_console_admission` stop with "every fiber waits";
+  - from S4: park without the carrier check; an outer completion routed
+    onto the nested queue; a carrier's `resumer` not put back; the nested
+    stuck check reading the outer jobs; the outermost check on the
+    process-wide count; choice 1 on the real scheduler's count alone.
 
 **5e. `first:` and the cancellation tree.**
 - **Contents:** the syntax, grammar, formatter and LSP tokens; check's
@@ -1745,18 +1827,603 @@ before 5b, since user code runs on fibers from 5b on:
   Apple clang skips its default probes under ASan, and
   `-fstack-clash-protection` elsewhere; `blorp run` picks the same by its
   host. It comes with a fiber case whose oversized frame must fault in the
-  guard, after its call, with the next stack's canary intact. Both reviews'
-  fixes are in; it lands with C.
+  guard, after its call, with the next stack's canary intact. Landed as
+  `3da12c99c`.
 - **B. The race tests reject a stale outcome:** an outcome encodes its
   generation and party. Landed as `5624ebccd`.
 - **C. A ThreadSanitizer gate in CI:** `make -C blorp test-runtime-tsan`,
-  which derives each threaded suite's TSan runs from its racing cases. Both
-  reviews' fixes are in; it lands after A.
-
-A and C are on `claude/fiber-safety`, rebased onto main. Both reviews'
-findings, and the steps to land them, are in the main checkout's ignored
-`build/concurrency/HANDOFF-2026-12-02.md`.
+  which derives each threaded suite's TSan runs from its racing cases.
+  Landed as `7ff659573`, with CI's "Linux x64 Clang ThreadSanitizer" job.
 
 **5c gains idle helper retirement.** Blocking helpers never exit and each
 keeps two descriptors, so a burst raises the footprint for good, and macOS's
 default limit of 256 descriptors caps them near 127.
+
+## S2 results
+
+S2 ran on 2026-12-08. Its generator, a Blorp program that reads
+`system_job`, `system_symbol` and `system_signature`, is on the unlanded
+branch `spike/s2-job-shapes` (`blorp/spike_s2/`), and its raw output is in
+the main checkout's ignored `build/concurrency/landing5/s2/`.
+
+**Every job compiles.**
+- **What was compiled:** a job for each of the 38 system operations that is
+  not `InPlace`, and for audio's four waits.
+- **Where:** Apple Clang 21; Clang 18 and GCC 13.3 on Linux x64 and ARM64;
+  and GCC 15.2, CI's GCC since 2026-12-02.
+- **How:** with the suites' `-Werror` flags and the stack-probe flag, at
+  `-O0` and `-O2`, with and without ASan and UBSan. Every compile was
+  clean.
+- **GCC 15's `-Wdangling-pointer`,** which stopped 5a's CI, stays silent
+  even at `-O3`, with `-flto`, and with the pool's functions forced inline.
+  The job's address goes into the pool, and then `blorp_task_run_job`
+  parks the fiber, an opaque call. A record stored on a caller's frame with
+  no such call after it does warn, so 5d's `Timer` and 5f's `Launch` must
+  keep that order.
+
+**Every job that can run harmlessly matches its in-place call.**
+- **What ran:** 29 operations, each once in place and once on a fiber under
+  5a's scheduler. They are the file system operations, the console
+  operations with a file as standard input, `current_directory`,
+  `find_program` and a sleep of 0.
+- **Where:** four toolchains, in four configurations each.
+- **What matched:** results, effects and allocation counts. The job and its
+  fields live in the fiber's frame, so a job allocates nothing.
+- **Compiled only:** `capture`, `run`, `fault`, `exit_interrupted`, the
+  terminal operations and audio. S3 covers the exits.
+
+**The shape: a struct per operation.**
+- **What it is:** a struct that embeds `struct blorp_blocking_job` and holds
+  the borrowed arguments and the caller's out-parameters, plus a run
+  function, plus a `_call` function. The `_call` runs the native in place
+  when `blorp_task_current()` is NULL, and otherwise through
+  `blorp_task_run_job`.
+- **What the run function calls:**
+  - a `Cancellable` body, with `cancel`;
+  - a `FileRead` body, with `job` and then `cancel`;
+  - a `Bounded` or `Unbounded` native, which is its own body.
+- **Size and cost:**
+  - about 20 C lines per operation, from about 190 lines of generator;
+  - no runtime C beyond 5a's;
+  - 4d's 89 hand-written console job lines go.
+- **The rejected shape: one wrapper over an untyped argument pack.** It
+  needed 11 lines per operation and 18 lines of runtime, plus an indirect
+  call per job. It caught no more breaks: each shape compiled one dropped
+  argument silently. It is harder to read in a debugger.
+- **No table change.** `SystemJob` needs no new variant for the shapes, and
+  5c's `JobBody` replaces the body's `String` as planned.
+
+**Arguments outlive the job.** No operation's caller releases an argument
+before the call returns, and `blorp_task_run_job` returns only after the
+job's completion. ASan's fake stacks reported nothing.
+
+**What a job costs.**
+- **How it was measured:** `-O2`, N = 200,000, the median of 7 interleaved
+  rounds, on macOS (an M4) at a load of 3.7 to 4.9.
+- **Instructions** are for the whole process without spinning, per
+  operation, so a job's figure includes the idle threads' wakes.
+
+| Operation | In place | Job, spinning | Job, never spinning |
+| --- | ---: | ---: | ---: |
+| No-op (4c: 356 and 2,340 ns) | | 343 ns | 2,646 ns, 30,274 instructions |
+| `write` of a 13-byte line | 349 ns, 5,307 instructions | 732 ns | 3,656 ns |
+| `entry_kind` | 722 ns, 13,030 instructions | 1,143 ns | 4,746 ns |
+| `read_line`, the body's flush included | 406 ns, 5,877 instructions | 882 ns | 3,809 ns, 36,598 instructions |
+| `read_line` after a flush job | | 1,272 ns | 6,709 ns, 66,915 instructions |
+
+- **The branch:** asking `blorp_task_current()` first costs 4 to 6
+  instructions per call off a fiber, and 35 on a `read_line`.
+- **The flush:** a flush job of its own, as this plan first had it, doubles
+  a fiber's read without buying a cancel, so the flush stays in the body
+  ("Console admission", "The flush").
+- **Programs without fibers** keep today's call sites and natives exactly:
+  they never emit `blorp_task_current`, a job or a `_call`.
+
+**Found, not done:**
+- **The flush's cost.** A flush of an empty buffer costs 5,160
+  instructions, 88% of an in-place `read_line`. By reading the code, that
+  is the SIGPIPE guard's two `pthread_sigmask` calls. A guard taken only
+  for a buffer that is not empty would make it nearly free.
+- **A GCC 15 warning.** At `-O2 -finline-limit=100000`, GCC 15 finds
+  `fs_jobs_runtime`'s `source` read before it is set. No CI flag reaches
+  it, and initializing `source` clears it.
+
+## S3 results
+
+S3 ran on 2026-12-08.
+- **What it built:** direct-C probes of every exit, built from the
+  production fragments, with hand-written job wrappers under 5a's
+  scheduler.
+- **What each case compared:** a probe run as a child process, against
+  today's program, which makes the same calls in sequence on `main`.
+- **Where it ran:** macOS arm64; Linux arm64 under Clang 18; Linux x86-64
+  under GCC 13.3 and 15.2, emulated. Each at `-O2`, under ASan and UBSan,
+  and on the first two under TSan.
+- **Where everything is:** the probes, the generator and the driver are on
+  the unlanded branch `spike/s3-exits` (`blorp/spike_s3/`), and the raw
+  output is in the main checkout's ignored `build/concurrency/landing5/s3/`.
+
+| Case | Today | On fibers |
+| --- | --- | --- |
+| `fault` in place, and as a job, beside a print in mid-line | SIGABRT, the defect line | the same |
+| `fault` beside a print blocked on a full pipe | hangs at the print | SIGABRT, the defect line |
+| `exit_interrupted` in place, and as a job, mid-print | SIGINT, earlier output whole and in order | the same, but as a job a racing print's long line can be cut |
+| `exit_interrupted` with SIGINT blocked, in place and as a job | returns; the program's own status | the same |
+| `exit_interrupted` with a terminal scope held (pty) | SIGINT, the terminal cooked | the same, the give-back on the fiber or the helper |
+| `exit_interrupted` beside a blocked print | hangs at the print | hangs in its flush, behind that print's lock |
+| A normal exit, many print jobs | exit 0, every line | the same |
+| A normal exit, stdout a closed pipe | exit 7 | exit 7 on Linux, SIGPIPE on macOS |
+| A terminal leave with reports, and `exit()` in its scope (pty) | the drain and give-back on `main` | the same, with no fiber live |
+
+**`fault`.**
+- **On fibers it ends as today.**
+- **Its one difference is macOS's stdout.** macOS's `abort()` flushes
+  stdio but skips a stream whose lock another thread holds, so buffered
+  output can be lost while a print job holds stdout. glibc's `abort()`
+  flushes nothing, so stdout at a defect already differs between
+  platforms.
+- **`fault` must never flush.** A bite that flushes first hangs beside a
+  blocked print.
+
+**`exit_interrupted`.**
+- **Its signal.** As a job, its raise reaches its helper. The helper's mask
+  is the one `blorp_blocking_start` recorded on `main`, so it ends as today
+  provided the pool starts on `main` outside any guard. Bites in both
+  directions change the end.
+- **Cut lines as a job.** The carrier runs other fibers during the call,
+  and their print jobs can write between its flush and its raise. A line
+  longer than stdio's buffer was then cut:
+  - with 5,000-byte lines, in 57 to 297 of 300 runs, depending on the
+    platform;
+  - running it in place would not close that window, since a print job
+    already handed to a helper can still start;
+  - holding the stdio locks from the flush to the raise does close it:
+    `print` writes its line and newline under one `flockfile`
+    (`string.brp:337`), and the cut count fell to 0 of 300 on each
+    platform.
+
+**A normal exit.**
+- **What the check found:** in 1,000 runs per platform, an exit handler
+  registered last found nothing handed, running or queued, and every
+  helper idle-listed. TSan found no race.
+- **The tail:** a helper was still in `blorp_blocking_finish`'s tail
+  after its unlock in 5 of the 1,000 Linux arm64 runs. The tail touches
+  only the inbox, the pool's lock and the helper's own idle wait, none of
+  which exit touches, and those runs exited 0 with every line. A stalled
+  tail does not delay the exit.
+- **Choice 1 keeps the close safe.** A bite that calls `exit()` on a fiber
+  runs stdout's close with fibers live and prints after it.
+- **Retirement.** A simulated retirement in flight at exit changed no
+  result.
+- **The 50 ms drain is the scope's leave's, not the exit path's.**
+  `blorp_terminal_at_exit` gives the terminal back without one. Both run
+  on `main`, since `Terminal` is refused in tasks.
+
+**SIGPIPE on macOS.**
+- **The bug.** XNU sends a pipe write's SIGPIPE to the process, not to the
+  writer. So once any other thread leaves SIGPIPE unblocked, a guarded
+  write to a closed pipe ends the program. The guard's thread-local block
+  works only on Linux, or in a process with one thread.
+- **It is on main through the pool.** A program that maps with `parallel`
+  at `BLORP_THREADS=4` and then prints into a closed pipe dies of SIGPIPE
+  in 5 of 5 runs. With one thread it exits 7, as it does on Linux
+  (`pool-sigpipe/`).
+- **The fix landed as `8f0299333`,** before 5c. The first guarded write
+  installs a SIGPIPE handler that does nothing, over a default disposition
+  only, as Go's runtime does.
+  - **Why a handler:** `exec` resets a caught signal, so launched programs
+    start as before. `SIG_IGN` would survive `exec`, so every launch would
+    have to reset it.
+  - **Why the first guarded write:** S3 proposed installing it when the
+    first other thread starts. Threads that libraries start, such as audio
+    devices' threads, would escape that rule.
+  - **Its tests:** a print beside a second thread fails 20 of 20 runs
+    without it.
+
+**Not root-caused.** Under TSan alone, `fault` beside a blocked print hangs
+until its alarm, where `-O2` and ASan end by SIGABRT.
+
+**Tests for 5c.** Each case below, with its bite, as listed under 5c:
+- `fault_in_place_mid_print` and `fault_job_mid_print`;
+- `fault_beside_blocked_print`;
+- `exit_interrupted_job_mid_print`;
+- `exit_interrupted_sigint_blocked_job`;
+- `exit_interrupted_terminal_held_job`, under a pty;
+- `exit_interrupted_whole_lines`. Its deterministic form is a print that,
+  once the flush has released stdout, writes half its line and waits;
+- `normal_exit_helpers_idle`. It checks the idle list, not that no helper
+  is in its tail;
+- `normal_exit_tail_stalled`;
+- `normal_exit_closed_stdout`;
+- `report_drain_leave` and `report_drain_at_exit`.
+
+## S4 results
+
+S4 ran on 2026-12-08.
+- **What it built:** two sketches of a nested `simulate` from a fiber, in
+  the runtime fragments, each run against the same direct-C cases.
+- **Where it ran:** macOS arm64 under Apple Clang 21, Linux arm64 under
+  Clang 18 and GCC 13, and Linux x86-64 under GCC 15, emulated. Every case
+  ran under ASan with fake stacks and at `-O2`, and under TSan everywhere
+  but emulated x86-64.
+- **Where everything is:** the sketches and cases are on the unlanded
+  branch `spike/s4-carrier`: the shared cases `f826aa230`, design A
+  `1e97e2dc5`, and design B `65034e6ba`. The driver, logs and raw samples
+  are in the main checkout's ignored `build/concurrency/landing5/s4/`.
+
+**The answer: yes, and 5d takes design A.** A nested `simulate` runs from a
+fiber in both designs, and no refusal loosens. Each of `fiber.brp`'s and
+`scheduler.brp`'s refusals keeps its code, or changes only its subject from
+the thread to the fiber's carrier or the loop's scheduler. For the real
+scheduler, whose carrier is the thread's own context, each refuses exactly
+as before.
+- **Design A: the calling context carries.**
+  - `simulate` runs the nested loop wherever it is called: on the thread
+    off a fiber, or on the calling fiber F.
+  - A fiber records the carrier it first ran under, and park checks that
+    carrier where it checked the thread.
+  - It adds the refusal "a fiber must stay under the carrier it first ran
+    under".
+- **Design B: the thread carries every loop.** On a fiber, F records a
+  request and parks, and the outer loop runs the nested one on the
+  thread's stack. `fiber.brp` is unchanged.
+- **Both** add "a task ran under a scheduler other than its own".
+
+**Why A.**
+- **`simulate` behaves as a call.** In A, the caller continues as soon as
+  the body's tasks finish. In B, on a fiber, it waits behind every outer
+  task that became ready meanwhile, a scheduling point that `main` does
+  not have.
+- **One path.** B takes two: in place in `main`, and park-and-request on a
+  fiber, with a request field set only between the park and the outer
+  loop's pickup.
+- **Refused twice.** A misrouted fiber is refused by the scheduler check
+  and by the fiber's carrier. Without the scheduler check, B ran an outer
+  task twice, which UBSan caught as a null access.
+- **The thread's stack does not grow** with nesting.
+- **What A costs.** `fiber.brp` grows by 15 net lines, a field and a
+  refusal. A task costs about 8 instructions more than in B.
+
+**The resumer.** A nested fiber's switch back to F makes it F's `resumer`,
+so F would later park or finish onto a finished fiber. The run therefore
+puts the carrier's `resumer` back after each switch. Without that, four
+nested cases stop with "a switch must resume a new or suspended fiber".
+
+**Both live counts are needed.**
+- **Choice 1 counts every scheduler's tasks.** Read from the real
+  scheduler alone, it lets impure code run off a fiber while simulated
+  fibers live.
+- **The outermost check counts its own.** On the process-wide count it
+  stops every `simulate` called from a fiber.
+- **One count with a baseline** taken at the root's open would rest on an
+  argument, not a check, and several carriers (landing 7) would end it.
+- **The per-scheduler count is plain,** since it is its carrier's alone.
+
+**The nested cases.** All pass in both designs:
+- `simulate_off_fiber`;
+- `simulate_on_fiber`, with two outer tasks ready;
+- `simulate_nested_twice`;
+- `outer_job_during_simulate`, whose woken task waits on the outer queue
+  until `simulate` returns;
+- `nested_job`, for which the nested loop idles;
+- `nested_stuck`, which stops at once with an outer job in flight.
+
+Every existing fiber and scheduler case passes unchanged. Every bite fails
+a case: those 5d lists, the count-down's old NULL check, and the request
+ignored in B.
+
+**Cost to a program without `simulate`,** in instructions retired at
+`-O2`:
+- **`spawn_join`'s five samples cannot show it:** mapping 2,000 stacks
+  spreads the runs by 1.7 to 4.1 million, more than either difference.
+- **A harness that reuses cached stacks** isolates the scheduler's path.
+  A task costs 613 instructions on main, 632 in A (+19, +3.1%) and 624 in
+  B. In `spawn_join` that is 0.02%.
+
+The sketch's production delta is +101 and −37 lines, against 5d's +620
+ceiling. Its tests are +381, against +1,050.
+
+**Found on the way.**
+- **`parked_by_fiber` does not isolate its rule.** Its fiber parks with no
+  wait armed, so it stops on that rule first; 5d arms a wait in it.
+- **"a switch must leave the running context" had no case;**
+  `run_on_fiber` adds one.
+- **The `linux26-amd64` image's Clang 21** has no sanitizer headers, so its
+  ASan builds cannot compile.
+
+## 5b results
+
+**What landed:** impure `concurrent:` tasks run as fibers, the first use of
+5a's scheduler. Natives still run in place on a fiber, which is correct,
+since one carrier runs every fiber, but serial; 5c moves them onto jobs.
+- **Check.** A task takes the purity of the body that holds its block. Its
+  pending lambda row records whether it called an impure callee
+  (`PendingLambdaRow.calls_impure`), and `finished_lambda` publishes that as
+  the lambda's purity, where it wrote `Pure`. An impure task makes the task
+  that holds its block impure in turn. A pure function's tasks stay pure, and
+  an impure call there gets the new message.
+- **The rewrite by purity.** Every task of a block is checked first, in the
+  block's body, and then placed by the purity it published: all pure tasks
+  keep `RunTask` or `JoinTasks`; one impure task alone runs in place, as
+  `RunTask`; otherwise the block is one `StartFibers(BlockFibers)`, whose
+  `first` and `more` are the impure tasks, so it has at least one, and whose
+  `beside` is the pure tasks' `PureTasks`. Since a task's purity is known only once its
+  body is checked, the pure tasks' rest lambdas are made after their tasks,
+  and each adopts the captures of the tasks it runs. The block's value is the
+  fibers' results, then beside's, and each task's names are bound again from
+  their element.
+- **Permissions, decision 14 B.** `eval_block_task` walks a task in place,
+  at the block's scope: its statements and value in the block's permission
+  scope, with its own bindings, and each `ReadCapture` reading the summary of
+  the value the block captured (`CaptureReads.CapturedValues`). A pure task
+  keeps `PureTaskScope`. `run_lambda` skips `BlockTask` and `BlockRest` in
+  both modes, and `StartFibers` walks its fibers, then beside's tasks, as
+  `JoinTasks` does. `CapturedValues` carries the task's lambda, and a read
+  of another lambda's capture, or of one the block did not make, fails
+  loudly (`InvalidBlockTask`). The `CallableParameter` arm is the base's,
+  since no task walk reaches it ("Review fixes", below).
+- **Specialize, own, verify and evaluate.** `FiberTasks` holds the fibers'
+  instances, `first` and `more`, and `beside: Option[PureTaskCall]`. Own lends each fiber its
+  environment from the frame that opened the scope, as a join's. Verify
+  checks each fiber's slot, and that the call's tuple holds the fibers'
+  results, then beside's: "a fiber block's result does not hold its tasks'
+  results". Evaluate refuses `StartFibers` as a compiler fault.
+- **Emit.** A job struct per block, `blorp_fibers_<first fiber's instance>`,
+  with the environments, the result slots and a `struct blorp_task` per
+  fiber; a trampoline per instance, beside's included; then the scope's
+  open, a start per fiber, beside (its task in place, or `blorp_join`), the
+  wait, and the tuple. The join's job and the fiber job share two helpers,
+  the lent environments and the tuple from its slots, and an all-pure
+  block's C is unchanged.
+- **Fragments.** `THREAD_RUNTIME` is emitted once, for the pool, the fibers
+  or both. A fiber program adds `KERNEL_LOCK_RUNTIME`, `FIBER_RUNTIME`,
+  `BLOCKING_RUNTIME` and `SCHEDULER_RUNTIME`, after the process helpers.
+  `BLOCKING_RUNTIME` is selected only because the scheduler needs it to
+  compile: 5b submits no job, and emits no `blorp_blocking_start` and no
+  `blorp_task_current()`.
+- **The stack floor** moved from `fiber.brp` into `THREAD_RUNTIME`'s rule,
+  so a pool thread's stack and a fiber's mapping share it.
+
+**The open points,** from the brief:
+1. **Choice 5's order:** the first option. Beside runs between the fibers'
+   starts and the scope's wait, so before any fiber has started. With
+   natives in place no fiber waits on a job, so the order changes timing,
+   not results. The coordinator accepted it, and 5c's Contents now own the
+   overlap: each started fiber runs to its first wait before beside.
+2. **A block on a fiber,** confirmed in `nested_impure`'s C. The nested
+   block's task, itself a fiber, opens its own scope, starts its fiber, runs
+   beside in place and waits before it returns, so the scope's parent is the
+   task, as 5a's rule needs. `gathered`, running on a fiber, opens its
+   scope, starts two fibers and waits, then its pure block calls
+   `blorp_join`, which joins through the pool from the fiber, as choice 5
+   implies.
+3. **Choice 1:** in the new fixtures' C, the only code between a scope's
+   open and its wait, besides the starts, is beside's call, its task in
+   place or a join, which choice 5 allows.
+
+**Differences from the plan:**
+- **The pure-function message names the callee in backticks,** "`fetch` is
+  impure, so this concurrent block cannot be in a pure function", as check's
+  other messages do, where the plan wrote the call's source, `fetch(url)`.
+  Check's renderer has no source text, and carrying it there would be a new
+  mechanism; the coordinator chose the name (2026-12-08). The plan's table
+  in "Impure tasks" now has this text.
+- **The production ceiling** was corrected from +580 (the plan's estimate
+  +520) to +860, a coordinator correction (2026-12-08). The plan's sketch did not cost three mechanisms: the tasks
+  are checked in the block's body before any is placed, since purity is
+  known only after; the pure tasks are then chained, each rest adopting its
+  tasks' captures; and the fibers' tuple is bound again by position. About
+  100 lines are the formatter's layout of the new code. The test ceiling
+  stays +1,050.
+- **Allocations equal the serial work's,** plus the block's result tuple
+  when it holds more than one heap value, which a pure block pays too:
+  `four_tasks`, all pure, makes 7 against its serial twin's 6. So
+  `mixed_tasks` (10) and `nested_impure` (7) equal their serial twins,
+  `impure_tasks` makes 8 against 7, and `impure_generic` 10 against 8, one
+  tuple per instance. The fiber machinery allocates nothing: job structs and
+  scopes are in the opener's frame, and stacks are mapped. Serial twins and
+  their counts are in `5b/serial/`.
+- **5a's interface** as landed: `blorp_scope_open` takes no kind and the
+  wait's result is not cast, where the plan's sketch had `BLORP_SCOPE_ALL`.
+
+**Tests.** Each rejection checks its exact message, help and span.
+- **Check** (`test_concurrent_blocks.brp`): "a block places its tasks by
+  purity", over four blocks in `main`: two pure tasks join, one impure task
+  runs in place, one impure task beside one pure, and two impure tasks
+  beside three pure, whose rest is published `BlockRest`; "an impure call
+  in a pure function's task is rejected", with the new text; and "every
+  task rule holds in an impure task": another task's binding, an outer
+  binding assigned, an outer `var` read, a resource, `Terminal` included
+  (4d), a scoped callable, and an unused value, each in a task that also
+  calls an impure function.
+- **Permissions** (`test_permissions.brp`): "impure tasks hold to the
+  block's scope, and their allow and disallow nest in it". A fiber's
+  `print` in `main` outside `allow` is refused at the `print`; `allow
+  Console:` around the block admits it; a task's own `allow` inside `allow`
+  is refused with "`allow` cannot be nested inside `allow`" and its note;
+  its `disallow Clock` narrows the task, and its `disallow Console` refuses
+  the call under it; a task calling `write` on a generic `sink` whose
+  implementation prints is refused at the generic function's call outside
+  `allow Console:`; and a task invoking a captured impure lambda is refused
+  at the invocation. A pure task's `allow` keeps today's message (the
+  existing placement test). "A task's call of its function's callable
+  parameter holds to the block's scope" is the reviewer's probe: a loop
+  task's first binding, a pure callable, sits at the index of `f`, the
+  impure callable parameter the task calls, and `apply` is refused at its
+  call outside `allow Console:`.
+- **Specialize** (`test_static_environments.brp`): "a block's fibers and
+  beside are called directly", the `FiberTasks` shape.
+- **Verify** (`test_task_joins.brp`): "each fiber borrows its environment
+  when every other parameter owns", "a fiber in beside's slot is rejected",
+  and "a fiber naming an instance that owns a parameter is rejected", with
+  "pinned instance has an owned parameter", as the join's counterpart.
+- **E2e** (`test_compile/concurrency.brp`), each at `BLORP_THREADS` unset, 1
+  and 4: `impure_tasks`, three fibers sharing a captured List;
+  `mixed_tasks`, one fiber beside one pure task and two fibers beside three
+  joined on the pool; `nested_impure`, an impure task's own fiber block and
+  pure block, and a nested block as an impure task; `impure_generic`, a
+  generic function's fibers per instance. `impure_task.brp` is now the
+  permissions rejection: "`print` requires permission `Console`, which is
+  not allowed here".
+- **Pure-block identity:** every pure fixture's C is unchanged (below).
+
+**The bites,** each one replacement in its own build of `7e20fcda3`, run
+against its suite (`5b/bites/`, with `patch.py` and `run.sh`):
+
+| Bite | Fails |
+| --- | --- |
+| Every task made a fiber | "a block places its tasks by purity" and "a block calls its task lambdas" |
+| Every task published `Pure` | "a block places its tasks by purity" |
+| An owned environment: own lends the fibers nothing | "each fiber borrows its environment when every other parameter owns"; "a fiber in beside's slot is rejected" fails too, since verify refuses the block with another message before it reaches the slots |
+| `THREAD_RUNTIME` emitted twice, once for the pool and once for the fibers | `mixed_tasks`, built with the e2e harness's flags: "redefinition of 'blorp_thread_stack_bytes'" under `-Werror` |
+| A task's permissions not recorded at the block: its statements not walked | "impure tasks hold to the block's scope", whose unscoped `print` is accepted, and three older permissions tests with blocks |
+| Its `direct_trait_calls` dropped after the walk | the same test: the generic `sink` is accepted |
+| A capture read as a parameter position in place | the same test: the captured callable is accepted |
+| `run_lambda` walking tasks too | the same test: the narrowing `disallow Clock` is refused with "`disallow` can only be used inside an `allow` block" |
+
+Every block in the e2e fixtures has at most one task that prints, so their
+output keeps its order when 5c makes `print` a job.
+
+**Review fixes.** The review found no soundness defect. Its fixes, on
+`f1b2eb244` (the branch rebased onto `f9b32e615`):
+- **The fragment headers** of `scheduler.brp`, `fiber.brp` and
+  `blocking.brp` say a program with a fiber block emits them.
+- **A fiber block cannot be empty.** `BlockFibers` and `FiberTasks` hold
+  `first` and `more`, so emit's `FiberBlockWithoutFibers` and the `Result`
+  of `fiber_job_name` are gone. The change stayed mechanical: check's model
+  and `bodies.brp`, specialize's translation and `fiber_count`, verify's and
+  emit's counts, and three tests' patterns.
+- **One impure task is no `PureTasks`.** Its block's target is
+  `RunTask(task)` directly, and `BlockCall.in_place` holds only what the
+  in-place call binds and its type (`InPlaceResults`).
+- **Names.** `CheckedTask`, which was `JoinOperand`, holds every checked
+  task, fibers included. `placed_operand`, `task_chain` and `rest_lambda`
+  call the rest whose body holds the join `enclosing_rest`, and say that
+  `None` is the block's own body.
+- **A task's capture reads check their owner**, as above.
+- **The `CallableParameter` arm keeps the base's lookup.** With the lookup
+  put back to `binding_type_at(context, pos)`, the new permissions test
+  still passed (`suite-old-lookup.log`). A second build made the arm fail
+  with `InvalidBlockTask` whenever it runs in a task walk: the check suites
+  passed, and all 850 e2e fixtures gave the same C, stdout, stderr and
+  status as the head's compiler (`review-r3/`). No task walk reaches the
+  arm, since a task calls its function's callable parameter through the
+  value its block captured, so the signature lookup guarded nothing, and
+  keeping it would have cost 15 lines. With the arm calling every callee
+  pure, the task probes were still refused, through the captured value,
+  while a direct call in `apply` was accepted (`probes/old-lookup/`). The new test
+  protects the behaviour whichever path refuses it.
+
+**Fixture C,** every e2e fixture compiled by the base's compiler and by
+`bc42a7c7c`'s (`5b/fixture-c/`, `5b/compare-2.txt`, by `5b/tools/emit-all.sh`).
+Of the base's 845 fixtures, 696 compile and 149 are rejected, each with the
+same status as before:
+- **663** give identical C, every pure block's included;
+- **33,** exactly the pool programs, change by the stack floor alone;
+- **one** rejection changes its text, `impure_task.brp`'s, as above;
+- **4** are 5b's new fixtures.
+
+Every stdout and every other stderr is unchanged. After the review's fixes,
+on `f9b32e615`, every concurrency fixture's C is still `bc42a7c7c`'s; the
+only other changes are main's: its new `integer/bases.brp`, and type
+numbers moved by its library changes in `wav/round_trip.brp` and
+`lookup_errors/append_modules.brp` (`review-r3/compare-to-round2.txt`).
+The pool programs' diff, `four_tasks.brp`'s:
+
+```
+569a570
+> #include <limits.h>
+582,583c583,584
+<    not on the main one: macOS gives secondary threads 512 KiB by default. A whole number of pages, as macOS
+<    requires. */
+---
+>    not on the main one: macOS gives secondary threads 512 KiB by default. Never less than PTHREAD_STACK_MIN, a
+>    thread's least, which pthread_attr_setstacksize would refuse, and a whole number of pages, as macOS requires. */
+587a589
+> if(bytes<(size_t)PTHREAD_STACK_MIN)bytes=(size_t)PTHREAD_STACK_MIN;
+```
+
+**Other compilers.** GCC 15.2, in `blorp-test-linux26-amd64`, builds the
+four new fixtures' C with the harness's flags under `-Werror`, at `-O0`
+sanitized in both diagnostic modes and at `-O2`, and every build prints the
+expected output, the diagnostic builds with balanced counts
+(`5b/gcc15/`), from C identical to `bc42a7c7c`'s. Apple Clang with
+`-Wnewline-eof -Werror` accepts the same C. 5b adds no runtime fragment
+file to a direct-C suite, and the two fragments it changes end as before.
+
+**Evidence** (in the main checkout's ignored `build/concurrency/landing5/5b/`,
+which the paths above name):
+- **The gate,** `(make -C blorp compiler && make -C blorp test)` on
+  `8bd559453`, the review's fixes on `f9b32e615`: exit 0, 5,031 passed and
+  none failed (`gate-3.log`). Before the review, `bc42a7c7c` on `43e2a3e1f`
+  gave exit 0 with 4,990 passed (`gate-1.log`). Later commits change only
+  this plan. `git diff --check` is clean, and the changed `.brp` files are
+  formatted.
+
+**Cost,** `self-compile-cost f9b32e615 8bd559453 --rounds 5 --stage2`:
+
+| Row | Allocations | Peak heap | Instructions, median of 5 |
+| --- | ---: | ---: | ---: |
+| Fixed input | 16,081,072, +0.0000% | 232,172,461, +0.0000% | 17,685,680,763 to 17,739,167,964, +0.3024% |
+| Stage 2 | 16,081,072, +0.0000% | 232,172,464, +0.0000% | 17,752,158,232 to 17,744,312,954, −0.0442% |
+| Own source | +180,300, +1.1212% | +1.0635% | +1.5648% |
+
+The fixed-input and stage-2 C are identical (`97e76ae00ff981f0`), as the
+bootstrap subset requires. **Fixed-input instructions are 0.0024 points
+over the ±0.3% ceiling,** every candidate sample above every base sample,
+with identical allocations, so it is work the candidate compiler does, not
+memory. The review's fixes did not add it: `self-compile-cost f1b2eb244
+8bd559453 --rounds 5`, the head before the review against the head after,
+gives −0.0914%, with identical allocations and C (`cost-r3-review/`).
+Before the rebase, on `43e2a3e1f`'s source, 5b measured +0.2638% (5
+rounds, `cost-r5/`), so the same code costs a little more on the larger
+input. Not measured further, a likely source is `BodyContext`'s
+`captures`, a counted union where `capture_base` was an Int, which every
+copy of the context now counts. Raw samples are in `5b/cost-r3/`.
+
+**The instruction ceiling** was corrected from ±0.3% to +0.35% on the
+fixed-input row, a coordinator correction (2026-12-08). The overrun is
+0.0024 points. The same code measured +0.2638% against `43e2a3e1f`, and the
+review's fixes measured −0.0914%, so the margin moved with the base's input,
+not with 5b's code. Whether `captures` is the source is a cost follow-up:
+measure it with the context's copies counted, and move the summary out of
+`BodyContext` if it is.
+
+**Lines,** from `f9b32e615`, against ceilings of +860 (corrected, above)
+and +1,050:
+- **production:** +1,135 and −278, so +857 net: `bodies.brp` +250,
+  `emit.brp` +238, `specialize.brp` +99, `verify.brp` +70, `model.brp` +56,
+  `permissions.brp` +56, `expressions.brp` +56, `own.brp` +14,
+  `resource_scopes.brp` +10, and +8 across `errors.brp`, `recursion.brp`,
+  `render.brp`, `evaluate.brp`, `thread.brp` and `fiber.brp`. The review's
+  fixes added 19 (+838 before them): the non-empty fiber blocks and
+  `InPlaceResults`, less the `CallableParameter` arm's 15 and the one-use
+  `block_fibers` helper;
+- **tests:** +857 and −21, so +836 net: `test_concurrent_blocks.brp` +234,
+  `test_task_joins.brp` +179, `test_permissions.brp` +157,
+  `test_static_environments.brp` +60, `concurrency.brp` +49, and the four
+  fixtures, 157.
+
+**Follow-ups:**
+- **A callable parameter's flow position in a written lambda's walk.** The
+  `CallableParameter` arm marks, and returns, the owning function's
+  parameter position, and reads its callee's type at that position, but a
+  written lambda's own walk numbers its flows by the lambda's parameters,
+  then its captures. 5b leaves the arm as it was. No cheap reproduction: the probes in
+  `5b/probes/callable-parameter/` give the determined answer in the base
+  and in 5b alike, and the one that should be accepted, `lambda_param4`, is
+  refused in both, as is `lambda_param5`, whose lambda calls nothing, so a
+  callable passed to a local lambda is already refused conservatively,
+  which hides the index. Whether check ever gives a written lambda a
+  `CallableParameter` target, rather than a call of a captured value,
+  settles whether the arm is reachable there.
+- **A block's result tuple** is a heap object when it holds more than one
+  heap value, for pure blocks and fiber blocks alike, though each task's
+  names are bound again from it at once. Binding them from the call's
+  slots would save one allocation per block run.
+- **"callback requires permission"** names a captured local lambda, `say`,
+  as "callback" (the existing renderer's word); naming the binding would
+  read better.
+- **A block in a `pure func` lambda** with an impure task is told to
+  "remove pure from the function", though the pure body is the lambda;
+  `render_task_rule` has no word for which body holds the block.

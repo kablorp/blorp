@@ -79,11 +79,19 @@ done.
     table.
     - Landing 5's design note, [`FIBERS_PLAN.md`](FIBERS_PLAN.md), proposed
       2026-12-01: the scheduler is runtime C (Keith), and Keith accepted its
-      ten decisions. Sub-landings 5a (the scheduler core) and 5r (the kernel's
-      removal) have landed; 5b to 5k follow. The 2026-12-07 refresh added
+      ten decisions. Sub-landings 5a (the scheduler core), 5r (the kernel's
+      removal) and 5b (impure tasks as fibers, "5b results") have landed; 5c
+      to 5k follow. The 2026-12-07 refresh added
       decisions 11 to 14 (`First`'s home, the scheduler natives' authority,
       whether 5f still deletes `Command.timeout`, and a task's permission
-      scope), and Keith accepted them as recommended.
+      scope), and Keith accepted them as recommended. Fiber safety's stack
+      probing (`3da12c99c`) and ThreadSanitizer gate (`7ff659573`) landed
+      before 5b, and spikes S2, S3 and S4 ran on 2026-12-08 ("S2 results",
+      "S3 results", "S4 results"). S3 found macOS's SIGPIPE killing pool
+      programs that print to a closed pipe, fixed by `8f0299333`. S4 found
+      that a nested `simulate` can run on its calling fiber with no refusal
+      loosened, which 5d takes. 5c, natives as generated jobs and
+      admission, is next.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
@@ -695,36 +703,14 @@ None of these is planned yet. Each wants its own short design or brief.
   ceiling".
 - **`test/test_common/test_codegen/test_runtime/fixtures/argv_test.c` is run by no
   suite,** like the two String probes that L1 brought back under `string_suite.brp`.
-- **Superseded on 2026-12-01:** T1 of
-  [`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md) measured every ceiling again
-  with the `-O2` test compiler, by the same rule. Its figures are under that
-  plan's "T1 results". The note below records the last reset at `-O0`.
-- **The e2e instruction ceilings were reset on 2026-11-30,** by the rule of
-  `blorp/LIBRARY_METHODS_PROPOSAL.md`'s "The e2e instruction ceiling reset":
-  each of the 701 ceilings is the largest of three serial readings plus 15%,
-  rounded up. The readings are three `make -C blorp test-e2e
-  INSTRUCTION_CHECK=on` runs on `55982d615` under a temporary harness patch,
-  at load 5 to 10. They differed by 0.23% at the median and 5.70% at most
-  (`current_directory_basic`, 659M to 696M; every other case within 2.20%).
-  - **Result:** all 701 ceilings moved: by +10.9% at the median, between
-    -16.2% and +16.8%, and the sum rose 9.6%. Eight fell, because they were
-    set well above their readings (`random_draws`, `clock_frames`,
-    `kernel_shared_tasks` and five others). Before the reset the
-    headroom over the largest reading was -1.6% at the least (two ceilings
-    exceeded) and +3.7% at the median. Allocation ceilings are unchanged.
-  - **On main:** the reset replaces the four ceilings `97cdc616b` raised for
-    `Bitwise` with this rule's figures. Its base is `c59cefe96`, which adds
-    `6af2e08ef` and `b686a1d5e` to the measured commit; the gate on that base
-    passed every ceiling.
-  - **Cause:** the largest single rise was `12fa4b870`, the `Bitwise` trait on
-    `Int` and `UInt8` in the prelude, at +12.0% on the 64-module chain and
-    +5% on an ordinary program. `a8282eef5` (the library's unions read with
-    `match`) added about 2% to the two smaller fixtures, and `040f5d358` (the
-    kernel module) 2.9% to the chain only. The compile cost of three fixtures
-    at twelve boundaries is in `build/ceilings-2026-11-30/attribution/table.md`,
-    and the bisection that finds `a8282eef5` in `results_bisect.txt` beside it.
-  - The readings, the rewrite script and its table (old and new figures for
-    each ceiling) are in `build/ceilings-2026-11-30/`.
+- **An unchanged compile cost 20% to 29% more on 2026-12-07 than at
+  `cce795b37`** (2026-12-01), on three fixtures, by an attribution at each
+  landing between them. Most came from `877c5f8d4` (`Int32` and `Float32`
+  in the library, +9% to +11%), `6955249ff` (the string `Orderable`
+  helpers, +4% to +5.5%) and `9fbdb6424` (+2%). The e2e instruction
+  ceilings that showed it were removed by `ee9be4449`, so only
+  `self-compile-cost` now measures such growth. The table is in the main
+  checkout's ignored `build/ceilings-2026-12-07/attribution/table.md`.
 
 ## Working notes for agents
 

@@ -155,6 +155,8 @@ import:
         AUDIO_RING_RUNTIME,
         audio_direct_symbol,
         audio_push_frames_runtime
+    ../runtime/blocking: BLOCKING_RUNTIME
+    ../runtime/fiber: FIBER_RUNTIME, KERNEL_LOCK_RUNTIME
     ../runtime/float:
         FLOAT_BITS_RUNTIME,
         FLOAT_PARSE_RUNTIME,
@@ -191,6 +193,7 @@ import:
         RELEASE_RUNTIME,
         top_level_drop
     ../runtime/process: PROCESS_POSIX_PRELUDE
+    ../runtime/scheduler: SCHEDULER_RUNTIME
     ../runtime/string:
         STRING_EQUALS_RUNTIME,
         STRING_SLICE_RUNTIME,
@@ -204,7 +207,7 @@ import:
     ../runtime/string_concat: STRING_APPEND_INT_RUNTIME, STRING_CONCAT_RUNTIME
     ../runtime/system:
         NativeListTypes,
-        SharedFragment(SigpipeGuard, StdoutExit),
+        SharedFragment(ProcessHelpers, SigpipeGuard, StdoutExit),
         SystemRuntime,
         SHARED_FRAGMENTS,
         shared_fragment_runtime,
@@ -212,10 +215,21 @@ import:
         system_symbol
     ../runtime/thread: THREAD_RUNTIME
     ../specialize/specialize as specialized:
-        CallTarget(UserFunction, RuntimeFunction, JoinTasks, MapElements, FilterElements),
+        CallTarget(
+            UserFunction,
+            RuntimeFunction,
+            JoinTasks,
+            StartFibers,
+            MapElements,
+            FilterElements
+        ),
+        FiberTasks,
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
+        PureTaskCall(OnePureCall, JoinedPureCall),
         TaskJoin,
+        fiber_count,
+        fiber_instances,
         ConcreteRecord(InlineFields, ValueFields, CountedFields),
         ConcretePatternPlace,
         ConcreteUnion(PlainCases, OwningCases, BoxedCases),
@@ -322,7 +336,7 @@ private pure func append_owner_name(output: String, id: OwnerId) -> String:
 -- constructor publication, not the ordinary expression-callable symbol path.
 private pure func c_callable(target: CallTarget) -> Option[String]:
     match target:
-        JoinTasks(_):
+        JoinTasks(_) | StartFibers(_):
             None
         MapElements(callback):
             Some(
@@ -2202,6 +2216,53 @@ private pure func append_job(
     )
 
 
+-- The initializer of a job that holds the environments a call lends, in its
+-- arguments' order.
+private pure func lent_environments(arguments: List[OwnedArgument]) -> String:
+    var lent: List[String] = []
+
+    for argument in arguments:
+        lent = lent.append(
+            ".environment_${lent.length()}=".append_local_name(argument.argument_value())
+        )
+
+    if lent.is_empty():
+        "{0}"
+    else:
+        "{${lent.join(",")}}"
+
+
+-- The record `owner` whose field at each position takes `value_at` that
+-- position, moved, as ConstructRecordDefinition builds a record. A Void field
+-- has no member.
+private pure func made_record(
+    owner: RecordInstanceId,
+    layout: ConcreteRecord,
+    value_at: pure (Int) -> String
+) -> String:
+    var stored: List[String] = []
+    var position = 0
+
+    for field in layout.record_fields():
+        if field != VoidType:
+            stored = stored.append(
+                "."
+                    .append_field_position_name(owner, position)
+                    .concat("=${value_at(position)}")
+            )
+
+        position = position + 1
+
+    literal = if stored.is_empty():
+        "(struct blorp_r_${owner.record_number()}){0}"
+    else:
+        "(struct blorp_r_${owner.record_number()}){${stored.join(",")}}"
+
+    match layout:
+        CountedFields(_): "blorp_record_make_${owner.record_number()}(${literal})"
+        InlineFields(_) | ValueFields(_): "(${literal})"
+
+
 -- A join's call: the job holds the environments it lends, blorp_join runs
 -- both trampolines, and the pair takes the results they stored, moved, as
 -- ConstructRecordDefinition builds a record.
@@ -2225,45 +2286,167 @@ private pure func append_task_join(
 
     job = "".append_job_name(tasks)
     scratch = "blorp_runtime_".append_int(id.value_number())
-    var lent: List[String] = []
 
-    for argument in arguments:
-        lent = lent.append(
-            ".environment_${lent.length()}=".append_local_name(argument.argument_value())
-        )
-
-    var stored: List[String] = []
-    var position = 0
-
-    for field in layout.record_fields():
-        if field != VoidType:
-            stored = stored.append(
-                "."
-                    .append_field_position_name(owner, position)
-                    .concat("=${scratch}.result_${position}")
-            )
-
-        position = position + 1
-
-    filled = if lent.is_empty():
-        "0"
-    else:
-        lent.join(",")
-
-    values = if stored.is_empty():
-        "0"
-    else:
-        stored.join(",")
-
-    pair = "(struct blorp_r_${owner.record_number()}){${values}}"
-
-    made: String ?= match layout:
-        CountedFields(_): Ok("blorp_record_make_${owner.record_number()}(${pair})")
-        InlineFields(_) | ValueFields(_): Ok("(${pair})")
+    made = owner.made_record(
+        layout,
+        pure func(position: Int) -> String: "${scratch}.result_${position}"
+    )
 
     declared ?= output
-        .concat("struct ${job} ${scratch}={${filled}};")
+        .concat("struct ${job} ${scratch}=${arguments.lent_environments()};")
         .concat("blorp_join(${job}_0,${job}_1,&${scratch});")
+        .append_local_declaration(value_type, InitializedLocal, unions, span)
+
+    Ok(
+        declared
+            .append_local_name(id)
+            .concat("=${made};(void)")
+            .append_local_name(id)
+            .concat(";")
+    )
+
+
+-- A fiber block's job, named by its first fiber's instance, which no other
+-- block runs: `blorp_fibers_7`, whose trampolines are `blorp_fibers_7_0` on.
+private pure func fiber_job_name(block: FiberTasks) -> String:
+    "blorp_fibers_".append_int(block.first.function_number())
+
+
+-- The job a fiber block's call fills: each environment its tasks take,
+-- numbered in the call's argument order, each task's result but Void, and the
+-- record of each fiber. Each task has a trampoline, as a join's does: a
+-- fiber's runs as the fiber, and beside's run on the opener, the job standing
+-- in for a join's when beside is one.
+private pure func append_fiber_job(
+    output: String,
+    block: FiberTasks,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    job = block.fiber_job_name()
+    instances = block.fiber_instances()
+
+    tasks ?= instances.translated_list(
+        pure func(task: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            functions
+                .get(task.function_number())
+                .to_result(render(compiler_span(), MissingJoinedTask(task.function_number())))
+    )
+
+    var parameters: List[own.OwnedParameter] = []
+
+    for function in tasks:
+        parameters = parameters.concat(function.parameters)
+
+    environments ?= parameters.translated_list(
+        pure func(parameter: own.OwnedParameter) -> Result[String, Diagnostic]:
+            "".append_type_name(parameter.parameter_type(), unions, compiler_span())
+    )
+
+    results ?= tasks
+        .enumerate()
+        .translated_list(pure func(entry) -> Result[List[String], Diagnostic]:
+            match entry:
+                (position, function): function.result_slot(position, unions)
+        )
+
+    var members: List[String] = []
+
+    for typed in environments:
+        members = members.append("${typed} environment_${members.length()};")
+
+    for slot in results:
+        members = members.concat(slot)
+
+    for index in 0..block.fiber_count():
+        members = members.append("struct blorp_task task_${index};")
+
+    var code = "${output}struct ${job}{${members.join("")}};"
+    var position = 0
+    var lent = 0
+
+    for (instance, function) in instances.zip(tasks):
+        code = code.append_trampoline(job, position, instance, function, lent)
+        position = position + 1
+        lent = lent + function.parameters.length()
+
+    Ok(code)
+
+
+-- A fiber block's call (FIBERS_PLAN.md, "Impure tasks"): it opens a scope,
+-- starts each fiber, runs beside on the opener, then waits, and the tuple
+-- takes the results the trampolines stored, moved. Beside runs before any
+-- fiber has started, since 5a runs a scope's fibers only from its wait:
+-- choice 5 waits for 5c, whose blocking jobs make the overlap real.
+private pure func append_fiber_start(
+    output: String,
+    id: ValueId,
+    value_type: TypeRef,
+    block: FiberTasks,
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[String, Diagnostic]:
+    owner: RecordInstanceId ?= match value_type:
+        RecordType(tuple): Ok(tuple)
+        _: Err(render(span, InvalidOperationShape(id)))
+
+    layout ?= records
+        .get(owner.record_number())
+        .to_result(render(span, MissingRecordLayout(owner)))
+
+    job = block.fiber_job_name()
+    fibers = block.fiber_count()
+    slots = "blorp_runtime_".append_int(id.value_number())
+    scope = "blorp_scope_".append_int(id.value_number())
+    var started = "struct ${job} ${slots}=${arguments.lent_environments()};struct blorp_scope ${scope};blorp_scope_open(&${scope});"
+
+    for index in 0..fibers:
+        started = started.concat(
+            "blorp_scope_start(&${scope},&${slots}.task_${index},${job}_${index},&${slots});"
+        )
+
+    -- Beside's value, which the tuple's last field takes: its one task's
+    -- result, or the pair of its join's.
+    beside: Result[(String, String), Diagnostic] = match (
+        block.beside,
+        layout
+            .record_fields()
+            .get(fibers)
+    ):
+        (None, _):
+            Ok(("", ""))
+        (Some(OnePureCall(_)), _):
+            Ok(("${job}_${fibers}(&${slots});", "${slots}.result_${fibers}"))
+        (Some(JoinedPureCall(_)), Some(RecordType(pair))):
+            records
+                .get(pair.record_number())
+                .to_result(render(span, MissingRecordLayout(pair)))
+                .map(
+                    pure func(joined) -> (String, String): (
+                        "blorp_join(${job}_${fibers},${job}_${fibers + 1},&${slots});",
+                        pair.made_record(
+                            joined,
+                            pure func(position: Int) -> String: "${slots}.result_${fibers + position}"
+                        )
+                    )
+                )
+        (Some(JoinedPureCall(_)), _):
+            Err(render(span, InvalidOperationShape(id)))
+
+    parts ?= beside
+    (run, last) = parts
+
+    made = owner.made_record(layout, pure func(position: Int) -> String:
+        if position < fibers:
+            "${slots}.result_${position}"
+        else:
+            last
+    )
+
+    declared ?= output
+        .concat("${started}${run}blorp_scope_wait(&${scope});")
         .append_local_declaration(value_type, InitializedLocal, unions, span)
 
     Ok(
@@ -2561,6 +2744,16 @@ private pure func append_value(
             match target:
                 JoinTasks(tasks):
                     output.append_task_join(id, value_type, tasks, arguments, unions, records, span)
+                StartFibers(block):
+                    output.append_fiber_start(
+                        id,
+                        value_type,
+                        block,
+                        arguments,
+                        unions,
+                        records,
+                        span
+                    )
                 RuntimeFunction(StringParseInt(option)):
                     output.append_unary_option(
                         id,
@@ -4273,6 +4466,7 @@ private fixed record RuntimeRequirements {
     float32_to_int: Bool,
     float_parsing: Bool,
     thread_pool: Bool,
+    fibers: Bool,
     clock_origin: Bool,
     range_splitter: Bool,
     audio_output: Bool,
@@ -4308,7 +4502,18 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         float32_copy_sign = False,
         float32_to_int = False,
         float_parsing = False,
+        -- A fiber block joins its pure tasks beside its fibers through the pool.
         thread_pool = inventory.pool_jobs
+            .is_empty()
+            .not()
+            .or(
+                inventory.fiber_jobs.any(pure func(block: FiberTasks) -> Bool:
+                    match block.beside:
+                        Some(JoinedPureCall(_)): True
+                        Some(OnePureCall(_)) | None: False
+                )
+            ),
+        fibers = inventory.fiber_jobs
             .is_empty()
             .not(),
         clock_origin = False,
@@ -4492,6 +4697,8 @@ private record ProgramInventory {
     -- Each job the pool runs, once, in the walk's order: one list, since the
     -- walk's loop dups and drops every list it carries once per operation.
     pool_jobs: List[PoolJob],
+    -- Each fiber block's job, once, in the walk's order.
+    fiber_jobs: List[FiberTasks],
     -- Whether some release keeps each record's cell, by RecordInstanceId.
     reused_records: List[Bool],
     -- Whether some release keeps each boxed union's node, by UnionInstanceId.
@@ -4535,6 +4742,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var list_updates: List[ListUpdateHelper] = []
     var callable_entries: List[CallableEntry] = []
     var pool_jobs: List[PoolJob] = []
+    var fiber_jobs: List[FiberTasks] = []
     var reused_records: List[Bool] = repeat(False, program.records.length())
     var reused_unions: List[Bool] = repeat(False, program.unions.length())
 
@@ -4605,6 +4813,13 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             pool_jobs = pool_jobs.append(JoinJob(tasks))
+                                    StartFibers(fibers):
+                                        if (
+                                            fiber_jobs
+                                                .contains(fibers)
+                                                .not()
+                                        ):
+                                            fiber_jobs = fiber_jobs.append(fibers)
                                     MapElements(callback):
                                         if (
                                             pool_jobs
@@ -4675,6 +4890,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         list_updates = list_updates,
         callable_entries = callable_entries,
         pool_jobs = pool_jobs,
+        fiber_jobs = fiber_jobs,
         reused_records = reused_records,
         reused_unions = reused_unions
     }
@@ -5664,6 +5880,7 @@ pure func emit_program(
         .is_empty()
         .not()
         .or(requirements.thread_pool)
+        .or(requirements.fibers)
         .or(requirements.string_output)
         .or(requirements.string_error_output)
         .or(requirements.audio_output)
@@ -5694,10 +5911,12 @@ pure func emit_program(
     if needs_allocation_headers:
         fragments = fragments.append("#include <stdlib.h>\n#include <stdatomic.h>\n")
 
+    -- One stack rule and pause for the pool's threads and the fibers.
+    if requirements.thread_pool.or(requirements.fibers):
+        fragments = fragments.append(THREAD_RUNTIME)
+
     if requirements.thread_pool:
-        fragments = fragments
-            .append(THREAD_RUNTIME)
-            .append(JOIN_RUNTIME)
+        fragments = fragments.append(JOIN_RUNTIME)
 
     if requirements.range_splitter:
         fragments = fragments.append(JOIN_RANGE_RUNTIME)
@@ -5792,6 +6011,8 @@ pure func emit_program(
         requested: Bool = match shared:
             SigpipeGuard: requirements.string_output.or(requirements.string_error_output)
             StdoutExit: requirements.string_output
+            -- The blocking pool makes each helper's cancel pipe with it.
+            ProcessHelpers: requirements.fibers
             _: False
 
         selected: Bool = if requested:
@@ -5803,6 +6024,15 @@ pure func emit_program(
 
         if selected:
             fragments = fragments.append(shared.shared_fragment_runtime())
+
+    -- The scheduler, which needs the blocking pool to compile though 5b
+    -- submits no job to it, follows the process helpers the pool calls.
+    if requirements.fibers:
+        fragments = fragments
+            .append(KERNEL_LOCK_RUNTIME)
+            .append(FIBER_RUNTIME)
+            .append(BLOCKING_RUNTIME)
+            .append(SCHEDULER_RUNTIME)
 
     -- print and print_error call SIGPIPE_GUARD_RUNTIME (and print calls
     -- STDOUT_EXIT_RUNTIME), so both follow the shared fragments.
@@ -5857,6 +6087,14 @@ pure func emit_program(
                 Err(error):
                     failure = Some(error)
                     break
+
+        for block in inventory.fiber_jobs:
+            if failure.is_some():
+                break
+
+            match "".append_fiber_job(block, checked.functions, checked.unions):
+                Ok(code): fragments = fragments.append(code)
+                Err(error): failure = Some(error)
 
         var entries = inventory.callable_entries
 

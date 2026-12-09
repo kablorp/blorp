@@ -973,6 +973,155 @@ func test_placement_bans_library_pure_and_concurrent_task() -> Bool:
         )
 
 
+-- An impure task's lines are lines of its block, so what the task calls is
+-- held to the scope there, and its own `allow` and `disallow` nest in that
+-- scope (FIBERS_PLAN.md, decision 14 B).
+func test_impure_tasks_hold_to_the_blocks_scope() -> Bool:
+    shout = "func shout(text: String) -> Int:\n    print(text)\n    1\n\n"
+
+    unscoped =
+        |func main() -> Int:
+        |    concurrent:
+        |        print("a")
+        |        print("b")
+        |    0
+        |
+
+    admitted =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            print("a")
+        |            print("b")
+        |    0
+        |
+
+    nested_allow =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            a = shout("a")
+        |            b = allow Console:
+        |                shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    narrowed =
+        |func main() -> Int:
+        |    allow Console, Clock:
+        |        concurrent:
+        |            a = shout("a")
+        |            b = disallow Clock:
+        |                shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    narrowed_bad =
+        |func main() -> Int:
+        |    allow Console:
+        |        concurrent:
+        |            a = shout("a")
+        |            b = disallow Console:
+        |                shout("b")
+        |        print("$\{a + b}")
+        |    0
+        |
+
+    generic_sink =
+        |trait Sink:
+        |    func write(sink: Self, text: String) -> Void
+        |
+        |record ConsoleSink {
+        |    tag: Int
+        |}
+        |
+        |implements Sink for ConsoleSink:
+        |    func write(sink: Self, text: String) -> Void:
+        |        print(text)
+        |
+        |func emit_all[s: Sink](sink: s) -> Void:
+        |    concurrent:
+        |        sink.write("a")
+        |        sink.write("b")
+        |    void
+        |
+        |func main() -> Int:
+        |    sink: ConsoleSink = { tag = 1 }
+        |    emit_all(sink)
+        |    0
+        |
+
+    captured_callable =
+        |func main() -> Int:
+        |    say = func() -> Int:
+        |        print("x")
+        |        1
+        |
+        |    concurrent:
+        |        a = say()
+        |        b = say()
+        |    a + b
+        |
+
+    rejects(unscoped, [
+        "3:9: error: `print` requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
+        .and(accepts(admitted))
+        .and(
+            rejects(shout + nested_allow, [
+                "9:17: error: `allow` cannot be nested inside `allow`",
+                "help: add the permission to the enclosing `allow`, move this block outside it, or use `disallow` to narrow permissions",
+                "6:5: note: enclosing `allow Console` starts here"
+            ])
+        )
+        .and(accepts(shout + narrowed))
+        .and(
+            rejects(shout + narrowed_bad, [
+                "10:17: error: `shout` requires permission `Console`, which is disallowed here",
+                "help: remove `Console` from `disallow`, or move this call outside it",
+                "9:17: note: `Console` is disallowed here"
+            ])
+        )
+        .and(
+            rejects(generic_sink, [
+                "20:5: error: `emit_all` requires permission `Console`, which is not allowed here",
+                "help: wrap this call in `allow Console:`"
+            ])
+        )
+        .and(
+            rejects(captured_callable, [
+                "7:13: error: callback requires permission `Console`, which is not allowed here",
+                "help: wrap this call in `allow Console:`"
+            ])
+        )
+
+
+-- A task calls its function's callable parameter through the value its block
+-- captured, so the call is held to the block's scope, whatever the task binds:
+-- here the loop task's first binding, a pure callable, sits at `f`'s index,
+-- and `f` prints.
+func test_a_tasks_call_of_a_callable_parameter_holds_to_the_blocks_scope() -> Bool:
+    source =
+        |func apply(f: () -> Void, items: List[pure () -> Int]) -> Int:
+        |    concurrent:
+        |        for item in items:
+        |            f()
+        |        b = 2
+        |    b
+        |
+        |func main() -> Int:
+        |    apply(func() -> Void: print("x"), [pure func() -> Int: 1]) - 2
+        |
+
+    rejects(source, [
+        "9:5: error: `apply` requires permission `Console`, which is not allowed here",
+        "help: wrap this call in `allow Console:`"
+    ])
+
+
 func test_suite_callbacks_default_deny_and_non_console_allow() -> Bool:
     -- TestSuite with a non-Console allow succeeds without Console, while a test
     -- callback calling print outside allow Console fails with a pinpoint error.
@@ -1801,6 +1950,14 @@ TESTS: TestSuite = {
         (
             "allow/disallow rejected in libraries, pure functions, pure lambdas, and concurrent tasks",
             test_placement_bans_library_pure_and_concurrent_task
+        ),
+        (
+            "impure tasks hold to the block's scope, and their allow and disallow nest in it",
+            test_impure_tasks_hold_to_the_blocks_scope
+        ),
+        (
+            "a task's call of its function's callable parameter holds to the block's scope",
+            test_a_tasks_call_of_a_callable_parameter_holds_to_the_blocks_scope
         ),
         (
             "test suite callbacks start default-deny and allow non-Console permissions",

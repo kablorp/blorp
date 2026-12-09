@@ -389,7 +389,8 @@ import:
             CallableParameter,
             ValueCall,
             RunTask,
-            JoinTasks
+            JoinTasks,
+            StartFibers
         ),
         AggregateId(UnionAggregate),
         TypeRef(
@@ -1061,6 +1062,52 @@ private pure func register_capture(
                                     )
                                 )
                             })
+
+
+-- `lambdas` with `captures`, which a lambda made in `owner`'s parent read,
+-- read through `owner` instead: a block's chain of pure tasks adopts them
+-- when it gives its tasks a rest lambda as their parent.
+pure func adopt_captures(
+    lambdas: List[LambdaRow],
+    owner: LambdaId,
+    captures: List[CheckedCapture]
+) -> Result[List[LambdaRow], CheckError]:
+    var rows: Result[List[LambdaRow], CheckError] = Ok(lambdas)
+
+    for capture in captures:
+        rows = rows.and_then(pure func(current) -> Result[List[LambdaRow], CheckError]:
+            current
+                .register_capture(owner, capture)
+                .map(pure func(registered) -> List[LambdaRow]: registered.lambdas)
+        )
+
+    rows
+
+
+-- `lambdas` once `caller`'s body called an impure callee. Only a task's row
+-- records it, since a written lambda declares its purity.
+pure func record_impure_call(
+    lambdas: List[LambdaRow],
+    caller: Caller,
+    span: Span
+) -> Result[List[LambdaRow], CheckError]:
+    match caller.body:
+        model.LambdaBody(task):
+            if caller.concurrent_task:
+                match lambdas.get(task.lambda_number()):
+                    Some(CollectingLambda(pending)):
+                        Ok(
+                            lambdas.set(
+                                task.lambda_number(),
+                                CollectingLambda({ pending | calls_impure = True })
+                            )
+                        )
+                    _:
+                        Err(checker_invariant(span, InvalidInferenceWorklist))
+            else:
+                Ok(lambdas)
+        _:
+            Ok(lambdas)
 
 
 pure func lambda_captures(
@@ -2447,7 +2494,8 @@ private pure func elaborate_value(
                                         lambdas = lambdas.append(
                                             CollectingLambda({
                                                 parent = context.caller.body,
-                                                captures = []
+                                                captures = [],
+                                                calls_impure = False
                                             })
                                         )
 
@@ -3678,6 +3726,11 @@ private pure func elaborate_value(
                                     has_debug_log = True
                             _:
                                 void
+
+                        if call.signature.purity == Impure:
+                            match lambdas.record_impure_call(site.site_context().caller, call.span):
+                                Ok(rows): lambdas = rows
+                                Err(error): failure = Some(error)
 
                         match call.call_argument_hints(hint, slots):
                             Err(error):
@@ -5540,6 +5593,9 @@ private pure func check_debug_log_target(
                 _: Ok(void)
         RunTask(_) | JoinTasks(_, _):
             Ok(void)
+        -- Fibers run only impure tasks.
+        StartFibers(_):
+            Err(call_error(call.span, DebugLogImpureCallable))
 
 
 private pure func validate_debug_log_expr(
