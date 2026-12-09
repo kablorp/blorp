@@ -1,0 +1,2004 @@
+---
+HTTP requests: RFC 9112's examples, every rejection with its status, the smuggling
+cases, `Host` and the target forms, `Expect`, versions, persistence, list fields,
+chunked and `Content-Length` bodies, each limit, and the one-byte-at-a-time property
+of both steps.
+---
+import:
+    _base: UInt8
+    bytes: Bytes, from_list, String methods
+    http:
+        Field,
+        Framing(NoBody, Length, Chunked),
+        Limits,
+        Rejection(
+            InvalidRequestLine,
+            MethodTooLong,
+            UnsupportedVersion,
+            TargetTooLong,
+            InvalidTarget,
+            ConnectNotImplemented,
+            BareLineEnd,
+            WhitespaceBeforeField,
+            FoldedLine,
+            InvalidFieldName,
+            WhitespaceBeforeColon,
+            InvalidFieldValue,
+            HeaderSectionTooLarge,
+            MissingHost,
+            RepeatedHost,
+            InvalidHost,
+            InvalidContentLength,
+            RepeatedContentLength,
+            ConflictingLengths,
+            TransferEncodingInHttp10,
+            InvalidTransferEncoding,
+            UnsupportedTransferCoding,
+            InvalidChunk,
+            ChunkLineTooLong,
+            BodyTooLarge,
+            UnsupportedExpectation
+        ),
+        ReadOutcome(Complete, Incomplete, Rejected),
+        BodyPart(Content, End),
+        RequestHead,
+        DEFAULT_LIMITS,
+        read_request_head,
+        read_body_part,
+        get_field,
+        is_server_wide,
+        get_field_values,
+        response_status
+    list: List methods, repeat
+    string: String methods
+    test: TestSuite
+
+
+-- The README's examples, as written.
+pure func describe(received: Bytes, start: Int, previously_received: Int) -> Option[String]:
+    secured = False
+
+    match received.read_request_head(start, previously_received, secured, DEFAULT_LIMITS):
+        Complete(head, used): Some("${head.method} ${head.target} (${used} bytes)")
+        Incomplete: None
+        Rejected(rejection): Some("${rejection.response_status().code}: ${rejection}")
+
+
+-- What a server would log once the chunks a connection delivers make a head, or a
+-- rejection; it passes each call the length at the previous `Incomplete`.
+pure func describe_arrivals(chunks: List[Bytes]) -> Option[String]:
+    var received = "".to_bytes()
+    var previously_received = 0
+    var result: Option[String] = None
+
+    for chunk in chunks:
+        received = received + chunk
+        result = describe(received, 0, previously_received)
+
+        if result.is_some():
+            break
+
+        previously_received = received.length()
+
+    result
+
+
+pure func content_of(head: RequestHead, received: Bytes, start: Int) -> Option[Bytes]:
+    var content = "".to_bytes()
+    var offset = start
+    var result: Option[Bytes] = None
+    var reading = True
+
+    while reading:
+        match received.read_body_part(offset, head.framing, content.length(), DEFAULT_LIMITS):
+            Complete(Content(part), used):
+                content = content + part
+                offset = offset + used
+            Complete(End(_), _):
+                result = Some(content)
+                reading = False
+            Incomplete:
+                reading = False
+            Rejected(_):
+                reading = False
+
+    result
+
+
+-- The README's recovery of UTF-8 from a field value.
+pure func utf8_of(value: String) -> Option[String]:
+    value
+        .codepoints()
+        .map(
+            pure func(code: Int) -> UInt8: code
+                .to_uint8()
+                .get_or(0)
+        )
+        .from_list()
+        .to_text()
+
+
+-- What the head step says as chunks arrive, each call given the length at the
+-- previous incomplete call: the first answer that is not incomplete.
+private pure func arrivals(chunks: List[String]) -> ReadOutcome[RequestHead]:
+    var received = "".to_bytes()
+    var previous = 0
+    var outcome: ReadOutcome[RequestHead] = Incomplete
+
+    for chunk in chunks:
+        received = received + chunk.to_bytes()
+        outcome = received.read_request_head(0, previous, False, DEFAULT_LIMITS)
+
+        if shown(outcome) != "incomplete":
+            break
+
+        previous = received.length()
+
+    outcome
+
+
+private pure func head_of(text: String, limits: Limits) -> ReadOutcome[RequestHead]:
+    text
+        .to_bytes()
+        .read_request_head(0, 0, False, limits)
+
+
+-- A request with the given field lines after `Host`, each ending in CRLF.
+private pure func get(lines: String) -> String:
+    "GET / HTTP/1.1\r\nHost: h\r\n${lines}\r\n"
+
+
+private pure func get_1_0(lines: String) -> String:
+    "GET / HTTP/1.0\r\nHost: h\r\n${lines}\r\n"
+
+
+private pure func refusal(outcome: ReadOutcome[t]) -> Option[Rejection]:
+    match outcome:
+        Rejected(rejection): Some(rejection)
+        _: None
+
+
+private pure func refusal_of(text: String) -> Option[Rejection]:
+    refusal(head_of(text, DEFAULT_LIMITS))
+
+
+private pure func framing_name(framing: Framing) -> String:
+    match framing:
+        NoBody: "no body"
+        Length(size): "length ${size}"
+        Chunked: "chunked"
+
+
+private pure func fields_shown(fields: List[Field]) -> String:
+    fields
+        .map(pure func(field: Field) -> String: "${field.name}=<${field.value}>")
+        .join(" ")
+
+
+private pure func shown(outcome: ReadOutcome[RequestHead]) -> String:
+    match outcome:
+        Complete(head, used):
+            "${head.method} ${head.target} ${head.version} wide=${head.is_server_wide()} ${framing_name(head.framing)} continue=${head.expects_continue} persistent=${head.persistent} used=${used} ${fields_shown(head.fields)}"
+        Incomplete:
+            "incomplete"
+        Rejected(rejection):
+            "rejected ${rejection.response_status().code}"
+
+
+private pure func head_shown(text: String) -> String:
+    shown(head_of(text, DEFAULT_LIMITS))
+
+
+private pure func head_with(text: String, limits: Limits) -> String:
+    shown(head_of(text, limits))
+
+
+-- The texts whose rejection is not the one expected.
+private pure func unmet(cases: List[(String, Rejection)]) -> String:
+    var failures = ""
+
+    for (text, expected) in cases:
+        if refusal_of(text) != Some(expected):
+            failures = "${failures} [${text}]"
+
+    failures
+
+
+-- What a text's head reports, for each text, and the texts that differ.
+private pure func differing(cases: List[(String, String)]) -> String:
+    var failures = ""
+
+    for (text, expected) in cases:
+        if head_shown(text) != expected:
+            failures = "${failures} [${text}] gave [${head_shown(text)}]"
+
+    failures
+
+
+private pure func framing_shown(text: String) -> String:
+    match head_of(text, DEFAULT_LIMITS):
+        Complete(head, _): framing_name(head.framing)
+        Incomplete: "incomplete"
+        Rejected(rejection): "rejected ${rejection.response_status().code}"
+
+
+-- The texts whose framing is not the one expected.
+private pure func framings(cases: List[(String, String)]) -> String:
+    var failures = ""
+
+    for (text, expected) in cases:
+        if framing_shown(text) != expected:
+            failures = "${failures} [${text}] gave [${framing_shown(text)}]"
+
+    failures
+
+
+private pure func repeated_text(text: String, count: Int) -> String:
+    repeat(text, count).join("")
+
+
+private pure func test_rfc_9112_examples_read() -> Bool:
+    section_3 = "GET /hello.txt HTTP/1.1\r\nUser-Agent: curl/7.64.1\r\nHost: www.example.com\r\nAccept-Language: en, mi\r\n\r\n"
+    section_3_2_2 = "GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1\r\nHost: www.example.org\r\n\r\n"
+    section_3_2_1 = "GET /pub/WWW/TheProject.html HTTP/1.1\r\nHost: www.example.org\r\n\r\n"
+    section_3_2_4 = "OPTIONS * HTTP/1.1\r\nHost: www.example.org:8001\r\n\r\n"
+    section_3_2_4_absolute = "OPTIONS http://www.example.org:8001 HTTP/1.1\r\nHost: www.example.org:8001\r\n\r\n"
+
+    (head_shown(section_3) == "GET http://www.example.com/hello.txt HTTP/1.1 wide=False no body continue=False persistent=True used=${section_3.byte_length()} user-agent=<curl/7.64.1> host=<www.example.com> accept-language=<en, mi>")
+        .and(
+            (
+                head_shown(section_3_2_2)
+                == "GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1 wide=False no body continue=False persistent=True used=${section_3_2_2.byte_length()} host=<www.example.org>"
+            )
+        )
+        .and(
+            (
+                head_shown(section_3_2_1)
+                == "GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1 wide=False no body continue=False persistent=True used=${section_3_2_1.byte_length()} host=<www.example.org>"
+            )
+        )
+        .and(
+            (
+                head_shown(section_3_2_4)
+                == "OPTIONS http://www.example.org:8001 HTTP/1.1 wide=True no body continue=False persistent=True used=${section_3_2_4.byte_length()} host=<www.example.org:8001>"
+            )
+        )
+        .and(
+            (
+                head_shown(section_3_2_4_absolute)
+                == "OPTIONS http://www.example.org:8001 HTTP/1.1 wide=True no body continue=False persistent=True used=${section_3_2_4_absolute.byte_length()} host=<www.example.org:8001>"
+            )
+        )
+
+
+private pure func test_a_head_reports_every_part() -> Bool:
+    text = "POST /submit?a=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nContent-Length: 11\r\nX-Repeat: one\r\nX-Repeat: two\r\n\r\nhello world"
+
+    (
+        differing([
+            (
+                text,
+                "POST http://example.com:8080/submit?a=1 HTTP/1.1 wide=False length 11 continue=False persistent=True used=${text.byte_length() - 11} host=<Example.COM:8080> content-length=<11> x-repeat=<one> x-repeat=<two>"
+            )
+        ])
+        == ""
+    )
+
+
+private pure func test_every_rejection_maps_to_its_status() -> Bool:
+    statuses: List[(Rejection, Int)] = [
+        (InvalidRequestLine, 400),
+        (MethodTooLong, 501),
+        (UnsupportedVersion, 505),
+        (TargetTooLong, 414),
+        (InvalidTarget, 400),
+        (ConnectNotImplemented, 501),
+        (BareLineEnd, 400),
+        (WhitespaceBeforeField, 400),
+        (FoldedLine, 400),
+        (InvalidFieldName, 400),
+        (WhitespaceBeforeColon, 400),
+        (InvalidFieldValue, 400),
+        (HeaderSectionTooLarge, 431),
+        (MissingHost, 400),
+        (RepeatedHost, 400),
+        (InvalidHost, 400),
+        (InvalidContentLength, 400),
+        (RepeatedContentLength, 400),
+        (ConflictingLengths, 400),
+        (TransferEncodingInHttp10, 400),
+        (InvalidTransferEncoding, 400),
+        (UnsupportedTransferCoding, 501),
+        (InvalidChunk, 400),
+        (ChunkLineTooLong, 400),
+        (BodyTooLarge, 413),
+        (UnsupportedExpectation, 417)
+    ]
+
+    var failures = ""
+
+    for (rejection, code) in statuses:
+        if (response_status(rejection).code != code).or("${rejection}".length() < 20):
+            failures = "${failures} ${code}"
+
+    failures == ""
+
+
+private pure func test_a_bad_request_line_is_refused_when_its_byte_makes_it_certain() -> Bool:
+    (unmet([
+        ("GET /\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET\r\n\r\n", InvalidRequestLine),
+        ("GET  HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        (" GET / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("G@T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET /a b HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.1 \r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / http/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/a.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.10\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET /a\nb HTTP/1.1\r\n", BareLineEnd),
+        ("GET / HTTP/1.1\rHost: h", BareLineEnd),
+        ("GET / HTTP/1.1\nHost: h\n\n", BareLineEnd),
+        ("GET / HTTP/1.1\nHost: h\r\n\r\n", BareLineEnd),
+        ("\rGET / HTTP/1.1\r\n", BareLineEnd),
+        ("\nGET / HTTP/1.1\r\n", BareLineEnd)
+    ]) == "").and(head_shown("GET / HTTP/1.1") == "incomplete")
+
+
+private pure func test_a_line_end_fault_is_reported_on_the_byte_after_the_cr() -> Bool:
+    (head_shown("GET / HTTP/1.1\r") == "incomplete")
+        .and(refusal_of("GET / HTTP/1.1\rX") == Some(BareLineEnd))
+        .and(head_shown("GET / HTTP/1.1\r\nHost: h\r\n\r") == "incomplete")
+        .and(refusal_of("GET / HTTP/1.1\r\nHost: h\r\n\rX") == Some(BareLineEnd))
+        .and(head_shown("GET / HTTP/1.1\r\nHost: h\r\n") == "incomplete")
+        .and(head_shown("") == "incomplete")
+
+
+private pure func test_empty_lines_before_the_request_line_are_skipped() -> Bool:
+    text = "\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+    (head_shown(text) == "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${text.byte_length()} host=<h>")
+        .and(refusal_of("\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n") == Some(InvalidRequestLine))
+        .and(refusal_of("\r\n\nGET / HTTP/1.1\r\n\r\n") == Some(BareLineEnd))
+        .and(refusal_of("\r\n\rXGET / HTTP/1.1\r\n\r\n") == Some(BareLineEnd))
+        .and(
+            (
+                refusal(arrivals(["\r\n", "\r", "\n", "GET / HTTP/1.1\r\n"]))
+                == Some(InvalidRequestLine)
+            )
+        )
+        .and(refusal(arrivals(["\r\n", "\r", "X"])) == Some(BareLineEnd))
+        .and(
+            shown(arrivals(["\r\n", "GET / HTTP/1.1\r\nHost: h\r\n", "\r\n"])).starts_with(
+                "GET http://h/"
+            )
+        )
+
+
+private pure func test_versions() -> Bool:
+    (
+        differing([
+            (
+                "GET / HTTP/1.2\r\nHost: h\r\n\r\n",
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${"GET / HTTP/1.2\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "GET / HTTP/1.9\r\nHost: h\r\n\r\n",
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${"GET / HTTP/1.9\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            ("GET / HTTP/2.0\r\nHost: h\r\n\r\n", "rejected 505"),
+            ("GET / HTTP/0.9\r\n\r\n", "rejected 505"),
+            ("GET / http/1.1\r\nHost: h\r\n\r\n", "rejected 400")
+        ])
+        == ""
+    )
+
+
+private pure func test_a_bad_target_is_invalid() -> Bool:
+    (
+        unmet([
+            ("GET /a#b HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET /a%zz HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET a HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET /\u{E9} HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET /\u{1} HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET * HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("POST * HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET http://u@h/ HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET http://h/#f HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET ftp://h/ HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET http:///x HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET http:80 HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET example.com:80 HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("GET http://h:99999/ HTTP/1.1\r\nHost: h\r\n\r\n", InvalidTarget),
+            ("CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n", ConnectNotImplemented),
+            ("CONNECT / HTTP/1.1\r\nHost: h\r\n\r\n", ConnectNotImplemented),
+            ("CONNECT http://h/ HTTP/1.1\r\nHost: h\r\n\r\n", ConnectNotImplemented)
+        ])
+        == ""
+    )
+
+
+private pure func test_each_target_form_gives_its_target_uri() -> Bool:
+    ok = "no body continue=False persistent=True"
+
+    (
+        differing([
+            (
+                "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n",
+                "OPTIONS http://h HTTP/1.1 wide=True ${ok} used=${"OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "OPTIONS http://h HTTP/1.1\r\nHost: h\r\n\r\n",
+                "OPTIONS http://h HTTP/1.1 wide=True ${ok} used=${"OPTIONS http://h HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "OPTIONS http://h/ HTTP/1.1\r\nHost: h\r\n\r\n",
+                "OPTIONS http://h/ HTTP/1.1 wide=False ${ok} used=${"OPTIONS http://h/ HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "GET http://h HTTP/1.1\r\nHost: h\r\n\r\n",
+                "GET http://h/ HTTP/1.1 wide=False ${ok} used=${"GET http://h HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "GET http://h?q=1 HTTP/1.1\r\nHost: h\r\n\r\n",
+                "GET http://h/?q=1 HTTP/1.1 wide=False ${ok} used=${"GET http://h?q=1 HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "GET HTTP://H/P HTTP/1.1\r\nHost: h\r\n\r\n",
+                "GET http://h/P HTTP/1.1 wide=False ${ok} used=${"GET HTTP://H/P HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            ),
+            (
+                "GET //x?y HTTP/1.1\r\nHost: h\r\n\r\n",
+                "GET http://h//x?y HTTP/1.1 wide=False ${ok} used=${"GET //x?y HTTP/1.1\r\nHost: h\r\n\r\n".byte_length()} host=<h>"
+            )
+        ])
+        == ""
+    )
+
+
+private pure func test_secured_makes_the_target_uri_https() -> Bool:
+    text = "GET /x HTTP/1.1\r\nHost: h\r\n\r\n"
+
+    (shown(
+        text
+            .to_bytes()
+            .read_request_head(0, 0, True, DEFAULT_LIMITS)
+    ) == "GET https://h/x HTTP/1.1 wide=False no body continue=False persistent=True used=${text.byte_length()} host=<h>").and(
+        shown(
+            "OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n"
+                .to_bytes()
+                .read_request_head(0, 0, True, DEFAULT_LIMITS)
+        ).starts_with("OPTIONS https://h HTTP/1.1")
+    )
+
+
+private pure func test_host_is_validated_alone_before_any_join() -> Bool:
+    (
+        unmet([
+            ("GET / HTTP/1.1\r\n\r\n", MissingHost),
+            ("GET http://h/ HTTP/1.1\r\n\r\n", MissingHost),
+            ("OPTIONS * HTTP/1.1\r\n\r\n", MissingHost),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", RepeatedHost),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", RepeatedHost),
+            ("GET / HTTP/1.1\r\nHost: \r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: a.example/admin?\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: a.example?\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: a.example#\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: u@a.example\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: a b\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: [::1\r\n\r\n", InvalidHost),
+            ("GET /x HTTP/1.1\r\nHost: h:99999\r\n\r\n", InvalidHost),
+            ("GET http://t/ HTTP/1.1\r\nHost: a/b\r\n\r\n", InvalidHost)
+        ])
+        == ""
+    )
+
+
+private pure func test_host_on_http_1_0_is_needed_only_without_an_authority() -> Bool:
+    ok = "no body continue=False persistent=False"
+
+    (unmet([
+        ("GET / HTTP/1.0\r\n\r\n", MissingHost),
+        ("OPTIONS * HTTP/1.0\r\n\r\n", MissingHost),
+        ("GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", RepeatedHost),
+        ("GET http://t/ HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", RepeatedHost),
+        ("GET / HTTP/1.0\r\nHost: a/b\r\n\r\n", InvalidHost),
+        ("GET http://t/ HTTP/1.0\r\nHost: a/b\r\n\r\n", InvalidHost)
+    ]) == "").and(
+        (
+            differing([
+                (
+                    "GET http://t/p HTTP/1.0\r\n\r\n",
+                    "GET http://t/p HTTP/1.0 wide=False ${ok} used=${"GET http://t/p HTTP/1.0\r\n\r\n".byte_length()} "
+                ),
+                (
+                    "GET http://t/p HTTP/1.1\r\nHost: other\r\n\r\n",
+                    "GET http://t/p HTTP/1.1 wide=False no body continue=False persistent=True used=${"GET http://t/p HTTP/1.1\r\nHost: other\r\n\r\n".byte_length()} host=<other>"
+                )
+            ])
+            == ""
+        )
+    )
+
+
+private pure func test_field_faults_are_refused() -> Bool:
+    (
+        unmet([
+            ("GET / HTTP/1.1\r\n Host: h\r\n\r\n", WhitespaceBeforeField),
+            ("GET / HTTP/1.1\r\n\tHost: h\r\n\r\n", WhitespaceBeforeField),
+            (get("X: a\r\n b\r\n"), FoldedLine),
+            (get("X: a\r\n\tb\r\n"), FoldedLine),
+            (get(": x\r\n"), InvalidFieldName),
+            (get("A(B: c\r\n"), InvalidFieldName),
+            (get("Nocolon\r\n"), InvalidFieldName),
+            (get("A B: c\r\n"), InvalidFieldName),
+            (get("\u{E9}: c\r\n"), InvalidFieldName),
+            (get("X : a\r\n"), WhitespaceBeforeColon),
+            (get("X\t: a\r\n"), WhitespaceBeforeColon),
+            (get("X: a\u{0}b\r\n"), InvalidFieldValue),
+            (get("X: a\u{1}b\r\n"), InvalidFieldValue),
+            (get("X: a\u{7F}b\r\n"), InvalidFieldValue),
+            (get("X: a\nb: c\r\n"), BareLineEnd),
+            (get("X: a\rb: c\r\n"), BareLineEnd),
+            ("GET / HTTP/1.1\r\nHost: h\n\r\n", BareLineEnd),
+            ("GET / HTTP/1.1\r\nHost: h\r\n\n", BareLineEnd)
+        ])
+        == ""
+    )
+
+
+private pure func test_field_values_keep_obs_text_and_drop_surrounding_whitespace() -> Bool:
+    var raw: List[UInt8] = [233, 255]
+
+    text = (
+        "GET / HTTP/1.1\r\nHost: h\r\nX-Latin: caf".to_bytes()
+        + from_list(raw)
+        + "!\r\nX-Padded:  \t a  b \t \r\nX-Empty:\r\nX-Tab: a\tb\r\n\r\n".to_bytes()
+    )
+
+    match text.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _):
+            (head.get_field("x-latin") == Some("caf\u{E9}\u{FF}!"))
+                .and(head.get_field("x-padded") == Some("a  b"))
+                .and(head.get_field("x-empty") == Some(""))
+                .and(head.get_field("x-tab") == Some("a\tb"))
+        _:
+            False
+
+
+private pure func test_a_utf_8_field_value_is_recovered_from_its_code_points() -> Bool:
+    text = "GET / HTTP/1.1\r\nHost: h\r\nX-Name: caf\u{E9}\r\n\r\n".to_bytes()
+
+    value = match text.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _): head.get_field("x-name")
+        _: None
+
+    (value == Some("caf\u{C3}\u{A9}")).and(utf8_of("caf\u{C3}\u{A9}") == Some("caf\u{E9}"))
+
+
+private pure func test_field_lookup_ignores_case_and_keeps_order() -> Bool:
+    text = get("X-Name: first\r\nx-NAME: second\r\nOther: v\r\n")
+
+    match head_of(text, DEFAULT_LIMITS):
+        Complete(head, _):
+            (head.get_field("X-NAME") == Some("first"))
+                .and(head.get_field_values("x-name") == ["first", "second"])
+                .and(head.get_field("missing") == None)
+                .and(head.get_field_values("missing") == [])
+                .and(head.get_field("HOST") == Some("h"))
+                .and(
+                    (
+                        head.fields.map(pure func(field: Field) -> String: field.name)
+                        == ["host", "x-name", "x-name", "other"]
+                    )
+                )
+        _:
+            False
+
+
+private pure func test_both_length_fields_are_refused() -> Bool:
+    (
+        unmet([
+            (get("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"), ConflictingLengths),
+            (get("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"), ConflictingLengths),
+            (get("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"), ConflictingLengths)
+        ])
+        == ""
+    )
+
+
+private pure func test_a_repeated_or_malformed_content_length_is_refused() -> Bool:
+    (
+        unmet([
+            (get("Content-Length: 5\r\nContent-Length: 5\r\n"), RepeatedContentLength),
+            (get("Content-Length: 5\r\nContent-Length: 6\r\n"), RepeatedContentLength),
+            (get("Content-Length: 5, 5\r\n"), InvalidContentLength),
+            (get("Content-Length: \r\n"), InvalidContentLength),
+            (get("Content-Length: abc\r\n"), InvalidContentLength),
+            (get("Content-Length: -1\r\n"), InvalidContentLength),
+            (get("Content-Length: +1\r\n"), InvalidContentLength),
+            (get("Content-Length: 1.5\r\n"), InvalidContentLength),
+            (get("Content-Length: 0x10\r\n"), InvalidContentLength),
+            (get("Content-Length: 12345678901234567890x\r\n"), InvalidContentLength),
+            (get("Content-Length: 99999999999999999999\r\n"), BodyTooLarge)
+        ])
+        == ""
+    )
+
+
+private pure func test_a_length_too_large_for_int_does_not_wrap() -> Bool:
+    int_max = 9_223_372_036_854_775_807
+    unlimited: Limits = { DEFAULT_LIMITS | body_bytes = int_max }
+
+    (head_with(get("Content-Length: 9223372036854775807\r\n"), unlimited).contains(
+        "length 9223372036854775807"
+    ))
+        .and(head_with(get("Content-Length: 9223372036854775808\r\n"), unlimited) == "rejected 413")
+        .and(
+            head_with(get("Content-Length: 18446744073709551616\r\n"), unlimited) == "rejected 413"
+        )
+        .and(
+            (
+                head_with(get("Content-Length: 99999999999999999999\r\n"), DEFAULT_LIMITS)
+                == "rejected 413"
+            )
+        )
+        .and(
+            head_with(get("Content-Length: 0000000000000000000000005\r\n"), DEFAULT_LIMITS).contains(
+                "length 5"
+            )
+        )
+
+
+private pure func test_transfer_encoding_must_end_in_chunked_alone() -> Bool:
+    (
+        unmet([
+            (get("Transfer-Encoding: chunked, gzip\r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: gzip\r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: chunked;q=1\r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: chunked, chunked\r\n"), InvalidTransferEncoding),
+            (
+                get("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"),
+                InvalidTransferEncoding
+            ),
+            (
+                get("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"),
+                InvalidTransferEncoding
+            ),
+            (get("Transfer-Encoding: \r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: ,\r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: gzip, chunked\r\n"), UnsupportedTransferCoding),
+            (
+                get("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"),
+                UnsupportedTransferCoding
+            ),
+            (get("Transfer-Encoding: GZIP, Chunked\r\n"), UnsupportedTransferCoding),
+            (get_1_0("Transfer-Encoding: chunked\r\n"), TransferEncodingInHttp10),
+            (get_1_0("Transfer-Encoding: gzip\r\n"), TransferEncodingInHttp10)
+        ])
+        == ""
+    )
+
+
+private pure func test_content_length_and_chunked_framing_are_read() -> Bool:
+    (head_shown(get("Content-Length: 5\r\n")).contains("length 5"))
+        .and(head_shown(get("Content-Length: 0\r\n")).contains("length 0"))
+        .and(head_shown(get("Transfer-Encoding: chunked\r\n")).contains(" chunked "))
+        .and(head_shown(get("Transfer-Encoding: Chunked\r\n")).contains(" chunked "))
+        .and(head_shown(get("Transfer-Encoding: chunked,\r\n")).contains(" chunked "))
+        .and(head_shown(get("Transfer-Encoding: , chunked\r\n")).contains(" chunked "))
+        .and(
+            head_shown(get("Content-Length: 5\r\n"))
+                .contains(" no body ")
+                .not()
+        )
+        .and(head_shown(get("X: y\r\n")).contains(" no body "))
+
+
+private pure func test_expect_100_continue_is_reported_only_on_http_1_1_with_content() -> Bool:
+    (head_shown(get("Expect: 100-continue\r\nContent-Length: 5\r\n")).contains("continue=True"))
+        .and(
+            head_shown(get("Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n")).contains(
+                "continue=True"
+            )
+        )
+        .and(
+            head_shown(get("Expect: 100-CONTINUE\r\nContent-Length: 5\r\n")).contains(
+                "continue=True"
+            )
+        )
+        .and(head_shown(get("Expect: 100-continue\r\n")).contains("continue=False"))
+        .and(
+            head_shown(get("Expect: 100-continue\r\nContent-Length: 0\r\n")).contains(
+                "continue=False"
+            )
+        )
+        .and(
+            head_shown(get_1_0("Expect: 100-continue\r\nContent-Length: 5\r\n")).contains(
+                "continue=False"
+            )
+        )
+        .and(
+            head_shown(get_1_0("Expect: whatever\r\nContent-Length: 5\r\n")).contains(
+                "continue=False"
+            )
+        )
+        .and(
+            (
+                refusal_of(get("Expect: other\r\nContent-Length: 5\r\n"))
+                == Some(UnsupportedExpectation)
+            )
+        )
+        .and(refusal_of(get("Expect: 100-continue, other\r\n")) == Some(UnsupportedExpectation))
+        .and(refusal_of(get("Expect: other\r\n")) == Some(UnsupportedExpectation))
+        .and(response_status(UnsupportedExpectation).code == 417)
+
+
+private pure func test_persistence_follows_the_version_and_connection() -> Bool:
+    (
+        differing([
+            (
+                get(""),
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${get("").byte_length()} host=<h>"
+            ),
+            (
+                get("Connection: close\r\n"),
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=False used=${get("Connection: close\r\n").byte_length()} host=<h> connection=<close>"
+            ),
+            (
+                get("Connection: keep-alive\r\n"),
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${get("Connection: keep-alive\r\n").byte_length()} host=<h> connection=<keep-alive>"
+            ),
+            (
+                get("Connection: close, keep-alive\r\n"),
+                "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=False used=${get("Connection: close, keep-alive\r\n").byte_length()} host=<h> connection=<close, keep-alive>"
+            ),
+            (
+                get_1_0(""),
+                "GET http://h/ HTTP/1.0 wide=False no body continue=False persistent=False used=${get_1_0("").byte_length()} host=<h>"
+            ),
+            (
+                get_1_0("Connection: close\r\n"),
+                "GET http://h/ HTTP/1.0 wide=False no body continue=False persistent=False used=${get_1_0("Connection: close\r\n").byte_length()} host=<h> connection=<close>"
+            ),
+            (
+                get_1_0("Connection: Keep-Alive\r\n"),
+                "GET http://h/ HTTP/1.0 wide=False no body continue=False persistent=True used=${get_1_0("Connection: Keep-Alive\r\n").byte_length()} host=<h> connection=<Keep-Alive>"
+            ),
+            (
+                get_1_0("Connection: close, keep-alive\r\n"),
+                "GET http://h/ HTTP/1.0 wide=False no body continue=False persistent=False used=${get_1_0("Connection: close, keep-alive\r\n").byte_length()} host=<h> connection=<close, keep-alive>"
+            )
+        ])
+        == ""
+    )
+
+
+private pure func test_empty_list_elements_are_skipped() -> Bool:
+    (head_shown(get("Connection: , close\r\n")).contains("persistent=False"))
+        .and(head_shown(get("Connection: close,\r\n")).contains("persistent=False"))
+        .and(head_shown(get("Connection: ,,\r\n")).contains("persistent=True"))
+        .and(head_shown(get("Transfer-Encoding: chunked,\r\n")).contains(" chunked "))
+        .and(head_shown(get("Transfer-Encoding: ,chunked\r\n")).contains(" chunked "))
+
+
+-- A request whose header section is exactly `section_bytes` long (at least 16): the
+-- `Host` line, a filler line and the empty line.
+private pure func section_of(section_bytes: Int) -> String:
+    filler = repeated_text("a", section_bytes - 16)
+
+    "GET / HTTP/1.1\r\nHost: h\r\nX: ${filler}\r\n\r\n"
+
+
+private pure func test_the_header_section_limit_is_checked_at_its_bound() -> Bool:
+    at_bound: Limits = { DEFAULT_LIMITS | header_section_bytes = 100 }
+    below_bound: Limits = { DEFAULT_LIMITS | header_section_bytes = 99 }
+    text = section_of(100)
+    request_line = "GET / HTTP/1.1\r\n".byte_length()
+
+    (head_with(text, at_bound).contains("used=${request_line + 100}"))
+        .and(head_with(text, below_bound) == "rejected 431")
+        .and(
+            (
+                shown(
+                    text
+                        .to_bytes()
+                        .slice(0, request_line + 99)
+                        .read_request_head(0, 0, False, below_bound)
+                )
+                == "incomplete"
+            )
+        )
+        .and(
+            (
+                shown(
+                    text
+                        .to_bytes()
+                        .slice(0, request_line + 100)
+                        .read_request_head(0, 0, False, below_bound)
+                )
+                == "rejected 431"
+            )
+        )
+        .and(
+            head_with(get(""), { DEFAULT_LIMITS | header_section_bytes = 0 - 5 }) == "rejected 431"
+        )
+
+
+private pure func test_the_empty_line_before_the_request_line_counts_against_the_section_limit() -> Bool:
+    tight: Limits = { DEFAULT_LIMITS | header_section_bytes = 12 }
+    roomy: Limits = { DEFAULT_LIMITS | header_section_bytes = 13 }
+    text = "\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
+
+    (head_with(text, tight) == "rejected 431")
+        .and(head_with(text, roomy).starts_with("GET http"))
+        .and(
+            (
+                head_with(
+                    "\r\nGET / HTTP/1.1\r\n\r\n",
+                    { DEFAULT_LIMITS | header_section_bytes = 1 }
+                )
+                == "rejected 431"
+            )
+        )
+
+
+private pure func test_the_method_and_target_limits_are_checked_as_bytes_arrive() -> Bool:
+    short_method: Limits = { DEFAULT_LIMITS | method_bytes = 3 }
+    short_target: Limits = { DEFAULT_LIMITS | target_bytes = 4 }
+    long_target = "GET /${repeated_text("a", 8_001)}"
+
+    (head_with("GET / HTTP/1.1\r\nHost: h\r\n\r\n", short_method).starts_with("GET http"))
+        .and(head_with("POST / HTTP/1.1\r\nHost: h\r\n\r\n", short_method) == "rejected 501")
+        .and(head_with("POST", short_method) == "incomplete")
+        .and(head_with("POS", short_method) == "incomplete")
+        .and(
+            head_with("GET /abc HTTP/1.1\r\nHost: h\r\n\r\n", short_target).starts_with("GET http")
+        )
+        .and(head_with("GET /abcd HTTP/1.1\r\nHost: h\r\n\r\n", short_target) == "rejected 414")
+        .and(head_with("GET /abcd", short_target) == "incomplete")
+        .and(head_with("GET /abc", short_target) == "incomplete")
+        .and(
+            head_shown("GET /${repeated_text("a", 7_999)} HTTP/1.1\r\nHost: h\r\n\r\n").starts_with(
+                "GET http://h/aaaa"
+            )
+        )
+        .and(head_shown(long_target) == "incomplete")
+        .and(head_shown("${long_target}${repeated_text("a", 999)}") == "incomplete")
+        .and(
+            (
+                head_with("GET / HTTP/1.1\r\n\r\n", { DEFAULT_LIMITS | method_bytes = 0 - 1 })
+                == "rejected 501"
+            )
+        )
+
+
+private pure func test_the_largest_limits_do_not_wrap() -> Bool:
+    int_max = 9_223_372_036_854_775_807
+
+    unbounded: Limits = {
+        method_bytes = int_max,
+        target_bytes = int_max,
+        header_section_bytes = int_max,
+        body_bytes = int_max,
+        chunk_line_bytes = int_max
+    }
+
+    negative: Limits = { DEFAULT_LIMITS | body_bytes = 0 - int_max }
+
+    (head_with(get(""), unbounded).starts_with("GET http://h/ HTTP/1.1"))
+        .and(head_prefixes_agree(get("Content-Length: 4\r\n"), unbounded, True))
+        .and(
+            (
+                walk(Chunked, "2;a=b\r\nxy\r\n0\r\nT: v\r\n\r\n", unbounded).seen
+                == "<xy>end{t=<v>} used=${"2;a=b\r\nxy\r\n0\r\nT: v\r\n\r\n".byte_length()}"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "1\r\nx\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 0 - int_max, negative)
+                )
+                == "rejected 413"
+            )
+        )
+
+
+private pure func test_the_request_line_limits_apply_before_the_version_is_known() -> Bool:
+    short_method: Limits = { DEFAULT_LIMITS | method_bytes = 3 }
+
+    (refusal(head_of("POST / HTTP/2.0\r\n\r\n", short_method)) == Some(MethodTooLong)).and(
+        refusal_of("CONNECT / HTTP/2.0\r\n\r\n") == Some(UnsupportedVersion)
+    )
+
+
+-- Everything the head step reports for the text, then every proper prefix: each is
+-- incomplete or the whole text's result. `hinted` passes the length at the previous
+-- incomplete call, as a server does, and otherwise the hint is 0.
+private pure func head_prefixes_agree(text: String, limits: Limits, hinted: Bool) -> Bool:
+    data = text.to_bytes()
+    whole = shown(data.read_request_head(0, 0, False, limits))
+    var agree = whole != "incomplete"
+    var previous = 0
+
+    for size in 0..data.length():
+        hint = if hinted:
+            previous
+        else:
+            0
+
+        prefix = shown(
+            data
+                .slice(0, size)
+                .read_request_head(0, hint, False, limits)
+        )
+
+        if (prefix != "incomplete").and(prefix != whole):
+            agree = False
+            break
+
+        if prefix == "incomplete":
+            previous = size
+
+    agree
+
+
+-- Every prefix gives the same result with the true previous length and with 0.
+private pure func hint_changes_nothing(text: String, limits: Limits) -> String:
+    data = text.to_bytes()
+    var difference = ""
+    var previous = 0
+
+    for size in 0..(data.length() + 1):
+        prefix = data.slice(0, size)
+        hinted = shown(prefix.read_request_head(0, previous, False, limits))
+        plain = shown(prefix.read_request_head(0, 0, False, limits))
+
+        if hinted != plain:
+            difference = "${size}: [${hinted}] against [${plain}]"
+            break
+
+        if hinted == "incomplete":
+            previous = size
+
+    difference
+
+
+private pure func test_the_head_step_gives_the_same_result_one_byte_at_a_time() -> Bool:
+    chunked = "POST /up?x=1 HTTP/1.1\r\nHost: h:81\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+    request_line_fault = "GET /a#b HTTP/1.1\r\nHost: h\r\n\r\nGET / HTTP/1.1\r\n"
+    section_end_fault = "GET / HTTP/1.1\r\nContent-Length: 5\r\nX: y\r\n\r\n"
+    smuggling = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+    folded = "GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n"
+
+    (head_prefixes_agree(chunked, DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree(request_line_fault, DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree(section_end_fault, DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree(smuggling, DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree(folded, DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree("\r\n${chunked}", DEFAULT_LIMITS, True))
+        .and(head_prefixes_agree(chunked, DEFAULT_LIMITS, False))
+        .and(head_prefixes_agree(section_end_fault, DEFAULT_LIMITS, False))
+        .and(
+            head_prefixes_agree(
+                section_of(120),
+                { DEFAULT_LIMITS | header_section_bytes = 100 },
+                True
+            )
+        )
+        .and(
+            head_prefixes_agree(
+                "GET /abcd HTTP/1.1\r\n\r\n",
+                { DEFAULT_LIMITS | target_bytes = 3 },
+                True
+            )
+        )
+        .and(refusal_of(request_line_fault) == Some(InvalidTarget))
+        .and(refusal_of(section_end_fault) == Some(MissingHost))
+        .and(head_shown(section_end_fault) == "rejected 400")
+
+
+private pure func test_the_previous_length_hint_changes_only_when_the_parse_runs() -> Bool:
+    chunked = "POST /up?x=1 HTTP/1.1\r\nHost: h:81\r\nTransfer-Encoding: chunked\r\n\r\n"
+    bare_lf = "GET / HTTP/1.1\r\nHost: h\nX: y\r\n\r\n"
+    bare_cr = "GET / HTTP/1.1\r\nHost: h\rX: y\r\n\r\n"
+    section_end_fault = "GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"
+    garbage = "GET /a#b HTTP/1.1\r\nHost: h\r\n\r\nGET / HTTP/1.1\r\n"
+    greeting = "GET / HTTP/1.1\r\nHost: h\r\n\r\n".to_bytes()
+
+    differences = [
+        hint_changes_nothing(chunked, DEFAULT_LIMITS),
+        hint_changes_nothing(bare_lf, DEFAULT_LIMITS),
+        hint_changes_nothing(bare_cr, DEFAULT_LIMITS),
+        hint_changes_nothing(section_end_fault, DEFAULT_LIMITS),
+        hint_changes_nothing(garbage, DEFAULT_LIMITS),
+        hint_changes_nothing(section_of(120), { DEFAULT_LIMITS | header_section_bytes = 100 })
+    ].join("")
+
+    (differences == "")
+        .and(
+            shown(greeting.read_request_head(0, greeting.length() + 3, False, DEFAULT_LIMITS)).starts_with(
+                "GET http://h/"
+            )
+        )
+        .and(
+            shown(greeting.read_request_head(0, 0 - 5, False, DEFAULT_LIMITS)).starts_with(
+                "GET http://h/"
+            )
+        )
+        .and(describe(greeting, 0, 0).is_some())
+
+
+-- A fault with no CRLF or bare line end after it waits for the bound, which keeps
+-- the wait bounded.
+private pure func test_a_fault_with_no_line_end_is_reported_when_the_head_bound_is_passed() -> Bool:
+    long_method = repeated_text("A", 24_428)
+
+    (head_shown(long_method) == "incomplete")
+        .and(head_shown("${long_method}A") == "rejected 501")
+        .and(head_shown("GET /${repeated_text("a", 9_000)}") == "incomplete")
+        .and(head_shown("GET /${repeated_text("a", 24_500)}") == "rejected 414")
+
+
+-- A head of 255 field lines of 64 bytes, the longest the default limit allows.
+private pure func test_a_head_of_the_default_limit_fed_one_byte_at_a_time_agrees() -> Bool:
+    lines = repeated_text("X: ${repeated_text("a", 59)}\r\n", 255)
+    text = "GET / HTTP/1.1\r\nHost: h\r\n${lines}\r\n"
+
+    head_prefixes_agree(text, DEFAULT_LIMITS, True)
+
+
+-- Reads every part of a body, as the README's loop does; what it saw, and the first
+-- rejection.
+private record Walk {
+    seen: String,
+    refusal: Option[Rejection]
+}
+
+
+private pure func walk(framing: Framing, text: String, limits: Limits) -> Walk:
+    data = text.to_bytes()
+    var seen = ""
+    var offset = 0
+    var content_read = 0
+    var first_refusal: Option[Rejection] = None
+    var running = True
+
+    while running:
+        match data.read_body_part(offset, framing, content_read, limits):
+            Complete(Content(part), used):
+                seen = "${seen}<${part.to_text().get_or("?")}>"
+                offset = offset + used
+                content_read = content_read + part.length()
+            Complete(End(trailers), used):
+                seen = "${seen}end{${fields_shown(trailers)}} used=${offset + used}"
+                running = False
+            Incomplete:
+                seen = "${seen}incomplete"
+                running = False
+            Rejected(rejection):
+                seen = "${seen}refused"
+                first_refusal = Some(rejection)
+                running = False
+
+    { seen = seen, refusal = first_refusal }
+
+
+private pure func seen_in(framing: Framing, text: String) -> String:
+    walk(framing, text, DEFAULT_LIMITS).seen
+
+
+private pure func refusal_in(framing: Framing, text: String, limits: Limits) -> Option[Rejection]:
+    walk(framing, text, limits).refusal
+
+
+private pure func part_shown(outcome: ReadOutcome[BodyPart]) -> String:
+    match outcome:
+        Complete(Content(part), used): "content <${part.to_text().get_or("?")}> used=${used}"
+        Complete(End(trailers), used): "end{${fields_shown(trailers)}} used=${used}"
+        Incomplete: "incomplete"
+        Rejected(rejection): "rejected ${rejection.response_status().code}"
+
+
+private pure func body_prefixes_agree(framing: Framing, text: String, limits: Limits) -> Bool:
+    data = text.to_bytes()
+    whole = part_shown(data.read_body_part(0, framing, 0, limits))
+    var agree = whole != "incomplete"
+
+    for size in 0..data.length():
+        prefix = part_shown(
+            data
+                .slice(0, size)
+                .read_body_part(0, framing, 0, limits)
+        )
+
+        if (prefix != "incomplete").and(prefix != whole):
+            agree = False
+            break
+
+    agree
+
+
+private pure func test_a_chunked_body_reads_a_part_at_a_time_with_extensions_and_trailers() -> Bool:
+    body = "4;foo=bar\r\nWiki\r\n5 ; a = \"q\\\"x\" ;b\r\npedia\r\nA\r\n0123456789\r\n0;last\r\nExpires: Never\r\nX-Sum: 1\r\n\r\n"
+
+    (seen_in(Chunked, body) == "<Wiki><pedia><0123456789>end{expires=<Never> x-sum=<1>} used=${body.byte_length()}")
+        .and(seen_in(Chunked, "0\r\n\r\nGET /next") == "end{} used=5")
+        .and(
+            (
+                seen_in(Chunked, "1\r\nx\r\n0\r\n\r\nGET /next")
+                == "<x>end{} used=${"1\r\nx\r\n0\r\n\r\n".byte_length()}"
+            )
+        )
+
+
+private pure func test_a_chunk_is_returned_whole_or_not_at_all() -> Bool:
+    (seen_in(Chunked, "5\r\nhel") == "incomplete")
+        .and(seen_in(Chunked, "5\r\nhello") == "incomplete")
+        .and(seen_in(Chunked, "5\r\nhello\r") == "incomplete")
+        .and(seen_in(Chunked, "5\r\nhello\r\n") == "<hello>incomplete")
+        .and(seen_in(Chunked, "5") == "incomplete")
+        .and(seen_in(Chunked, "5;ext") == "incomplete")
+        .and(seen_in(Chunked, "5\r") == "incomplete")
+        .and(seen_in(Chunked, "") == "incomplete")
+        .and(seen_in(Chunked, "0\r\n") == "incomplete")
+        .and(seen_in(Chunked, "0\r\nX: y\r\n") == "incomplete")
+
+
+private pure func test_a_thousand_one_byte_chunks_are_read_one_part_each() -> Bool:
+    body = "${repeated_text("1\r\nx\r\n", 1_000)}0\r\n\r\n"
+
+    seen_in(Chunked, body) == "${repeated_text("<x>", 1_000)}end{} used=${body.byte_length()}"
+
+
+private pure func test_a_content_length_body_is_one_part() -> Bool:
+    (seen_in(Length(5), "hello") == "<hello>end{} used=5")
+        .and(seen_in(Length(5), "helloGET /next") == "<hello>end{} used=5")
+        .and(seen_in(Length(5), "hell") == "incomplete")
+        .and(seen_in(Length(5), "") == "incomplete")
+        .and(seen_in(Length(0), "") == "end{} used=0")
+        .and(seen_in(Length(0), "GET /next") == "end{} used=0")
+        .and(
+            (
+                part_shown(
+                    "hello"
+                        .to_bytes()
+                        .read_body_part(0, Length(5), 5, DEFAULT_LIMITS)
+                )
+                == "end{} used=0"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "lo"
+                        .to_bytes()
+                        .read_body_part(0, Length(5), 3, DEFAULT_LIMITS)
+                )
+                == "content <lo> used=2"
+            )
+        )
+
+
+private pure func test_a_request_without_content_ends_at_once() -> Bool:
+    (seen_in(NoBody, "") == "end{} used=0")
+        .and(seen_in(NoBody, "GET /next HTTP/1.1\r\n") == "end{} used=0")
+        .and(
+            (
+                part_shown(
+                    "x"
+                        .to_bytes()
+                        .read_body_part(0, NoBody, 0, { DEFAULT_LIMITS | body_bytes = 0 })
+                )
+                == "end{} used=0"
+            )
+        )
+
+
+private pure func test_two_pipelined_requests_are_read_from_one_buffer_by_offset() -> Bool:
+    first = "POST /one HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc"
+    second = "GET /two HTTP/1.1\r\nHost: h\r\n\r\n"
+    both = "${first}${second}".to_bytes()
+
+    match both.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, head_used):
+            match both.read_body_part(head_used, head.framing, 0, DEFAULT_LIMITS):
+                Complete(Content(part), part_used):
+                    after_part = head_used + part_used
+
+                    match both.read_body_part(after_part, head.framing, 3, DEFAULT_LIMITS):
+                        Complete(End(_), end_used):
+                            next_start = after_part + end_used
+
+                            next_head = both.read_request_head(
+                                next_start,
+                                next_start,
+                                False,
+                                DEFAULT_LIMITS
+                            )
+
+                            (part == "abc".to_bytes())
+                                .and(next_start == first.byte_length())
+                                .and(shown(next_head).starts_with("GET http://h/two HTTP/1.1"))
+                                .and(shown(next_head).contains("used=${second.byte_length()}"))
+                        _:
+                            False
+                _:
+                    False
+        _:
+            False
+
+
+-- Feeds the buffer one byte at a time, the head beginning at `start`, each call given
+-- the length at the previous incomplete one (`start` for the first): the first answer
+-- that is not incomplete, and how many bytes it took.
+private pure func bytewise_from(data: Bytes, start: Int) -> String:
+    var previous = start
+    var answer = "incomplete"
+
+    for size in start..(data.length() + 1):
+        now = shown(
+            data
+                .slice(0, size)
+                .read_request_head(start, previous, False, DEFAULT_LIMITS)
+        )
+
+        if now != "incomplete":
+            answer = "${now} after ${size - start}"
+            break
+
+        previous = size
+
+    answer
+
+
+private pure func test_a_second_request_on_a_kept_alive_connection_resets_the_hint_to_its_start() -> Bool:
+    first = "GET /one HTTP/1.1\r\nHost: h\r\n\r\n"
+    second = "GET /two HTTP/1.1\r\nHost: h\r\n\r\n"
+    both = "${first}${second}".to_bytes()
+    start = first.byte_length()
+    expected = "GET http://h/two HTTP/1.1 wide=False no body continue=False persistent=True used=${second.byte_length()} host=<h>"
+
+    (bytewise_from(both, start) == "${expected} after ${second.byte_length()}")
+        .and(bytewise_from(both, 0).starts_with("GET http://h/one"))
+        .and(shown(both.read_request_head(start, 0, False, DEFAULT_LIMITS)) == expected)
+        .and(
+            (
+                shown(both.read_request_head(start, both.length() + 9, False, DEFAULT_LIMITS))
+                == expected
+            )
+        )
+
+
+-- Chunks of one byte, read by offset: no call copies more than its own part.
+private pure func chunk_totals(count: Int) -> String:
+    data = "${repeated_text("1\r\nx\r\n", count)}0\r\n\r\n".to_bytes()
+    limits: Limits = { DEFAULT_LIMITS | body_bytes = count }
+    var offset = 0
+    var parts = 0
+    var content_read = 0
+    var running = True
+
+    while running:
+        match data.read_body_part(offset, Chunked, content_read, limits):
+            Complete(Content(part), used):
+                parts = parts + 1
+                content_read = content_read + part.length()
+                offset = offset + used
+            _:
+                running = False
+
+    "${parts} parts, ${content_read} bytes, read ${offset} of ${data.length()}"
+
+
+private pure func test_twenty_thousand_one_byte_chunks_are_read_by_offset() -> Bool:
+    chunk_totals(20_000) == "20000 parts, 20000 bytes, read 120000 of 120005"
+
+
+private pure func test_a_chunk_line_may_end_exactly_at_its_limit() -> Bool:
+    at_limit: Limits = { DEFAULT_LIMITS | chunk_line_bytes = 9 }
+
+    (refusal_in(Chunked, "1;a=\"b c\"\r\nx\r\n", at_limit) == None)
+        .and(refusal_in(Chunked, "1;a=\"b cd\"\r\nx\r\n", at_limit) == Some(ChunkLineTooLong))
+        .and(
+            (
+                seen_in(Chunked, "1;abcdefg\r\nx\r\n0\r\n\r\n")
+                == "<x>end{} used=${"1;abcdefg\r\nx\r\n0\r\n\r\n".byte_length()}"
+            )
+        )
+
+
+private pure func test_chunked_bodies_with_faults_are_refused() -> Bool:
+    cases: List[(String, Rejection)] = [
+        ("z\r\n", InvalidChunk),
+        ("\r\n", InvalidChunk),
+        ("5\nhello\r\n", BareLineEnd),
+        ("5\r\nhello\n\n", BareLineEnd),
+        ("5\r\nhelloXX", InvalidChunk),
+        ("5\r\nhello\rX", BareLineEnd),
+        ("5;\r\nhello\r\n", InvalidChunk),
+        ("5;=x\r\nhello\r\n", InvalidChunk),
+        ("5;a=\r\nhello\r\n", InvalidChunk),
+        ("5;a=\"b\r\nhello\r\n", InvalidChunk),
+        ("5;a=\"\\\u{0}\"\r\nhello\r\n", InvalidChunk),
+        ("5;a=\"\\\u{1}\"\r\nhello\r\n", InvalidChunk),
+        ("5;a b\r\nhello\r\n", InvalidChunk),
+        ("5;a \r\nhello\r\n", InvalidChunk),
+        ("5 x\r\nhello\r\n", InvalidChunk),
+        ("0\r\n X: y\r\n\r\n", FoldedLine),
+        ("0\r\nX: y\r\n z\r\n\r\n", FoldedLine),
+        ("0\r\nX : y\r\n\r\n", WhitespaceBeforeColon),
+        ("0\r\nX: y\n\r\n", BareLineEnd),
+        ("0\r\n: y\r\n\r\n", InvalidFieldName),
+        ("0\r\nX: \u{1}\r\n\r\n", InvalidFieldValue)
+    ]
+
+    var failures = ""
+
+    for (text, expected) in cases:
+        if refusal_in(Chunked, text, DEFAULT_LIMITS) != Some(expected):
+            failures = "${failures} [${text}]"
+
+    failures == ""
+
+
+private pure func test_chunk_sizes_are_checked_against_the_body_limit_digit_by_digit() -> Bool:
+    small: Limits = { DEFAULT_LIMITS | body_bytes = 5 }
+    none: Limits = { DEFAULT_LIMITS | body_bytes = 0 }
+    int_max = 9_223_372_036_854_775_807
+    unlimited: Limits = { DEFAULT_LIMITS | body_bytes = int_max }
+
+    (refusal_in(Chunked, "10000000000000000\r\n", DEFAULT_LIMITS) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "ffffffffffffffff\r\n", DEFAULT_LIMITS) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "FFFFFFFFFFFFFFFFFFFF", DEFAULT_LIMITS) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "100001", DEFAULT_LIMITS) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "100000", DEFAULT_LIMITS) == None)
+        .and(refusal_in(Chunked, "7fffffffffffffff\r\n", unlimited) == None)
+        .and(refusal_in(Chunked, "8000000000000000\r\n", unlimited) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "5\r\nhello\r\n0\r\n\r\n", small) == None)
+        .and(refusal_in(Chunked, "6\r\nhelloo\r\n", small) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "3\r\nabc\r\n3\r\nabc\r\n", small) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "1\r\na\r\n", none) == Some(BodyTooLarge))
+        .and(refusal_in(Chunked, "0\r\n\r\n", none) == None)
+        .and(response_status(BodyTooLarge).code == 413)
+        .and(
+            (
+                part_shown(
+                    "2\r\nab\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 4, small)
+                )
+                == "rejected 413"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "1\r\na\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 4, small)
+                )
+                == "content <a> used=6"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "1\r\na\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 4_000_000, small)
+                )
+                == "rejected 413"
+            )
+        )
+
+
+private pure func test_a_chunk_line_longer_than_its_limit_is_refused_at_the_first_byte_past() -> Bool:
+    short: Limits = { DEFAULT_LIMITS | chunk_line_bytes = 5 }
+    none: Limits = { DEFAULT_LIMITS | chunk_line_bytes = 1 }
+
+    (part_shown(
+        "1;a=b\r\nx\r\n"
+            .to_bytes()
+            .read_body_part(0, Chunked, 0, short)
+    ) == "content <x> used=10")
+        .and(
+            (
+                part_shown(
+                    "1;a=bc\r\nx\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 0, short)
+                )
+                == "rejected 400"
+            )
+        )
+        .and(refusal_in(Chunked, "1;a=bc\r\nx\r\n", short) == Some(ChunkLineTooLong))
+        .and(refusal_in(Chunked, "1;a=bc", short) == Some(ChunkLineTooLong))
+        .and(
+            (
+                part_shown(
+                    "1;a=b"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 0, short)
+                )
+                == "incomplete"
+            )
+        )
+        .and(refusal_in(Chunked, "1;\r\nx\r\n", none) == Some(ChunkLineTooLong))
+        .and(refusal_in(Chunked, "1\r\nx\r\n", none) == None)
+        .and(refusal_in(Chunked, "1;a=b\r\nx\r\n", none) == Some(ChunkLineTooLong))
+        .and(
+            (
+                refusal_in(Chunked, "1;a=${repeated_text("b", 5_000)}\r\nx\r\n", DEFAULT_LIMITS)
+                == Some(ChunkLineTooLong)
+            )
+        )
+        .and(response_status(ChunkLineTooLong).code == 400)
+
+
+private pure func test_a_trailer_section_is_limited_like_a_header_section() -> Bool:
+    tight: Limits = { DEFAULT_LIMITS | header_section_bytes = 8 }
+
+    (refusal_in(Chunked, "0\r\nX: y\r\n\r\n", tight) == None)
+        .and(refusal_in(Chunked, "0\r\nX: yz\r\n\r\n", tight) == Some(HeaderSectionTooLarge))
+        .and(refusal_in(Chunked, "0\r\nX: yzwvu", tight) == None)
+        .and(refusal_in(Chunked, "0\r\nX: yzwvuk", tight) == Some(HeaderSectionTooLarge))
+        .and(
+            (
+                refusal_in(Chunked, "0\r\nX: ${repeated_text("a", 20_000)}", DEFAULT_LIMITS)
+                == Some(HeaderSectionTooLarge)
+            )
+        )
+
+
+private pure func test_the_body_step_gives_the_same_result_one_byte_at_a_time() -> Bool:
+    full = "4;foo=bar\r\nWiki\r\n5\r\npedia\r\n0\r\nExpires: Never\r\n\r\n"
+    zero = "0;x=y\r\nA: b\r\nC: d\r\n\r\n"
+
+    (body_prefixes_agree(Chunked, full, DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Chunked, zero, DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Chunked, "5\r\nhello\r\nmore", DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Chunked, "5\r\nhello\n\n", DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Chunked, "100001\r\n", DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Chunked, "0\r\nX: y\r\n z\r\n\r\n", DEFAULT_LIMITS))
+        .and(body_prefixes_agree(Length(5), "hello!", DEFAULT_LIMITS))
+        .and(body_prefixes_agree(NoBody, "x", DEFAULT_LIMITS))
+        .and(
+            body_prefixes_agree(
+                Chunked,
+                "2;a=\"b\"\r\nxy\r\n0\r\n\r\n",
+                { DEFAULT_LIMITS | chunk_line_bytes = 7 }
+            )
+        )
+
+
+private pure func test_the_readmes_examples_run() -> Bool:
+    greeting = "GET /hello?name=blorp HTTP/1.1\r\nHost: example.com\r\n\r\n".to_bytes()
+    missing_host = "GET /hello HTTP/1.1\r\n\r\n".to_bytes()
+    request = "POST /echo HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n".to_bytes()
+
+    content = match request.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, used): content_of(head, request, used)
+        _: None
+
+    (describe(greeting, 0, 0) == Some("GET http://example.com/hello?name=blorp (53 bytes)"))
+        .and(describe(greeting.slice(0, 20), 0, 0) == None)
+        .and(
+            (
+                describe(missing_host, 0, 0)
+                == Some(
+                    "400: no Host field: an HTTP/1.1 request needs exactly one Host: host[:port]"
+                )
+            )
+        )
+        .and(content == Some("abcde".to_bytes()))
+        .and(
+            (
+                describe_arrivals([
+                    "GET /hello?name=blorp HTT".to_bytes(),
+                    "P/1.1\r\nHost: example.com\r".to_bytes(),
+                    "\n\r".to_bytes(),
+                    "\n".to_bytes()
+                ])
+                == Some("GET http://example.com/hello?name=blorp (53 bytes)")
+            )
+        )
+
+
+-- The head step reports a request-line fault when its parse runs (the section's end, a
+-- bare CR or LF, or the head's bound), not at the request line's CRLF: a deliberate
+-- cost of the linear step, so a server's timeout ends a request that stops early.
+private pure func test_a_request_line_fault_waits_for_the_section_to_end() -> Bool:
+    waiting = [
+        "GET /\r\n",
+        "GET / HTTPX\r\n",
+        "G@T / HTTP/1.1\r\n",
+        "GET /\u{E9} HTTP/1.1\r\n",
+        "GET / HTTP/3.0\r\n",
+        "GET / HTTP/3.0\r\nHost: h"
+    ]
+
+    var failures = ""
+
+    for text in waiting:
+        if (head_shown(text) != "incomplete").or(head_shown("${text}\r\n\r\n") == "incomplete"):
+            failures = "${failures} [${text}]"
+
+    (failures == "")
+        .and(head_shown("GET /\r\n") == "incomplete")
+        .and(refusal_of("GET /\r\n\r\n") == Some(InvalidRequestLine))
+        .and(refusal_of("GET / HTTPX\r\n\r\n") == Some(InvalidRequestLine))
+        .and(refusal_of("GET /\u{E9} HTTP/1.1\r\n\r\n") == Some(InvalidTarget))
+        .and(refusal_of("GET / HTTP/3.0\r\n\r\n") == Some(UnsupportedVersion))
+
+
+-- RFC 9112, section 6.1 and 6.3: framing is read from the field values as written, so
+-- no control character or look-alike space may make a `Transfer-Encoding` or
+-- `Content-Length` read differently by two recipients.
+private pure func test_framing_obfuscations_are_refused() -> Bool:
+    prefix = "POST / HTTP/1.1\r\nHost: h\r\n"
+
+    (
+        unmet([
+            ("${prefix}Transfer-Encoding:\u{B}chunked\r\n\r\n", InvalidFieldValue),
+            ("${prefix}Transfer-Encoding: chunked\u{B}\r\n\r\n", InvalidFieldValue),
+            ("${prefix}Transfer-Encoding: chunked\u{C}\r\n\r\n", InvalidFieldValue),
+            ("${prefix}Transfer-Encoding\u{B}: chunked\r\n\r\n", InvalidFieldName),
+            ("${prefix}Transfer-Encoding:\u{A0}chunked\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding: chunked\u{A0}\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding: chunk\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding: identity\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding: \"chunked\"\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding: chunked, identity\r\n\r\n", InvalidTransferEncoding),
+            (
+                "${prefix}Transfer-Encoding: chunked\r\nTransfer-Encoding: x\r\n\r\n",
+                InvalidTransferEncoding
+            ),
+            ("${prefix}content-length: 5\r\nCONTENT-LENGTH: 5\r\n\r\n", RepeatedContentLength),
+            ("${prefix}Content-Length: 5 5\r\n\r\n", InvalidContentLength),
+            ("${prefix}Content-Length: 5\u{A0}\r\n\r\n", InvalidContentLength),
+            ("${prefix}Content-Length: \u{663}\r\n\r\n", InvalidContentLength),
+            ("${prefix}Content-Length: \u{B}5\r\n\r\n", InvalidFieldValue),
+            (
+                "POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
+                TransferEncodingInHttp10
+            ),
+            (
+                "${prefix}Content-Length: 5\r\nExpect: y 100-continue\r\n\r\n",
+                UnsupportedExpectation
+            ),
+            (
+                "${prefix}Content-Length: 5\r\nExpect: 100-continue;x=1\r\n\r\n",
+                UnsupportedExpectation
+            )
+        ])
+        == ""
+    )
+
+
+-- The same sections' leniencies: optional whitespace around a value, a name's case, an
+-- empty list element, and a `Connection` option naming a field changes no framing.
+private pure func test_framing_spellings_that_are_valid_are_read() -> Bool:
+    prefix = "POST / HTTP/1.1\r\nHost: h\r\n"
+
+    (
+        framings([
+            ("${prefix}Transfer-Encoding:\r\nTransfer-Encoding: chunked\r\n\r\n", "chunked"),
+            ("${prefix}Transfer-Encoding:\tchunked\t\r\n\r\n", "chunked"),
+            ("${prefix}Transfer-Encoding:chunked\r\n\r\n", "chunked"),
+            ("${prefix}transfer-ENCODING: chunked\r\n\r\n", "chunked"),
+            ("${prefix}Content-Length:5\r\n\r\n", "length 5"),
+            ("${prefix}Content-Length:  5 \t\r\n\r\n", "length 5"),
+            ("${prefix}Connection: Content-Length\r\nContent-Length: 5\r\n\r\n", "length 5"),
+            (
+                "${prefix}Connection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "chunked"
+            )
+        ])
+        == ""
+    )
+
+
+private pure func test_expect_on_http_1_0_and_repeated_expectations() -> Bool:
+    http_1_0 = "POST / HTTP/1.0\r\nHost: h\r\nContent-Length: 5\r\n"
+    http_1_1 = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n"
+
+    (head_shown("${http_1_0}Expect: 100-continue\r\n\r\n").contains(
+        "continue=False persistent=False"
+    ))
+        .and(head_shown("${http_1_0}Expect: foo\r\n\r\n").contains("continue=False"))
+        .and(
+            head_shown("${http_1_1}Expect: 100-continue\r\nExpect: 100-continue\r\n\r\n").contains(
+                "continue=True"
+            )
+        )
+        .and(
+            head_shown("${http_1_1}Expect: 100-continue, 100-continue\r\n\r\n").contains(
+                "continue=True"
+            )
+        )
+
+
+-- RFC 9112, section 3.2 and RFC 3986: a target is a path and query of URI characters;
+-- `//` stays a path; and the version string is exactly `HTTP/` digit `.` digit.
+private pure func test_target_and_version_edge_cases() -> Bool:
+    tail = " HTTP/1.1\r\nHost: h\r\n\r\n"
+
+    (unmet([
+        ("GET /a|b${tail}", InvalidTarget),
+        ("GET /a{b}${tail}", InvalidTarget),
+        ("GET /a\\b${tail}", InvalidTarget),
+        ("GET /a\"b${tail}", InvalidTarget),
+        ("GET /a<b${tail}", InvalidTarget),
+        ("GET /a[b]${tail}", InvalidTarget),
+        ("GET /a^b${tail}", InvalidTarget),
+        ("GET /a%2${tail}", InvalidTarget),
+        ("GET /?a=b\tc${tail}", InvalidTarget),
+        ("GET /a\u{0}b${tail}", InvalidTarget),
+        ("GET http://@h/${tail}", InvalidTarget),
+        ("GET http://:80/${tail}", InvalidTarget),
+        ("GET http:/h/${tail}", InvalidTarget),
+        ("GET http://h:abc/${tail}", InvalidTarget),
+        ("GET / HTTP/1.1x\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/01.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.01\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/ 1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("GET / HTTP/1.1\u{0}\r\nHost: h\r\n\r\n", InvalidRequestLine),
+        ("G\u{0}T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine)
+    ]) == "")
+        .and(
+            head_shown("GET //evil.example/x${tail}").starts_with(
+                "GET http://h//evil.example/x HTTP/1.1"
+            )
+        )
+        .and(head_shown("get /${tail}").starts_with("get http://h/ HTTP/1.1"))
+        .and(head_shown("GET http://h:/${tail}").starts_with("GET http://h/ HTTP/1.1"))
+        .and(head_shown("GET / HTTP/1.1\r\nHost: h,h\r\n\r\n").starts_with("GET http://h,h/"))
+        .and(head_shown("GET / HTTP/1.1\r\nHost: %41\r\n\r\n").starts_with("GET http://%41/"))
+        .and(head_shown("GET / HTTP/1.1\r\nHost: h:\r\n\r\n").starts_with("GET http://h/"))
+
+
+-- RFC 9112, section 7.1: a chunk-size line is hexadecimal digits and then extensions,
+-- and a size is its value, so leading zeros are any number within the line's limit.
+private pure func test_chunk_size_lines_and_leading_zeros() -> Bool:
+    cases: List[(String, Rejection)] = [
+        (" 5\r\nhello\r\n", InvalidChunk),
+        ("\t5\r\nhello\r\n", InvalidChunk),
+        ("5 \r\nhello\r\n", InvalidChunk),
+        ("+5\r\nhello\r\n", InvalidChunk),
+        ("0x5\r\nhello\r\n", InvalidChunk),
+        ("g\r\nhello\r\n", InvalidChunk),
+        ("5_\r\nhello\r\n", InvalidChunk),
+        ("${repeated_text("0", 2_000)}5\r\nhello\r\n", ChunkLineTooLong),
+        ("${repeated_text("0", 1_024)}5\r\nhello\r\n", ChunkLineTooLong)
+    ]
+
+    var failures = ""
+
+    for (text, expected) in cases:
+        if refusal_in(Chunked, text, DEFAULT_LIMITS) != Some(expected):
+            failures = "${failures} [${text.slice(0, 12)}]"
+
+    (failures == "")
+        .and(
+            seen_in(Chunked, "${repeated_text("0", 1_000)}5\r\nhello\r\n0\r\n\r\n").starts_with(
+                "<hello>end{}"
+            )
+        )
+        .and(seen_in(Chunked, "${repeated_text("0", 1_023)}\r\n\r\n").starts_with("end{}"))
+        .and(seen_in(Chunked, "0000000000000005\r\nhello\r\n").starts_with("<hello>"))
+        .and(seen_in(Chunked, "00000000000000005\r\nhello\r\n").starts_with("<hello>"))
+        .and(
+            (
+                refusal_in(Chunked, "${repeated_text("0", 30)}100001\r\n", DEFAULT_LIMITS)
+                == Some(BodyTooLarge)
+            )
+        )
+        .and(response_status(ChunkLineTooLong).code == 400)
+
+
+-- RFC 9112, section 7.1.1 and RFC 9110, section 5.6.4: extensions are `;` name and an
+-- optional token or quoted-string value, with optional whitespace around `=`; a line end
+-- inside one is a bare CR or LF, not a chunk fault.
+private pure func test_chunk_extension_edge_cases() -> Bool:
+    valid = [
+        "5;a=\"x\"\r\nhello\r\n",
+        "5;a=\"x\\\"y\"\r\nhello\r\n",
+        "5;a=\"x;y\"\r\nhello\r\n",
+        "5;a;b=c\r\nhello\r\n",
+        "5;a=b;c=d\r\nhello\r\n",
+        "5;a=\tb\r\nhello\r\n"
+    ]
+
+    var failures = ""
+
+    for text in valid:
+        if (refusal_in(Chunked, text, DEFAULT_LIMITS) != None).or(
+            seen_in(Chunked, text)
+                .starts_with("<hello>")
+                .not()
+        ):
+            failures = "${failures} [${text}]"
+
+    cases: List[(String, Rejection)] = [
+        ("5;a\nb\r\nhello\r\n", BareLineEnd),
+        ("5;a=b\rc\r\nhello\r\n", BareLineEnd),
+        ("5;a=\"x\ny\"\r\nhello\r\n", BareLineEnd),
+        ("5;a=\"x\r\ny\"\r\nhello\r\n", InvalidChunk),
+        ("5;a=\"x\r\nhello\r\n", InvalidChunk),
+        ("5;;a\r\nhello\r\n", InvalidChunk),
+        ("5;a;\r\nhello\r\n", InvalidChunk),
+        ("5;a=b c\r\nhello\r\n", InvalidChunk),
+        ("5;a\u{7F}=b\r\nhello\r\n", InvalidChunk),
+        ("5;a=\u{0}\r\nhello\r\n", InvalidChunk)
+    ]
+
+    for (text, expected) in cases:
+        if refusal_in(Chunked, text, DEFAULT_LIMITS) != Some(expected):
+            failures = "${failures} [${text}]"
+
+    failures == ""
+
+
+-- RFC 9112, section 2.2 and 7.1: a line end that is not CRLF is a `BareLineEnd`
+-- wherever it stands outside the content: after chunk data, on the last chunk, in the
+-- trailer. A wrong terminator that is no line end is `InvalidChunk`.
+private pure func test_chunk_terminators_and_trailers() -> Bool:
+    cases: List[(String, Rejection)] = [
+        ("5\r\nhello\n\r", BareLineEnd),
+        ("5\r\nhello\n\r\n", BareLineEnd),
+        ("5\r\nhello\r\r\n", BareLineEnd),
+        ("5\r\nhelloXX", InvalidChunk),
+        ("0\r\n\n", BareLineEnd),
+        ("0\n\n", BareLineEnd),
+        ("0\r\r\n\r\n", BareLineEnd),
+        ("0\r\nX: y\r\n\n", BareLineEnd),
+        ("0\r\nX\r\n\r\n", InvalidFieldName),
+        ("0\r\nX: \u{0}\r\n\r\n", InvalidFieldValue)
+    ]
+
+    var failures = ""
+
+    for (text, expected) in cases:
+        if refusal_in(Chunked, text, DEFAULT_LIMITS) != Some(expected):
+            failures = "${failures} [${text}]"
+
+    (failures == "")
+        .and(
+            (
+                part_shown(
+                    "5\r\n0\r\n\r\n\r\n0\r\n\r\n"
+                        .to_bytes()
+                        .read_body_part(0, Chunked, 0, DEFAULT_LIMITS)
+                )
+                == "content <0\r\n\r\n> used=10"
+            )
+        )
+        .and(
+            (
+                seen_in(Chunked, "0\r\nContent-Length: 5\r\n\r\n")
+                == "end{content-length=<5>} used=${"0\r\nContent-Length: 5\r\n\r\n".byte_length()}"
+            )
+        )
+        .and(
+            seen_in(Chunked, "0\r\nTransfer-Encoding: chunked\r\nHost: evil\r\n\r\n").starts_with(
+                "end{transfer-encoding=<chunked> host=<evil>}"
+            )
+        )
+        .and(seen_in(Chunked, "0\r\nX: \u{E9}\r\n\r\n").starts_with("end{x=<\u{C3}\u{A9}>}"))
+
+
+-- The offset and the hint are clamped, so a wrong value cannot read outside the buffer
+-- or skip bytes that were never scanned.
+private pure func test_start_and_hint_clamps() -> Bool:
+    request = "GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+    padded = "xx${request}".to_bytes()
+    plain = request.to_bytes()
+    length = request.byte_length()
+
+    (shown(padded.read_request_head(2, 2, False, DEFAULT_LIMITS)).contains("used=${length}"))
+        .and(shown(plain.read_request_head(99, 99, False, DEFAULT_LIMITS)) == "incomplete")
+        .and(
+            shown(plain.read_request_head(0, 9_999, False, DEFAULT_LIMITS)).contains(
+                "used=${length}"
+            )
+        )
+        .and(
+            shown(plain.read_request_head(0, 33, False, DEFAULT_LIMITS)).contains("used=${length}")
+        )
+        .and(
+            shown(plain.read_request_head(0 - 4, 0, False, DEFAULT_LIMITS)).contains(
+                "used=${length}"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "hello"
+                        .to_bytes()
+                        .read_body_part(99, Length(5), 0, DEFAULT_LIMITS)
+                )
+                == "incomplete"
+            )
+        )
+        .and(
+            (
+                part_shown(
+                    "hello"
+                        .to_bytes()
+                        .read_body_part(0 - 3, Length(5), 0, DEFAULT_LIMITS)
+                )
+                == "content <hello> used=5"
+            )
+        )
+
+
+TESTS: TestSuite = {
+    description = "http",
+    tests = [
+        ("RFC 9112 examples read", test_rfc_9112_examples_read),
+        ("a head reports every part", test_a_head_reports_every_part),
+        ("every rejection maps to its status", test_every_rejection_maps_to_its_status),
+        (
+            "a bad request line is refused when its byte makes it certain",
+            test_a_bad_request_line_is_refused_when_its_byte_makes_it_certain
+        ),
+        (
+            "a line end fault is reported on the byte after the CR",
+            test_a_line_end_fault_is_reported_on_the_byte_after_the_cr
+        ),
+        (
+            "one empty line before the request line is skipped and a second is refused",
+            test_empty_lines_before_the_request_line_are_skipped
+        ),
+        ("versions", test_versions),
+        ("a bad target is invalid", test_a_bad_target_is_invalid),
+        ("each target form gives its target URI", test_each_target_form_gives_its_target_uri),
+        ("secured makes the target URI https", test_secured_makes_the_target_uri_https),
+        ("Host is validated alone before any join", test_host_is_validated_alone_before_any_join),
+        (
+            "Host on HTTP/1.0 is needed only without an authority",
+            test_host_on_http_1_0_is_needed_only_without_an_authority
+        ),
+        ("field faults are refused", test_field_faults_are_refused),
+        (
+            "field values keep obs-text and drop surrounding whitespace",
+            test_field_values_keep_obs_text_and_drop_surrounding_whitespace
+        ),
+        (
+            "a UTF-8 field value is recovered from its code points",
+            test_a_utf_8_field_value_is_recovered_from_its_code_points
+        ),
+        (
+            "field lookup ignores case and keeps order",
+            test_field_lookup_ignores_case_and_keeps_order
+        ),
+        ("both length fields are refused", test_both_length_fields_are_refused),
+        (
+            "a repeated or malformed Content-Length is refused",
+            test_a_repeated_or_malformed_content_length_is_refused
+        ),
+        ("a length too large for Int does not wrap", test_a_length_too_large_for_int_does_not_wrap),
+        (
+            "Transfer-Encoding must end in chunked alone",
+            test_transfer_encoding_must_end_in_chunked_alone
+        ),
+        (
+            "Content-Length and chunked framing are read",
+            test_content_length_and_chunked_framing_are_read
+        ),
+        (
+            "Expect 100-continue is reported only on HTTP/1.1 with content",
+            test_expect_100_continue_is_reported_only_on_http_1_1_with_content
+        ),
+        (
+            "persistence follows the version and Connection",
+            test_persistence_follows_the_version_and_connection
+        ),
+        ("empty list elements are skipped", test_empty_list_elements_are_skipped),
+        (
+            "the header section limit is checked at its bound",
+            test_the_header_section_limit_is_checked_at_its_bound
+        ),
+        (
+            "the empty line before the request line counts against the section limit",
+            test_the_empty_line_before_the_request_line_counts_against_the_section_limit
+        ),
+        (
+            "the method and target limits are checked as bytes arrive",
+            test_the_method_and_target_limits_are_checked_as_bytes_arrive
+        ),
+        ("the largest limits do not wrap", test_the_largest_limits_do_not_wrap),
+        (
+            "the request line limits apply before the version is known",
+            test_the_request_line_limits_apply_before_the_version_is_known
+        ),
+        (
+            "the head step gives the same result one byte at a time",
+            test_the_head_step_gives_the_same_result_one_byte_at_a_time
+        ),
+        (
+            "the previous length hint changes only when the parse runs",
+            test_the_previous_length_hint_changes_only_when_the_parse_runs
+        ),
+        (
+            "a fault with no line end is reported when the head bound is passed",
+            test_a_fault_with_no_line_end_is_reported_when_the_head_bound_is_passed
+        ),
+        (
+            "a head of the default limit fed one byte at a time agrees",
+            test_a_head_of_the_default_limit_fed_one_byte_at_a_time_agrees
+        ),
+        (
+            "a chunked body reads a part at a time with extensions and trailers",
+            test_a_chunked_body_reads_a_part_at_a_time_with_extensions_and_trailers
+        ),
+        ("a chunk is returned whole or not at all", test_a_chunk_is_returned_whole_or_not_at_all),
+        (
+            "a thousand one-byte chunks are read one part each",
+            test_a_thousand_one_byte_chunks_are_read_one_part_each
+        ),
+        ("a Content-Length body is one part", test_a_content_length_body_is_one_part),
+        ("a request without content ends at once", test_a_request_without_content_ends_at_once),
+        (
+            "two pipelined requests are read from one buffer by offset",
+            test_two_pipelined_requests_are_read_from_one_buffer_by_offset
+        ),
+        ("chunked bodies with faults are refused", test_chunked_bodies_with_faults_are_refused),
+        (
+            "chunk sizes are checked against the body limit digit by digit",
+            test_chunk_sizes_are_checked_against_the_body_limit_digit_by_digit
+        ),
+        (
+            "a chunk line longer than its limit is refused at the first byte past",
+            test_a_chunk_line_longer_than_its_limit_is_refused_at_the_first_byte_past
+        ),
+        (
+            "a trailer section is limited like a header section",
+            test_a_trailer_section_is_limited_like_a_header_section
+        ),
+        (
+            "the body step gives the same result one byte at a time",
+            test_the_body_step_gives_the_same_result_one_byte_at_a_time
+        ),
+        (
+            "a second request on a kept-alive connection resets the hint to its start",
+            test_a_second_request_on_a_kept_alive_connection_resets_the_hint_to_its_start
+        ),
+        (
+            "twenty thousand one-byte chunks are read by offset",
+            test_twenty_thousand_one_byte_chunks_are_read_by_offset
+        ),
+        (
+            "a chunk line may end exactly at its limit",
+            test_a_chunk_line_may_end_exactly_at_its_limit
+        ),
+        (
+            "a request line fault waits for the section to end",
+            test_a_request_line_fault_waits_for_the_section_to_end
+        ),
+        ("framing obfuscations are refused", test_framing_obfuscations_are_refused),
+        (
+            "framing spellings that are valid are read",
+            test_framing_spellings_that_are_valid_are_read
+        ),
+        (
+            "Expect on HTTP/1.0 and repeated expectations",
+            test_expect_on_http_1_0_and_repeated_expectations
+        ),
+        ("target and version edge cases", test_target_and_version_edge_cases),
+        ("chunk size lines and leading zeros", test_chunk_size_lines_and_leading_zeros),
+        ("chunk extension edge cases", test_chunk_extension_edge_cases),
+        ("chunk terminators and trailers", test_chunk_terminators_and_trailers),
+        ("start and hint clamps", test_start_and_hint_clamps),
+        ("the README's examples run", test_the_readmes_examples_run)
+    ]
+}

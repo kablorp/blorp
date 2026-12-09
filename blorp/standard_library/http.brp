@@ -1,0 +1,1592 @@
+-- HTTP/1.1 requests, RFC 9112 strictly, over `Bytes` and without a socket:
+-- `read_request_head` reads a request's request line and header section, and
+-- `read_body_part` reads its content one part at a time, from the bytes a connection
+-- has delivered so far. Each step gives the value and the bytes it used, a need for
+-- more bytes, or a `Rejection` that names the status to answer. Not here: writing a
+-- response, reading a response, HTTP/2, and the `CONNECT` method. Import it as
+-- `http: read_request_head, read_body_part, response_status`.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    bytes: Bytes, from_list, String methods
+    list: List methods, repeat
+    order: max, min
+    string: String methods, from_codepoint
+    uint8: UInt8 methods
+    url: Url, to_url
+
+
+---
+How a request's body is framed (RFC 9112, section 6.3).
+---
+fixed union Framing:
+    -- Neither `Transfer-Encoding` nor `Content-Length`: no content.
+    NoBody
+    -- `Content-Length`: exactly this many bytes, already checked against the limit.
+    Length(Int)
+    -- `Transfer-Encoding` ending in `chunked` (section 7.1).
+    Chunked
+
+
+---
+The protocol version. `HTTP/1.x` for x above 1 reads as 1.1 (RFC 9110, section 6.2).
+---
+fixed union Version:
+    Http10
+    Http11
+
+
+---
+A field (RFC 9110, section 5). The name is a token, lowercased, since names ignore
+case; the value excludes surrounding whitespace. A value byte from 0x80 to 0xFF
+(`obs-text`) becomes the code point of the same number (ISO-8859-1), so no byte is
+lost and the writer can write it back; section 5.5 says to treat such bytes as
+opaque.
+---
+private_create record Field {
+    name: String,
+    value: String
+}
+
+
+---
+A status code from 100 to 599 (RFC 9110, section 15). Only this module builds one
+in this landing; the writer adds a checked constructor and reason phrases.
+---
+private_create record Status {
+    code: Int
+}
+
+
+---
+A request's head: what the reader read before the content.
+---
+private_create record RequestHead {
+    -- As written, since methods are case-sensitive (RFC 9110, section 9.1): "GET".
+    method: String,
+    -- The target URI (RFC 9112, section 3.3). Its path is never empty except when
+    -- `is_server_wide` is True.
+    target: Url,
+    version: Version,
+    -- In order, repeats kept, `Host` included.
+    fields: List[Field],
+    framing: Framing,
+    -- `Expect: 100-continue` on an HTTP/1.1 request with content, which is neither
+    -- `NoBody` nor `Length(0)`: answer 100, or a final status, before reading the
+    -- content (RFC 9110, section 10.1.1).
+    expects_continue: Bool,
+    -- Whether the connection stays open after this exchange (section 9.3).
+    persistent: Bool
+}
+
+
+---
+One part of a request's content, in order.
+---
+union BodyPart:
+    -- The next run of content: a whole chunk, or a whole `Content-Length` body.
+    Content(Bytes)
+    -- The end of the content, with a chunked body's trailer fields (section 7.1.2),
+    -- apart from the head's; empty otherwise. Trailer fields never govern framing, and
+    -- are returned as read: a server must not merge `Content-Length`,
+    -- `Transfer-Encoding` or `Host` from them into the head (RFC 9110, section 6.5.1).
+    End(List[Field])
+
+
+---
+How far the reader may go. The body step checks each limit as bytes arrive. The head
+step checks them when its full parse runs: when the header section ends, when a bare
+CR or LF arrives, or when the head passes its bound, so a head cannot grow past the
+limits without an answer. A limit below 0 acts as 0.
+---
+record Limits {
+    -- Longer is 501 (section 3).
+    method_bytes: Int,
+    -- Longer is 414 (section 3).
+    target_bytes: Int,
+    -- The header section, from the byte after the request line's CRLF through the
+    -- empty line's CRLF, with any empty lines before the request line; also each
+    -- trailer section. Larger is 431 (RFC 6585, section 5).
+    header_section_bytes: Int,
+    -- All content; more is 413 (RFC 9110, section 15.5.14). 0 allows no content.
+    body_bytes: Int,
+    -- One chunk's size line, from its first digit to the CR: the size digits, leading
+    -- zeros included, and the extensions (section 7.1.1); longer is 400, and 0 refuses
+    -- every chunk, the last one included.
+    chunk_line_bytes: Int
+}
+
+
+-- The request line of at least 8,000 octets that section 3 recommends supporting, a
+-- header section of 16 KiB, and a megabyte of content.
+DEFAULT_LIMITS: Limits = {
+    method_bytes = 32,
+    target_bytes = 8_000,
+    header_section_bytes = 16_384,
+    body_bytes = 1_048_576,
+    chunk_line_bytes = 1_024
+}
+
+
+---
+Why a request is refused, in the order a request meets them. `response_status` gives
+the status to answer, and `"${rejection}"` says what to fix, for the server's log.
+---
+fixed union Rejection:
+    -- Not method SP target SP version CRLF, or a version that is not `HTTP/` digit
+    -- `.` digit.
+    InvalidRequestLine
+    MethodTooLong
+    UnsupportedVersion
+    TargetTooLong
+    -- No target form fits, or the target holds a fragment, user info or a non-ASCII
+    -- byte, or is `*` without `OPTIONS`, or is absolute-form with a scheme other than
+    -- `http` and `https`, no authority or an empty host.
+    InvalidTarget
+    ConnectNotImplemented
+    -- A CR or LF outside the content that is not part of CRLF, in a value included.
+    BareLineEnd
+    WhitespaceBeforeField
+    FoldedLine
+    InvalidFieldName
+    WhitespaceBeforeColon
+    InvalidFieldValue
+    HeaderSectionTooLarge
+    MissingHost
+    RepeatedHost
+    InvalidHost
+    InvalidContentLength
+    RepeatedContentLength
+    ConflictingLengths
+    TransferEncodingInHttp10
+    InvalidTransferEncoding
+    UnsupportedTransferCoding
+    -- A bad size, extension or line end in a chunked body.
+    InvalidChunk
+    ChunkLineTooLong
+    BodyTooLarge
+    UnsupportedExpectation
+
+
+---
+One step's result: the value and the bytes it used, a need for more bytes, or a
+rejection. A server calls the step again when more bytes arrive.
+---
+union ReadOutcome[t]:
+    Complete(t, Int)
+    Incomplete
+    Rejected(Rejection)
+
+
+implements Stringable for Version:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Http10: "HTTP/1.0"
+            Http11: "HTTP/1.1"
+
+
+implements Stringable for Rejection:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidRequestLine:
+                "invalid request line: write METHOD SP target SP HTTP/1.1 and end the line with CRLF"
+            MethodTooLong:
+                "the method is longer than the limit: methods are short tokens such as GET"
+            UnsupportedVersion:
+                "unsupported HTTP version: only HTTP/1.0 and HTTP/1.1 are read"
+            TargetTooLong:
+                "the request target is longer than the limit: shorten the path and query, or raise target_bytes"
+            InvalidTarget:
+                "invalid request target: write /path?query, a full http or https URL without user info or fragment, or * after OPTIONS"
+            ConnectNotImplemented:
+                "CONNECT is not implemented: this server does not tunnel"
+            BareLineEnd:
+                "a CR or LF is not part of CRLF: end every line with CRLF"
+            WhitespaceBeforeField:
+                "a field line starts with whitespace: start a field line at its name"
+            FoldedLine:
+                "a field line continues the one before it: obs-fold is refused, so put each field on one line"
+            InvalidFieldName:
+                "invalid field name: a name is one or more token characters, as Content-Length"
+            WhitespaceBeforeColon:
+                "whitespace before the colon: write Name: value with no space before the colon"
+            InvalidFieldValue:
+                "a field value holds a control character: only tab and printable characters are allowed"
+            HeaderSectionTooLarge:
+                "the header section is larger than the limit: send fewer or shorter fields, or raise header_section_bytes"
+            MissingHost:
+                "no Host field: an HTTP/1.1 request needs exactly one Host: host[:port]"
+            RepeatedHost:
+                "more than one Host field: send exactly one"
+            InvalidHost:
+                "invalid Host: write host[:port] with no user info, path, query or fragment"
+            InvalidContentLength:
+                "invalid Content-Length: it is one number written in digits"
+            RepeatedContentLength:
+                "Content-Length is given twice: send it once, even with equal values"
+            ConflictingLengths:
+                "both Transfer-Encoding and Content-Length: send only one, as a body has one length"
+            TransferEncodingInHttp10:
+                "Transfer-Encoding in an HTTP/1.0 request: use Content-Length, or HTTP/1.1"
+            InvalidTransferEncoding:
+                "invalid Transfer-Encoding: the final coding must be chunked, given once and with no parameters"
+            UnsupportedTransferCoding:
+                "unsupported transfer coding: only chunked is implemented"
+            InvalidChunk:
+                "invalid chunked body: write each chunk as hex-size CRLF data CRLF, ending in 0 CRLF CRLF"
+            ChunkLineTooLong:
+                "a chunk size line is longer than the limit: drop the extension and leading zeros, or raise chunk_line_bytes"
+            BodyTooLarge:
+                "the body is larger than the limit: send less, or raise body_bytes"
+            UnsupportedExpectation:
+                "unsupported expectation: only 100-continue is understood"
+
+
+-- Why a scanner stopped short of its value.
+private union Halt:
+    -- The bytes so far are a prefix of something valid, or of a longer fault.
+    MoreBytes
+    Refused(Rejection)
+
+
+-- Where a byte-by-byte read stops accepting bytes.
+private fixed union Bound:
+    -- Any byte may follow: a request line, whose parts have their own limits, and a
+    -- chunk's lines.
+    Unbounded
+    -- The first offset it refuses, and the rejection for a byte there.
+    Limited(Int, Rejection)
+
+
+-- One header or trailer line.
+private union FieldLine:
+    -- A field, and the offset after its line.
+    Line(Field, Int)
+    -- The empty line that ends a section, and the offset after it.
+    SectionEnd(Int)
+
+
+-- The fields of one header or trailer section, and the offset after its empty line.
+private record Section {
+    fields: List[Field],
+    end: Int
+}
+
+
+-- A request target by its form (RFC 9112, section 3.2), each checked on its own.
+private union Target:
+    -- The path and query as written, which begin with `/`.
+    Origin(String)
+    -- A parsed absolute URI: `http` or `https`, with a host, and a path of `/` where
+    -- the target had none, except for `OPTIONS`.
+    Absolute(Url)
+    Asterisk
+
+
+-- A request line, once its CRLF has arrived.
+private record RequestLine {
+    method: String,
+    target: Target,
+    version: Version,
+    -- The offset after the line's CRLF.
+    end: Int
+}
+
+
+private SPACE: UInt8 = 32
+private TAB: UInt8 = 9
+private CR: UInt8 = 13
+private LF: UInt8 = 10
+private PERIOD: UInt8 = 46
+private COLON: UInt8 = 58
+private SEMICOLON: UInt8 = 59
+private EQUALS: UInt8 = 61
+private QUOTE: UInt8 = 34
+private BACKSLASH: UInt8 = 92
+private DELETE: UInt8 = 127
+private UPPER_A: UInt8 = 65
+private UPPER_Z: UInt8 = 90
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+-- Lowercase `a` is 32 above `A`.
+private CASE_OFFSET: UInt8 = 32
+private BYTE_VALUES: Int = 256
+private ASCII_LIMIT: UInt8 = 128
+
+-- An offset no byte reaches, for a read that has no limit.
+private UNBOUNDED: Int = 9_223_372_036_854_775_807
+
+private VERSION_PREFIX: String = "HTTP/"
+-- `HTTP/` digit `.` digit.
+private VERSION_BYTES: Int = 8
+private VERSION_POINT_AT: Int = 6
+private HEX_DIGITS: Int = 16
+-- A request line's bytes that no limit counts: two spaces, `HTTP/` digit `.` digit, and
+-- the CRLF.
+private REQUEST_LINE_FIXED_BYTES: Int = 12
+-- RFC 9112, section 2.2: a server SHOULD ignore at least one empty line before the
+-- request line.
+private LEADING_EMPTY_LINES: Int = 1
+
+private ALPHA: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+private DIGIT: String = "0123456789"
+
+-- RFC 9110's `tchar` (section 5.6.2), indexed by the byte.
+private TOKEN_BYTES: List[Bool] = membership(ALPHA + DIGIT + "!#$%&'*+-.^_`|~")
+private BLANK_BYTES: List[Bool] = membership(" \t")
+-- A field value's bytes (section 5.5): HTAB, SP, VCHAR and `obs-text`.
+private VALUE_BYTES: List[Bool] = byte_table_of_values()
+
+
+-- A request target's bytes up to its space; the target's own form checks the rest.
+private TARGET_BYTES: List[Bool] = repeat(True, BYTE_VALUES)
+    .set(SPACE.to_int(), False)
+    .set(CR.to_int(), False)
+    .set(LF.to_int(), False)
+
+
+-- A chunk extension's bytes up to its line end.
+private EXTENSION_BYTES: List[Bool] = repeat(True, BYTE_VALUES)
+    .set(CR.to_int(), False)
+    .set(LF.to_int(), False)
+
+
+-- The bytes a quoted string may hold unescaped (section 5.6.4): HTAB, SP, VCHAR but
+-- `"` and `\`, and `obs-text`.
+private QUOTED_TEXT_BYTES: List[Bool] = byte_table_of_values()
+    .set(QUOTE.to_int(), False)
+    .set(BACKSLASH.to_int(), False)
+
+
+private pure func membership(characters: String) -> List[Bool]:
+    var table = repeat(False, BYTE_VALUES)
+
+    for byte in (
+        characters
+            .to_bytes()
+            .to_list()
+    ):
+        table = table.set(byte.to_int(), True)
+
+    table
+
+
+private pure func byte_table_of_values() -> List[Bool]:
+    var table = repeat(False, BYTE_VALUES)
+
+    for byte in 0..BYTE_VALUES:
+        if (byte == TAB.to_int()).or((byte >= SPACE.to_int()).and(byte != DELETE.to_int())):
+            table = table.set(byte, True)
+
+    table
+
+
+private pure func lower_byte(byte: UInt8) -> UInt8:
+    if (byte >= UPPER_A).and(byte <= UPPER_Z):
+        byte + CASE_OFFSET
+    else:
+        byte
+
+
+-- Only ASCII letters change, so valid UTF-8 stays valid and `get_or` keeps the result.
+private pure func ascii_lowercase(text: String) -> String:
+    text
+        .to_bytes()
+        .to_list()
+        .map(lower_byte)
+        .from_list()
+        .to_text()
+        .get_or(text)
+
+
+-- The text of bytes known to be ASCII: a token, or a target already checked.
+private pure func ascii_text(data: Bytes) -> String:
+    data
+        .to_text()
+        .get_or("")
+
+
+-- Each byte as the code point of the same number (ISO-8859-1), so a value's `obs-text`
+-- is kept (section 5.5), and plain ASCII needs no copy per byte.
+private pure func latin1_text(data: Bytes) -> String:
+    if (
+        data
+            .to_list()
+            .all(pure func(byte: UInt8) -> Bool: byte < ASCII_LIMIT)
+    ):
+        ascii_text(data)
+    else:
+        var text = ""
+
+        for byte in data.to_list():
+            text = text + from_codepoint(byte.to_int()).get_or("")
+
+        text
+
+
+-- The end of the run of bytes in `allowed` that starts at `start`, looking no further
+-- than `until`.
+private pure func run_end(received: Bytes, start: Int, until: Int, allowed: List[Bool]) -> Int:
+    contents = received.to_list()
+
+    last = contents
+        .length()
+        .min(until)
+
+    var position = start
+
+    while (position < last).and(
+        allowed.get_or(
+            contents
+                .get_or(position, 0)
+                .to_int(),
+            False
+        )
+    ):
+        position = position + 1
+
+    position
+
+
+-- The offset `count` bytes after `start`, or `UNBOUNDED` when that is no offset (a
+-- limit of the largest `Int` must not wrap). A count below 0 is 0.
+private pure func offset_after(start: Int, count: Int) -> Int:
+    (
+        start
+        + count
+            .max(0)
+            .min(UNBOUNDED - start)
+    )
+
+
+-- The first offset past the bound, for a run that must stop there.
+private pure func until_of(bound: Bound) -> Int:
+    match bound:
+        Unbounded: UNBOUNDED
+        Limited(limit, _): limit
+
+
+-- The byte at `at`: more bytes are needed when it has not arrived, and a byte at or
+-- past the bound is refused with the bound's rejection. Strict choice: a byte past
+-- the limit is refused even when it would also be a fault of another kind.
+private pure func byte_before(received: Bytes, at: Int, bound: Bound) -> Result[UInt8, Halt]:
+    match received.get(at):
+        None:
+            Err(MoreBytes)
+        Some(byte):
+            match bound:
+                Limited(limit, excess):
+                    if at >= limit:
+                        Err(Refused(excess))
+                    else:
+                        Ok(byte)
+                Unbounded:
+                    Ok(byte)
+
+
+-- The offset after the CRLF whose CR is at `cr_at`. A CR followed by another byte is
+-- a fault on that second byte (RFC 9112, section 2.2).
+private pure func crlf_end(received: Bytes, cr_at: Int, bound: Bound) -> Result[Int, Halt]:
+    cr ?= received.byte_before(cr_at, bound)
+    next ?= received.byte_before(cr_at + 1, bound)
+
+    if (cr == CR).and(next == LF):
+        Ok(cr_at + 2)
+    else:
+        Err(Refused(BareLineEnd))
+
+
+-- The fault for the byte at `at`, which cannot continue the line: a line end that is
+-- no CRLF is `BareLineEnd`, a complete CRLF there is `otherwise`, and so is any other
+-- byte.
+private pure func fault_at(received: Bytes, at: Int, bound: Bound, otherwise: Rejection) -> Halt:
+    byte = received.get_or(at, 0)
+
+    if byte == CR:
+        match received.crlf_end(at, bound):
+            Ok(_): Refused(otherwise)
+            Err(halt): halt
+    else if byte == LF:
+        Refused(BareLineEnd)
+    else:
+        Refused(otherwise)
+
+
+-- The offset after the CRLF that must stand at `at`; any other byte is `otherwise`.
+private pure func line_end_at(
+    received: Bytes,
+    at: Int,
+    bound: Bound,
+    otherwise: Rejection
+) -> Result[Int, Halt]:
+    byte ?= received.byte_before(at, bound)
+
+    if byte == CR:
+        received.crlf_end(at, bound)
+    else:
+        Err(received.fault_at(at, bound, otherwise))
+
+
+-- The offset where the request line starts, from `start`. RFC 9112, section 2.2
+-- asks a server to ignore at least one empty line before the request line; this
+-- skips `LEADING_EMPTY_LINES` and refuses another as a bad request line, so a peer
+-- cannot send empty lines forever. They count against the header section's limit.
+private pure func request_line_start(
+    received: Bytes,
+    start: Int,
+    section_bytes: Int
+) -> Result[Int, Halt]:
+    bound: Bound = Limited(offset_after(start, section_bytes), HeaderSectionTooLarge)
+    var position = start
+    var skipped = 0
+    var failure: Option[Halt] = None
+
+    while True:
+        match received.get(position):
+            None:
+                failure = Some(MoreBytes)
+                break
+            Some(byte):
+                if (byte != CR).and(byte != LF):
+                    break
+                else if skipped == LEADING_EMPTY_LINES:
+                    failure = Some(received.fault_at(position, bound, InvalidRequestLine))
+                    break
+                else if byte == LF:
+                    failure = Some(Refused(BareLineEnd))
+                    break
+                else:
+                    match received.crlf_end(position, bound):
+                        Ok(next):
+                            position = next
+                            skipped = skipped + 1
+                        Err(halt):
+                            failure = Some(halt)
+                            break
+
+    match failure:
+        Some(halt): Err(halt)
+        None: Ok(position)
+
+
+-- The offset after the single space that must end the run from `start` to `stop_at`.
+-- A byte `allowed` accepts at `stop_at` is one the run's limit stopped before, so it
+-- is `too_long`.
+private pure func space_after_run(
+    received: Bytes,
+    start: Int,
+    stop_at: Int,
+    allowed: List[Bool],
+    too_long: Rejection
+) -> Result[Int, Halt]:
+    stop ?= received.byte_before(stop_at, Unbounded)
+
+    if stop == SPACE:
+        if stop_at == start:
+            Err(Refused(InvalidRequestLine))
+        else:
+            Ok(stop_at + 1)
+    else if allowed.get_or(stop.to_int(), False):
+        Err(Refused(too_long))
+    else:
+        Err(received.fault_at(stop_at, Unbounded, InvalidRequestLine))
+
+
+-- Whether the byte at `index` of `HTTP/` digit `.` digit fits.
+private pure func fits_version(index: Int, byte: UInt8) -> Bool:
+    if index < VERSION_PREFIX.byte_length():
+        (
+            byte
+            == VERSION_PREFIX
+                .byte_at(index)
+                .get_or(0)
+        )
+    else if index == VERSION_POINT_AT:
+        byte == PERIOD
+    else:
+        (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE)
+
+
+-- The major and minor digits of the version that starts at `start`.
+private pure func version_digits(received: Bytes, start: Int) -> Result[(Int, Int), Halt]:
+    var index = 0
+    var failure: Option[Halt] = None
+
+    while index < VERSION_BYTES:
+        match received.byte_before(start + index, Unbounded):
+            Err(halt):
+                failure = Some(halt)
+                break
+            Ok(byte):
+                if fits_version(index, byte):
+                    index = index + 1
+                else:
+                    failure = Some(received.fault_at(start + index, Unbounded, InvalidRequestLine))
+                    break
+
+    match failure:
+        Some(halt):
+            Err(halt)
+        None:
+            zero = DIGIT_ZERO.to_int()
+
+            major = (
+                received
+                    .get_or(start + VERSION_POINT_AT - 1, 0)
+                    .to_int()
+                - zero
+            )
+
+            minor = (
+                received
+                    .get_or(start + VERSION_BYTES - 1, 0)
+                    .to_int()
+                - zero
+            )
+
+            Ok((major, minor))
+
+
+-- Section 2.3 and RFC 9110 section 6.2: another major version is 505, and a minor
+-- version above 1 is read as 1.1.
+private pure func version_of(major: Int, minor: Int) -> Result[Version, Halt]:
+    if major != 1:
+        Err(Refused(UnsupportedVersion))
+    else if minor == 0:
+        Ok(Http10)
+    else:
+        Ok(Http11)
+
+
+-- Whether the target holds only visible ASCII, which every form needs.
+private pure func is_visible_ascii(byte: UInt8) -> Bool:
+    (byte > SPACE).and(byte < DELETE)
+
+
+-- An `absolute-URI` target (RFC 9112, section 3.2.2): `http` or `https`, with a host
+-- and no user info or fragment.
+private pure func is_http_origin(target: Url) -> Bool:
+    if (target.scheme == "http").or(target.scheme == "https"):
+        match target.authority:
+            Some(authority):
+                (authority.user_info == None)
+                    .and(authority.host != "")
+                    .and(target.fragment == None)
+            None:
+                False
+    else:
+        False
+
+
+-- RFC 9110, section 4.2.3: an empty path is `/`.
+private pure func with_root_path(target: Url) -> Result[Url, Halt]:
+    authority = match target.authority:
+        Some(parts): "${parts}"
+        None: ""
+
+    query = match target.query:
+        Some(text): "?${text}"
+        None: ""
+
+    match "${target.scheme}://${authority}/${query}".to_url():
+        Ok(rooted): Ok(rooted)
+        Err(_): Err(Refused(InvalidTarget))
+
+
+-- Section 3.2.2 and RFC 9110, section 4.2.3: an empty path is `/` except for
+-- `OPTIONS`, whose `OPTIONS http://h` is about the server (section 3.2.4).
+private pure func absolute_target(text: String, method: String) -> Result[Target, Halt]:
+    match text.to_url():
+        Err(_):
+            Err(Refused(InvalidTarget))
+        Ok(parsed):
+            if is_http_origin(parsed).not():
+                Err(Refused(InvalidTarget))
+            else if (parsed.path != "").or(method == "OPTIONS"):
+                Ok(Absolute(parsed))
+            else:
+                match with_root_path(parsed):
+                    Ok(rooted): Ok(Absolute(rooted))
+                    Err(halt): Err(halt)
+
+
+-- Origin-form (section 3.2.1): `absolute-path [ "?" query ]`. The syntax is checked
+-- against a stand-in host that the target's leading `/` cannot extend, since the real
+-- one waits for the header section; a fragment is no part of the form.
+private pure func origin_target(text: String) -> Result[Target, Halt]:
+    match "http://h${text}".to_url():
+        Ok(parsed):
+            if (parsed.fragment == None).and(parsed.path.starts_with("/")):
+                Ok(Origin(text))
+            else:
+                Err(Refused(InvalidTarget))
+        Err(_):
+            Err(Refused(InvalidTarget))
+
+
+-- The target's form, by its first byte. `*` is the asterisk form, only for
+-- `OPTIONS` (section 3.2.4); `CONNECT` is refused by its method, whatever its target.
+private pure func target_form(method: String, target: Bytes) -> Result[Target, Halt]:
+    text = ascii_text(target)
+
+    if method == "CONNECT":
+        Err(Refused(ConnectNotImplemented))
+    else if (
+        target
+            .to_list()
+            .all(is_visible_ascii)
+            .not()
+    ):
+        Err(Refused(InvalidTarget))
+    else if text == "*":
+        if method == "OPTIONS":
+            Ok(Asterisk)
+        else:
+            Err(Refused(InvalidTarget))
+    else if text.starts_with("/"):
+        origin_target(text)
+    else:
+        absolute_target(text, method)
+
+
+-- The request line (section 3) at `start`, once its CRLF has arrived. Each part is
+-- checked as it arrives: the method and target against their limits, and the
+-- version against `HTTP/` digit `.` digit.
+private pure func request_line_at(
+    received: Bytes,
+    start: Int,
+    limits: Limits
+) -> Result[RequestLine, Halt]:
+    method_until = offset_after(start, limits.method_bytes)
+    method_end = received.run_end(start, method_until, TOKEN_BYTES)
+    target_start ?= received.space_after_run(start, method_end, TOKEN_BYTES, MethodTooLong)
+    target_until = offset_after(target_start, limits.target_bytes)
+    target_end = received.run_end(target_start, target_until, TARGET_BYTES)
+    version_start ?= received.space_after_run(target_start, target_end, TARGET_BYTES, TargetTooLong)
+    digits ?= received.version_digits(version_start)
+    end ?= received.line_end_at(version_start + VERSION_BYTES, Unbounded, InvalidRequestLine)
+    (major, minor) = digits
+    version ?= version_of(major, minor)
+    method = ascii_text(received.slice(start, method_end))
+    target ?= target_form(method, received.slice(target_start, target_end))
+
+    Ok({ method = method, target = target, version = version, end = end })
+
+
+-- The end of a field value without the blanks that trail it.
+private pure func trimmed_end(received: Bytes, start: Int, end: Int) -> Int:
+    var trimmed = end
+
+    while (trimmed > start).and(
+        BLANK_BYTES.get_or(
+            received
+                .get_or(trimmed - 1, 0)
+                .to_int(),
+            False
+        )
+    ):
+        trimmed = trimmed - 1
+
+    trimmed
+
+
+-- The fault for whitespace that starts at `start`, which a field name's end reached:
+-- whitespace before a colon (section 5.1), or a name with a stray character.
+private pure func blank_before_colon_fault(received: Bytes, start: Int, bound: Bound) -> Halt:
+    after = received.run_end(start, until_of(bound), BLANK_BYTES)
+
+    match received.byte_before(after, bound):
+        Err(halt):
+            halt
+        Ok(byte):
+            if byte == COLON:
+                Refused(WhitespaceBeforeColon)
+            else:
+                received.fault_at(after, bound, InvalidFieldName)
+
+
+-- The offset of the colon that follows the name `start` to `name_end`.
+private pure func colon_after(
+    received: Bytes,
+    start: Int,
+    name_end: Int,
+    bound: Bound
+) -> Result[Int, Halt]:
+    stop ?= received.byte_before(name_end, bound)
+
+    if stop == COLON:
+        if name_end == start:
+            Err(Refused(InvalidFieldName))
+        else:
+            Ok(name_end)
+    else if BLANK_BYTES.get_or(stop.to_int(), False):
+        Err(received.blank_before_colon_fault(name_end, bound))
+    else:
+        Err(received.fault_at(name_end, bound, InvalidFieldName))
+
+
+-- A field line (RFC 9112, section 5) whose first byte is no line end or blank.
+-- A value ends at the CRLF, without the blanks before it (RFC 9110, section 5.5).
+private pure func named_field_at(
+    received: Bytes,
+    start: Int,
+    bound: Bound
+) -> Result[FieldLine, Halt]:
+    name_end = received.run_end(start, until_of(bound), TOKEN_BYTES)
+    colon ?= received.colon_after(start, name_end, bound)
+    value_start = received.run_end(colon + 1, until_of(bound), BLANK_BYTES)
+    raw_end = received.run_end(value_start, until_of(bound), VALUE_BYTES)
+    end ?= received.line_end_at(raw_end, bound, InvalidFieldValue)
+    value_end = received.trimmed_end(value_start, raw_end)
+
+    Ok(
+        Line(
+            {
+                name = ascii_lowercase(ascii_text(received.slice(start, name_end))),
+                value = latin1_text(received.slice(value_start, value_end))
+            },
+            end
+        )
+    )
+
+
+-- One line of a header or trailer section. `blank_fault` is the rejection for a line
+-- that starts with whitespace.
+private pure func field_line_at(
+    received: Bytes,
+    start: Int,
+    bound: Bound,
+    blank_fault: Rejection
+) -> Result[FieldLine, Halt]:
+    first ?= received.byte_before(start, bound)
+
+    if first == CR:
+        match received.crlf_end(start, bound):
+            Ok(end): Ok(SectionEnd(end))
+            Err(halt): Err(halt)
+    else if first == LF:
+        Err(Refused(BareLineEnd))
+    else if BLANK_BYTES.get_or(first.to_int(), False):
+        Err(Refused(blank_fault))
+    else:
+        received.named_field_at(start, bound)
+
+
+-- The lines of a header or trailer section from `start`, through its empty line.
+-- `first_blank` is the rejection for whitespace that starts the first line, which
+-- cannot continue a field; later, whitespace is a fold (section 5.2).
+private pure func field_section(
+    received: Bytes,
+    start: Int,
+    bound: Bound,
+    first_blank: Rejection
+) -> Result[Section, Halt]:
+    var fields: List[Field] = []
+    var position = start
+    var failure: Option[Halt] = None
+
+    while True:
+        blank_fault = if fields.is_empty():
+            first_blank
+        else:
+            FoldedLine
+
+        match received.field_line_at(position, bound, blank_fault):
+            Ok(Line(field, next)):
+                fields = fields.append(field)
+                position = next
+            Ok(SectionEnd(next)):
+                position = next
+                break
+            Err(halt):
+                failure = Some(halt)
+                break
+
+    match failure:
+        Some(halt): Err(halt)
+        None: Ok({ fields = fields, end = position })
+
+
+-- The values of the fields called `name`, which is lowercase, in order.
+private pure func values_of(fields: List[Field], name: String) -> List[String]:
+    fields
+        .filter(pure func(field: Field) -> Bool: field.name == name)
+        .map(pure func(field: Field) -> String: field.value)
+
+
+-- The elements of a list field written over any number of lines (RFC 9110, section
+-- 5.6.1): lowercase, trimmed, and without the empty ones, which a recipient MUST
+-- accept (section 5.6.1.2).
+private pure func list_elements(values: List[String]) -> List[String]:
+    values
+        .join(",")
+        .split(",")
+        .map(pure func(element: String) -> String: ascii_lowercase(element.trim()))
+        .filter(pure func(element: String) -> Bool: element != "")
+
+
+private pure func scheme_of(secured: Bool) -> String:
+    if secured:
+        "https"
+    else:
+        "http"
+
+
+-- A `Host` value that is `uri-host [ ":" port ]` and nothing else (RFC 9110, section
+-- 7.2): it is parsed alone, as the authority of `scheme://host/`, so a value that
+-- holds `/`, `?`, `#` or `@` changes the path, query, fragment or user info that
+-- must stay empty, and is refused here instead of redirecting the target.
+private pure func is_host_only(parsed: Url) -> Bool:
+    match parsed.authority:
+        Some(authority):
+            (authority.user_info == None)
+                .and(authority.host != "")
+                .and(parsed.path == "/")
+                .and(parsed.query == None)
+                .and(parsed.fragment == None)
+        None:
+            False
+
+
+-- The one `Host` value, validated, or None when there is none.
+private pure func validated_host(
+    hosts: List[String],
+    secured: Bool
+) -> Result[Option[String], Halt]:
+    if hosts.length() > 1:
+        Err(Refused(RepeatedHost))
+    else:
+        match hosts.get(0):
+            None:
+                Ok(None)
+            Some(text):
+                match "${scheme_of(secured)}://${text}/".to_url():
+                    Ok(parsed):
+                        if is_host_only(parsed):
+                            Ok(Some(text))
+                        else:
+                            Err(Refused(InvalidHost))
+                    Err(_):
+                        Err(Refused(InvalidHost))
+
+
+-- Section 3.3: the validated host and what follows it, parsed.
+private pure func joined_target(
+    host: Option[String],
+    secured: Bool,
+    suffix: String
+) -> Result[Url, Halt]:
+    match host:
+        None:
+            Err(Refused(MissingHost))
+        Some(text):
+            match "${scheme_of(secured)}://${text}${suffix}".to_url():
+                Ok(joined): Ok(joined)
+                Err(_): Err(Refused(InvalidTarget))
+
+
+-- The target URI (section 3.3). An absolute-form target brings its own authority, so
+-- an HTTP/1.0 request needs no `Host`; the `Host` of HTTP/1.1 is required and, when
+-- present, ignored (section 3.2.2).
+private pure func target_uri(
+    target: Target,
+    host: Option[String],
+    version: Version,
+    secured: Bool
+) -> Result[Url, Halt]:
+    match target:
+        Origin(text):
+            joined_target(host, secured, text)
+        Asterisk:
+            joined_target(host, secured, "")
+        Absolute(parsed):
+            match (host, version):
+                (None, Http11): Err(Refused(MissingHost))
+                _: Ok(parsed)
+
+
+private pure func is_digit_text(text: String) -> Bool:
+    (text != "").and(
+        text
+            .to_bytes()
+            .to_list()
+            .all(pure func(byte: UInt8) -> Bool: (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE))
+    )
+
+
+-- The one `Content-Length` value (RFC 9110, section 8.6), or None. Strict choice:
+-- two fields are refused even when they agree.
+private pure func single_length(values: List[String]) -> Result[Option[String], Halt]:
+    if (
+        values
+            .all(is_digit_text)
+            .not()
+    ):
+        Err(Refused(InvalidContentLength))
+    else if values.length() > 1:
+        Err(Refused(RepeatedContentLength))
+    else:
+        Ok(values.get(0))
+
+
+-- `digits` as a length no more than `limit`, decided digit by digit, so a numeral too
+-- large for `Int` is refused before it can wrap: `value * 10 + digit` is no more than
+-- `limit` exactly when `value` is no more than `(limit - digit) / 10`.
+private pure func length_within(digits: String, limit: Int) -> Result[Framing, Halt]:
+    var value = 0
+    var exceeded = False
+
+    for byte in (
+        digits
+            .to_bytes()
+            .to_list()
+    ):
+        digit = byte.to_int() - DIGIT_ZERO.to_int()
+
+        if (digit > limit).or(value > (limit - digit) / 10):
+            exceeded = True
+            break
+
+        value = value * 10 + digit
+
+    if exceeded:
+        Err(Refused(BodyTooLarge))
+    else:
+        Ok(Length(value))
+
+
+-- A transfer coding's name without its parameters, lowercase.
+private pure func coding_name(element: String) -> String:
+    match element.split_once(";"):
+        Some((name, _)): name.trim()
+        None: element
+
+
+-- `Transfer-Encoding` (RFC 9112, sections 6.1 and 6.3): `chunked` must be the final
+-- coding, given once and without parameters; any coding before it is not implemented.
+private pure func chunked_framing(values: List[String]) -> Result[Framing, Halt]:
+    elements = list_elements(values)
+
+    chunked_count = elements
+        .filter(pure func(element: String) -> Bool: coding_name(element) == "chunked")
+        .length()
+
+    if elements.last() != Some("chunked"):
+        Err(Refused(InvalidTransferEncoding))
+    else if chunked_count > 1:
+        Err(Refused(InvalidTransferEncoding))
+    else if elements.length() > 1:
+        Err(Refused(UnsupportedTransferCoding))
+    else:
+        Ok(Chunked)
+
+
+-- Section 6.3, by the rules that stop request smuggling.
+private pure func framing_of(
+    fields: List[Field],
+    version: Version,
+    body_bytes: Int
+) -> Result[Framing, Halt]:
+    lengths ?= values_of(fields, "content-length").single_length()
+    codings = values_of(fields, "transfer-encoding")
+
+    if codings.is_empty():
+        match lengths:
+            Some(digits): digits.length_within(body_bytes)
+            None: Ok(NoBody)
+    else if lengths.is_some():
+        Err(Refused(ConflictingLengths))
+    else:
+        match version:
+            Http10: Err(Refused(TransferEncodingInHttp10))
+            Http11: chunked_framing(codings)
+
+
+-- RFC 9110, section 10.1.1: HTTP/1.1 only, and only `100-continue`.
+private pure func expects_continue(
+    fields: List[Field],
+    version: Version,
+    framing: Framing
+) -> Result[Bool, Halt]:
+    match version:
+        Http10:
+            Ok(False)
+        Http11:
+            expectations = list_elements(values_of(fields, "expect"))
+
+            has_content = match framing:
+                NoBody: False
+                Length(size): size > 0
+                Chunked: True
+
+            if expectations.all(pure func(element: String) -> Bool: element == "100-continue"):
+                Ok(
+                    expectations
+                        .is_empty()
+                        .not()
+                        .and(has_content)
+                )
+            else:
+                Err(Refused(UnsupportedExpectation))
+
+
+-- Section 9.3.
+private pure func is_persistent(fields: List[Field], version: Version) -> Bool:
+    options = list_elements(values_of(fields, "connection"))
+    closes = options.contains("close")
+
+    match version:
+        Http11:
+            closes.not()
+        Http10:
+            options
+                .contains("keep-alive")
+                .and(closes.not())
+
+
+private pure func head_of(
+    received: Bytes,
+    start: Int,
+    secured: Bool,
+    limits: Limits
+) -> Result[(RequestHead, Int), Halt]:
+    section_bytes = limits.header_section_bytes.max(0)
+    line_start ?= received.request_line_start(start, section_bytes)
+    line ?= received.request_line_at(line_start, limits)
+
+    -- The empty lines before the request line count against the section's limit.
+    bound: Bound = Limited(
+        offset_after(line.end, section_bytes - (line_start - start)),
+        HeaderSectionTooLarge
+    )
+
+    section ?= received.field_section(line.end, bound, WhitespaceBeforeField)
+    host ?= values_of(section.fields, "host").validated_host(secured)
+    target ?= target_uri(line.target, host, line.version, secured)
+    framing ?= framing_of(section.fields, line.version, limits.body_bytes.max(0))
+    expecting ?= expects_continue(section.fields, line.version, framing)
+
+    Ok(
+        (
+            {
+                method = line.method,
+                target = target,
+                version = line.version,
+                fields = section.fields,
+                framing = framing,
+                expects_continue = expecting,
+                persistent = is_persistent(section.fields, line.version)
+            },
+            section.end
+        )
+    )
+
+
+-- A step's result in the form the module's callers see: the offset a step ends at
+-- becomes the bytes used from `start`.
+private pure func outcome_of(result: Result[(t, Int), Halt], start: Int) -> ReadOutcome[t]:
+    match result:
+        Ok((value, end)): Complete(value, end - start)
+        Err(MoreBytes): Incomplete
+        Err(Refused(rejection)): Rejected(rejection)
+
+
+-- The most bytes a head can hold before the reader must answer: the method, the
+-- target, the header section (which counts the empty lines before the request line),
+-- and the request line's fixed bytes. A limit of the largest `Int` must not wrap.
+private pure func head_bound(limits: Limits) -> Int:
+    offset_after(
+        offset_after(
+            offset_after(REQUEST_LINE_FIXED_BYTES, limits.method_bytes),
+            limits.target_bytes
+        ),
+        limits.header_section_bytes
+    )
+
+
+-- Whether the bytes from `scan_start` hold what could settle a head that begins at `start`:
+-- a bare LF, a CR with another byte after it, or the CRLF CRLF that ends a section.
+private pure func has_line_event(received: Bytes, start: Int, scan_start: Int) -> Bool:
+    size = received.length()
+    var index = scan_start
+    var found = False
+
+    while index < size:
+        byte = received.get_or(index, 0)
+
+        if byte == LF:
+            if (index == start).or(received.get_or(index - 1, 0) != CR):
+                found = True
+                break
+
+            ends_section = (index - 3 >= start)
+                .and(received.get_or(index - 2, 0) == LF)
+                .and(received.get_or(index - 3, 0) == CR)
+
+            if ends_section:
+                found = True
+                break
+        else if (byte == CR).and(index + 1 < size):
+            if received.get_or(index + 1, 0) != LF:
+                found = True
+                break
+
+        index = index + 1
+
+    found
+
+
+---
+Reads a request's head from `received`, from offset `start`: the request line and
+the header section, with every rule of RFC 9112 that applies before the content.
+`used` counts the bytes from `start`, so the next request begins at `start + used`
+and nothing is copied. `secured` says whether the connection used TLS, which only the
+server knows; it makes the target URI `https` (section 3.3).
+
+`previously_received` is the length `received` had at the previous call for this
+request that gave `Incomplete`, and `start` on the request's first call: a server
+resets it to `start` for each new request, since the bytes after the previous request
+were never scanned for this head. A value below `start` or above `received.length()`
+is taken as `start`. It keeps a head that arrives a byte at a time linear: only the
+bytes from three before it are scanned, and unless they hold a bare CR or LF or the
+CRLF CRLF that ends the section, and the head is within its bound (the method,
+target and header section limits, and the request line's fixed bytes), the answer
+is `Incomplete` without parsing. Otherwise the whole parse runs, and its result is
+the same whatever the hint. The hint decides only when that parse runs: `start` is
+always correct, only slower, and a wrong hint can only delay an answer until the
+section ends or the bound is passed. So a head's limits and faults are reported when
+the section ends, when a bare CR or LF arrives, or when the bound is passed, not at
+their first bytes.
+---
+pure func read_request_head(
+    received: Bytes,
+    start: Int,
+    previously_received: Int,
+    secured: Bool,
+    limits: Limits
+) -> ReadOutcome[RequestHead]:
+    first = start.max(0)
+
+    hint = if (previously_received < first).or(previously_received > received.length()):
+        first
+    else:
+        previously_received
+
+    scan_from = (hint - 3).max(first)
+
+    if (received.length() - first > head_bound(limits)).or(
+        has_line_event(received, first, scan_from)
+    ):
+        outcome_of(head_of(received, first, secured, limits), first)
+    else:
+        Incomplete
+
+
+-- The value of a hexadecimal digit.
+private pure func hex_value(byte: UInt8) -> Option[Int]:
+    letter = lower_byte(byte)
+
+    if (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE):
+        Some(byte.to_int() - DIGIT_ZERO.to_int())
+    else if (letter >= LOWER_A).and(letter <= LOWER_F):
+        Some(letter.to_int() - LOWER_A.to_int() + 10)
+    else:
+        None
+
+
+-- A chunk size (section 7.1) from `start`, with the offset after its digits. Leading
+-- zeros are any number (they are bounded by `until`, the chunk line's limit). Each
+-- digit is checked against `budget`, the content the limit still allows, so a size
+-- too large for `Int` is refused before it can wrap.
+private pure func chunk_size(
+    received: Bytes,
+    start: Int,
+    budget: Int,
+    until: Int
+) -> Result[(Int, Int), Halt]:
+    var size = 0
+    var digits = 0
+    var failure: Option[Halt] = None
+
+    while True:
+        match received.get(start + digits):
+            None:
+                failure = Some(MoreBytes)
+                break
+            Some(byte):
+                match hex_value(byte):
+                    None:
+                        break
+                    Some(digit):
+                        if start + digits >= until:
+                            failure = Some(Refused(ChunkLineTooLong))
+                            break
+
+                        if (digit > budget).or(size > (budget - digit) / HEX_DIGITS):
+                            failure = Some(Refused(BodyTooLarge))
+                            break
+
+                        size = size * HEX_DIGITS + digit
+                        digits = digits + 1
+
+    match failure:
+        Some(halt):
+            Err(halt)
+        None:
+            if digits == 0:
+                Err(received.fault_at(start, Unbounded, InvalidChunk))
+            else:
+                Ok((size, start + digits))
+
+
+-- Whether a `\\` at `position` and the byte after it, within `to`, are a quoted pair.
+private pure func is_quoted_pair(received: Bytes, position: Int, to: Int) -> Bool:
+    escaped = received.get_or(position + 1, 0)
+
+    (received.get_or(position, 0) == BACKSLASH)
+        .and(position + 1 < to)
+        .and(VALUE_BYTES.get_or(escaped.to_int(), False))
+
+
+-- The end of the token or quoted string that starts at `start`, within `to`.
+private pure func extension_value_end(received: Bytes, start: Int, to: Int) -> Option[Int]:
+    if received.get_or(start, 0) == QUOTE:
+        var position = start + 1
+        var end: Option[Int] = None
+
+        while position < to:
+            byte = received.get_or(position, 0)
+
+            if byte == QUOTE:
+                end = Some(position + 1)
+                break
+            else if is_quoted_pair(received, position, to):
+                -- A quoted pair holds HTAB, SP, VCHAR or `obs-text` (RFC 9110, section
+                -- 5.6.4).
+                position = position + 2
+            else if QUOTED_TEXT_BYTES.get_or(byte.to_int(), False):
+                position = position + 1
+            else:
+                break
+
+        end
+    else:
+        token_end = received.run_end(start, to, TOKEN_BYTES)
+
+        if token_end > start:
+            Some(token_end)
+        else:
+            None
+
+
+-- Section 7.1.1: `*( BWS ";" BWS name [ BWS "=" BWS ( token / quoted-string ) ] )` in
+-- `start` to `to`. Strict choice: no whitespace trails the last extension.
+private pure func is_valid_extensions(received: Bytes, start: Int, to: Int) -> Bool:
+    var position = start
+    var valid = True
+
+    while position < to:
+        semicolon = received.run_end(position, to, BLANK_BYTES)
+        name_start = received.run_end(semicolon + 1, to, BLANK_BYTES)
+        name_end = received.run_end(name_start, to, TOKEN_BYTES)
+        equals = received.run_end(name_end, to, BLANK_BYTES)
+
+        if (received.get_or(semicolon, 0) != SEMICOLON).or(name_end == name_start):
+            valid = False
+            break
+
+        position = name_end
+
+        if received.get_or(equals, 0) == EQUALS:
+            value_start = received.run_end(equals + 1, to, BLANK_BYTES)
+
+            match received.extension_value_end(value_start, to):
+                Some(value_end):
+                    position = value_end
+                None:
+                    valid = False
+                    break
+
+    valid
+
+
+-- The end of a chunk-size line whose extensions start at `start`: the offset after its
+-- LF. A line longer than its limit, `until`, is refused at the first byte past it.
+private pure func chunk_line_end(received: Bytes, start: Int, until: Int) -> Result[Int, Halt]:
+    extension_end = received.run_end(start, until, EXTENSION_BYTES)
+    stop ?= received.byte_before(extension_end, Unbounded)
+
+    if stop == CR:
+        received.extension_line_end(start, extension_end)
+    else if stop == LF:
+        Err(Refused(BareLineEnd))
+    else:
+        Err(Refused(ChunkLineTooLong))
+
+
+-- The CRLF after a chunk-size line's extensions, which must be valid.
+private pure func extension_line_end(received: Bytes, start: Int, cr_at: Int) -> Result[Int, Halt]:
+    match received.crlf_end(cr_at, Unbounded):
+        Ok(end):
+            if received.is_valid_extensions(start, cr_at):
+                Ok(end)
+            else:
+                Err(Refused(InvalidChunk))
+        Err(halt):
+            Err(halt)
+
+
+-- A chunk's data, waiting until all of it and its CRLF have arrived.
+private pure func chunk_data_part(
+    received: Bytes,
+    start: Int,
+    size: Int
+) -> Result[(BodyPart, Int), Halt]:
+    if received.length() - start < size:
+        Err(MoreBytes)
+    else:
+        match received.line_end_at(start + size, Unbounded, InvalidChunk):
+            Ok(end): Ok((Content(received.slice(start, start + size)), end))
+            Err(halt): Err(halt)
+
+
+-- The last chunk's trailer section (section 7.1.2), which is limited like a header
+-- section.
+private pure func trailer_part(
+    received: Bytes,
+    start: Int,
+    section_bytes: Int
+) -> Result[(BodyPart, Int), Halt]:
+    bound: Bound = Limited(offset_after(start, section_bytes), HeaderSectionTooLarge)
+    section ?= received.field_section(start, bound, FoldedLine)
+
+    Ok((End(section.fields), section.end))
+
+
+private pure func chunked_part(
+    received: Bytes,
+    start: Int,
+    content_read: Int,
+    limits: Limits
+) -> Result[(BodyPart, Int), Halt]:
+    budget = (limits.body_bytes.max(0) - content_read.max(0)).max(0)
+
+    line_until = offset_after(start, limits.chunk_line_bytes)
+    sized ?= received.chunk_size(start, budget, line_until)
+    (size, size_end) = sized
+    data_start ?= received.chunk_line_end(size_end, line_until)
+
+    if size == 0:
+        received.trailer_part(data_start, limits.header_section_bytes.max(0))
+    else:
+        received.chunk_data_part(data_start, size)
+
+
+-- A `Content-Length` body is one part: all of it, or nothing until it has arrived.
+private pure func length_part(
+    received: Bytes,
+    start: Int,
+    size: Int,
+    content_read: Int
+) -> ReadOutcome[BodyPart]:
+    remaining = size - content_read.max(0)
+
+    if remaining <= 0:
+        Complete(End([]), 0)
+    else if received.length() - start < remaining:
+        Incomplete
+    else:
+        Complete(Content(received.slice(start, start + remaining)), remaining)
+
+
+---
+Reads the next part of the content that `framing` describes, from offset `start` of
+`received`: the bytes after the head and the parts already read. `used` counts the
+bytes from `start`, so the next part begins at `start + used` and nothing is copied
+but a part's own content. `content_read` is how many content bytes the earlier parts
+held, for `body_bytes`. A request with no content gives `End` at once with 0 bytes
+used, so a server always reads until `End`. Bytes after `End` belong to the next
+request.
+---
+pure func read_body_part(
+    received: Bytes,
+    start: Int,
+    framing: Framing,
+    content_read: Int,
+    limits: Limits
+) -> ReadOutcome[BodyPart]:
+    first = start.max(0)
+
+    match framing:
+        NoBody: Complete(End([]), 0)
+        Length(size): length_part(received, first, size, content_read)
+        Chunked: outcome_of(chunked_part(received, first, content_read, limits), first)
+
+
+---
+Whether the request is about the server, not a resource: `OPTIONS *`, or `OPTIONS`
+with an absolute-form target whose path is empty (RFC 9112, section 3.2.4). It is
+the one case where the target's path is empty.
+---
+pure func is_server_wide(head: RequestHead) -> Bool:
+    head.target.path == ""
+
+
+---
+The first value of a field, or None; names ignore case. For a field that may be
+repeated, such as a list field, use `get_field_values`.
+---
+pure func get_field(head: RequestHead, name: String) -> Option[String]:
+    values_of(head.fields, ascii_lowercase(name)).get(0)
+
+
+---
+Every value of a field, in order; empty when it is absent.
+---
+pure func get_field_values(head: RequestHead, name: String) -> List[String]:
+    values_of(head.fields, ascii_lowercase(name))
+
+
+---
+The status a server answers a rejection with. Every rejection also closes the
+connection, because the content may be unread (section 9.3).
+---
+pure func response_status(rejection: Rejection) -> Status:
+    code = match rejection:
+        InvalidRequestLine: 400
+        MethodTooLong: 501
+        UnsupportedVersion: 505
+        TargetTooLong: 414
+        InvalidTarget: 400
+        ConnectNotImplemented: 501
+        BareLineEnd: 400
+        WhitespaceBeforeField: 400
+        FoldedLine: 400
+        InvalidFieldName: 400
+        WhitespaceBeforeColon: 400
+        InvalidFieldValue: 400
+        HeaderSectionTooLarge: 431
+        MissingHost: 400
+        RepeatedHost: 400
+        InvalidHost: 400
+        InvalidContentLength: 400
+        RepeatedContentLength: 400
+        ConflictingLengths: 400
+        TransferEncodingInHttp10: 400
+        InvalidTransferEncoding: 400
+        UnsupportedTransferCoding: 501
+        InvalidChunk: 400
+        ChunkLineTooLong: 400
+        BodyTooLarge: 413
+        UnsupportedExpectation: 417
+
+    { code = code }

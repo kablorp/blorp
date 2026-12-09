@@ -2510,6 +2510,9 @@ resolves relative references, and reads and writes percent-encoding and
 query strings.
 The [`media_type` module](standard_library/README.md#media-types) parses and
 writes RFC 9110 media types, and names the type in common use for a file extension.
+The [`http` module](standard_library/README.md#http-requests) reads RFC 9112 HTTP/1.1
+requests from the bytes a connection has delivered, a part at a time, with a
+rejection and a status for each fault.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,

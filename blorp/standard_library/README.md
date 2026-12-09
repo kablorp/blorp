@@ -33,6 +33,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
+| `http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`); an explicit import, not in the prelude | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1220,6 +1221,196 @@ registers no type for those formats, but these are the types in common use.
 Any other extension gives `None`, `""` and `.html` included. A server then
 sends `application/octet-stream` or no `Content-Type` (RFC 9110, section 8.3).
 The types carry no parameters; a text type's `charset` is the server's to add.
+
+### HTTP requests
+
+Import `http` to turn the bytes a connection has delivered into a request. It reads in
+two steps, so a server can act between them: `read_request_head` reads the request
+line and header section, and `read_body_part` reads the content one part at a time.
+The module is pure: it writes no response and opens no socket. A response writer
+follows once the library has the calendar its `Date` field needs.
+
+```blorp
+import:
+    bytes: Bytes, String methods
+    http:
+        read_request_head,
+        read_body_part,
+        response_status,
+        DEFAULT_LIMITS,
+        RequestHead,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        BodyPart(Content, End)
+
+
+-- What a server would log for the request that begins at `start` in the bytes it has,
+-- or None while it waits for more.
+pure func describe(received: Bytes, start: Int, previously_received: Int) -> Option[String]:
+    secured = False
+
+    match received.read_request_head(start, previously_received, secured, DEFAULT_LIMITS):
+        Complete(head, used): Some("${head.method} ${head.target} (${used} bytes)")
+        Incomplete: None
+        Rejected(rejection): Some("${rejection.response_status().code}: ${rejection}")
+
+
+-- What a server would log once the chunks a connection delivers make a head, or a
+-- rejection; it passes each call the length at the previous `Incomplete`, which is
+-- the request's `start` (here 0) before the first.
+pure func describe_arrivals(chunks: List[Bytes]) -> Option[String]:
+    var received = "".to_bytes()
+    var previously_received = 0
+    var result: Option[String] = None
+
+    for chunk in chunks:
+        received = received + chunk
+        result = describe(received, 0, previously_received)
+
+        if result.is_some():
+            break
+
+        previously_received = received.length()
+
+    result
+
+
+-- The whole content of a request whose bytes after the head, which ended at `start`,
+-- have all arrived. The buffer is never sliced: each part is read at an offset.
+pure func content_of(head: RequestHead, received: Bytes, start: Int) -> Option[Bytes]:
+    var content = "".to_bytes()
+    var offset = start
+    var result: Option[Bytes] = None
+    var reading = True
+
+    while reading:
+        match received.read_body_part(offset, head.framing, content.length(), DEFAULT_LIMITS):
+            Complete(Content(part), used):
+                content = content + part
+                offset = offset + used
+            Complete(End(_), _):
+                result = Some(content)
+                reading = False
+            Incomplete:
+                reading = False
+            Rejected(_):
+                reading = False
+
+    result
+```
+
+`describe` of `"GET /hello?name=blorp HTTP/1.1\r\nHost: example.com\r\n\r\n".to_bytes()`
+with 0 and 0 gives `GET http://example.com/hello?name=blorp (53 bytes)`; without the
+`Host` line it gives `400:` and `MissingHost`'s hint.
+
+Each step reads `received` from an offset, `start`, and gives `Complete(value, used)`,
+`Incomplete` or `Rejected(rejection)`. `used` counts from `start`, so the next
+step begins at `start + used`: a server keeps one buffer and one offset, and nothing
+is sliced or copied but a part's own content. (`Bytes.slice` copies, so slicing the
+rest of a buffer per part is quadratic in the body; with a thousand-byte chunks, or
+pipelined requests, offsets are the way.) A server calls a step again, with more
+bytes, after `Incomplete`. Feeding a message one byte at a time gives `Incomplete`
+until the result the whole message gives. The body step reports a fault at the byte
+that makes it certain, and each limit at the first byte past it.
+
+The head step reads a head from its start whenever it parses, so it takes a hint,
+`previously_received`: the length `received` had at the previous call for this request
+that gave `Incomplete`, and `start` on the request's first call. A server resets it to
+`start` for each new request, since the bytes after the previous request were never
+scanned for this head; a hint below `start` or above `received.length()` is taken as
+`start`. With the hint, a head that arrives a byte at a time costs each call only the
+last three bytes and the new ones. The whole parse runs when a bare CR or LF arrives,
+when the section's CRLF CRLF arrives, or when the head passes its bound (the method,
+target and header section limits, and the request line's 12 fixed bytes). So the
+head's faults and limits are reported then, not at their first bytes (a request line's
+fault is not reported at its CRLF: `GET /\r\n`, an HTTP/0.9 request, is `Incomplete`
+and `GET /\r\n\r\n` is `InvalidRequestLine`; a server's timeout ends the first), and
+waiting stays bounded: 9,000 bytes of target with no CRLF are `Incomplete` until the
+bound is passed. The hint decides only when the parse runs, never its result: `start`
+is always correct, only slower (a 16 KiB head fed a byte at a time costs about 3 s of
+CPU with it and about 0.1 s with the true length), and a wrong hint can only delay the
+answer until the section ends or the bound is passed.
+
+| Function | Result |
+| --- | --- |
+| `received.read_request_head(start, previously_received, secured, limits)` | `ReadOutcome[RequestHead]`: the request line and the header section, read from `start`; `previously_received` is the hint above; `secured` says whether the connection used TLS, which only the server knows, and makes the target URI `https` |
+| `received.read_body_part(start, framing, content_read, limits)` | `ReadOutcome[BodyPart]`, read from `start`: the next `Content(bytes)`, a whole chunk or a whole `Content-Length` body, or `End(trailer fields)`; `content_read` is the content bytes the earlier parts held; a request with no content gives `End` at once with 0 bytes used |
+| `head.is_server_wide()` | `Bool`, a function of the target: `OPTIONS *`, or `OPTIONS` with an absolute-form target whose path is empty, which is the one case where the target's path is empty |
+| `head.get_field(name)` | `Option[String]`: the first value of a field, its name matched without regard to ASCII case |
+| `head.get_field_values(name)` | `List[String]`: every value, in order |
+| `response_status(rejection)` | `Status`: the code to answer, in its `code` field |
+
+A `RequestHead` holds the method as written (methods are case-sensitive), the
+target URI as a `Url` (the `Host` joined to an origin-form target, as RFC 9112
+section 3.3 says), the `Version` (`HTTP/1.x` for x above 1 reads as 1.1), every
+field in order with repeats, the body's `Framing` (`NoBody`, `Length(n)` or
+`Chunked`), `expects_continue` (an HTTP/1.1 request with `100-continue` and
+content, which is neither `NoBody` nor `Length(0)`) and `persistent`. A field name
+is lowercased and its value has no surrounding whitespace. A value byte from 0x80
+to 0xFF becomes the code point of the same number (ISO-8859-1), so no byte is
+lost. `Host` is kept as written, percent-encoded (`a%2Fb` stays so): a server that
+decodes it must validate the result again. Each code point is one byte, so to
+recover UTF-8 text from a value, as a `Content-Disposition` filename may hold,
+write the code points as bytes and decode them:
+
+```blorp
+pure func utf8_of(value: String) -> Option[String]:
+    value
+        .codepoints()
+        .map(pure func(code: Int) -> UInt8: code.to_uint8().get_or(0))
+        .from_list()
+        .to_text()
+```
+
+A server answers `expects_continue` with `100 Continue` or a final
+status before it reads the body.
+
+The reader is strict, and every strictness is a `Rejection` that
+`response_status` maps to a code (every rejection also closes the connection,
+because the content may be unread, RFC 9112 section 9.3):
+
+| Code | Reasons |
+| --- | --- |
+| 400 | `InvalidRequestLine`, `InvalidTarget`, `BareLineEnd`, `WhitespaceBeforeField`, `FoldedLine`, `InvalidFieldName`, `WhitespaceBeforeColon`, `InvalidFieldValue`, `MissingHost`, `RepeatedHost`, `InvalidHost`, `InvalidContentLength`, `RepeatedContentLength`, `ConflictingLengths`, `TransferEncodingInHttp10`, `InvalidTransferEncoding`, `InvalidChunk`, `ChunkLineTooLong` |
+| 413 | `BodyTooLarge` |
+| 414 | `TargetTooLong` |
+| 417 | `UnsupportedExpectation` |
+| 431 | `HeaderSectionTooLarge` |
+| 501 | `MethodTooLong`, `ConnectNotImplemented`, `UnsupportedTransferCoding` |
+| 505 | `UnsupportedVersion` |
+
+The choices that stop request smuggling and response splitting: each line ends
+in CRLF (a bare CR or LF is refused, in a value too); a field line that starts
+with whitespace, or a space before the colon, is refused; `Transfer-Encoding`
+with `Content-Length`, two `Content-Length` fields even with equal values, a
+`Content-Length` that is not digits, and any `Transfer-Encoding` that does not
+end in `chunked` once and alone are refused, and so is `Transfer-Encoding` in an
+HTTP/1.0 request. The `Host` field is validated alone, as the authority of
+`scheme://host/`, before it is joined to the target, so a `Host` of
+`a.example/admin?` cannot change `/x` into `/admin`. A length, in decimal or in
+hexadecimal, is compared with `body_bytes` as its digits are read, so a numeral too
+large for `Int` is refused before it can wrap. Two leniencies remain, because
+the RFCs say a recipient should or must: one empty line before the request line is
+skipped (a second is `InvalidRequestLine`, so a peer cannot send empty lines
+forever), and empty elements in a list field (`chunked,`, `, close`) are skipped.
+Anything else strict RFC 9112 refuses is refused.
+
+`Limits` sets how far the reader goes: `method_bytes` (501), `target_bytes` (414),
+`header_section_bytes` (431; it counts the empty line before the request line, and
+each trailer section), `body_bytes` (413; 0 allows no content) and
+`chunk_line_bytes` (400: a chunk's size digits and extensions together, up to the
+CR; 1,024 by default). `DEFAULT_LIMITS` allows a request line of 8,000 bytes, a 16
+KiB header section and 1 MiB of content; change one limit with
+`{ DEFAULT_LIMITS | body_bytes = 10_000_000 }`, and pass the same limits to both
+steps. The body step checks a limit as bytes arrive; the head step, when its parse
+runs (above). A limit below 0 acts as 0. A chunk size is its value, so leading
+zeros are any number within `chunk_line_bytes`, as in `Content-Length`. A bare CR
+or LF outside the content is `BareLineEnd`, in the chunked body as in the head.
+Trailer fields never govern framing, and a server must not merge `Content-Length`,
+`Transfer-Encoding` or `Host` from them into the head (RFC 9110, section 6.5.1);
+the reader returns them as read.
+
+Not here: the response writer, reading a response, HTTP/2, `CONNECT`, and
+content negotiation.
 
 ### WAV
 
