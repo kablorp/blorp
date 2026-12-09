@@ -1,7 +1,10 @@
 # Web foundations: base64 and hex, hashes, URLs, media types, HTTP messages
 
 Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
-landed on 2026-12-02; landing 3, URLs, is next. Step 2 of
+landed on 2026-12-02. Revised on 2026-12-08 after a standards review, with
+Keith's decisions W1 to W4 ("Standards"): landing 3's brief is below, and
+landings 4 and 5 state the standards their briefs must meet. Landing 3,
+URLs, is next. Step 2 of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
 with no compiler, runtime or prelude change. Five landings, each with its
 own tests, review and gates. This document holds the API every landing adds,
@@ -81,9 +84,9 @@ Each module is an explicit import, as `json` is. None enters the prelude.
 | `sha1` | 2 | FIPS 180-4 SHA-1 | `Sha1Digest`, `sha1`, `to_hex`, `to_bytes` |
 | `sha256` | 2 | FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 | `Sha256Digest`, `sha256`, `hmac_sha256`, `verify_hmac_sha256`, `to_hex`, `to_bytes` |
 | `_sha_blocks` | 2 | what `sha1` and `sha256` share; internal, as `_launch` is | |
-| `url` | 3 | RFC 3986 URLs, percent-encoding, query strings | its own brief |
-| `media_type` | 4 | media types by file extension | its own brief |
-| `http` | 5 | HTTP/1.1 messages over `Bytes` | its own brief, after the Bytes toolkit's design |
+| `url` | 3 | RFC 3986 URLs and their resolution, percent-encoding, query strings | `Url`, `Authority`, `UrlError`, `PercentError`, `to_url`, `resolve`, `path_segments`, `percent_encode`, `percent_encode_bytes`, `percent_decode`, `percent_decode_bytes`, `from_query`, `to_query` |
+| `media_type` | 4 | RFC 9110 media types, parsed and written, and by file extension | its own brief |
+| `http` | 5 | RFC 9112 HTTP/1.1 requests read and responses written over `Bytes` | its own brief |
 
 **Why one module per encoding and per hash.** Each has its own error union
 or digest type, and a program that hashes need not load base64. A digest
@@ -247,20 +250,479 @@ is.
 builtin is considered only if Blorp is unacceptable, and only through the
 coordinator.
 
-### Landings 3 to 5
+### Standards
 
-Each gets its own brief here before it starts.
+Each module names the standard it follows, and the limits it keeps on
+purpose. Its README section repeats both, so a reader knows which inputs
+another implementation accepts that Blorp refuses.
 
-- **3, `url`:** RFC 3986 parsing into a `Url` whose parts are read through
-  functions, percent-encoding and decoding, and query strings, with exact
-  error unions (`UrlError`, `PercentError`). The legacy's naive splits are
-  not ported.
-- **4, `media_type`:** a media type for a file extension. Whether an
-  unknown extension is `None` or `application/octet-stream` is its
-  question.
-- **5, `http`:** parse a request and write a response over `Bytes`,
-  purely. It waits for the Bytes toolkit and `binary` design (another lane)
-  to say what search and builder it uses.
+| Module | Follows | Deliberate limits |
+| --- | --- | --- |
+| `base64` | RFC 4648 section 4; section 5 as RFC 7515 (JSON Web Signature) profiles it, without padding | Strict: whitespace, nonzero pad bits and padded base64url are errors. WHATWG's "forgiving-base64", which browsers use for data URLs, is not provided. |
+| `hex` | RFC 4648 section 8, which calls base 16 case-insensitive | Writes lowercase, reads either case. |
+| `sha1`, `sha256` | FIPS 180-4; RFC 2104 for HMAC | None. |
+| `url` | RFC 3986, strictly | No IRIs (RFC 3987), no internationalized host names (IDNA), no IPv6 zone identifiers (RFC 6874). Not the WHATWG URL Standard. Ports above 65535 are errors. |
+| `url`'s query strings | The `application/x-www-form-urlencoded` format of the WHATWG URL Standard, section 5 | Strict: a malformed escape and invalid UTF-8 are errors, where the standard keeps the `%` and substitutes U+FFFD. |
+| `media_type` | RFC 9110 section 8.3.1, with RFC 9110 tokens; RFC 6838 registrations for the extension table | The table holds only IANA-registered types. |
+| `http` | RFC 9110 semantics and RFC 9112 HTTP/1.1 message syntax | Rejects wherever the RFCs let a recipient reject, and is lenient only where they require or recommend it (empty list elements, RFC 9110 section 5.6.1.2; empty lines before a request, RFC 9112 section 2.2). No HTTP/2 or HTTP/3, and no TLS (LD3). |
+
+**Keith's decisions, 2026-12-08,** answering the standards review of this
+plan:
+
+- **W1. URLs follow RFC 3986 strictly,** not the WHATWG URL Standard that
+  browsers implement. A text browsers accept but RFC 3986 does not is an
+  error: a non-ASCII host (`https://bücher.example/`), a backslash, a space,
+  a tab or newline inside the text.
+- **W2. Query parsing is strict.** It reads the WHATWG form encoding (`+` is
+  a space, `&` separates pairs, the first `=` splits a pair) but rejects a
+  malformed escape and invalid UTF-8. Its documentation calls it strict and
+  names the difference.
+- **W3. Relative references and their resolution** (RFC 3986 sections 4.2
+  and 5) are in landing 3. An HTTP client following a redirect needs them,
+  since `Location` may be relative (RFC 9110 section 10.2.2).
+- **W4.** Keith asked for this revision and for its review.
+
+**Test data,** the coordinator's reading of Keith's "no third-party code":
+the tests use the standards' own examples (RFC 3986 sections 1.1.2 and 5.4,
+RFC 4231, RFC 9112's message examples) and public-domain government vectors
+(NIST's). They do not import third-party suites such as web-platform-tests'
+`urltestdata.json`, which is BSD-licensed. Keith may relax this.
+
+### Landing 3: URLs, percent-encoding and query strings
+
+**Problem.** A server routes on a request target's path and query, and a
+client takes a URL apart to connect, writes its request line, and resolves
+the relative `Location` of a redirect. No module parses a URL. The legacy's
+`net/url.brp` split at the first `://`, `/`, `#`, `?` and `:` with no
+validation (a port was `parse_int` of the rest, `None` when it failed),
+returned `String` errors, and left percent-coding to C builtins.
+
+```blorp
+import:
+    url: UrlError, PercentError, to_url, from_query
+
+
+-- "https://example.com:8443/search?q=blorp+lang#top" has scheme "https",
+-- authority Some({ user_info = None, host = "example.com", port = Some(8443) }),
+-- path "/search", query Some("q=blorp+lang") and fragment Some("top"), so
+-- its terms are [("q", "blorp lang")].
+pure func search_terms(text: String) -> Result[List[(String, String)], String]:
+    address ?= text.to_url().map_err(pure func(error: UrlError): "${error}")
+    address.query.get_or("").from_query().map_err(pure func(error: PercentError): "${error}")
+```
+
+**The types.** A `Url` is RFC 3986's `URI`,
+`scheme ":" hier-part ["?" query] ["#" fragment]` (section 3), as a
+`private_create record`. Any module reads its fields; only `url.brp` builds
+one, so every `Url` is a valid URI. The authority is one optional record,
+because RFC 3986 allows user info and a port only beside a host.
+
+```blorp
+---
+A URI (RFC 3986, section 3). Build one with `to_url` or `resolve`. Each part
+is as written, still percent-encoded, after section 6.2.2.1's case
+normalization: the scheme and host in lowercase, and the two hex digits of
+every escape in uppercase. Writing a `Url` and parsing the text gives back
+an equal `Url`.
+---
+private_create record Url {
+    scheme: String,
+    -- None unless `//` follows the scheme.
+    authority: Option[Authority],
+    -- May be "" ("http://example.com" has path ""). With an authority it is
+    -- "" or starts with "/"; without one it never starts with "//". A
+    -- String, not a `Path`.
+    path: String,
+    -- After `?`; Some("") for a bare `?`.
+    query: Option[String],
+    -- After `#`.
+    fragment: Option[String]
+}
+
+
+---
+A URI's authority (RFC 3986, section 3.2): `user_info@host:port`.
+---
+private_create record Authority {
+    -- Before `@`. Section 3.2.1 deprecates a password here; it is kept, not
+    -- interpreted.
+    user_info: Option[String],
+    -- A registered name, an IPv4 address, or an IP literal with its
+    -- brackets; "" in file:///etc/hosts.
+    host: String,
+    -- 0 to 65535. None when absent or empty ("http://h:/"); leading zeros
+    -- are not kept, so ":0080" is Some(80).
+    port: Option[Int]
+}
+```
+
+| Function | Result | Meaning |
+| --- | --- | --- |
+| `text.to_url()` | `Result[Url, UrlError]` | RFC 3986's `URI` rule, validated in full: scheme, user info, host (registered name, IPv4, IPv6 or IPvFuture literal), port, path, query and fragment, each against its section 3 grammar |
+| `base.resolve(reference)` | `Result[Url, UrlError]` | parses `reference` as a `URI-reference` (section 4.1, relative or absolute) and resolves it against `base` by section 5.2's strict algorithm, removing dot segments (5.2.4) |
+| `"${url}"` | `String` | the parts joined again (section 5.3) |
+| `url.path_segments()` | `Option[List[String]]` | the path split at `/`, then each segment decoded, so `%2F` stays inside its segment; None when a segment's bytes are not UTF-8 |
+| `text.percent_encode()` | `String` | each UTF-8 byte except the unreserved (`A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~`) as `%XX` in uppercase (sections 2.1 and 2.3) |
+| `data.percent_encode_bytes()` | `String` | the same for any bytes |
+| `text.percent_decode()` | `Result[String, PercentError]` | each `%XX`, in either case, as its byte; the bytes must be UTF-8; `+` stays `+` |
+| `text.percent_decode_bytes()` | `Result[Bytes, PercentError]` | the same without the UTF-8 check, since RFC 3986 lets an escape carry any byte (`%FF`) |
+| `query.from_query()` | `Result[List[(String, String)], PercentError]` | the form encoding, strictly (W2): `&` separates pairs, empty pairs are skipped, the first `=` splits name from value (a pair without one has value `""`), `+` is a space, then each side is percent-decoded; order and repeats are kept |
+| `pairs.to_query()` | `String` | the same encoding: a space as `+`, `A`-`Z`, `a`-`z`, `0`-`9`, `*`, `-`, `.` and `_` kept, every other UTF-8 byte as `%XX` |
+
+`from_query` and `to_query` pair as `from_base64` and `to_base64` do. The
+`_bytes` forms have names of their own because one module cannot declare a
+function name twice, even for different receivers (`duplicate function
+name`).
+
+```blorp
+---
+Why `to_url` or `resolve` refused a text. An offset counts code points from
+the start of the text that was parsed: for `resolve`, the reference.
+---
+fixed union UrlError:
+    -- No `:` ends a scheme before the first `/`, `?` or `#`. Only `to_url`
+    -- reports it, since a reference may be relative.
+    MissingScheme
+    -- The scheme does not start with a letter, or holds a character other
+    -- than a letter, digit, `+`, `-` or `.`, at this offset.
+    InvalidScheme(Int)
+    -- A character its part cannot hold, such as a space, a backslash, a
+    -- second `#` or any non-ASCII character.
+    InvalidCharacter(Int)
+    -- A `%` without two hex digits after it.
+    InvalidEscape(Int)
+    -- An IP literal that breaks section 3.2.2's grammar, or a `[` that no
+    -- `]` closes, at the `[`.
+    InvalidHost(Int)
+    -- A port that is not digits from 0 to 65535, at its first character.
+    InvalidPort(Int)
+
+
+---
+Why `percent_decode`, `percent_decode_bytes` or `from_query` refused a
+text. An offset counts code points from the start of that text.
+---
+fixed union PercentError:
+    -- A `%` without two hex digits after it.
+    InvalidEscape(Int)
+    -- The escapes starting at this offset decode to bytes that are not
+    -- UTF-8. `percent_decode_bytes` never reports it.
+    NotUtf8(Int)
+```
+
+A variant one function cannot reach is documented at the variant, as
+`Base64Error.MissingPadding` is for `from_base64_url`. The unions share
+`InvalidEscape`, the same fact under one name, as `path`'s `PathError` and
+`SegmentError` share `Empty`; a module importing both writes
+`UrlError.InvalidEscape`. Errors are found left to right, so the first
+offending character's error is the one reported, after `MissingScheme`.
+Each union implements `Stringable`, every variant with a hint:
+
+- `MissingScheme`: "no scheme: write http://host/path; a request target
+  such as /search?q=x is not a URL";
+- `InvalidScheme`: "a scheme starts with a letter and holds only letters,
+  digits, +, - and .";
+- `InvalidCharacter`: "RFC 3986 allows only ASCII: write a space as %20 and
+  other characters as UTF-8 escapes; a non-ASCII host needs its xn-- form";
+- `InvalidEscape`: "write % itself as %25";
+- `InvalidHost`: "an IPv6 host is written [::1], with no zone identifier";
+- `InvalidPort`: "a port is digits from 0 to 65535";
+- `NotUtf8`: "the escapes must spell UTF-8; use percent_decode_bytes for
+  other bytes".
+
+**Decisions in this brief:**
+
+- **Validated in full.** Every part is checked against its section 3
+  grammar, IPv6 literals included (`IPv6address` and `IPvFuture`, section
+  3.2.2), so a `Url` is always an RFC 3986 URI. The draft's "full IPv6
+  validation waits" is withdrawn: it would have accepted `[not-an-address]`.
+- **Case normalization only** (section 6.2.2.1): the scheme and host,
+  IP literals included, in lowercase, and escapes' hex digits in
+  uppercase. Percent-encoding normalization (6.2.2.2) is not applied, and
+  dot segments stay in a parsed path; `resolve` removes them, as section
+  5.2 requires.
+- **Round trips.** `"${url}"` parses back to an equal `Url`. A text comes
+  back unchanged when it is already normalized: lowercase scheme and host,
+  uppercase escapes, and no empty port or leading zeros in a port.
+- **`resolve` keeps its result writable.** Section 5.2.4 can leave a path
+  starting with `//` and no authority (base `x:/a`, reference `/.//g`
+  gives `//g`), which section 3.3 forbids, because written out it would
+  read as an authority. The result's path then starts with `/.`, as the
+  WHATWG URL Standard writes such a path; it means the same resource and
+  parses back to itself.
+- **Ports above 65535 are errors.** RFC 3986's `port = *DIGIT` has no
+  bound, but every scheme that uses a port means a TCP or UDP port, and an
+  unbounded digit string would overflow `Int`.
+- **Components stay encoded;** decoding is the caller's, per component,
+  since a decoded `/` in a path segment means something else.
+  `path_segments` decodes after splitting for that reason, and returns
+  `Option` because a `Url`'s escapes are well formed by construction,
+  leaving UTF-8 as its one failure. `""` gives `[]`, `"/"` gives `[""]`,
+  `"/a/"` gives `["a", ""]`, and a rootless path splits the same way
+  (`"a/b"` and `"/a/b"` both give `["a", "b"]`): a caller that needs the
+  difference reads `path.starts_with("/")`. A server mapping a path to a
+  file passes each segment to `path`'s `join_segment`, which rejects `.`,
+  `..` and `/` (`SegmentError.DotSegment`).
+- **Two encodings, because the web has two:** `percent_encode` for a path
+  segment or any component, and the form encoding, `+` included, for
+  queries, as every browser sends a form.
+- **A request target is not a URL.** Landing 5 validates the target
+  against its own form and the `Host` field against `uri-host [":" port]`,
+  then joins them as RFC 9112 section 3.3 prescribes and parses that with
+  `to_url`; it does not split `?` and `#` itself.
+- **Default ports** (the legacy's `effective_port` and `is_https`) are a
+  client's concern and wait for it.
+- **Offsets count code points,** following `STRING_PLAN.md`'s S8 for text
+  parsers, so `text.slice(offset, offset + 1)` shows the culprit.
+
+**Tests** (`test_url.brp`):
+
+- RFC 3986 section 1.1.2's examples (`ftp`, `http`, `ldap` with an IPv6
+  literal, `mailto`, `news`, `tel`, `telnet`, `urn`), each part exact;
+- every example of section 5.4.1 (normal) and 5.4.2 (abnormal) against its
+  base `http://a/b/c/d;p?q`, exact, with `"http:g"` giving the strict
+  parser's answer, `"http:g"`;
+- `resolve`'s `//` case: base `x:/a`, reference `/.//g`, path `/.//g`,
+  which writes and parses back unchanged;
+- IP literals: `[::1]`, `[2001:db8::7]`, `[::ffff:192.0.2.1]` and `[v1.x]`
+  accepted, `[2001:DB8::7]` lowercased; `[::1`, nine groups, `[g::]`, two
+  `::` and a zone identifier (`[fe80::1%25en0]`) rejected with
+  `InvalidHost` at the `[`;
+- case normalization: `HTTP://Example.COM/A%c3%bc` has scheme `http`, host
+  `example.com` and path `/A%C3%BC`;
+- ports: empty, `0`, `65535`, `65536`, leading zeros;
+- W1's refusals: a non-ASCII host and path, a backslash, a space, a tab,
+  each `InvalidCharacter` at its code-point offset;
+- round trips: every valid example parses, writes and parses to an equal
+  `Url`, and every normalized one writes back to its own text;
+- percent-coding: every byte value through the `Bytes` forms; `%FF`
+  through `percent_decode` is `NotUtf8` at its `%`; non-ASCII text
+  encodes each UTF-8 byte; lowercase escapes decode; `+` survives
+  `percent_decode`;
+- `path_segments`: `"/a%2Fb/c"` is `["a/b", "c"]`, `%FF` is None, plus the
+  empty, root, rootless and trailing-slash cases;
+- the form encoding: `+`, `%2B`, `a=1&&b`, `=x`, `a`, repeated names, each
+  W2 refusal with its offset in the query text, and `to_query` round trips;
+- precedence: a text with two faults reports the earlier;
+- mutations: removing dot-segment removal fails only the section 5.4
+  cases; accepting a zone identifier fails only its case.
+
+### Landing 4: media types
+
+**What it needs to do.** A server names the type of a file it sends, and
+reads `Content-Type` to tell a form (`application/x-www-form-urlencoded`)
+from an upload (`multipart/form-data`), whose `boundary` parameter it needs
+to split the parts. So landing 4 is a parsed media type, not only a table.
+
+**The standard.** RFC 9110 section 8.3.1:
+`type "/" subtype *( OWS ";" OWS [ parameter ] )`, where type, subtype and
+parameter names are tokens (section 5.6.2) and case-insensitive, and a
+parameter value is a token or a quoted string (5.6.4); the two forms of a
+value are equivalent (5.6.6). The parser takes RFC 9110's tokens, which
+are broader than RFC 6838's `restricted-name` (section 4.2), because those
+are what HTTP allows a sender to write.
+
+- **`MediaType`,** a `private_create record` with `main_type` and
+  `subtype`, both lowercased, and `parameters: List[(String, String)]`,
+  names lowercased and values unquoted, in order. `main_type` avoids the
+  keyword `type`.
+- **`text.to_media_type() -> Result[MediaType, MediaTypeError]`,** strict:
+  a missing `/`, a non-token character, an unterminated quoted string and a
+  repeated parameter name (RFC 6838 section 4.3) are errors with offsets.
+- **`"${media}"`** writes it back, quoting a value only when it is empty or
+  not a token, and escaping only `"` and `\` inside quotes (5.6.4).
+- **`media.get_parameter(name) -> Option[String]`,** matching the name
+  without regard to case, as `json`'s `get_` readers are named.
+- **`extension.media_type_for_extension() -> Option[MediaType]`,** taking
+  an extension without its dot, as `path`'s `extension` returns it, and
+  matching it without regard to case. An unknown extension is `None`,
+  which answers the plan's earlier question. The server then omits
+  `Content-Type`, leaving the recipient to assume
+  `application/octet-stream` or examine the data (RFC 9110 section 8.3),
+  or sends `application/octet-stream` itself; the server's brief chooses.
+  The table holds only IANA-registered types, each entry citing its
+  registration, so a common but unregistered type such as `audio/wav` is a
+  decision the brief puts to Keith.
+- **Not here:** content negotiation (`Accept` and q-values, RFC 9110
+  section 12.5.1), MIME sniffing, and multipart parsing (RFC 7578), each
+  waiting for a named consumer.
+
+### Landing 5: HTTP/1.1 messages
+
+**What it needs to do.** Read a request from the bytes a connection has
+delivered so far, and write a response, purely; the networking track's
+server supplies the socket and the clock. Its brief, written before it
+starts, must meet RFC 9112 and RFC 9110 as follows. Section numbers are
+RFC 9112's unless named.
+
+**Reading a request.** The reader works in two steps, so a server can act
+between them:
+
+1. **The head:** the request line and the header section. Its result is
+   the head and the bytes it used, more bytes needed, or a rejection.
+2. **The body,** framed as the head says. Its result is the body (and any
+   trailer fields) with the bytes used, more bytes needed, or a rejection.
+
+Feeding a message one byte at a time must give the same results as
+feeding it whole. A rejection is a reason from a union, and a total
+function maps each reason to its status code, so a rejection cannot carry
+an arbitrary number. Every rejection closes the connection, because the
+body may be unread (section 9.3: a server "MUST read the entire request
+message body or close the connection"), and its response carries
+`Connection: close` (section 9.6). The same rule covers a server that
+answers after the head without running the body step, as it may for
+`Expect` or a failed authorization: the writer is told whether the body
+was read, and when it was not, the response carries `Connection: close`
+and the server closes (RFC 9110 section 10.1.1 also asks such a server to
+say whether it will close). A server that keeps the connection runs the
+body step first and discards the body.
+
+- **`Expect: 100-continue`** (RFC 9110 section 10.1.1). A head that asks
+  for it tells the server so; the server writes an interim 100 response,
+  or a final status, before reading the body, since it "MUST NOT wait for
+  the content". An HTTP/1.0 request's expectation is ignored, as that
+  section requires, and any other expectation is answered with 417, the
+  strict choice it allows.
+- **Request line** (section 3): method, request target and version, each
+  separated by a single space (the strict choice; section 3 lets a
+  recipient split on any whitespace). The method is a token, kept as
+  written, since methods are case-sensitive (RFC 9110 section 9.1); one
+  longer than the limit is 501 (section 3). The version is `HTTP/` and two
+  digits, `HTTP` case-sensitive (section 2.3); `HTTP/1.x` for x above 1 is
+  read as 1.1 (RFC 9110 section 6.2), and any other major version is 505
+  (RFC 9110 section 15.6.6). Empty lines before the request line are
+  skipped (section 2.2 SHOULD), one of the reader's two leniencies.
+- **Lines** (section 2.2): outside the content, each line ends with CRLF;
+  a bare LF there is 400 (a recipient MAY accept it as a line end), and so
+  is a bare CR. A line
+  starting with whitespace between the request line and the first field
+  is 400 (section 2.2 lets a recipient reject it or consume it).
+- **Request target** (section 3.2), validated against its own form:
+  - origin-form, `absolute-path ["?" query]`;
+  - absolute-form, RFC 3986's `absolute-URI`, which an origin server MUST
+    accept (3.2.2);
+  - asterisk-form, only with `OPTIONS` (3.2.4);
+  - authority-form belongs to `CONNECT` (3.2.3), which this library does
+    not implement: 501.
+
+  A fragment is 400, and so is user info in an absolute-form target (RFC
+  9110 section 4.2.4). A target longer than the limit is 414 (section 3,
+  MUST); the default limit allows a request line of at least 8,000 octets,
+  the minimum section 3 recommends.
+- **Host** (section 3.2): an HTTP/1.1 request with no `Host`, more than
+  one, or an invalid value is 400. The value must be
+  `uri-host [":" port]` with a nonempty host, since an `http` or `https`
+  URI with an empty host MUST be rejected (RFC 9110 sections 4.2.1 and
+  4.2.2). An HTTP/1.0 request without `Host` is 400 when its target is in
+  origin-form or asterisk-form, the rejection section 3.3 allows when the
+  target URI's authority is empty; an absolute-form target brings its own
+  authority. With an
+  absolute-form target, `Host` must still be valid but the target's
+  authority is used (3.2.2, MUST ignore).
+- **Target URI** (section 3.3): the scheme is an input to the reader,
+  since only the server knows whether the connection is secured. The
+  validated host and target are joined as section 3.3 says and parsed with
+  `url`'s `to_url`. Validating each piece first stops a `Host` of
+  `a.example/admin?` from turning `/x` into the path `/admin`.
+- **Fields** (section 5): a field name is a token, compared without regard
+  to case. Whitespace between a name and its colon is 400 (5.1, MUST). A
+  folded line (`obs-fold`) is 400 (5.2 allows it). A value follows RFC 9110
+  section 5.5: CR, LF and NUL are 400 (the strict choice it allows), other
+  control characters but tab are 400 too (it calls them invalid), and
+  leading and trailing whitespace is not part of the value. Order and
+  repeats are kept. A list field such as `Transfer-Encoding`, `Connection`
+  or `Expect` skips empty elements (`chunked,` or `, close`), the reader's
+  second leniency, because RFC 9110 section 5.6.1.2 says a recipient MUST
+  accept them.
+- **Body length** (section 6), the rules that stop request smuggling:
+  - `Transfer-Encoding` in an HTTP/1.0 request is faulty framing: 400 and
+    close (6.1, MUST);
+  - `Transfer-Encoding` with `Content-Length` is 400 and close (6.1 lets
+    a server reject it, and MUST close);
+  - `Transfer-Encoding` whose final coding is not `chunked`, or that
+    applies `chunked` twice, is 400 and close (6.3, item 4; 6.1);
+    another coding before `chunked` is 501 (6.1), since only `chunked` is
+    implemented; coding names compare without regard to case (section 7);
+  - `chunked` (7.1): chunk extensions parsed and ignored, within a length
+    limit (7.1.1); trailer fields read and kept apart from the header
+    fields (7.1.2);
+  - `Content-Length` (RFC 9110 section 8.6): digits only; several fields
+    or a list are 400 and close even when the values agree (the strict
+    choice 8.6 allows);
+  - each length, decimal or hexadecimal, is checked against the body
+    limit as its digits are read, so a numeral too large for `Int` is
+    rejected before it can wrap (7.1 and RFC 9110 section 8.6 say a
+    recipient MUST anticipate overflow); a body over the limit is 413;
+  - neither field means no body (6.3, item 7).
+- **Limits,** a record the caller sets, with defaults: request target
+  (414), method (501), header section (431, RFC 6585 section 5), body
+  (413, RFC 9110 section 15.5.14) and chunk extension (400). Principle 1:
+  no input makes the reader allocate without bound.
+- **Persistence** (section 9.3): an HTTP/1.1 request keeps the connection
+  open unless it says `Connection: close`; an HTTP/1.0 request closes it
+  unless it says `keep-alive`. Connection options compare without regard to
+  case (RFC 9110 section 7.6.1).
+
+**Writing a response:**
+
+- **A checked status:** a type built from 100 to 599 only. The status line
+  is `HTTP/1.1`, the code and the reason phrase, with the space before the
+  phrase written even when the phrase is empty (section 4, MUST).
+- **Checked fields:** a field type built by a function that checks the
+  name is a token and the value meets RFC 9110 section 5.5 (no control
+  character but tab, no leading or trailing whitespace), so a response
+  cannot carry an injected line (response splitting).
+- **The writer owns the framing:** `Content-Length`, `Transfer-Encoding`
+  and `Connection: close`; a caller cannot supply them. It frames by
+  `Content-Length` and never writes `Transfer-Encoding` in this landing:
+  - a 1xx or 204 response has no body and no `Content-Length` (RFC 9110
+    section 8.6, MUST NOT);
+  - a response to `HEAD` has no body, and has `Content-Length` only when
+    the caller passes the length the same request would have had with
+    `GET`, whatever its status; a 304 response has no body, and has
+    `Content-Length` only when the caller passes the length a 200
+    response to the same request would have had (8.6, MUST NOT
+    otherwise);
+  - any other response's `Content-Length` is its body's length.
+- **Interim responses:** the writer writes `100 Continue` for the reader's
+  `Expect` step.
+- **`Date`** (RFC 9110 section 6.6.1): the writer takes the time as an
+  `Option`. With a time it writes `Date` in IMF-fixdate (5.6.7) on 2xx,
+  3xx and 4xx responses, as an origin server with a clock MUST; with
+  `None`, a server without a clock, it writes none, as such a server MUST
+  NOT. Reading an HTTP-date waits for its first consumer (conditional
+  requests, or the client); it must then accept all three formats and
+  take the current time, which rfc850-date's two-digit years need (5.6.7,
+  MUST).
+- **Methods:** a general-purpose server MUST support `GET` and `HEAD` (RFC
+  9110 section 9.1) and answers 501 to a method it does not implement; the
+  server's README example does both.
+
+**Dependencies:** landing 3, for the target URI; the calendar, a port in
+`LIBRARY_DOMAINS_PLAN.md`'s step 2, for IMF-fixdate's weekday, day and
+month; the wall clock (that plan's step 3) only for the server that calls
+the writer. The Bytes toolkit and `binary`, which the earlier outline
+waited for, have landed.
+
+**Tests** take RFC 9112's examples; every rejection above with its status
+code and its closed connection; the smuggling cases (both length fields;
+two `Content-Length` fields, equal and different; `Transfer-Encoding:
+chunked, gzip` and `gzip, chunked`; `Transfer-Encoding` in HTTP/1.0; a
+20-digit `Content-Length` and a 17-digit chunk size; a folded line; a space
+before a colon; a bare CR); the `Host` cases (missing, repeated, empty,
+injected path, absolute-form with a different `Host`); `Expect:
+100-continue` in HTTP/1.1 and 1.0; `HTTP/1.2` read as 1.1 and `HTTP/2.0`
+answered with 505; the framing of 1xx, 204, 304 and `HEAD` responses; an
+early final response without the body step closing the connection; empty
+list elements; a response with and without a clock; each limit at and past its bound; and
+the one-byte-at-a-time property for both steps.
+
+**Not here:** HTTP/2 and HTTP/3, TLS (LD3), cookies (RFC 6265),
+compression, caching and conditional requests, range requests, chunked
+responses and streaming, multipart bodies (RFC 7578), WebSocket framing
+(RFC 6455's handshake already has `sha1` and `base64`), and the client's
+half (writing requests, reading responses), which the networking track's
+client brings with its own brief.
 
 ### Open questions for the coordinator
 
@@ -297,6 +759,42 @@ hint; the precedence is stated and tested; landing 2's example selects the
 digest type; and digests get `Stringable`. Landing 3 will name its
 percent-escape error `InvalidEscape`, so its constructors do not clash with
 `HexError`'s, and its `Url` readers will avoid `Path`'s names.
+
+**The 2026-12-08 revision's reviews,** one per concern. A standards review
+read every section the plan cites, in the RFCs and the WHATWG URL
+Standard; an ergonomics review read the API against the library. Taken:
+
+- the standards review's two blockers, both in landing 5: the
+  `Expect: 100-continue` step between head and body, and no
+  `Content-Length` on 1xx and 204 responses, nor on `HEAD` and 304
+  responses unless it is a 200 `GET` response's length;
+- its should-fixes: `Host` and the target validated before the target URI
+  is joined; lengths checked against the limit as their digits are read;
+  bare CR rejected only outside the content; every rejection closing the
+  connection; RFC 9110's whole field-value grammar; `Transfer-Encoding` in
+  HTTP/1.0; repeated `Content-Length` rejected even when equal; `resolve`'s
+  `//` path; minor versions above 1.1; `Date` without a clock and
+  rfc850-date's years; the `Authority` record; and its citation nits;
+- the ergonomics review's: round trips stated as `Url` equality;
+  `path_segments` returning `Option`; `NotUtf8` with an offset; a hint for
+  every variant; `from_query` for `parse_query`; `main_type` and
+  `get_parameter`; extensions without a dot; in landing 5, a union of
+  rejection reasons, a checked status and checked fields; and an example
+  that surfaces errors.
+
+A second round on the blocker and soundness fixes confirmed them all and
+found four more, each taken: a final response sent before the body is
+read closes the connection (RFC 9112 section 9.3); a bare LF is rejected
+only outside the content; empty list elements are accepted (RFC 9110
+section 5.6.1.2, MUST); and a `HEAD` response's length is the `GET`
+response's, whatever its status. It also limited the HTTP/1.0 `Host`
+rejection to targets without their own authority.
+
+Declined: one `percent_encode` name for `String` and `Bytes`, because a
+module cannot declare a name twice (probed: `duplicate function name`);
+and a second error union for `resolve` without `MissingScheme`, because
+`Base64Error.MissingPadding` already sets the precedent of a variant
+documented as one function's.
 
 ## Alternatives rejected
 
@@ -357,7 +855,8 @@ private ROUND_CONSTANTS: List[Int] = words(
   entry, and this plan. E2e ceilings only with measured evidence.
 - **Do not touch:** `blorp/src/`, the runtime, or the prelude.
 - **Not here:** TLS, sockets, compression, CRC-32, MD5, SHA-512, UUIDs (a
-  later landing), streaming (incremental) hashing, and lenient base64.
+  later landing), streaming (incremental) hashing, lenient base64, IRIs and
+  internationalized host names, and the rest of each landing's "Not here".
 - **Found, for later:** the LSP's percent-decoder
   (`src/lsp/protocol.brp:401`) could use landing 3's once it exists.
 
@@ -430,8 +929,16 @@ reverted whole.
   landing 2 read its hex constants with `word * 16 + digit` until hexadecimal
   literals replaced them. Bitwise landed
   after the evaluator's operation table; adding them is compiler work.
+- **A query lookup:** the first value for a name in `from_query`'s pairs,
+  once a server needs it more than once; `find` serves until then.
 - **The LSP's percent-coding.** `src/lsp/protocol.brp` has private
   `percent_encoded` and `percent_decoded`, which could use landing 3's.
+- **NIST's SHA test vectors.** The SHA suites use FIPS 180-4's examples and
+  padding edges. NIST's public-domain byte-oriented vectors cover every
+  message length up to several blocks; adding them is cheap if a hash
+  change ever needs more assurance.
+- **Forgiving base64, IRIs and IDNA** wait for a named consumer: parsing
+  data URLs as browsers do, or accepting a non-ASCII host (W1 rejects it).
 
 ## Measurements
 
