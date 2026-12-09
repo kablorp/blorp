@@ -662,17 +662,15 @@ static int case_flush_failure(const char *root) {
     return 0;
 }
 
-/* On macOS a file system without the barrier gets exactly one fsync instead.
- * Elsewhere the flush is always one fsync. */
-static int case_barrier_unsupported(const char *root) {
+/* A write whose barrier fails with `error` gets exactly one fsync instead. No
+ * error is injected where there is no barrier, and the flush is one fsync. */
+static void expect_barrier_falls_back(const char *root, const char *name, int error) {
     char directory[PATH_BYTES], target[PATH_BYTES];
-    case_directory(directory, root, "barrier_unsupported");
+    case_directory(directory, root, name);
     join(target, directory, "target.txt");
     const int free_before = lowest_free_descriptor();
     begin();
-#ifdef __APPLE__
-    inject(FCNTL_CALL, O_EXCL, 0, 1, ENOTSUP);
-#endif
+    if (error != 0) inject(FCNTL_CALL, O_EXCL, 0, 1, error);
     assert(write_text_to(target, "flushed") == 0);
     assert(count_events(FSYNC_CALL, O_EXCL) == 1);
 #ifdef __APPLE__
@@ -689,6 +687,19 @@ static int case_barrier_unsupported(const char *root) {
     expect_steps(steps, (int)(sizeof steps / sizeof steps[0]));
     expect_contents(target, "flushed");
     expect_clean(free_before, directory);
+}
+
+/* On macOS a file system without the barrier answers ENOTSUP (SMB), ENOTTY
+ * (WebDAV) or EINVAL, the three errors XNU's fcntl takes to mean the barrier is
+ * missing. Each gets one fsync. Elsewhere the flush is always one fsync. */
+static int case_barrier_unsupported(const char *root) {
+#ifdef __APPLE__
+    expect_barrier_falls_back(root, "barrier_enotsup", ENOTSUP);
+    expect_barrier_falls_back(root, "barrier_enotty", ENOTTY);
+    expect_barrier_falls_back(root, "barrier_einval", EINVAL);
+#else
+    expect_barrier_falls_back(root, "barrier_unsupported", 0);
+#endif
     return 0;
 }
 
