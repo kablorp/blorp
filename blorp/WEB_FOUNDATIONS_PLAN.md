@@ -4,7 +4,8 @@ Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
 landed on 2026-12-02. Revised on 2026-12-08 after a standards review, with
 Keith's decisions W1 to W4 ("Standards"). Landings 3, URLs, and 4, media types,
 landed. Landing 5 is split in two: 5a, the request reader, landed on
-2026-12-08, and 5b, the response writer, which waits for the calendar. Step 2 of
+2026-12-08, and 5b, the response writer, which no longer waits: the calendar
+landed in `time`. Step 2 of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
 with no compiler, runtime or prelude change. Five landings, each with its
 own tests, review and gates. This document holds the API every landing adds,
@@ -575,13 +576,13 @@ starts, must meet RFC 9112 and RFC 9110 as follows. Section numbers are
 RFC 9112's unless named.
 
 **The split (2026-12-08).** The writer must write `Date` in IMF-fixdate,
-which needs a weekday and a month from a time, and the library has no
-calendar yet: `time.brp` has `Duration` and a monotonic clock, and
-`toml.brp`'s civil `Date` has no conversion from an instant. The calendar is
-a port in `LIBRARY_DOMAINS_PLAN.md`'s step 2 with its own brief, and the
-reader needs none of it. **Landing 5a** is the reader, with the `Field` and
-`Status` types the writer reuses; **landing 5b** is the writer, after the
-calendar. "Writing a response" below is 5b's.
+which needs a weekday and a month from a time, and the library had no
+calendar yet (`time.brp` had `Duration` and a monotonic clock, and
+`toml.brp`'s civil `Date` had no conversion from an instant). The calendar
+was a port in `LIBRARY_DOMAINS_PLAN.md`'s step 2 with its own brief, and has
+landed in `time`; the reader needed none of it. **Landing 5a** is the
+reader, with the `Field` and `Status` types the writer reuses; **landing
+5b** is the writer, now unblocked. "Writing a response" below is 5b's.
 
 **Reading a request.** The reader works in two steps, so a server can act
 between them:
@@ -747,11 +748,10 @@ step first and discards the body.
   9110 section 9.1) and answers 501 to a method it does not implement; the
   server's README example does both.
 
-**Dependencies:** landing 3, for the target URI; the calendar, a port in
-`LIBRARY_DOMAINS_PLAN.md`'s step 2, for IMF-fixdate's weekday, day and
-month; the wall clock (that plan's step 3) only for the server that calls
-the writer. The Bytes toolkit and `binary`, which the earlier outline
-waited for, have landed.
+**Dependencies:** landing 3, for the target URI; the calendar, in `time`,
+for IMF-fixdate's weekday, day and month; the wall clock (that plan's step
+3) only for the server that calls the writer. The Bytes toolkit and
+`binary`, which the earlier outline waited for, have landed.
 
 **Tests** take RFC 9112's examples; every rejection above with its status
 code and its closed connection; the smuggling cases (both length fields;

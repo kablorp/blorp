@@ -412,8 +412,8 @@ done.
       [`WEB_FOUNDATIONS_PLAN.md`](WEB_FOUNDATIONS_PLAN.md), five landings
       (base64 and hex, then SHA-1, SHA-256 and HMAC-SHA256, landed on
       2026-12-02; URLs and media types landed on 2026-12-08, then the
-      HTTP request reader (landing 5a); the response writer, 5b, waits for the
-      calendar; revised
+      HTTP request reader (landing 5a); the response writer, 5b, is next, the
+      calendar having landed in `time`; revised
       on 2026-12-08 to name the RFCs each follows, with Keith's decisions:
       RFC 3986 strictly, strict query parsing, and URL resolution in the
       URL landing); the
@@ -606,7 +606,9 @@ None of these is planned yet. Each wants its own short design or brief.
   [`LIBRARY_COST_PLAN.md`](LIBRARY_COST_PLAN.md). Next structurally: skip
   lexing and parsing a library body until something reaches it, about two
   thirds of what `bytes`' toolkit costs every printing program
-  (`BYTES_PLAN.md`, "T results").
+  (`BYTES_PLAN.md`, "T results"). The calendar adds about 19,000 compile
+  allocations to every program that imports `time`, the compiler included,
+  with identical C (`LIBRARY_DOMAINS_PLAN.md`, "The calendar port").
 - **Run-time instruction ceilings for e2e programs.** The harness holds a
   compile's instructions, not a run's, so `bytes/building` proves in-place
   appends by its allocation count alone (`BYTES_PLAN.md`, "T results"). A

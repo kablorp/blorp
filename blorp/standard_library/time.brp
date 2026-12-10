@@ -1,21 +1,31 @@
--- Duration, a length of time, and its pure arithmetic, then the clock that
--- reads and sleeps. Duration has the shape blorp/CONCURRENCY_PLAN.md gives it:
--- Equatable and Orderable, constructors and arithmetic that saturate, and no
--- negative durations.
+-- Time: Duration, a length of time, and its pure arithmetic; the calendar, which
+-- names a moment as an Instant and as a civil date and time, and reads and writes
+-- RFC 3339; then the clock that reads and sleeps. Duration has the shape
+-- blorp/CONCURRENCY_PLAN.md gives it: Equatable and Orderable, constructors and
+-- arithmetic that saturate, and no negative durations. Not here: a wall clock (an
+-- Instant comes from text, a count of seconds or a civil date), time zones and
+-- daylight saving, month and year arithmetic, and format strings.
 import:
     _base:
         Int,
+        UInt8,
         Float,
+        String,
         Void,
-        Bool,
+        Bool(True, False),
+        Option(Some, None),
         Result(Ok, Err),
         Equatable,
         Hashable,
         Orderable,
         Addable,
-        Subtractable
+        Subtractable,
+        Stringable
     _native_errors: fault, other_os_number
     int64: Int methods, INT_MAX
+    order: min
+    string: String methods
+    uint8: UInt8 methods
 
 
 ---
@@ -29,6 +39,8 @@ fixed union Duration:
 
 private NANOSECONDS_PER_MILLISECOND: Int = 1000000
 private NANOSECONDS_PER_SECOND: Int = 1000000000
+private SECONDS_PER_MINUTE: Int = 60
+private SECONDS_PER_HOUR: Int = 3600
 
 
 -- `count` times a unit, saturating at INT_MAX nanoseconds; 0 for a count of 0
@@ -63,6 +75,22 @@ saturating at `INT_MAX` nanoseconds.
 ---
 pure func seconds(count: Int) -> Duration:
     scaled(count, NANOSECONDS_PER_SECOND)
+
+
+---
+Returns a `Duration` of `count` minutes, clamping negative counts to 0 and
+saturating at `INT_MAX` nanoseconds.
+---
+pure func minutes(count: Int) -> Duration:
+    scaled(count, NANOSECONDS_PER_SECOND * SECONDS_PER_MINUTE)
+
+
+---
+Returns a `Duration` of `count` hours, clamping negative counts to 0 and
+saturating at `INT_MAX` nanoseconds.
+---
+pure func hours(count: Int) -> Duration:
+    scaled(count, NANOSECONDS_PER_SECOND * SECONDS_PER_HOUR)
 
 
 ---
@@ -120,6 +148,943 @@ implements Subtractable for Duration:
                     Underlying(0)
                 else:
                     Underlying(left_count - right_count)
+
+
+-- The calendar. Every Instant, Date, TimeOfDay and TimeOffset is built by one
+-- validating function (`normalized`, `date`, `time_of_day`, `offset_minutes`), so
+-- a value in hand is in range. Conversions saturate at the calendar's ends, as
+-- Duration saturates at its own; `to_instant` refuses text outside them.
+
+private MAX_YEAR: Int = 9999
+private MAX_NANOSECOND: Int = 999999999
+private MAX_OFFSET_MINUTES: Int = 1439
+private NANOSECOND_DIGITS: Int = 9
+private SECONDS_PER_DAY: Int = 86400
+-- Seconds from 1970-01-01T00:00:00Z to 0000-01-01T00:00:00Z and to
+-- 9999-12-31T23:59:59Z: the calendar's ends.
+private MIN_SECONDS: Int = -62167219200
+private MAX_SECONDS: Int = 253402300799
+-- The Gregorian calendar repeats every 400 years: 303 common years and 97 leap
+-- years, 146,097 days.
+private YEARS_PER_CYCLE: Int = 400
+private DAYS_PER_CYCLE: Int = 146097
+private LAST_YEAR_OF_CYCLE: Int = 399
+-- Days from 0000-03-01 to 1970-01-01. Counting a year from March puts its leap
+-- day at its end, so a year's length never disturbs the months before it.
+private DAYS_FROM_MARCH_TO_EPOCH: Int = 719468
+-- 1970-01-01 was a Thursday, the fourth day of a week that starts on Monday.
+private EPOCH_WEEKDAY_NUMBER: Int = 3
+private DAYS_PER_WEEK: Int = 7
+
+
+---
+A moment on the UTC timeline, to the nanosecond, from 0000-01-01T00:00:00Z
+through 9999-12-31T23:59:59.999999999Z: every moment RFC 3339 can write in UTC.
+Leap seconds are not counted, as in POSIX time.
+
+Arithmetic and conversions saturate at those ends, as `Duration` saturates at its
+own; `to_instant` refuses text outside them. Compare with `==` and `<`; to get a
+signed difference, subtract `to_unix_seconds`.
+---
+fixed union Instant:
+    -- Seconds since 1970-01-01T00:00:00Z (negative before), and the nanosecond
+    -- within that second, 0 to 999_999_999. Built only by `normalized`.
+    private Moment(Int, Int)
+
+
+---
+A validated proleptic Gregorian calendar date (`0000-01-01` to `9999-12-31`).
+---
+fixed union Date:
+    private DateParts(Int, Int, Int)
+
+
+---
+A validated wall-clock time (`00:00:00` to `23:59:59.999999999`), RFC 3339's
+partial time.
+---
+fixed union TimeOfDay:
+    private TimeParts(Int, Int, Int, Int)
+
+
+---
+A validated RFC 3339 UTC offset in whole minutes (`-23:59` to `+23:59`), with
+`UTC` (`0` minutes) rendering as `Z`.
+---
+fixed union TimeOffset:
+    private OffsetMinutes(Int)
+
+
+---
+Zero UTC offset, rendered as `Z`.
+---
+UTC: TimeOffset = OffsetMinutes(0)
+
+private EPOCH_DATE: Date = DateParts(1970, 1, 1)
+private MIDNIGHT: TimeOfDay = TimeParts(0, 0, 0, 0)
+
+
+---
+A day of the week.
+---
+fixed union Weekday:
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+    Sunday
+
+
+---
+The part of a date-time that `to_instant` found out of range.
+---
+fixed union DateTimeField:
+    Month
+    -- A day the month does not have: 00, 32, or 30 in February.
+    Day
+    Hour
+    Minute
+    -- 60 outside a leap second's place: 23:59:60 UTC on a month's last day.
+    Second
+    OffsetHour
+    OffsetMinute
+
+
+---
+Why `to_instant` refused a text. An offset counts code points; every character
+before the first fault is ASCII, so it is also the byte offset.
+---
+fixed union InstantError:
+    -- A character the grammar does not allow where it stands, including any
+    -- character after the time offset.
+    InvalidCharacter(Int)
+    -- The text ends before a complete date-time.
+    UnexpectedEnd
+    -- A well-formed field whose value is out of range, at its first digit.
+    OutOfRange(DateTimeField, Int)
+    -- A date-time whose moment falls outside years 0000 to 9999 once its time
+    -- offset is applied, at the time offset's first character.
+    OutsideCalendar(Int)
+
+
+implements Stringable for DateTimeField:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Month: "month"
+            Day: "day"
+            Hour: "hour"
+            Minute: "minute"
+            Second: "second"
+            OffsetHour: "time offset hour"
+            OffsetMinute: "time offset minute"
+
+
+-- What to write in a field that is out of range: its digits and their bounds.
+private pure func range_help(field: DateTimeField) -> String:
+    match field:
+        Month: "a month from 01 to 12"
+        Day: "a day from 01 to the month's last day"
+        Hour | OffsetHour: "an hour from 00 to 23"
+        Minute | OffsetMinute: "a minute from 00 to 59"
+        Second: "a second from 00 to 59"
+
+
+implements Stringable for InstantError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidCharacter(offset):
+                "invalid character at offset ${offset}: write a date-time as 2026-12-09T10:00:00Z, with T between the date and the time and Z or an offset such as +01:00 at the end"
+            UnexpectedEnd:
+                "the date-time ends too soon: write a date-time as 2026-12-09T10:00:00Z, with a date, a time and Z or an offset such as +01:00 at the end"
+            OutOfRange(Day, offset):
+                "the day at offset ${offset} does not exist in that month: write ${range_help(Day)}"
+            OutOfRange(Second, offset):
+                "the second at offset ${offset} is out of range: write a second from 00 to 59; 60 is a leap second, only at 23:59:60 UTC on a month's last day"
+            OutOfRange(field, offset):
+                "the ${field} at offset ${offset} is out of range: write ${range_help(field)}"
+            OutsideCalendar(offset):
+                "the time offset at offset ${offset} moves the moment outside years 0000 to 9999: write a moment inside them"
+
+
+-- The proleptic Gregorian rule (RFC 3339, appendix C): every fourth year, except
+-- centuries that 400 does not divide. Year 0 is a leap year.
+private pure func is_leap_year(year_value: Int) -> Bool:
+    (year_value % 4 == 0).and((year_value % 100 != 0).or(year_value % 400 == 0))
+
+
+private pure func days_in_month(year_value: Int, month_value: Int) -> Int:
+    match month_value:
+        1 | 3 | 5 | 7 | 8 | 10 | 12:
+            31
+        4 | 6 | 9 | 11:
+            30
+        2:
+            if is_leap_year(year_value):
+                29
+            else:
+                28
+        _:
+            0
+
+
+-- Division that rounds down, since `/` truncates toward zero and moments before
+-- 1970 have negative seconds. `denominator` is above 0.
+private pure func floor_divide(numerator: Int, denominator: Int) -> Int:
+    if numerator % denominator < 0:
+        numerator / denominator - 1
+    else:
+        numerator / denominator
+
+
+-- The remainder, 0 to `denominator` - 1, of `floor_divide`. `denominator` is above 0.
+private pure func floor_modulo(numerator: Int, denominator: Int) -> Int:
+    numerator - floor_divide(numerator, denominator) * denominator
+
+
+-- A year counted from March, as `civil_from_days` and `days_from_civil` do: the
+-- days before the March-based year `year_of_cycle` (0 to 399) in its 400-year cycle.
+private pure func days_before_year(year_of_cycle: Int) -> Int:
+    year_of_cycle * 365 + year_of_cycle / 4 - year_of_cycle / 100
+
+
+-- The days from March 1st to the first of March-based month `march_month` (0 for
+-- March, 11 for February). From March, the months run 31, 30, 31, 30, 31 and then
+-- the same again, so every five months are 153 days.
+private pure func days_before_march_month(march_month: Int) -> Int:
+    (153 * march_month + 2) / 5
+
+
+-- Days from 1970-01-01 to `on`, negative before it.
+private pure func days_from_civil(on: Date) -> Int:
+    march_month = (on.month() + 9) % 12
+    -- January and February belong to the March-based year before.
+    march_year = on.year() - 1 + (on.month() + 9) / 12
+    cycle = floor_divide(march_year, YEARS_PER_CYCLE)
+    year_of_cycle = march_year - cycle * YEARS_PER_CYCLE
+
+    day_of_cycle = (
+        days_before_year(year_of_cycle)
+        + days_before_march_month(march_month)
+        + on.day()
+        - 1
+    )
+
+    cycle * DAYS_PER_CYCLE + day_of_cycle - DAYS_FROM_MARCH_TO_EPOCH
+
+
+-- The date `days` after 1970-01-01. Callers keep `days` inside the calendar.
+private pure func civil_from_days(days: Int) -> Date:
+    shifted = days + DAYS_FROM_MARCH_TO_EPOCH
+    cycle = floor_divide(shifted, DAYS_PER_CYCLE)
+    day_of_cycle = shifted - cycle * DAYS_PER_CYCLE
+    -- A year has at least 365 days, so the guess is at most one year too late,
+    -- and the cycle's last day, which a 400th year would hold, is in year 399.
+    guess = min(day_of_cycle / 365, LAST_YEAR_OF_CYCLE)
+
+    year_of_cycle = if days_before_year(guess) > day_of_cycle:
+        guess - 1
+    else:
+        guess
+
+    day_of_year = day_of_cycle - days_before_year(year_of_cycle)
+    -- The inverse of `days_before_march_month`.
+    march_month = (5 * day_of_year + 2) / 153
+    day_value = day_of_year - days_before_march_month(march_month) + 1
+    -- March is 0 and January 10; January and February end the March-based year
+    -- that started the March before.
+    month_value = (march_month + 2) % 12 + 1
+    year_value = cycle * YEARS_PER_CYCLE + year_of_cycle + (march_month + 2) / 12
+
+    date(year_value, month_value, day_value).get_or(EPOCH_DATE)
+
+
+-- The only builder of `Moment`: carries a nanosecond outside 0 to 999,999,999 into
+-- the seconds, and saturates at the calendar's ends. The callers' sums cannot
+-- overflow an Int, since the calendar spans about 3.2e11 seconds.
+private pure func normalized(seconds_value: Int, nanosecond_value: Int) -> Instant:
+    total = seconds_value + floor_divide(nanosecond_value, NANOSECONDS_PER_SECOND)
+
+    if total < MIN_SECONDS:
+        Moment(MIN_SECONDS, 0)
+    else if total > MAX_SECONDS:
+        Moment(MAX_SECONDS, MAX_NANOSECOND)
+    else:
+        Moment(total, floor_modulo(nanosecond_value, NANOSECONDS_PER_SECOND))
+
+
+---
+Constructs a validated `Date`, or `None` if `year_value`, `month_value`, or
+`day_value` is out of range for the proleptic Gregorian calendar.
+---
+pure func date(year_value: Int, month_value: Int, day_value: Int) -> Option[Date]:
+    if (
+        (year_value >= 0)
+            .and(year_value <= MAX_YEAR)
+            .and(month_value >= 1)
+            .and(month_value <= 12)
+    ):
+        if (day_value >= 1).and(day_value <= days_in_month(year_value, month_value)):
+            Some(DateParts(year_value, month_value, day_value))
+        else:
+            None
+    else:
+        None
+
+
+---
+Returns the four-digit year (`0` to `9999`) of `value`.
+---
+pure func year(value: Date) -> Int:
+    match value:
+        DateParts(y, _, _): y
+
+
+---
+Returns the month (`1` to `12`) of `value`.
+---
+pure func month(value: Date) -> Int:
+    match value:
+        DateParts(_, m, _): m
+
+
+---
+Returns the day of month (`1` to `31`) of `value`.
+---
+pure func day(value: Date) -> Int:
+    match value:
+        DateParts(_, _, d): d
+
+
+---
+Returns the day of the week of `value`.
+---
+pure func weekday(value: Date) -> Weekday:
+    match floor_modulo(days_from_civil(value) + EPOCH_WEEKDAY_NUMBER, DAYS_PER_WEEK):
+        0: Monday
+        1: Tuesday
+        2: Wednesday
+        3: Thursday
+        4: Friday
+        5: Saturday
+        _: Sunday
+
+
+-- Monday is 0.
+private pure func weekday_number(value: Weekday) -> Int:
+    match value:
+        Monday: 0
+        Tuesday: 1
+        Wednesday: 2
+        Thursday: 3
+        Friday: 4
+        Saturday: 5
+        Sunday: 6
+
+
+private pure func pad_digits(value: Int, width: Int) -> String:
+    digits = "".append_int(value)
+    var prefix = ""
+
+    for _ in digits.length()..width:
+        prefix = prefix + "0"
+
+    prefix + digits
+
+
+-- Year, month and day packed apart: a day is below 32 and a month below 16.
+implements Hashable for Date:
+    pure func hash(value: Self) -> Int:
+        match value:
+            DateParts(y, m, d): y * 512 + m * 32 + d
+
+
+implements Orderable for Date:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (DateParts(y1, m1, d1), DateParts(y2, m2, d2)):
+                if y1 != y2:
+                    y1 < y2
+                else if m1 != m2:
+                    m1 < m2
+                else:
+                    d1 < d2
+
+
+implements Stringable for Date:
+    pure func to_string(value: Self) -> String:
+        match value:
+            DateParts(y, m, d): "${pad_digits(y, 4)}-${pad_digits(m, 2)}-${pad_digits(d, 2)}"
+
+
+implements Hashable for Weekday:
+    pure func hash(value: Self) -> Int:
+        weekday_number(value)
+
+
+implements Stringable for Weekday:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Monday: "Monday"
+            Tuesday: "Tuesday"
+            Wednesday: "Wednesday"
+            Thursday: "Thursday"
+            Friday: "Friday"
+            Saturday: "Saturday"
+            Sunday: "Sunday"
+
+
+---
+Constructs a validated `TimeOfDay` (`00:00:00` to `23:59:59.999999999`), or
+`None` if any component is out of range. There is no second 60: a leap second
+has no place in a time of day.
+---
+pure func time_of_day(
+    hour_value: Int,
+    minute_value: Int,
+    second_value: Int,
+    nanosecond_value: Int
+) -> Option[TimeOfDay]:
+    if (
+        (hour_value >= 0)
+            .and(hour_value <= 23)
+            .and(minute_value >= 0)
+            .and(minute_value <= 59)
+            .and(second_value >= 0)
+            .and(second_value <= 59)
+            .and(nanosecond_value >= 0)
+            .and(nanosecond_value <= MAX_NANOSECOND)
+    ):
+        Some(TimeParts(hour_value, minute_value, second_value, nanosecond_value))
+    else:
+        None
+
+
+---
+Returns the hour (`0` to `23`) of `value`.
+---
+pure func hour(value: TimeOfDay) -> Int:
+    match value:
+        TimeParts(h, _, _, _): h
+
+
+---
+Returns the minute (`0` to `59`) of `value`.
+---
+pure func minute(value: TimeOfDay) -> Int:
+    match value:
+        TimeParts(_, m, _, _): m
+
+
+---
+Returns the second (`0` to `59`) of `value`.
+---
+pure func second(value: TimeOfDay) -> Int:
+    match value:
+        TimeParts(_, _, s, _): s
+
+
+---
+Returns the fractional nanoseconds (`0` to `999999999`) of `value`.
+---
+pure func nanosecond(value: TimeOfDay) -> Int:
+    match value:
+        TimeParts(_, _, _, ns): ns
+
+
+implements Hashable for TimeOfDay:
+    pure func hash(value: Self) -> Int:
+        match value:
+            TimeParts(h, m, s, ns):
+                (h * SECONDS_PER_HOUR + m * SECONDS_PER_MINUTE + s) * NANOSECONDS_PER_SECOND + ns
+
+
+implements Orderable for TimeOfDay:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (TimeParts(h1, m1, s1, ns1), TimeParts(h2, m2, s2, ns2)):
+                if h1 != h2:
+                    h1 < h2
+                else if m1 != m2:
+                    m1 < m2
+                else if s1 != s2:
+                    s1 < s2
+                else:
+                    ns1 < ns2
+
+
+-- Writes the fewest fraction digits that give the nanosecond exactly, none for 0.
+implements Stringable for TimeOfDay:
+    pure func to_string(value: Self) -> String:
+        match value:
+            TimeParts(h, m, s, ns):
+                base = "${pad_digits(h, 2)}:${pad_digits(m, 2)}:${pad_digits(s, 2)}"
+
+                if ns == 0:
+                    base
+                else:
+                    padded = pad_digits(ns, NANOSECOND_DIGITS)
+                    var end = NANOSECOND_DIGITS
+
+                    while (end > 1).and(padded.byte_at(end - 1) == Some(DIGIT_ZERO)):
+                        end = end - 1
+
+                    "${base}.${padded.byte_slice(0, end).get_or(padded)}"
+
+
+---
+Constructs a `TimeOffset` from signed minutes (`-1439` to `1439`), returning
+`Some(UTC)` for `0` and `None` outside range.
+---
+pure func offset_minutes(count: Int) -> Option[TimeOffset]:
+    if (count >= -MAX_OFFSET_MINUTES).and(count <= MAX_OFFSET_MINUTES):
+        Some(OffsetMinutes(count))
+    else:
+        None
+
+
+---
+Returns the signed offset of `offset` in whole minutes (`-1439` to `1439`).
+---
+pure func total_minutes(offset: TimeOffset) -> Int:
+    match offset:
+        OffsetMinutes(count): count
+
+
+implements Hashable for TimeOffset:
+    pure func hash(value: Self) -> Int:
+        match value:
+            OffsetMinutes(count): count
+
+
+implements Stringable for TimeOffset:
+    pure func to_string(value: Self) -> String:
+        match value:
+            OffsetMinutes(count):
+                if count == 0:
+                    "Z"
+                else if count > 0:
+                    "+${pad_digits(count / 60, 2)}:${pad_digits(count % 60, 2)}"
+                else:
+                    magnitude = -count
+                    "-${pad_digits(magnitude / 60, 2)}:${pad_digits(magnitude % 60, 2)}"
+
+
+-- The seconds from 1970-01-01T00:00:00Z of `on` at `at` at `offset`, before any
+-- clamping.
+private pure func civil_seconds(on: Date, at: TimeOfDay, offset: TimeOffset) -> Int:
+    (
+        days_from_civil(on) * SECONDS_PER_DAY
+        + at.hour() * SECONDS_PER_HOUR
+        + at.minute() * SECONDS_PER_MINUTE
+        + at.second()
+        - offset.total_minutes() * SECONDS_PER_MINUTE
+    )
+
+
+---
+Returns the moment of `on` at `at`, as read on a clock at `offset` from UTC. It
+saturates at the calendar's ends: 9999-12-31T23:59:59 at -00:01 is a minute past
+the last moment, so gives 9999-12-31T23:59:59.999999999Z.
+---
+pure func instant_at(on: Date, at: TimeOfDay, offset: TimeOffset) -> Instant:
+    normalized(civil_seconds(on, at, offset), at.nanosecond())
+
+
+-- The instant's clock at `offset`, as an Instant counted in civil seconds: the
+-- seconds plus the offset, clamped once to the calendar, so the date and the time
+-- taken from it always agree.
+private pure func civil_moment(value: Instant, offset: TimeOffset) -> Instant:
+    match value:
+        Moment(count, ns): normalized(count + offset.total_minutes() * SECONDS_PER_MINUTE, ns)
+
+
+---
+Returns the civil date of `value` at `offset` from UTC.
+
+At the calendar's ends the clock at `offset` can fall outside years 0000 to 9999;
+the date and `time_of_day_at` then clamp together to `0000-01-01T00:00:00` or
+`9999-12-31T23:59:59.999999999`, and name a slightly different moment.
+---
+pure func date_at(value: Instant, offset: TimeOffset) -> Date:
+    match civil_moment(value, offset):
+        Moment(count, _): civil_from_days(floor_divide(count, SECONDS_PER_DAY))
+
+
+---
+Returns the time of day of `value` at `offset` from UTC. It clamps with
+`date_at`, which says how.
+---
+pure func time_of_day_at(value: Instant, offset: TimeOffset) -> TimeOfDay:
+    match civil_moment(value, offset):
+        Moment(count, ns):
+            seconds_into_day = floor_modulo(count, SECONDS_PER_DAY)
+
+            -- In range, so the fallback is unreachable.
+            time_of_day(
+                seconds_into_day / SECONDS_PER_HOUR,
+                seconds_into_day % SECONDS_PER_HOUR / SECONDS_PER_MINUTE,
+                seconds_into_day % SECONDS_PER_MINUTE,
+                ns
+            ).get_or(MIDNIGHT)
+
+
+---
+Returns the instant `count` seconds after 1970-01-01T00:00:00Z (before it when
+negative), saturating at the calendar's ends.
+---
+pure func from_unix_seconds(count: Int) -> Instant:
+    normalized(count, 0)
+
+
+---
+Returns the whole seconds from 1970-01-01T00:00:00Z to `value`, rounding down:
+negative before it, so the second before the epoch is `-1`.
+---
+pure func to_unix_seconds(value: Instant) -> Int:
+    match value:
+        Moment(count, _): count
+
+
+---
+Returns `value` moved `length` later, saturating at 9999-12-31T23:59:59.999999999Z.
+---
+pure func plus(value: Instant, length: Duration) -> Instant:
+    match value:
+        Moment(count, ns):
+            nanoseconds_moved = length.to_nanoseconds()
+
+            normalized(
+                count + nanoseconds_moved / NANOSECONDS_PER_SECOND,
+                ns + nanoseconds_moved % NANOSECONDS_PER_SECOND
+            )
+
+
+---
+Returns `value` moved `length` earlier, saturating at 0000-01-01T00:00:00Z.
+---
+pure func minus(value: Instant, length: Duration) -> Instant:
+    match value:
+        Moment(count, ns):
+            nanoseconds_moved = length.to_nanoseconds()
+
+            normalized(
+                count - nanoseconds_moved / NANOSECONDS_PER_SECOND,
+                ns - nanoseconds_moved % NANOSECONDS_PER_SECOND
+            )
+
+
+---
+Returns the `Duration` from `earlier` to `later`: 0 when the arguments are the
+wrong way round, and `INT_MAX` nanoseconds when they are more than about 292
+years apart. For a signed difference, subtract `to_unix_seconds`.
+---
+pure func since(later: Instant, earlier: Instant) -> Duration:
+    match (later, earlier):
+        (Moment(later_seconds, later_ns), Moment(earlier_seconds, earlier_ns)):
+            borrowed = if later_ns < earlier_ns:
+                1
+            else:
+                0
+
+            whole_seconds = later_seconds - earlier_seconds - borrowed
+            part = later_ns - earlier_ns + borrowed * NANOSECONDS_PER_SECOND
+
+            -- INT_MAX is 9,223,372,036 seconds and 854,775,807 nanoseconds.
+            if whole_seconds < 0:
+                nanoseconds(0)
+            else if whole_seconds > INT_MAX / NANOSECONDS_PER_SECOND:
+                nanoseconds(INT_MAX)
+            else if (whole_seconds == INT_MAX / NANOSECONDS_PER_SECOND).and(
+                part > INT_MAX % NANOSECONDS_PER_SECOND
+            ):
+                nanoseconds(INT_MAX)
+            else:
+                nanoseconds(whole_seconds * NANOSECONDS_PER_SECOND + part)
+
+
+-- The nanoseconds since the epoch, wrapping for moments past about 2262 or
+-- before 1677; equal instants still hash equal, which is all a hash needs.
+implements Hashable for Instant:
+    pure func hash(value: Self) -> Int:
+        match value:
+            Moment(count, ns): count * NANOSECONDS_PER_SECOND + ns
+
+
+implements Orderable for Instant:
+    pure func less_than(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (Moment(s1, ns1), Moment(s2, ns2)):
+                if s1 != s2:
+                    s1 < s2
+                else:
+                    ns1 < ns2
+
+
+-- RFC 3339 in UTC: the date, `T`, the time and `Z`. The year has four digits and
+-- the fraction the fewest that give the nanosecond, so equal instants write equal
+-- text and the text reads back as the same instant.
+implements Stringable for Instant:
+    pure func to_string(value: Self) -> String:
+        "${value.date_at(UTC)}T${value.time_of_day_at(UTC)}Z"
+
+
+-- ASCII bytes the RFC 3339 grammar inspects.
+private PLUS: UInt8 = 43
+private DOT: UInt8 = 46
+private MINUS: UInt8 = 45
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private COLON: UInt8 = 58
+private UPPER_T: UInt8 = 84
+private UPPER_Z: UInt8 = 90
+private LOWER_T: UInt8 = 116
+private LOWER_Z: UInt8 = 122
+-- The first fraction digit counts for this many nanoseconds.
+private FIRST_FRACTION_DIGIT_NANOSECONDS: Int = 100000000
+-- `T` follows the ten characters of `yyyy-mm-dd`.
+private DATE_TIME_SEPARATOR_OFFSET: Int = 10
+private LEAP_SECOND: Int = 60
+
+
+-- The fraction of a second `fraction_at` read, and where reading resumes.
+private record Fraction {
+    nanosecond: Int,
+    next: Int
+}
+
+
+-- The byte at `position`, or NUL past the end: NUL stands in no RFC 3339 field, so
+-- a scanner that checks the end never sees the difference.
+private pure func byte_value(text: String, position: Int) -> UInt8:
+    text
+        .byte_at(position)
+        .get_or(0)
+
+
+-- The fault at `position`: the text ending there, or a character that cannot stand
+-- there.
+private pure func fault_at(text: String, position: Int) -> InstantError:
+    if position >= text.byte_length():
+        UnexpectedEnd
+    else:
+        InvalidCharacter(position)
+
+
+-- The offset after `expected`, which must be at `position`.
+private pure func expect_byte(
+    text: String,
+    position: Int,
+    expected: UInt8
+) -> Result[Int, InstantError]:
+    if text.byte_value(position) == expected:
+        Ok(position + 1)
+    else:
+        Err(text.fault_at(position))
+
+
+-- The offset after the letter at `position`, which is `upper` or `lower`: RFC 3339
+-- writes `T` and `Z` in ABNF strings, which match either case.
+private pure func expect_letter(
+    text: String,
+    position: Int,
+    upper: UInt8,
+    lower: UInt8
+) -> Result[Int, InstantError]:
+    if (text.byte_value(position) == lower).or(text.byte_value(position) == upper):
+        Ok(position + 1)
+    else:
+        Err(text.fault_at(position))
+
+
+-- The number of the `count` digits at `start`.
+private pure func digits_at(text: String, start: Int, count: Int) -> Result[Int, InstantError]:
+    var value = 0
+    var failure: Option[InstantError] = None
+
+    for position in start..(start + count):
+        byte = text.byte_value(position)
+
+        if (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE):
+            value = value * 10 + (byte - DIGIT_ZERO).to_int()
+        else:
+            failure = Some(text.fault_at(position))
+            break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(value)
+
+
+-- `value`, when it is from `low` to `high`; the fault `field` at `position` if not.
+private pure func bounded(
+    value: Int,
+    low: Int,
+    high: Int,
+    field: DateTimeField,
+    position: Int
+) -> Result[Int, InstantError]:
+    if (value >= low).and(value <= high):
+        Ok(value)
+    else:
+        Err(OutOfRange(field, position))
+
+
+-- The fraction at `start`, a `.` and one or more digits, or none. Digits past the
+-- ninth are truncated, never rounded.
+private pure func fraction_at(text: String, start: Int) -> Result[Fraction, InstantError]:
+    if text.byte_value(start) != DOT:
+        Ok({ nanosecond = 0, next = start })
+    else:
+        var position = start + 1
+        var nanosecond_value = 0
+        var scale = FIRST_FRACTION_DIGIT_NANOSECONDS
+
+        while (text.byte_value(position) >= DIGIT_ZERO).and(
+            text.byte_value(position) <= DIGIT_NINE
+        ):
+            nanosecond_value = (
+                nanosecond_value
+                + (text.byte_value(position) - DIGIT_ZERO).to_int() * scale
+            )
+
+            scale = scale / 10
+            position = position + 1
+
+        if position == start + 1:
+            Err(text.fault_at(position))
+        else:
+            Ok({ nanosecond = nanosecond_value, next = position })
+
+
+-- `offset`, when the text ends at `end`; any later character is a fault.
+private pure func ended_after(
+    text: String,
+    end: Int,
+    offset: TimeOffset
+) -> Result[TimeOffset, InstantError]:
+    if end == text.byte_length():
+        Ok(offset)
+    else:
+        Err(InvalidCharacter(end))
+
+
+-- A `+hh:mm` or `-hh:mm` offset at `start`; `sign` is 1 or -1. `-00:00` ("offset
+-- unknown", RFC 3339 section 4.3) is the moment UTC names.
+private pure func numeric_offset_at(
+    text: String,
+    start: Int,
+    sign: Int
+) -> Result[TimeOffset, InstantError]:
+    hours_value ?= text.digits_at(start + 1, 2)
+    hours_checked ?= bounded(hours_value, 0, 23, OffsetHour, start + 1)
+    colon_end ?= text.expect_byte(start + 3, COLON)
+    minutes_value ?= text.digits_at(colon_end, 2)
+    minutes_checked ?= bounded(minutes_value, 0, 59, OffsetMinute, colon_end)
+    -- The bounds keep it within `offset_minutes`' range.
+    offset = offset_minutes(sign * (hours_checked * 60 + minutes_checked)).get_or(UTC)
+
+    text.ended_after(colon_end + 2, offset)
+
+
+private pure func offset_at(text: String, start: Int) -> Result[TimeOffset, InstantError]:
+    byte = text.byte_value(start)
+
+    if (byte == UPPER_Z).or(byte == LOWER_Z):
+        text.ended_after(start + 1, UTC)
+    else if byte == PLUS:
+        text.numeric_offset_at(start, 1)
+    else if byte == MINUS:
+        text.numeric_offset_at(start, -1)
+    else:
+        Err(text.fault_at(start))
+
+
+-- Whether `raw`, civil seconds, is the last second of a month in UTC: the only
+-- place a leap second may fall.
+private pure func is_last_second_of_month(raw: Int) -> Bool:
+    days = floor_divide(raw, SECONDS_PER_DAY)
+    last_day = civil_from_days(days)
+
+    (floor_modulo(raw, SECONDS_PER_DAY) == SECONDS_PER_DAY - 1).and(
+        last_day.day() == days_in_month(last_day.year(), last_day.month())
+    )
+
+
+-- The moment of a date-time whose fields are all in range: refused when its offset
+-- moves it outside the calendar. `at` holds second 59 for a leap second, which
+-- `leap_second` says was written 60; it reads as the last nanosecond of its minute.
+private pure func instant_from_fields(
+    on: Date,
+    at: TimeOfDay,
+    offset: TimeOffset,
+    leap_second: Bool,
+    second_start: Int,
+    offset_start: Int
+) -> Result[Instant, InstantError]:
+    raw = civil_seconds(on, at, offset)
+
+    if (raw < MIN_SECONDS).or(raw > MAX_SECONDS):
+        Err(OutsideCalendar(offset_start))
+    else if leap_second:
+        if is_last_second_of_month(raw):
+            Ok(normalized(raw, MAX_NANOSECOND))
+        else:
+            Err(OutOfRange(Second, second_start))
+    else:
+        Ok(normalized(raw, at.nanosecond()))
+
+
+---
+Reads RFC 3339's `date-time` (section 5.6): `2026-12-09T10:00:00.5+01:00`, with
+a date, `T`, a time with seconds, an optional fraction of any number of digits
+(truncated past the ninth, never rounded) and a required time offset, `Z` or
+`+hh:mm` or `-hh:mm`. `T` and `Z` may be lower case. `-00:00` reads as UTC.
+Refused: a space for `T`, a missing offset or seconds, a sign on the year, and
+any trailing text.
+
+A second 60 is read where a leap second may fall, 23:59:60 UTC on a month's last
+day, as `23:59:59.999999999Z`, since an `Instant` holds no leap second; elsewhere
+it is `OutOfRange(Second, _)`.
+
+Add `String methods` to the import to call it on a text:
+`time: Instant, String methods`.
+---
+pure func to_instant(text: String) -> Result[Instant, InstantError]:
+    year_value ?= text.digits_at(0, 4)
+    year_end ?= text.expect_byte(4, MINUS)
+    month_value ?= text.digits_at(year_end, 2)
+    month_checked ?= bounded(month_value, 1, 12, Month, year_end)
+    month_end ?= text.expect_byte(year_end + 2, MINUS)
+    day_value ?= text.digits_at(month_end, 2)
+    day_checked ?= bounded(day_value, 1, days_in_month(year_value, month_checked), Day, month_end)
+
+    on ?= date(year_value, month_checked, day_checked).to_result(
+        InstantError.OutOfRange(Day, month_end)
+    )
+
+    time_start ?= text.expect_letter(DATE_TIME_SEPARATOR_OFFSET, UPPER_T, LOWER_T)
+    hour_value ?= text.digits_at(time_start, 2)
+    hour_checked ?= bounded(hour_value, 0, 23, Hour, time_start)
+    hour_end ?= text.expect_byte(time_start + 2, COLON)
+    minute_value ?= text.digits_at(hour_end, 2)
+    minute_checked ?= bounded(minute_value, 0, 59, Minute, hour_end)
+    minute_end ?= text.expect_byte(hour_end + 2, COLON)
+    second_value ?= text.digits_at(minute_end, 2)
+    second_checked ?= bounded(second_value, 0, LEAP_SECOND, Second, minute_end)
+    fraction ?= text.fraction_at(minute_end + 2)
+
+    at ?= time_of_day(
+        hour_checked,
+        minute_checked,
+        min(second_checked, LEAP_SECOND - 1),
+        fraction.nanosecond
+    ).to_result(InstantError.OutOfRange(Second, minute_end))
+
+    offset ?= text.offset_at(fraction.next)
+
+    instant_from_fields(on, at, offset, second_checked == LEAP_SECOND, minute_end, fraction.next)
 
 
 -- The monotonic clock and a sleep, for pacing a loop such as a game's frames.

@@ -28,7 +28,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `keys` | the terminal key decoder: `Key`, `TerminalEvent`, `MouseReport`, and `read_events`; an explicit import, not in the prelude | mixed: `read_events` | none (uses lent `Terminal`) |
 | `display_width` | terminal columns of text: `display_width`, `truncate_to_width`, `pad_to_width`, `codepoint_width` | pure | none |
 | `json` | RFC 8259 JSON | pure | none |
-| `toml` | TOML v1.0.0 with RFC 3339 date/time types | pure | none |
+| `toml` | TOML v1.0.0; its date/time values are `time`'s civil types | pure | none |
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
@@ -40,7 +40,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `argument_parser` | pure CLI argument parser read through typed handles (`Flag`, `Valued`, `Repeated`, `ArgumentParserBuilder`, `ArgumentParser`, `ParsedArguments`, `ParseOutcome`, `SpecificationError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
-| `time` | `Duration`, and the clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
+| `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
@@ -189,9 +189,9 @@ String writes its hash in `string.brp` (a fold of its bytes from a fixed basis,
 unseeded), UInt8 in `uint8.brp`, Int32 in `int32.brp`, Bool in `bool.brp` (`False` 0, `True` 1),
 Void in `result.brp` (`Equatable` and `Hashable`, hashing to 0),
 List in `dict.brp`, NonEmptyList in `non_empty_list.brp`, SortedList in `sorted_list.brp`, Bytes in `bytes.brp`,
-Path in `path.brp`, Glob in `glob.brp`, Duration in `time.brp`, Sha1Digest in `sha1.brp`,
-Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Date, Time and
-TimeOffset in `toml.brp`, Color and Style in
+Path in `path.brp`, Glob in `glob.brp`, Duration, Instant, Date, TimeOfDay, TimeOffset
+and Weekday in `time.brp`, Sha1Digest in `sha1.brp`,
+Sha256Digest in `sha256.brp`, JsonNumber in `json.brp`, Color and Style in
 `style.brp`, Modifiers, Key, MouseButton, MouseAction and MouseReport in
 `keys.brp`, and MouseMode, ScreenModes and TerminalSize in `terminal.brp`. The
 compiler's `Dict[k, v]` (`k: Hashable`) uses this method
@@ -228,11 +228,11 @@ impure seeds: `random_seed` (getentropy), `random_generator`, and
 stops the program through `fault` if the OS entropy source fails.
 
 `time.brp` has `Duration`, never negative and saturating: `nanoseconds`,
-`milliseconds`, `seconds`, `to_nanoseconds`, `to_seconds`, `+`, `-` and
-comparison. It also has the impure clock: `elapsed()`, a monotonic Duration
-counted from program start, `sleep(duration)` and `sleep_until(deadline)`. The
-clock stays in `time`; the concurrency plan's landing 5 changes how `sleep`
-blocks, not where it lives.
+`milliseconds`, `seconds`, `minutes`, `hours`, `to_nanoseconds`, `to_seconds`,
+`+`, `-` and comparison. It also has the impure clock: `elapsed()`, a monotonic
+Duration counted from program start, `sleep(duration)` and
+`sleep_until(deadline)`; and the calendar: `Instant`, the civil `Date`,
+`TimeOfDay` and `TimeOffset`, `Weekday`, and RFC 3339 (see [Time](#time)).
 
 `terminal.brp`, beside `run`, has terminal input: `with_raw_mode(body, on_error)`,
 `with_alternate_screen(body, on_error)` and `with_screen_modes(modes, body, on_error)`
@@ -928,6 +928,56 @@ and exact numeric lexemes. Source whitespace and escape spelling normalize.
 There is no library size or digit-count limit. Memory follows the input and
 result, and parsing and rendering cost time linear in them.
 
+### Time
+
+`time` names a moment in civil time as well as a length of time. There is no wall
+clock yet: `elapsed()` is monotonic and names no date, so an `Instant` comes from
+text, a count of seconds or a civil date. Selecting `String methods` brings
+`to_instant`:
+
+```blorp
+import:
+    time: Instant, minutes, String methods
+
+match "1996-12-19T16:39:57-08:00".to_instant():
+    Ok(moment):
+        print("${moment}")                      -- 1996-12-20T00:39:57Z
+        print("${moment.plus(minutes(5))}")     -- 1996-12-20T00:44:57Z
+        print("${moment.to_unix_seconds()}")    -- 851042397
+    Err(error):
+        print("${error}")
+```
+
+- `Instant`: a moment on the UTC timeline to the nanosecond, from
+  `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59.999999999Z`, without leap
+  seconds. `from_unix_seconds(count)` and `to_unix_seconds()` (rounds down),
+  `plus(duration)`, `minus(duration)`, `later.since(earlier)` (a `Duration`: 0
+  when reversed, `INT_MAX` nanoseconds past about 292 years; for a signed
+  difference subtract `to_unix_seconds`), `Equatable`, `Hashable`, `Orderable`,
+  and `Stringable` as RFC 3339 in UTC with the fewest fraction digits.
+- `Date`, `TimeOfDay` and `TimeOffset`: validated proleptic Gregorian civil values,
+  built by `date(year, month, day)`, `time_of_day(hour, minute, second, nanosecond)`
+  and `offset_minutes(count)` (`Option`; `None` out of range), with the getters
+  `year`, `month`, `day`, `hour`, `minute`, `second`, `nanosecond` and
+  `total_minutes`; `UTC` is the zero offset. `date.weekday()` is a `Weekday`.
+  `Orderable` for `Date` and `TimeOfDay`. They write as `YYYY-MM-DD`,
+  `HH:MM:SS[.fraction]` and `Z` or `+HH:MM`.
+- `date.instant_at(time_of_day, offset)`, `instant.date_at(offset)` and
+  `instant.time_of_day_at(offset)` convert between the two. Construction,
+  conversion and arithmetic saturate at the calendar's ends, as `Duration` does;
+  at an end, `date_at` and `time_of_day_at` clamp together to one moment, so they
+  agree with each other. `minutes(count)` and `hours(count)` build `Duration`s.
+- `to_instant` reads RFC 3339's `date-time` strictly: `T` and `Z` may be lower
+  case, `-00:00` is UTC, fractions truncate past nine digits, and a space for `T`,
+  a missing offset or seconds, and trailing text are refused. Second 60 is read
+  only where a leap second may fall (23:59:60 UTC on a month's last day), as
+  `23:59:59.999999999Z`. Errors are `InstantError` with a code point offset:
+  `InvalidCharacter`, `UnexpectedEnd`, `OutOfRange(field, offset)` and
+  `OutsideCalendar(offset)`, whose messages say what to write.
+
+Not here: the wall clock, time zones and daylight saving, month and year
+arithmetic, and format strings.
+
 ### TOML
 
 Explicitly import `toml` for a pure TOML v1.0.0 codec:
@@ -945,8 +995,8 @@ pure func config_text() -> String:
 `parse(text) -> Result[Dict[String, Toml], ParseError]` parses a TOML v1.0.0
 document into its top-level table. `Toml` carries `Boolean(Bool)`,
 `Integer(Int)`, `Floating(Float)`, `Text(String)`,
-`OffsetDateTime(Date, Time, TimeOffset)`, `LocalDateTime(Date, Time)`,
-`LocalDate(Date)`, `LocalTime(Time)`, `Array(List[Toml])` or
+`OffsetDateTime(Date, TimeOfDay, TimeOffset)`, `LocalDateTime(Date, TimeOfDay)`,
+`LocalDate(Date)`, `LocalTime(TimeOfDay)`, `Array(List[Toml])` or
 `Table(Dict[String, Toml])`. Automatic `Equatable` gives `Toml` structural
 equality with IEEE 754 `Float` comparison (`nan != nan`, `-0.0 == 0.0`),
 component equality on `OffsetDateTime`, and unordered `Dict` equality on
@@ -958,25 +1008,13 @@ Getters read one variant's payload: `get_boolean`, `get_integer`,
 `None` for every other variant. None of them converts: `Integer(1)` is not a
 `Floating`, so a setting that accepts either matches both variants.
 
-Three validated `fixed union` temporal types back the RFC 3339 date/time
-variants so every constructible `Toml` value renders infallibly:
+The date/time variants hold `time`'s validated civil types (see [Time](#time)),
+so every constructible `Toml` value renders infallibly. `toml` keeps its own
+parser: TOML's grammar is a superset of RFC 3339 (a space for `T`, local forms)
+read with TOML's error positions. `time`'s `to_instant` reads strict RFC 3339.
 
-- `Date`: `date(year, month, day) -> Option[Date]` validates proleptic Gregorian
-  dates from `0000-01-01` to `9999-12-31` (including leap years). Accessors
-  `year`, `month`, `day`; implements `Equatable`, `Hashable`, `Orderable` and
-  `Stringable` (`YYYY-MM-DD`, zero-padded to 4 digits).
-- `Time`: `time(hour, minute, second, nanosecond) -> Option[Time]` validates
-  `00:00:00` to `23:59:59.999999999` (seconds `0..=59`; leap second `60` is
-  rejected for cross-parser RFC 3339 interoperability). Accessors `hour`,
-  `minute`, `second`, `nanosecond`; implements `Equatable`, `Hashable`,
-  `Orderable` and `Stringable` (`HH:MM:SS` or `HH:MM:SS.frac`, trimming trailing
-  fractional zeros). Parsing accepts arbitrary fractional digit counts and
-  truncates beyond 9 nanosecond digits without rounding.
-- `TimeOffset`: `offset_minutes(minutes) -> Option[TimeOffset]` validates signed
-  whole minutes in `-1439..=1439` (`-23:59` to `+23:59`); `UTC` is the constant
-  for `0` minutes, and `to_minutes` returns the signed minute count. Implements
-  `Equatable`, `Hashable` and `Stringable` (`Z`, `+HH:MM`, `-HH:MM`). Both
-  `+00:00` and RFC 3339 `-00:00` normalize to `UTC` (`Z`).
+Parsing truncates fractions beyond 9 digits without rounding, rejects a leap
+second `60`, and reads both `+00:00` and `-00:00` as `UTC` (`Z`).
 
 Parsing enforces the full TOML v1.0.0 grammar and table rules: bare/basic/literal
 and dotted keys, all four string forms (basic, multiline basic with line-ending

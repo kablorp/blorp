@@ -2134,6 +2134,12 @@ and at once when it already has, so a frame loop that adds its frame to the
 deadline and sleeps until it keeps its rate when one frame runs long. Both are
 impure and infallible.
 
+`time` also holds the calendar: `Instant`, a moment on the UTC timeline; the
+civil `Date`, `TimeOfDay` and `TimeOffset`; and RFC 3339, read by `to_instant`
+and written by `"${moment}"`. There is no wall clock yet. The
+[standard library reference](standard_library/README.md#time) lists the types
+and rules.
+
 The clock is the form before fibers: `sleep` blocks its thread. The clock stays
 in `time`; the [concurrency plan](CONCURRENCY_PLAN.md)'s landing 5 changes how
 `sleep` blocks, parking a fiber instead of the thread, and not where it lives.
@@ -2500,7 +2506,8 @@ The explicit [`json` module](standard_library/README.md#json) parses and
 renders pure JSON values, preserving exact numeric spelling and distinguishing
 absent object names from null. Parse errors report code point offsets.
 The explicit [`toml` module](standard_library/README.md#toml) parses and
-renders pure TOML v1.0.0 documents with validated RFC 3339 date/time types.
+renders pure TOML v1.0.0 documents; its date and time values are the civil
+types of `time`.
 The explicit [`base64` and `hex` modules](standard_library/README.md#base64-and-hex)
 write `Bytes` as RFC 4648 text and read it back strictly, with an exact error
 union for each refusal.

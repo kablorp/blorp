@@ -551,3 +551,114 @@ networking plan names the functions and chooses any size limit.
 - **A held connection is the same case:** a server's accepted connection,
   as in LD4 (a)'s server, is lent within a scope, never returned as a
   value.
+
+**Keith, 2026-12-09,** on the calendar port's three decisions, chose the
+recommendation on each:
+- **C1 (a):** an `Instant` is seconds and a nanosecond, years 0000 to 9999.
+- **C2 (a):** move `Date`, `Time` and `TimeOffset` from `toml` into `time`, and
+  rename `Time` to `TimeOfDay`.
+- **C3 (a):** accept second 60 where a leap second may fall, read as
+  `23:59:59.999999999Z`; refuse it elsewhere.
+
+## Measurements
+
+### The calendar port
+
+Step 2's "calendar and RFC 3339": `time` gains `Instant`, `Weekday`, the civil
+types moved from `toml`, and `to_instant`. Host and base: this Mac, base
+`8b5c76bbf`, the candidate's own test compiler (`blorp/build/blorp-test`) with
+the base library tree (`git archive`) or the candidate's as `--library-root`, under
+`BLORP_LEAK_CHECK=strict`. Logs are under `build/libtime/` in the worktree.
+
+- **Library lines:** `time.brp` 181 to 1,146 (+965), `toml.brp` 2,805 to
+  2,518 (-287): net +678, under the 720 ceiling. Tests: `test_time.brp` 70 to
+  1,098, `test_toml.brp` 1,103 to 1,034.
+- **Line ceiling, a coordinator correction (2026-12-09).** The brief set
+  the net growth of `time.brp` plus `toml.brp` at 600 lines, estimated from
+  uncompiled sketches (about 390 new lines, times the 1.5 that earlier
+  library landings measured). The first complete draft measured +699
+  (`time.brp` 181 → 1,167, `toml.brp` 2,805 → 2,518), and the implementer
+  stopped there, as the rules require. The coordinator's growth audit found
+  no bloat: about 160 lines of types, error unions and messages, about 240
+  of day arithmetic, conversions and saturation, and about 310 for the
+  strict RFC 3339 scanner, which the estimate had put at 150. The one
+  inconsistency, explicit `Equatable` impls on the moved types where the
+  new types rely on the derived `==`, was removed. The ceiling became 720,
+  with 20 lines left for review fixes.
+- **Tests:** `test_time.brp` has 35 tests (7 before), `test_toml.brp` 4 as before
+  with only its imports, the rename and the moved civil-type tests changed.
+- **Hello world** (`effects/hello.brp`): 55,334 allocations on both libraries.
+- **Importers,** compile allocations, base to candidate: `toml/round_trip`
+  541,686 to 556,976 (+2.8%); `wav/round_trip` 178,977 to 197,880 (+10.6%);
+  `terminal/input` 123,141 to 142,210 (+15.5%); `clock/frames` 77,335 to 96,238
+  (+24.4%); `jobs/many_captures` 197,853 to 216,927 (+9.6%); `jobs/overlap`
+  167,811 to 186,715 (+11.3%); `process/run_exit_interrupted` 142,337 to
+  161,411 (+13.4%); `process/run_terminal` 139,968 to 159,042 (+13.6%);
+  `declaration_bounds/index` unchanged. Every rise is about +19,000 allocations,
+  the cost of checking the calendar's roughly 960 lines once in any program that
+  imports `time` (or `process`, `terminal`, `wav` or `keys`, which do), whether
+  or not it uses them. `toml` programs already paid for the civil types, so
+  they pay only the scanner. The rise is largest in relative terms for the
+  smallest programs. The coordinator checked where it lands: `clock/frames`'s
+  generated C is byte-identical on both libraries, so nothing new is emitted;
+  the imports `time` gained (`string`, `uint8`, `order`) add 52 allocations,
+  since programs load them already. The rest is the front end loading and
+  checking the calendar's declarations, which `blorp/README.md` documents
+  ("every declaration of every loaded module is checked, used or not").
+  The design keeps the calendar in `time` (C2); the compiler follow-up that
+  would remove the cost is `NEXT.md`'s "Checking cost follows the library,
+  not the program".
+- **E2e ceilings.** Three e2e compile-allocation ceilings failed the first
+  gate by that same cost, and were reset by each suite's rule (measured plus
+  15%, the terminal one rounded up to ten): `clock/frames` 84,831 to 110,877
+  (measured 96,414), `audio/invalid_config` 98,861 to 130,685 (measured
+  113,639), and the terminal-input program 133,660 to 142,450 (measured
+  142,449).
+- **Gate:** `make -C blorp test` on `291dd0d3e`: 5,182 passed, 3 failed, the
+  three ceilings above (`make-test.log`). With them reset: 5,185 passed, 0
+  failed (`make-test-final.log`). Rebased onto `fad5e43d3`, whose two new
+  commits change the fiber runtime and the CI seed, not the library: 5,201
+  passed, 0 failed (`make-test-rebased.log`), `jobs/child_mask`, a new
+  `process` importer, within its ceiling.
+- **Self-compile cost** (`self-compile-cost 8b5c76bbf 291dd0d3e --rounds 5`,
+  `self-compile-cost.log`): fixed input allocations +0.0000% (ceiling
+  +0.05%), instructions -0.066% (+0.3%), byte-identical C; own source
+  allocations +0.121% and instructions +0.134%, the compiler being one more
+  program that imports `time` (19,856 allocations). The brief also set a
+  +0.1% ceiling on own-source allocations; `blorp/AGENTS.md` says that row
+  grows with the source and is reported, not held, so the brief's figure was
+  a mistake and binds nothing. The review fixes after it change only
+  comments, two hash expressions' constants, docs and test ceilings, and the
+  rebase brings in no library or checker change, so it was not rerun.
+- **Mutations,** each reverted (`mutations.txt`, `mutN.log`): 1a century rule out
+  of `is_leap_year`; 1b `/100` out of the day arithmetic's `days_before_year`;
+  2 truncating division for the floor; 3 second 60 accepted everywhere; 4 a
+  missing offset accepted; 5 rounding the tenth fraction digit; 6 saturation out
+  of `normalized`; 7 the overflow guard out of `since`; 8 the carry out of
+  `normalized`; 9 the upper-end check out of parsing. Each fails the tests about
+  its subject: 1a the leap-year and field-range tests, 1b the day-count,
+  round-trip and weekday tests (and everything built on them), 3 the leap-second
+  test, 4 the refusals, 5 the accepted forms, 6 the saturation and clamp tests,
+  7 the `since` saturation test, 8 the carry and saturation tests, 9 the
+  calendar's-ends test.
+- **Misuse:** `seconds(at)` with a `TimeOfDay` reads `argument type does not match
+  the parameter type`, help `use an expression of type Int here`; the method form
+  `at.seconds()` reads `no method seconds for TimeOfDay is in scope`. Both name
+  the problem.
+
+Implementer decisions:
+- **One equality rule.** Fixed unions get `==` derived, and `Hashable` accepts it,
+  so the module writes no `Equatable` impl for `Instant`, `Date`, `TimeOfDay`,
+  `TimeOffset`, `Weekday`, `DateTimeField` or `InstantError`. `Date`'s,
+  `TimeOfDay`'s and `TimeOffset`'s explicit impls, which only compared every
+  field, were dropped in the move for that reason.
+- **Order of faults.** `to_instant` reports the first fault left to right, each
+  field's range right after its digits. A second 60 is judged last, after the
+  offset, since it depends on the moment in UTC; `OutsideCalendar` is judged
+  before it, because that moment must be inside the calendar to name its date.
+  Digits given with a leap second are replaced by its last nanosecond.
+- **Unreachable fallbacks.** Conversions that build a civil value from an
+  already-clamped count use `get_or` with the epoch's date or midnight, as
+  other modules do for unreachable `None`s.
+- **Tuples.** Tests use helper functions for valid civil values, since the
+  compiler allows tuples of at most four elements.
