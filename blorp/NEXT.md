@@ -556,6 +556,11 @@ done.
     (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is
     the concurrency plan's to decide.
+  - **Approved (Keith, 2026-12-10):** the plan's "Candidates after T4a":
+    T5, parallel pure tests, and T6, the compiler's C as several files,
+    each from its spike, and T7, a test compiler cache. He declined T8,
+    native amd64 jobs, and deferred moving CI to GitLab. T5's and T6's
+    spikes ran, and their results wait on his decisions D10 and D11.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as

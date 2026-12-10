@@ -26,6 +26,12 @@ Keith skipped T1b, the Seed workflow's diagnostic compiler at `-O2`, on
 T1's CI numbers (2026-12-01). T4b, `concurrently`, is next.
 S2 is done: see [S2 results](#s2-results).
 
+On 2026-12-10 Keith asked for more ways to speed the tests to be added as
+measured candidates (see [Candidates after T4a](#candidates-after-t4a)), and
+decided them the same day: T5 and T6 start with their spikes, T7 is
+approved, and T8 is declined, with the move of CI to GitLab deferred. Both
+spikes ran that day, and their results wait on his decisions D10 and D11.
+
 ## Problem
 
 `make -C blorp test` took 954 s (about 16 minutes) on the M4, at 334d30d43,
@@ -679,6 +685,16 @@ Measured on 2026-12-10 at the landing's tree. The raw logs and scripts are in
     new test runs three shards: the cache is prepared first, each shard is
     one driver, and a failing background shard fails the target with its
     log printed. They pass here and in the job's container.
+  - The landing's own after-landing run failed one case on
+    `linux-amd64-gcc`: `current after reassignment`, a program that only
+    returns 42, timed out after 10 s in its strict run, after it printed
+    its final leak report. The next landing's full run started while this
+    lane ran its last group, so two runs of four shards each shared
+    mac-studio's 18 CPUs. The after-landing runs of the next two landings
+    passed every job at four shards (`linux-amd64-gcc` 789 and 765 s).
+    Keith's rule for a native timeout under load (2026-11-16) is to rerun
+    once, and to raise `NATIVE_TIMEOUT_MS` if it recurs, rather than add
+    controls on concurrency; those two runs count as the rerun.
 - **Review:**
   - the design review found one blocker (the runtime suites' work at build
     time) and four majors (repeated probe builds, unique program names,
@@ -767,6 +783,288 @@ warm, at a load average of 10 to 14.
     (`results/summary.txt`, `tools/`). A first attempt there, in
     `results/invalid-first-attempt/`, built the bites against the unbroken
     runtime by an include path mistake and caught nothing; it is not used.
+
+## Candidates after T4a
+
+On 2026-12-10 Keith asked about four tactics for the tests, and asked for the
+worthwhile ones to be added here as measured candidates:
+
+- running pure unit tests in parallel;
+- running impure unit tests on a pool of threads;
+- separating the e2e fixtures that should compile from those that should not;
+- compiling the fixtures that should compile together, as one program.
+
+The measurements below weigh them, along with three more levers the numbers
+point to. Each candidate was a decision for Keith (D6 to D9); he took them
+on 2026-12-10 (see "Decisions for Keith"). T7's cache is a mechanism, which
+he approved under [`AGENTS.md`](AGENTS.md)'s rule. The raw measurements are
+in the main checkout's `build/candidates-2026-12-10/`.
+
+### Where the time goes
+
+T4a's measurement timed one driver's phases on mac-studio, with every Blorp
+compile and C compiler call logged (`build/t4/`):
+
+| Phase | arm64 Clang | arm64 GCC | Split, Clang |
+| --- | ---: | ---: | --- |
+| Build the test compiler | 124 s | 186 s | the seed writes its C, then one C compile at `-O2` |
+| Build the driver | 37 s | 58 s | 32 s compiling its C |
+| Components | 433 s | 584 s | Blorp compiles 52 s, C compiles 194 s, the rest 188 s |
+| e2e platform | 184 s | 244 s | Blorp compiles 9 s, 216 C compiles 87 s |
+| e2e language | 437 s | 478 s | Blorp compiles 31 s, 1,361 C compiles 345 s |
+
+What each run waits on, with four shards:
+
+- **Before landing,** `linux-arm64-gcc` finishes last, at 340 to 381 s.
+  Building its test compiler and driver takes 244 s of that, and the shards
+  do not split it.
+- **After landing,** `seed-amd64` finishes last. It took 1,817 to 1,994 s in
+  the three runs since T4a, against `seed-arm64`'s 563 to 713 s, because
+  mac-studio runs amd64 emulated.
+- **The language group** runs only after landing, and is on neither path.
+
+Two closer looks, on this Mac:
+
+- **The component programs,** built and run one at a time (27 programs,
+  372 MB of C):
+  - their C compiles take 70 s, and the largest, the checker's 41 MB, takes
+    8 s;
+  - their runs take 90 s. The formatter's program runs for 38 s, the
+    checker's for 21 s, the LSP's for 9 s and ownership's for 9 s; no other
+    program runs for more than 5 s;
+  - the formatter's time is two tests over the repository's 1,741 sources:
+    formatting each and comparing its meaning, 31 s, and parsing each and
+    checking its spans, 5.5 s;
+  - the checker's 21 s is spread over 927 cases, none longer than 1.1 s.
+- **A seed job** for arm64 on local Docker (6 CPUs) took 689 s, and its own
+  steps passed: it ends by qualifying the aarch64 seed. The log's step
+  stamps read 0.0 and it ends with exit 1 because the timing harness called
+  `bc`, which the image lacks, so only its timed C compiles are used. They
+  took 502 s:
+  - the fixtures, 266 s over 1,532 calls;
+  - the component programs, 135 s;
+  - the driver, built twice, 36 s;
+  - the compiler's own C, built four times in turn at `-O0`, 50 s.
+
+  The job is mostly a full test run under the qualified compiler B. Building
+  B's three variants at once would save only about 18 s.
+
+### T5: run pure tests in parallel (decision D6)
+
+Two forms, one inside a test and one in the test runner:
+
+- **T5a, the formatter's corpus tests.** Their loops over the repository's
+  sources do pure work on each source once it is read, so each becomes one
+  `parallel` map, with no change to the test API.
+- **T5b, the runner.** A suite marks which cases are pure in their type, `pure
+  () -> Bool`, so the type checker, not a convention, says which may run at
+  once. `run_suite` runs the pure cases through `parallel`, runs the impure
+  ones one by one, and prints every result in the suite's order. Today the
+  component programs hold 2,725 pure test functions and 865 impure ones; the
+  checker's program has 522 and 393.
+
+**The spike** (T5a's meaning test, on this 10-core Mac, three runs each):
+
+| Build | One by one | `parallel` |
+| --- | ---: | ---: |
+| With memory diagnostics, as the driver runs it | 32 to 36 s | 25 s |
+| Without | 31 s | 14.5 s |
+
+- **Beyond this repository,** the `test` module is every Blorp project's test
+  runner, so T5b gives users parallel pure tests: the payoff that purity
+  tracking promises (principle 4). The test API changes, so its design needs
+  the ergonomics and data-engineer reviews that the repository's `AGENTS.md`
+  asks for user-facing APIs.
+- **With shards,** four drivers already fill four cores, so parallelism inside
+  a program mainly shortens the longest program's tail.
+
+**First step:** profile T5a's plain parallel run to name what keeps it at 2.1
+times, then spike per-thread allocation counts and measure both builds again.
+
+**Spike results** (2026-12-10; the main checkout's
+`build/candidates-2026-12-10/t5-spike/`, whose `mk.py` makes the variants
+from a program's C, and whose `out/log-*.txt` hold every timing). Edited
+copies of the test's C ran three times each. Other sessions' builds moved
+the load average between 2.3 and 15 during the runs, so the wall times are
+ranges, and each cell's load is in its log. Every variant printed the
+serial run's output and the same allocation, release and leak counts:
+
+| Build | One thread: instructions retired | `parallel` | `parallel`, 8 times the splits |
+| --- | ---: | ---: | ---: |
+| diagnostics, as today | 352.4 G | 29 to 31 s | 24 s |
+| (a) `malloc` and `free` outside the lock | 351.5 G | 30 to 31 s | 21 to 23 s |
+| (b) atomic counters, no lock | 351.2 G | 33 to 35 s | not run |
+| (c) counts per thread, summed at the end | 347.2 G | 23 to 27 s | 12 to 13 s |
+| plain | not measured | 11.5 to 13 s | 8.4 to 9.2 s, at load 14 to 15 |
+
+- **One thread:** every variant took about 109 G cycles. One-thread wall
+  times (25 to 44 s for the same binary) moved with the load and with
+  whether the run landed on a performance or an efficiency core, so the
+  instruction counts stand in for them: no variant costs a program with
+  one thread anything.
+- **Diagnostics:** the lock is most likely not what serializes the
+  threads; the four counters' shared cache line is. That is inferred from
+  the variants, not measured directly: moving the C library calls out of
+  the lock gained nothing, atomics without the lock were slower, since every
+  allocation still writes the one line, and only counts kept per thread
+  scale.
+- **What per-thread counts cost:** the peak heap is no longer exact once
+  several threads allocate. The spike summed each thread's own peak, which
+  overstates it: 106 MB, and 190 MB with the finer splits, against about
+  40 MB. A design that folds a thread's change into a shared figure
+  whenever it moves by more than 1 MiB would bound the error at the thread
+  count times 1 MiB, and keep a program with one thread's peak exact; that
+  is not measured yet. The overflow and underflow checks would run on the
+  totals at the end rather than at each allocation, since a thread may free
+  what another allocated.
+- **Plain:** the work is uneven, and `parallel`'s splitter cannot even it
+  out. `blorp_join_range` (in `src/common/codegen/runtime/join.brp`) splits
+  a range as Rayon does: one split per thread, halved at each level, and
+  reset only when another thread steals a half. That makes about 16 pieces.
+  The repository's sources sort so that the first sixteenth holds 39% of the
+  work (9.9 of 25.6 s), and the one thread that ran it set the wall time,
+  12.2 s, while the other nine were busy 3.3 to 4.4 s. Starting with eight
+  splits per thread took the plain build from 11.5 to 13 s to 8.4 to 9.2 s
+  at load 14 to 15; a quieter, unlogged run took 6.5 s. What remains is
+  that the same calls take 1.8 times as much processor time on 10 threads
+  as on one, from the efficiency cores or shared lines; that was not
+  separated.
+- **Recommendation (D11):** two runtime changes, each its own landing with
+  `self-compile-cost` before and after: counts per thread in diagnostics
+  builds, with the folded peak, and a splitter that keeps splitting a
+  range whose work is uneven, for example eight splits per thread to
+  start. Then T5a, whose two tests would take about 12 to 16 s instead of
+  29 to 38 s in the diagnostics build, and T5b's design.
+
+### T6: emit the compiler's C as several files (decision D7)
+
+The compiler's C is one 42.6 MB file, so the C compiler builds it on one core
+however many the machine has. On this Mac the seed writes the C in 8.8 s and
+the `-O2` compile takes 45.5 s, 84% of the build. The lanes' 124 and 186 s
+above are the same two steps on mac-studio. Every lane builds it, and so does
+every `make compiler`.
+
+- **Proposal:** emit the program as several C files and a shared header, so
+  Make compiles them at once and links the objects.
+- **Hypothesis, for the spike to test:** if the files are of even size, four
+  cores bring the C compile to about a quarter, plus the link. If this
+  Mac's 84% holds on mac-studio, that would take the 186 s GCC build to
+  about 70 s, which is about 115 s off the before-landing critical path.
+- **Costs:**
+  - It changes the emitter, which this plan's scope excludes, so it needs a
+    plan of its own, with self-compile cost measurements.
+  - Functions that are `static` today need external linkage across files.
+  - The compiler loses inlining across files unless link-time optimization
+    is on.
+  - The seed qualification compares and hashes the compiler's C, so it would
+    compare a set of files.
+- **First step:** a spike that splits one copy of the compiler's C by hand
+  and measures the parallel build and the compiler's speed, before any
+  emitter work.
+- **Spike results** (2026-12-10; the main checkout's
+  `build/candidates-2026-12-10/t6-spike/`, with the splitter `split.py`).
+  A script split the compiler's C at 7f582177c into a shared header, one
+  unit for the objects with identity and N bodies of even size. All the
+  builds below ran `-O2 -DBLORP_MEMORY_DIAGNOSTICS=1`, with the load average
+  at 2.5 to 9, so the figures are ranges. Every binary compiled `main.brp`
+  and a fixture to C identical to the single file's:
+
+  | Build | Build wall | Self-compile of `main.brp` |
+  |---|---|---|
+  | this Mac, Clang, one file | 39 s | 1.44 to 1.51 s |
+  | this Mac, Clang, 4 files | 8.3 s | 2.22 to 2.27 s |
+  | this Mac, Clang, 8 files | 5.5 s | 2.37 to 2.39 s |
+  | this Mac, Clang, 4 files, ThinLTO | 22 s (17 s of it the link) | 1.40 to 1.43 s |
+  | Docker arm64, GCC, one file | 76 to 80 s | 4.5 s |
+  | Docker arm64, GCC, 4 files | 20 to 22 s | 6.0 s |
+  | Docker arm64, GCC, 4 files, `-flto=4` | 26 to 35 s | 4.3 s |
+  | Docker arm64, GCC, one file, `-flto=auto` | 28 s | 4.3 s |
+
+  - Split without link-time optimization, the compiler loses inlining
+    across files and runs slower, which every fixture compile in a lane
+    would pay: about 33% slower with GCC, and 47 to 66% with Clang on 4
+    and 8 files. Inlining in the header did not pay for itself, because
+    the time is a long tail across thousands of small helpers. Making the
+    hottest helpers `static inline` recovered about a quarter of the loss
+    (2.04 to 2.07 s) and built in 13 to 15 s. Making every function under
+    500 bytes `static inline` recovered about three quarters (1.62 to
+    1.70 s) and built in 26 to 33 s.
+  - With ThinLTO, Clang keeps the compiler's speed, but the build falls only
+    from 39 to 22 s, short of the halving that D7 asked for.
+  - With GCC, 4 files with `-flto=4` keep the compiler's speed and build in
+    26 to 35 s, a halving. But GCC parallelizes link-time optimization of
+    the single file by itself: `-flto=auto` builds it in 28 s instead of 76
+    to 80 s, as fast and with no change to the emitter. ThinLTO on Clang's
+    single file took 76 s, so Clang has no such option.
+  - The split needed every object with identity (static strings and lists,
+    records, closure tables, the empty lists, runtime state) declared in the
+    header and defined once, and every tentative definition made `extern`,
+    since GCC and Linux Clang default to `-fno-common`.
+- **Recommendation (D10):** no emitter plan. On Clang the split that keeps
+  the compiler's speed misses the halving, and on GCC the single file
+  with `-flto=auto` builds as fast as the split, with no emitter work.
+  Instead, the GCC lanes would build the test compiler with `-flto=auto`
+  added to `TEST_COMPILER_FLAGS`, which `scripts/ci`'s `ci-job` would pass
+  for a GCC job. On a T7 miss, that would take about 50 s off
+  `linux-arm64-gcc`, the slowest before-landing lane, by the container's
+  quiet figures; a loaded run measured 119 s against 36 s.
+
+### T7: reuse the test compiler when its C is unchanged (decision D8)
+
+- **Measured:** 85 of the 261 commits on `main` from 2026-11-26 to 7f582177c
+  (33%) changed nothing under `blorp/src` or `blorp/standard_library`, nor
+  `bootstrap.env` or the Makefile, so their compiler C was unchanged.
+- **Proposal:** a cache, like T2's, of the linked test compiler and driver,
+  kept on the CI host outside the jobs' containers. Its key is the exact
+  bytes of their C and the toolchain's identity. A hit copies the binaries
+  instead of compiling them; the seed still writes the C.
+- **Saves:** on a hit, most of what each lane spends building the test
+  compiler and the driver: 124 + 37 = 161 s with Clang, 186 + 58 = 244 s
+  with GCC.
+- **Costs:** a mechanism, and a cache volume that the jobs share. A hit is the
+  same build by construction, as with T2, because the key is the input bytes.
+
+### T8: run the amd64 jobs natively (decision D9)
+
+- **Measured:** in the after-landing runs since T4a, emulation makes
+  `seed-amd64` about 3 times `seed-arm64`, and `linux-amd64-gcc` takes 765 to
+  920 s against `linux-arm64-gcc`'s 351 to 480 s.
+- **Proposal:** run the amd64 jobs on an x86-64 machine. GitLab's hosted
+  runners would charge compute minutes on every landing. `main` took 261
+  commits in the 15 days from 2026-11-26, about 17 a day. If the amd64 jobs
+  ran natively as fast as the arm64 ones do on mac-studio, 15 to 20 minutes
+  a landing, that is 7,700 to 10,200 minutes a month, about all of
+  Premium's 10,000. A hosted runner's two cores are slower than that. A
+  machine of our own costs nothing per run.
+- **Declined** (Keith, 2026-12-10), with the move of CI to GitLab deferred.
+
+### Set aside
+
+- **Impure tests on a pool of threads.** Impure tests share process state:
+  the current directory, the environment, signal dispositions, the descriptor
+  limit and the lock that guards process launches. Many also start fibers,
+  threads and pools of their own. Running them at once safely needs a process
+  each, which the shards give now and T4b will give in one driver.
+- **Separating the fixtures that should not compile.** They are already a
+  kind of their own, run by `verify_rejection` and
+  `verify_unpublished_rejection` in `test/driver/harness.brp`. Each runs the
+  compiler once and checks its diagnostic, with no C compile, link or run,
+  so batching has nothing to save there.
+- **Compiling the fixtures that should compile together.** It aims at the
+  language group's largest cost: 345 of its 437 s is 1,361 C compiles, about
+  0.25 s each, mostly a fixed cost per call. Its best form builds one program
+  per batch and still runs each fixture as a process of its own, chosen by an
+  argument, so exit status, output, the leak check and the allocation counts
+  stay per fixture. It is set aside for two reasons:
+  - The compiler works on the whole program. Specialization, the runtime
+    parts it emits and how the runtime starts all depend on everything a
+    program holds; for example, d94309094 tests `simulate`'s depth at joins
+    only in programs that call `simulate`. So a batch changes the C that each
+    fixture is tested as, which can hide a fault or invent one. Only fixtures
+    marked, explicitly, as safe to batch could join one.
+  - The language group is on neither critical path.
+
+  Revisit it if the language group moves before landing.
 
 ## Code
 
@@ -955,6 +1253,32 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   before landing 5. **Keith, 2026-12-01: (b), `concurrently` after
   landing 5.** **Keith, 2026-12-09: (a) now, measured first ("Measure,
   then shards"), until (b).**
+- **D6. T5, parallel pure tests.** Recommendation: T5's first step, the
+  profile and the spike of per-thread allocation counts, before either form;
+  then T5a, which is small, and T5b's design with its reviews. **Keith,
+  2026-12-10: "Ok".**
+- **D7. T6, the compiler's C as several files.** Recommendation: the spike
+  first, and a plan of its own only if it at least halves the C compile on
+  four cores. **Keith, 2026-12-10: yes.** The spike ran the same day; see
+  T6's results and D10.
+- **D8. T7, the test compiler cache.** Recommendation: yes, after the
+  decision on GitLab, since that decides where the cache lives. **Keith,
+  2026-12-10: yes.** With GitLab deferred, the cache lives on the host that
+  runs `scripts/ci`: mac-studio, or this Mac for a local run.
+- **D9. T8, the amd64 jobs natively.** Recommendation: decide with the move
+  to GitLab. A machine of our own is the only form with no cost per landing.
+  **Keith, 2026-12-10: no; the move to GitLab is deferred.**
+- **D10. After T6's spike: the GCC lanes' test compiler with `-flto=auto`,
+  and no emitter plan.** Recommendation: yes. It would be a flag in
+  `ci-job` for GCC jobs. On Clang the split that keeps the compiler's speed
+  misses D7's halving, and on GCC the single file with `-flto=auto` matches
+  the split with no emitter work.
+- **D11. After T5's spike: counts per thread in diagnostics builds, and
+  more splits in `parallel`.** Recommendation: yes to both, each measured
+  with `self-compile-cost`. The first makes the peak heap of a program with
+  several threads approximate, by design to within the thread count times
+  1 MiB, which its landing must measure; the second changes how every Blorp
+  program's `parallel` divides its work.
 
 ## Scope and non-goals
 
