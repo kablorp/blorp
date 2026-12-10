@@ -251,33 +251,26 @@ measurements as proxies and say what they omit.
 other documents point here.
 
 - `make -C blorp test` runs for every change under `blorp/`.
-- The Linux lanes run in Docker: `scripts/ci --host mac-studio` runs them on
-  mac-studio, and `scripts/ci` on this machine. Without `--after` it runs
-  the before-landing jobs, whose test lanes leave out the language
-  fixtures; with `--after` it runs every job, with all of e2e, the two seed
-  jobs included (`CI_PLAN.md`, C3). Until `scripts/land` (`CI_PLAN.md`, L5)
-  starts the after-landing run itself after landing, a change to a file
-  other than Markdown under `blorp/`, or to
-  `scripts/blorp-compiler-bootstrap`, `scripts/blorp-fixpoint`,
-  `scripts/blorp-seed-qualify` or `scripts/ci-image/Dockerfile`, gets
-  `scripts/ci --host mac-studio --after` on its landing commit before
-  landing. The run's `build/ci/` record is the evidence. This stands in for
-  dispatching the Blorp workflow (`gh workflow run blorp.yml --ref
-  <branch>`), which cannot run while the project's GitHub account is
-  suspended.
+- `scripts/land` runs the CI jobs around every landing (`CI_PLAN.md`, C3 to
+  C5). Before it lands a commit, it runs the before-landing jobs: natively
+  here, the format check, the components and the platform e2e; and
+  `scripts/ci --host mac-studio`, the two arm64 lanes without the language
+  fixtures, and the ThreadSanitizer suites. After landing, it starts every
+  job on mac-studio, with all of e2e and the two seed jobs, and a passing
+  run publishes the commit's release. A failed after-landing run stops the
+  next landing until its fix lands with `--fixes`. The records are the
+  evidence: `build/land/` and `build/ci/` in the landing's worktree, and
+  `scripts/land status` for mac-studio's. `scripts/ci` runs any of the jobs
+  by hand, here or with `--host mac-studio`.
 - The fixpoint proof and the suites under compiler B are the Seed job's
-  steps, `scripts/blorp-seed-qualify`, which the seed jobs run on both
-  Linux targets: B and C emit identical C, A and B agree on every fixture,
-  and the components and native e2e pass under B. A change that touches
-  what the compiler's C is built from (`blorp/src/`,
-  `blorp/standard_library/`, `blorp/scripts/embed_library.brp`,
-  `blorp/Makefile`, `blorp/bootstrap.env`, `scripts/blorp-compiler-bootstrap`,
-  `scripts/blorp-fixpoint` or `scripts/blorp-seed-qualify`) also proves
-  this machine's target with `scripts/blorp-fixpoint --prove` on its
-  landing commit before landing.
-- `scripts/blorp-fixpoint --prove` also runs for a change to
+  steps, `scripts/blorp-seed-qualify`, which the after-landing run's seed
+  jobs run on both Linux targets: B and C emit identical C, A and B agree
+  on every fixture, and the components and native e2e pass under B.
+- `scripts/blorp-fixpoint --prove` runs for a change to
   `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
-  rotation changes `bootstrap.env`, so it runs all of these gates.
+  rotation changes `bootstrap.env`, so it runs all of these gates, and it
+  qualifies this machine's target natively with `scripts/blorp-seed-qualify`
+  (`CI_PLAN.md`, C4).
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
   `blorp/bootstrap.env`.

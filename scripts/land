@@ -1,0 +1,268 @@
+#!/bin/bash
+# Land a reviewed commit on main, and start the jobs that run after landing
+# (blorp/CI_PLAN.md, C3 to C5).
+#
+#   scripts/land [--fixes blorp-seed-COMMIT12]
+#   scripts/land status
+#   scripts/land rerun [COMMIT]
+#   scripts/land after COMMIT
+#
+# Run it from the task's worktree, on the squashed and reviewed commit. The
+# CI host is the machine behind the git remote mac-studio, whose URL,
+# HOST:PATH, names it and its clone there, which has
+# receive.denyCurrentBranch=updateInstead (D2). A landing:
+#  1. Stops unless the latest after-landing run of mac-studio's main passed
+#     or is running. For a failed or died run it prints the failed jobs'
+#     logs; then, and only then, --fixes blorp-seed-<its commit12> goes on.
+#  2. Stops on a worktree with changes, so that the jobs test the commit.
+#  3. Stops on a commit that does not contain mac-studio's main, after
+#     offering, on a terminal, to rebase onto it.
+#  4. Runs the before-landing jobs at once: natively here, the format check,
+#     the components and the platform e2e; and scripts/ci on the CI host.
+#  5. Pushes to main on mac-studio, then on origin. A refused push to
+#     mac-studio, as after another landing, stops: run it again. A failed
+#     push to origin is reported, and the next landing's push carries it.
+#  6. Fast-forwards main in the checkout that has it checked out.
+#  7. Starts `scripts/land after COMMIT` on the CI host, detached, so that
+#     this machine sleeping does not stop it, and does not wait.
+# `after`, in the CI clone, runs every job (scripts/ci --after) and, when all
+# pass, the release as the run's last job: blorp-seed-<commit12>/ in
+# blorp-releases/ beside the clone, with each Linux target's seed and
+# provenance, the compiler C they all emitted, and SHA256SUMS; and the tag
+# blorp-seed-<commit12> in the clone. A release is never replaced. `status`
+# prints the CI host's runs, and `rerun` starts `after` again there, by
+# default for its main.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+
+ci_remote=mac-studio
+mirror_remote=origin
+landing_branch=main
+releases_name=blorp-releases
+release_targets="aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu"
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+die() { echo "scripts/land: $*" >&2; exit 1; }
+
+# Sets ci_host and ci_clone from the remote's URL, which git writes as
+# [USER@]HOST:PATH for a clone over ssh.
+read_ci_remote() {
+    local url
+    url=$(git remote get-url "$ci_remote" 2> /dev/null) || die "no git remote named $ci_remote"
+    case $url in
+        *://* | /* | *" "*) die "$ci_remote's URL must be HOST:PATH, without spaces, not $url" ;;
+        *:*) ci_host=${url%%:*} ci_clone=${url#*:} ;;
+        *) die "$ci_remote's URL must be HOST:PATH, not $url" ;;
+    esac
+}
+
+# Runs shell code in the CI host's clone. The clone's path stays unquoted so
+# that its host expands a leading ~.
+on_host() {
+    ssh -o BatchMode=yes "$ci_host" "cd $ci_clone && $1"
+}
+
+start_after() {
+    local commit=$1 log
+    log=build/land/after-${commit:0:12}-$(date -u +%Y%m%d-%H%M%S).log
+    # Only the nohup command goes to the background, with none of ssh's
+    # descriptors, so ssh returns at once.
+    on_host "mkdir -p build/land &&
+        { nohup scripts/land after $commit > $log 2>&1 < /dev/null & }" \
+        || die "${commit:0:12} landed, but its after-landing run did not start on" \
+            "$ci_host; scripts/land rerun ${commit:0:12} starts it"
+    echo "The after-landing run of ${commit:0:12} is running on $ci_host: $ci_clone/$log."
+    echo "scripts/land status lists its record."
+}
+
+# Stops unless main's latest after-landing run passed or is running, or the
+# landing names it with --fixes.
+check_main() {
+    local commit=$1 fixes=$2 run name state failed
+    run=$(on_host "scripts/ci status" | awk -v id="-${commit:0:12}-after-" '
+        /^[^ ]/ { keep = index($1, id) > 0; if (keep) run = "" }
+        keep { run = run $0 "\n" }
+        END { printf "%s", run }') || die "cannot read the runs on $ci_host"
+    read -r name state <<< "$run" || true
+    case $state in
+        passed | running)
+            [ -z "$fixes" ] || die "--fixes $fixes: main's after-landing run $name is $state"
+            echo "Main's after-landing run, $name: $state." ;;
+        failed | died)
+            printf '%s\n' "$run"
+            failed=$(awk 'NR > 1 && $2 == "failed" { printf "%s ", $1 }' <<< "$run")
+            [ -z "$failed" ] || on_host "cd build/ci/$name && for job in $failed; do
+                echo \"== \$job.log, last 20 lines\"; tail -n 20 \"\$job.log\"; done" || true
+            [ "$fixes" = "blorp-seed-${commit:0:12}" ] || die "main's after-landing run $state" \
+                "($ci_host:$ci_clone/build/ci/$name); land its fix with" \
+                "--fixes blorp-seed-${commit:0:12}" ;;
+        *) die "main, ${commit:0:12}, has no after-landing run on $ci_host;" \
+            "scripts/land rerun starts one" ;;
+    esac
+}
+
+land() {
+    local fixes=$1 main commit answer log native=0 linux=0 native_pid checkout
+    read_ci_remote
+    git fetch --quiet "$ci_remote" || die "cannot fetch $ci_remote"
+    main=$(git rev-parse "$ci_remote/$landing_branch")
+    check_main "$main" "$fixes"
+
+    [ -z "$(git status --porcelain)" ] \
+        || die "the worktree has changes; commit or remove them first"
+    if ! git merge-base --is-ancestor "$main" HEAD; then
+        [ -t 0 ] || die "this commit does not contain $ci_remote/$landing_branch; run" \
+            "git rebase $ci_remote/$landing_branch, then scripts/land again"
+        read -r -p "Rebase onto $ci_remote/$landing_branch? [y/N] " answer
+        [ "$answer" = y ] || die "not rebased; nothing landed"
+        git rebase "$ci_remote/$landing_branch" \
+            || die "the rebase stopped; finish it, then run scripts/land again"
+    fi
+    commit=$(git rev-parse HEAD)
+
+    mkdir -p build/land
+    log=build/land/before-${commit:0:12}-native.log
+    echo "Before landing ${commit:0:12}: the native jobs here ($log), and scripts/ci on $ci_host."
+    { make -C blorp test-compiler && make -C blorp format-check test-target-components \
+        test-e2e-platform; } > "$log" 2>&1 &
+    native_pid=$!
+    scripts/ci --host "$ci_host" "$commit" || linux=$?
+    wait "$native_pid" || native=$?
+    if [ "$native" = 0 ]; then echo "The native jobs passed."; else tail -n 30 "$log"; fi
+    [ "$native" = 0 ] && [ "$linux" = 0 ] || die "a before-landing job failed; nothing landed"
+
+    git push "$ci_remote" "$commit:refs/heads/$landing_branch" || die "the push to $ci_remote" \
+        "failed; if its $landing_branch moved, as after another landing, run scripts/land again"
+    git push "$mirror_remote" "$commit:refs/heads/$landing_branch" || echo "scripts/land: the" \
+        "push to $mirror_remote failed; the next landing's push carries ${commit:0:12}" >&2
+
+    checkout=$(git worktree list --porcelain | awk -v branch="branch refs/heads/$landing_branch" '
+        /^worktree / { path = substr($0, 10) }
+        $0 == branch { print path }')
+    if [ -z "$checkout" ]; then
+        echo "No checkout here has $landing_branch checked out."
+    elif git -C "$checkout" merge --ff-only --quiet "$commit"; then
+        echo "$landing_branch in $checkout is at ${commit:0:12}."
+    else
+        echo "scripts/land: $landing_branch in $checkout did not fast-forward; landed on" \
+            "$ci_remote. Run git -C $checkout merge --ff-only ${commit:0:12} there." >&2
+    fi
+    start_after "$commit"
+}
+
+sha256_of() { shasum -a 256 < "$1" | cut -c1-64; }
+
+# The digest a seed job's provenance in $1 records for its file $2.
+recorded_sha256() {
+    awk -v file="build/blorp-seed/$2" '$2 == file { print $1 }' "$1/provenance/b.sha256"
+}
+
+# The release named $1: a folder in blorp-releases/, beside the clone.
+release_of() { echo "$(cd .. && pwd -P)/$releases_name/$1"; }
+
+# Checks the seed jobs' outputs as the GitHub Seed workflow's publish step
+# did, then publishes them. Runs in the CI host's clone.
+publish_release() {
+    local commit=$1 record=$2 tag=blorp-seed-${1:0:12} work target file proof binary c first=""
+    local inventory
+    work=$(mktemp -d "$root/build/land/release-XXXX")
+    mkdir "$work/$tag"
+    cp "$record"/seed-*/dist/* "$work/$tag/"
+    set -- "$work/$tag"/*
+    [ $# -eq $((3 * $(wc -w <<< "$release_targets"))) ] \
+        || die "the seed jobs left $# files, not three for each target"
+    for target in $release_targets; do
+        for file in blorp-{"$target","compiler-$target.c.gz","provenance-$target.tar.gz"}; do
+            [ -s "$work/$tag/$file" ] || die "$file is missing or empty"
+        done
+        proof=$work/proof-$target
+        mkdir "$proof"
+        tar -xzf "$work/$tag/blorp-provenance-$target.tar.gz" -C "$proof"
+        gzip -dc "$work/$tag/blorp-compiler-$target.c.gz" > "$proof/compiler.c"
+        [ "$(cat "$proof/provenance/source-commit.txt")" = "$commit" ] \
+            || die "$target's seed was not built from $commit"
+        binary=$(recorded_sha256 "$proof" compiler-b)
+        c=$(recorded_sha256 "$proof" compiler.c)
+        [[ $binary =~ ^[0-9a-f]{64}$ && $c =~ ^[0-9a-f]{64}$ ]] \
+            || die "$target's provenance does not record its seed's digests"
+        [ "$(sha256_of "$work/$tag/blorp-$target")" = "$binary" ] \
+            || die "$target's seed is not the compiler B its provenance records"
+        [ "$(sha256_of "$proof/compiler.c")" = "$c" ] \
+            || die "$target's compiler C is not the one its provenance records"
+        if [ -z "$first" ]; then
+            first=$target
+        else
+            cmp -s "$work/proof-$first/compiler.c" "$proof/compiler.c" \
+                || die "$first and $target emitted different compiler C"
+            for inventory in blorp-src blorp-standard_library; do
+                cmp -s "$work/proof-$first/provenance/$inventory.sha256" \
+                    "$proof/provenance/$inventory.sha256" \
+                    || die "$first and $target were built from different $inventory"
+            done
+        fi
+    done
+    mv "$work/$tag/blorp-compiler-$first.c.gz" "$work/$tag/blorp-compiler.c.gz"
+    rm "$work/$tag"/blorp-compiler-*-*.c.gz
+    (cd "$work/$tag" && shasum -a 256 blorp-* > SHA256SUMS)
+    mkdir -p "$(dirname "$(release_of "$tag")")"
+    mv "$work/$tag" "$(release_of "$tag")"
+    rm -r "$work"
+    git tag "$tag" "$commit"
+    echo "Released $(release_of "$tag") and tagged $tag."
+}
+
+# Every job, then the release when they all pass. Runs in a CI clone (D2).
+after() {
+    local commit tag ci_pid status=0 record result state
+    [ "$(git config --get receive.denyCurrentBranch || true)" = updateInstead ] \
+        || die "after runs in a CI clone, whose receive.denyCurrentBranch is updateInstead"
+    commit=$(git rev-parse --verify --quiet "$1^{commit}") || die "not a commit here: $1"
+    tag=blorp-seed-${commit:0:12}
+    # A release is never replaced, so a released commit's rerun stops now,
+    # not after its hour of jobs.
+    [ ! -e "$(release_of "$tag")" ] || die "$tag is already released"
+    ! git rev-parse --quiet --verify "refs/tags/$tag" > /dev/null || die "$tag is already tagged"
+    mkdir -p build/land
+    scripts/ci --after "$commit" &
+    ci_pid=$!
+    wait "$ci_pid" || status=$?
+    [ "$status" = 0 ] || exit "$status"
+    # scripts/ci writes its process id into its record, which is how this
+    # finds the run it started among others of the same commit.
+    record=$(grep -lx "$ci_pid" build/ci/*-"${commit:0:12}"-after-*/pid | tail -n 1) \
+        || die "no record of the run with process $ci_pid"
+    record=$(dirname "$record")
+    # The release is the run's last job, so this process takes the record
+    # over: until it ends the run is running, a death reads as died, and a
+    # failure fails the run, which stops the next landing. It runs in the
+    # background because set -e does not hold in a subshell that || tests.
+    echo $$ > "$record/pid"
+    echo running > "$record/status"
+    (publish_release "$commit" "$record") > "$record/release.log" 2>&1 &
+    wait $! || status=$?
+    cat "$record/release.log"
+    result=published state=passed
+    [ "$status" = 0 ] || result="failed ($status)" state=failed
+    printf '%-18s %s\n' release "$result" >> "$record/summary.txt"
+    echo "$state" > "$record/status"
+    exit "$status"
+}
+
+case ${1:-} in
+    -h | --help) usage ;;
+    status)
+        [ $# -eq 1 ] || die "status takes no arguments"
+        read_ci_remote
+        on_host "scripts/ci status" ;;
+    rerun)
+        [ $# -le 2 ] || die "rerun takes at most one commit"
+        read_ci_remote
+        git fetch --quiet "$ci_remote" || die "cannot fetch $ci_remote"
+        start_after "$(git rev-parse --verify "${2:-$ci_remote/$landing_branch}^{commit}")" ;;
+    after) [ $# -eq 2 ] || die "after takes one commit"; after "$2" ;;
+    --fixes) [ $# -eq 2 ] || die "--fixes takes one release name"; land "$2" ;;
+    "") land "" ;;
+    *) die "unknown argument: $1 (see scripts/land --help)" ;;
+esac

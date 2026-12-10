@@ -6,6 +6,7 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | --- | --- |
 | `blorp-compiler-bootstrap` | Resolves, verifies and runs the pinned Blorp seed. |
 | `ci` | Runs the Linux CI jobs in Docker, here or on another machine. |
+| `land` | Lands a reviewed commit: the before-landing jobs, the pushes, and the after-landing jobs and release on mac-studio. |
 | `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
 | `blorp-seed-qualify` | Qualifies the compiler at one commit as a seed for this machine's target: the Seed job's steps. |
@@ -35,8 +36,19 @@ NAME` picks jobs; `scripts/ci --help` has the rest. Each run records its
 logs, `summary.txt` and `status` under `build/ci/`, and `scripts/ci status`
 lists them.
 
-The two GitHub workflows below are what `scripts/ci` replaces, landing by
-landing ([`CI_PLAN.md`](../blorp/CI_PLAN.md)); neither can run while the
+`scripts/land` lands a reviewed commit from its worktree; `scripts/land
+--help` has its steps. It stops on a failed after-landing run of `main`, on
+a worktree with changes, and on a commit that does not contain mac-studio's
+`main`. It runs the before-landing jobs, natively here and with
+`scripts/ci` on mac-studio, pushes the commit to `main` on mac-studio and
+on `origin`, fast-forwards `main` here, and starts `scripts/land after` on
+mac-studio, detached. That runs every job and, when all pass, publishes the
+release `blorp-seed-<commit12>` in `~/blorp-releases/` there and tags the
+commit in mac-studio's clone. `scripts/land status` lists mac-studio's
+runs, and `scripts/land rerun` starts an after-landing run again.
+
+The two GitHub workflows below are what `scripts/ci` and `scripts/land`
+replace ([`CI_PLAN.md`](../blorp/CI_PLAN.md)); neither can run while the
 project's GitHub account is suspended. The Blorp workflow
 (`.github/workflows/blorp.yml`) runs when `blorp/` or its bootstrap and
 fixpoint scripts change. It runs Linux x64 with Clang and

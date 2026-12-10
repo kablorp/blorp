@@ -2,9 +2,10 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
 recommended; he settled D2 himself the same day. The plan answers a
-soundness review's 6 major and 6 minor findings. L1 to L4 have landed
+soundness review's 6 major and 6 minor findings. L1 to L5 have landed
 (see [L1 results](#l1-results), [L2 results](#l2-results),
-[L3 results](#l3-results) and [L4 results](#l4-results)); L5 is next.
+[L3 results](#l3-results), [L4 results](#l4-results) and
+[L5 results](#l5-results)). L6, hosted CI, waits until it is wanted.
 
 ## Problem
 
@@ -370,7 +371,7 @@ in behaviour, into `scripts/blorp-seed-qualify`. One step changes: its
 | L2 | `scripts/ci` with today's jobs (`make test` per lane, `tsan`, `bootstrap`), `--host` and `status` | 300 lines of shell |
 | L3 | `scripts/blorp-seed-qualify`, with the `seed` jobs | 40 lines net, beyond the moved steps |
 | L4 | the two e2e groups and the before and after runs | 60 lines in the driver |
-| L5 | `scripts/land`, the after-landing run on mac-studio, releases | 250 lines of shell |
+| L5 | `scripts/land`, the after-landing run on mac-studio, releases | 270 lines of shell (was 250; see L5 results) |
 | L6, when hosted CI is wanted | GitLab CI, or GitHub's workflows if the account returns, runs `scripts/ci`'s jobs in the C1 image | |
 
 Docs:
@@ -549,6 +550,87 @@ waits until after landing, took 403 s.
   lines.
 - Logs are in `build/ci-2026-12-09/l4/` in the main checkout. Landed
   `main`'s rerun is `build/ci/20261210-043032-1fcec27a9320-xNDn/`.
+
+## L5 results
+
+`scripts/land` lands a reviewed commit from its worktree (C5) and starts
+`scripts/land after` on mac-studio, detached. That runs every job and then
+the release, as the run's last job. `AGENTS.md` names it in the landing
+rule, and the gates bullets in `blorp/AGENTS.md` describe what it runs.
+
+- **Acceptance**, in a sandbox: a second clone on mac-studio,
+  `~/land-sandbox/blorp`, with `updateInstead`; a bare repository standing
+  in for GitLab; and the real seed store.
+  - With no after-landing run of main, a landing stops.
+  - A branch behind main stops without a terminal and prints the rebase
+    command. On a terminal it asks, and an answer of n lands nothing.
+  - A push refused after a concurrent push stops with the rerun message.
+    The concurrent commit reached the sandbox's main while the landing's
+    jobs ran.
+  - `kill -9` of a run's `scripts/ci` makes `status` say `died`, and the
+    next landing stops on it.
+  - A failed run (`tsan`, given an empty seed store) stops the next landing
+    with the job's log tail and the `--fixes` hint. `--fixes` naming that
+    commit goes on.
+  - The full landing, from a terminal: the prompt rebased the branch onto
+    the sandbox's main, and the before-landing jobs passed (on mac-studio
+    `linux-arm64-clang` 466 s, `linux-arm64-gcc` 620 s, `tsan` 163 s).
+    Both pushes went through, the sandbox checkout's main fast-forwarded,
+    mac-studio's clone updated itself, and `scripts/land after` started
+    there, detached, about 10.5 minutes after the prompt. Killing its
+    `scripts/ci` made the run `died`, and `after` ended with it.
+- **The release**, in a scratch clone whose `scripts/ci` was a stub holding
+  L4's real seed outputs (`9740dbc8e`):
+  - the run records `release published` and stays `passed`;
+  - `SHA256SUMS` verifies, and the commit is tagged;
+  - a rerun stops at once, as already released.
+  - A corrupted arm64 seed, and a missing amd64 provenance, each record
+    `release failed (1)` and turn the run `failed`, with no release or tag.
+  - The first real release is L5's own after-landing run, which the next
+    landing's step 1 reads.
+- **Deviations from C5:**
+  - Records stay in `scripts/ci`'s `build/ci/` in mac-studio's clone, not
+    `~/blorp-ci/<commit12>/`. `scripts/ci status` and its died-run check
+    read them as they are.
+  - A retry is `scripts/land rerun [COMMIT]`, which records on mac-studio,
+    where the next landing looks. `scripts/ci --host mac-studio --after`
+    records on this Mac.
+  - The clean-tree check comes before the rebase step, which needs a clean
+    tree anyway.
+  - A release is a folder, `blorp-releases/blorp-seed-<commit12>/`, beside
+    mac-studio's clone, and its tag lives in that clone, unpushed.
+  - The release is the run's last job, recorded in its summary. A failed
+    release fails the run, so it stops the next landing like any failed
+    job.
+  - `--fixes` is refused when main's run passed or is running.
+  - The routine native fixpoint for a change to the compiler's inputs
+    leaves the gates. A rotation qualifies this machine's target natively
+    (C4).
+  - `c7067c774`'s after-landing run was started by hand with `scripts/ci
+    --after`, before `scripts/land` existed, so it has no release.
+- **Review:** three major, five minor and two nits.
+  - The majors are fixed: a failed release left the run `passed`, so the
+    next landing went ahead with no release. The release checks also lacked
+    the workflow's emptiness and digest-format checks, so two missing
+    digests compared equal. And a rerun of a released commit spent its
+    hour before stopping.
+  - Fixed among the minors: a failed start after the pushes names the
+    landing and `rerun`; a missing log cannot hide the `--fixes` hint;
+    `after` makes `build/land`; and an existing tag stops the run before
+    its jobs.
+  - Left: the clone check accepts any clone with `updateInstead`, and a
+    TERM to `after` leaves its `scripts/ci` running.
+  - A second round, on the fixes, found one should-fix and three nits.
+    While the release ran, the record still said `passed`, so a landing
+    could go ahead, and a death mid-release left `passed` with no release.
+    `after` now takes the record over for the release, with its own process
+    id and `running`. The tag test became two checks. Left: a failed
+    release keeps its work folder under `build/land/` for debugging, and the
+    tag is made after the folder moves into place.
+- **Ceiling:** 250 lines of shell; `scripts/land` has 268. The review's
+  three majors added 34 lines, and shortening the help and four helpers
+  took back 15. The coordinator corrected the ceiling from 250 to 270 lines
+  for those fixes.
 
 ## Acceptance criteria
 

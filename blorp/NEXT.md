@@ -541,8 +541,11 @@ done.
     `test-e2e-language`, and `scripts/ci`'s before-landing run (its
     default, 10.5 minutes) and after-landing run (`--after`, every
     job).
-  - **Next:** L5, `scripts/land`, with the after-landing run detached
-    on mac-studio and releases.
+  - **Landed:** L5, `scripts/land`: the before-landing jobs, both
+    pushes, and the after-landing run detached on mac-studio, whose
+    last job publishes the release.
+  - **Next:** none planned. L6, hosted CI on GitLab or GitHub, waits
+    until it is wanted.
 
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions
