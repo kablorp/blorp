@@ -33,7 +33,8 @@ measured candidates (see [Candidates after T4a](#candidates-after-t4a)), and
 decided them the same day: T5 and T6 start with their spikes, T7 is
 approved, and T8 is declined, with the move of CI to GitLab deferred. Both
 spikes ran that day, and he approved what they led to, D10 and D11, the
-same day: D10 has landed, and D11's two runtime changes are next.
+same day: D10 and D11b, more splits in `parallel`, have landed, and D11a,
+per-thread allocation counts, is next.
 
 ## Problem
 
@@ -938,6 +939,45 @@ serial run's output and the same allocation, release and leak counts:
   range whose work is uneven, for example eight splits per thread to
   start. Then T5a, whose two tests would take about 12 to 16 s instead of
   29 to 38 s in the diagnostics build, and T5b's design.
+
+#### D11b results
+
+A map's range now starts with `blorp_join_threads *
+BLORP_JOIN_SPLITS_PER_THREAD` splits, 8 per thread, in
+`src/common/codegen/runtime/join.brp`; a stolen half still resets to at least
+one split per thread. Measured on this Mac (10 threads) on 2026-12-10, with
+base and candidate alternating and the load beside each run; the programs,
+their C, the binaries and the logs are in
+`build/candidates-2026-12-10/d11b/` of the main checkout (`bench.sh`,
+`bench1.log`, `bench2.log`, `formatter.log`). The rule as landed is
+`bench1.log`'s `a` (`tiny-a.c`, with a literal 8) and `bench2.log`'s `new`
+(`tiny-new.c`, with the named constant); the table's second column joins the
+two.
+
+| Workload | Today | Eight per thread | Load |
+|---|---|---|---|
+| Skewed: 4,000 elements, the first sixteenth 60 times dearer (`skew.brp`) | 1.32 to 1.67 s | 0.40 to 0.65 s | 6.3 to 8.2 |
+| Even: 200,000 elements of equal work (`cpu.brp`) | 0.67 to 1.24 s | 0.67 to 1.10 s | 6.3 to 8.2 |
+| Tiny: 2,000,000 trivial elements, 80 maps (`tiny.brp`) | 0.22 to 0.44 s | 0.23 to 0.47 s | 6.3 to 8.2 |
+| Formatter corpus, plain parallel build, `-O0` | 13.4, 20.5, 20.3 s | 8.0, 10.2, 10.4 s | 5.6 to 10.5 |
+
+- **Formatter:** paired rounds give 0.59, 0.50 and 0.51 of today's time.
+  Both builds retire the same instructions, about 329 G, so the gain is the
+  work spread over the threads, not less of it.
+- **The stolen half's floor:** scaling it to eight per thread as well
+  (`bench1.log`'s `new`; its C was later rebuilt as the final rule) made
+  the tiny maps 0.33 to 0.37 s against 0.22 to 0.26 s after each binary's
+  first, cold run, so only the starting budget changed.
+- **Stack:** the larger budget nests about log2(8) = 3 more levels of
+  `blorp_join_range_run`, `blorp_join` and `blorp_join_finish` per map. The
+  e2e concurrency fixtures (recursion, nested maps) pass.
+- **Test:** the pool suite's "a map's first piece is split by the starting
+  budget". Left halves always run on the splitting thread, so the first
+  piece is split by the starting budget alone, whatever other threads
+  steal; on 2, 4 and 8 threads, it holds at most count / (threads × 8)
+  elements. With the old budget it fails.
+- **Cost:** the compiler does not call `parallel`, so `self-compile-cost`
+  does not move.
 
 ### T6: emit the compiler's C as several files (decision D7)
 

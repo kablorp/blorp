@@ -349,16 +349,22 @@ JOIN_FORK_RUNTIME: String =
 -- The range splitter behind a native parallel map, included after
 -- JOIN_RUNTIME for a program with one. It splits a map's range as Rayon's
 -- LengthSplitter does (CONCURRENCY_PLAN.md, "Spike P results"), on
--- blorp_join: a range starts with one split per thread and halves that budget
--- at each split, and a half another thread stole resets it to the thread
--- count, so idle threads cause more splitting and busy ones none. It splits
--- down to pieces of one element, since no fixed piece size fits every
--- workload: Spike P's nested map needed pieces of one element, and its
--- cheapest elements about 256. Both halves of a split live on the splitting
--- thread's stack, so splitting allocates nothing.
+-- blorp_join: a range starts with a budget of BLORP_JOIN_SPLITS_PER_THREAD
+-- splits per thread and halves it at each split, and a half another thread
+-- stole splits on with at least one split per thread, so idle threads cause
+-- more splitting and busy ones none. It splits down to pieces of one element,
+-- since no fixed piece size fits every workload: Spike P's nested map needed
+-- pieces of one element, and its cheapest elements about 256. Both halves of a
+-- split live on the splitting thread's stack, so splitting allocates nothing.
 JOIN_RANGE_RUNTIME: String =
     raw
         |
+        |/* A map's split budget per thread. Rayon starts with one, which leaves about 16 pieces on 10 threads, and a piece
+        |   whose budget is spent never splits again: when the elements' costs are skewed, one thread runs the expensive
+        |   piece alone while the rest finish and idle. Eight split such a map finely enough to share it out, and left
+        |   even and tiny maps as fast. Scaling a stolen half's floor the same way slowed tiny maps, so the floor stays at
+        |   one split per thread. TEST_SPEED_PLAN.md, "D11b results", has the measurements. */
+        |#define BLORP_JOIN_SPLITS_PER_THREAD 8
         |/* A piece of a map: runs its callback over [low, high), writing only those result slots. */
         |typedef void (*blorp_join_piece)(void *job,int64_t low,int64_t high);
         |/* `owner` is the thread that split this range off, which a right half reads to know it was stolen. */
@@ -430,7 +436,7 @@ JOIN_RANGE_FORK_RUNTIME: String =
         |piece(job,0,count);
         |return;
         |}
-        |const struct blorp_join_range range={piece,job,0,count,blorp_join_threads,blorp_join_self};
+        |const struct blorp_join_range range={piece,job,0,count,blorp_join_threads*BLORP_JOIN_SPLITS_PER_THREAD,blorp_join_self};
         |blorp_join_range_run(range,0);
         |}
         |

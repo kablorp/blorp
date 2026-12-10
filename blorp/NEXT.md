@@ -567,10 +567,10 @@ done.
     native amd64 jobs, and deferred moving CI to GitLab. T5's and T6's
     spikes ran, and he approved D10 and D11 from them.
   - **Landed:** D10, the GCC lanes' test compiler linked with
-    `-flto=auto` (the plan's "T6").
-  - **Next:** D11, two runtime changes for parallel tests: per-thread
-    allocation counts in diagnostics builds, and more splits in
-    `parallel`. Then T5a, the formatter's corpus tests in parallel.
+    `-flto=auto` (the plan's "T6"), and D11b, `parallel` maps that start
+    with eight splits per thread (the plan's "D11b results").
+  - **Next:** D11a, per-thread allocation counts in diagnostics builds.
+    Then T5a, the formatter's corpus tests in parallel.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as

@@ -268,6 +268,23 @@ static int serial_under_simulate(void) {
     return 0;
 }
 
+/* ---- a map's first piece ------------------------------------------------ */
+
+/* Every left half runs on the calling thread and is never stolen, so only the starting budget splits the piece that
+ * begins at 0: the expensive head of a skewed list, which no thief ever splits further. */
+static _Atomic int64_t first_piece_high = -1;
+static void note_first_piece(void *job, int64_t low, int64_t high) {
+    (void)job;
+    if (low == 0) atomic_store(&first_piece_high, high);
+}
+static int first_piece(void) {
+    const int64_t count = 4096;
+    blorp_join_range(note_first_piece, NULL, count);
+    assert(atomic_load(&first_piece_high) > 0);
+    assert(atomic_load(&first_piece_high) <= count / (blorp_join_threads * BLORP_JOIN_SPLITS_PER_THREAD));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     assert(argc == 2);
@@ -282,6 +299,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "thread_count") == 0) return thread_count();
     if (strcmp(mode, "exit_while_idle") == 0) return exit_while_idle();
     if (strcmp(mode, "serial_under_simulate") == 0) return serial_under_simulate();
+    if (strcmp(mode, "first_piece") == 0) return first_piece();
     /* "start" is the pool's first join, which a bad BLORP_THREADS stops. */
     if (strcmp(mode, "creation_fails") == 0) fail_thread_creation = 1;
     else if (strcmp(mode, "start") != 0) return 2;
