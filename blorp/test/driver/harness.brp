@@ -327,6 +327,10 @@ func prepare_binaries(c_compiler: CCompiler) -> Result[Void, String]:
 union StrictReport:
     -- Every one of this many allocations was released.
     BalancedAllocations(Int)
+    -- Every allocation was released, however many there were: for a run whose
+    -- count depends on the host, as a listing of the process's own descriptors
+    -- does under an emulator that holds descriptors of its own.
+    BalancedAtAnyCount
     -- Nothing: the runtime stopped the program before any of its code ran,
     -- as it does for a bad BLORP_THREADS.
     StoppedBeforeStart
@@ -401,6 +405,22 @@ private func run_normal(binaries: ProgramBinaries, run: NativeRun) -> Result[Voi
     expect(ran.stderr, run.stderr, "native stderr" + label_suffix(run))
 
 
+-- A strict run's stderr: `written`, what the program itself wrote, and then one
+-- balanced report of any count.
+private pure func balanced_after(stderr: String, written: String) -> Result[Void, String]:
+    _: Void ?= if stderr.starts_with(written):
+        Ok(void)
+    else:
+        Err("expected ${written} before the report; got ${stderr}")
+
+    report: String ?= stderr
+        .byte_slice(written.byte_length(), stderr.byte_length())
+        .to_result("no report after the program's own stderr")
+
+    _ ?= positive_allocations(report)
+    Ok(void)
+
+
 private func run_strict(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
     launched ?= launch(binaries.strict, run, strict_leak_check())
     ran ?= run_expecting(binaries.strict + label_suffix(run) + ".run", launched, run.status)
@@ -409,6 +429,12 @@ private func run_strict(binaries: ProgramBinaries, run: NativeRun) -> Result[Voi
     match run.report:
         StoppedBeforeStart:
             expect(ran.stderr, run.stderr, "strict native stderr" + label_suffix(run))
+        BalancedAtAnyCount:
+            context = "strict native stderr and accounting" + label_suffix(run)
+
+            balanced_after(ran.stderr, run.stderr).map_err(
+                pure func(error: String): "${context}: ${error}"
+            )
         BalancedAllocations(allocations):
             -- The runtime writes its report as the program's last act, after
             -- everything the program wrote to the same stream. Its peak heap

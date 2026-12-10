@@ -1643,6 +1643,24 @@ importers:
   - second round, on the fixes: 0 blockers, 0 should-fixes and 4 nits,
     all taken. Each job kind now has one name, and the receive wait names
     no body it does not run.
+- **After landing** (`faf78a648`), the amd64 jobs, which run emulated on
+  mac-studio, failed three tests. None was in the library:
+  - **the error-texts case's count,** 219 where 111 was held. Its fixture
+    lists `/dev/fd` three times, and 108 = 3 × 36, so we infer the
+    emulator gives the process 36 descriptors of its own. Its report must
+    still balance, but the count is
+    no longer held: the harness gained `BalancedAtAnyCount`.
+  - **the reset case.** The peer reset at once, so the reset could reach
+    the client while its connect was completing, and the connect failed
+    with ECONNRESET. Now the client sends a byte once connected, and the
+    peer resets only after reading it.
+  - **the descriptor-limit probe.** It left the limit lowered, and
+    LeakSanitizer's exit check on amd64 makes a pipe. It now lowers only
+    the soft limit, and restores it before it returns.
+  - **Open for N3:** a server that accepts and resets at once can make a
+    connect fail with `OtherOs(104)`. Whether `ConnectError` should name
+    it is N3's question, since `serve`'s ceiling may close connections it
+    accepts.
 
 **N1's results** (2026-12-10):
 - **Lines:** `network/ip_address.brp` 389, against a ceiling of 400;

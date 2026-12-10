@@ -4,7 +4,7 @@
  * when its own side goes wrong, and then exits PEER_FAILED, so a run passes only when both sides did what they should.
  *
  *   peer echo COUNT CLIENT [ARGUMENTS...]  accepts COUNT connections in turn, and sends back each one's bytes after its FIN
- *   peer reset CLIENT [ARGUMENTS...]       accepts one connection and resets it (SO_LINGER 0)
+ *   peer reset CLIENT [ARGUMENTS...]       accepts one connection, reads the client's first byte, and resets it
  *   peer vanish CLIENT [ARGUMENTS...]      accepts one connection and closes it at once, so the client's sends find it gone
  */
 #define _POSIX_C_SOURCE 200809L
@@ -61,7 +61,18 @@ static void echo(int connection) {
     if (close(connection) != 0) fail("close");
 }
 
+/* Resets the connection (SO_LINGER 0) once the client's first byte arrives. The client sends it after its connect has
+ * returned, so the reset reaches a receive. A reset at once could reach the client while its connect was completing,
+ * and then the connect would fail with ECONNRESET instead. */
 static void reset(int connection) {
+    char first;
+    ssize_t got;
+    while ((got = read(connection, &first, 1)) < 0 && errno == EINTR) {}
+    if (got < 0) fail("read");
+    if (got == 0) {
+        fprintf(stderr, "peer: the client closed before sending its byte\n");
+        exit(PEER_FAILED);
+    }
     const struct linger abrupt = {1, 0};
     if (setsockopt(connection, SOL_SOCKET, SO_LINGER, &abrupt, sizeof abrupt) != 0) fail("SO_LINGER");
     if (close(connection) != 0) fail("close");

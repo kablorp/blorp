@@ -777,7 +777,10 @@ static int settles_late(void) {
     return 0;
 }
 /* The same under a real limit: with every descriptor below a lowered limit taken, the first job's helper cannot make
- * its cancel pipe. Once the fillers close, the second job runs. */
+ * its cancel pipe. Once the fillers close, the second job runs. Only the soft limit is lowered, so that it can be
+ * raised again before the probe returns: the second job's helper holds the descriptors the fillers freed, and a
+ * sanitizer's exit check, as LeakSanitizer's on amd64, makes a pipe. The pool raises the limit only when it starts,
+ * which is before the probe lowers it. */
 enum { SPARE_DESCRIPTORS = 3 };
 static int fillers[MAX_DESCRIPTOR], filler_count;
 static void limited_then_freed(struct task *task) {
@@ -792,7 +795,9 @@ static int descriptor_limit(void) {
     int highest = STDERR_FILENO;
     for (int descriptor = STDERR_FILENO + 1; descriptor < MAX_DESCRIPTOR; descriptor++)
         if (fcntl(descriptor, F_GETFD) >= 0) highest = descriptor;
-    const struct rlimit lowered = {(rlim_t)(highest + 1 + SPARE_DESCRIPTORS), (rlim_t)(highest + 1 + SPARE_DESCRIPTORS)};
+    struct rlimit original;
+    assert(getrlimit(RLIMIT_NOFILE, &original) == 0);
+    const struct rlimit lowered = {(rlim_t)(highest + 1 + SPARE_DESCRIPTORS), original.rlim_max};
     assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
     for (int filler; (filler = dup(STDERR_FILENO)) >= 0;) fillers[filler_count++] = filler;
     assert(errno == EMFILE && filler_count >= SPARE_DESCRIPTORS);
@@ -800,6 +805,7 @@ static int descriptor_limit(void) {
     spawn(0, limited_then_freed);
     run_carriers();
     assert(atomic_load(&after_unstarted.ran) == 1 && atomic_load(&helpers_started) == 1);
+    assert(setrlimit(RLIMIT_NOFILE, &original) == 0);
     return 0;
 }
 
