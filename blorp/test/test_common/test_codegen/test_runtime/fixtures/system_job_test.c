@@ -1,11 +1,29 @@
 /* The system job table's run table (FIBERS_PLAN.md, "S2 results"), adapted from spike S2's driver: each case calls
  * generated `_call`s, which run the native in place off a fiber and as the task's job on one. The suite writes
- * system_job_runtime.c: every native's fragment, the scheduler, every generated job, and probe_bytes and
- * probe_strings, the byte and String list types.
+ * system_job_runtime.c: every native's fragment, the scheduler, every generated job and scheduler call, and
+ * probe_bytes and probe_strings, the byte and String list types.
  *   system_job_test cases                     lists the cases
  *   system_job_test run CASE inplace|job DIR  prints the case's result, which must be the same in both modes, in a DIR
- *                                             of its own; on a fiber each case runs at least one job on a helper */
+ *                                             of its own; on a fiber each case runs at least one job on a helper
+ *   system_job_test scheduler_calls           checks sleep's and elapsed()'s calls, which ask their task's scheduler
+ * Every thread the runtime starts is a helper, counted as it starts. */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+/* Before the renaming macro below, so that it rewrites the runtime's calls and not this header's declaration. */
+#include <pthread.h>
+#include <stdatomic.h>
+static atomic_int helpers_started;
+static int counted_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
+    atomic_fetch_add(&helpers_started, 1);
+    return pthread_create(thread, attributes, routine, argument);
+}
+#define pthread_create counted_pthread_create
 #include "system_job_runtime.c"
+#undef pthread_create
 #include <assert.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -370,11 +388,6 @@ CASE(console_read_exact) {
         blorp_list_drop_0_b(reply);
     }
 }
-CASE(clock_sleep) {
-    (void)directory;
-    int64_t error = 0;
-    note_status(blorp_clock_sleep_call(0, &error), error);
-}
 
 struct case_entry {
     const char *name;
@@ -384,8 +397,7 @@ struct case_entry {
 static const struct case_entry cases[] = {
     ENTRY(current_directory), ENTRY(process_find_program), ENTRY(fs_read_text), ENTRY(fs_read_bytes), ENTRY(fs_write),
     ENTRY(fs_entry_kind), ENTRY(fs_list_directory), ENTRY(fs_change_tree), ENTRY(fs_create_temporary_directory),
-    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact),
-    ENTRY(clock_sleep)};
+    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact)};
 
 /* ---- on a fiber ------------------------------------------------------------------------------------------------- */
 
@@ -397,17 +409,44 @@ static void run_case(void *argument) {
     const struct run *const run = argument;
     run->entry->run(run->directory);
 }
-static int helpers_started(void) {
-    int count = 0;
-    blorp_kernel_lock(&blorp_blocking_pool.lock);
-    for (const struct blorp_helper *helper = blorp_blocking_pool.idle; helper != NULL; helper = helper->next_idle) count++;
-    blorp_kernel_unlock(&blorp_blocking_pool.lock);
-    return count;
+
+/* ---- the scheduler's calls ------------------------------------------------------------------------------------- */
+
+/* SLEEPERS fibers each sleep a millisecond on the real clock and start no helper. Under simulate a sleep takes exactly
+ * its virtual time, which elapsed() reads, and the run far less real time. */
+enum { SLEEPERS = 1000, NANOSECONDS_PER_MILLISECOND = 1000000 };
+static const int64_t SECOND = 1000000000;
+static void sleep_for(int64_t nanoseconds) {
+    int64_t error = 0;
+    assert(blorp_clock_sleep_call(nanoseconds, &error) == BLORP_FS_SUCCEEDED);
+}
+static void sleep_a_millisecond(void *argument) {
+    (void)argument;
+    sleep_for(NANOSECONDS_PER_MILLISECOND);
+}
+static void sleep_then_read(void *argument) {
+    (void)argument;
+    int64_t elapsed = 0, error = 0;
+    sleep_for(5 * SECOND);
+    assert(blorp_clock_elapsed_call(&elapsed, &error) == BLORP_FS_SUCCEEDED && elapsed == 5 * SECOND);
+}
+static int scheduler_calls(void) {
+    static struct blorp_task tasks[SLEEPERS];
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < SLEEPERS; index++) blorp_scope_start(&scope, &tasks[index], sleep_a_millisecond, NULL);
+    blorp_scope_wait(&scope);
+    assert(atomic_load(&helpers_started) == 0);
+    const int64_t began = blorp_clock_now();
+    blorp_simulate(0, sleep_then_read, NULL);
+    assert(blorp_clock_now() - began < SECOND);
+    return blorp_memory_finish(0);
 }
 
 int main(int argc, char **argv) {
     blorp_memory_start();
     blorp_blocking_start();
+    if (argc == 2 && strcmp(argv[1], "scheduler_calls") == 0) return scheduler_calls();
     if (argc == 2 && strcmp(argv[1], "cases") == 0) {
         for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);
         return 0;
@@ -425,10 +464,10 @@ int main(int argc, char **argv) {
         blorp_scope_open(&scope);
         blorp_scope_start(&scope, &task, run_case, &run);
         blorp_scope_wait(&scope);
-        assert(helpers_started() > 0);
+        assert(atomic_load(&helpers_started) > 0);
     } else {
         run_case(&run);
-        assert(helpers_started() == 0);
+        assert(atomic_load(&helpers_started) == 0);
     }
     printf("%s\n", summary);
     return blorp_memory_finish(0);

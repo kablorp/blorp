@@ -735,7 +735,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "before_start") != 0) blorp_blocking_start();
     struct blorp_fiber *fiber;
     fiber = blorp_fiber_create(submit_refused, &fiber);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_fiber_run(blorp_fiber_thread_context(), fiber) == BLORP_FIBER_STOP_PARKED);
     if (strcmp(mode, "ended_elsewhere") == 0) {
         until(&refused.started);
         assert(blorp_wait_end(fiber, refused.job.generation, withdrawn_outcome(&refused)) == BLORP_WAIT_QUEUE);

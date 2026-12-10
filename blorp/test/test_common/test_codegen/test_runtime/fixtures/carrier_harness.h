@@ -78,7 +78,7 @@ static void *carrier_main(void *argument) {
             continue;
         }
         atomic_fetch_add_explicit(&progress, 1, memory_order_relaxed);
-        const enum blorp_fiber_stop stop = blorp_fiber_run(fiber);
+        const enum blorp_fiber_stop stop = blorp_fiber_run(blorp_fiber_thread_context(), fiber);
         if (stop == BLORP_FIBER_STOP_YIELDED) {
             push(self, fiber);
         } else if (stop == BLORP_FIBER_STOP_FINISHED) {

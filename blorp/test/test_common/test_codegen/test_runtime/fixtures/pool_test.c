@@ -249,6 +249,25 @@ static int exit_while_idle(void) {
     return blorp_memory_finish(0);
 }
 
+/* ---- serial under simulate ---------------------------------------------- */
+
+/* While a simulated scheduler's loop runs on this thread, a join runs its left half then its right, and a range runs as
+ * one piece, here, and the pool never starts for them. */
+static int halves[2], halves_run;
+static int64_t piece_low = -1, piece_high = -1;
+static void left_half(void *job) { (void)job; halves[halves_run++] = 0; }
+static void right_half(void *job) { (void)job; halves[halves_run++] = 1; }
+static void whole_range(void *job, int64_t low, int64_t high) { (void)job; piece_low = low; piece_high = high; }
+static int serial_under_simulate(void) {
+    blorp_thread_simulation_depth = 1;
+    blorp_join(left_half, right_half, NULL);
+    blorp_join_range(whole_range, NULL, 1000);
+    blorp_thread_simulation_depth = 0;
+    assert(halves_run == 2 && halves[0] == 0 && halves[1] == 1 && piece_low == 0 && piece_high == 1000);
+    assert(atomic_load(&threads_created) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     assert(argc == 2);
@@ -262,6 +281,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "leapfrog_gap") == 0) return leapfrog_gap();
     if (strcmp(mode, "thread_count") == 0) return thread_count();
     if (strcmp(mode, "exit_while_idle") == 0) return exit_while_idle();
+    if (strcmp(mode, "serial_under_simulate") == 0) return serial_under_simulate();
     /* "start" is the pool's first join, which a bad BLORP_THREADS stops. */
     if (strcmp(mode, "creation_fails") == 0) fail_thread_creation = 1;
     else if (strcmp(mode, "start") != 0) return 2;

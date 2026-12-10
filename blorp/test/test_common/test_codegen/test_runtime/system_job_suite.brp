@@ -1,10 +1,11 @@
 -- The generated jobs (native_jobs.brp): a probe of every native's fragment, as
 -- an emitted program that called every native would have them, with the
--- scheduler and the job of every native that has one, built under -Werror.
--- A job that names a body no fragment defines, or drops an argument, fails the
--- build. Then each case of fixtures/system_job_test.c runs once in place and
--- once on a fiber, as its jobs, and must print the same result after the same
--- allocations (FIBERS_PLAN.md, "S2 results").
+-- scheduler and the job or scheduler call of every native that has one, built
+-- under -Werror. A job that names a body no fragment defines, or drops an
+-- argument, fails the build. Then each case of fixtures/system_job_test.c runs
+-- once in place and once on a fiber, as its jobs, and must print the same
+-- result after the same allocations (FIBERS_PLAN.md, "S2 results"), and the
+-- scheduler calls run on fibers and under simulate.
 import:
     files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
     path: Path, PathError, to_path
@@ -21,9 +22,11 @@ import:
     ../../../../src/common/codegen/runtime/native_jobs:
         CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
         NativeJob,
+        has_fiber_call,
         native_call_symbol,
         native_job,
-        native_jobs_runtime
+        native_jobs_runtime,
+        scheduler_call_runtime
     ../../../../src/common/codegen/runtime/process: PROCESS_POSIX_PRELUDE
     ../../../../src/common/codegen/runtime/scheduler: SCHEDULER_RUNTIME
     ../../../../src/common/codegen/runtime/string:
@@ -75,7 +78,7 @@ private pure func every_native() -> List[CalledNative]:
 
 
 -- The probe's runtime, in an emitted program's order, then the list types the
--- cases name, and the address of every job's call, which keeps each in use.
+-- cases name, and the address of every native's call, which keeps each in use.
 -- The exit suite's probe includes it too.
 pure func system_job_runtime() -> String:
     lists: NativeListTypes = {
@@ -90,12 +93,14 @@ pure func system_job_runtime() -> String:
             Some(job): jobs = jobs.append(job)
             None: void
 
-    calls = jobs.map(
-        pure func(job: NativeJob) -> String: (
-            "(void (*)(void))"
-            + job.native.native_call_symbol(True)
+    calls = every_native()
+        .filter(has_fiber_call)
+        .map(
+            pure func(native: CalledNative) -> String: (
+                "(void (*)(void))"
+                + native.native_call_symbol(True)
+            )
         )
-    )
 
     [
         PROCESS_POSIX_PRELUDE,
@@ -129,6 +134,9 @@ pure func system_job_runtime() -> String:
             )
             .join(""),
         native_jobs_runtime(jobs, lists),
+        SYSTEM_OPERATIONS
+            .map(scheduler_call_runtime)
+            .join(""),
         "typedef ${lists.bytes} probe_bytes;\ntypedef ${lists.strings} probe_strings;\n",
         "void (*const blorp_probe_calls[])(void)={${calls.join(",")}};\n"
     ].join("")
@@ -248,6 +256,20 @@ private func runs_alike(built: Result[String, String], directory: String) -> Boo
         Err(_): False
 
 
+-- The scheduler calls' run, which needs the probe built.
+private func scheduler_calls_pass(built: Result[String, String]) -> Bool:
+    match built:
+        Ok(probe): reported(run_scheduler_calls(probe))
+        Err(_): False
+
+
+-- The scheduler calls' run checks itself, and the strict leak check.
+private func run_scheduler_calls(probe: String) -> Result[Void, String]:
+    command ?= isolated(probe, ["scheduler_calls"], RUN_TIMEOUT_MS)
+    _ ?= run_expecting("scheduler calls", { command | environment = strict_leak_check() }, 0)
+    Ok(void)
+
+
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
     built = build_probe(c_compiler, directory)
 
@@ -261,6 +283,10 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
             (
                 "each job that can run harmlessly prints the same on a fiber as in place, after the same allocations",
                 func(): runs_alike(built, directory)
+            ),
+            (
+                "sleep and elapsed ask their task's scheduler: sleeps on fibers start no helper, and simulate's clock is virtual",
+                func(): scheduler_calls_pass(built)
             )
         ]
     }

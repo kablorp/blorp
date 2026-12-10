@@ -1460,7 +1460,9 @@ fiber runs on one thread, the one that waits for the outermost block, so
 fibers take turns rather than run at once. A call that can wait, such as
 `print`, a file read or `process.capture`, runs as its fiber's job on a
 blocking helper thread: the fiber waits and the others run, so one fiber's
-`capture` can wait on a pipe that another fiber's opens. A block's fibers each
+`capture` can wait on a pipe that another fiber's opens. `time.sleep` parks
+its fiber without a helper. When several fibers' waits end together, they
+resume in an order drawn at random. A block's fibers each
 run to their first wait before its pure tasks start. The console's reads,
 `terminal.read_input` and `process.run` take the console one fiber at a time,
 in the order they asked, so two fibers never split each other's lines.
@@ -2129,22 +2131,23 @@ func main() -> Int:
 
 This exits 0. `elapsed()` is the time since the program started, from the
 system's monotonic clock: setting the wall clock never moves it, and it counts
-only time the computer is awake. `sleep(duration)` blocks the thread for at
-least `duration`; a signal does not cut it short. `sleep_until(deadline)`
+only time the computer is awake. `sleep(duration)` waits for at least
+`duration`; a signal does not cut it short. `sleep_until(deadline)`
 returns once `elapsed()` has reached the `deadline`, a Duration on that clock,
 and at once when it already has, so a frame loop that adds its frame to the
 deadline and sleeps until it keeps its rate when one frame runs long. Both are
 impure and infallible.
+
+On a fiber, a task of a `concurrent:` block, `sleep` parks the fiber and holds
+no thread, so the block's other fibers run meanwhile, and a zero `Duration`
+lets them run once before it returns. Elsewhere it blocks its thread, and a
+zero `Duration` returns at once.
 
 `time` also holds the calendar: `Instant`, a moment on the UTC timeline; the
 civil `Date`, `TimeOfDay` and `TimeOffset`; and RFC 3339, read by `to_instant`
 and written by `"${moment}"`. There is no wall clock yet. The
 [standard library reference](standard_library/README.md#time) lists the types
 and rules.
-
-The clock is the form before fibers: `sleep` blocks its thread. The clock stays
-in `time`; the [concurrency plan](CONCURRENCY_PLAN.md)'s landing 5 changes how
-`sleep` blocks, parking a fiber instead of the thread, and not where it lives.
 
 #### Terminal input
 

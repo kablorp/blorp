@@ -67,7 +67,8 @@ KERNEL_LOCK_RUNTIME: String =
 -- wait word that exactly one party ends, and the idle wait of a thread with
 -- nothing to run.
 -- It follows Spike K's runtime, with the changes "Landing 4b results" and
--- "Landing 4c results" record. Fibers stay on the carrier that started them.
+-- "Landing 4c results" record. Fibers stay on the carrier that first ran them:
+-- a thread's own context, or a fiber that carries a nested scheduler (S4).
 -- It comes after THREAD_RUNTIME and KERNEL_LOCK_RUNTIME, and a program with it
 -- also needs PROCESS_POSIX_PRELUDE, since glibc declares MAP_ANON and
 -- MAP_NORESERVE under -std=c11 only with _DEFAULT_SOURCE. A program with a
@@ -173,16 +174,17 @@ FIBER_RUNTIME: String =
         |atomic_fetch_sub_explicit(&idle->sleepers,1,memory_order_relaxed);
         |pthread_mutex_unlock(&idle->sleep);
         |}
-        |/* As blorp_idle_wait, but gives up once `milliseconds` have passed: 1 once the epoch moved, 0 at the deadline. The
+        |/* As blorp_idle_wait, but gives up once `nanoseconds` have passed: 1 once the epoch moved, 0 at the deadline. The
         |   deadline is on CLOCK_REALTIME, which pthread_cond_timedwait uses on macOS, where pthread_condattr_setclock does
-        |   not exist; a step of the wall clock only moves the deadline. */
-        |enum {BLORP_IDLE_MS_PER_SECOND=1000,BLORP_IDLE_NS_PER_MS=1000000,BLORP_IDLE_NS_PER_SECOND=1000000000};
-        |int blorp_idle_wait_for(struct blorp_idle *idle,uint64_t observed,long milliseconds){
+        |   not exist; a step of the wall clock only moves the deadline. Nanoseconds, so a sleeping fiber's carrier is not
+        |   held to a millisecond. */
+        |enum {BLORP_IDLE_NS_PER_MS=1000000,BLORP_IDLE_NS_PER_SECOND=1000000000};
+        |int blorp_idle_wait_for(struct blorp_idle *idle,uint64_t observed,int64_t nanoseconds){
         |if(blorp_idle_spin(idle,observed))return 1;
         |struct timespec deadline;
         |(void)clock_gettime(CLOCK_REALTIME,&deadline);
-        |deadline.tv_sec+=milliseconds/BLORP_IDLE_MS_PER_SECOND;
-        |deadline.tv_nsec+=(milliseconds%BLORP_IDLE_MS_PER_SECOND)*BLORP_IDLE_NS_PER_MS;
+        |deadline.tv_sec+=(time_t)(nanoseconds/BLORP_IDLE_NS_PER_SECOND);
+        |deadline.tv_nsec+=(long)(nanoseconds%BLORP_IDLE_NS_PER_SECOND);
         |if(deadline.tv_nsec>=BLORP_IDLE_NS_PER_SECOND){deadline.tv_sec++;deadline.tv_nsec-=BLORP_IDLE_NS_PER_SECOND;}
         |pthread_mutex_lock(&idle->sleep);
         |atomic_fetch_add_explicit(&idle->sleepers,1,memory_order_seq_cst);
@@ -215,6 +217,8 @@ FIBER_RUNTIME: String =
         |    void *stack_pointer;                  /* saved while suspended */
         |    struct blorp_fiber_context *resumer;  /* the context that last switched to this one; a finished fiber goes back */
         |    struct blorp_fiber_context *thread;   /* the context of the thread it runs on, set when it first runs */
+        |    struct blorp_fiber_context *carrier;  /* the context that first ran it with blorp_fiber_run: its thread's own,
+        |                                             or a fiber's that carries a nested scheduler (S4) */
         |    enum blorp_fiber_state state;
         |#ifdef BLORP_FIBER_ASAN
         |    void *fake_stack;                     /* ASan's frames for this context while it is suspended */
@@ -545,11 +549,19 @@ FIBER_RUNTIME: String =
         |    BLORP_FIBER_STOP_YIELDED,  /* it can run again at once: it did not park, or its wait ended before the park was published */
         |    BLORP_FIBER_STOP_FINISHED  /* its entry returned: the carrier may destroy it */
         |};
-        |/* On a carrier's own context: runs `fiber` until it parks, yields or finishes. A park is published here, after the
-        |   switch saved the fiber, as Go's gopark releases its lock after mcall: a waker that sees PARKED may queue the fiber
-        |   at once, and its context is whole. */
-        |enum blorp_fiber_stop blorp_fiber_run(struct blorp_fiber *fiber){
-        |blorp_fiber_switch(blorp_fiber_thread_context(),&fiber->context);
+        |/* On `carrier`, the running context: runs `fiber` until it parks, yields or finishes. A park is published here, after
+        |   the switch saved the fiber, as Go's gopark releases its lock after mcall: a waker that sees PARKED may queue the
+        |   fiber at once, and its context is whole. The carrier is the thread's own context, or a fiber that runs a nested
+        |   scheduler's loop (S4, design A). A fiber stays under the carrier that first ran it, as it stays on its thread, so
+        |   only that carrier ever publishes its park. */
+        |enum blorp_fiber_stop blorp_fiber_run(struct blorp_fiber_context *carrier,struct blorp_fiber *fiber){
+        |if(fiber->context.carrier==NULL)fiber->context.carrier=carrier;
+        |else if(fiber->context.carrier!=carrier)blorp_fiber_broken("a fiber must stay under the carrier it first ran under");
+        |/* The fiber's switch back makes it the carrier's resumer. A carrier that is itself a fiber parks and finishes back to
+        |   its own resumer, the context that ran it, so that is put back. */
+        |struct blorp_fiber_context *const resumer=carrier->resumer;
+        |blorp_fiber_switch(carrier,&fiber->context);
+        |carrier->resumer=resumer;
         |if(fiber->context.state==BLORP_FIBER_FINISHED)return BLORP_FIBER_STOP_FINISHED;
         |int expected=BLORP_PARK_PARKING;
         |/* Release publishes the saved context to the waker that reads PARKED and queues the fiber. Acquire, when a wake took
@@ -563,8 +575,9 @@ FIBER_RUNTIME: String =
         |   winner queues it. A permit already there is consumed instead, and the fiber yields, so a wait that ends at once
         |   still lets the others run (CONCURRENCY_PLAN.md, "Concurrency: a kernel written in Blorp"). */
         |void blorp_fiber_park(struct blorp_fiber *self){
-        |/* Only a carrier publishes a park: another fiber that resumed this one would leave it parked with nobody to queue it. */
-        |if(self->context.resumer!=self->context.thread)blorp_fiber_broken("a fiber parks only when its carrier ran it");
+        |/* Only its carrier publishes a park: another context that resumed this one, a fiber or a carrier not its own, would
+        |   leave it parked with nobody to queue it. */
+        |if(self->context.resumer!=self->context.carrier)blorp_fiber_broken("a fiber parks only when its carrier ran it");
         |/* Only a park makes a word resting, so a resting one has no wait for a party to end: the fiber would park for good.
         |   One relaxed load, of the line this park touches anyway. */
         |if((atomic_load_explicit(&self->wait,memory_order_relaxed)&BLORP_WAIT_PHASE_MASK)==BLORP_WAIT_PHASE_RESTING)blorp_fiber_broken("a fiber parked with no wait armed");

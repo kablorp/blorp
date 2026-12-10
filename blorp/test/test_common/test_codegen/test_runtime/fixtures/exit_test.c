@@ -202,7 +202,7 @@ static void await_carrier_asleep(void) {
 }
 static void note_exit_step(const char *step, atomic_int *count) {
     atomic_fetch_add(count, 1);
-    if (has_reports() && (!pthread_equal(pthread_self(), main_thread) || atomic_load(&blorp_scheduler.live) != 0))
+    if (has_reports() && (!pthread_equal(pthread_self(), main_thread) || atomic_load(&blorp_fibers_live) != 0))
         say("%s ran off main or with fibers live\n", step);
 }
 static int probe_tcsetattr(int descriptor, int when, const struct termios *settings) {

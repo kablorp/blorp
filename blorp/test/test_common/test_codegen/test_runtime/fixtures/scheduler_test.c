@@ -1,6 +1,7 @@
 /* Native probe of SCHEDULER_RUNTIME, built with the unmodified production fragments: scopes, spawn and join, the
- * carrier, wakes from helpers through the inbox, console admission, choice 5's entry, and the refusals. The suite writes memory_runtime.c, thread_runtime.c,
- * fiber_runtime.c, process_helpers_runtime.c, blocking_runtime.c and scheduler_runtime.c. Each case is the only argument.
+ * carrier, wakes from helpers through the inbox, console admission, choice 5's entry, simulate's nested scheduler, timers,
+ * choice 6's seeded batches, and the refusals. The suite writes memory_runtime.c, thread_runtime.c, fiber_runtime.c,
+ * process_helpers_runtime.c, clock_helpers_runtime.c, blocking_runtime.c and scheduler_runtime.c. Each case is the only argument.
  * A case that passes returns the strict leak check's status and prints only its report; a refusal stops the program. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
@@ -44,6 +45,7 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 #include "thread_runtime.c"
 #include "fiber_runtime.c"
 #include "process_helpers_runtime.c"
+#include "clock_helpers_runtime.c"
 #include "blocking_runtime.c"
 /* The scheduler submits through this, which completes a job whose run is ended_at_submit at once, on the submitting
  * fiber, so its park finds its wait already ended and yields; every other job goes to the pool. */
@@ -103,6 +105,10 @@ static void jitter(uint64_t *state, uint64_t mask) {
 
 static void nothing(void *argument) { (void)argument; }
 
+/* The order things ran in: each notes the next step. */
+static int step;
+static int next_step(void) { return ++step; }
+
 /* Runs `entry(argument)` as the one task of a new scope; off a fiber it is outermost, and the calling thread its carrier. */
 static void run_in_scope(struct blorp_task *task, void (*entry)(void *), void *argument) {
     struct blorp_scope scope;
@@ -159,7 +165,7 @@ static int spawn_join(void) {
     spawn_and_join(NULL);
     struct blorp_task task;
     run_in_scope(&task, spawn_and_join, NULL);
-    assert(atomic_load(&blorp_scheduler.live) == 0 && blorp_scheduler.ready.head == NULL);
+    assert(blorp_scheduler.live == 0 && blorp_scheduler.ready.head == NULL);
     return blorp_memory_finish(0);
 }
 
@@ -243,7 +249,7 @@ static void join_finishers(void *argument) {
 static int finish_on_carrier(void) {
     struct blorp_task task;
     run_in_scope(&task, join_finishers, NULL);
-    assert(task.fiber == NULL && atomic_load(&blorp_scheduler.live) == 0);
+    assert(task.fiber == NULL && blorp_scheduler.live == 0);
     return blorp_memory_finish(0);
 }
 
@@ -288,7 +294,7 @@ static int helper_wake(void) {
     atomic_store(&watching, 0);
     pthread_join(watchdog_thread, NULL);
     for (int index = 0; index < WAKERS; index++) assert(wakers[index].rounds == WAKE_ROUNDS);
-    assert(blorp_scheduler.jobs == 0 && atomic_load(&blorp_scheduler.live) == 0);
+    assert(blorp_scheduler.jobs == 0 && blorp_scheduler.live == 0);
     return blorp_memory_finish(0);
 }
 
@@ -356,8 +362,9 @@ struct user {
     struct blorp_blocking_job job;
     struct blorp_task task;
     int index;
+    int at; /* its step once its job's wait returned */
 };
-static struct user users[3];
+static struct user users[4]; /* the fourth only under a second simulate */
 static void held_until_both_wait(struct blorp_blocking_job *job, int cancel) {
     (void)job;
     (void)cancel;
@@ -378,6 +385,7 @@ static void user_entry(void *argument) {
     self->job = (struct blorp_blocking_job){.run = self->index == 0 ? held_until_both_wait : ended_at_submit,
                                             .kind = BLORP_JOB_CANCELLABLE};
     blorp_task_run_console_job(&self->task, &self->job);
+    self->at = next_step();
     /* The third user left the queue, admitted, when the second's park yielded. */
     if (self->index == 1) assert(blorp_admission.holder != &self->task && blorp_admission.waiting.head == NULL);
 }
@@ -456,7 +464,7 @@ static int started_first(void) {
     block_with_beside(NULL);
     struct blorp_task task;
     run_in_scope(&task, block_with_beside, NULL);
-    assert(atomic_load(&blorp_scheduler.live) == 0 && blorp_scheduler.jobs == 0);
+    assert(blorp_scheduler.live == 0 && blorp_scheduler.jobs == 0);
     return blorp_memory_finish(0);
 }
 
@@ -545,6 +553,450 @@ static void end_admission_wait(void *argument) {
     blorp_task_run_console_job(&self->task, &self->job);
 }
 
+/* ---- simulate (S4, design A) ------------------------------------------------------------------- */
+
+/* A simulated task: it runs as itself, on a scheduler other than the real one, notes its step and its scheduler, and
+ * allocates a result that its opener releases. */
+struct simulated {
+    struct blorp_task task;
+    int at;
+    const struct blorp_scheduler *scheduler; /* compared, never read through */
+    int64_t *result;
+};
+static void simulated_entry(void *argument) {
+    struct simulated *const self = argument;
+    assert(blorp_task_current() == &self->task && self->task.scope->scheduler != &blorp_scheduler);
+    assert(blorp_thread_simulation_depth >= 1);
+    self->scheduler = self->task.scope->scheduler;
+    self->at = next_step();
+    self->result = blorp_memory_allocate(sizeof *self->result);
+    assert(self->result != NULL);
+    *self->result = self->at;
+}
+/* A simulated body: COUNT tasks in one scope, whose results it releases. */
+struct simulated_block {
+    struct simulated *tasks;
+    int count;
+};
+static void run_block(void *argument) {
+    const struct simulated_block *const block = argument;
+    assert(blorp_task_current() != NULL);
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < block->count; index++)
+        blorp_scope_start(&scope, &block->tasks[index].task, simulated_entry, &block->tasks[index]);
+    blorp_scope_wait(&scope);
+    for (int index = 0; index < block->count; index++) {
+        assert(block->tasks[index].task.fiber == NULL);
+        blorp_memory_release(block->tasks[index].result);
+    }
+}
+/* An outer task that notes its step; with a body, it first calls simulate with it. */
+struct outer {
+    struct blorp_task task;
+    void (*body)(void *argument);
+    void *argument;
+    int at;
+};
+static void outer_entry(void *argument) {
+    struct outer *const self = argument;
+    if (self->body != NULL) {
+        blorp_simulate(0, self->body, self->argument);
+        assert(blorp_task_current() == &self->task);
+    }
+    self->at = next_step();
+}
+/* The outer tasks, started in order in one outermost scope that main waits on. */
+static void run_outer(struct outer *outers, int count) {
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < count; index++) blorp_scope_start(&scope, &outers[index].task, outer_entry, &outers[index]);
+    blorp_scope_wait(&scope);
+}
+static int all_idle(void) {
+    return blorp_task_current() == NULL && atomic_load(&blorp_fibers_live) == 0 && blorp_scheduler.live == 0 &&
+           blorp_scheduler.ready.head == NULL && blorp_scheduler.batch.count == 0 && blorp_scheduler.jobs == 0 &&
+           blorp_scheduler.timers.count == 0 && blorp_thread_simulation_depth == 0;
+}
+static int array_holds(const struct blorp_task_array *array, const struct blorp_task *task) {
+    for (size_t index = 0; index < array->count; index++)
+        if (array->items[index] == task) return 1;
+    return 0;
+}
+
+/* main calls simulate, whose body starts three tasks: each runs once, in order, on the simulated scheduler, and main
+ * is off a fiber, with nothing live, once it returns. */
+static int simulate_off_fiber(void) {
+    struct simulated three[3];
+    struct simulated_block block = {three, 3};
+    blorp_simulate(0, run_block, &block);
+    for (int index = 0; index < 3; index++) assert(three[index].at == index + 1 && three[index].scheduler == three[0].scheduler);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* An outer task calls simulate while two other outer tasks are ready: the simulated tasks all run before either. */
+static int simulate_on_fiber(void) {
+    struct simulated pair[2];
+    struct simulated_block block = {pair, 2};
+    struct outer outers[3] = {{.body = run_block, .argument = &block}, {.body = NULL}, {.body = NULL}};
+    run_outer(outers, 3);
+    assert(pair[0].at == 1 && pair[1].at == 2);
+    for (int index = 0; index < 3; index++) assert(outers[index].at > 2);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A simulated task calls simulate again: three schedulers, each suspended under the next, and the outer sibling runs
+ * only once both nested runs are done. */
+static struct simulated innermost;
+static int level_one_at;
+static const struct blorp_scheduler *level_one_scheduler;
+static void level_one(void *argument) {
+    (void)argument;
+    level_one_scheduler = blorp_task_current()->scope->scheduler;
+    struct simulated_block block = {&innermost, 1};
+    blorp_simulate(0, run_block, &block);
+    assert(blorp_task_current()->scope->scheduler == level_one_scheduler);
+    level_one_at = next_step();
+}
+static int simulate_nested_twice(void) {
+    struct outer outers[2] = {{.body = level_one}, {.body = NULL}};
+    run_outer(outers, 2);
+    assert(innermost.at == 1 && level_one_at == 2 && outers[0].at > 2 && outers[1].at > 2);
+    assert(innermost.scheduler != level_one_scheduler && level_one_scheduler != &blorp_scheduler &&
+           innermost.scheduler != &blorp_scheduler);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* An outer task's job completes while the nested loop runs. The simulated task yields, pass after pass of the nested
+ * loop, until the completion has been routed to the outer scheduler's batch; the outer task runs only once the nested
+ * run is done, and is not lost, or the outer carrier idles until the alarm. */
+static atomic_int nested_running;
+struct outer_waiter {
+    struct blorp_blocking_job job; /* first, so that the job's run finds its waiter */
+    void (*run)(struct blorp_blocking_job *job, int cancel);
+    struct blorp_task task;
+    int at;
+};
+static struct outer_waiter waiter;
+static int seen_routed_at;
+static void await_nested(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    while (!atomic_load(&nested_running)) sched_yield();
+}
+static void outer_waiter_entry(void *argument) {
+    struct outer_waiter *const self = argument;
+    self->job.run = self->run;
+    self->job.kind = BLORP_JOB_UNBOUNDED;
+    blorp_task_run_job(&self->task, &self->job);
+    self->at = next_step();
+}
+static void wait_for_outer_completion(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    atomic_store(&nested_running, 1);
+    while (!array_holds(&blorp_scheduler.batch, &waiter.task)) {
+        assert(blorp_wait_end(self->fiber, blorp_wait_arm(self->fiber), 0) == BLORP_WAIT_WOKEN);
+        blorp_fiber_park(self->fiber);
+    }
+    assert(waiter.at == 0 && blorp_scheduler.jobs == 1 && self->scope->scheduler->jobs == 0);
+    seen_routed_at = next_step();
+}
+static int outer_job_during_simulate(void) {
+    struct outer caller = {.body = wait_for_outer_completion};
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    waiter.run = await_nested;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &waiter.task, outer_waiter_entry, &waiter);
+    blorp_scope_start(&scope, &caller.task, outer_entry, &caller);
+    blorp_scope_wait(&scope);
+    assert(seen_routed_at == 1 && waiter.at > 1 && caller.at > 1);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A simulated task runs a job that takes a while: the nested loop idles for it, counting its own scheduler's job, and
+ * the outer sibling runs only after it. */
+enum { NESTED_JOB_MS = 20 };
+static pthread_t job_thread;
+static int nested_job_at;
+static void slow_job(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    job_thread = pthread_self();
+    const struct timespec pause = {0, (long)NESTED_JOB_MS * 1000000};
+    nanosleep(&pause, NULL);
+}
+static void run_nested_job(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    struct blorp_blocking_job job = {.run = slow_job, .kind = BLORP_JOB_UNBOUNDED};
+    blorp_task_run_job(self, &job);
+    assert(!pthread_equal(job_thread, pthread_self()) && self->scope->scheduler->jobs == 0 && blorp_scheduler.jobs == 0);
+    nested_job_at = next_step();
+}
+static int nested_job(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct outer outers[2] = {{.body = run_nested_job}, {.body = NULL}};
+    run_outer(outers, 2);
+    assert(nested_job_at == 1 && outers[0].at > 1 && outers[1].at > 1);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* Console admission under simulate ("Who gets it"): outer user 0's job holds admission until outer user 1 and simulated
+ * user 2 both wait for it. Its completion then passes admission to user 2, whose scheduler runs, not to user 1, whose
+ * scheduler is suspended; user 1 gets it once simulate returns. Handed to user 1, it would leave user 2 waiting with
+ * nothing in flight, and the nested loop would stop. */
+static void simulated_user(void *argument) {
+    (void)argument;
+    users[2].index = 2;
+    run_in_scope(&users[2].task, user_entry, &users[2]);
+}
+/* Outer users 0 and 1, then `caller` running entry(argument), in one outermost scope. */
+static void run_outer_users(struct blorp_task *caller, void (*entry)(void *), void *argument) {
+    blorp_blocking_start();
+    alarm(ALARM_SECONDS);
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < 2; index++) {
+        users[index].index = index;
+        blorp_scope_start(&scope, &users[index].task, user_entry, &users[index]);
+    }
+    blorp_scope_start(&scope, caller, entry, argument);
+    blorp_scope_wait(&scope);
+}
+static int admission_settled(void) {
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL && all_idle());
+    return blorp_memory_finish(0);
+}
+static int nested_console_admission(void) {
+    struct outer caller = {.body = simulated_user};
+    run_outer_users(&caller.task, outer_entry, &caller);
+    assert(users[2].at == 1 && caller.at == 2 && users[1].at > 2);
+    return admission_settled();
+}
+
+/* An outer holder admitted but not yet resumed gives way to a simulated user, and gets admission back, ahead of every
+ * waiter, when simulate returns (decision 2). Without that, simulated user 3 waits on a holder that cannot run until
+ * simulate returns, and the nested loop stops: "every fiber waits". */
+static void simulated_fourth_user(void *argument) {
+    (void)argument;
+    users[3].index = 3;
+    run_in_scope(&users[3].task, user_entry, &users[3]);
+}
+static void gives_way_back(struct blorp_task *holder) {
+    assert(blorp_admission.holder == holder && holder->wait == BLORP_TASK_WAIT_ADMISSION);
+    blorp_simulate(1, simulated_fourth_user, NULL);
+    assert(blorp_admission.holder == holder && users[3].task.fiber == NULL);
+}
+/* The first simulate's return admits outer user 1, which runs only once its scheduler resumes, and the same fiber calls
+ * simulate again. */
+static void simulate_twice(void *argument) {
+    (void)argument;
+    blorp_simulate(0, simulated_user, NULL);
+    gives_way_back(&users[1].task);
+}
+static int simulates_in_a_row(void) {
+    struct blorp_task caller;
+    run_outer_users(&caller, simulate_twice, NULL);
+    assert(users[2].at == 1 && users[3].at == 2 && users[1].at > 2);
+    return admission_settled();
+}
+/* The outer loop's routing admits user 1, queued behind this task, which yields until then and calls simulate. */
+static void simulate_once_admitted(void *argument) {
+    struct blorp_task *const self = argument;
+    pthread_mutex_lock(&arrivals_lock);
+    arrivals++;
+    pthread_cond_signal(&arrivals_changed);
+    pthread_mutex_unlock(&arrivals_lock);
+    while (blorp_admission.holder != &users[1].task) blorp_task_sleep(self, 0);
+    gives_way_back(&users[1].task);
+}
+static int admitted_then_simulate(void) {
+    struct blorp_task caller;
+    run_outer_users(&caller, simulate_once_admitted, &caller);
+    assert(users[3].at == 1 && users[1].at > 1);
+    return admission_settled();
+}
+
+/* ---- timers ---------------------------------------------------------------------------------- */
+
+enum { MILLISECOND = 1000000 };
+static const int64_t SECOND = 1000000000;
+/* A sleeper sleeps `duration` on its scheduler's clock, its timer having left the heap when it wakes, then notes its
+ * step, its clock's reading, and how many timers its scheduler still holds. */
+struct sleeper {
+    struct blorp_task task;
+    int64_t duration;
+    int at;
+    int64_t woke; /* its clock's reading as it woke: virtual, or since its block began */
+    size_t left;  /* its scheduler's timers as it woke */
+};
+static int64_t block_began;
+static void sleeper_entry(void *argument) {
+    struct sleeper *const self = argument;
+    const struct blorp_scheduler *const scheduler = self->task.scope->scheduler;
+    blorp_task_sleep(&self->task, self->duration);
+    assert(!array_holds(&scheduler->timers, &self->task));
+    if (!blorp_task_virtual_time(&self->task, &self->woke)) self->woke = blorp_clock_now() - block_began;
+    self->left = scheduler->timers.count;
+    self->at = next_step();
+}
+/* A block of sleepers, started in order, and then a task that never sleeps, when it has one. */
+struct sleepers {
+    struct sleeper *each;
+    int count;
+    struct outer *awake;
+};
+static void run_sleepers(void *argument) {
+    const struct sleepers *const block = argument;
+    block_began = blorp_clock_now();
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    for (int index = 0; index < block->count; index++)
+        blorp_scope_start(&scope, &block->each[index].task, sleeper_entry, &block->each[index]);
+    if (block->awake != NULL) blorp_scope_start(&scope, &block->awake->task, outer_entry, block->awake);
+    blorp_scope_wait(&scope);
+}
+
+/* On the real clock: a sleep of 0 arms no timer and yields once, so the task that never sleeps runs before it; the
+ * others wake none before its deadline, while the carrier idles until each. A late wake can put two deadlines in one
+ * batch, whose order is drawn, so virtual_clock alone checks deadline order. */
+static int timers(void) {
+    struct sleeper four[4] = {{.duration = 30 * MILLISECOND}, {.duration = 0}, {.duration = 10 * MILLISECOND}, {.duration = 20 * MILLISECOND}};
+    struct outer awake = {.body = NULL};
+    struct sleepers block = {four, 4, &awake};
+    run_sleepers(&block);
+    assert(awake.at == 1 && four[1].at == 2);
+    for (int index = 0; index < 4; index++) assert(four[index].woke >= four[index].duration);
+    assert(blorp_scheduler.armed == 3 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* Under simulate the clock jumps from deadline to deadline: each sleeper wakes at exactly its duration, the two equal
+ * deadlines fire in one batch, and the run takes far less real time than its virtual seconds. */
+static int virtual_clock(void) {
+    struct sleeper four[4] = {{.duration = 5 * SECOND}, {.duration = SECOND}, {.duration = 3 * SECOND}, {.duration = SECOND}};
+    struct sleepers block = {four, 4, NULL};
+    const int64_t began = blorp_clock_now();
+    blorp_simulate(0, run_sleepers, &block);
+    assert(blorp_clock_now() - began < SECOND);
+    for (int index = 0; index < 4; index++) assert(four[index].woke == four[index].duration);
+    assert(four[1].left == 2 && four[3].left == 2 && four[2].at == 3 && four[0].at == 4 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A nested simulate's clock starts at zero, and its sleep takes none of its caller's virtual time. */
+static int64_t readings[3];
+static void read_nested_clock(void *argument) {
+    struct blorp_task *const self = blorp_task_current();
+    (void)argument;
+    assert(blorp_task_virtual_time(self, &readings[0]));
+    blorp_task_sleep(self, SECOND);
+    assert(blorp_task_virtual_time(self, &readings[1]));
+}
+static void sleep_then_nest(void *argument) {
+    struct blorp_task *const self = blorp_task_current();
+    (void)argument;
+    blorp_task_sleep(self, 2 * SECOND);
+    blorp_simulate(1, read_nested_clock, NULL);
+    assert(blorp_task_virtual_time(self, &readings[2]));
+}
+static int nested_clock(void) {
+    blorp_simulate(0, sleep_then_nest, NULL);
+    assert(readings[0] == 0 && readings[1] == SECOND && readings[2] == 2 * SECOND && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* Choice 6: SEEDS seeds, each run twice, of ORDERED sleepers with one deadline, whose wakes are one batch. A seed always
+ * gives one order, and the seeds give more than one. */
+enum { SEEDS = 50, ORDERED = 8, ORDER_BITS = 4 };
+static uint64_t wake_order(int64_t seed) {
+    struct sleeper each[ORDERED];
+    for (int index = 0; index < ORDERED; index++) each[index] = (struct sleeper){.duration = SECOND};
+    struct sleepers block = {each, ORDERED, NULL};
+    step = 0;
+    blorp_simulate(seed, run_sleepers, &block);
+    uint64_t order = 0;
+    for (int index = 0; index < ORDERED; index++) order |= (uint64_t)index << (ORDER_BITS * (each[index].at - 1));
+    return order;
+}
+static int seeded_order(void) {
+    const uint64_t first = wake_order(0);
+    int differ = 0;
+    for (int64_t seed = 0; seed < SEEDS; seed++) {
+        const uint64_t order = wake_order(seed);
+        assert(wake_order(seed) == order);
+        differ |= order != first;
+    }
+    assert(differ && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* ---- refusals under simulate ------------------------------------------------------------------- */
+
+/* A simulated task that waits on nothing stops the program while an outer job is in flight: the nested loop neither
+ * idles on nor stops for the outer scheduler's jobs. */
+static atomic_int never;
+static void await_never(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    const struct timespec tick = {0, MILLISECOND};
+    while (!atomic_load(&never)) nanosleep(&tick, NULL);
+}
+static void wait_unended_current(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    (void)blorp_wait_arm(self->fiber);
+    blorp_fiber_park(self->fiber);
+}
+/* A simulated task that puts a ready outer task on its own scheduler's queue, then yields, so the nested loop meets it. */
+static struct outer misrouted;
+static void misroute(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    blorp_task_queue_push(&self->scope->scheduler->ready, &misrouted.task);
+    assert(blorp_wait_end(self->fiber, blorp_wait_arm(self->fiber), 0) == BLORP_WAIT_WOKEN);
+    blorp_fiber_park(self->fiber);
+}
+/* A fiber that opens two roots of one simulated scheduler before either starts a task, as two_outermost opens two
+ * outermost scopes: the first root's wait returns with the second's fibers live. Static, as unwaited_scope's are. */
+static void two_roots(void *argument) {
+    (void)argument;
+    static struct blorp_scheduler scheduler;
+    static struct blorp_scope roots[2];
+    static struct blorp_task tasks[2];
+    blorp_scheduler_start(&scheduler, 0);
+    blorp_root_open(&roots[0], &scheduler);
+    blorp_root_open(&roots[1], &scheduler);
+    blorp_scope_start(&roots[0], &tasks[0], nothing, NULL);
+    blorp_scope_start(&roots[1], &tasks[1], join_nothing, NULL);
+    blorp_root_wait(&roots[0]);
+}
+/* A simulated task whose other thread asks, off a fiber, for the running task, while only simulated fibers are live. */
+static void *ask_current(void *argument) {
+    (void)argument;
+    (void)blorp_task_current();
+    return NULL;
+}
+static void ask_from_another_thread(void *argument) {
+    (void)argument;
+    pthread_t other;
+    assert(pthread_create(&other, NULL, ask_current, NULL) == 0 && pthread_join(other, NULL) == 0);
+}
+static void simulate_holding(void *argument) {
+    (void)argument;
+    blorp_kernel_lock(&held);
+    blorp_simulate(0, nothing, NULL);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     if (argc != 2) return 2;
@@ -563,6 +1015,18 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "admission_order") == 0) return admission_order();
     if (strcmp(mode, "admission_yielded") == 0) return admission_yielded();
     if (strcmp(mode, "started_first") == 0) return started_first();
+    if (strcmp(mode, "simulate_off_fiber") == 0) return simulate_off_fiber();
+    if (strcmp(mode, "simulate_on_fiber") == 0) return simulate_on_fiber();
+    if (strcmp(mode, "simulate_nested_twice") == 0) return simulate_nested_twice();
+    if (strcmp(mode, "outer_job_during_simulate") == 0) return outer_job_during_simulate();
+    if (strcmp(mode, "nested_job") == 0) return nested_job();
+    if (strcmp(mode, "nested_console_admission") == 0) return nested_console_admission();
+    if (strcmp(mode, "simulates_in_a_row") == 0) return simulates_in_a_row();
+    if (strcmp(mode, "admitted_then_simulate") == 0) return admitted_then_simulate();
+    if (strcmp(mode, "timers") == 0) return timers();
+    if (strcmp(mode, "virtual_clock") == 0) return virtual_clock();
+    if (strcmp(mode, "nested_clock") == 0) return nested_clock();
+    if (strcmp(mode, "seeded_order") == 0) return seeded_order();
     /* The rest must stop the program with a message. */
     alarm(ALARM_SECONDS);
     struct blorp_task task;
@@ -597,6 +1061,31 @@ int main(int argc, char **argv) {
         blorp_scope_start(&scope, &task, nothing, NULL);
         if (strcmp(mode, "impure_off_fiber") == 0) (void)blorp_task_current();
         else blorp_scope_open(&scope);
+    } else if (strcmp(mode, "nested_stuck") == 0) {
+        static struct outer_waiter forever = {.run = await_never};
+        static struct outer caller = {.body = wait_unended_current};
+        blorp_blocking_start();
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &forever.task, outer_waiter_entry, &forever);
+        blorp_scope_start(&scope, &caller.task, outer_entry, &caller);
+        blorp_scope_wait(&scope);
+    } else if (strcmp(mode, "outer_run_while_suspended") == 0) {
+        static struct outer caller = {.body = misroute};
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &caller.task, outer_entry, &caller);
+        blorp_scope_start(&scope, &misrouted.task, outer_entry, &misrouted);
+        blorp_scope_wait(&scope);
+    } else if (strcmp(mode, "simulated_two_roots") == 0) {
+        run_in_scope(&task, two_roots, NULL);
+    } else if (strcmp(mode, "simulate_holding_lock") == 0) {
+        run_in_scope(&task, simulate_holding, NULL);
+    } else if (strcmp(mode, "impure_off_fiber_under_simulate") == 0) {
+        blorp_simulate(0, ask_from_another_thread, NULL);
+    } else if (strcmp(mode, "simulate_off_fiber_live") == 0) {
+        /* simulate off a fiber while an outermost scope's fiber is live: choice 1's check. */
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &task, nothing, NULL);
+        blorp_simulate(0, nothing, NULL);
     } else {
         return 2;
     }

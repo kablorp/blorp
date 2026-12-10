@@ -502,10 +502,10 @@ static void permit_entry(void *argument) {
 static int permit(void) {
     struct blorp_fiber *fiber;
     fiber = blorp_fiber_create(permit_entry, &fiber);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_YIELDED);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_YIELDED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_PARKED);
     assert(blorp_wait_end(fiber, second_wait, SECOND_OUTCOME) == BLORP_WAIT_QUEUE);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_FINISHED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_FINISHED);
     blorp_fiber_destroy(fiber);
     return 0;
 }
@@ -523,8 +523,8 @@ static void yield_then_park(void *argument) {
 static int yield_keeps_permit(void) {
     struct blorp_fiber *fiber;
     fiber = blorp_fiber_create(yield_then_park, &fiber);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_YIELDED && blorp_fiber_run(fiber) == BLORP_FIBER_STOP_YIELDED);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_FINISHED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_YIELDED && blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_YIELDED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_FINISHED);
     blorp_fiber_destroy(fiber);
     return 0;
 }
@@ -542,13 +542,13 @@ static void two_waits(void *argument) {
 static int stale(void) {
     struct blorp_fiber *fiber;
     fiber = blorp_fiber_create(two_waits, &fiber);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_PARKED);
     assert(blorp_wait_end(fiber, waits[0], 0) == BLORP_WAIT_QUEUE);
     assert(blorp_wait_end(fiber, waits[0], 1) == BLORP_WAIT_LOST);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_PARKED);
     assert(blorp_wait_end(fiber, waits[0], 1) == BLORP_WAIT_LOST);
     assert(blorp_wait_end(fiber, waits[1], 1) == BLORP_WAIT_QUEUE);
-    assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_FINISHED);
+    assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_FINISHED);
     blorp_fiber_destroy(fiber);
     return 0;
 }
@@ -798,6 +798,65 @@ static void resume_parked(void *argument) {
     struct blorp_fiber *const self = *(struct blorp_fiber **)argument;
     blorp_fiber_switch(&self->context, &parked->context);
 }
+/* A fiber runs another as if its thread's own context were running. */
+static void run_from_fiber(void *argument) {
+    (void)argument;
+    (void)blorp_fiber_run(thread, parked);
+}
+
+/* ---- a fiber as a carrier (S4, design A) ------------------------------------------------------------------------ */
+
+/* The main thread runs `outer`, which runs `inner` under itself: inner parks, outer ends its wait and runs it again to
+ * its end, then parks, back to the main thread, which ends outer's wait in turn. */
+static struct blorp_fiber *outer_fiber, *inner_fiber;
+static uint64_t inner_wait, outer_wait;
+static void inner_parks(void *argument) {
+    (void)argument;
+    inner_wait = blorp_wait_arm(inner_fiber);
+    blorp_fiber_park(inner_fiber);
+    assert(blorp_wait_outcome(inner_fiber, inner_wait) == FIRST_OUTCOME);
+}
+static void outer_carries(void *argument) {
+    (void)argument;
+    inner_fiber = blorp_fiber_create(inner_parks, NULL);
+    assert(blorp_fiber_run(&outer_fiber->context, inner_fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_wait_end(inner_fiber, inner_wait, FIRST_OUTCOME) == BLORP_WAIT_QUEUE);
+    assert(blorp_fiber_run(&outer_fiber->context, inner_fiber) == BLORP_FIBER_STOP_FINISHED);
+    blorp_fiber_destroy(inner_fiber);
+    outer_wait = blorp_wait_arm(outer_fiber);
+    blorp_fiber_park(outer_fiber);
+    assert(blorp_wait_outcome(outer_fiber, outer_wait) == SECOND_OUTCOME);
+}
+static int nested_carried(void) {
+    outer_fiber = blorp_fiber_create(outer_carries, NULL);
+    assert(blorp_fiber_run(thread, outer_fiber) == BLORP_FIBER_STOP_PARKED);
+    assert(blorp_wait_end(outer_fiber, outer_wait, SECOND_OUTCOME) == BLORP_WAIT_QUEUE);
+    assert(blorp_fiber_run(thread, outer_fiber) == BLORP_FIBER_STOP_FINISHED);
+    blorp_fiber_destroy(outer_fiber);
+    return 0;
+}
+/* `inner`, first run under `outer`, switches back to it without parking, and outer switches back to the main thread.
+ * The main thread then resumes inner itself, and inner parks: its resumer is not its carrier. */
+static void inner_switches_then_parks(void *argument) {
+    (void)argument;
+    blorp_fiber_switch(&inner_fiber->context, inner_fiber->context.resumer);
+    (void)blorp_wait_arm(inner_fiber);
+    blorp_fiber_park(inner_fiber);
+}
+/* `inner`, first run under `outer`, parks there, and the main thread runs it under itself. */
+static void inner_parks_unended(void *argument) {
+    (void)argument;
+    (void)blorp_wait_arm(inner_fiber);
+    blorp_fiber_park(inner_fiber);
+}
+/* Outer runs `inner` once under itself, then switches back to the main thread without parking. */
+static void (*inner_entry)(void *argument);
+static void outer_runs_inner_once(void *argument) {
+    (void)argument;
+    inner_fiber = blorp_fiber_create(inner_entry, NULL);
+    (void)blorp_fiber_run(&outer_fiber->context, inner_fiber);
+    blorp_fiber_switch(&outer_fiber->context, outer_fiber->context.resumer);
+}
 
 int main(int argc, char **argv) {
     blorp_memory_start();
@@ -826,23 +885,35 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "claim_race") == 0 && argc == 3) return race(atoi(argv[2]), PARTIES);
     if (strcmp(mode, "idle_race") == 0) return idle_race();
     if (strcmp(mode, "idle_sleeps") == 0) return idle_sleeps();
+    if (strcmp(mode, "nested_carried") == 0) return nested_carried();
     /* The rest must stop the program with a message. */
     struct blorp_fiber *fiber;
     if (strcmp(mode, "woke_unclaimed") == 0) {
         fiber = blorp_fiber_create(park_unclaimed, &fiber);
-        assert(blorp_fiber_run(fiber) == BLORP_FIBER_STOP_PARKED);
-        (void)blorp_fiber_run(fiber);
+        assert(blorp_fiber_run(thread, fiber) == BLORP_FIBER_STOP_PARKED);
+        (void)blorp_fiber_run(thread, fiber);
     } else if (strcmp(mode, "armed_twice") == 0 || strcmp(mode, "skipped_park") == 0) {
         fiber = blorp_fiber_create(strcmp(mode, "armed_twice") == 0 ? arm_twice : skip_park, &fiber);
-        (void)blorp_fiber_run(fiber);
+        (void)blorp_fiber_run(thread, fiber);
     } else if (strcmp(mode, "finished_owing") == 0 || strcmp(mode, "parked_unarmed") == 0) {
         fiber = blorp_fiber_create(strcmp(mode, "parked_unarmed") == 0 ? park_unarmed : finish_owing, &fiber);
-        (void)blorp_fiber_run(fiber);
+        (void)blorp_fiber_run(thread, fiber);
         blorp_fiber_destroy(fiber);
     } else if (strcmp(mode, "parked_by_fiber") == 0) {
         parked = blorp_fiber_create(park_parked, NULL);
         fiber = blorp_fiber_create(resume_parked, &fiber);
-        (void)blorp_fiber_run(fiber);
+        (void)blorp_fiber_run(thread, fiber);
+    } else if (strcmp(mode, "run_on_fiber") == 0) {
+        parked = blorp_fiber_create(nothing, NULL);
+        fiber = blorp_fiber_create(run_from_fiber, NULL);
+        (void)blorp_fiber_run(thread, fiber);
+    } else if (strcmp(mode, "nested_parked_by_outer") == 0 || strcmp(mode, "nested_run_by_outer") == 0) {
+        const int parked_by_outer = strcmp(mode, "nested_parked_by_outer") == 0;
+        inner_entry = parked_by_outer ? inner_switches_then_parks : inner_parks_unended;
+        outer_fiber = blorp_fiber_create(outer_runs_inner_once, NULL);
+        assert(blorp_fiber_run(thread, outer_fiber) == BLORP_FIBER_STOP_YIELDED);
+        if (parked_by_outer) blorp_fiber_switch(thread, &inner_fiber->context);
+        else (void)blorp_fiber_run(thread, inner_fiber);
     } else if (strcmp(mode, "map_fails") == 0) {
         fail_map = 1;
     } else if (strcmp(mode, "protect_fails") == 0) {

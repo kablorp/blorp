@@ -130,7 +130,8 @@ question, the decision and where its options and code are.
    Blorp channel state?** Yes. See "The kernel".
 2. **`simulate`'s result before channels:** `t` now, and `Result[t,
    Deadlock]` with landing 6. No MVP deadlock is possible, since admission
-   passes over suspended schedulers (blocks 5d).
+   passes over suspended schedulers, and an admitted holder whose
+   scheduler is suspended gives way to `simulate`'s users (blocks 5d).
    See "The library".
 3. **`First`'s home:** `concurrency.brp`, which each module that writes
    `first:` imports itself, with no automatic load (5e). See "`first:`".
@@ -837,9 +838,11 @@ landings, never across one.
 - **The carrier's static state, one per process in the MVP:** the inbox of
   wakes from helpers, under its lock, and its `blorp_idle`.
 - **`struct blorp_scheduler`,** the carrier's alone: the ready queue,
-  linked through the task records, a timer heap, its own counts of live
-  tasks and of jobs in flight, the clock, a PRNG, and its carrier task: the
-  task that called `simulate`, or none on a thread's own context (S4).
+  linked through the task records, the batch of tasks woken since its last
+  pass, which joins the ready queue in a drawn order (choice 6), a timer
+  heap, its own counts of live tasks and of jobs in flight, the clock, a
+  PRNG, and its carrier task: the task that called `simulate`, or none on
+  a thread's own context (S4).
   The real one is static; a simulated one lives in `simulate`'s frame.
 - **A process-wide count** of every scheduler's live tasks, which choice
   1's check reads on any thread. The outermost check reads its own
@@ -867,7 +870,9 @@ carries fibers, and `blorp_fiber_run` takes its carrier's context.
 
 If every fiber waits with no timer, job or pool work pending, it stops the
 program: `scheduler invariant broken: every fiber waits and nothing can
-wake one`. It counts only its own scheduler's jobs. The scheduler's other
+wake one`. It counts only its own scheduler's jobs, and a console user of
+its own waiting for admission while the holder's job is in flight, since
+that job's end passes admission on (5d1). The scheduler's other
 refusals:
 - a task counted out of its scope anywhere but on its scheduler's carrier;
 - a task that finishes without waiting for a scope it opened;
@@ -951,8 +956,14 @@ time: `read_line`, `read_exact`, `read_input` and a terminal `run` (choice
   running. A user whose scheduler is suspended under a nested `simulate`
   keeps its place, and its scheduler offers free admission again when it
   resumes, which is when `simulate` returns, before its caller continues.
-  So neither an outer job nor an outer waiter ever holds a simulated
-  reader.
+  A holder admitted but not yet resumed starts its job only when its
+  scheduler runs it, so when `simulate` begins it gives way to the nested
+  scheduler's users, and gets admission back, ahead of every waiter, when
+  `simulate` returns, before it can resume (the coordinator's decision on
+  5d1's review, 2026-12-09). So a simulated reader waits on an outer user
+  only while that user's job is already in flight, and its end passes
+  admission on; it never waits on a task that cannot run until
+  `simulate` returns.
 - **The line lock.** Admission passes only after the previous job's wait has
   ended, and choice 1 bars in-place reads while fibers live. So whenever
   admission is free, the line lock is free too, and a cancellable body's
@@ -985,6 +996,7 @@ union SystemJob:
     Bounded
     Unbounded
     Timer -- parks on the scheduler's clock
+    ClockReading -- elapsed: the virtual clock under simulate, else in place
     Cancellable(String) -- its body, which its native's fragment defines
     FileRead(FileReadBody) -- was FileRead(String)
     Launch(String) -- capture, run: cancellable while waiting, and start nothing once cancelled
@@ -1076,7 +1088,8 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5b | Impure tasks as fibers | +520, +950 (+860, +1,050; production corrected from +580, see "5b results"); ±0.3%, corrected to +0.35% | pool programs: the stack floor moves into `THREAD_RUNTIME` | no |
 | 5c1 | Natives as generated jobs; admission; choice 5's overlap; the descriptor limit | +370, +1,050 (+540, +1,400, corrected from +460, +1,150, and +560, +1,430 for review growth, see "5c1 results"; split from 5c's +500, +950 on 2026-12-08, see below) | programs with fibers: each job operation's call site and its generated job (S2), `blorp_blocking_start()` in `main`, and a `beside`'s call of choice 5's entry. A program without fibers keeps its C, except the compiler's own and four console programs without fibers, by the renamed line-lock refusal (review) | no |
 | 5c2 | S3's exits; idle helper retirement; `jobs/child_mask` | +60, +750 (+100, +930, tests corrected from +850 and +900, see "5c2 results"; split from 5c) | programs with fiber blocks, by the blocking pool's retirement; every program that calls `exit_interrupted` or `run`, the compiler's own included, by the stdio locks and `run`'s leave; programs that enter a terminal scope, by a comment (corrected in 5c2, see "5c2 results") | no |
-| 5d | Timers, `sleep` and `simulate` | +560, +950 (+620, +1,050) | pool programs: the serial check | no |
+| 5d1 | Timers, `sleep` parking, choice 6's seeded batches and `simulate`'s runtime | +342, +710 (+380, +810, tests corrected from +780 for review growth, see "5d1 results"; split from 5d's +560, +950 (+620, +1,050) on 2026-12-09, see below) | programs with fibers: the scheduler's timers, batches, admission and `simulate`, and the clock helpers where they had none; pool programs: the serial check in `blorp_join` and `blorp_join_range`; a `_call` for `sleep` and `elapsed` where a fiber program calls them. The compiler's fixed-input C is identical (measured, see "5d1 results") | no |
+| 5d2 | `simulate` in the language: its callable body, decision 12's `scheduler` authority, `first.brp` and its permissions | +274, +440 (+300, +490; split from 5d) | programs that call `simulate` | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
 | 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
@@ -1108,6 +1121,17 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   the generated `fault` and `exit_interrupted` jobs. A cheaper run table,
   as e2e fixtures, was rejected: it would no longer compare allocations
   per operation, which is its point.
+- **5d's split** (a coordinator correction, 2026-12-09). 5d's line
+  estimate came to +616 production and +1,150 tests summed, +710 and
+  +1,320 calibrated, against ceilings of +620 and +1,050
+  (`build/concurrency/landing5/5d/estimate.md`). Most of the test growth is
+  S4's measured C cases, about +385, and the direct-C timer and admission
+  cases. So 5d became 5d1, the brief's §1 to §3, the runtime (+380, +780),
+  and 5d2, its §4 to §6, the surface (+300, +490): together +680 and
+  +1,270, from +620 and +1,050. 5d2 follows 5d1, since its `simulate`
+  calls 5d1's `blorp_simulate`. Every runtime rule has a direct-C case in
+  5d1, so each of 5d's runtime bites fails there, and 5d2's programs under
+  `simulate` prove them again end to end.
 - **5c1's compiler C** is held to allocations +0, peak heap +0.01% and
   instructions ±0.15%, with stage 2 reported, and 5c2's, 5f's and 5s's the
   same way, since the compiler reads `process` and `terminal` (2026-12-07).
@@ -1233,18 +1257,14 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - retiring a helper that a submit already took;
   - freeing a retired helper's record, which a late notify still touches.
 
-**5d. Timers, `sleep` and `simulate`.**
-- **Contents:** the timer heap; `Timer`; `CallableRuntimeType` and
-  `SimulateBody`; the nested scheduler, virtual clock, seeded PRNG, serial
-  pool work and virtual `elapsed`. README: `sleep` on fibers, and
-  `simulate`. From 2026-12-07: `simulate` in decision 11's home, which under
-  its recommendation 5d creates, and its permissions arm. Decision 12's
-  authority, with what rule 13 asks of new syntax: `scheduler` added to
-  `builtin_authority` (`grammar.ebnf:911`); a contextual word seeded in
-  `names.brp` beside `fault`, never reserved, since `emit.brp:5061` binds
-  `scheduler`; the parser's authority list and its teaching errors; the
-  formatter's round trip; and `RuntimeScheduler` in `OperationAuthority`.
-  From S4, the runtime's carrier on a fiber:
+**5d1. Timers, `sleep` parking, choice 6 and `simulate`'s runtime** (the
+brief's §1 to §3; split from 5d, see "5d's split").
+- **Contents:** the timer heap; `Timer`, and `ClockReading` for
+  `elapsed`; the nested scheduler's runtime, `blorp_simulate(seed, body,
+  argument)`, with its virtual clock, seeded PRNG, serial pool work and
+  admission; choice 6's shuffled batches; `sleep`'s and `elapsed`'s
+  scheduler calls. README: `sleep` on fibers. From S4, the runtime's
+  carrier on a fiber:
   - a fiber's context records its carrier, and `blorp_fiber_run(carrier,
     fiber)` takes it, in place of the thread's context, at every call;
   - a carrier's `resumer` is put back after each run;
@@ -1254,11 +1274,15 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
   - the loop routes each completion to its own scheduler and refuses
     another's.
 - **Tests:**
-  - `time/sleep_yields`: a task that prints at once comes before one that
-    sleeps first, whatever the timing;
-  - under `simulate`: `virtual_sleep` (exactly `seconds(5)`),
-    `same_seed_same_order`, `seeds_differ` (50 seeds, at least two orders),
-    `nested_clock`, `pure_tasks_serial`, and a call from a fiber;
+  - `time/sleep_yields`: a task started after one that sleeps reads the
+    clock before the sleeper wakes, whatever the timing (it compares clock
+    readings, since two print jobs' order is a race);
+  - direct C on `blorp_simulate`: the virtual clock (exactly 5 s, equal
+    deadlines in one batch), the nested clock, and one seed's order (50
+    seeds, each run twice, at least two orders); the real clock's timers,
+    in deadline order, none early, a zero sleep only yielding; a thousand
+    sleeps on fibers start no helper, and `elapsed` reads simulate's clock,
+    through the generated calls; pool work serial under simulate;
   - S4's direct-C cases ("S4 results"):
     - in `scheduler_test.c`, `simulate_off_fiber`, `simulate_on_fiber`,
       `simulate_nested_twice`, `outer_job_during_simulate` and
@@ -1269,24 +1293,53 @@ correct but serial. README: impure tasks, one carrier, and choice 1.
     - in `fiber_test.c`, `nested_carried`, also under TSan, and the
       refusals `nested_parked_by_outer`, `nested_run_by_outer` and
       `run_on_fiber`;
-  - `nested_console_admission`:
-    - outer reader A's job is in flight, and outer task B is queued behind
-      it;
-    - a fiber then calls `simulate`, whose fiber C reads the console;
-    - C gets a line, and B gets the next one after `simulate` returns, with
+  - `nested_console_admission`, in direct C:
+    - outer user A's job is in flight, and outer user B waits behind it;
+    - a fiber then calls `simulate`, whose fiber C waits for admission;
+    - C is admitted when A's job ends, and B once `simulate` returns, with
       no stop;
-  - permissions: a `sleep` inside `simulate` in `main`, outside
-    `allow Clock:`, refused at the `simulate` call; `simulate` itself needs
-    no `allow`.
+  - the give-way (review), in direct C: an outer holder admitted but not
+    yet resumed, by `simulate`'s return or by the outer loop, gives way to
+    the next `simulate`'s user and holds admission again when it returns.
 - **Bites:**
   - a `sleep` that blocks the carrier; a clock that never jumps; an
-    ignored seed; a shared clock;
-  - admission handed to a suspended user, which makes
-    `nested_console_admission` stop with "every fiber waits";
+    ignored seed; a shared clock; the shuffle drawn from the real
+    scheduler's PRNG; the clock not reset by a nested `simulate`;
+  - admission handed to a suspended user;
   - from S4: park without the carrier check; an outer completion routed
     onto the nested queue; a carrier's `resumer` not put back; the nested
     stuck check reading the outer jobs; the outermost check on the
     process-wide count; choice 1 on the real scheduler's count alone.
+
+**5d2. `simulate` in the language** (the brief's §4 to §6; split from 5d).
+- **Contents:** `CallableRuntimeType` and `SimulateBody`; `simulate` in
+  decision 11's home, which under its recommendation 5d2 creates,
+  forwarding to a private `native_simulate`, and its permissions arm; no
+  `restricted_builtin` row, since `signatures.brp` already refuses an
+  impure builtin in a user module. Decision 12's authority, with what rule
+  13 asks of new syntax: `scheduler` added to `builtin_authority`
+  (`grammar.ebnf:911`); a contextual word seeded in `names.brp` beside
+  `fault`, never reserved, since `emit.brp:5061` binds `scheduler`; the
+  parser's authority list and its teaching errors; the formatter's round
+  trip; and `RuntimeScheduler` in `OperationAuthority`. README:
+  `simulate`. The serial check in `blorp_join` and `blorp_join_range`
+  emitted only in programs that call `simulate`, since 5d1 measured it at
+  +4.5% instructions on `concurrency/fibonacci` with `BLORP_THREADS=1`
+  ("5d1 results"); that count returns to the base's.
+- **Tests:**
+  - under `simulate`: `virtual_sleep` (exactly `seconds(5)`),
+    `same_seed_same_order`, `seeds_differ` (50 seeds, at least two orders),
+    `nested_clock`, `pure_tasks_serial`, and a call from a fiber;
+  - `nested_console_admission` as a program: outer reader A's job in
+    flight, outer task B queued behind it, and a fiber's `simulate` whose
+    fiber C reads the console; C gets a line, and B the next once
+    `simulate` returns, with no stop;
+  - permissions: a `sleep` inside `simulate` in `main`, outside
+    `allow Clock:`, refused at the `simulate` call; `simulate` itself needs
+    no `allow`; the existing refusal of `builtin` in a user module.
+- **Bites:** the end-to-end forms of 5d1's, where a program can reach
+  them: an ignored seed, a shared clock and admission handed to a
+  suspended user, each through `simulate`; and the permissions arm.
 
 **5e. `first:` and the cancellation tree.**
 - **Contents:** the syntax, grammar, formatter and LSP tokens; check's
@@ -3149,3 +3202,329 @@ delegation (2026-12-09):
 - A helper stalled in a completion's tail is on the idle list, so the next
   job handed to it waits for the stall (see "Tests"). It costs a
   preempted helper's delay, not correctness.
+
+
+## 5d1 results
+
+**What landed:** a sleep on a fiber parks it on its scheduler's clock and
+holds no thread; a pass's batch of wakes is queued in an order drawn from
+its scheduler's PRNG (choice 6); and `blorp_simulate(seed, body, argument)`
+runs a scheduler of its own on its calling context, with a virtual clock,
+serial pool work and admission by "Who gets it". 5d2 brings `simulate` to
+the language.
+- **S4's carrier, ported.** A fiber's context records the carrier that
+  first ran it, and `blorp_fiber_run(carrier, fiber)` takes it at every
+  call, so a fiber carries fibers. A carrier's `resumer` is put back after
+  each run, and park checks the carrier, not the thread. The brief named
+  one entry point, so `blorp_fiber_run` takes the carrier and S4's wrapper
+  pair is gone; the probes pass the thread's own context.
+- **A scope names its scheduler,** and a scheduler holds its carrier task,
+  its ready queue, its batch, its timer heap, its own counts of live tasks
+  and jobs, its clock and its PRNG. The real one is static, beside the
+  flag that says its PRNG was seeded, and keeps its arrays for the life of
+  the process; a simulated one
+  lives in `blorp_simulate`'s frame and frees them when it returns. Both
+  arrays grow with `realloc`, outside the Blorp allocator, as the pool's
+  memory is, so the leak check and the peak heap count only the program's
+  own values; a failed growth stops the program with a message naming the
+  call. A process-wide count of live tasks serves choice 1.
+- **Timers.** A sleeping task's timer is in its own record: deadline,
+  arming sequence and wait generation. The heap orders by deadline, then by
+  sequence. Each pass routes the inbox, fires every expired timer into the
+  batch, so equal deadlines fire together and a timer leaves the heap
+  before its wait returns, then queues the batch. A sleep of 0 or less arms
+  no timer and yields once. With nothing ready, the real clock idles until
+  the earliest deadline through `blorp_idle_wait_for`, which now takes
+  nanoseconds; the helpers' retirement wait converts its milliseconds, and
+  `blocking_test.c`'s override still reaches it.
+- **The virtual clock** starts at zero and jumps to the earliest deadline
+  only when nothing is ready and nothing of its own is in flight; a job
+  takes no virtual time, since the loop idles on the inbox for it.
+- **Choice 6.** splitmix64, as the brief recommends, since every seed,
+  0 included, gives a full-period stream; a Fisher–Yates shuffle over the
+  batch, and a batch of one draws nothing. The real scheduler seeds once,
+  at its first outermost scope, from `getentropy`, or from the monotonic
+  clock if that fails; a simulated one from `seed`.
+- **The stuck check** of a scheduler counts its own jobs, and a console user
+  of its own waiting for admission while the holder's job is in flight,
+  whose end passes admission on. Without that term a nested scheduler whose
+  only waiter waits on an outer holder would stop the program. It scans the
+  admission queue for such a user, since the queue alone records it (the
+  review dropped a per-scheduler count that repeated it).
+- **Admission** passes to the first waiting user of the scheduler whose loop
+  runs. A user of a suspended scheduler keeps its place, and when
+  `simulate` returns, its caller's scheduler is offered admission if it is
+  free.
+- **The give-way** (the coordinator's decision on the review, below). A
+  holder admitted but not yet resumed starts its job only when its own
+  scheduler runs it, and from `simulate`'s entry that scheduler is
+  suspended until the nested loop ends. So `blorp_root_wait` takes
+  admission from it before the loop runs, keeps it in its frame, and gives
+  it back when the loop ends, before the holder's scheduler can run it;
+  only then, with no holder given back, is free admission offered. The
+  holder never resumes without admission, and `blorp_task_run_console_job`
+  refuses if it does ("a console user resumed without admission"). The
+  nested loop's users have all finished when it ends, so admission is free
+  then, and `blorp_root_wait` refuses if it is not.
+- **Serial pool work.** `THREAD_RUNTIME` gains a thread-local depth that
+  `blorp_simulate` raises on its calling thread. While it is not zero,
+  `blorp_join` runs its halves in order and `blorp_join_range` runs the
+  range as one piece, here, before `pthread_once`, so the pool never starts
+  for them. A pool program without fibers names no scheduler symbol.
+- **`sleep` and `elapsed`.** `SystemJob` gains `Timer` (`ClockSleep`) and
+  `ClockReading` (`ClockElapsed`). In a program with fibers their call
+  sites name a generated `_call`, after the natives' fragments: off a fiber
+  each runs the native in place; on one, the sleep parks through
+  `blorp_task_sleep`, and the reading returns the virtual clock under
+  `simulate` and otherwise the native's. A program without fibers keeps
+  its C. A fiber program selects the clock helpers, which the timers read.
+
+**Tests:**
+- **The scheduler suite** (`scheduler_suite.brp`, `fixtures/scheduler_test.c`):
+  - S4's cases under `blorp_simulate`, seed 0: `simulate_off_fiber`,
+    `simulate_on_fiber`, `simulate_nested_twice`, `outer_job_during_simulate`
+    and `nested_job`, and the refusals `nested_stuck`,
+    `outer_run_while_suspended`, `simulated_two_roots`,
+    `simulate_holding_lock`, `simulate_off_fiber_live` and
+    `impure_off_fiber_under_simulate`;
+  - `nested_console_admission`: outer user A's job is in flight and outer
+    user B waits behind it; a fiber's `simulate` starts C, which waits for
+    admission. C is admitted when A's job ends, and B once `simulate`
+    returns, with no stop;
+  - the give-way (review): `simulates_in_a_row`, where the first
+    `simulate`'s return admits outer user 1, which cannot run until its
+    scheduler resumes, and the same fiber's second `simulate` starts user 3;
+    and `admitted_then_simulate`, where the outer loop's routing admits
+    user 1, queued behind a task that then calls `simulate`. In both, user 3
+    is admitted, user 1 holds admission again when `simulate` returns, and
+    nothing stops;
+  - timers on the real clock (`timers`): a sleep of 0 arms no timer and
+    only yields, so a task started after it runs first, and no sleeper
+    wakes before its deadline. Deadline order is `virtual_clock`'s alone,
+    since a late wake on the real clock can put two deadlines in one batch,
+    whose order is drawn (the review stalled the probe and saw it fail 10
+    times in 12);
+  - the virtual clock (`virtual_clock`): it jumps to each deadline, and two
+    equal deadlines fire in one batch; `nested_clock`: a nested
+    `simulate`'s clock starts at zero and takes none of its caller's;
+  - `seeded_order`: 50 seeds, each run twice, give the same wake order
+    for the same seed and at least two orders across them;
+  - simulate's depth: each simulated task sees it at 1 or more, and
+    `all_idle` at 0 once every `simulate` has returned.
+- **The fiber suite** (`fixtures/fiber_test.c`): `nested_carried`, also
+  under ThreadSanitizer, and the refusals `nested_parked_by_outer`,
+  `nested_run_by_outer` and `run_on_fiber`.
+- **The system-job suite:** `scheduler_calls` builds the generated
+  `_call`s for every system operation: a thousand fibers sleeping 1 ms
+  start no helper thread, and under `blorp_simulate` a 5 s sleep takes
+  under a second of real time while `elapsed` reads exactly 5 s. The probe
+  counts thread starts through a `pthread_create` hook, as
+  `blocking_test.c` does, in every mode (review). `clock_sleep` left the
+  blocking cases, since a sleep is no longer a job.
+- **The pool suite:** `serial_under_simulate`, at 1, 2, 4 and 8 threads:
+  under `simulate` `blorp_join` runs its halves in order and
+  `blorp_join_range` the range as one piece, and no thread starts.
+- **`time/sleep_yields`** (`jobs.brp`): a task started after one that
+  sleeps 50 ms reads the clock before the sleeper wakes, and the sleeper
+  wakes at least 50 ms after it started. It compares clock readings, not
+  print order, since two print jobs' order is a race.
+- **The exit probe** reads the process-wide live count, since the
+  scheduler's own count is now plain and read only on its carrier.
+
+**Bites** (`build/concurrency/landing5/5d/bites/summary.log`, and after
+the review, against its runtime, `bites-review/c-bites.log`). Each is one
+edit, built alone against the probes:
+
+| Bite | Fails |
+| --- | --- |
+| `sleep` as a blocking job, as before 5d1 | `scheduler_calls`: the sleepers start helpers (`bites-review/sleep-as-job.log`) |
+| no give-way: an admitted holder keeps admission across `simulate` (review) | `simulates_in_a_row` and `admitted_then_simulate` stop with "every fiber waits" |
+| simulate's depth never raised (review) | `simulate_off_fiber` and `simulate_on_fiber`, at `simulated_entry`'s assert |
+| a `sleep` that blocks the carrier | `timers`' zero-sleep assert; `time/sleep_yields` prints `False` |
+| a zero sleep that does not yield | `timers` |
+| a clock that never jumps | `virtual_clock` hangs until killed at 30 s |
+| an ignored seed | `seeded_order`: every seed gives one order |
+| the shuffle drawn from the real scheduler's PRNG | `seeded_order`: one seed gives two orders |
+| a shared clock; the clock not reset by a nested `simulate` | `nested_clock` |
+| equal deadlines fired one per pass | `virtual_clock` |
+| admission handed to a suspended user | `nested_console_admission` stops with "a task ran under a scheduler other than its own", which fires before "every fiber waits" |
+| no admission offered when a suspended scheduler resumes; the stuck check without its admission term | `nested_console_admission` stops with "every fiber waits" |
+| park without the carrier check (S4) | `nested_parked_by_outer` exits 7 |
+| no carrier check at a run | `nested_run_by_outer` exits 7 |
+| a carrier's `resumer` not put back (S4) | `nested_carried` stops with "a fiber parks only when its carrier ran it" |
+| an outer completion routed onto the nested queue (S4) | `outer_job_during_simulate` stops with the other-scheduler refusal |
+| the nested stuck check reading the outer jobs (S4) | `nested_stuck` hangs until its alarm |
+| the outermost check on the process-wide count (S4) | `simulate_on_fiber` and `simulate_nested_twice` stop with "an outermost scope's wait returned with other fibers live" |
+| choice 1 on the real scheduler's count alone (S4) | `impure_off_fiber_under_simulate` exits 7 |
+| no serial check in `blorp_join`, or in `blorp_join_range` | `serial_under_simulate` at 4 threads |
+
+5d2 adds the end-to-end forms that need `simulate` in the language.
+
+**Decisions on the brief.** The coordinator's (2026-12-09): `native_simulate`
+is 5d2's; no `restricted_builtin` row; the arrays grow with `realloc`;
+elapsed's `_call` only in fiber programs; `blorp_idle_wait_for` in
+nanoseconds; the admission term in the stuck check. Mine, each open to
+review:
+- **One entry point,** `blorp_fiber_run(carrier, fiber)`, as the brief
+  names it, in place of S4's wrapper pair; every probe passes the
+  thread's own context.
+- **`ClockReading`,** a `SystemJob` variant of its own for `elapsed`,
+  rather than `InPlace` with a flag: the emitter's choice of a `_call` is
+  then one match on the job, and a new clock reading cannot be missed.
+- **`scheduler_call_runtime(operation)`** generates both `_call`s from the
+  operation, as `native_job` does for the jobs, and the public
+  `has_fiber_call` is the one test that names a `_call` at a call site.
+- **Admission offered on resume:** when `simulate` returns, its caller's
+  scheduler is offered admission if it is free, since a waiter there could
+  not be passed it while suspended.
+- **The scheduler's counts are plain,** read only on its carrier; the
+  process-wide `blorp_fibers_live` is the atomic one, which choice 1 and the
+  exit probe read.
+- **`blorp_thread_simulation_depth` has external linkage,** since an unused
+  static thread-local fails `-Werror` in a program that never calls
+  `simulate`.
+
+**Decisions on the review** (`build/concurrency/landing5/5d/review-1.md`),
+each the coordinator's (2026-12-09):
+- **The give-way** (its blocker). Decision 2 stands: an admitted holder
+  whose job has not started, and whose scheduler is suspended, gives way
+  to a running scheduler's user and keeps its place at the front. "Who
+  gets it" states the rule.
+- On the real clock, `timers` asserts only that no sleeper wakes early and
+  the zero sleep's yield; `virtual_clock` owns the order.
+- A direct-C case shows that sleeps start no helper thread, counted through
+  a `pthread_create` hook, with the "`sleep` as a blocking job" bite.
+- Simulate's depth is asserted in `simulated_entry` and `all_idle`.
+- The per-scheduler count of admission waiters is gone; the stuck check
+  scans the queue.
+- The nits: the real scheduler's `seeded` is a static beside it; one
+  decision per idle branch; `blorp_thread_simulation_depth`; `deadline`
+  bound first, with designated fields; the design sections name
+  `ClockReading` and the batch; and one instruction count on
+  `concurrency/fibonacci`, below.
+
+Mine, on the give-way:
+- **It lives at `simulate`'s entry, not at the grant.** A holder admitted
+  but not yet resumed is linked in its scheduler's ready queue, or in the
+  list of a pass under way, through the `next` field the admission queue
+  also uses, so it cannot go back into the queue. At the entry
+  `blorp_root_wait` keeps it in its frame instead. The nested loop is the
+  whole span in which its scheduler is suspended, so giving it admission
+  back when the loop ends keeps its place ahead of every waiter, and it
+  covers both of the review's probes.
+- **No second wait.** The holder then never resumes without admission, so
+  the decision's re-wait in `blorp_task_run_console_job` would be
+  unreachable; it is a refusal instead.
+
+**The second review** (the blocker alone, `build/concurrency/landing5/5d/review-2/`):
+the blocker is closed, with none of the three refusals or stops reachable,
+and 0 blockers, 0 should-fix and 1 nit, on this section's wording, now
+fixed. A probe beyond the suite passes 20 runs in 20, sanitized and at
+`-O2`, for each of these shapes:
+- give-ways two levels deep;
+- a holder's job in flight at `simulate`'s entry, ending after it or
+  during it, unrouted, or two levels deep;
+- two `simulate`s off a fiber, one after the other.
+
+Its bites show that the deeper level needs the give-way too.
+
+**Measurements,** with the logs in `build/concurrency/landing5/5d/`, on
+the branch rebased onto `f6ef9960b`, after the review:
+- **Lines,** from `f6ef9960b`: production +487 and −113, so +374 net
+  (ceiling +380); tests +863 and −61, so +802 net (ceiling +810). The
+  review added +8 production and +70 tests; before it they were +366 and
+  +732. The coordinator corrected the test ceiling from +780 to +810
+  (2026-12-09, review growth): the +70 are the blocker's two direct-C
+  cases, the thread-start hook and the depth asserts the review asked
+  for.
+- **Cost** (`self-compile-cost f6ef9960b d1cfad082 --rounds 3 --stage2`,
+  `cost-3.log`), on macOS arm64:
+
+  | Measure | Base | Candidate | Change |
+  | --- | --- | --- | --- |
+  | Fixed-input allocations | 16,259,404 | 16,259,404 | +0 |
+  | Fixed-input peak heap | 230,750,141 | 230,750,141 | +0 |
+  | Fixed-input instructions, median of 3 | 17,783,944,927 | 17,794,960,635 | +0.062% |
+  | Stage 2 allocations | 16,259,404 | 16,259,404 | +0 |
+  | Stage 2 peak heap | 230,750,144 | 230,750,144 | +0 |
+  | Stage 2 instructions, median of 3 | 17,752,191,294 | 17,762,700,981 | +0.059% |
+
+  The fixed-input C and stage 2's are identical, so both instruction
+  changes are noise, and each is more than 0.05 points inside ±0.15%. The
+  compiler uses neither fibers nor the pool, so it emits the same C. Its
+  own `build/blorp.c` differs from the base's only through its source: the
+  fragments it carries as text, `SystemJob`'s two variants and the
+  generated calls, which renumber its types and functions. Before the
+  rebase, from `fad5e43d3`, five rounds gave the same picture
+  (`cost-2.log`).
+- **Fixture C** (`compare-2.txt`, against `f6ef9960b`; `compare-1.txt`
+  before the rebase has the same classes): 664 fixtures keep their C and
+  149 are refused by both with the same message. The eleven fiber programs
+  gain the scheduler's timers, batches, admission and `simulate`, and
+  eight of them the clock helpers, which the other three had. The two
+  that also join pure work, and the 33 pool programs without fibers, gain
+  the serial check: in `blorp_join`, and in `blorp_join_range` for the 24
+  that call it. `time/sleep_yields` is new, and alone calls `sleep` and
+  `elapsed`, so alone gains their `_call`s.
+- **The serial check's cost** (`fibonacci-instructions.txt`), on
+  `concurrency/fibonacci`, whose every call joins two tasks: each side's C
+  at `-O2` without diagnostics, 11 runs a side, alternating. With
+  `BLORP_THREADS=1` the median of instructions retired goes from
+  22,537,306 to 23,547,587, +4.5%, about 13 for each of its 75,024 joins:
+  macOS reads a thread-local through a call. At the default thread count
+  the runs spread from 31 to 45 million either side, which hides it.
+- **`time/sleep_yields`' ceiling** is 108,913 compile allocations: its
+  measured 94,707 plus 15%, as `jobs.brp` sets each ceiling. Main's
+  calendar (`31b90179c`) grew `time.brp`, which the fixture imports, from
+  184 lines to 1,146; with the pre-rebase library the fixture compiles in
+  75,622 allocations and with main's in 94,526, without the packages root
+  the harness adds, and 5d1's edit to `time.brp`'s header adds one.
+- **Gates:**
+  - `gate-3`, the coordinator's, on the rebased `23da11c48`, failed only
+    `time/sleep_yields`' compile ceiling, 94,708 over 86,981, for the
+    reason above.
+  - `gate-4`, on `d1cfad082`, failed one first run:
+    `constant_memory_dict`'s timed out at 10 s. My scratch runner had
+    passed `/usr/bin/cc` where the Makefile resolves `clang`, so the
+    toolchain stamp emptied the binary cache, the gate linked all 759
+    programs again, and their first runs met another session's load
+    (load average near 10). The program runs in 0.02 s, and 5d1 leaves
+    its C alone.
+  - `gate-5`, on `d1cfad082`, exited 0: 5,248 tests passing and none
+    failing. `make -C blorp test-runtime-tsan` exited 0: 66 runs, the
+    give-way cases among them (`tsan-2.log`).
+  - Before the rebase: `gate-2` exited 0 with 5,196 passing, and
+    `tsan-1.log` 64 runs.
+  - The squashed commit, rebased onto `c7067c774`, as `e2410bc46`:
+    - `gate-6` exited 0, with 5,248 passing;
+    - `scripts/blorp-fixpoint --prove` passed (`fixpoint-2.log`);
+    - `scripts/ci --host mac-studio --after` passed every job, both seed
+      jobs among them (`ci-2-record/`).
+  - The same tree on `1fcec27a9` passed the same jobs (`ci-1-record/`,
+    `fixpoint-1.log`).
+  - Later commits on main changed only documents and `scripts/land`.
+- **GCC 15** (`blorp-test-linux26-amd64`): before the review, the
+  scheduler, fiber and pool probes (`docker-gcc15-1.log`); after it,
+  those and the system-job probe with its hook (`docker-gcc15-2.log`).
+  Each builds under `-Werror` at `-O0` with ASan and UBSan and at `-O2`,
+  and every case run passes on both; `time/sleep_yields` builds and passes
+  at `-O0` with ASan, as the harness builds it. Apple clang's
+  `-Wnewline-eof` finds nothing in the changed C or the runtimes it
+  includes.
+
+**Found, not done:**
+- Every pool program pays the serial check on each join, about 13
+  instructions on macOS (above), though only a program that calls
+  `simulate` can raise the depth, and none can until 5d2. 5d2's emitter
+  knows which programs call it, so it emits the check in those alone
+  (5d2's entry).
+- GCC 15 at `-O2` refuses, under `-Werror=infinite-recursion`, the C of any
+  program that calls the library's `fault`, since `fault` and
+  `fault_again` call each other. That predates 5d1, since eight fixtures
+  compiled by the base carry the pair, and the harness builds programs at
+  `-O0`, where GCC does not report it; a user building at `-O2` with
+  `-Werror` would meet it.
+- A sleep of years gives `blorp_idle_wait_for` a deadline centuries away.
+  `time_t` is 64 bits on every supported platform, so it does not
+  overflow, but no test covers `pthread_cond_timedwait` with such a
+  deadline; an `EINVAL` there would make the wait spin, not hang.

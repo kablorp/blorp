@@ -5,7 +5,8 @@
 -- job has S2's shape ("S2 results"): a struct that embeds struct
 -- blorp_blocking_job and holds the borrowed arguments and the caller's
 -- out-parameters, a run function, and a `_call` that runs the native in place
--- off a fiber and as its task's job on one. A program without fiber blocks
+-- off a fiber and as its task's job on one. A timer's and a clock reading's
+-- `_call` asks its task's scheduler instead. A program without fiber blocks
 -- names each native itself and emits none of this. Emit selects and calls.
 import:
     ../../analysis/namespace/builtins:
@@ -34,7 +35,7 @@ import:
         BlockingJob(Bounded, Unbounded, Cancellable, FileRead),
         FileReadBody,
         NativeListTypes,
-        SystemJob(InPlace, Blocking),
+        SystemJob(InPlace, Blocking, Timer, ClockReading),
         console_user,
         file_read_body_symbol,
         job_body_runtime,
@@ -87,16 +88,32 @@ pure func native_symbol(native: CalledNative) -> String:
         PrintErrorNative: "blorp_string_print_error"
 
 
--- The C function a call of `native` names: in a program with fiber blocks, a
--- blocking native's `_call`, which asks whether it runs on a fiber, and
+-- The C function a call of `native` names: in a program with fiber blocks, the
+-- `_call` of a native that has one, which asks whether it runs on a fiber, and
 -- otherwise the native itself.
 pure func native_call_symbol(native: CalledNative, fiber_blocks: Bool) -> String:
     if fiber_blocks:
-        match native.native_job():
-            Some(_): native.native_symbol() + "_call"
-            None: native.native_symbol()
+        if native.has_fiber_call():
+            native.native_symbol() + "_call"
+        else:
+            native.native_symbol()
     else:
         native.native_symbol()
+
+
+-- Whether a call of `native` on a fiber goes through a `_call`: a blocking
+-- native's, which runs it as its task's job, or a timer's or a clock
+-- reading's, which asks its task's scheduler.
+pure func has_fiber_call(native: CalledNative) -> Bool:
+    match native:
+        SystemCallNative(operation):
+            match operation.system_job():
+                InPlace: False
+                Blocking(_) | Timer | ClockReading: True
+        AudioCallNative(_) | PrintNative | PrintErrorNative:
+            native
+                .native_job()
+                .is_some()
 
 
 -- Audio's operations on a fiber, beside system_job, as audio_authority sits
@@ -146,7 +163,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
     match native:
         SystemCallNative(operation):
             match operation.system_job():
-                InPlace:
+                InPlace | Timer | ClockReading:
                     None
                 Blocking(kind):
                     signature = operation.system_signature()
@@ -269,3 +286,32 @@ pure func native_jobs_runtime(jobs: List[NativeJob], lists: NativeListTypes) -> 
             .map(pure func(job: NativeJob) -> String: job.native_job_runtime(lists))
             .join("")
     )
+
+
+-- The `_call` of `operation` when its task's scheduler serves it on a fiber,
+-- with no helper (system_job's Timer and ClockReading), for after its own
+-- fragment; empty for any other operation. Off a fiber, and for a reading on
+-- the real scheduler, it runs the native in place.
+pure func scheduler_call_runtime(operation: SystemOperation) -> String:
+    symbol = operation.system_symbol()
+
+    match operation.system_job():
+        Timer:
+            [
+                "static uint8_t ${symbol}_call(int64_t nanoseconds,int64_t *error){",
+                "struct blorp_task *const task=blorp_task_current();",
+                "if(task==NULL)return ${symbol}(nanoseconds,error);",
+                "blorp_task_sleep(task,nanoseconds);",
+                "return BLORP_FS_SUCCEEDED;",
+                "}\n"
+            ].join("\n")
+        ClockReading:
+            [
+                "static uint8_t ${symbol}_call(int64_t *nanoseconds,int64_t *error){",
+                "struct blorp_task *const task=blorp_task_current();",
+                "if(task!=NULL&&blorp_task_virtual_time(task,nanoseconds))return BLORP_FS_SUCCEEDED;",
+                "return ${symbol}(nanoseconds,error);",
+                "}\n"
+            ].join("\n")
+        InPlace | Blocking(_):
+            ""
