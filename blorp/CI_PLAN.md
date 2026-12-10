@@ -2,8 +2,9 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
 recommended; he settled D2 himself the same day. The plan answers a
-soundness review's 6 major and 6 minor findings. L1 has landed (see
-[L1 results](#l1-results)); L2 is next.
+soundness review's 6 major and 6 minor findings. L1 and L2 have landed
+(see [L1 results](#l1-results) and [L2 results](#l2-results)); L3 is
+next.
 
 ## Problem
 
@@ -401,6 +402,42 @@ packages and the link command.
   proof passed. Logs are in `build/ci-2026-12-09/l1/` in the main checkout.
 - **Ceiling:** `bootstrap.env` grew by its two digests and a 3-line comment
   saying where they came from, against "two lines"; a routine correction.
+
+## L2 results
+
+`scripts/ci` runs the jobs of C2's table that exist today, with `--host`,
+`--job` and `status`, in 230 lines of shell against a ceiling of 300. Times
+are in seconds, with all five jobs at once.
+
+| Job | mac-studio, `67e8bf092` | mac-studio, `2a580bef9` | here, `2a580bef9` |
+| --- | ---: | ---: | ---: |
+| linux-arm64-clang | 739 | 683 | 1,186 |
+| linux-arm64-gcc | 901 | 819 | 1,316 |
+| linux-amd64-gcc | 2,078 | 2,001 | 2,389 |
+| tsan | 265 | 189 | 371 |
+| bootstrap | 106 | 35 | 4 |
+| Whole run | 2,080 | 2,011 | 2,392 |
+
+- **Every job passed** on both hosts at `2a580bef9`, and on mac-studio at
+  `67e8bf092`, the reviewed script rebased on the calendar. The emulated
+  amd64 lane sets the run's length on both hosts; C3 moves it after
+  landing. `c119244f5` landed after that run; the rebase onto it changed
+  none of L2's files but `NEXT.md`, and the first run after landing tests
+  the two together.
+- **The checkout is untouched:** no file in its `blorp/build` was newer than
+  a marker made before the runs.
+- **Failure:** a commit whose `test_bootstrap.sh` only exits 1 failed the
+  `bootstrap` job while `tsan` passed; the run's status was `failed` and it
+  exited 1. A run sent `TERM` or `HUP` removed its containers, said
+  `failed` and exited 1. A run sent `KILL` shows as `died` in
+  `scripts/ci status`; its job's container ran on. A commit with no
+  Dockerfile exits 2 before a record is made.
+- **Found by the checks and the review:** two runs started in the same
+  second shared a record directory, which now ends in a random suffix. A
+  setup failure or a hangup left a run saying `running`, which `status`
+  later showed as `died`; an exit trap now marks it `failed`. A `--job`
+  named twice removed its twin's container, and is now refused.
+- Logs are in `build/ci-2026-12-09/l2/` in the main checkout.
 
 ## Acceptance criteria
 

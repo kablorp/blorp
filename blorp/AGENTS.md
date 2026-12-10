@@ -247,6 +247,19 @@ measurements as proxies and say what they omit.
 other documents point here.
 
 - `make -C blorp test` runs for every change under `blorp/`.
+- The Linux lanes run in Docker: `scripts/ci --host mac-studio` runs them on
+  mac-studio, and `scripts/ci` on this machine. Until `scripts/land`
+  (`CI_PLAN.md`, L5) splits the jobs, a change to a file other than Markdown
+  under `blorp/`, or to `scripts/blorp-compiler-bootstrap`,
+  `scripts/blorp-fixpoint` or `scripts/ci-image/Dockerfile`, gets one run of
+  every job on its landing commit. The run's `build/ci/` record is the
+  evidence.
+- GitHub's workflows cannot run while the project's account is suspended, so
+  the next bullet's dispatch and the Seed job wait for `CI_PLAN.md`'s L3,
+  which runs them in Docker. Until then, a change the next bullet would
+  dispatch runs `scripts/blorp-fixpoint --prove` here instead; it proves the
+  fixpoint on this machine's target only, and the suites under compiler B
+  do not run.
 - The fixpoint proof runs in CI. A change that touches what the compiler's C
   is built from (`blorp/src/`, `blorp/standard_library/`,
   `blorp/scripts/embed_library.brp`, `blorp/Makefile`, `blorp/bootstrap.env`,

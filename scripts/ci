@@ -1,0 +1,230 @@
+#!/bin/bash
+# Run Blorp's Linux CI jobs in Docker, on this machine or another.
+#
+#   scripts/ci [--host NAME] [--job NAME]... [COMMIT]
+#   scripts/ci status
+#
+# Every job tests one commit, by default HEAD, in its own container made from
+# scripts/ci-image/Dockerfile as that commit has it. The commit's tree arrives
+# through `git archive`, so a job never writes this checkout, and a Docker
+# daemon on another machine (--host NAME, reached as DOCKER_HOST=ssh://NAME)
+# works like the local one. Each job builds the compiler from the pinned seed,
+# which it finds in the seed store of the machine that runs Docker
+# (~/blorp-seeds there, or BLORP_CI_SEED_STORE), mounted read-only. Jobs run
+# with no network.
+#
+# The jobs, all of which run at once when no --job is given:
+#   linux-arm64-clang  make test, arm64, Clang
+#   linux-arm64-gcc    make test, arm64, GCC
+#   linux-amd64-gcc    make test, amd64, GCC; emulated on Apple Silicon
+#   tsan               the threaded runtime suites under ThreadSanitizer
+#   bootstrap          the bootstrap resolver and recipe tests
+#
+# A run's record is build/ci/<start time>-<commit12>-<4 random>/, the suffix
+# keeping two runs started in one second apart: one log per job, which
+# begins with the commit and the compiler's version; summary.txt, a line per
+# job with its result and time; and status, which is running, passed or
+# failed. The exit status is 0 when every job passed, 1 when any failed, and
+# 2 for a usage or setup error.
+#
+# `scripts/ci status` prints every recorded run's status and summary, oldest
+# first. A run whose process has gone while it still says running is died.
+# A process killed outright cannot stop its jobs: their containers,
+# blorp-ci-<commit12>-<job>-<pid>, run to the end and then remove themselves.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+
+# name, Docker platform, C compiler, what the job runs (run_job_steps below).
+jobs_table=(
+    "linux-arm64-clang linux/arm64 clang test"
+    "linux-arm64-gcc linux/arm64 gcc test"
+    "linux-amd64-gcc linux/amd64 gcc test"
+    "tsan linux/arm64 clang tsan"
+    "bootstrap linux/arm64 clang bootstrap"
+)
+records_dir=$root/build/ci
+seed_store_name=blorp-seeds
+image_repository=blorp-ci
+
+usage() {
+    sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "scripts/ci: error: $*" >&2
+    exit 2
+}
+
+print_status() {
+    [ -d "$records_dir" ] || { echo "No CI runs are recorded in $records_dir."; return 0; }
+    local record state
+    for record in "$records_dir"/*/; do
+        [ -f "$record/status" ] || continue
+        state=$(cat "$record/status")
+        if [ "$state" = running ] && ! kill -0 "$(cat "$record/pid")" 2> /dev/null; then
+            state=died
+        fi
+        echo "$(basename "$record") $state"
+        [ -f "$record/summary.txt" ] && sed 's/^/  /' "$record/summary.txt"
+    done
+    return 0
+}
+
+if [ "${1:-}" = status ]; then
+    [ $# -eq 1 ] || die "status takes no arguments"
+    print_status
+    exit 0
+fi
+
+host="" commit="" selected=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --host) [ $# -ge 2 ] || die "--host needs a name"; host=$2; shift 2 ;;
+        --job) [ $# -ge 2 ] || die "--job needs a name"; selected+=("$2"); shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option: $1" ;;
+        *) [ -z "$commit" ] || die "one commit at a time, not both $commit and $1"; commit=$1; shift ;;
+    esac
+done
+# ssh would read a name that starts with - as one of its options.
+case $host in -*) die "not a machine name: $host" ;; esac
+
+requested=${commit:-HEAD}
+commit=$(git rev-parse --verify --quiet "$requested^{commit}") || die "not a commit: $requested"
+short_commit=${commit:0:12}
+
+run_jobs=()
+if [ ${#selected[@]} -eq 0 ]; then
+    run_jobs=("${jobs_table[@]}")
+else
+    chosen=" "
+    for name in "${selected[@]}"; do
+        # Two jobs of one name would share a container name.
+        case $chosen in *" $name "*) die "the job $name is named twice" ;; esac
+        chosen="$chosen$name "
+        found=""
+        for row in "${jobs_table[@]}"; do
+            [ "${row%% *}" = "$name" ] && found=$row
+        done
+        [ -n "$found" ] || die "unknown job: $name (see scripts/ci --help)"
+        run_jobs+=("$found")
+    done
+fi
+
+command -v docker > /dev/null 2>&1 || die "docker is not installed"
+if [ -n "$host" ]; then
+    export DOCKER_HOST=ssh://$host
+    store_home=$(ssh -o BatchMode=yes "$host" 'printf %s "$HOME"') || die "cannot reach $host over ssh"
+    seed_store=${BLORP_CI_SEED_STORE:-$store_home/$seed_store_name}
+    ssh -o BatchMode=yes "$host" test -d "'$seed_store'" || die "no seed store at $seed_store on $host"
+else
+    seed_store=${BLORP_CI_SEED_STORE:-$HOME/$seed_store_name}
+    [ -d "$seed_store" ] || die "no seed store at $seed_store"
+fi
+docker info > /dev/null 2>&1 || die "Docker is not running${host:+ on $host}"
+
+# The image is built from the commit's own Dockerfile and tagged by its text.
+# The tag does not pin the base image or the packages, which a build takes as
+# they are that day, so two machines' images can differ; each job's log begins
+# with the versions it ran with.
+dockerfile=$(git show "$commit:scripts/ci-image/Dockerfile" 2> /dev/null) \
+    || die "$short_commit has no scripts/ci-image/Dockerfile"
+image_tag=$(printf '%s\n' "$dockerfile" | git hash-object --stdin | cut -c1-12)
+
+mkdir -p "$records_dir"
+record=$(mktemp -d "$records_dir/$(date -u +%Y%m%d-%H%M%S)-$short_commit-XXXX")
+echo $$ > "$record/pid"
+echo running > "$record/status"
+: > "$record/summary.txt"
+
+containers=()
+# Written for macOS's bash 3.2, where expanding an empty array under set -u
+# is an error.
+remove_containers() {
+    local container
+    [ ${#containers[@]} -gt 0 ] || return 0
+    for container in "${containers[@]}"; do docker rm -f "$container" > /dev/null 2>&1 || true; done
+}
+# A run that ends before it writes its result, through a failed step or a
+# signal, is failed rather than running. Background jobs do not inherit this
+# trap.
+end_of_run() {
+    [ "$(cat "$record/status")" = running ] || return 0
+    remove_containers
+    echo failed > "$record/status"
+}
+trap end_of_run EXIT
+trap 'echo "scripts/ci: interrupted; record: $record" >&2; exit 1' INT TERM HUP
+
+platforms=$(for row in "${run_jobs[@]}"; do set -- $row; echo "$2"; done | sort -u)
+for platform in $platforms; do
+    image=$image_repository:$image_tag-${platform#linux/}
+    if ! docker image inspect "$image" > /dev/null 2>&1; then
+        echo "Building $image"
+        printf '%s\n' "$dockerfile" | docker build --quiet --platform "$platform" --tag "$image" - \
+            > "$record/image-${platform#linux/}.log" 2>&1 \
+            || die "the image did not build: $record/image-${platform#linux/}.log"
+    fi
+done
+
+# The job's own script, copied into its container. It runs as the image's
+# user, with the commit's tree at /src (owned by root, so it works on a copy)
+# and the seed store at /seeds, which the bootstrap reads as its cache.
+cat > "$record/ci-job" <<'JOB'
+#!/bin/bash
+set -euo pipefail
+echo "commit $BLORP_CI_COMMIT"
+grep '^VERSION=' /etc/os-release
+"$BLORP_CC" --version | head -n 1
+mkdir -p "$HOME/work" && cp -R /src/. "$HOME/work/" && cd "$HOME/work"
+export BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds
+case $1 in
+    test) make -C blorp test ;;
+    tsan) make -C blorp test-compiler && make -C blorp test-runtime-tsan ;;
+    bootstrap) bash blorp/test/test_bootstrap/test_bootstrap.sh ;;
+    *) echo "unknown job kind: $1" >&2; exit 2 ;;
+esac
+JOB
+
+run_job() {
+    local name=$1 platform=$2 cc=$3 kind=$4 container=$5 start status
+    start=$(date +%s)
+    status=0
+    {
+        docker create --name "$container" --platform "$platform" --network none \
+            --env BLORP_CC="$cc" --env BLORP_CI_COMMIT="$commit" \
+            --volume "$seed_store:/seeds:ro" \
+            "$image_repository:$image_tag-${platform#linux/}" bash /ci-job "$kind" > /dev/null \
+            && git archive --prefix=src/ "$commit" | docker cp - "$container:/" \
+            && docker cp "$record/ci-job" "$container:/ci-job" \
+            && docker start --attach "$container"
+    } > "$record/$name.log" 2>&1 || status=$?
+    docker rm -f "$container" > /dev/null 2>&1 || true
+    echo "$status $(( $(date +%s) - start ))" > "$record/$name.result"
+}
+
+echo "CI for $short_commit${host:+ on $host}: $record"
+pids=()
+for row in "${run_jobs[@]}"; do
+    set -- $row
+    container=blorp-ci-$short_commit-$1-$$
+    containers+=("$container")
+    run_job "$1" "$2" "$3" "$4" "$container" &
+    pids+=($!)
+done
+wait "${pids[@]}" || true
+
+state=passed
+for row in "${run_jobs[@]}"; do
+    set -- $row
+    read -r status seconds < "$record/$1.result"
+    if [ "$status" = 0 ]; then result=passed; else result="failed ($status)"; state=failed; fi
+    printf '%-18s %-12s %5d s\n' "$1" "$result" "$seconds" >> "$record/summary.txt"
+    rm "$record/$1.result"
+done
+echo "$state" > "$record/status"
+cat "$record/summary.txt"
+echo "$state: $record"
+[ "$state" = passed ]

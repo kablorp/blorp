@@ -532,7 +532,10 @@ done.
   - **Landed:** the TOML stack fix the containers found (`7b2ca33b2`).
   - **Landed:** L1, the image (`scripts/ci-image/Dockerfile`) and the two
     Linux seeds linked in it, re-pinned in `bootstrap.env`.
-  - **Next:** L2, `scripts/ci`.
+  - **Landed:** L2, `scripts/ci`, which runs the Linux jobs in Docker here
+    or on mac-studio (`--host mac-studio`) and records each run under
+    `build/ci/`.
+  - **Next:** L3, the Seed qualification as `scripts/blorp-seed-qualify`.
 
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions

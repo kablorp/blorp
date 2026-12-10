@@ -5,6 +5,7 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | Script | Purpose |
 | --- | --- |
 | `blorp-compiler-bootstrap` | Resolves, verifies and runs the pinned Blorp seed. |
+| `ci` | Runs the Linux CI jobs in Docker, here or on another machine. |
 | `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
 | `target-triple` | Prints the native release target, such as `aarch64-apple-darwin`. |
@@ -16,8 +17,22 @@ which of `make -C blorp test`, `scripts/blorp-fixpoint --prove` and
 `bash blorp/test/test_bootstrap/test_bootstrap.sh` a change runs, and when the
 gates run again; it owns the rest of the validation rules too.
 
-The Blorp workflow (`.github/workflows/blorp.yml`) runs when `blorp/` or
-its bootstrap and fixpoint scripts change. It runs Linux x64 with Clang and
+`scripts/ci` runs the Linux jobs, each in its own container made from
+`ci-image/Dockerfile` as the tested commit has it: `make -C blorp test` on
+arm64 with Clang and with GCC and on amd64 with GCC, the ThreadSanitizer
+suites, and the bootstrap shell test. A job gets the commit through
+`git archive` and builds the compiler from the pinned seed, which it reads,
+with no network, from the seed store of the machine that runs Docker.
+`--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
+NAME` picks jobs; `scripts/ci --help` has the rest. Each run records its
+logs, `summary.txt` and `status` under `build/ci/`, and `scripts/ci status`
+lists them.
+
+The two GitHub workflows below are what `scripts/ci` replaces, landing by
+landing ([`CI_PLAN.md`](../blorp/CI_PLAN.md)); neither can run while the
+project's GitHub account is suspended. The Blorp workflow
+(`.github/workflows/blorp.yml`) runs when `blorp/` or its bootstrap and
+fixpoint scripts change. It runs Linux x64 with Clang and
 GCC, Linux ARM64 with Clang, and macOS ARM64 with Clang. Each checks out
 source, runs `make -C blorp test` with the pinned seed and selected C
 compiler, then runs the bootstrap shell test. On a push to main that passes,
