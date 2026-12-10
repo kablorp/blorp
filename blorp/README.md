@@ -3154,9 +3154,12 @@ instrumenter.
 `make -C blorp` builds the compiler with a pinned seed: an earlier compiler,
 published as a release. [`bootstrap.env`](bootstrap.env) names the release
 tag, its source commit and a SHA-256 digest for each native target (macOS
-ARM64, Linux x64 and Linux ARM64).
+ARM64, Linux x64 and Linux ARM64). GitHub's releases can no longer be
+fetched, so the seeds come from a local seed store that
+[scripts/README.md](../scripts/README.md#blorp-seed-build) describes.
 [`scripts/blorp-compiler-bootstrap`](../scripts/blorp-compiler-bootstrap)
-downloads the seed for this machine, verifies the digest, caches it and runs
+takes the seed for this machine from its cache, or downloads it when the
+cache lacks it, verifies the digest and runs
 it on `blorp/src/main.brp` to produce `blorp/build/blorp.c`, which `make`
 links. The compiler's own source can use only what the seed supports.
 

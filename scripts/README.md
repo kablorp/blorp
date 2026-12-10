@@ -5,6 +5,7 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | Script | Purpose |
 | --- | --- |
 | `blorp-compiler-bootstrap` | Resolves, verifies and runs the pinned Blorp seed. |
+| `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
 | `target-triple` | Prints the native release target, such as `aarch64-apple-darwin`. |
 
@@ -55,10 +56,17 @@ the two builds never share a path. Output paths, `BLORP_CC`,
 overrides. Recipes run one at a time, because `compiler` and `test-compiler`
 both link the test compiler and the test targets run compiled programs.
 
-The resolver uses the real `blorp/bootstrap.env` pin, recorded after all
-three native seed assets were qualified. It validates the full source commit, matching
-immutable `<family>-seed-<12hex>` tag and all three SHA-256 values. It downloads
-`<family>-<target>` from that release and rehashes cached bytes before every use.
+The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
+last changed. Since GitHub's releases became unreachable, its two Linux
+digests name seeds linked in `ci-image` from the macOS seed's C. The seed
+store, `~/blorp-seeds` on this project's machines, holds all three seeds and
+their provenance in the resolver's cache layout,
+`<repo>/<tag>/<target>/<digest>/blorp`; point
+`BLORP_COMPILER_BOOTSTRAP_CACHE_DIR` at it. The resolver validates the full
+source commit, matching immutable `<family>-seed-<12hex>` tag and all three
+SHA-256 values. When its cache lacks the seed it downloads
+`<family>-<target>` from that release, and it rehashes cached bytes before
+every use.
 The release family is one named value in the resolver, `seed_release_family`. It
 is `blorp`, the family the seed workflow publishes.
 The separate cache defaults to `$XDG_CACHE_HOME/blorp/seed` or

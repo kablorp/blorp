@@ -2,7 +2,8 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
 recommended; he settled D2 himself the same day. The plan answers a
-soundness review's 6 major and 6 minor findings. L1 is next.
+soundness review's 6 major and 6 minor findings. L1 has landed (see
+[L1 results](#l1-results)); L2 is next.
 
 ## Problem
 
@@ -379,6 +380,27 @@ Docs:
 
 Each landing is backed out by reverting its commit. L1's revert restores
 GitHub's digests, which no machine can fetch.
+
+## L1 results
+
+L1 pinned the Linux seeds linked in the C1 image: aarch64 `83bd86f4…`,
+x86-64 `f9309e1d…`. The seed store's `PROVENANCE.md` records the image's
+packages and the link command.
+
+- **Reproducible:** each seed was linked twice on this Mac's Docker and
+  twice on mac-studio's, and all four links per target gave one digest.
+- **Fixpoints:** each seed rebuilt the embedded library and its own C byte
+  for byte.
+- **Gates, at the landing's code:** the Seed job cannot run, so the gates
+  were this plan's acceptance list. On mac-studio, with `--network none` and
+  the store mounted read-only, the bootstrap resolved both seeds from the
+  store. The arm64 clang 21 and GCC 15 lanes passed every component, all of
+  e2e and the 40 bootstrap tests. `scripts/blorp-fixpoint --prove` passed
+  on arm64 (222 s) and amd64 under Rosetta (854 s). Here,
+  `test_bootstrap.sh`, `make -C blorp test` (950 s) and the macOS fixpoint
+  proof passed. Logs are in `build/ci-2026-12-09/l1/` in the main checkout.
+- **Ceiling:** `bootstrap.env` grew by its two digests and a 3-line comment
+  saying where they came from, against "two lines"; a routine correction.
 
 ## Acceptance criteria
 

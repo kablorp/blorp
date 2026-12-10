@@ -529,8 +529,9 @@ done.
     runs the short jobs before landing and starts the rest, with the Seed
     qualification and releases, on mac-studio after it.
   - **Landed:** the TOML stack fix the containers found (`7b2ca33b2`).
-  - **Next:** L1, the image and the two Linux seeds re-pinned in
-    `bootstrap.env`; then `scripts/ci` (L2).
+  - **Landed:** L1, the image (`scripts/ci-image/Dockerfile`) and the two
+    Linux seeds linked in it, re-pinned in `bootstrap.env`.
+  - **Next:** L2, `scripts/ci`.
 
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions
