@@ -17,11 +17,13 @@ The landings:
 - **T2:** the binary cache, a mechanism Keith approved under
   [`AGENTS.md`](AGENTS.md)'s rule. It has landed: see
   [T2 results](#t2-results).
-- **T4:** parallel cases, approved the same way. It waits for concurrency
-  landing 5.
+- **T4:** parallel cases, approved the same way. Route (a), shards, came
+  first (Keith, 2026-12-09; see [T4a](#t4a-shards-now-keith-2026-12-09)),
+  and it has landed: see [T4a results](#t4a-results). Route (b) replaces
+  it once concurrency landing 5 brings `concurrently`.
 
 Keith skipped T1b, the Seed workflow's diagnostic compiler at `-O2`, on
-T1's CI numbers (2026-12-01). T4 is next, once concurrency landing 5 is in.
+T1's CI numbers (2026-12-01). T4b, `concurrently`, is next.
 S2 is done: see [S2 results](#s2-results).
 
 ## Problem
@@ -480,6 +482,211 @@ ran width 4 with no hang.
 Recommendation: (b), unless Keith wants CI faster before landing 5, in which
 case (a), removed again when (b) lands.
 
+#### T4a: shards now (Keith, 2026-12-09)
+
+On 2026-12-09 Keith asked whether e2e could run significantly faster, and
+chose "Measure, then shards": route (a) now. Route (b) replaces it when
+`concurrently` lands, in concurrency landing 5's step 5g
+([`FIBERS_PLAN.md`](FIBERS_PLAN.md)). CI is no longer GitHub's: since
+[`CI_PLAN.md`](CI_PLAN.md), the Linux lanes are Docker containers on
+mac-studio, before and after landing, and the macOS jobs run natively in
+`scripts/land`.
+
+**Measured on 2026-12-09, at `c52b7146c`.**
+
+- **Method:** each phase of a Linux test lane was timed in the CI image on
+  local Docker (6 CPUs, 10 GB). The arm64 Clang, arm64 GCC and amd64 GCC
+  lanes ran at once, as an after-landing run starts them. Wrappers around
+  the C compiler and the test compiler logged each call's wall time. Every
+  separate `make` rebuilds the driver, so its build (37, 58 and 94 s) is
+  taken out of the phases below.
+- **Where the scripts are:** `build/t4/` in the main checkout.
+
+| Phase | arm64 Clang | of it: link, run, compile | arm64 GCC | amd64 GCC, emulated |
+| --- | ---: | --- | ---: | ---: |
+| Test compiler: the seed, `blorp.c` at `-O2`, two links | 124 s | | 186 s | 270 s |
+| Components, 27 programs, 3,631 cases | 396 s | 162, 188, 47 | 527 s | 976 s |
+| Platform e2e, 783 cases | 147 s | 54, 89, 9 | 186 s | 490 s |
+| Language e2e, 809 cases | 400 s | 313, 61, 31 | 420 s | about 1,425 s, failed |
+
+- On Linux there is no first-run check, so the runs are cheap and the links
+  dominate. An e2e program is linked twice, normal and strict, and each
+  link compiles the program's whole C, runtime included.
+- Before landing, the components are the largest phase, so the shards split
+  them as well as e2e.
+- The amd64 lane's language fixtures failed one case near their end, under
+  the three lanes' load on 6 CPUs and emulation. The same commit's amd64 lane
+  passed on mac-studio, and the container, with the case's name, was
+  removed. Timing under load is the risk the shards raise, so T4a's
+  acceptance includes an after-landing run with every job at once.
+
+**The design.**
+
+- **The driver runs its share.** The modes `components`, `e2e-platform` and
+  `e2e-language` take SHARD, `INDEX/COUNT`, right after the mode. Make always
+  passes it; `0/1` is the whole run.
+- **A shard is a checked value.** `parse_shard` is the only way to build a
+  `Shard`, and it refuses anything but `0 <= INDEX < COUNT`.
+- **A group shares out by where its work happens.** Each suite in a group is
+  one of two kinds, a `GroupSuite`:
+  - **case by case:** the cases do all the work and building the suite does
+    none. Every shard builds it, and its cases share out one by one. These
+    are the compile suites, the CLI suite and the components.
+  - **whole:** building it compiles and links its probes, and its case list
+    can depend on how that went: a probe that does not build becomes one
+    failing case. Only the shard that owns it builds it, and that shard runs
+    all of it. These are the 25 runtime suites and the files suite, which
+    prepares its tree when it is built.
+
+  `shard_group` counts the group's shares in order: each case of a
+  case-by-case suite, and each whole suite. Share k belongs to the shard
+  k mod COUNT. Neighbouring cases tend to cost alike, so they go to
+  different shards.
+- **The compiler holds the kinds apart.** The driver builds its groups in
+  pure functions. A pure function may create an impure callable but not call
+  one, so a case-by-case suite's constructor must be pure, and a whole
+  suite's constructor is wrapped in a callable. Every shard therefore counts
+  the same shares. This needed 22 suite constructors marked `pure`, which
+  they already were in fact.
+  - The design review found that the runtime suites link their probes when
+    they are built. Shared out case by case, they would have been built in
+    every shard, and a probe failing in one shard only would have shifted
+    which shard owns each later case.
+  - A whole suite is no finer than one share. The language group is shared
+    case by case, because one suite there holds 276 of its 809 cases.
+- **The binary cache is prepared once.** Today each e2e run prepares the
+  cache before its suites. Four shards doing that at once could empty it
+  under each other when the toolchain stamp changes. A new mode,
+  `binary-cache C_COMPILER STACK_PROBE`, prepares it, and Make runs it
+  before it starts the shards.
+- **Each program name is claimed once per run.** The shards share the cache,
+  so two programs of one run with the same name would link over each
+  other's entry: the second could run the first's binary. `build_program`
+  claims its name by making a directory under the cache's `claims/`, which
+  only one process can do, and a second claim fails the case with the name.
+  Preparing the cache frees every name. The check holds at any width,
+  `TEST_SHARDS=1` included.
+- **The selection check runs once,** in shard 0 of a full components run.
+  When it fails, shard 0 runs none of its cases, as one driver does today,
+  while the other shards run theirs; the recipe fails either way.
+- **Make starts the shards.**
+  - `TEST_SHARDS := 4` is a named width: S1's width 4 ran clean, and
+    `syspolicyd` has hung at 10 or more new binaries at once.
+  - Shard 0 runs in the foreground, and its output streams.
+  - Shards 1 and up run in the background. Each writes
+    `blorp/build/test-shards/<mode>/<index>.log`, and their logs print in
+    order after shard 0 ends, whether it passed or not.
+  - The recipe fails if any shard fails.
+  - The shell starts background jobs ignoring interrupts, so the recipe's
+    exit trap stops them when it is interrupted.
+  - `TEST_SHARDS=1` runs one driver in the foreground, as before.
+- **Unchanged:**
+  - the `runtime-tsan` mode (158 s, off the critical path);
+  - every case, its expectations and its ceilings;
+  - the compiler.
+  The Seed jobs run their suites under B through the same targets, so the
+  shards reach them too.
+
+```blorp
+-- Which shares of a group one driver runs (shard_group). parse_shard is the
+-- only way to build one, so 0 <= index < count.
+private_create record Shard {
+    index: Int,
+    count: Int
+}
+
+-- One of a group's suites, by where its work happens.
+union GroupSuite:
+    CaseByCase(TestSuite)
+    WholeSuite(() -> TestSuite)
+
+-- This shard's share of a group, in order.
+pure func shard_group(group: List[GroupSuite], shard: Shard) -> List[GroupSuite]
+```
+
+In the driver, a group is built by a pure function:
+
+```blorp
+private pure func platform_suites(run: EndToEndRun, work_directory: String) -> List[GroupSuite]:
+    [
+        WholeSuite(func(): fs_tests.suite(c_compiler, work_directory)),
+        ...
+        CaseByCase(process_e2e_tests.suite(compiler, c_compiler, work_directory)),
+        ...
+    ]
+```
+
+**Ceilings.** These cover test infrastructure only; the compiler's sources
+and C do not change, so no self-compile measurement applies.
+
+| Area | Ceiling set from the sketch | Result | Ceiling now |
+| --- | ---: | ---: | ---: |
+| `blorp/test/driver/` | +110 | +231 | +240 |
+| the driver's tests | +90 | +244 | +250 |
+| `blorp/Makefile` | +30 | +37 | +40 |
+
+The design review's findings, which the sketch did not have, account for
+most of the growth: the two suite kinds and their share counting, about
+45 lines, and the name claims, 41. The rest is the shard parsing and the
+binary-cache mode, as sketched, with their comments. A whole-suite-only
+design is shorter, but leaves the components in one shard and a third of
+the language fixtures in another. The coordinator accepted the growth on
+2026-12-10.
+
+**Expected at width 4,** estimates with the CPUs free, measured in the T4a
+results:
+
+- on Linux arm64 Clang, the components from 396 to about 130 s, since one
+  large program bounds them; the platform e2e from 147 to about 60 s,
+  since the fs and process runtime suites stay whole; and the language e2e
+  from 400 to about 110 s;
+- the before-landing lanes on mac-studio, from 449 and 601 s to about 250
+  and 330 s;
+- here, natively, the components and platform e2e, 383 s in L4, to about
+  220 s, because the first-run checks stay serial.
+
+#### T4a results
+
+Measured on 2026-12-10 at the landing's tree. The raw logs and scripts are in
+`build/t4/` in the main checkout.
+
+| Run | One driver | Four shards |
+| --- | ---: | ---: |
+| Native components, 3,638 cases | 236 s | 116 s |
+| Native platform e2e, 808 cases | 130 s | 77 s |
+| Native language e2e, 809 cases, binaries cached | 71 s | 38 s |
+| mac-studio before landing, `linux-arm64-clang` | 449 s (L4) | 268 s |
+| mac-studio before landing, `linux-arm64-gcc` | 601 s (L4) | 340 s |
+
+- **The same cases ran.** At widths 1 and 4, each native group ran the same
+  set of cases, with none failing. A child compiler's stderr line sometimes
+  lands inside a pass line, at either width, so the comparison used the
+  suites' own counts as well as the lines.
+- **Before landing,** `tsan`, which is not sharded, took 221 s beside the
+  sharded lanes and another run's Seed job (158 to 163 s alone). The
+  before-landing run now ends with `linux-arm64-gcc`, at 340 s.
+- **An interrupt** to `make`'s process group, with four drivers running, left
+  none, and `make` exited 130.
+- **After landing:** the change's after-landing run, every job at once on
+  mac-studio, beside another landing's Seed job, against L5's run:
+  - `linux-arm64-clang` 661 → 423 s, `linux-arm64-gcc` 799 → 480 s and
+    `linux-amd64-gcc` 2,145 → 920 s;
+  - `seed-arm64` 1,053 → 713 s and `seed-amd64` 3,862 → 1,994 s, so the run
+    ends in about 33 minutes instead of 64;
+  - `tsan`, not sharded, 158 → 302 s, beside the shards;
+  - `bootstrap` failed. Its tests expected one driver call per mode, in
+    order. They now use one shard where they check exact call order, and a
+    new test runs three shards: the cache is prepared first, each shard is
+    one driver, and a failing background shard fails the target with its
+    log printed. They pass here and in the job's container.
+- **Review:**
+  - the design review found one blocker (the runtime suites' work at build
+    time) and four majors (repeated probe builds, unique program names,
+    interrupts, load), all resolved as the design describes;
+  - the code review found three minors and three nits; the minors and the
+    documentation nit are fixed. A single loop for `shard_group` is not
+    possible, because a `var` cannot hold impure callables.
+
 ### S2: the seven slow cases
 
 Seven e2e cases take over 3 s each, 67 s in all, and three of them take over
@@ -692,9 +899,8 @@ names in `file_access.brp`.
 
 ### T4
 
-T4's code depends on D5, so it has none here. Under (b), `run_native_suites`
-becomes a `concurrently` over the suites' cases, with each case's work
-directory derived from its name, as it is today.
+T4a's code is sketched under [T4a](#t4a-shards-now-keith-2026-12-09). Under
+(b), the shards' processes become a `concurrently` over the same cases.
 
 ## Decisions for Keith
 
@@ -747,7 +953,8 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   - **Keith, 2026-11-30: declined** ("No, keep T2").
 - **D5. T4's route.** Recommendation: (b), with (a) only if CI time matters
   before landing 5. **Keith, 2026-12-01: (b), `concurrently` after
-  landing 5.**
+  landing 5.** **Keith, 2026-12-09: (a) now, measured first ("Measure,
+  then shards"), until (b).**
 
 ## Scope and non-goals
 
@@ -833,14 +1040,22 @@ blorp test-e2e`, then `make -C blorp test`.
   - that run's e2e phase takes at most 45% of the first run's wall time
     (S1 predicts 27 to 36%); the count above is the exact check, and the
     time is a check on load.
-- [ ] **T4:**
-  - the slowest test job's test step, Linux ARM64 Clang, takes at most 11
-    minutes (18.3 today);
-  - the slowest Seed job's suites step, aarch64 Linux, takes at most 11
-    minutes (17.8 today);
-  - CI's critical path, from the first test job's start to the Seed publish,
-    takes at most 35 minutes (about 45 today);
-  - every case still runs and is reported once.
+- [x] **T4a:**
+  - with `TEST_SHARDS=4`, each Linux lane runs the same cases as with 1:
+    3,631 component, 783 platform and 809 language `[PASS]` lines;
+  - on this Mac, the same holds for the components and both e2e groups;
+  - the driver's tests show that `parse_shard` accepts `0/1` and `3/4` and
+    refuses `4/4`, `-1/4`, `1/0`, `1`, `1/2/3`, `a/4` and ` 1/4`, and that
+    `shard_group` gives every case to exactly one shard, in order, for
+    widths 1 to 4, keeping a whole suite whole and dropping a suite left
+    with no cases;
+  - the binary cache's tests show that a second claim of a name in one run
+    fails with the name, and that the next run frees it;
+  - a failing case in a background shard fails the recipe, and its log
+    is printed;
+  - an interrupt to `make` leaves no driver running;
+  - a before-landing run on mac-studio is timed against L4's 449 and
+    601 s, and an after-landing run passes there with every job at once.
 - [x] **S2:** the slow cases are named, each with what it waits on (see
   "S2 results"): six over 3 s once T1 and T2 are in.
 
@@ -850,7 +1065,8 @@ Each landing is one squashed commit after its gate:
 
 - **T1** comes first and stands alone.
 - **T2** follows once D2 is approved.
-- **T4** follows D5. Under (b) it waits for concurrency landing 5.
+- **T4a** is one squashed commit, landed with `scripts/land`.
+- **T4b,** route (b), replaces T4a's shards once `concurrently` lands.
 
 To back one out, revert its commit:
 

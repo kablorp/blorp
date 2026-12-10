@@ -534,7 +534,11 @@ done.
     memory pressure, a cold compile can now exceed its ceiling; Keith kept
     the rule and recorded the limit (the plan's "T1 results").
   - **Landed:** T2, the e2e binary cache (the plan's "T2 results").
-  - **Next:** T4, once concurrency landing 5 is in. Keith skipped T1b, the
+  - **Landed:** T4a, shards (Keith, 2026-12-09, "Measure, then shards"):
+    Make runs four drivers on the components and on each e2e group at once
+    (the plan's "T4a").
+  - **Next:** T4b, `concurrently` in the driver in place of the shards,
+    once concurrency landing 5 brings it. Keith skipped T1b, the
     Seed workflow's diagnostic compiler at `-O2`, on T1's CI numbers
     (2026-12-01). S2 found two blocking-pool race tests that take 44 s of a
     warm 243 s e2e phase, with 4 × 100,000 rounds each. Their round count is

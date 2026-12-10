@@ -91,6 +91,10 @@ case "$input" in
 set -euo pipefail
 printf 'driver:%s:%s:%s\n' "$1" "${BLORP_LEAK_CHECK:-unset}" "$PWD" >>"$TEST_DRIVER_LOG"
 (IFS='|'; printf '%s\n' "$*") >>"$TEST_DRIVER_ARGS"
+if [ -n "${TEST_DRIVER_FAILING_SHARD:-}" ] && [ "${2:-}" = "$TEST_DRIVER_FAILING_SHARD" ]; then
+	echo "shard $2 failed"
+	exit 44
+fi
 exit "${TEST_DRIVER_STATUS:-0}"
 SEED
 		;;
@@ -419,8 +423,9 @@ make -s -C "$fixture/blorp" example BLORP_CC="$tools/fake cc" >"$scratch/make.st
 [ "$(grep -c '^built$' "$TEST_CC_LOG")" = 2 ] || fail 'example did not use new compiler and real main'
 pass 'example uses newly built executable'
 # The test targets build one Blorp driver with the compiler under test and run
-# it once per mode. Only the fake driver executes here: what each mode does is
-# proven by the driver's unit suite and by running `make test` itself.
+# it once per mode, or once per shard. Only the fake driver executes here: what
+# each mode does is proven by the driver's unit suite and by running `make test`
+# itself. Shards run at once, so the checks of exact call order use one shard.
 real_parent="$scratch/real parent"
 link_parent="$scratch/link parent"
 mkdir "$real_parent"
@@ -445,7 +450,13 @@ run_test_target() {
 	shift
 	TMPDIR="$link_parent" make -s -C "$fixture/blorp" "$target" BLORP_CC="$tools/fake cc" \
 		BLORP_TEST_COMPILER='blorp/build/output test compiler' \
-		BLORP_COMPILER_C='blorp/build/output compiler.c' "$@" >"$scratch/make.stdout" 2>"$scratch/make.stderr"
+		BLORP_COMPILER_C='blorp/build/output compiler.c' TEST_SHARDS=1 "$@" \
+		>"$scratch/make.stdout" 2>"$scratch/make.stderr"
+}
+# The compiler every components or e2e call was given: their third argument,
+# after the mode and the shard.
+compilers_given() {
+	grep -v '^binary-cache|' "$TEST_DRIVER_ARGS" | cut -d '|' -f 3 | sort -u
 }
 
 # Only a diagnostic link prints the strict allocation report that e2e checks on
@@ -456,7 +467,7 @@ grep -Fxq '# memory diagnostics: 0' "$fixture/blorp/build/blorp" || fail 'compil
 for target in test-target-components test-e2e; do
 	reset_driver_logs
 	TMPDIR="$link_parent" make -s -C "$fixture/blorp" "$target" BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail "$target after compiler"; }
-	given_compiler=$(cut -d '|' -f 2 "$TEST_DRIVER_ARGS" | sort -u)
+	given_compiler=$(compilers_given)
 	[ "$given_compiler" = "$fixture/blorp/build/blorp-test" ] || fail "$target after compiler ran $given_compiler, not the test compiler"
 	grep -Fxq '# memory diagnostics: 1' "$given_compiler" || fail "$target after compiler ran a build without memory diagnostics"
 done
@@ -464,18 +475,21 @@ pass 'after compiler, every test target runs the diagnostic test compiler'
 
 reset_driver_logs
 if ! run_test_target test-e2e; then cat "$scratch/make.stderr" >&2; fail 'test-e2e must run the driver'; fi
-printf 'driver:e2e-platform:strict:%s\ndriver:e2e-language:strict:%s\n' "$fixture" "$fixture" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not run exactly the platform and language groups, in order, strictly from the repository root'
 for group in platform language; do
-	printf 'e2e-%s|%s|%s|%s|%s\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
+	printf 'driver:binary-cache:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture"
 done >"$scratch/expected"
-cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the absolute tools, the stack probe and the physical temporary parent'
-pass 'test-e2e runs both e2e groups with absolute tools, the stack probe and the symlink-resolved temporary parent'
+cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not prepare the cache and run exactly the platform and language groups, in order, strictly from the repository root'
+for group in platform language; do
+	printf 'binary-cache|%s|%s\n' "$expected_cc" "$expected_probe"
+	printf 'e2e-%s|0/1|%s|%s|%s|%s\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
+done >"$scratch/expected"
+cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the shard, the absolute tools, the stack probe and the physical temporary parent'
+pass 'test-e2e prepares the cache, then runs each e2e group with absolute tools, the stack probe and the symlink-resolved temporary parent'
 
 for group in platform language; do
 	reset_driver_logs
 	if ! run_test_target "test-e2e-$group"; then cat "$scratch/make.stderr" >&2; fail "test-e2e-$group must run the driver"; fi
-	printf 'driver:e2e-%s:strict:%s\n' "$group" "$fixture" >"$scratch/expected"
+	printf 'driver:binary-cache:strict:%s\ndriver:e2e-%s:strict:%s\n' "$fixture" "$group" "$fixture" >"$scratch/expected"
 	cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail "test-e2e-$group did not run exactly its own group"
 done
 pass 'each e2e group target runs only its own group'
@@ -498,31 +512,47 @@ pass 'the driver is built by the compiler under test, strictly, with sanitizers'
 
 reset_driver_logs
 if ! run_test_target test-target-components TARGET_COMPONENT_SOURCES='a b/test_one.brp c.brp'; then cat "$scratch/make.stderr" >&2; fail 'test-target-components must run the driver'; fi
-printf 'components|%s|%s|%s|-lm|-lpthread|--|a|b/test_one.brp|c.brp\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
+printf 'components|0/1|%s|%s|%s|-lm|-lpthread|--|a|b/test_one.brp|c.brp\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'the narrow selection is not passed to the components mode'
 pass 'test-target-components passes TARGET_COMPONENT_SOURCES to the driver, and only that'
 
 reset_driver_logs
 if ! run_test_target test-target-components; then cat "$scratch/make.stderr" >&2; fail 'test-target-components must run the driver'; fi
-printf 'components|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
+printf 'components|0/1|%s|%s|%s|-lm|-lpthread|--\n' "$expected_compiler" "$expected_cc" "$expected_probe" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'test-target-components did not leave the selection to the driver'
 if grep -Fq 'driver:e2e' "$TEST_DRIVER_LOG"; then fail 'test-target-components ran e2e'; fi
 grep -Fxq "driver:components:strict:$fixture" "$TEST_DRIVER_LOG" || fail 'test-target-components did not run the components mode strictly from the repository root'
 pass "test-target-components leaves an empty selection to the driver's built-in list"
 
+# At three shards the cache is prepared once, before any shard starts, and each
+# shard is one driver with its own index; their order among themselves is open.
+reset_driver_logs
+if ! run_test_target test-e2e-platform TEST_SHARDS=3; then cat "$scratch/make.stderr" >&2; fail 'a sharded test-e2e-platform must run the driver'; fi
+printf 'binary-cache|%s|%s\n' "$expected_cc" "$expected_probe" >"$scratch/expected"
+head -n 1 "$TEST_DRIVER_ARGS" | cmp -s - "$scratch/expected" || fail 'the binary cache was not prepared before the shards started'
+for index in 0 1 2; do
+	printf 'e2e-platform|%s/3|%s|%s|%s|%s\n' "$index" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
+done >"$scratch/expected"
+tail -n +2 "$TEST_DRIVER_ARGS" | sort | cmp -s - "$scratch/expected" || fail 'test-e2e-platform did not run one driver for each of three shards'
+reset_driver_logs
+if run_test_target test-target-components TEST_SHARDS=3 TEST_DRIVER_FAILING_SHARD=2/3; then fail 'a failing background shard did not fail test-target-components'; fi
+grep -Fxq 'shard 2/3 failed' "$scratch/make.stdout" || fail "a failing background shard's log was not printed"
+[ "$(grep -c '^components|' "$TEST_DRIVER_ARGS")" = 3 ] || fail 'a failing background shard stopped the other shards'
+pass 'shards prepare the cache once, run one driver each, and fail the target when any one fails'
+
 # `test` builds the driver once, then runs components and e2e.
 reset_driver_logs
 if ! TMPDIR="$link_parent" make -s -C "$fixture/blorp" test BLORP_CC="$tools/fake cc" \
 	BLORP_TEST_COMPILER='blorp/build/output test compiler' \
-	BLORP_COMPILER_C='blorp/build/output compiler.c' >"$scratch/make.stdout" 2>"$scratch/make.stderr"; then
+	BLORP_COMPILER_C='blorp/build/output compiler.c' TEST_SHARDS=1 >"$scratch/make.stdout" 2>"$scratch/make.stderr"; then
 	cat "$scratch/make.stderr" >&2
 	fail 'test must run the self-hosted driver'
 fi
 [ "$(grep -c '^compiler:strict$' "$TEST_COMPILER_ARGS")" = 1 ] || fail 'test did not build the driver exactly once'
-printf 'driver:components:strict:%s\ndriver:e2e-platform:strict:%s\ndriver:e2e-language:strict:%s\n' \
-	"$fixture" "$fixture" "$fixture" >"$scratch/expected"
+printf 'driver:%s:strict:%s\n' components "$fixture" binary-cache "$fixture" e2e-platform "$fixture" \
+	binary-cache "$fixture" e2e-language "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test did not run components and e2e in that order'
-[ "$(cut -d '|' -f 2 "$TEST_DRIVER_ARGS" | sort -u)" = "$expected_compiler" ] || fail 'test did not run the test compiler it linked'
+[ "$(compilers_given)" = "$expected_compiler" ] || fail 'test did not run the test compiler it linked'
 pass 'test builds the driver once and runs components and e2e in order'
 
 for failure_kind in driver-compile driver-link driver-run; do

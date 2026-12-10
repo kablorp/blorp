@@ -587,7 +587,12 @@ rule, and the gates bullets in `blorp/AGENTS.md` describe what it runs.
   - A corrupted arm64 seed, and a missing amd64 provenance, each record
     `release failed (1)` and turn the run `failed`, with no release or tag.
   - The first real release is L5's own after-landing run, which the next
-    landing's step 1 reads.
+    landing's step 1 reads. It passed on 2026-12-10, with every job at once
+    on mac-studio: `linux-arm64-clang` 661 s, `linux-arm64-gcc` 799 s,
+    `linux-amd64-gcc` 2,145 s, `tsan` 158 s, `bootstrap` 4 s, `seed-arm64`
+    1,053 s and `seed-amd64` 3,862 s. It published
+    `blorp-seed-5670a2d8c453`: its `SHA256SUMS` verifies, both targets'
+    compiler C is the same, and the tag is on `5670a2d8c`.
 - **Deviations from C5:**
   - Records stay in `scripts/ci`'s `build/ci/` in mac-studio's clone, not
     `~/blorp-ci/<commit12>/`. `scripts/ci status` and its died-run check

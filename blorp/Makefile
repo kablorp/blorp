@@ -49,6 +49,12 @@ TARGET_COMPONENT_SOURCES :=
 # files, so none is named `driver` and none overwrites it.
 TEST_DRIVER_DIRECTORY := blorp/build/self-hosted-tests/driver
 TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
+# How many drivers share a test group's cases at once (TEST_SPEED_PLAN.md,
+# T4a). Four ran clean on macOS, whose first-run check of new binaries has hung
+# when ten or more start together. TEST_SHARDS=1 runs one driver, as before.
+TEST_SHARDS := 4
+# Where the shards after the first write their output.
+TEST_SHARD_LOGS := blorp/build/test-shards
 
 # The standard library embedded in the compiler: a generator the pinned seed
 # builds, and the module it writes, which src/common/analysis/load/load.brp imports.
@@ -171,8 +177,9 @@ build-test-driver:
 test-target-components: build-test-driver
 	@set -eu; $(RESOLVE_TEST_TOOLS); \
 		ulimit -S -s $(DEFAULT_STACK_KIB); \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" components "$$compiler_path" "$$cc_path" \
-			"$(STACK_PROBE_FLAG)" $(TEST_COMPILER_LIBRARIES) -- $(TARGET_COMPONENT_SOURCES)
+		set -- "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" $(TEST_COMPILER_LIBRARIES) \
+			-- $(TARGET_COMPONENT_SOURCES); \
+		$(call RUN_SHARDS,components)
 
 # Each e2e run builds once and passes its binary to its fixture groups.
 test-compiler: generate-compiler
@@ -184,13 +191,43 @@ link-test-compiler:
 		&& "$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
 			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(TEST_COMPILER_LIBRARIES)
 
-# Runs the e2e group the driver's mode $(1) names, at a user's default stack.
+# Runs TEST_SHARDS drivers in the mode $(1), each with its shard and then the
+# shell's positional arguments. Shard 0 runs in the foreground, so its output
+# streams; the others write their logs, printed in shard order once shard 0
+# ends, so a slow or stuck later shard shows only in
+# $(TEST_SHARD_LOGS)/<mode>/<index>.log until then. Any failing shard fails the
+# recipe. The shell starts background jobs ignoring interrupts, so an interrupt
+# ends them through the exit trap.
+define RUN_SHARDS
+logs="$(TEST_SHARD_LOGS)/$(1)"; rm -rf "$$logs"; mkdir -p "$$logs"; \
+	pids=""; trap 'kill $$pids 2> /dev/null || true' EXIT; trap 'exit 130' INT TERM; \
+	index=1; \
+	while [ $$index -lt $(TEST_SHARDS) ]; do \
+		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "$$index/$(TEST_SHARDS)" "$$@" \
+			> "$$logs/$$index.log" 2>&1 & \
+		pids="$$pids $$!"; index=$$((index + 1)); \
+	done; \
+	status=0; \
+	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "0/$(TEST_SHARDS)" "$$@" || status=1; \
+	index=1; \
+	for pid in $$pids; do \
+		wait "$$pid" || status=1; \
+		printf '\n== shard %s/%s, %s\n' "$$index" "$(TEST_SHARDS)" "$$logs/$$index.log"; \
+		cat "$$logs/$$index.log"; index=$$((index + 1)); \
+	done; \
+	pids=""; exit "$$status"
+endef
+
+# Runs the e2e group the driver's mode $(1) names, at a user's default stack,
+# after preparing the binary cache the group's shards share. Both groups use
+# that one cache, and .NOTPARALLEL keeps them from running at once.
 define RUN_E2E_GROUP
 set -eu; $(RESOLVE_TEST_TOOLS); \
 	temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
 	ulimit -S -s $(DEFAULT_STACK_KIB); \
-	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
-		"$$temporary_parent"
+	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" binary-cache "$$cc_path" "$(STACK_PROBE_FLAG)"; \
+	set -- "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" "$$temporary_parent"; \
+	$(call RUN_SHARDS,$(1))
 endef
 
 # The e2e suites whose results can differ by platform or C compiler: the

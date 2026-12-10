@@ -6,6 +6,7 @@ import:
     files/entry: Entry, EntryKind(File, Directory)
     path: Path, parent, to_path
     process: Command, command
+    test: TestSuite
     time: milliseconds
     ./harness: CCompiler, LIBRARY_ROOT, PACKAGES_ROOT, strict_leak_check
 
@@ -236,37 +237,144 @@ pure func without_final_newline(text: String) -> String:
             text
 
 
--- The driver's four modes. Make passes absolute tool paths, so the driver never
+-- The driver's five modes. Make passes absolute tool paths, so the driver never
 -- searches PATH or guesses a working directory, and the C compiler's
--- stack-probing flag, STACK_PROBE_FLAG, which it chooses per platform.
---   components COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
+-- stack-probing flag, STACK_PROBE_FLAG, which it chooses per platform. Make
+-- starts several drivers on one group at once, each with its SHARD,
+-- INDEX/COUNT, which names the share of the group's cases it runs.
+--   components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]
 --       builds and runs one program per directory of SOURCE..., or of the
 --       built-in selection when none are given. The built-in selection first
 --       fails on any test_*.brp under blorp/test that it does not list.
---   e2e-platform COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
+--   binary-cache C_COMPILER STACK_PROBE
+--       empties the e2e binary cache unless this toolchain filled it. Make
+--       runs it once, before an e2e group's shards start.
+--   e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the native suites whose results can differ by platform or C
 --       compiler, in a directory made inside TEMPORARY_PARENT.
---   e2e-language COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
+--   e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the language fixtures, whose C is the same on every platform,
 --       in a directory made inside TEMPORARY_PARENT.
 --   runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the runtime suites whose probes start threads or fibers, built
 --       under ThreadSanitizer, in a directory made inside TEMPORARY_PARENT.
 private COMPONENTS_MODE: String = "components"
+private BINARY_CACHE_MODE: String = "binary-cache"
 private PLATFORM_E2E_MODE: String = "e2e-platform"
 private LANGUAGE_E2E_MODE: String = "e2e-language"
 private THREAD_SANITIZER_MODE: String = "runtime-tsan"
 private SOURCES_SEPARATOR: String = "--"
+private SHARD_SEPARATOR: String = "/"
 private PATH_ROOT: String = "/"
 
 
-USAGE: String = "usage: self-hosted components COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted e2e-platform COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT"
+USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted binary-cache C_COMPILER STACK_PROBE\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT"
 
 
 NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
 
 
+NOT_A_SHARD: String = "self-hosted driver requires its shard as INDEX/COUNT, with 0 <= INDEX < COUNT"
+
+
+-- Which shares of a group one driver runs (shard_group). parse_shard is the
+-- only way to build one, so 0 <= index < count.
+private_create record Shard {
+    index: Int,
+    count: Int
+}
+
+
+-- INDEX/COUNT, in decimal.
+pure func parse_shard(text: String) -> Result[Shard, String]:
+    match text.split(SHARD_SEPARATOR):
+        [index_text, count_text]:
+            match (index_text.parse_int(), count_text.parse_int()):
+                (Some(index), Some(count)):
+                    if (index >= 0).and(index < count):
+                        shard: Shard = { index = index, count = count }
+                        Ok(shard)
+                    else:
+                        Err(NOT_A_SHARD)
+                _:
+                    Err(NOT_A_SHARD)
+        _:
+            Err(NOT_A_SHARD)
+
+
+-- One of a group's suites, by where its work happens, which decides how the
+-- shards share it (TEST_SPEED_PLAN.md, T4a).
+union GroupSuite:
+    -- Its cases do all the work and building it does none, so every shard
+    -- builds it and runs its own share of the cases. The driver builds these
+    -- suites in pure functions, so the compiler holds them to that.
+    CaseByCase(TestSuite)
+    -- Building it compiles and links its probes, and its cases can depend on
+    -- how that went, so it is one share: only the shard that owns it builds
+    -- it, and that shard runs every case.
+    WholeSuite(() -> TestSuite)
+
+
+private pure func owns(shard: Shard, position: Int) -> Bool:
+    position % shard.count == shard.index
+
+
+-- How many shares an entry is: one per case, or one for a whole suite.
+private pure func share_count(entry: GroupSuite) -> Int:
+    match entry:
+        CaseByCase(suite): suite.tests.length()
+        WholeSuite(_): 1
+
+
+-- Where each entry's first share is counted.
+private pure func first_shares(group: List[GroupSuite]) -> List[Int]:
+    var firsts: List[Int] = []
+    var position: Int = 0
+
+    for entry in group:
+        firsts = firsts.append(position)
+        position = position + share_count(entry)
+
+    firsts
+
+
+-- The shares of `entry` that `shard` owns, the first counted at `first`: the
+-- entry trimmed to them, or nothing when it owns none.
+private pure func owned_part(shard: Shard, entry: GroupSuite, first: Int) -> List[GroupSuite]:
+    match entry:
+        CaseByCase(suite):
+            tests = suite.tests
+                .enumerate()
+                .filter(pure func(numbered) -> Bool: owns(shard, first + numbered[0]))
+                .map(pure func(numbered) -> (String, () -> Bool): numbered[1])
+
+            if tests.is_empty():
+                []
+            else:
+                [CaseByCase({ suite | tests = tests })]
+        WholeSuite(_):
+            if owns(shard, first):
+                [entry]
+            else:
+                []
+
+
+-- This shard's share of a group, in order. The shares are the cases of the
+-- case-by-case suites and the whole suites, counted in order, and share k
+-- belongs to the shard k mod count, so neighbouring cases, which tend to cost
+-- alike, go to different shards. Every shard counts the same shares, because
+-- a case-by-case suite's cases do not depend on any work.
+pure func shard_group(group: List[GroupSuite], shard: Shard) -> List[GroupSuite]:
+    nothing: List[GroupSuite] = []
+
+    group
+        .zip(first_shares(group))
+        .map(pure func(placed) -> List[GroupSuite]: owned_part(shard, placed[0], placed[1]))
+        .fold(nothing, pure func(kept, part) -> List[GroupSuite]: kept.concat(part))
+
+
 record ComponentRun {
+    shard: Shard,
     tools: Tools,
     -- Empty selects the built-in list.
     sources: List[String]
@@ -274,6 +382,7 @@ record ComponentRun {
 
 
 record EndToEndRun {
+    shard: Shard,
     compiler: String,
     c_compiler: CCompiler,
     temporary_parent: String
@@ -289,6 +398,7 @@ record ThreadSanitizerRun {
 -- The two e2e groups share a run and differ only in their suites.
 union Invocation:
     Components(ComponentRun)
+    PrepareBinaryCache(CCompiler)
     PlatformEndToEnd(EndToEndRun)
     LanguageEndToEnd(EndToEndRun)
     ThreadSanitizer(ThreadSanitizerRun)
@@ -298,8 +408,18 @@ private pure func is_absolute(path: String) -> Bool:
     path.starts_with(PATH_ROOT)
 
 
+-- A sharded mode's arguments start with its shard.
+private pure func shard_of(rest: List[String]) -> Result[Shard, String]:
+    text ?= rest
+        .get(0)
+        .to_result(USAGE)
+
+    parse_shard(text)
+
+
 -- Libraries come before the separator and sources after it.
 private pure func components_run(
+    shard: Shard,
     compiler: String,
     c_compiler: CCompiler,
     rest: List[String]
@@ -317,30 +437,34 @@ private pure func components_run(
             libraries = libraries.append(argument)
 
     {
+        shard = shard,
         tools = { compiler = compiler, c_compiler = c_compiler, libraries = libraries },
         sources = sources
     }
 
 
 private pure func parse_components(rest: List[String]) -> Result[Invocation, String]:
-    compiler ?= rest
-        .get(0)
-        .to_result(USAGE)
+    shard ?= shard_of(rest)
 
-    c_compiler ?= rest
+    compiler ?= rest
         .get(1)
         .to_result(USAGE)
 
-    stack_probe ?= rest
+    c_compiler ?= rest
         .get(2)
+        .to_result(USAGE)
+
+    stack_probe ?= rest
+        .get(3)
         .to_result(USAGE)
 
     if is_absolute(compiler).and(is_absolute(c_compiler)):
         invocation: Invocation = Components(
             components_run(
+                shard,
                 compiler,
                 { path = c_compiler, stack_probe = stack_probe },
-                rest.drop(3)
+                rest.drop(4)
             )
         )
 
@@ -349,28 +473,48 @@ private pure func parse_components(rest: List[String]) -> Result[Invocation, Str
         Err(NOT_ABSOLUTE)
 
 
--- The two tool paths, the stack-probing flag and the temporary parent;
--- nothing else.
-private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, String]:
-    compiler ?= rest
-        .get(0)
-        .to_result(USAGE)
+-- The C compiler and its stack-probing flag, which the cache's toolchain
+-- stamp records; nothing else.
+private pure func parse_binary_cache(rest: List[String]) -> Result[Invocation, String]:
+    match rest:
+        [c_compiler, stack_probe]:
+            if is_absolute(c_compiler):
+                invocation: Invocation = PrepareBinaryCache({
+                    path = c_compiler,
+                    stack_probe = stack_probe
+                })
 
-    c_compiler ?= rest
+                Ok(invocation)
+            else:
+                Err(NOT_ABSOLUTE)
+        _:
+            Err(USAGE)
+
+
+-- The shard, the two tool paths, the stack-probing flag and the temporary
+-- parent; nothing else.
+private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, String]:
+    shard ?= shard_of(rest)
+
+    compiler ?= rest
         .get(1)
         .to_result(USAGE)
 
-    stack_probe ?= rest
+    c_compiler ?= rest
         .get(2)
         .to_result(USAGE)
 
-    temporary_parent ?= rest
+    stack_probe ?= rest
         .get(3)
+        .to_result(USAGE)
+
+    temporary_parent ?= rest
+        .get(4)
         .to_result(USAGE)
 
     _: Void ?= if (
         rest
-            .drop(4)
+            .drop(5)
             .is_empty()
     ):
         Ok(void)
@@ -383,6 +527,7 @@ private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, St
             .and(is_absolute(temporary_parent))
     ):
         run: EndToEndRun = {
+            shard = shard,
             compiler = compiler,
             c_compiler = { path = c_compiler, stack_probe = stack_probe },
             temporary_parent = temporary_parent
@@ -419,6 +564,8 @@ pure func parse_invocation(arguments: List[String]) -> Result[Invocation, String
 
     if mode.equals(COMPONENTS_MODE):
         parse_components(rest)
+    else if mode.equals(BINARY_CACHE_MODE):
+        parse_binary_cache(rest)
     else if mode.equals(PLATFORM_E2E_MODE):
         parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation: PlatformEndToEnd(run))
     else if mode.equals(LANGUAGE_E2E_MODE):

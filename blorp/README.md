@@ -92,7 +92,10 @@ make -C blorp test-runtime-tsan   # threaded runtime races under ThreadSanitizer
 `make -C blorp test` links the test compiler, `blorp/build/blorp-test` (the C of
 `blorp/build/blorp` with memory diagnostics), and runs the component suites and
 native end-to-end cases with it. Every test target runs that build, and
-`make -C blorp compiler` links it too. [`AGENTS.md`](AGENTS.md) owns
+`make -C blorp compiler` links it too. The components and each e2e group run
+as `TEST_SHARDS` drivers at once, 4 by default: the first prints as it goes,
+and the others' logs, in `blorp/build/test-shards/`, follow it. `TEST_SHARDS=1`
+runs one driver. [`AGENTS.md`](AGENTS.md) owns
 the test layout and gates; [Tests](#tests) describes `TestSuite`.
 
 ### Formatting

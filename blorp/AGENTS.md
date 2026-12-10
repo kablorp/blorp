@@ -174,10 +174,18 @@ runner API the cases share (`Program`, `verify_program` and the rest) is
 groups, each an explicit list in the driver: `test-e2e-platform`, the suites whose
 results can differ by platform or C compiler (the runtime's C, the natives that call
 the OS and the programs that use them), and `test-e2e-language`, the language
-fixtures. A new suite joins one list. The driver's approved orchestration entry is an ordinary `main(args)` that
+fixtures. A new suite joins one list, as `CaseByCase` when building it does no
+work, so its `suite` constructor is pure, or as `WholeSuite` when building it
+links probes or prepares files. Make runs `TEST_SHARDS` drivers, 4 by default,
+on the components and on each e2e group at once, each running its share of
+the cases ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a); `TEST_SHARDS=1`
+runs one. The shards share the binary cache, so a program's name must be
+unique in its run, which `build_program` checks.
+The driver's approved orchestration entry is an ordinary `main(args)` that
 constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once per
 invocation with the compiler under test and passes a mode (`components`,
-`e2e-platform`, `e2e-language` or `runtime-tsan`), the exact compiler and C compiler paths, the C compiler's
+`binary-cache`, `e2e-platform`, `e2e-language` or `runtime-tsan`), the shard,
+the exact compiler and C compiler paths, the C compiler's
 stack-probing flag (`STACK_PROBE_FLAG`) and, for the
 component modes, the link libraries as argv; the driver makes its own e2e work
 directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
