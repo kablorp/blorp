@@ -2,7 +2,10 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve as recommended"), NW1 to
 NW7 as recommended ("Decisions"). Revision 3, written against main
-`c7067c774`. Next: spike SN1, and N1.
+`c7067c774`. Revision 4 records spike SN1 ("SN1 results") and sets §6's
+formula and reserve. Keith read NW7's memory threshold as a cost per
+connection on 2026-12-10, so landing 8 does not come before N5
+("Decisions"). Next: N1 and N2.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -24,6 +27,9 @@ NW7 as recommended ("Decisions"). Revision 3, written against main
 
   The round also found 5 should-fixes. All are taken in revision 3, and
   the reviewer saw no need for a third round.
+- **Revision 4** adds SN1's results. One code review checked the harness
+  and the results: 1 blocker (NW7's outcome was stated as settled on one
+  reading of its threshold), 6 should-fixes and 5 nits, all taken.
 
 This plan owns the networking domain of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md) (step 5, "Networking").
@@ -744,25 +750,81 @@ today's aborts. The ceiling's reserve leaves room for modest work of that
 kind, and the README says to keep handlers to it. Bounding memory is the
 program's job; §7 gives HTTP's worst case.
 
-**The ceiling's formula.** It is computed once, at the first `serve`, and
-`connection_ceiling()` returns it. It is the least of these, less a reserve
-for the program's other work, and at least 1:
-- **threads:** macOS's `kern.num_taskthreads`; Linux's `RLIMIT_NPROC`,
-  `kernel.threads-max` and the cgroup's `pids.max`;
-- **descriptors:** `RLIMIT_NOFILE`, three per connection (the socket and
-  a helper's pipe);
-- **mappings,** on Linux: `vm.max_map_count`, four per connection (a fiber
-  stack and its guard, and a helper's stack and its guard).
+**The ceiling's formula,** set by SN1 ("SN1 results"). It is computed
+once, at the first `serve`, and `connection_ceiling()` returns it. Each
+term is what is left of one limit at that moment, over what one connection
+holds of it:
+- **threads,** one helper per connection:
+  - macOS: `kern.num_taskthreads`, less the process's threads;
+  - Linux: the least of `RLIMIT_NPROC` less the process's threads,
+    `kernel.threads-max` less the system's threads (`/proc/loadavg`'s
+    count), and `pids.max` less `pids.current` for the process's own
+    cgroup and each of its ancestors. The process's cgroup is named in
+    `/proc/self/cgroup`. A systemd service's `TasksMax` is on its own
+    cgroup, not on the root;
+  - on both, less the pure pool's threads when it has not started yet.
+    It starts on the first `join`, with one thread a core or
+    `BLORP_THREADS`, at most 64, the joining thread among them. So its
+    size is known before it exists;
+- **descriptors,** three per connection (the socket and a helper's cancel
+  pipe): `RLIMIT_NOFILE`, after the runtime's raise, less the descriptors
+  open;
+- **mappings,** on Linux, four per connection (a fiber stack and its guard,
+  and a helper's stack and its guard): `vm.max_map_count`, less the
+  process's mappings.
 
-The reserve is a named configuration point, `BLORP_CONNECTION_RESERVE`.
-SN1 sets it, and checks the formula against each platform's real failure
-point.
+The ceiling is the least term less `BLORP_CONNECTION_RESERVE`, and at
+least 1. The reserve is 128 connections' worth: 128 threads, 384
+descriptors and, on Linux, 512 mappings. A limit the runtime cannot read
+leaves its term out, as an unlimited one does, and N2's soft fail backs
+it.
+
+**Why each term subtracts what is in use.** A limit counts what the
+process already holds. macOS's ramp failed at 8,191 connections against a
+limit of 8,192 threads, because the main thread is one of them. On Linux,
+`kernel.threads-max` and `pids.max` also count other processes' threads.
+
+**Why the reserve is 128.** SN1 checks the terms, not the reserve. Each
+threads term was within two connections of its failure, so any reserve
+above two lands below it. 128 is a chosen margin, not a measured one. It
+covers the threads the program starts after the first `serve`, which no
+term can see:
+- an accept wait for each listener, and the termination wait, each a
+  helper while it waits;
+- console reads, and the blocking jobs a handler starts itself, such as a
+  file read, each a helper while it runs.
+
+Sends need none of it. A send job takes an idle helper, and a
+connection's helper is idle once its receive has returned. Under load,
+the helper arm ran on N plus 2 threads.
+
+The reserve is a count, not a fraction of the limit, because what it
+covers does not grow with the limit. It is 1.6% of macOS's 8,192, and the
+ceiling there is 8,062. On Linux it is 0.2% of the mappings term, which
+sets the ceiling there at 65,401.
+
+**What SN1 did not test.** Its harness reads `pids.max` at the root of
+the cgroup it sees, which in a container is the container's own. The
+own-cgroup lookup above, and the pure pool's deduction, are N2's, and N2
+tests them.
+
+**What the formula does not see.** N2's soft fail (above) is the backstop
+for each:
+- `RLIMIT_NPROC` counts every process of the user, and the process can
+  count only its own threads;
+- `kernel.threads-max` and `pids.max` change as other processes start
+  threads after the first `serve`;
+- memory and address space. Each connection reserves 16 MiB of address
+  space (a helper's stack and a fiber's, 8 MiB each). The helper's stack
+  is charged to the commit limit, so under `vm.overcommit_memory` 2 that
+  limit can come first. SN1's VM had 1; Linux's default, 0, does not
+  refuse it.
 
 **Landing 8** replaces "a helper per waiting read" with one kqueue or
 epoll poller that parks fibers on descriptors. The ceiling then counts only
 descriptors and fiber stacks. Nothing above changes for programs: connect,
-accept and receive become a readiness wait on the carrier. NW7 decides
-whether that comes before N5.
+accept and receive become a readiness wait on the carrier. Under NW7, it
+does not come before N5 (Keith, 2026-12-10, "Decisions").
 
 ### 7. The HTTP connection handler (`http_server.brp`, N5)
 
@@ -954,6 +1016,352 @@ Measured: memory per connection, wake latency and throughput.
   `build/networking/sn1/`;
 - the ceiling's formula and reserve (§6);
 - a recommendation on NW7.
+
+## SN1 results
+
+Run on 2026-12-09 and 2026-12-10 on the spike branch
+`claude/priceless-hellman-a59fe2`, which never lands. The harness is in
+`blorp/spike_sn1/` there: `write_runtime.brp`, `sn1.c`, `build.sh`,
+`sweep.sh`, `linux.sh` and `summarize.py`. The raw samples are in the main
+checkout's ignored `blorp/build/networking/sn1/`, copied from that
+worktree: `macos/` and `linux/`, and an earlier sweep in `c52b7146c/`.
+
+**The outcome: under NW7 (a), landing 8 does not come before N5.** Keith
+read the memory threshold as a cost per connection (2026-12-10,
+"Decisions"). Both readings, at default limits:
+- **Idle connections held:** 8,191 on macOS and 79,526 on Linux, against a
+  threshold of 4,000. This threshold does not trigger.
+- **Memory, read as the cost of each connection:** it does not trigger.
+  - On macOS a connection costs 33 to 35 KiB resident (41 to 43 KiB of
+    footprint) at every N.
+  - On Linux it costs 78 to 111 KiB on average from 1,000 connections up,
+    and 75 KiB at the margin.
+  - Of Linux's figure, 64 KiB is the receive buffer, which the poller arm
+    pays too. The helper model's own share is 13 to 17 KiB ("Further
+    findings").
+- **Memory, read as SN1's spec measures it** (the idle total over N, at
+  each N): it triggers on Linux. At 100 connections the average is
+  979 KiB, which is above 128 KiB; at 1,000 it is 111 KiB, which is below.
+  - Most of the 100-connection figure is a fixed 94 MiB. glibc gives
+    each of the first 47 helpers that allocates its own malloc arena
+    (eight per core). With transparent huge pages "always", each arena's
+    first 2 MiB is one resident huge page.
+  - It does not grow with N. N2 can avoid it by keeping helpers'
+    allocations off those arenas ("What N2 takes from it").
+
+So landing 8 would have come before N5 only if NW7's "per idle
+connection" meant the average at small N. Keith chose the other reading.
+
+**Two more findings sit beside the thresholds,** for Keith to weigh:
+- **systemd's default task limit:** a service gets 15% of
+  `kernel.threads-max` (`DefaultTasksMax`): under 5,000 tasks on a 4 GiB
+  host and under 2,500 on a 2 GiB one. Below about 3.3 GiB, the helper model holds fewer than 4,000
+  connections. §6's `pids.max` term sees that limit once it reads the
+  process's own cgroup. SN1 tested only a container's, whose limit is at
+  its root. It is not a default of either platform SN1 measured.
+- **Active connections:** the helper model's throughput falls five to
+  fifteenfold as connections grow, and landing 8's far less: by 34% on
+  macOS to 8,000, and not at all on Linux to 30,000. Neither NW7
+  threshold measures it. If busy servers with thousands of connections
+  matter before N5, that is an argument for NW7 (b).
+
+### How it was run
+
+**Revisions.** The runtime fragments are main `28c16bbc7`'s, unmodified,
+written by `write_runtime.brp` in a fiber program's emit order. The runtime
+last changed at `b306c91fa` (5d1).
+
+**macOS:** a MacBook Air (M4, 10 cores, 32 GiB), macOS 26.7.1 (25G241),
+Apple clang 21.0.0. Its limits:
+- `kern.num_taskthreads` 8,192, `kern.num_threads` 40,960;
+- `ulimit -n` 256 soft (launchd's default) and unlimited hard, which
+  `blorp_blocking_start` raises to `kern.maxfilesperproc`, 122,880;
+- `ulimit -u` 5,333, `ulimit -s` 8,176 KiB, 16 KiB pages,
+  `kern.ipc.somaxconn` 128.
+
+**Linux:** the arm64 CI image `blorp-ci:b6543360bec1-arm64` (glibc 2.43,
+clang 21.1.8), on Docker Desktop's VM: kernel 7.0.14-linuxkit, 6 CPUs and
+9.7 GiB. The container is made as `scripts/ci` makes a job's: `--platform
+linux/arm64`, `--network none`, user `ci` and Docker's default limits.
+`scripts/ci` runs only named jobs, so `linux.sh` makes the container. Its
+limits:
+- `ulimit -u` unlimited, `ulimit -n` 1,048,576, `ulimit -s` 8 MiB;
+- `vm.max_map_count` 262,144, `kernel.threads-max` 79,763, `pids.max`
+  max;
+- transparent huge pages "always", 4 KiB pages, `vm.overcommit_memory` 1.
+
+**Load.** Other sessions' CI containers kept the host's load average
+between 7 and 34 on 10 cores, and shared the VM. So the timings are
+noisy. Their shape across N, and the comparison between arms, which
+alternate at each N, are sounder than their values. Memory, threads,
+descriptors and failure points do not depend on load.
+
+**Commands,** from `blorp/`:
+
+```sh
+./build/blorp run spike_sn1/write_runtime.brp build/networking/sn1/gen
+spike_sn1/build.sh build/networking/sn1/gen build/networking/sn1/sn1-macos cc
+spike_sn1/sweep.sh build/networking/sn1/sn1-macos build/networking/sn1/macos "100 1000 2000 4000 8000" 9000 16000 "1000 8000"
+(cd .. && blorp/spike_sn1/linux.sh blorp/build/networking/sn1/gen blorp/build/networking/sn1/linux)
+python3 -I spike_sn1/summarize.py --plan build/networking/sn1/macos build/networking/sn1/linux
+```
+
+`linux.sh` runs the same sweep with N up to 30,000, ramps of 80,000 and
+100,000, and attribution at 1,000, 8,000 and 30,000. It also runs a
+second container with `--pids-limit 4915`, which is not a default.
+`smaps_linux.sh` records where an idle server's mappings and memory are
+(`linux/smaps/`). `profile_macos.sh` took the profile, on `c52b7146c`'s
+runtime. `summarize.py --plan` prints the platform tables below. The
+failure table and the throughput table under "Further findings" are
+written from `ramp.jsonl` and those tables.
+
+**An earlier macOS sweep,** on main `c52b7146c`'s runtime from before
+5d1, is kept in `c52b7146c/`. Its memory, threads, descriptors and failure
+points match this record's to within 0.5 KiB a connection. Its load
+average was near 5, and its throughput was higher in both arms: 139,459
+and 149,181 msg/s at 100 connections. The shape was the same: the helper
+arm's throughput falls with N, and the poller's does not.
+
+**What it measures.**
+- **Two processes.** The parent is the driver and every client. The child
+  is the server, with a controller task and a worker task per connection,
+  as `serve` would have. The parent reads the server's threads,
+  descriptors and memory from outside.
+- **The arms.**
+  - **helper:** each worker waits in a `Cancellable` job whose body is
+    N2's planned receive.
+  - **poller:** landing 8's shape. A receive that would block registers
+    its socket, one-shot, with one kqueue or epoll thread and parks. That
+    thread ends the fiber's wait and queues it through the inbox.
+- **Per connection:** the idle server less the just-started one, over N,
+  so the descriptors include the socket. RSS does not count the socket's
+  kernel memory. The slope is the marginal cost between successive N. On
+  macOS, footprint (which counts compressed pages and page tables) is
+  steadier than RSS, which the compressor can shrink.
+- **"kernel" on Linux** is the VM's kernel stacks, page tables and
+  unreclaimable slab. It is VM-wide, so it also counts the clients' ends
+  of the sockets and other containers' work.
+- **Wake latency:** one byte to a random connection, timed from the
+  client's send until the server's fiber runs. The two processes share
+  one monotonic clock through shared memory. 1,000 samples, 1 ms apart.
+- **Throughput:** every client sends 1 KiB and waits for its echo, over a
+  1 s warm-up and a 3 s window.
+- **The drain:** the controller cancels every worker, until its scope's
+  wait returns.
+- **Sends:** N2 plans each send as an `Unbounded` job, and the main tables
+  use that. `--send in-place` tries a nonblocking send first.
+- **The ramp** accepts and starts a worker per connection until something
+  fails. The server computes §6's formula at the ramp's start.
+- **The receive buffer** is 64 KiB, allocated before the first `recv`
+  and held across the wait. `--buffer released` frees it before the wait
+  and allocates it again after. `--thp off` turns transparent huge pages
+  off for the server.
+
+### macOS
+
+**helper arm** (median of 3 runs)
+
+| N | threads/conn | fds/conn | RSS/conn KiB | RSS slope KiB | footprint/conn KiB | park ms | wake µs median | wake µs p99 | drain ms | msg/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.01 | 3.02 | 33.9 | — | 42.3 | 2 | 75 | 1,957 | 3 | 65,893 |
+| 1,000 | 1.00 | 3.00 | 33.1 | 33.0 | 41.2 | 19 | 79 | 372 | 16 | 62,127 |
+| 2,000 | 1.00 | 3.00 | 33.2 | 33.4 | 41.3 | 27 | 75 | 488 | 42 | 49,029 |
+| 4,000 | 1.00 | 3.00 | 33.8 | 34.3 | 41.9 | 97 | 81 | 813 | 93 | 25,464 |
+| 8,000 | 1.00 | 3.00 | 34.9 | 36.0 | 43.0 | 222 | 83 | 1,491 | 381 | 13,584 |
+
+**poller arm** (median of 3 runs)
+
+| N | threads/conn | fds/conn | RSS/conn KiB | RSS slope KiB | footprint/conn KiB | park ms | wake µs median | wake µs p99 | drain ms | msg/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.01 | 1.02 | 17.4 | — | 21.9 | 1 | 59 | 253 | 1 | 86,522 |
+| 1,000 | 0.00 | 1.00 | 16.5 | 16.4 | 20.5 | 6 | 67 | 242 | 10 | 84,368 |
+| 2,000 | 0.00 | 1.00 | 16.4 | 16.4 | 20.5 | 14 | 60 | 356 | 22 | 88,211 |
+| 4,000 | 0.00 | 1.00 | 16.4 | 16.4 | 20.5 | 31 | 66 | 781 | 43 | 91,477 |
+| 8,000 | 0.00 | 1.00 | 16.4 | 16.4 | 20.4 | 42 | 73 | 2,110 | 97 | 57,137 |
+
+**Sends as jobs or in place first:** msg/s, and the server's threads under load
+
+| N | helper, job | helper, in place | poller, job | poller, in place |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 65,893 (102) | 77,812 (102) | 86,522 (103) | 83,210 (3) |
+| 1,000 | 62,127 (1,002) | 68,111 (1,002) | 84,368 (477) | 77,578 (3) |
+| 2,000 | 49,029 (2,002) | 47,303 (2,002) | 88,211 (322) | 78,554 (3) |
+| 4,000 | 25,464 (4,002) | 25,632 (4,002) | 91,477 (372) | 78,034 (3) |
+| 8,000 | 13,584 (8,002) | 12,934 (8,002) | 57,137 (398) | 64,787 (3) |
+
+**Idle RSS per connection by receive buffer and THP,** in KiB (send as a job)
+
+| arm | buffer | THP | N=1,000 | N=8,000 | slope |
+| --- | --- | --- | ---: | ---: | ---: |
+| helper | held | default | 33.1 | 34.9 | 35.2 |
+| helper | released | default | 32.8 | 34.7 | 34.9 |
+| poller | held | default | 16.5 | 16.4 | 16.4 |
+| poller | released | default | 16.2 | 16.2 | 16.1 |
+
+### Linux
+
+**helper arm** (median of 3 runs)
+
+| N | threads/conn | fds/conn | RSS/conn KiB | RSS slope KiB | maps/conn | kernel/conn KiB | park ms | wake µs median | wake µs p99 | drain ms | msg/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.01 | 3.02 | 979.2 | — | 3.95 | 25.6 | 22 | 66 | 225 | 1 | 110,845 |
+| 1,000 | 1.00 | 3.00 | 110.9 | 14.5 | 3.10 | 28.6 | 65 | 63 | 148 | 14 | 70,188 |
+| 2,000 | 1.00 | 3.00 | 110.7 | 110.6 | 3.07 | 31.0 | 82 | 70 | 398 | 25 | 68,116 |
+| 4,000 | 1.00 | 3.00 | 86.5 | 62.2 | 3.04 | 32.5 | 141 | 58 | 167 | 42 | 52,232 |
+| 8,000 | 1.00 | 3.00 | 86.2 | 85.9 | 3.02 | 33.5 | 291 | 71 | 618 | 124 | 20,725 |
+| 16,000 | 1.00 | 3.00 | 80.1 | 74.1 | 3.01 | 34.5 | 645 | 68 | 182 | 324 | 8,294 |
+| 30,000 | 1.00 | 3.00 | 78.1 | 75.8 | 3.00 | 35.0 | 1607 | 101 | 807 | 936 | 7,473 |
+
+**poller arm** (median of 3 runs)
+
+| N | threads/conn | fds/conn | RSS/conn KiB | RSS slope KiB | maps/conn | kernel/conn KiB | park ms | wake µs median | wake µs p99 | drain ms | msg/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.01 | 1.02 | 66.0 | — | 2.04 | 3.2 | 1 | 57 | 214 | 0 | 126,415 |
+| 1,000 | 0.00 | 1.00 | 67.7 | 67.9 | 2.00 | 7.8 | 14 | 56 | 160 | 6 | 121,783 |
+| 2,000 | 0.00 | 1.00 | 67.6 | 67.6 | 2.00 | 8.3 | 17 | 55 | 174 | 11 | 185,437 |
+| 4,000 | 0.00 | 1.00 | 68.2 | 68.7 | 2.00 | 9.0 | 27 | 52 | 131 | 40 | 184,092 |
+| 8,000 | 0.00 | 1.00 | 68.1 | 68.1 | 2.00 | 9.3 | 80 | 56 | 146 | 55 | 120,152 |
+| 16,000 | 0.00 | 1.00 | 68.1 | 68.1 | 2.00 | 9.5 | 237 | 69 | 306 | 138 | 112,002 |
+| 30,000 | 0.00 | 1.00 | 68.2 | 68.2 | 2.00 | 9.7 | 642 | 68 | 436 | 237 | 136,021 |
+
+**Sends as jobs or in place first:** msg/s, and the server's threads under load
+
+| N | helper, job | helper, in place | poller, job | poller, in place |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 110,845 (102) | 148,886 (102) | 126,415 (75) | 157,473 (3) |
+| 1,000 | 70,188 (1,002) | 114,403 (1,002) | 121,783 (70) | 139,549 (3) |
+| 2,000 | 68,116 (2,002) | 97,006 (2,002) | 185,437 (134) | 140,408 (3) |
+| 4,000 | 52,232 (4,002) | 61,709 (4,002) | 184,092 (77) | 121,967 (3) |
+| 8,000 | 20,725 (8,002) | 28,706 (8,002) | 120,152 (74) | 103,531 (3) |
+| 16,000 | 8,294 (16,002) | 11,401 (16,002) | 112,002 (116) | 90,261 (3) |
+| 30,000 | 7,473 (30,002) | 6,011 (30,002) | 136,021 (68) | 101,589 (3) |
+
+**Idle RSS per connection by receive buffer and THP,** in KiB (send as a job)
+
+| arm | buffer | THP | N=1,000 | N=8,000 | N=30,000 | slope |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| helper | held | default | 110.9 | 86.2 | 78.1 | 75.2 |
+| helper | released | default | 109.2 | 24.8 | 15.9 | 12.6 |
+| helper | held | off | 17.1 | 16.7 | 16.6 | 16.6 |
+| helper | released | off | 13.3 | 12.7 | 12.6 | 12.6 |
+| poller | held | default | 67.7 | 68.1 | 68.2 | 68.2 |
+| poller | released | default | 4.1 | 4.1 | 4.1 | 4.1 |
+| poller | held | off | 8.1 | 8.1 | 8.1 | 8.1 |
+| poller | released | off | 4.1 | 4.1 | 4.1 | 4.1 |
+
+### Failure points
+
+| platform and arm | the limit | connections held | symptom | formula: threads, descriptors, mappings | ceiling |
+| --- | --- | ---: | --- | --- | ---: |
+| macOS, helper | `kern.num_taskthreads` 8,192 | 8,191, three times | `pthread_create` EAGAIN, then the pool's abort | 8,190, 40,957, — | 8,062 |
+| macOS, poller | none reached | 16,000 | none: the ramp stops there, below the clients' 16,384 ports | | |
+| Linux, helper | `kernel.threads-max` 79,763, VM-wide | 79,526 once, 79,527 twice | `pthread_create` EAGAIN, then the pool's abort | 79,526, 349,520, 65,529 | 65,401 |
+| Linux, poller | none reached | 100,000, on 3 threads | none | | |
+| Linux, helper, `pids.max` 4,915 (not a default) | the cgroup's 4,915 tasks | 4,912, three times | `pthread_create` EAGAIN, then the pool's abort | 4,911, 349,522, 65,529 | 4,783 |
+
+- **The ceiling lands below every failure.**
+  - On macOS, and under `pids.max` 4,915, it is 129 connections short:
+    the reserve, and one more (below).
+  - On Linux it is about 14,100 short, because the mappings term binds.
+    SN1 counted 3 mappings a connection, not 4. A fiber's stack and its
+    guard are two, but glibc 2.43 keeps a helper's guard inside its
+    stack's one 8,256 KiB mapping (`linux/smaps/`). So mappings would run
+    out near 87,000, after threads. A glibc or kernel that maps the guard
+    apart takes 4, and the formula keeps 4.
+- **Each threads term was within two connections of the failure.** One
+  is the controller's idle helper: the formula counts it as in use, and
+  the first worker reuses it. On Linux, other processes' threads also
+  moved between the ramp's start and its end.
+- **No descriptor limit was reached.** The runtime's raise gives 122,880
+  on macOS and 1,048,576 on Linux, and a connection takes 3.
+- **The poller's ramps** are landing 8's limit, not the formula's.
+  Neither reached one. macOS's stops at 16,000 by choice: the earlier
+  sweep's ramp to 30,000 ran out of the clients' ephemeral ports at
+  16,267 (`EADDRNOTAVAIL`; macOS has 16,384 for every destination).
+  Linux's ended at 100,000.
+
+### Further findings
+
+- **The helper model's throughput falls with N.**
+  - At 100 connections and at the largest N, in msg/s:
+
+    | | helper | poller |
+    | --- | ---: | ---: |
+    | macOS, 100 | 65,893 | 86,522 |
+    | macOS, 8,000 | 13,584 | 57,137 |
+    | Linux, 100 | 110,845 | 126,415 |
+    | Linux, 30,000 | 7,473 | 136,021 |
+  - **The cause is the kernel locks, not `select`.** A profile on macOS
+    at 8,000 connections, on `c52b7146c`'s runtime, sampled each of 8,002
+    threads 349 times. On average 221 threads sat in `sched_yield` inside
+    `blorp_kernel_lock`: two thirds on the blocking pool's lock in
+    `blorp_blocking_helper_main`, and a third on the inbox's in
+    `blorp_kernel_queue`. Against that, 46 sat in `send` and `recv`, and
+    `select` had 349 samples in all. 5d1 left both locks and the pool's
+    loop as they were.
+  - **The park and the drain grow the same way.** At 30,000 on Linux the
+    helper arm took 1,607 ms and 936 ms, against the poller's 642 ms and
+    237 ms.
+- **Wake latency.**
+  - **The median** stays between 52 and 101 µs in both arms at every N.
+  - **The 99th percentile** grows with N on macOS, in both arms alike, to
+    1.5 to 2.1 ms at 8,000. Since both arms show it, it is not the
+    model's. In the quieter earlier sweep the slow samples recurred about
+    every 75 samples (about 90 ms), which points at the kernel's TCP
+    timers.
+  - **On Linux it stays under 1 ms** at every N.
+- **macOS's `select` grows linearly with the largest descriptor.** Over
+  five runs of the same readiness fragment, one ready wait took:
+  - 255 to 462 ns at descriptor 16;
+  - 1.35 to 2.7 µs at 8,192;
+  - 13 to 24 µs at 100,000. One run, at a load average of 17, took 99 µs.
+
+  At the helper model's limit, 8,191 connections, descriptors reach about
+  24,600, where a wait costs 3.6 to 7.5 µs. That is small beside the wake
+  latency. Linux's `poll` stays near 430 ns at any descriptor. The runs
+  are in `macos/select.jsonl`, `macos/select-rerun.jsonl` and
+  `c52b7146c/macos/select.jsonl`.
+- **Memory on Linux depends on the receive buffer and on huge pages.**
+  - **The buffer:** with transparent huge pages "always", the 64 KiB
+    buffer held across the wait is resident whether bytes come or not.
+    That holds in both arms.
+  - **The arenas:** the helper arm's malloc arenas add a fixed 94 MiB (see
+    the outcome): 47 mappings of 2 MiB, each one huge page
+    (`linux/smaps/`). Blorp's allocator is `malloc` outside diagnostics,
+    so N2's real receive pays the same.
+  - **The result:** released before the wait, the helper arm costs
+    12.6 KiB a connection at the margin and the poller 4.1 KiB, against
+    75 and 68 held.
+  - **macOS** is unaffected: an untouched buffer is not resident there.
+  - **Kernel memory,** VM-wide, rose 26 to 35 KiB a connection in the
+    helper arm and 3 to 10 KiB in the poller's. Both include the clients'
+    ends of the sockets and other containers' work. The difference, about
+    25 KiB, is mostly the helpers' kernel stacks.
+- **Sends.**
+  - As jobs, sends start helpers under load in the poller arm: 68 to 477
+    threads.
+  - In place first, the poller arm runs on 3 threads. But every send's
+    system call is then the carrier's, and from 2,000 connections up it
+    was slower at every N but one.
+  - In the helper arm, a send job takes the helper its receive left idle,
+    so the arm ran on N plus 2 threads under load.
+
+### What N2 takes from it
+
+- **§6's formula,** with `BLORP_CONNECTION_RESERVE` at 128.
+- **No receive buffer held across the wait.** Allocate it after
+  readiness, or free it before the wait. Held, it costs 64 KiB of every
+  idle connection under huge pages "always", which is Docker Desktop's
+  VM's setting and RHEL's default.
+- **The arenas' fixed cost:** up to eight per core, at 2 MiB each under
+  huge pages "always". That is 96 MiB at 6 cores and 1 GiB at 64. N2
+  either keeps helpers' allocations off malloc's per-thread arenas, or
+  states the cost in the README. Kept off, the cost no longer depends on
+  how NW7's threshold is read.
+- **Sends stay jobs,** as planned. Landing 8 measures in place first
+  again, since it moves the waits but not the sends.
+- **The README** names systemd's `TasksMax` next to
+  `connection_ceiling()`.
 
 ## Probes
 
@@ -1202,8 +1610,9 @@ also run TSan.
   reach today's aborts. The ceiling's reserve and the README are the
   mitigation, and landing 8 shrinks the problem.
 - **One carrier.** A CPU-heavy `answer` stalls every connection (§7).
-- **macOS `select`** costs grow with the largest descriptor. SN1 measures
-  it, and landing 8 removes it.
+- **macOS `select`** costs grow with the largest descriptor: 3.6 to
+  7.5 µs a wait at the helper model's limit ("SN1 results"). Landing 8
+  removes it.
 - **One signal handler for two owners.** The terminal's restore and N4's
   record must compose (§4). Both run in signal context, so N4 gets its own
   soundness review.
@@ -1236,8 +1645,10 @@ Each comes later, on a named need:
 - [x] A second soundness round checked the three blocker fixes, and its
       findings are taken (revision 3).
 - [x] Keith's answers to NW1 to NW7 are recorded under "Decisions".
-- [ ] SN1's results are recorded, with the ceiling's formula and NW7's
-      outcome.
+- [x] SN1's results are recorded, with the ceiling's formula and NW7's
+      outcome under each reading of its memory threshold.
+- [x] Keith says which reading NW7's memory threshold meant: a cost per
+      connection (2026-12-10).
 - [x] `NEXT.md` has an entry that points here.
 - [ ] The goal program, two listeners with a drain on SIGTERM and SIGINT,
       runs as an e2e test on macOS and Linux against a C client.
@@ -1369,3 +1780,15 @@ since neither waits on a socket. That takes two kinds of helper out of
 - **NW7 (a):** landing 8 comes before N5 if SN1 shows fewer than 4,000
   idle connections, or more than 128 KiB resident per idle connection, on
   either platform at default limits.
+  - **SN1, 2026-12-10** ("SN1 results"): the helper model holds 8,191
+    idle connections on macOS and 79,526 on Linux. Read as a cost per
+    connection, its memory is under 128 KiB: up to 35 KiB on macOS, and 78
+    to 111 KiB on Linux from 1,000 connections up. Read as the idle total
+    over N, Linux's 100-connection run averages 979 KiB, because of a
+    fixed 94 MiB of malloc arenas. Landing 8 comes before N5 on the second
+    reading only.
+  - **Keith, 2026-12-10:** "Per connection". The threshold is a cost per
+    connection, so NW7 (a) does not trigger and landing 8 does not come
+    before N5. The throughput finding ("SN1 results") stays on record as
+    the case for revisiting NW7 if busy servers with thousands of
+    connections matter sooner.

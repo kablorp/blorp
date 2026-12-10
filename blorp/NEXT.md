@@ -457,8 +457,17 @@ done.
       per connection under a bound and a process-wide ceiling;
     - `wait_for_termination` (SIGTERM and SIGINT) raced in `first:`;
     - `http_handler`'s whole-body exchanges.
-  - **Next:** spike SN1, which measures the helper model's limit and
-    settles NW7, and N1, which is pure and can land beside landing 5.
+  - **Spike SN1 ran on 2026-12-10** ("SN1 results", revision 4).
+    - **The helper model holds** 8,191 idle connections on macOS and
+      79,526 on Linux.
+    - **Memory:** up to 35 KiB resident per connection on macOS. On
+      Linux it is 78 to 111 KiB from 1,000 connections up, and 979 KiB
+      on average at 100, from a fixed 94 MiB of malloc arenas.
+    - **It set §6's ceiling formula,** with
+      `BLORP_CONNECTION_RESERVE` at 128.
+  - **NW7 settled:** Keith read its 128 KiB threshold as a cost per
+    connection (2026-12-10), so landing 8 does not come before N5.
+  - **Next:** N1, which is pure and can land beside landing 5, and N2.
     N3 waits for 5e, 5g and 5k; N4 for 5e, and for N3 only for its e2e
     test.
 
