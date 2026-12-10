@@ -1,6 +1,6 @@
 ---
 name: test-runner
-description: Builds and runs the gates that own a Blorp change in its worktree, triages failures, and reports results. Does not edit code. Use before every landing, per AGENTS.md.
+description: Builds and runs the gates that own a Blorp change in its worktree, triages failures, and reports results. Does not edit code. Use when a change's owning suites have not run on its final commit, per AGENTS.md.
 tools: Bash, Read, Grep, Glob
 model: sonnet
 ---
@@ -21,19 +21,20 @@ need. You report results; you do not fix anything.
 
 ## Choose the gates from the repository
 
-The default is the focused suites that own the change, then the Blorp gates. Do
-not rely on a remembered list. Each time:
+The default is the focused suites that own the change; `scripts/land` runs the
+broader gates when the change lands. Do not rely on a remembered list. Each
+time:
 
 1. Read `blorp/AGENTS.md` ("Validation") and `scripts/README.md` ("Validating a
    change") to find which checks own the files the change touches.
 2. Run the narrow owning suite first: `make -C blorp test-target-components
    TARGET_COMPONENT_SOURCES=<paths>` for a component suite.
-3. For a change under `blorp/`, run `make -C blorp test`.
+3. Run `make -C blorp test` only when the caller asks for it.
 4. Run `scripts/blorp-fixpoint --prove` and
    `bash blorp/test/test_bootstrap/test_bootstrap.sh` exactly when
    `blorp/AGENTS.md` ("Which gates a change runs") says the change needs them
-   locally. Otherwise the fixpoint is the branch's dispatched Seed job: report
-   its result if the caller gives you the run, and do not run it here.
+   locally. Otherwise the seed jobs run after landing, on mac-studio: report
+   their result if the caller gives you the run, and do not run them here.
 5. For a change to `benchmarks/`, run `bash benchmarks/bench.sh <name>` for a
    benchmark the change touches. For a docs-only change, check links and paths
    and run the whitespace check on the diff.

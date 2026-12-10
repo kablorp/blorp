@@ -544,6 +544,9 @@ done.
   - **Landed:** L5, `scripts/land`: the before-landing jobs, both
     pushes, and the after-landing run detached on mac-studio, whose
     last job publishes the release.
+  - **Gates:** `make -C blorp test` is no longer a required gate
+    (2026-12-09). A change runs its owning suites before review, and
+    `scripts/land` runs the before-landing jobs.
   - **Next:** none planned. L6, hosted CI on GitLab or GitHub, waits
     until it is wanted.
 

@@ -15,9 +15,10 @@ This directory holds the shell entrypoints for building and proving Blorp:
 ## Validating a change
 
 [`blorp/AGENTS.md`](../blorp/AGENTS.md), "Which gates a change runs", says
-which of `make -C blorp test`, `scripts/blorp-fixpoint --prove` and
-`bash blorp/test/test_bootstrap/test_bootstrap.sh` a change runs, and when the
-gates run again; it owns the rest of the validation rules too.
+which suites a change runs before review, what `scripts/land` runs when it
+lands, and when `scripts/blorp-fixpoint --prove` and
+`bash blorp/test/test_bootstrap/test_bootstrap.sh` run; it owns the rest of
+the validation rules too.
 
 `scripts/ci` runs the Linux jobs, each in its own container made from
 `ci-image/Dockerfile` as the tested commit has it: `make -C blorp test` on

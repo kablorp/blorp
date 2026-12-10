@@ -305,10 +305,10 @@ building a workaround without reassessing the task with the user.
 ## Commands, Validation And Repository Boundaries
 
 [`blorp/AGENTS.md`](blorp/AGENTS.md) owns them: the build and test commands,
-which gates a change runs, and the test layout. `make -C blorp test` is the
-default gate. Iterate with the narrowest test that exercises the change, then run
-the broader gates before review. Keep large dumps and gate logs on disk and share
-the relevant excerpt and the path.
+which gates a change runs, and the test layout. Iterate with the narrowest test
+that exercises the change, and run the suites that own it before review;
+`scripts/land` runs the broader gates when it lands. Keep large dumps and gate
+logs on disk and share the relevant excerpt and the path.
 
 A reviewed change lands with `scripts/land`, run from its worktree on the squashed
 commit. It runs the before-landing jobs, pushes the commit to `main` on mac-studio

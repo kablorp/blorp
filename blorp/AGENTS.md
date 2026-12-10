@@ -111,8 +111,8 @@ bash benchmarks/bench.sh <name>           # cross-language speed table (see benc
 ```
 
 Run `blorp/build/blorp format <files>`, which `make -C blorp compiler` builds,
-on the `.brp` files you changed before committing them; `make -C blorp test`
-fails on any unformatted file.
+on the `.brp` files you changed before committing them; the landing's format
+check, `make -C blorp format-check`, fails on any unformatted file.
 Do not run `blorp format blorp`: it would rewrite the generated, unformatted
 `blorp/build/generated/embedded_library.brp`.
 
@@ -250,7 +250,11 @@ measurements as proxies and say what they omit.
 **Which gates a change runs.** This paragraph is the one statement of the rule;
 other documents point here.
 
-- `make -C blorp test` runs for every change under `blorp/`.
+- Before review, a change under `blorp/` runs the suites that own it.
+  `make -C blorp test` is not required: the landing's before-landing jobs
+  run the format check, the components and the platform e2e here, and the
+  language fixtures run only on Linux, after landing, so a fixture that
+  fails only on macOS is not caught before landing.
 - `scripts/land` runs the CI jobs around every landing (`CI_PLAN.md`, C3 to
   C5). Before it lands a commit, it runs the before-landing jobs: natively
   here, the format check, the components and the platform e2e; and
@@ -277,16 +281,13 @@ other documents point here.
 - A docs-only change needs link and path checks and `git diff --check`, not a
   compiled gate.
 
-While iterating, the implementer runs the narrow suites that own the change.
-The full gates run once, on the landing branch, and their logs are the evidence
-that review and landing cite. If main moves before the push, replay the
-commits. Re-run the gates only when main's new commits touch `blorp/src/`,
-`blorp/standard_library/` or a file this change also touches; otherwise
-`git diff <gated commit> HEAD -- blorp/src blorp/standard_library` showing no
-change is the evidence. Code review applies to every change, and the reviewer
-checks that evidence. A test-runner runs the gates only when they have not
-run on the final commit: the logs are missing or incomplete, or the code
-changed after gating.
+While iterating, the implementer runs the narrow suites that own the change,
+and their logs are the evidence that review cites. Code review applies to
+every change, and the reviewer checks that evidence. A test-runner runs the
+owning suites only when they have not run on the final commit: the logs are
+missing or incomplete, or the code changed after they ran. `scripts/land`
+runs the before-landing jobs on every attempt, after any rebase, so a landing
+re-runs nothing by hand when main moves.
 
 Archiving a chat can also archive its managed worktrees. Git snapshots exclude
 ignored build evidence. Before archiving, preserve and verify every artifact
