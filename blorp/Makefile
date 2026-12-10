@@ -23,6 +23,15 @@ BLORP_COMPILER_C := blorp/build/blorp.c
 # Debug with TEST_COMPILER_FLAGS=-O0.
 TEST_COMPILER_FLAGS := -O2
 TEST_COMPILER_LIBRARIES := -lm -lpthread
+# A folder of test compilers and drivers already built: the test compiler's
+# and the driver's C builds reuse one when the same command meets the same C
+# (scripts/cached-link; TEST_SPEED_PLAN.md, T7). Empty, the default, builds
+# every time. A cache also needs BLORP_LINK_TOOLCHAIN, which names the C
+# toolchain; scripts/ci passes its job image's ID. Unlike the paths above,
+# both are read from the environment.
+BLORP_LINK_CACHE ?=
+BLORP_LINK_TOOLCHAIN ?=
+CACHED_LINK = scripts/cached-link "$(BLORP_LINK_CACHE)" "$(BLORP_LINK_TOOLCHAIN)"
 # Stack probing, for every C build of a program that may run fibers or threads:
 # a frame larger than a page touches each page as it grows, so a frame larger
 # than the guard below a fiber's or pool thread's stack faults in the guard
@@ -166,7 +175,8 @@ build-test-driver:
 		mkdir -p "$(TEST_DRIVER_DIRECTORY)"; rm -f "$(TEST_DRIVER)"; \
 		BLORP_LEAK_CHECK=strict "$$compiler_path" compile blorp/test/driver/driver.brp \
 			--library-root blorp/standard_library -o "$(TEST_DRIVER).c"; \
-		"$$cc_path" -std=c11 -Wall -Wextra -Werror -pedantic -O0 \
+		$(CACHED_LINK) "$(TEST_DRIVER).c" "$(TEST_DRIVER)" -- \
+			"$$cc_path" -std=c11 -Wall -Wextra -Werror -pedantic -O0 \
 			-fsanitize=undefined -fno-sanitize-recover=all \
 			-DBLORP_MEMORY_DIAGNOSTICS=1 "$(TEST_DRIVER).c" -o "$(TEST_DRIVER)" $(TEST_COMPILER_LIBRARIES)
 
@@ -188,7 +198,8 @@ test-compiler: generate-compiler
 link-test-compiler:
 	@echo 'Link $(BLORP_TEST_COMPILER)'
 	@cd .. && mkdir -p "$$(dirname "$(BLORP_TEST_COMPILER)")" \
-		&& "$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
+		&& $(CACHED_LINK) "$(BLORP_COMPILER_C)" "$(BLORP_TEST_COMPILER)" -- \
+			"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
 			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(TEST_COMPILER_LIBRARIES)
 
 # Runs TEST_SHARDS drivers in the mode $(1), each with its shard and then the

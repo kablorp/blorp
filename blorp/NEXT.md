@@ -550,6 +550,9 @@ done.
   - **Landed:** T4a, shards (Keith, 2026-12-09, "Measure, then shards"):
     Make runs four drivers on the components and on each e2e group at once
     (the plan's "T4a").
+  - **Landed:** T7, the CI test compiler cache: the test lanes and `tsan`
+    reuse a test compiler or driver built from the same C (the plan's
+    "T7 design").
   - **Next:** T4b, `concurrently` in the driver in place of the shards,
     once concurrency landing 5 brings it. Keith skipped T1b, the
     Seed workflow's diagnostic compiler at `-O2`, on T1's CI numbers

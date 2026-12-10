@@ -1,0 +1,75 @@
+#!/bin/bash
+# Runs a C compiler COMMAND that builds OUTPUT from SOURCE, or reuses the binary
+# that the same command built from the same SOURCE bytes before
+# (blorp/TEST_SPEED_PLAN.md, T7):
+#
+#   scripts/cached-link CACHE TOOLCHAIN SOURCE OUTPUT -- COMMAND...
+#
+# With CACHE empty it only runs COMMAND, so a build without a cache is exactly
+# the command. Otherwise an entry's name is the SHA-256 of TOOLCHAIN, COMMAND's
+# words and SOURCE's bytes, so a hit is the same build by construction.
+# TOOLCHAIN names everything else the build reads: the C compiler, its headers
+# and its libraries. scripts/ci passes its Docker image's ID, since the image
+# fixes all three. SOURCE must include nothing but the toolchain's headers, as
+# the compiler's C and the driver's C do.
+#
+# Entries arrive by rename, so a reader never sees half of one, and a failure
+# to read or store an entry falls back to the build.
+set -euo pipefail
+
+# Entries are reused by the after-landing run of the commit that stored them,
+# within the hour, and by later commits that leave the C alone, each of which
+# renews the entry it reuses. An entry unused for a day is dead.
+UNUSED_MINUTES=$((24 * 60))
+# The prefix marks the script's own files, so pruning touches nothing else.
+# Its version changes whenever what the key covers does, so that no old entry
+# answers a new key.
+ENTRY_PREFIX=cached-link-v1-
+
+usage() {
+    echo "usage: scripts/cached-link CACHE TOOLCHAIN SOURCE OUTPUT -- COMMAND..." >&2
+    exit 2
+}
+
+[ "$#" -ge 6 ] && [ "$5" = -- ] || usage
+cache=$1 toolchain=$2 source=$3 output=$4
+shift 5
+if [ -z "$cache" ]; then
+    exec "$@"
+fi
+if [ -z "$toolchain" ]; then
+    echo "cached-link: a cache needs its toolchain's identity, or one toolchain's build could answer another's" >&2
+    exit 2
+fi
+
+if command -v sha256sum > /dev/null; then sha256=(sha256sum); else sha256=(shasum -a 256); fi
+digest() { "${sha256[@]}" | cut -d ' ' -f 1; }
+# The source is hashed apart from the words, so no source bytes can read as a word.
+source_digest=$(digest < "$source")
+key=$(printf '%s\0' "$toolchain" "$@" "$source_digest" | digest)
+entry=$cache/$ENTRY_PREFIX$key
+
+# A hit renews the entry's age and copies it into place. An empty or
+# non-executable entry is not one.
+if [ -s "$entry" ] && [ -x "$entry" ]; then
+    if touch "$entry" 2> /dev/null && cp -p "$entry" "$output.cached" 2> /dev/null \
+        && mv "$output.cached" "$output"; then
+        echo "cached-link: reused $output"
+        exit 0
+    fi
+    rm -f "$output.cached"
+    echo "cached-link: could not reuse $entry; building instead" >&2
+fi
+
+"$@"
+# Jobs in separate containers can share a process ID, so the temporary file
+# comes from mktemp, which never opens one that exists.
+temporary=
+if mkdir -p "$cache" 2> /dev/null \
+    && temporary=$(mktemp "$entry.XXXXXX" 2> /dev/null) \
+    && cp -p "$output" "$temporary" 2> /dev/null && mv "$temporary" "$entry"; then
+    find "$cache" -maxdepth 1 -type f -name "$ENTRY_PREFIX*" -mmin "+$UNUSED_MINUTES" -delete 2> /dev/null || true
+else
+    [ -z "$temporary" ] || rm -f "$temporary"
+    echo "cached-link: could not store $output in $cache; the build itself passed" >&2
+fi

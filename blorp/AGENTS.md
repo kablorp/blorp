@@ -122,6 +122,10 @@ The compiler embeds the standard library through that generated module, which
 needs `make -C blorp build/generated/embedded_library.brp` beforehand. Tests
 and the build pass `--library-root blorp/standard_library`, so they test the
 library on disk; the freshness test fails when the module is stale.
+With `BLORP_LINK_CACHE` and `BLORP_LINK_TOOLCHAIN` in the environment, the
+test compiler's and the driver's C builds reuse a binary that the same command
+built from the same C (`scripts/cached-link`). `scripts/ci` sets them in its
+test lanes; a build here leaves them unset and compiles every time.
 
 **Tests.** Compiler tests are Blorp `TestSuite`s, not a test `main` or Python.
 The one sanctioned shell test is

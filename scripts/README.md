@@ -32,6 +32,13 @@ job, with all of `make test`: the amd64 lane, the bootstrap test and the
 seed jobs run only then. A job gets the commit through
 `git archive` and builds the compiler from the pinned seed, which it reads,
 with no network, from the seed store of the machine that runs Docker.
+The test lanes and the ThreadSanitizer job also mount that machine's
+`~/blorp-link-cache` read-write, where `cached-link` keeps the test
+compilers and drivers they build: a later job that builds one from the same
+C with the same command and image copies it instead
+([`TEST_SPEED_PLAN.md`](../blorp/TEST_SPEED_PLAN.md), T7). The image's
+user, uid 1001, must be able to write it, as Docker Desktop on macOS allows.
+Deleting the folder is always safe; it costs one rebuild per lane.
 `--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
 NAME` picks jobs; `scripts/ci --help` has the rest. Each run records its
 logs, `summary.txt` and `status` under `build/ci/`, and `scripts/ci status`

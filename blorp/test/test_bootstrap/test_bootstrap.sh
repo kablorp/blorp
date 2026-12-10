@@ -20,6 +20,9 @@ printf '%s\n' '-- stub package example' >"$fixture/blorp/packages/stub/examples/
 if [ -f "$repo_root/scripts/blorp-compiler-bootstrap" ]; then
 	cp "$repo_root/scripts/blorp-compiler-bootstrap" "$fixture/scripts/"
 fi
+cp "$repo_root/scripts/cached-link" "$fixture/scripts/"
+# The recipes build without a cache unless a test names one.
+unset BLORP_LINK_CACHE BLORP_LINK_TOOLCHAIN
 resolver="$fixture/scripts/blorp-compiler-bootstrap"
 passed=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -571,6 +574,48 @@ for failure_kind in driver-compile driver-link driver-run; do
 	pass "a $failure_kind failure stops every test target and fails it"
 done
 unset TEST_DRIVER_COMPILE_STATUS TEST_CC_STATUS TEST_DRIVER_STATUS
+
+# With a cache (TEST_SPEED_PLAN.md, T7), a build that repeats an earlier one's
+# toolchain, command and C copies its binary in place of compiling.
+link_cache="$scratch/link cache"
+links_with_cache() {
+	: >"$TEST_CC_LOG"
+	BLORP_LINK_CACHE="$link_cache" BLORP_LINK_TOOLCHAIN="${toolchain:-image one}" \
+		make -s -C "$fixture/blorp" "$@" BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" \
+		|| { cat "$scratch/make.stderr" >&2; fail "$* with a cache"; }
+	grep -c '^link:' "$TEST_CC_LOG" || true
+}
+test_compiler="$fixture/blorp/build/blorp-test"
+[ "$(links_with_cache link-test-compiler)" = 1 ] || fail 'the first link with a cache did not compile'
+rm "$test_compiler"
+[ "$(links_with_cache link-test-compiler)" = 0 ] || fail 'a repeated link compiled again'
+grep -Fxq '# memory diagnostics: 1' "$test_compiler" || fail 'a reused link left no diagnostic test compiler'
+[ "$(links_with_cache link-test-compiler TEST_COMPILER_FLAGS=-O1)" = 1 ] || fail 'changed flags reused a link'
+[ "$(toolchain='image two' links_with_cache link-test-compiler)" = 1 ] || fail 'another toolchain reused a link'
+printf '/* changed */\n' >>"$fixture/blorp/build/blorp.c"
+[ "$(links_with_cache link-test-compiler)" = 1 ] || fail 'changed C reused a link'
+reset_driver_logs
+[ "$(links_with_cache build-test-driver)" = 1 ] && [ "$(links_with_cache test-e2e-platform TEST_SHARDS=1)" = 0 ] \
+	|| fail 'a repeated driver build compiled again'
+grep -q '^driver:e2e-platform:' "$TEST_DRIVER_LOG" || fail 'a reused driver did not run'
+# An entry unused for a day goes at the next store; other files stay.
+touch -t 200101010000 "$link_cache/cached-link-v1-old" "$link_cache/not an entry"
+printf '/* changed again */\n' >>"$fixture/blorp/build/blorp.c"
+links_with_cache link-test-compiler >/dev/null
+[ ! -e "$link_cache/cached-link-v1-old" ] && [ -e "$link_cache/not an entry" ] || fail 'pruning missed an old entry or took another file'
+# An empty or non-executable entry is a miss, a cache that cannot be written
+# still builds, and a failed build fails and stores nothing.
+for entry in "$link_cache"/cached-link-v1-*; do : >"$entry"; done
+chmod a-w "$link_cache"
+[ "$(links_with_cache link-test-compiler)" = 1 ] || fail 'an empty entry was reused'
+grep -Fq 'could not store' "$scratch/make.stderr" || fail 'an unwritable cache was not reported'
+chmod u+w "$link_cache"
+links_with_cache link-test-compiler >/dev/null && chmod a-x "$link_cache"/cached-link-v1-*
+[ "$(links_with_cache link-test-compiler)" = 1 ] || fail 'a non-executable entry was reused'
+if TEST_CC_STATUS=42 BLORP_LINK_CACHE="$scratch/unused cache" BLORP_LINK_TOOLCHAIN=image make -s -C "$fixture/blorp" \
+	link-test-compiler BLORP_CC="$tools/fake cc" >/dev/null 2>&1 || [ -e "$scratch/unused cache" ]; then fail 'a failed build passed or stored an entry'; fi
+expect_failure "toolchain's identity" env BLORP_LINK_CACHE="$link_cache" make -s -C "$fixture/blorp" link-test-compiler BLORP_CC="$tools/fake cc"
+pass 'with a cache, the test compiler and driver builds reuse only the same toolchain, command and C'
 
 for target in test-target-components test-e2e; do
 	expect_failure 'missing Blorp test compiler' make -s -C "$fixture/blorp" "$target" BLORP_TEST_COMPILER=missing-compiler

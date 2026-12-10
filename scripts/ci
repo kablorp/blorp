@@ -10,7 +10,9 @@
 # daemon on another machine (--host NAME, reached as DOCKER_HOST=ssh://NAME)
 # works like the local one. Each job builds the compiler from the pinned seed,
 # which it finds in the seed store of the machine that runs Docker
-# (~/blorp-seeds there, or BLORP_CI_SEED_STORE), mounted read-only. Jobs run
+# (~/blorp-seeds there, or BLORP_CI_SEED_STORE), mounted read-only. The test
+# lanes and tsan reuse a test compiler or driver that an earlier job built from
+# the same C (scripts/cached-link), from a cache beside the seed store. Jobs run
 # with no network.
 #
 # A run is the before-landing run, or with --after the after-landing run
@@ -65,6 +67,11 @@ jobs_table=(
 before_landing_jobs="linux-arm64-clang linux-arm64-gcc tsan"
 records_dir=$root/build/ci
 seed_store_name=blorp-seeds
+# The test compilers and drivers that scripts/cached-link keeps, on the same
+# machine as the seed store (~/blorp-link-cache there, or BLORP_CI_LINK_CACHE).
+# The test lanes and tsan mount it read-write; the seed jobs and bootstrap do
+# not see it. Deleting it costs only rebuilds.
+link_cache_name=blorp-link-cache
 image_repository=blorp-ci
 
 usage() {
@@ -156,9 +163,13 @@ if [ -n "$host" ]; then
     store_home=$(ssh -o BatchMode=yes "$host" 'printf %s "$HOME"') || die "cannot reach $host over ssh"
     seed_store=${BLORP_CI_SEED_STORE:-$store_home/$seed_store_name}
     ssh -o BatchMode=yes "$host" test -d "'$seed_store'" || die "no seed store at $seed_store on $host"
+    link_cache=${BLORP_CI_LINK_CACHE:-$store_home/$link_cache_name}
+    ssh -o BatchMode=yes "$host" mkdir -p "'$link_cache'" || die "cannot make $link_cache on $host"
 else
     seed_store=${BLORP_CI_SEED_STORE:-$HOME/$seed_store_name}
     [ -d "$seed_store" ] || die "no seed store at $seed_store"
+    link_cache=${BLORP_CI_LINK_CACHE:-$HOME/$link_cache_name}
+    mkdir -p "$link_cache" || die "cannot make $link_cache"
 fi
 docker info > /dev/null 2>&1 || die "Docker is not running${host:+ on $host}"
 
@@ -232,14 +243,22 @@ JOB
 
 run_job() {
     local name=$1 platform=$2 cc=$3 kind=$4 container=$5 start status kept
+    local image=$image_repository:$image_tag-${platform#linux/} cache_arguments=()
     start=$(date +%s)
     status=0
     {
+        # The image's ID names the toolchain in the cache's keys, since the
+        # image fixes the compilers, their headers and their libraries.
+        case $kind in
+            test | test-before-landing | tsan)
+                cache_arguments=(--volume "$link_cache:/link-cache" --env BLORP_LINK_CACHE=/link-cache
+                    --env BLORP_LINK_TOOLCHAIN="$(docker image inspect --format '{{.Id}}' "$image")") ;;
+        esac
         docker create --name "$container" --platform "$platform" --network none \
             --env BLORP_CC="$cc" --env BLORP_CI_COMMIT="$commit" \
             --env BLORP_CI_COMMIT_DATE="$commit_date" \
-            --volume "$seed_store:/seeds:ro" \
-            "$image_repository:$image_tag-${platform#linux/}" bash /ci-job "$kind" > /dev/null \
+            --volume "$seed_store:/seeds:ro" ${cache_arguments[@]+"${cache_arguments[@]}"} \
+            "$image" bash /ci-job "$kind" > /dev/null \
             && git archive --prefix=src/ "$commit" | docker cp - "$container:/" \
             && docker cp "$record/ci-job" "$container:/ci-job" \
             && docker start --attach "$container"

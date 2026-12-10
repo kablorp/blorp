@@ -21,6 +21,8 @@ The landings:
   first (Keith, 2026-12-09; see [T4a](#t4a-shards-now-keith-2026-12-09)),
   and it has landed: see [T4a results](#t4a-results). Route (b) replaces
   it once concurrency landing 5 brings `concurrently`.
+- **T7:** the CI test compiler cache, a mechanism Keith approved on
+  2026-12-10. It has landed: see [T7 design](#t7-design) and its results.
 
 Keith skipped T1b, the Seed workflow's diagnostic compiler at `-O2`, on
 T1's CI numbers (2026-12-01). T4b, `concurrently`, is next.
@@ -1023,6 +1025,121 @@ every `make compiler`.
   with GCC.
 - **Costs:** a mechanism, and a cache volume that the jobs share. A hit is the
   same build by construction, as with T2, because the key is the input bytes.
+
+#### T7 design
+
+The two whole-program builds that a test lane repeats on every run are single
+C compiler calls in `blorp/Makefile`: `link-test-compiler`, which compiles the
+compiler's C, and the C step of `build-test-driver`. Both go through a new
+script, `scripts/cached-link`, which does nothing unless a cache is named:
+
+```make
+# BLORP_LINK_CACHE and BLORP_LINK_TOOLCHAIN come from the environment; empty,
+# the default, builds every time.
+CACHED_LINK = scripts/cached-link "$(BLORP_LINK_CACHE)" "$(BLORP_LINK_TOOLCHAIN)"
+
+link-test-compiler:
+	@echo 'Link $(BLORP_TEST_COMPILER)'
+	@cd .. && mkdir -p "$$(dirname "$(BLORP_TEST_COMPILER)")" \
+		&& $(CACHED_LINK) "$(BLORP_COMPILER_C)" "$(BLORP_TEST_COMPILER)" -- \
+			"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
+			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(TEST_COMPILER_LIBRARIES)
+```
+
+`build-test-driver` wraps its C step the same way, with the driver's C as the
+source. With no cache, `scripts/cached-link` runs the command and nothing
+else. With one, it works like this:
+
+- **The key.** An entry's name is the SHA-256 of the toolchain's identity,
+  the command's words and the source's SHA-256. The toolchain's identity
+  stands for everything else the build reads, the C compiler and its headers
+  and libraries, so `scripts/ci` passes its job image's Docker ID. The words
+  hold the compiler's name, the flags and both paths. The source's own hash
+  keeps its bytes from reading as words. Both sources include only system
+  headers. A version in the entries' prefix, `cached-link-v1-`, changes when
+  what the key covers does.
+- **A hit** is an entry that is not empty and is executable. It is touched,
+  which renews its age, copied in beside the output and renamed over it.
+- **A miss** runs the command. A failed build stops there and stores
+  nothing. A passing one is copied into a `mktemp` file in the cache, since
+  two containers can run the same process ID, and renamed into place, so a
+  reader never sees half an entry. Then the entries unused for a day are
+  pruned.
+- **A failure** to read or store an entry falls back to the build. A failure
+  to store prints a line and passes.
+
+`scripts/ci` keeps one cache folder on the machine that runs Docker,
+`~/blorp-link-cache` (or `BLORP_CI_LINK_CACHE`), beside the seed store, and
+creates it, there over ssh with `--host`. It mounts the folder read-write at
+`/link-cache` into the test lanes and `tsan`, with `BLORP_LINK_CACHE` and
+`BLORP_LINK_TOOLCHAIN` in their environment. The seed jobs and `bootstrap`
+get neither. Because the toolchain is in the key, one folder serves every
+image, and pruning covers all of it.
+
+- **Probed:** on this Mac's Docker Desktop, the image's user `ci` (uid 1001)
+  creates, renames and touches files in a host folder mounted this way, and a
+  second container touches and copies them; the host sees them as its own
+  user's.
+- **The writable mount** weakens what CI_PLAN made of a job: a job can now
+  change state that later jobs read. Its jobs are our own commits, and in
+  them only `scripts/cached-link` names the folder, and writes a whole entry
+  only after its own build passed. A stray deletion costs a miss, and an
+  empty entry is not reused. The review's other option, a read-only mount
+  with the host storing a passing job's binaries, would have to carry them
+  to the Docker host when `scripts/ci` runs elsewhere, as the before-landing
+  run does, and did not seem worth that. Deleting the folder clears any
+  doubt and costs one rebuild per lane.
+- **Size:** the test compiler is about 10.6 MB and the driver 28.8 MB on
+  this Mac. Three toolchains (Clang and GCC on arm64, GCC on amd64) store at
+  most six entries a landing, about 120 MB, when both C files change. At 17
+  landings a day and a day's life, that is about 2 GB at most on mac-studio.
+- **Where it hits:**
+  - an after-landing run tests the commit its before-landing run tested, so
+    its arm64 lanes and `tsan` find both binaries;
+  - a commit whose compiler C and driver C match an earlier run's hits in
+    every lane, including amd64, whose test compiler build takes 270 s
+    emulated;
+  - the Clang lane and `tsan` share an image and run at once, so on a miss
+    both build, as today.
+- **Not changed:** the seed jobs build their compilers themselves, as the
+  qualification requires, and the native jobs that `scripts/land` runs here
+  use no cache.
+- **Tests,** in `blorp/test/test_bootstrap/test_bootstrap.sh`, whose fake C
+  compiler logs each call, run with the cache variables unset unless a test
+  sets them:
+  - with no cache, each target compiles exactly as before (the existing
+    tests);
+  - with a cache, a second `link-test-compiler` from the same C compiles
+    nothing and puts the diagnostic test compiler back in place;
+  - changed flags, another toolchain and changed C each compile again;
+  - a repeated `build-test-driver` compiles nothing, and its driver runs;
+  - a store prunes an entry unused for a day and leaves other files;
+  - an empty or non-executable entry is a miss, and an unwritable cache
+    builds, passes and says so;
+  - a failed build fails and stores nothing;
+  - a cache with no toolchain's identity is refused.
+
+  Seven broken copies of the script each fail one of these: one that never
+  reuses, one whose key leaves out the toolchain, one that leaves out the
+  words, one that reuses an empty entry, one that reuses a non-executable
+  one, one that passes a failed build, and one that prunes other files.
+- **Ceilings:** `scripts/cached-link` 75 lines, `blorp/Makefile` +12,
+  `scripts/ci` +25, the bootstrap tests +45, and the docs +20
+  (`scripts/README.md`, `blorp/AGENTS.md`).
+- **Acceptance:** on mac-studio, an after-landing run's arm64 lanes and
+  `tsan` log no compile of the test compiler or the driver, and a
+  before-landing run that misses takes as long as today's, within noise.
+  The bootstrap tests pass here and in their job.
+- **Results before landing** (2026-12-10, local Docker on this Mac with 6
+  CPUs, the before-landing form of the jobs; the main checkout's
+  `build/candidates-2026-12-10/t7-cache-runs.txt`):
+  - linking the real test compiler with a cache took 39 s, then 0 s;
+  - `linux-arm64-clang` alone, with a fresh cache: 247 s on the miss, 149 s
+    on the hit;
+  - `linux-arm64-clang` with `tsan` beside it: 211 and 190 s, and `tsan`
+    146 and 95 s. The two jobs share their entries, so the miss run stored
+    two, a test compiler of 11.1 MB and a driver of 39.8 MB;
+  - every hit's log names both reused binaries, and no miss's does.
 
 ### T8: run the amd64 jobs natively (decision D9)
 
