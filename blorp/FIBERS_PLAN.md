@@ -1364,7 +1364,8 @@ brief's §1 to §3; split from 5d, see "5d's split").
   runtime's text splits at the entries of `blorp_join` and
   `blorp_join_range`, so the depth test sits between the halves only in
   such a program. `blorp_thread_simulation_depth` becomes a fragment of its
-  own, which every fiber program takes, since `blorp_root_wait` raises it.
+  own, which every fiber program takes, since the scheduler's
+  `blorp_root_wait`, through which `blorp_simulate` runs, raises it.
 - **Tests:** the fixture comparison: a pool program that does not call
   `simulate` emits its C before 5d1 (`f6ef9960b`), and one that does keeps
   the check; the direct-C suites that build the check take the depth
@@ -3549,7 +3550,8 @@ the branch rebased onto `f6ef9960b`, after the review:
 - Every pool program pays the serial check on each join, about 13
   instructions on macOS (above), though only a program that calls
   `simulate` can raise the depth, and none can until 5d2. 5d2's emitter
-  knows which programs call it, so 5d3 emits the check in those alone.
+  knows which programs call it, so 5d3 emits the check in those alone
+  (done in 5d3, "5d3 results").
 - GCC 15 at `-O2` refuses, under `-Werror=infinite-recursion`, the C of any
   program that calls the library's `fault`, since `fault` and
   `fault_again` call each other. That predates 5d1, since eight fixtures
@@ -3706,3 +3708,35 @@ The input is now given at once.
   `effect = operation.runtime_effect()` in each contract.
 - `grammar.ebnf`'s `builtin_label` list lacks six labels, `parallel_map` and
   `parallel_filter` among them, which predates 5d2.
+
+
+## 5d3 results
+
+**What landed:** the serial check only in programs that call `simulate`.
+`JOIN_RUNTIME` and `JOIN_RANGE_RUNTIME` now end at the opening line of
+`blorp_join` and `blorp_join_range`; `SERIAL_JOIN_ENTRY` and
+`SERIAL_RANGE_ENTRY` hold the depth test, and `JOIN_FORK_RUNTIME` and
+`JOIN_RANGE_FORK_RUNTIME` the rest, so emit puts the test between the halves
+only when `RuntimeRequirements.simulates` (from the inventory's simulate
+jobs) is set. `blorp_thread_simulation_depth` is `THREAD_SIMULATION_RUNTIME`,
+exported from `thread.brp`, which every program with fibers takes (a program
+that calls `simulate` already has `fibers`). The direct-C scheduler, system
+job and pool suites take the depth fragment; the pool suite builds both
+entries.
+
+- **Fixtures** against 5d2 (`build/concurrency/landing5/5d3/compare-1.txt`):
+  679 identical; 35 pool programs without `simulate` lose the test;
+  `simulate/pure_tasks_serial` keeps both tests and differs only in the
+  range's C comment (back to its pre-5d1 wording, plus one line above the
+  test). Against `f6ef9960b` (`compare-2.txt`) every pool program without
+  fibers is identical; the 12 that differ have fibers.
+- **`concurrency/fibonacci`**, `-O2`, `BLORP_THREADS=1`, 11 runs alternating,
+  median instructions: `f6ef9960b` 22,403,551; 5d2 23,460,073; 5d3
+  22,399,528 (its C is byte-identical to `f6ef9960b`'s).
+- **Cost** (`self-compile-cost edb606655 HEAD --rounds 3 --stage2`): fixed
+  input allocations and peak heap +0.0000%, instructions -0.04%; the
+  fixed-input C is identical, stage 2's too.
+- **Lines** from 5d2: production +51, tests +19.
+- **Bites** (`bites/summary.log`): pool suite without the checks fails
+  `serial_under_simulate`; the depth fragment left out fails to build a
+  `simulate/` program.
