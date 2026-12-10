@@ -32,7 +32,8 @@ On 2026-12-10 Keith asked for more ways to speed the tests to be added as
 measured candidates (see [Candidates after T4a](#candidates-after-t4a)), and
 decided them the same day: T5 and T6 start with their spikes, T7 is
 approved, and T8 is declined, with the move of CI to GitLab deferred. Both
-spikes ran that day, and their results wait on his decisions D10 and D11.
+spikes ran that day, and he approved what they led to, D10 and D11, the
+same day: D10 has landed, and D11's two runtime changes are next.
 
 ## Problem
 
@@ -1005,9 +1006,10 @@ every `make compiler`.
 - **Recommendation (D10):** no emitter plan. On Clang the split that keeps
   the compiler's speed misses the halving, and on GCC the single file
   with `-flto=auto` builds as fast as the split, with no emitter work.
-  Instead, the GCC lanes would build the test compiler with `-flto=auto`
-  added to `TEST_COMPILER_FLAGS`, which `scripts/ci`'s `ci-job` would pass
-  for a GCC job. On a T7 miss, that would take about 50 s off
+  Instead, the GCC lanes build the test compiler with `-flto=auto`. The
+  Makefile's `TEST_COMPILER_LTO_FLAGS`, empty by default and read from the
+  environment, joins the test compiler's link, and `scripts/ci`'s `ci-job`
+  sets it for a GCC job. On a T7 miss, that should take about 50 s off
   `linux-arm64-gcc`, the slowest before-landing lane, by the container's
   quiet figures; a loaded run measured 119 s against 36 s.
 
@@ -1389,13 +1391,15 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   and no emitter plan.** Recommendation: yes. It would be a flag in
   `ci-job` for GCC jobs. On Clang the split that keeps the compiler's speed
   misses D7's halving, and on GCC the single file with `-flto=auto` matches
-  the split with no emitter work.
+  the split with no emitter work. **Keith, 2026-12-10: approved.**
 - **D11. After T5's spike: counts per thread in diagnostics builds, and
   more splits in `parallel`.** Recommendation: yes to both, each measured
   with `self-compile-cost`. The first makes the peak heap of a program with
   several threads approximate, by design to within the thread count times
   1 MiB, which its landing must measure; the second changes how every Blorp
-  program's `parallel` divides its work.
+  program's `parallel` divides its work. **Keith, 2026-12-10: approved.**
+  Since `self-compile-cost` cannot see runtime changes, both are measured
+  with stage-2 compilers and `parallel` workloads.
 
 ## Scope and non-goals
 

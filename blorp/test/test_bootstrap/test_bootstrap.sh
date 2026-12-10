@@ -21,8 +21,9 @@ if [ -f "$repo_root/scripts/blorp-compiler-bootstrap" ]; then
 	cp "$repo_root/scripts/blorp-compiler-bootstrap" "$fixture/scripts/"
 fi
 cp "$repo_root/scripts/cached-link" "$fixture/scripts/"
-# The recipes build without a cache unless a test names one.
-unset BLORP_LINK_CACHE BLORP_LINK_TOOLCHAIN
+# The recipes build without a cache or link-time optimization unless a test
+# asks for one.
+unset BLORP_LINK_CACHE BLORP_LINK_TOOLCHAIN TEST_COMPILER_LTO_FLAGS
 resolver="$fixture/scripts/blorp-compiler-bootstrap"
 passed=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -420,6 +421,15 @@ make -s -C "$fixture/blorp" link-test-compiler BLORP_CC="$tools/fake cc" >"$scra
 printf 'link:1\n' >"$scratch/expected"
 cmp -s "$TEST_CC_LOG" "$scratch/expected" || fail 'fixpoint link regenerated or wrong mode'
 pass 'standalone link-test-compiler preserves fixpoint boundary'
+
+# Link-time optimization reaches the test compiler's link only when asked for.
+tr '\0' '\n' <"$TEST_CC_ARGS" >"$scratch/cc-words"
+if grep -q '^-flto' "$scratch/cc-words"; then fail 'the test compiler linked with -flto by default'; fi
+: >"$TEST_CC_ARGS"
+TEST_COMPILER_LTO_FLAGS=-flto=auto make -s -C "$fixture/blorp" link-test-compiler BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'link-test-compiler with -flto=auto'; }
+tr '\0' '\n' <"$TEST_CC_ARGS" >"$scratch/cc-words"
+grep -qx -- '-flto=auto' "$scratch/cc-words" || fail 'TEST_COMPILER_LTO_FLAGS did not reach the test compiler link'
+pass 'the test compiler link takes TEST_COMPILER_LTO_FLAGS from the environment'
 
 : >"$TEST_CC_LOG"
 make -s -C "$fixture/blorp" example BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail 'seed-built example'; }

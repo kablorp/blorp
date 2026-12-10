@@ -96,7 +96,8 @@ stages. The test targets run only `BLORP_TEST_COMPILER`: e2e checks the strict
 allocation report on every compile, which only a diagnostic link prints, and
 the two builds never share a path. Output paths, `BLORP_CC`,
 `TEST_COMPILER_FLAGS` and `TEST_COMPILER_LIBRARIES` accept Make command-line
-overrides. Recipes run one at a time, because `compiler` and `test-compiler`
+overrides. `TEST_COMPILER_LTO_FLAGS`, which `scripts/ci` sets to `-flto=auto`
+for its GCC jobs, also comes from the environment. Recipes run one at a time, because `compiler` and `test-compiler`
 both link the test compiler and the test targets run compiled programs.
 
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin

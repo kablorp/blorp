@@ -565,7 +565,12 @@ done.
     T5, parallel pure tests, and T6, the compiler's C as several files,
     each from its spike, and T7, a test compiler cache. He declined T8,
     native amd64 jobs, and deferred moving CI to GitLab. T5's and T6's
-    spikes ran, and their results wait on his decisions D10 and D11.
+    spikes ran, and he approved D10 and D11 from them.
+  - **Landed:** D10, the GCC lanes' test compiler linked with
+    `-flto=auto` (the plan's "T6").
+  - **Next:** D11, two runtime changes for parallel tests: per-thread
+    allocation counts in diagnostics builds, and more splits in
+    `parallel`. Then T5a, the formatter's corpus tests in parallel.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as

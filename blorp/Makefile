@@ -22,6 +22,12 @@ BLORP_COMPILER_C := blorp/build/blorp.c
 # (TEST_SPEED_PLAN.md, T1). The e2e instruction ceilings are measured at -O2.
 # Debug with TEST_COMPILER_FLAGS=-O0.
 TEST_COMPILER_FLAGS := -O2
+# Link-time optimization for the test compiler's link, read from the
+# environment. GCC's -flto=auto optimizes the compiler's one C file on every
+# core, 28 s instead of 76 to 80 s on six, and the compiler runs as fast
+# (TEST_SPEED_PLAN.md, T6 and D10); scripts/ci sets it for its GCC jobs.
+# Clang has no such option for a single file.
+TEST_COMPILER_LTO_FLAGS ?=
 TEST_COMPILER_LIBRARIES := -lm -lpthread
 # A folder of test compilers and drivers already built: the test compiler's
 # and the driver's C builds reuse one when the same command meets the same C
@@ -199,7 +205,7 @@ link-test-compiler:
 	@echo 'Link $(BLORP_TEST_COMPILER)'
 	@cd .. && mkdir -p "$$(dirname "$(BLORP_TEST_COMPILER)")" \
 		&& $(CACHED_LINK) "$(BLORP_COMPILER_C)" "$(BLORP_TEST_COMPILER)" -- \
-			"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
+			"$(BLORP_CC)" $(TEST_COMPILER_FLAGS) $(TEST_COMPILER_LTO_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
 			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(TEST_COMPILER_LIBRARIES)
 
 # Runs TEST_SHARDS drivers in the mode $(1), each with its shard and then the
