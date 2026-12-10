@@ -103,6 +103,8 @@ import:
     ./readiness: READINESS_RUNTIME, WAIT_OUTCOMES_RUNTIME, WRITABILITY_RUNTIME
     ./sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
     ./tcp:
+        TCP_NOT_STARTED,
+        TCP_WITHDRAWN,
         TCP_HELPERS_RUNTIME,
         TCP_LISTEN_RUNTIME,
         TCP_CLOSE_RUNTIME,
@@ -242,13 +244,7 @@ pure func system_symbol(operation: SystemOperation) -> String:
 -- scheduler, with no helper.
 union SystemJob:
     InPlace -- never waits on a device or the file system
-    Blocking(BlockingJob) -- a helper that cannot start it stops the program
-    -- A network native's job (NETWORKING_PLAN.md, section 6). Where Blocking's
-    -- program stops, its native fails with OutOfResources when no helper can
-    -- start it; a cancel that withdraws a Cancellable one fails it with
-    -- Cancelled. Only a kind that never counts against the cap may, so undoing
-    -- a start that failed has no place under the cap to give back.
-    FallibleBlocking(UncappedJob)
+    Blocking(BlockingJob)
     -- Takes nanoseconds: on a fiber it parks on its scheduler's clock; off one,
     -- it sleeps in place.
     Timer
@@ -263,15 +259,30 @@ union SystemJob:
 
 -- A blocking job's kind (BLOCKING_RUNTIME's). A body has the native's shape plus
 -- a trailing `int cancel`; a file read's adds `struct blorp_blocking_job *job`
--- before it, so that it can leave the cap.
+-- before it, so that it can leave the cap. A helper that cannot start a job
+-- stops the program, except under a network native's Fallible kind, whose
+-- native fails instead, with the codes the kind names (NETWORKING_PLAN.md,
+-- section 6). Only an uncapped kind may fail so, so undoing a start that failed
+-- has no place under the cap to give back.
 union BlockingJob:
     Bounded -- counts against the cap, and may queue
     Uncapped(UncappedJob) -- never counts against the cap, so never queues
     FileRead(FileReadBody) -- its body classifies, and leaves the cap on a stream
+    FallibleUnbounded(String) -- Unbounded, failing with this code when unstarted
+    -- Cancellable with this body, failing with these codes when its wait ends
+    -- without its run.
+    FallibleCancellable(String, SoftFailureCodes)
 
 
--- The kinds of blocking job that never count against the cap: the only ones
--- that may fail softly (FallibleBlocking).
+-- The C codes a FallibleCancellable job's native writes to its error, its last
+-- out-parameter, an Int, when the job's wait ends without its run.
+record SoftFailureCodes {
+    not_started: String, -- no helper could start the job
+    withdrawn: String -- a cancel withdrew the job before a helper took it
+}
+
+
+-- The kinds of blocking job that never count against the cap.
 union UncappedJob:
     Unbounded -- may wait without bound, and runs to its end
     -- Its body, which waits beside the cancel, is this C function, defined beside
@@ -342,12 +353,17 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         TcpListen | TcpClose | TcpFinishSending | TcpLocalPort:
             InPlace
         TcpConnect:
-            FallibleBlocking(Cancellable("blorp_tcp_connect_body"))
+            Blocking(
+                FallibleCancellable("blorp_tcp_connect_body", {
+                    not_started = TCP_NOT_STARTED,
+                    withdrawn = TCP_WITHDRAWN
+                })
+            )
         TcpReceive:
             TcpReceiveOnFiber
         -- Each waits for the peer until its timeout, and nothing cancels it.
         TcpSend | TcpDiscardInput:
-            FallibleBlocking(Unbounded)
+            Blocking(FallibleUnbounded(TCP_NOT_STARTED))
         -- The file system: a write replaces a regular file through a new one beside
         -- it and refuses anything else, and an open never waits for a FIFO's writer.
         CurrentDirectory | ProcessFindProgram | FsOpenRead | FsClose | FsEntryKind | FsListDirectory:

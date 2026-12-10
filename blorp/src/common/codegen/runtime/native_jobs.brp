@@ -7,7 +7,7 @@
 -- out-parameters, a run function, and a `_call` that runs the native in place
 -- off a fiber and as its task's job on one. A timer's and a clock reading's
 -- `_call` asks its task's scheduler instead, and tcp.receive's reads on its
--- fiber around a job that only waits. A program without fiber blocks
+-- fiber around a job that only waits (tcp.brp). A program without fiber blocks
 -- names each native itself and emits none of this. Emit selects and calls.
 import:
     ../../analysis/namespace/builtins:
@@ -32,14 +32,15 @@ import:
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
         SystemOperation
     ./audio: audio_direct_symbol
+    ./blocking: soft_failing_kind_fields
     ./list: list_root_allocation
     ./system:
-        BlockingJob(Bounded, Uncapped, FileRead),
+        BlockingJob(Bounded, Uncapped, FileRead, FallibleUnbounded, FallibleCancellable),
         ConsoleUse(NotConsoleUser, ConsoleRead, ConsoleLaunch),
         CancelledReply(NoBytes, NothingYetByte),
         FileReadBody,
         NativeListTypes,
-        SystemJob(InPlace, Blocking, FallibleBlocking, Timer, ClockReading, TcpReceiveOnFiber),
+        SystemJob(InPlace, Blocking, Timer, ClockReading, TcpReceiveOnFiber),
         UncappedJob(Unbounded, Cancellable),
         call_returns,
         console_use,
@@ -47,6 +48,7 @@ import:
         job_body_runtime,
         system_job,
         system_symbol
+    ./tcp: tcp_receive_call_runtime
 
 
 -- A native that a call site names, as its job sees it.
@@ -65,22 +67,11 @@ record CallShape {
 }
 
 
--- A job's kind, and what its native does when its wait ends without its run.
-union NativeJobKind:
-    -- Its wait ends only with its run: a helper that cannot start it stops the
-    -- program, naming the step that failed.
-    StopsWhenUnstarted(BlockingJob)
-    -- system_job's FallibleBlocking: when its wait ends without its run, its
-    -- native fails: with OutOfResources when no helper can start it, and with
-    -- Cancelled when a cancel withdraws it.
-    FailsWhenNotRun(UncappedJob)
-
-
 -- A blocking native's job. Only native_job makes one, from the native alone, so
 -- its kind, its admission and its shape are always the native's.
 private_create record NativeJob {
     native: CalledNative,
-    kind: NativeJobKind,
+    kind: BlockingJob,
     console: ConsoleUse, -- whether it waits for console admission before its job (choice 4)
     call_returns: Bool, -- false for a fault, whose job ends the program
     shape: CallShape
@@ -127,7 +118,7 @@ pure func has_fiber_call(native: CalledNative) -> Bool:
         SystemCallNative(operation):
             match operation.system_job():
                 InPlace: False
-                Blocking(_) | FallibleBlocking(_) | Timer | ClockReading | TcpReceiveOnFiber: True
+                Blocking(_) | Timer | ClockReading | TcpReceiveOnFiber: True
         AudioCallNative(_) | PrintNative | PrintErrorNative:
             native
                 .native_job()
@@ -175,37 +166,34 @@ private pure func payload_c_types(payload: SystemPayload, lists: NativeListTypes
         VoidPayload: []
 
 
--- A system operation's job of `kind`, whose shape is its signature's.
-private pure func system_native_job(operation: SystemOperation, kind: NativeJobKind) -> NativeJob:
-    signature = operation.system_signature()
-
-    {
-        native = SystemCallNative(operation),
-        kind = kind,
-        console = operation.console_use(),
-        call_returns = operation.call_returns(),
-        shape = {
-            parameters = signature.parameters,
-            results = [signature.success, signature.error]
-        }
-    }
-
-
--- `native`'s job, or None when it runs in place on a fiber too.
+-- `native`'s job, or None when it runs in place on a fiber too. A system
+-- operation's shape is its signature's.
 pure func native_job(native: CalledNative) -> Option[NativeJob]:
     match native:
         SystemCallNative(operation):
             match operation.system_job():
-                InPlace | Timer | ClockReading | TcpReceiveOnFiber: None
-                Blocking(kind): Some(operation.system_native_job(StopsWhenUnstarted(kind)))
-                FallibleBlocking(kind): Some(operation.system_native_job(FailsWhenNotRun(kind)))
+                InPlace | Timer | ClockReading | TcpReceiveOnFiber:
+                    None
+                Blocking(kind):
+                    signature = operation.system_signature()
+
+                    Some({
+                        native = native,
+                        kind = kind,
+                        console = operation.console_use(),
+                        call_returns = operation.call_returns(),
+                        shape = {
+                            parameters = signature.parameters,
+                            results = [signature.success, signature.error]
+                        }
+                    })
         AudioCallNative(operation):
             operation
                 .audio_wait_shape()
                 .map(
                     pure func(shape: CallShape) -> NativeJob: {
                         native = native,
-                        kind = StopsWhenUnstarted(Uncapped(Unbounded)),
+                        kind = Uncapped(Unbounded),
                         console = NotConsoleUser,
                         call_returns = True,
                         shape = shape
@@ -215,7 +203,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
         PrintNative | PrintErrorNative:
             Some({
                 native = native,
-                kind = StopsWhenUnstarted(Uncapped(Unbounded)),
+                kind = Uncapped(Unbounded),
                 console = NotConsoleUser,
                 call_returns = True,
                 shape = { parameters = [StringParameter], results = [] }
@@ -225,61 +213,15 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
 private pure func job_kind(job: BlockingJob) -> String:
     match job:
         Bounded: "BLORP_JOB_BOUNDED"
-        Uncapped(Unbounded): "BLORP_JOB_UNBOUNDED"
-        Uncapped(Cancellable(_)): "BLORP_JOB_CANCELLABLE"
+        Uncapped(Unbounded) | FallibleUnbounded(_): "BLORP_JOB_UNBOUNDED"
+        Uncapped(Cancellable(_)) | FallibleCancellable(_, _): "BLORP_JOB_CANCELLABLE"
         FileRead(_): "BLORP_JOB_FILE_READ"
 
 
--- The pool's kind of a job, which says how its helper runs it.
-private pure func blocking_kind(kind: NativeJobKind) -> BlockingJob:
-    match kind:
-        StopsWhenUnstarted(blocking): blocking
-        FailsWhenNotRun(uncapped): Uncapped(uncapped)
-
-
--- The field of a job's struct blorp_blocking_job that makes it fail softly: a
--- helper that cannot start it ends its wait as not started, where it otherwise
--- stops the program.
-private REPORTS_START_FAILURE: String = ".reports_start_failure=1"
-
-
--- The kind fields of a job's struct blorp_blocking_job: how its helper runs it,
--- and whether it fails softly.
-private pure func job_kind_fields(kind: NativeJobKind) -> String:
-    blocking = ".kind=${kind.blocking_kind().job_kind()}"
-
-    match kind:
-        StopsWhenUnstarted(_): blocking
-        FailsWhenNotRun(_): "${blocking},${REPORTS_START_FAILURE}"
-
-
--- The codes a FailsWhenNotRun job's native reports when its wait ends
--- without its run: network/tcp.brp's OutOfResources, and ConnectError's
--- Cancelled. Every FallibleBlocking native is a tcp one (system_job), so they
--- are tcp.brp's (TCP_HELPERS_RUNTIME).
-private UNSTARTED_ERROR: String = "BLORP_TCP_OUT_OF_RESOURCES"
-private WITHDRAWN_ERROR: String = "BLORP_TCP_CANCELLED"
-
-
--- How a FailsWhenNotRun job's `_call` answers its wait's outcome, which is in
--- `outcome`, writing a failure to `error`. Each outcome has its own case: the
--- run's, the pool's finding no helper (BLOCKING_RUNTIME), and any other, which
--- is a canceller's that withdrew the job before a helper took it (FIBERS_PLAN.md,
--- "Cancellation"). A connect withdrawn so is Cancelled. A send or discard is
--- never cancelled (NETWORKING_PLAN.md, section 2) and its error has no
--- Cancelled, so a cancel that withdraws one stops the program, naming the
--- broken rule.
-private pure func not_run_outcomes(kind: UncappedJob, error: String) -> String:
-    withdrawn = match kind:
-        Cancellable(_):
-            "{*${error}=${WITHDRAWN_ERROR};return BLORP_FS_FAILED;}"
-        Unbounded:
-            "blorp_blocking_broken(\"a cancel withdrew a network job that nothing cancels\");"
-
-    [
-        "if(outcome==BLORP_BLOCKING_NOT_STARTED){*${error}=${UNSTARTED_ERROR};return BLORP_FS_FAILED;}",
-        "if(outcome!=BLORP_BLOCKING_COMPLETED)${withdrawn}"
-    ].join("\n")
+-- The line of a fallible job's `_call` that fails its native with `code`,
+-- written to `error`, when its wait's outcome meets `condition`.
+private pure func fails_when(condition: String, error: String, code: String) -> String:
+    "if(${condition}){*${error}=${code};return BLORP_FS_FAILED;}"
 
 
 -- The C that gives a console read's `reply` in its success out-parameter,
@@ -326,10 +268,10 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     held = names.map(pure func(name: String) -> String: "self->${name}")
     initializers = names.map(pure func(name: String) -> String: ".${name}=${name}")
 
-    (body, cancel_unused) = match job.kind.blocking_kind():
-        Bounded | Uncapped(Unbounded):
+    (body, cancel_unused) = match job.kind:
+        Bounded | Uncapped(Unbounded) | FallibleUnbounded(_):
             ("${symbol}(${held.join(",")})", "(void)cancel;")
-        Uncapped(Cancellable(called)):
+        Uncapped(Cancellable(called)) | FallibleCancellable(called, _):
             ("${called}(${held.append("cancel").join(",")})", "")
         FileRead(called):
             (
@@ -342,18 +284,46 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         ConsoleRead(_): "blorp_task_run_console_read(task,&self.job)"
         ConsoleLaunch: "blorp_task_run_console_launch(task,&self.job)"
 
-    -- A job that fails softly writes its failure to its native's error, the
-    -- last out-parameter: every network native's error is an Int.
-    submit = match job.kind:
-        StopsWhenUnstarted(_):
-            match job.console:
-                ConsoleRead(reply):
-                    "if(${run}==BLORP_BLOCKING_CANCELLED){${reply.cancelled_reply_runtime(lists.bytes)}}"
-                NotConsoleUser | ConsoleLaunch:
-                    "${run};"
-        FailsWhenNotRun(kind):
-            error = "result_${pointees.length() - 1}"
-            "const int64_t outcome=${run};\n${kind.not_run_outcomes(error)}"
+    -- A console read whose wait for admission a cancel ended gives its cancelled
+    -- reply, since its job never ran (system.brp's ConsoleRead).
+    runs = match job.console:
+        ConsoleRead(reply):
+            "if(${run}==BLORP_BLOCKING_CANCELLED){${reply.cancelled_reply_runtime(lists.bytes)}}"
+        NotConsoleUser | ConsoleLaunch:
+            "${run};"
+
+    -- A job that fails softly answers each outcome of its wait in turn (FIBERS_PLAN.md,
+    -- "Cancellation"): its run's; the pool's finding no helper (BLOCKING_RUNTIME);
+    -- and any other, a canceller's that withdrew it before a helper took it. Its
+    -- failure goes to its native's error, the last out-parameter. A send or a
+    -- discard is never cancelled (NETWORKING_PLAN.md, section 2), so a cancel that
+    -- withdraws one stops the program, naming the broken rule.
+    error = "result_${pointees.length() - 1}"
+    waited = "const int64_t outcome=${run};"
+    not_started = "outcome==BLORP_BLOCKING_NOT_STARTED"
+    soft_failing = soft_failing_kind_fields(job.kind.job_kind())
+
+    (kind_fields, submit) = match job.kind:
+        Bounded | Uncapped(_) | FileRead(_):
+            (".kind=${job.kind.job_kind()}", runs)
+        FallibleUnbounded(code):
+            (
+                soft_failing,
+                [
+                    waited,
+                    fails_when(not_started, error, code),
+                    "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a cancel withdrew a network job that nothing cancels\");"
+                ].join("\n")
+            )
+        FallibleCancellable(_, codes):
+            (
+                soft_failing,
+                [
+                    waited,
+                    fails_when(not_started, error, codes.not_started),
+                    fails_when("outcome!=BLORP_BLOCKING_COMPLETED", error, codes.withdrawn)
+                ].join("\n")
+            )
 
     -- A fault's job ends the program before the run returns, so its `_call` ends
     -- in abort() where another returns the job's result. The C compiler then
@@ -375,7 +345,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         "static uint8_t ${symbol}_call(${declarations.join(",")}){",
         "struct blorp_task *const task=blorp_task_current();",
         "if(task==NULL)return ${symbol}(${names.join(",")});",
-        "struct ${symbol}_job self={.job={.run=${symbol}_job_run,${job.kind.job_kind_fields()}},${initializers.join(",")}};",
+        "struct ${symbol}_job self={.job={.run=${symbol}_job_run,${kind_fields}},${initializers.join(",")}};",
         submit,
         ending,
         "}\n"
@@ -388,9 +358,9 @@ pure func native_jobs_runtime(jobs: List[NativeJob], lists: NativeListTypes) -> 
     var bodies: List[FileReadBody] = []
 
     for job in jobs:
-        match job.kind.blocking_kind():
+        match job.kind:
             FileRead(body): bodies = bodies.append(body)
-            Bounded | Uncapped(_): void
+            Bounded | Uncapped(_) | FallibleUnbounded(_) | FallibleCancellable(_, _): void
 
     (
         bodies.job_body_runtime(lists)
@@ -428,33 +398,5 @@ pure func scheduler_call_runtime(operation: SystemOperation, lists: NativeListTy
             ].join("\n")
         TcpReceiveOnFiber:
             tcp_receive_call_runtime(lists.bytes)
-        InPlace | Blocking(_) | FallibleBlocking(_):
+        InPlace | Blocking(_):
             ""
-
-
--- tcp.receive's `_call` (system_job's TcpReceiveOnFiber), for after the pool,
--- the scheduler and receive's own fragment: off a fiber it receives in place,
--- and on one it reads on the fiber around a job whose helper only waits beside
--- its cancel, so that no helper allocates. The job fails softly, as a
--- FallibleBlocking one does: a helper that cannot start it is OutOfResources,
--- and a cancel that withdraws it ends the wait as one that reaches it would, so
--- the last look still delivers bytes already buffered before Cancelled. Its run
--- is its own rather than a native's body, so it writes its kind itself.
-private pure func tcp_receive_call_runtime(byte_list_type: String) -> String:
-    |struct blorp_tcp_receive_wait_job{struct blorp_blocking_job job;int descriptor;const int64_t *deadline;enum blorp_readiness readiness;};
-    |static void blorp_tcp_receive_wait_job_run(struct blorp_blocking_job *job,int cancel){
-    |struct blorp_tcp_receive_wait_job *const self=(struct blorp_tcp_receive_wait_job *)job;
-    |self->readiness=blorp_wait_readable(self->descriptor,cancel,-1,self->deadline);
-    |}
-    |static int blorp_tcp_receive_wait_job(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
-    |struct blorp_tcp_receive_wait_job self={.job={.run=blorp_tcp_receive_wait_job_run,.kind=BLORP_JOB_CANCELLABLE,${REPORTS_START_FAILURE}},.descriptor=descriptor,.deadline=deadline,.readiness=BLORP_READINESS_UNKNOWN};
-    |const int64_t outcome=blorp_task_run_job(blorp_task_current(),&self.job);
-    |if(outcome==BLORP_BLOCKING_NOT_STARTED){*error=${UNSTARTED_ERROR};return 0;}
-    |*readiness=outcome==BLORP_BLOCKING_COMPLETED?self.readiness:BLORP_READINESS_CANCELLED;
-    |return 1;
-    |}
-    |static uint8_t blorp_tcp_receive_call(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
-    |if(blorp_task_current()==NULL)return blorp_tcp_receive(descriptor,nanoseconds,reply,error);
-    |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_job);
-    |}
-    |

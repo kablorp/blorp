@@ -11,12 +11,12 @@
 --
 -- No network helper allocates. A connect, send or discard job waits on its
 -- helper with its buffers on the stack, and receive reads on the fiber, around
--- a job that only waits (tcp_receive_call_runtime in native_jobs.brp). So no
--- helper touches a malloc arena of its own (NETWORKING_PLAN.md, "What N2 takes
--- from it").
+-- a job that only waits (tcp_receive_call_runtime). So no helper touches a
+-- malloc arena of its own (NETWORKING_PLAN.md, "What N2 takes from it").
 
 
 import:
+    ./blocking: soft_failing_kind_fields
     ./list: list_root_allocation
 
 
@@ -118,6 +118,13 @@ TCP_HELPERS_RUNTIME: String =
         |enum {BLORP_TCP_SEND_FLAGS=MSG_NOSIGNAL};
         |#endif
         |
+
+
+-- The codes a tcp native's job fails it with (NETWORKING_PLAN.md, section 6):
+-- OutOfResources when no helper could start it, and, for a connect, which a
+-- cancel may withdraw before a helper takes it, ConnectError's Cancelled.
+TCP_NOT_STARTED: String = "BLORP_TCP_OUT_OF_RESOURCES"
+TCP_WITHDRAWN: String = "BLORP_TCP_CANCELLED"
 
 
 -- A listener, with SO_REUSEADDR, as Go and Rust's standard library set on Unix,
@@ -290,6 +297,34 @@ pure func tcp_receive_runtime(byte_list_type: String) -> String:
     |}
     |uint8_t blorp_tcp_receive(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
     |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_here);
+    |}
+    |
+
+
+-- tcp.receive's `_call` (system_job's TcpReceiveOnFiber), for after the pool,
+-- the scheduler and receive's own fragment: off a fiber it receives in place,
+-- and on one it reads on the fiber around a job whose helper only waits beside
+-- its cancel, so that no helper allocates. The job fails softly, as a Fallible
+-- one does: a helper that cannot start it is OutOfResources, and a cancel that
+-- withdraws it ends the wait as one that reaches it would, so the last look
+-- still delivers bytes already buffered before Cancelled. Its run is its own,
+-- not a native's body, so it names the pool's kind itself.
+pure func tcp_receive_call_runtime(byte_list_type: String) -> String:
+    |struct blorp_tcp_receive_wait_job{struct blorp_blocking_job job;int descriptor;const int64_t *deadline;enum blorp_readiness readiness;};
+    |static void blorp_tcp_receive_wait_job_run(struct blorp_blocking_job *job,int cancel){
+    |struct blorp_tcp_receive_wait_job *const self=(struct blorp_tcp_receive_wait_job *)job;
+    |self->readiness=blorp_wait_readable(self->descriptor,cancel,-1,self->deadline);
+    |}
+    |static int blorp_tcp_receive_wait_job(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+    |struct blorp_tcp_receive_wait_job self={.job={.run=blorp_tcp_receive_wait_job_run,${soft_failing_kind_fields("BLORP_JOB_CANCELLABLE")}},.descriptor=descriptor,.deadline=deadline,.readiness=BLORP_READINESS_UNKNOWN};
+    |const int64_t outcome=blorp_task_run_job(blorp_task_current(),&self.job);
+    |if(outcome==BLORP_BLOCKING_NOT_STARTED){*error=${TCP_NOT_STARTED};return 0;}
+    |*readiness=outcome==BLORP_BLOCKING_COMPLETED?self.readiness:BLORP_READINESS_CANCELLED;
+    |return 1;
+    |}
+    |static uint8_t blorp_tcp_receive_call(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
+    |if(blorp_task_current()==NULL)return blorp_tcp_receive(descriptor,nanoseconds,reply,error);
+    |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_job);
     |}
     |
 
