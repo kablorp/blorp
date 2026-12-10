@@ -467,6 +467,8 @@ done.
       `BLORP_CONNECTION_RESERVE` at 128.
   - **NW7 settled:** Keith read its 128 KiB threshold as a cost per
     connection (2026-12-10), so landing 8 does not come before N5.
+  - **Layout:** network code lives under `standard_library/network/`
+    (Keith, 2026-12-10); `http` moved there as `network/http`.
   - **Next:** N1, which is pure and can land beside landing 5, and N2.
     N3 waits for 5e, 5g and 5k; N4 for 5e, and for N3 only for its e2e
     test.

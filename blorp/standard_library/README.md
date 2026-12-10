@@ -33,7 +33,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
-| `http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
+| `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1263,16 +1263,17 @@ The types carry no parameters; a text type's `charset` is the server's to add.
 
 ### HTTP requests
 
-Import `http` to turn the bytes a connection has delivered into a request. It reads in
-two steps, so a server can act between them: `read_request_head` reads the request
-line and header section, and `read_body_part` reads the content one part at a time.
+Import `network/http` to turn the bytes a connection has delivered into a request.
+It reads in two steps, so a server can act between them: `read_request_head` reads
+the request line and header section, and `read_body_part` reads the content one
+part at a time.
 The module is pure and opens no socket: it also writes the answer, as `Bytes` (see
 "Writing a response", below).
 
 ```blorp
 import:
     bytes: Bytes, String methods
-    http:
+    network/http:
         read_request_head,
         read_body_part,
         response_status,
@@ -1461,7 +1462,7 @@ section 6.6.1: a server without a clock must not).
 ```blorp
 import:
     bytes: Bytes, String methods
-    http:
+    network/http:
         read_request_head,
         read_body_part,
         write_response,

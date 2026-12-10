@@ -5,7 +5,8 @@ NW7 as recommended ("Decisions"). Revision 3, written against main
 `c7067c774`. Revision 4 records spike SN1 ("SN1 results") and sets §6's
 formula and reserve. Keith read NW7's memory threshold as a cost per
 connection on 2026-12-10, so landing 8 does not come before N5
-("Decisions"). Next: N1 and N2.
+("Decisions"). The same day Keith put network code under
+`standard_library/network/`, `http` included (NW6). Next: N1 and N2.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -46,8 +47,8 @@ It works within that plan's decisions:
 
 ## Problem
 
-No Blorp program can open a socket. The HTTP message layer is done: `http`
-reads requests and writes responses over `Bytes`, with `url` and
+No Blorp program can open a socket. The HTTP message layer is done:
+`network/http` reads requests and writes responses over `Bytes`, with `url` and
 `media_type` beside it. But the networking track's server must "supply the
 socket and the clock" (`WEB_FOUNDATIONS_PLAN.md`, landing 5). The case this
 plan is for:
@@ -155,9 +156,9 @@ Five landings and a spike:
 import:
     console/output: print_error
     first: First(Finished)
-    http_server: DEFAULT_SERVER_SETTINGS, http_handler
-    ip_address: ANY_IPV4, LOOPBACK_IPV4
-    tcp: ListenError, serve_at
+    network/http_server: DEFAULT_SERVER_SETTINGS, http_handler
+    network/ip_address: ANY_IPV4, LOOPBACK_IPV4
+    network/tcp: ListenError, serve_at
     termination: wait_for_termination
 
 
@@ -189,9 +190,9 @@ func main() -> Int:
   `Ok(...)` around a `Void` call gives the termination branch that type
   (probed: "Probes").
 
-### 1. Addresses are values (`ip_address.brp`, N1)
+### 1. Addresses are values (`network/ip_address.brp`, N1)
 
-`ip_address.brp` is pure Blorp, porting the legacy's C builtins:
+`network/ip_address.brp` is pure Blorp, porting the legacy's C builtins:
 
 ```blorp
 ---
@@ -231,7 +232,7 @@ longest run of two or more zero groups, the first of equal runs.
 **Equality** is an explicit `Equatable` implementation over the payload, as
 `Duration` has.
 
-### 2. TCP (`tcp.brp`, N2 and N3)
+### 2. TCP (`network/tcp.brp`, N2 and N3)
 
 **The resources.** A listener and a connection are each lent in a scope:
 
@@ -826,7 +827,7 @@ descriptors and fiber stacks. Nothing above changes for programs: connect,
 accept and receive become a readiness wait on the carrier. Under NW7, it
 does not come before N5 (Keith, 2026-12-10, "Decisions").
 
-### 7. The HTTP connection handler (`http_server.brp`, N5)
+### 7. The HTTP connection handler (`network/http_server.brp`, N5)
 
 **Whole-body exchanges,** by Keith's 2026-12-08 rule: the handler gets the
 whole request and returns the whole response. Streaming bodies come later,
@@ -1409,11 +1410,11 @@ typing rules.
 | Landing | What | Needs | Production lines, estimate (ceiling) | Test lines, estimate (ceiling) |
 | --- | --- | --- | ---: | ---: |
 | SN1 | the spike | 5c, landed | none | none |
-| N1 | `ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
-| N2 | TCP natives; `tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,300) |
+| N1 | `network/ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
+| N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,300) |
 | N3 | `serve`, `serve_at` and `connection_ceiling`: the `tcp.accept_each` native through specialize, own, verify and emit, as `FiberEach` goes; admission, the ceiling, accept's errors and the drain; the fallible fiber create and scope start; the capture diagnostic | N2, 5e, 5g, and 5k under NW4 | +780 (+940) | +950 (+1,150) |
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
-| N5 | `http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
+| N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
 | 8 | readiness I/O, only if NW7 says so | SN1, N3 | `CONCURRENCY_PLAN.md`'s own | |
 
 **Ceilings.** The line ceilings come from uncompiled sketches. Under
@@ -1448,9 +1449,9 @@ importers:
   N4, by fragment selection, as 5c1 held programs without fibers. The
   writability wait is a fragment of its own for that reason. The e2e
   corpus is compared to show it.
-- **Importers.** A hello world that imports `tcp` pays at most 10,000 more
-  compile allocations. One that imports `http_server` pays at most 45,000
-  (`http` alone is +31,744, `WEB_FOUNDATIONS_PLAN.md`).
+- **Importers.** A hello world that imports `network/tcp` pays at most
+  10,000 more compile allocations. One that imports `network/http_server`
+  pays at most 45,000 (`http` alone is +31,744, `WEB_FOUNDATIONS_PLAN.md`).
 - **N5 reports, but holds to no ceiling,** requests per second and
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
@@ -1594,6 +1595,8 @@ also run TSan.
   - **The alternative:** one `net` module, as Go has.
   - **Recommended:** the small modules, named for what they hold, as
     the library is laid out today.
+  - **Keith, 2026-12-10:** they go under `standard_library/network/`, to
+    keep network code from sprawling across the library's top level.
 - **NW7. When landing 8 comes.**
   - **(a)** Before N5, if SN1 shows that the helper model holds fewer
     than 4,000 idle connections, or costs more than 128 KiB resident per
@@ -1777,6 +1780,15 @@ since neither waits on a socket. That takes two kinds of helper out of
 - **NW5 (a):** ports are `Int`s, refused with `InvalidPort`.
 - **NW6:** the modules `ip_address`, `tcp`, `termination` and
   `http_server`.
+  - **Keith, 2026-12-10:** "Let's put network code under /network in the
+    standard library", and "Move http too".
+  - **Reading:** the modules are `network/ip_address`, `network/tcp` and
+    `network/http_server`, and later `network/dns`, `network/udp` and
+    `network/http_client`. `http` moved to `network/http` the same day.
+    `termination` stays at the top level, since any long-running program
+    waits for SIGTERM and SIGINT. `url` and `media_type` stay too: they are
+    text formats, and `media_type` also names a file's type by its
+    extension.
 - **NW7 (a):** landing 8 comes before N5 if SN1 shows fewer than 4,000
   idle connections, or more than 128 KiB resident per idle connection, on
   either platform at default limits.
