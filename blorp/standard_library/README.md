@@ -32,6 +32,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `base64`, `hex` | RFC 4648 base64, base64url and hexadecimal text for `Bytes` | pure | none |
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
+| `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
@@ -1209,6 +1210,47 @@ parses back to itself. Errors count code points from the start of the text
 parsed (for `resolve`, the reference), and each error's `to_string` carries a
 hint. `UrlError` and `PercentError` share `InvalidEscape`: a module importing
 both writes `UrlError.InvalidEscape`.
+
+### IP addresses
+
+Import `network/ip_address` to read an IPv4 or IPv6 address from text, or to
+write one:
+
+```blorp
+import:
+    network/ip_address: IpAddress, to_ip_address
+
+
+-- "::ffff:192.0.2.1" and "0:0:0:0:0:ffff:c000:201" read as the same address,
+-- which writes as "::ffff:192.0.2.1".
+pure func peer_text(text: String) -> String:
+    match text.to_ip_address():
+        Some(address): "${address}"
+        None: "not an IP address: ${text}"
+```
+
+`text.to_ip_address()` is `Option[IpAddress]` and reads the whole text, with no
+surrounding whitespace, brackets or sign. An `IpAddress` is built only by it or
+by a constant (`LOOPBACK_IPV4`, `LOOPBACK_IPV6`, `ANY_IPV4`, `ANY_IPV6`), so
+every `IpAddress` is valid.
+
+| Form | Accepted |
+| --- | --- |
+| IPv4 | four decimal parts of one to three digits, 0 to 255, separated by `.`; a part with a leading zero (`010`) is refused, since some readers take it as octal (RFC 6943, section 3.1.1), but `0` is fine |
+| IPv6 | RFC 4291, section 2.2: eight groups of one to four hex digits in either case, leading zeros allowed |
+| `::` | stands for one or more zero groups, at most once; `::` alone is the zero address |
+| IPv4 tail | the last 32 bits as an IPv4 address (`::ffff:129.144.52.38`), in the last position only |
+| refused | a zone (`fe80::1%en0`), a prefix length, a port, brackets, `:::`, a fifth hex digit, and anything else |
+
+`"${address}"` writes dotted decimal for IPv4, and RFC 5952's canonical form for
+IPv6: lowercase, no leading zeros in a group, and `::` for the longest run of two
+or more zero groups, the first when two runs tie. A lone zero group is written
+`0`. An IPv4-mapped address (`::ffff:0:0/96`) is written with an IPv4 tail
+(section 5), so `::ffff:c000:201` writes as `::ffff:192.0.2.1`. Writing an
+address and reading the text gives back an equal address.
+
+Addresses compare with `==`. An IPv4 address never equals an IPv6 address, even
+an IPv4-mapped one.
 
 ### Media types
 

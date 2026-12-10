@@ -7,7 +7,8 @@ formula and reserve. Keith read NW7's memory threshold as a cost per
 connection on 2026-12-10, so landing 8 does not come before N5
 ("Decisions"). The same day Keith put network code under
 `standard_library/network/`, `http` included (NW6), and revision 5
-answered a proposal for receive helpers ("Reviews"). Next: N1 and N2.
+answered a proposal for receive helpers ("Reviews"). N1 is done
+("Landings"). Next: N2.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -1546,6 +1547,27 @@ importers:
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**N1's results** (2026-12-10):
+- **Lines:** `network/ip_address.brp` 389, against a ceiling of 400;
+  `test_ip_address.brp` 244, against 550; the two READMEs +45.
+- **Gates:** the format check; the `ip_address` suite, 11 of 11; the
+  `http` suite, 76 of 76; and the whole-library suite.
+- **Cost:** hello world (`effects/hello.brp`, each side's test compiler,
+  `BLORP_LEAK_CHECK=strict`) compiles with 55,385 to 55,386 allocations
+  with and without N1, to byte-identical C. A hello world that also reads
+  and writes an address compiles with 131,381, against 55,383: the
+  `String`, `List` and `split` code it pulls in. No ceiling applies.
+- **Choices the plan left open:**
+  - text containing `:` is read as IPv6;
+  - `::` stands for at least one group, so `1:2:3:4:5:6:7:8::` is
+    refused;
+  - only IPv4-mapped addresses are written with an IPv4 tail, so
+    `::13.1.68.3` is written `::d01:4403` (RFC 5952, section 5).
+- **Review:** 0 blockers, 1 should-fix (`.not()` for `== False`) and 3
+  nits (a written prefix derived from its constant, no sentinel defaults,
+  no flag parameter), all taken. 29 more inputs, including the sign bit
+  and ties, came out right.
 
 ## Testing
 

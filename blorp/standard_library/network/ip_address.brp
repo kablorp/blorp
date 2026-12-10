@@ -1,0 +1,389 @@
+-- IP addresses: `IpAddress`, an IPv4 or IPv6 address as a value, read from text
+-- by `to_ip_address` and written back by `Stringable`. Reading follows RFC 4291
+-- section 2.2 for IPv6 and dotted decimal for IPv4, both strictly; writing is
+-- RFC 5952's canonical form. Not here: zones (`fe80::1%en0`), prefixes
+-- (`2001:db8::/32`), ports and host names. Import it as
+-- `network/ip_address: IpAddress, to_ip_address`; for example
+-- `"127.0.0.1".to_ip_address()`.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Equatable,
+        Stringable,
+        Bitwise
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    list: List methods, repeat
+    string: String methods
+    uint8: UInt8 methods
+
+
+---
+An IPv4 or IPv6 address. Build one with `to_ip_address`, or use a constant.
+---
+fixed union IpAddress:
+    -- The address's 32 bits.
+    private V4(Int)
+    -- The high and low 64 bits, as Int's two's-complement bits.
+    private V6(Int, Int)
+
+
+LOOPBACK_IPV4: IpAddress = V4(0x7f00_0001) -- 127.0.0.1
+LOOPBACK_IPV6: IpAddress = V6(0, 1) -- ::1
+ANY_IPV4: IpAddress = V4(0) -- 0.0.0.0: every IPv4 interface
+ANY_IPV6: IpAddress = V6(0, 0) -- ::
+
+
+private IPV4_OCTETS: Int = 4
+private OCTET_BITS: Int = 8
+private MAX_OCTET: Int = 255
+private MAX_OCTET_DIGITS: Int = 3
+private IPV6_GROUPS: Int = 8
+-- An IPv4 tail is 32 bits, two groups.
+private IPV4_TAIL_GROUPS: Int = 2
+private GROUPS_PER_WORD: Int = 4
+private GROUP_BITS: Int = 16
+private MAX_GROUP_DIGITS: Int = 4
+private DECIMAL_BASE: Int = 10
+private HEX_BASE: Int = 16
+-- RFC 5952 section 4.2.2: `::` never stands for a lone zero group.
+private MIN_COMPRESSED_RUN: Int = 2
+private DOT: String = "."
+private COLON: String = ":"
+private DOUBLE_COLON: String = "::"
+private DIGIT_ZERO: UInt8 = 48
+private DIGIT_NINE: UInt8 = 57
+private UPPER_A: UInt8 = 65
+private UPPER_F: UInt8 = 70
+private LOWER_A: UInt8 = 97
+private LOWER_F: UInt8 = 102
+-- A letter digit's value is its distance from `a` or `A`, plus ten.
+private FIRST_LETTER_VALUE: Int = 10
+private HEX_DIGITS: String = "0123456789abcdef"
+-- RFC 4291 section 2.5.5.2: an IPv4-mapped address is 80 zero bits, 16 one
+-- bits, then the IPv4 address. In the low word, the 16 bits above the IPv4
+-- address are all ones; the high word is zero.
+private IPV4_MAPPED_MARKER: Int = 0xffff
+private IPV4_BITS: Int = 32
+
+
+implements Equatable for IpAddress:
+    pure func equals(left: Self, right: Self) -> Bool:
+        match (left, right):
+            (V4(left_bits), V4(right_bits)):
+                left_bits == right_bits
+            (V6(left_high, left_low), V6(right_high, right_low)):
+                (left_high == right_high).and(left_low == right_low)
+            _:
+                False
+
+
+-- Dotted decimal, or RFC 5952's canonical IPv6 text, with an IPv4 tail for an
+-- IPv4-mapped address (section 5).
+implements Stringable for IpAddress:
+    pure func to_string(value: Self) -> String:
+        match value:
+            V4(bits):
+                dotted(bits)
+            V6(high, low):
+                if (high == 0).and(low.shift_right(IPV4_BITS) == IPV4_MAPPED_MARKER):
+                    "::${hex_group(IPV4_MAPPED_MARKER)}:${dotted(low)}"
+                else:
+                    compressed(
+                        fields(high, GROUPS_PER_WORD, GROUP_BITS).concat(
+                            fields(low, GROUPS_PER_WORD, GROUP_BITS)
+                        )
+                    )
+
+
+---
+Reads an IPv4 address in dotted decimal, or an IPv6 address in RFC 4291
+section 2.2's text forms; `None` for anything else.
+---
+pure func to_ip_address(text: String) -> Option[IpAddress]:
+    -- Only IPv6 text holds a colon.
+    if text.contains(COLON):
+        read_ipv6(text)
+    else:
+        read_ipv4(text).map(pure func(bits: Int) -> IpAddress: V4(bits))
+
+
+private pure func read_ipv4(text: String) -> Option[Int]:
+    parts = text.split(DOT)
+
+    if parts.length() == IPV4_OCTETS:
+        parts
+            .all_numbers(octet)
+            .map(pure func(octets: List[Int]) -> Int: octets.pack(OCTET_BITS))
+    else:
+        None
+
+
+private pure func read_ipv6(text: String) -> Option[IpAddress]:
+    match text.split_once(DOUBLE_COLON):
+        None:
+            read_uncompressed(text)
+        Some((before, after)):
+            -- `::` may appear once.
+            if after.contains(DOUBLE_COLON):
+                None
+            else:
+                read_compressed(before, after)
+
+
+private pure func read_uncompressed(text: String) -> Option[IpAddress]:
+    groups ?= text.read_ending_groups()
+
+    if groups.length() == IPV6_GROUPS:
+        Some(from_groups(groups))
+    else:
+        None
+
+
+-- `::` stands for the groups the two sides leave out, at least one.
+private pure func read_compressed(before: String, after: String) -> Option[IpAddress]:
+    head ?= before.read_groups()
+    tail ?= after.read_ending_groups()
+    omitted = IPV6_GROUPS - head.length() - tail.length()
+
+    if omitted >= 1:
+        Some(
+            from_groups(
+                head
+                    .concat(repeat(0, omitted))
+                    .concat(tail)
+            )
+        )
+    else:
+        None
+
+
+-- The colon-separated parts of one side of `::`, none for an empty side.
+private pure func split_groups(text: String) -> List[String]:
+    if text == "":
+        []
+    else:
+        text.split(COLON)
+
+
+-- The groups of a side that is not the end of the address.
+private pure func read_groups(text: String) -> Option[List[Int]]:
+    text
+        .split_groups()
+        .all_numbers(group)
+
+
+-- The groups of the side that ends the address, whose last 32 bits may be an
+-- IPv4 tail.
+private pure func read_ending_groups(text: String) -> Option[List[Int]]:
+    parts = text.split_groups()
+
+    match parts.last():
+        Some(final_part):
+            if final_part.contains(DOT):
+                read_with_ipv4_tail(parts.take(parts.length() - 1), final_part)
+            else:
+                parts.all_numbers(group)
+        None:
+            Some([])
+
+
+private pure func read_with_ipv4_tail(
+    leading_parts: List[String],
+    tail: String
+) -> Option[List[Int]]:
+    leading ?= leading_parts.all_numbers(group)
+    bits ?= read_ipv4(tail)
+    Some(leading.concat(fields(bits, IPV4_TAIL_GROUPS, GROUP_BITS)))
+
+
+-- The address whose eight groups are given.
+private pure func from_groups(groups: List[Int]) -> IpAddress:
+    V6(
+        groups
+            .take(GROUPS_PER_WORD)
+            .pack(GROUP_BITS),
+        groups
+            .drop(GROUPS_PER_WORD)
+            .pack(GROUP_BITS)
+    )
+
+
+-- One to three decimal digits, 0 to 255, with no leading zero: some readers take
+-- `010` as octal (RFC 6943 section 3.1.1).
+private pure func octet(part: String) -> Option[Int]:
+    leading_zero = (part.byte_length() > 1).and(part.byte_at(0) == Some(DIGIT_ZERO))
+
+    if leading_zero:
+        None
+    else:
+        match digits_value(part, DECIMAL_BASE, MAX_OCTET_DIGITS):
+            Some(value):
+                if value <= MAX_OCTET:
+                    Some(value)
+                else:
+                    None
+            None:
+                None
+
+
+-- One to four hex digits, in either case, leading zeros allowed.
+private pure func group(part: String) -> Option[Int]:
+    digits_value(part, HEX_BASE, MAX_GROUP_DIGITS)
+
+
+-- The value of `part`, when it is between one and `max_digits` digits of `base`.
+private pure func digits_value(part: String, base: Int, max_digits: Int) -> Option[Int]:
+    length = part.byte_length()
+    var value = 0
+    var valid = (length >= 1).and(length <= max_digits)
+
+    for byte in (
+        part
+            .to_bytes()
+            .to_list()
+    ):
+        match digit_value(byte, base):
+            Some(digit):
+                value = value * base + digit
+            None:
+                valid = False
+                break
+
+    if valid:
+        Some(value)
+    else:
+        None
+
+
+private pure func digit_value(byte: UInt8, base: Int) -> Option[Int]:
+    value: Option[Int] = if (byte >= DIGIT_ZERO).and(byte <= DIGIT_NINE):
+        Some((byte - DIGIT_ZERO).to_int())
+    else if (byte >= UPPER_A).and(byte <= UPPER_F):
+        Some((byte - UPPER_A).to_int() + FIRST_LETTER_VALUE)
+    else if (byte >= LOWER_A).and(byte <= LOWER_F):
+        Some((byte - LOWER_A).to_int() + FIRST_LETTER_VALUE)
+    else:
+        None
+
+    match value:
+        Some(number):
+            if number < base:
+                Some(number)
+            else:
+                None
+        None:
+            None
+
+
+-- Every part read, or None when any part is refused.
+private pure func all_numbers(
+    parts: List[String],
+    read: pure (String) -> Option[Int]
+) -> Option[List[Int]]:
+    var numbers: List[Int] = []
+    var complete = True
+
+    for part in parts:
+        match read(part):
+            Some(number):
+                numbers = numbers.append(number)
+            None:
+                complete = False
+                break
+
+    if complete:
+        Some(numbers)
+    else:
+        None
+
+
+-- The fields joined into one Int, the first as the highest bits.
+private pure func pack(numbers: List[Int], bits: Int) -> Int:
+    numbers.fold(
+        0,
+        pure func(joined: Int, number: Int) -> Int: joined
+            .shift_left(bits)
+            .bit_or(number)
+    )
+
+
+-- `count` fields of `bits` bits each from the low bits of `value`, the highest
+-- field first: the inverse of `pack`.
+private pure func fields(value: Int, count: Int, bits: Int) -> List[Int]:
+    mask = 1.shift_left(bits) - 1
+    var parts: List[Int] = []
+
+    for index in 0..count:
+        parts = parts.append(
+            value
+                .shift_right((count - 1 - index) * bits)
+                .bit_and(mask)
+        )
+
+    parts
+
+
+private pure func dotted(bits: Int) -> String:
+    fields(bits, IPV4_OCTETS, OCTET_BITS)
+        .map(pure func(part: Int) -> String: "${part}")
+        .join(DOT)
+
+
+private pure func hex_group(value: Int) -> String:
+    var text = ""
+    var rest = value
+
+    while rest > 0:
+        digit = rest % HEX_BASE
+        text = HEX_DIGITS.slice(digit, digit + 1) + text
+        rest = rest / HEX_BASE
+
+    if text == "":
+        "0"
+    else:
+        text
+
+
+-- RFC 5952 section 4: `::` replaces the longest run of two or more zero groups,
+-- the first of equal runs.
+private pure func compressed(groups: List[Int]) -> String:
+    var best_start = 0
+    var best_length = 0
+    var run_start = 0
+    var run_length = 0
+
+    for (index, group_value) in groups.enumerate():
+        if group_value == 0:
+            if run_length == 0:
+                run_start = index
+
+            run_length = run_length + 1
+
+            if run_length > best_length:
+                best_start = run_start
+                best_length = run_length
+        else:
+            run_length = 0
+
+    if best_length >= MIN_COMPRESSED_RUN:
+        before = groups
+            .take(best_start)
+            .map(hex_group)
+            .join(COLON)
+
+        after = groups
+            .drop(best_start + best_length)
+            .map(hex_group)
+            .join(COLON)
+
+        "${before}::${after}"
+    else:
+        groups
+            .map(hex_group)
+            .join(COLON)

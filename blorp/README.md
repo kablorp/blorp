@@ -2569,6 +2569,9 @@ hash `Bytes` and sign them with HMAC-SHA256, in Blorp.
 The [`url` module](standard_library/README.md#urls) parses RFC 3986 URLs,
 resolves relative references, and reads and writes percent-encoding and
 query strings.
+The [`network/ip_address` module](standard_library/README.md#ip-addresses) reads
+IPv4 and IPv6 addresses strictly from text, and writes them in RFC 5952's canonical
+form.
 The [`media_type` module](standard_library/README.md#media-types) parses and
 writes RFC 9110 media types, and names the type in common use for a file extension.
 The [`network/http` module](standard_library/README.md#http-requests) reads
