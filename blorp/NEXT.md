@@ -753,10 +753,10 @@ None of these is planned yet. Each wants its own short design or brief.
 - **`scripts/self-compile-cost` leaves its worktrees behind when killed,** in
   `build/self-compile-cost/<label>/run-*`. Later runs are unaffected, but
   nothing removes them.
-- **No never-returning type.** `process.brp`'s `fault` calls the `process.fault`
-  native, which aborts, and then a second function that is never reached, to
-  give the call every type. A never-returning builtin result, or a bottom type,
-  would replace the pair; do not copy it as a pattern.
+- **No never-returning type.** `_native_errors.brp`'s `fault` calls the
+  `process.fault` native, which aborts, and then a second function that is
+  never reached, to give the call every type. A never-returning builtin result,
+  or a bottom type, would replace the pair; do not copy it as a pattern.
 - **Native tables repeat `process_helpers = False`** in 14 entries of
   `src/common/codegen/runtime/system.brp`. A default, or one grouped constructor,
   could remove them.

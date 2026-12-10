@@ -3552,12 +3552,31 @@ the branch rebased onto `f6ef9960b`, after the review:
   `simulate` can raise the depth, and none can until 5d2. 5d2's emitter
   knows which programs call it, so 5d3 emits the check in those alone
   (done in 5d3, "5d3 results").
-- GCC 15 at `-O2` refuses, under `-Werror=infinite-recursion`, the C of any
-  program that calls the library's `fault`, since `fault` and
-  `fault_again` call each other. That predates 5d1, since eight fixtures
-  compiled by the base carry the pair, and the harness builds programs at
-  `-O0`, where GCC does not report it; a user building at `-O2` with
-  `-Werror` would meet it.
+- GCC 15 at `-O2` refused, under `-Werror=infinite-recursion`, the C of a
+  program with fiber blocks that reaches the library's `fault`, since
+  `fault` and `fault_again` call each other. It predated 5d1, and the
+  harness builds programs at `-O0`, where GCC does not report it. **Fixed
+  after 5d1:** a program without fiber blocks was never refused, since
+  GCC sees that `blorp_process_fault` never returns, through
+  `blorp_process_defect`'s `_Noreturn`. With fiber blocks the call goes
+  through the job's `_call`, which returned the job's result, so GCC
+  could not see it. A native whose call never returns (`call_returns` in
+  `system.brp`, false for `ProcessFault` alone) now ends its `_call` in
+  `abort()`, and the jobs e2e suite builds `time/sleep_yields`' C at
+  `-O2` with `-Wall -Wextra -Werror -pedantic`. Only GCC catches it, on
+  the `linux-arm64-gcc` lane: without the fix that lane fails on this
+  case alone. Under GCC 15.2, `sleep_yields` was refused at `-O2`, `-O3`
+  and `-Os`, and the three `jobs/` fixtures whose fibers capture at `-O3`
+  alone; none is refused for recursion now. Those three still fail at `-O1`
+  and `-Os`, before and after, with `-Wmaybe-uninitialized` on
+  `launch.argv` and `launch.envp` in `blorp_process_capture`: a separate
+  defect. `self-compile-cost --rounds 3 --stage2 b306c91fa` against the
+  fix, on an Apple M4 under load: allocations and peak heap +0 on the
+  fixed-input and stage-2 rows, and both compilers' C identical
+  (`53f6a170a3fc2840`). The instruction medians, fixed input +0.11% and
+  stage 2 −0.06%, are inside the rounds' own spread of up to 0.5%. The
+  raw samples, the GCC matrix and the lanes' logs are in the main
+  checkout's ignored `build/fault-recursion/`.
 - A sleep of years gives `blorp_idle_wait_for` a deadline centuries away.
   `time_t` is 64 bits on every supported platform, so it does not
   overflow, but no test covers `pthread_cond_timedwait` with such a

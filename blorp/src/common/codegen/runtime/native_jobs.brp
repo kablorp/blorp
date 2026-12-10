@@ -36,6 +36,7 @@ import:
         FileReadBody,
         NativeListTypes,
         SystemJob(InPlace, Blocking, Timer, ClockReading),
+        call_returns,
         console_user,
         file_read_body_symbol,
         job_body_runtime,
@@ -65,6 +66,7 @@ private_create record NativeJob {
     native: CalledNative,
     kind: BlockingJob,
     console_user: Bool, -- waits for console admission before its job (choice 4)
+    call_returns: Bool, -- false for a fault, whose job ends the program
     shape: CallShape
 }
 
@@ -172,6 +174,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
                         native = native,
                         kind = kind,
                         console_user = operation.console_user(),
+                        call_returns = operation.call_returns(),
                         shape = {
                             parameters = signature.parameters,
                             results = [signature.success, signature.error]
@@ -185,6 +188,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
                         native = native,
                         kind = Unbounded,
                         console_user = False,
+                        call_returns = True,
                         shape = shape
                     }
                 )
@@ -194,6 +198,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
                 native = native,
                 kind = Unbounded,
                 console_user = False,
+                call_returns = True,
                 shape = { parameters = [StringParameter], results = [] }
             })
 
@@ -254,6 +259,17 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     else:
         "blorp_task_run_job"
 
+    -- A fault's job ends the program before the run returns, so its `_call` ends
+    -- in abort() where another returns the job's result. The C compiler then
+    -- sees that a fault on a fiber never returns, as it sees through
+    -- blorp_process_defect's _Noreturn in place. Optimizing, GCC 15 otherwise
+    -- reads the library's fault, which calls a function that calls it back
+    -- (_native_errors.brp), as endless recursion, and -Werror refuses it.
+    ending = if job.call_returns:
+        "return self.ok;"
+    else:
+        "abort();"
+
     [
         "struct ${symbol}_job{struct blorp_blocking_job job;${declarations.join(";")};uint8_t ok;};",
         "static void ${symbol}_job_run(struct blorp_blocking_job *job,int cancel){",
@@ -265,7 +281,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         "if(task==NULL)return ${symbol}(${names.join(",")});",
         "struct ${symbol}_job self={.job={.run=${symbol}_job_run,.kind=${job.kind.job_kind()}},${initializers.join(",")}};",
         "${run}(task,&self.job);",
-        "return self.ok;",
+        ending,
         "}\n"
     ].join("\n")
 
