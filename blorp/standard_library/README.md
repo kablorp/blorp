@@ -1251,7 +1251,8 @@ or more zero groups, the first when two runs tie. A lone zero group is written
 address and reading the text gives back an equal address.
 
 Addresses compare with `==`. An IPv4 address never equals an IPv6 address, even
-an IPv4-mapped one.
+an IPv4-mapped one. An `IpAddress` is `Hashable`, so it can key a `Dict` or a
+`Set`, such as a server's set of peers.
 
 ### Media types
 
