@@ -6,7 +6,8 @@ NW7 as recommended ("Decisions"). Revision 3, written against main
 formula and reserve. Keith read NW7's memory threshold as a cost per
 connection on 2026-12-10, so landing 8 does not come before N5
 ("Decisions"). The same day Keith put network code under
-`standard_library/network/`, `http` included (NW6). Next: N1 and N2.
+`standard_library/network/`, `http` included (NW6), and revision 5
+answered a proposal for receive helpers ("Reviews"). Next: N1 and N2.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -31,6 +32,11 @@ connection on 2026-12-10, so landing 8 does not come before N5
 - **Revision 4** adds SN1's results. One code review checked the harness
   and the results: 1 blocker (NW7's outcome was stated as settled on one
   reading of its threshold), 6 should-fixes and 5 nits, all taken.
+- **Revision 5** answers a proposal for receive helpers that Keith
+  brought on 2026-12-10. It takes the goal as one private helper in N5,
+  and rewrites §2's receive loop with `break`. It declines the public
+  fold and the generic driver. One review: 0 blockers, 3 should-fixes and
+  4 nits, all taken ("Reviews").
 
 This plan owns the networking domain of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md) (step 5, "Networking").
@@ -379,18 +385,19 @@ for. It needs `Network`.
 ```blorp
 -- Sends back what the peer sends, until it finishes, goes quiet for 30 seconds, or fails.
 func echo(connection: Connection) -> Void:
-    var open = True
-    while open:
-        open = echo_once(connection)
+    while True:
+        match connection.receive(seconds(30)):
+            Ok(Chunk(data)):
+                if connection.send(data, seconds(30)).is_err():
+                    break
+            _: break
     void
-
-
--- Echoes one chunk; False once the connection is done.
-func echo_once(connection: Connection) -> Bool:
-    match connection.receive(seconds(30)):
-        Ok(Chunk(data)): connection.send(data, seconds(30)).is_ok()
-        _: False
 ```
+
+An echo stops on every case but `Chunk`. A reader that parses messages
+must tell them apart: `EndOfInput` mid-message is a cut-off message, and
+`Cancelled` is never the peer's end. `http_server` does this once, in a
+private helper (§7).
 
 **Errors** are exact unions, as in `files`. `OtherOs` keeps the errno, and
 two unions may share a variant name (probed).
@@ -894,9 +901,15 @@ function. The probe compiles and runs a function that returns a
 `(Connection) -> Void`.
 
 **Each connection's loop,** in `exchange`:
-1. **The head.** Receive until `read_request_head` completes. The first
-   byte gets `idle_timeout`, and every later receive gets what is left of
-   `request_timeout`, measured with `elapsed()`.
+1. **The head.** With no bytes buffered, `exchange` first waits up to
+   `idle_timeout` for a chunk, in a receive of its own. `NothingYet`,
+   `EndOfInput` or `Cancelled` there closes the connection without an
+   answer: an idle connection, a client's clean close, or a drain. Once
+   bytes are buffered, the request's deadline is set: an `elapsed()`
+   reading plus `request_timeout`, taken when that chunk arrives, or when
+   the previous response was sent for a request already buffered. Then
+   the helper below reads the head, and every receive it makes waits
+   what is left of the deadline.
    - **A timeout closes the connection without an answer,** as Go's
      server does. RFC 9110 allows 408 there but does not require it, and
      `http` has no way to write one without a parsed head.
@@ -905,8 +918,8 @@ function. The probe compiles and runs a function that returns a
 2. **`Expect: 100-continue`.** A `Length` framing over
    `limits.body_bytes` is answered 413 at once, before any 100. Otherwise,
    when `expects_continue` is set, it sends `write_continue()`.
-3. **The body.** It reads parts until `End`, within `request_timeout`,
-   appending each in place: `Bytes` is its own builder when uniquely owned
+3. **The body.** It reads parts until `End`, within what is left of the
+   same deadline, appending each in place: `Bytes` is its own builder when uniquely owned
    (`BYTES_PLAN.md`, B2). `Limits.body_bytes` bounds the whole.
 4. **The answer.** It calls `answer(Request { head, body, peer })`, and
    sends `write_response` with `Exchange { head, body_read = True, closing
@@ -915,6 +928,70 @@ function. The probe compiles and runs a function that returns a
 5. **The next request.** If `keeps_connection` holds, it keeps the bytes
    after this request, which may be a pipelined one, and goes back to
    step 1. Otherwise it closes.
+
+**One receive helper.** Steps 1 and 3 receive through one private helper,
+so the cases a hand-written loop gets wrong are handled once:
+
+```blorp
+---
+Receives into `received` until `step` completes or refuses the value that
+begins at `start`, or until the elapsed time reaches `deadline`. It tries `step`
+on the bytes it has before it receives. `step` gets the bytes, `start`, and the
+length `received` had at its previous call, as `read_request_head` takes them.
+---
+private func receive_until_read(
+    connection: Connection,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    step: pure (Bytes, Int, Int) -> ReadOutcome[t]
+) -> Result[Reading[t], ConnectionError]
+
+
+private union Reading[t]:
+    -- The value, the bytes received, and where the bytes after the value start.
+    Read(t, Bytes, Int)
+    Refused(Rejection)
+    -- The elapsed time reached the deadline before the value was whole.
+    DeadlinePassed
+    -- The peer finished before the request was whole.
+    CutOff
+    -- The task was cancelled. Bytes buffered before the cancel were read first.
+    Cancelled
+```
+
+- **It steps first,** so a request already buffered, such as a pipelined
+  one, is read without a wait.
+- **The deadline** is one `elapsed()` reading for the whole request, so a
+  slow head followed by a slow body is cut off at `request_timeout`, not
+  at twice it. The helper waits `deadline` minus `elapsed()` at each
+  receive, and gives `DeadlinePassed` once nothing is left.
+- **The hint.** The helper passes the step the previous length of
+  `received`, which `read_request_head` takes as `previously_received`.
+  So a head that arrives a byte at a time costs each call only the new
+  bytes (`standard_library/README.md`, "HTTP requests"). A step given
+  only the bytes would rescan the head at every call, a cost that grows
+  with the square of its length.
+- **The body** calls the helper once per part, with `read_body_part`, from
+  the offset the head ended at, in the same buffer. Each part's step is a
+  new closure over that part's `content_read`, bound afresh, since a
+  closure cannot capture a `var`.
+- **Each ending is its own case,** and none is ever taken for another.
+  - `NothingYet` from a receive becomes `DeadlinePassed`, since every
+    receive waits until the deadline.
+  - `EndOfInput` becomes `CutOff`. The helper runs only once a request
+    has begun, so the peer's end there always cuts one off. A clean close
+    between requests is seen by step 1's own receive.
+  - `Cancelled` keeps its name, since it means the same. Where `Received`
+    is also in scope it is written `Reading.Cancelled`, since a bare one
+    is refused (probed).
+- **The bytes after a request,** usually none, move to a new buffer before
+  the next one, so a kept connection's buffer does not grow from request
+  to request.
+
+The helper and `Reading` are new code, but they replace the loops
+`exchange` would otherwise have. So N5's estimate stays, and N5 reports
+its lines against it.
 
 **Closing.** When the server closes while the client may still be sending,
 its reset can destroy the response before the client reads it (RFC 9112,
@@ -959,7 +1036,9 @@ virtual, but a socket's wait is real.
   block (decision 13). A `first:` branch must be safe to lose: a read is,
   and a send is not. So a send's bound can only be an argument, and the
   read's matches it, as `read_input`'s does.
-- **The receive loop,** with every `Received` case.
+- **The receive loop,** with what each `Received` case means, and why a
+  message reader must not take `EndOfInput` or `Cancelled` for a whole
+  message.
 - **Draining,** including the request cut off mid-upload.
 - **Ctrl-C and SIGTERM** both drain, and a second signal ends the process.
 - **The ceiling and memory beside `limit`:** `connection_ceiling()`, the
@@ -1396,8 +1475,19 @@ ignored `build/networking/probes/`.
   binding it first (`report = settings.on_rejection`), since
   `settings.on_rejection(...)` reads as a method call. Only the library
   calls it.
-- **`echo.brp`:** the receive loop in §2. A `Void` function that ends in a
-  loop needs a final `void`.
+- **`echo.brp`:** revision 4's receive loop, with a flag and a helper. A
+  `Void` function that ends in a loop needs a final `void`.
+- **`echo_break.brp`:** §2's receive loop, revision 5's: `break` in a
+  `match` arm ends a `while True` loop. It echoes two chunks and stops at
+  the end.
+- **`receive_helper.brp`:** §7's helper over the real `network/http`, with
+  a stand-in `receive`. It reads a head and leaves a pipelined request's
+  bytes after it, at offset 42 of 51.
+  - The step must be a `pure func` closure.
+  - `Cancelled` belongs to both `Received` and `Reading`, so
+    `http_server` writes it qualified, as `Reading.Cancelled`. A bare one
+    is refused, and the help names both spellings
+    (`receive_helper_unqualified.brp`).
 - **`capture.brp`:** a handler that captures a resource is refused, with
   today's help that §3 replaces.
 
@@ -1529,6 +1619,11 @@ also run TSan.
   - every rejection, each answered, reported to `on_rejection` and closed;
   - a head that never ends, closed after `request_timeout`, and an idle
     connection, closed after `idle_timeout`;
+  - a head and a body that each arrive within `request_timeout`, but
+    together pass it, closed when it passes;
+  - a kept connection that the client closes between requests, and a head
+    cut off by the client's FIN: each closed with nothing sent, and
+    neither reported to `on_rejection`;
   - a reader of one byte every few seconds, cut off at `send_timeout`;
   - a drain on SIGTERM that answers a request in flight with
     `connection: close`, and lingers with unread input;
@@ -1537,6 +1632,8 @@ also run TSan.
   its tests must catch. Examples:
   - a receive that drops buffered bytes when cancelled;
   - `EndOfInput` given for a cancel;
+  - a request deadline that starts again between the head and the body;
+  - a 400 sent when the client closes between requests;
   - a `serve` that admits past `limit` or the ceiling;
   - a retried errno that faults instead;
   - a handler's connection left open;
@@ -1640,6 +1737,12 @@ Each comes later, on a named need:
 - **The HTTP client,** with its own brief, after DNS.
 - **Streaming and chunked bodies,** as lent resources.
 - **WebSockets.** `sha1` and `base64` already cover the handshake.
+- **A public receive helper:** a fold over received bytes, or a driver for
+  a parser that reads a value a part at a time. It waits for a second
+  protocol reader, such as the HTTP client's response reader. Its step
+  would follow `fold_lines`, `scoped (t, Bytes) -> Result[t, e]`, so that
+  it can capture the connection and send. Its endings would keep
+  `Received`'s names (revision 5, "Reviews").
 - HTTP/2, TLS, `SO_REUSEPORT`, Unix domain sockets, and several carriers
   (landing 7).
 
@@ -1765,6 +1868,70 @@ since neither waits on a socket. That takes two kinds of helper out of
 - **Nit: `with_free_port_listener`.** "Any port" is the usual term, as
   binding to port 0 is described, and the name keeps `with_listener`
   first, where completion finds it.
+
+**Revision 5, receive helpers** (a proposal Keith brought, 2026-12-10).
+
+**The proposal.** It would add to N2, in `network/tcp`, a fold over
+received bytes: `fold_received`, with a pure step that returns
+`Step[state]` (`Continue` or `Stop`), and a `FoldEnd` union. It would add
+to N5, or to N2 if generic, `receive_parsed`: a driver that receives until
+a `parse: pure (Bytes) -> ReadOutcome[value, rejection]` completes, with
+one deadline. Its case was that every handler writes its own receive loop,
+and hand-written loops get the subtle cases wrong: `NothingYet` taken for
+the end, `Cancelled` for `EndOfInput`, a pipelined request's bytes dropped,
+and a deadline lost across receives.
+
+**Taken:**
+- **The goal,** as one private helper in N5 (§7): every subtle case is
+  handled once, for the one reader this plan has.
+- **The whole-request deadline,** with N5's new test and bite.
+- **A shorter loop.** §2's receive loop is one function with `break`
+  (probed).
+
+**Declined:**
+- **`fold_received`, `Step` and `FoldEnd` in N2.**
+  - The echo, the proposal's example, is one short function with `break`.
+  - A public fold waits for a second consumer, as the library's other
+    general APIs have ("Not in this plan").
+  - `FoldEnd` restates `Received` under new names. `PeerFinished` is
+    `EndOfInput`, and `TimedOut` is `NothingYet`. And `TimedOut` would
+    mean something other than `ConnectionError`'s, a send that did not
+    finish.
+- **The generic `receive_parsed`.**
+  - `read_request_head` takes `start` and the `previously_received`
+    hint. A `parse` given only the bytes would rescan the head at every
+    call. That cost grows with the square of the head's length, which is
+    the one-byte-per-packet case N5 tests.
+  - `ReadOutcome[t]`'s rejection is `http`'s own.
+  - The body is many steps, not one: `read_body_part` gives one part per
+    call until `End`.
+  - A deadline per call would start again at each call. The helper
+    takes one `elapsed()` reading instead.
+
+**The proposal's questions:**
+1. **Impure steps.** One form would do. A `scoped` step may be impure and
+   may capture the connection, as `fold_lines`'s step can capture a
+   `Writer` (`README.md`, "Lent resources"). The pure step the proposal
+   gave cannot send, which is why it needed a second form.
+2. **Placement.** N5, private to `http_server`. The step's arguments,
+   `start` and the hint, and its rejection are HTTP's own.
+3. **`Step`'s home.** No new type. `fold_lines`, today the library's one
+   fold that can stop early, stops by returning `Err`.
+4. **A generic `ReadOutcome`.** No. The private helper names `http`'s
+   `ReadOutcome[t]` as it is.
+
+**Review of revision 5** (0 blockers, 3 should-fixes, 4 nits, all taken):
+- **The idle wait** had no place in the helper's one deadline. Step 1 now
+  makes it a receive of its own, before the helper, which steps first.
+- **`EndOfInput` meant two things:** a client's clean close between
+  requests, and a cut-off request. The idle wait now sees the first, so
+  the helper's ending is `CutOff`.
+- **N5's tests** gain both closes, and a bite for a 400 sent on a clean
+  close.
+- **Nits:** `fold_lines` is named as the one fold that stops early; the
+  body's `content_read` is bound per part; N5's estimate is stated as
+  kept, not shown unchanged; `CutOff` replaces a name shared with
+  `Received`; one status bullet was rewrapped.
 
 ## Decisions
 
