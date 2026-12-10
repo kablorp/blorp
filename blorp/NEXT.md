@@ -422,6 +422,7 @@ done.
       Bytes and `binary` design, proposed in `BYTES_PLAN.md` (below);
       Spike W, done (`GAMES_PLAN.md` W1); and the FFI plan;
     - TUIs, by [`TUI_PLAN.md`](TUI_PLAN.md), below.
+    - networking, by [`NETWORKING_PLAN.md`](NETWORKING_PLAN.md), below.
 
 - **Terminal UIs:** [`TUI_PLAN.md`](TUI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-02 ("Accept all seven"):
@@ -444,6 +445,21 @@ done.
   - **Next:**
     - TU-D (the screen) after the cell measurement;
     - TU-F (the README's loop examples) once 5k and landing 6 land.
+
+- **Networking: sockets, `serve` and an HTTP server:**
+  [`NETWORKING_PLAN.md`](NETWORKING_PLAN.md), the domains plan's step 5.
+  - **Status:** approved by Keith on 2026-12-09, NW1 to NW7 as
+    recommended (revision 3, after two soundness rounds and one
+    ergonomics review). It covers:
+    - `ip_address` and `tcp`;
+    - `serve` and `serve_at`, over a scheduler native that runs a fiber
+      per connection under a bound and a process-wide ceiling;
+    - `wait_for_termination` (SIGTERM and SIGINT) raced in `first:`;
+    - `http_handler`'s whole-body exchanges.
+  - **Next:** spike SN1, which measures the helper model's limit and
+    settles NW7, and N1, which is pure and can land beside landing 5.
+    N3 waits for 5e, 5g and 5k; N4 for 5e, and for N3 only for its e2e
+    test.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

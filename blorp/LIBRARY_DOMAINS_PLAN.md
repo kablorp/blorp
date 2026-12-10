@@ -176,7 +176,8 @@ planned, with the legacy precedent in brackets.
      legacy's typed surface; a server and a client; landing 8 once a
      benchmark shows the blocking pool's limit; draining on SIGTERM. HTTP
      uses resources only for streaming bodies and held connections
-     (Keith, 2026-12-08, "Decisions").
+     (Keith, 2026-12-08, "Decisions"). Its plan is
+     [`NETWORKING_PLAN.md`](NETWORKING_PLAN.md), approved on 2026-12-09.
    - **The FFI** (F0 to F3), then the reference adapters for audio and
      the window, outside the library (LD8).
 6. **Later, each on a named need:** TLS (LD3), WebSockets, SMTP, audio
