@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
-static size_t live_since(size_t start){return blorp_memory_counts.live-start;}
+/* This thread's allocations not yet released: every step runs on the main thread. */
+static size_t live(void){const struct blorp_memory_thread *mine=blorp_memory_thread();return mine->allocations-mine->releases;}
+static size_t live_since(size_t start){return live()-start;}
 
 static blorp_r_0 named(int64_t count){
     return (blorp_r_0){.blorp_rf_0_0=blorp_string_from_bytes("one",3),.blorp_rf_0_1=count};
@@ -19,7 +21,7 @@ static blorp_r_0 named(int64_t count){
 /* A copy acquires the one String; the String is released only by the
    second drop. */
 static void copy(void){
-    const size_t start=blorp_memory_counts.live;
+    const size_t start=live();
     blorp_r_0 value=named(1);
     blorp_record_dup_0(value);
     const size_t copied=live_since(start);
@@ -31,7 +33,7 @@ static void copy(void){
 
 /* The List buffer holds three copies of the struct; reading one acquires it. */
 static void list(void){
-    const size_t start=blorp_memory_counts.live;
+    const size_t start=live();
     blorp_r_0 value=named(2);
     struct blorp_l_0_r0 *values=blorp_list_repeat_0_r0(value,3);
     blorp_record_drop_0(value);
@@ -47,7 +49,7 @@ static void list(void){
 /* The environment cell takes the record by value; copying the cell only
    counts the cell, and its last drop releases the record's String. */
 static void capture(void){
-    const size_t start=blorp_memory_counts.live;
+    const size_t start=live();
     blorp_r_1 environment=blorp_record_make_1((struct blorp_r_1){.blorp_rf_1_0=named(3)});
     const size_t held=live_since(start);
     blorp_record_dup_1(environment);

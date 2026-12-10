@@ -97,10 +97,10 @@ static struct test_node *chain(size_t length){
    allocations made during the release, and whether the run ended. */
 static void release_chain(size_t length){
     struct test_node *head=chain(length);
-    const size_t allocations=blorp_memory_counts.allocations;
+    const size_t allocations=blorp_memory_thread()->allocations;
     test_node_drop_at(head,0);
     printf("released %zu dispatched %zu deepest %u allocated %zu running %d\n",
-           released,dispatched,deepest,blorp_memory_counts.allocations-allocations,blorp_release_state.running);
+           released,dispatched,deepest,blorp_memory_thread()->allocations-allocations,blorp_release_state.running);
 }
 
 /* A spine of pairs, each holding a chain of nodes as deep as the limit, so
@@ -108,10 +108,10 @@ static void release_chain(size_t length){
 static void release_mixed(size_t spine,size_t branch){
     struct test_pair *head=NULL;
     for(size_t index=0;index<spine;index++)head=pair(chain(branch),head);
-    const size_t allocations=blorp_memory_counts.allocations;
+    const size_t allocations=blorp_memory_thread()->allocations;
     test_pair_drop_at(head,0);
     printf("released %zu dispatched %zu deepest %u allocated %zu running %d\n",
-           released,dispatched,deepest,blorp_memory_counts.allocations-allocations,blorp_release_state.running);
+           released,dispatched,deepest,blorp_memory_thread()->allocations-allocations,blorp_release_state.running);
 }
 
 /* A shared child survives its first parent's release and dies with the second. */

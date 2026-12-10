@@ -33,8 +33,8 @@ measured candidates (see [Candidates after T4a](#candidates-after-t4a)), and
 decided them the same day: T5 and T6 start with their spikes, T7 is
 approved, and T8 is declined, with the move of CI to GitLab deferred. Both
 spikes ran that day, and he approved what they led to, D10 and D11, the
-same day: D10 and D11b, more splits in `parallel`, have landed, and D11a,
-per-thread allocation counts, is next.
+same day: D10 and D11's two runtime changes, more splits in `parallel` and
+per-thread allocation counts, have landed. T5a is next.
 
 ## Problem
 
@@ -978,6 +978,52 @@ two.
   elements. With the old budget it fails.
 - **Cost:** the compiler does not call `parallel`, so `self-compile-cost`
   does not move.
+
+#### D11a results
+
+Each thread counts its allocations and bytes in a record of its own, made
+at its first count and never freed, and adds its bytes to a shared total
+once they move by more than 1 MiB either way. A thread's peak is that total
+plus its own unfolded bytes, sampled when it grows, and the report takes the
+highest. With one thread the peak is exact; with n it is within (n − 1) MiB,
+above or below, since each other thread may hold up to 1 MiB unfolded either
+way. n counts every thread that has allocated, blocking helpers and threads
+that have ended included, since a record keeps its unfolded bytes. The report sums the records once every thread's counts happen before
+it, as a join or a blocking job's completion orders them.
+
+Measured on this Mac on 2026-12-10, with base `0ee60efc9` and the change on
+it; the full record, the samples and the scripts are in
+`build/candidates-2026-12-10/d11a/` of the main checkout (`record.txt`).
+
+| Measure | Today | Per thread |
+|---|---|---|
+| Stage-2 diagnostic self-compile at `-O2`, 9 alternating rounds, load 2.1 to 2.2: instructions | 21.88 G | 21.78 G (−0.45%) |
+| The same: cycles | 5.529 G | 5.524 G (−0.10%) |
+| The same at `-O0`, 5 rounds, load about 4.3: instructions | 98.30 G | 96.23 G (−2.1%) |
+| Parallel formatter test, 8 splits per thread, diagnostics, `-O0` | 24.1, 25.5, 23.4 s | 14.3, 13.6, 11.0 s |
+
+- **Stage 2:** each side's compiler compiles `0ee60efc9`'s source, linked
+  with the test compiler's flags, and compiles the same source again. The
+  two C files differ only in the memory runtime's text. Both report 16,330,206
+  allocations and a peak of 231,556,125 bytes in every run.
+- **Out of line:** inlined into its about 7,000 callers, each allocation
+  read the thread-local through macOS's `tlv_get_addr` call, +2.39%
+  instructions, so `blorp_memory_allocate`, `resize` and `release` stay out
+  of line, as the lock kept them. Sampling the peak only on growth saved
+  0.11%.
+- **Formatter:** medians 24.1 and 13.6 s, 56% of today's time, at load 4.8
+  to 14.9; same output and 36,512,523 allocations and releases in every
+  run. Peaks were 70.7 to 86.8 MB before and 68.5 to 85.1 MB after, the
+  spread of the schedule, against a bound of 9 MiB for 10 threads.
+- **Oracles:** three breaks of the fold each fail a test: never folding
+  puts the pool case's peak below its bound, folding only growth puts it
+  above, and folding every change makes the eight-thread peak case report
+  800 bytes, not 100.
+- **Not done:** folding a blocking helper's bytes when it retires would
+  keep n to the threads alive; a long fiber program's helpers come and go,
+  so its n, and its records, grow with them. Padding each record to a cache
+  line was not measured: records are 40-byte `calloc`s, so two threads'
+  may share a line.
 
 ### T6: emit the compiler's C as several files (decision D7)
 

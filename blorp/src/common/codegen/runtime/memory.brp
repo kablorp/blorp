@@ -63,15 +63,31 @@ MEMORY_RUNTIME: String =
         |#define blorp_record_count_add(count) blorp_record_count_moved(atomic_fetch_add_explicit((count),UINT64_C(1),memory_order_relaxed),1)
         |#define blorp_record_count_subtract(count) blorp_record_count_moved(atomic_fetch_sub_explicit((count),UINT64_C(1),memory_order_acq_rel),0)
         |union blorp_memory_header {max_align_t alignment;size_t requested;};
-        |struct blorp_memory_counts {size_t allocations,releases,live,bytes;};
-        |static struct blorp_memory_counts blorp_memory_counts;
-        |/* The most requested bytes live at once, without the header or the allocator's rounding, which vary by platform. Guarded by the lock.
-        |   Not a fifth counts field: -O0 builds would then copy the counts through memcpy on every allocation and release. */
-        |static size_t blorp_memory_peak_bytes;
-        |/* A test-and-test-and-set lock. Taking it when it is free costs one exchange, as a spin lock does, where a pthread mutex costs
-        |   about 2.5% of a one-thread -O0 self-compile. A waiting thread reads the lock instead of writing it, so the holder keeps the
-        |   cache line, and after BLORP_MEMORY_LOCK_SPINS reads it yields the processor: four threads allocating at once took about half
-        |   the mutex's time, where a spin lock took three times as long (CONCURRENCY_PLAN.md, landing 1b). */
+        |/* One thread's counts: threads that shared one set serialized on its cache line (TEST_SPEED_PLAN.md, T5). Its thread
+        |   makes it with calloc, outside the counts, at its first count, and alone writes it; it is never freed, since the
+        |   report reads it after the thread may have ended. A thread may release what another allocated, so only the sums
+        |   balance. Bytes are requested bytes, without the header or the allocator's rounding, which vary by platform; a
+        |   request that succeeded fits the address space, so these signed sums never overflow. */
+        |struct blorp_memory_thread {
+        |    size_t allocations,releases;
+        |    long long unfolded; /* bytes this thread added, less those it removed, not yet in blorp_memory_folded */
+        |    long long peak;     /* the most bytes live at once that this thread saw */
+        |    struct blorp_memory_thread *next;
+        |};
+        |static struct blorp_memory_thread *blorp_memory_threads; /* every record; guarded by the lock */
+        |/* The calling thread's record. Only allocate, resize and release read it, and they stay out of line and never switch
+        |   fibers, so no fiber holds its address across a switch, even if fibers someday move between threads. */
+        |static _Thread_local struct blorp_memory_thread *blorp_memory_mine;
+        |/* The bytes live, less every thread's unfolded bytes. A thread folds its own in once they move by more than
+        |   BLORP_MEMORY_FOLD_BYTES either way, so threads seldom write this line. A thread's peak is this plus its unfolded
+        |   bytes: the exact total when one thread counts, and when n threads count, within (n-1) times the threshold of it
+        |   either way, since each other thread may hold that many unfolded. */
+        |enum {BLORP_MEMORY_FOLD_BYTES=1<<20};
+        |static atomic_llong blorp_memory_folded;
+        |/* A test-and-test-and-set lock for the record list and the allocation-site table. Free, it costs one exchange, as a spin
+        |   lock does, where a pthread mutex cost about 2.5% of a one-thread -O0 self-compile when it guarded every count. A waiting
+        |   thread reads the lock instead of writing it, so the holder keeps the cache line, and after BLORP_MEMORY_LOCK_SPINS reads
+        |   it yields the processor (CONCURRENCY_PLAN.md, landing 1b). */
         |static atomic_int blorp_memory_lock;
         |enum {BLORP_MEMORY_LOCK_SPINS=100};
         |static int blorp_memory_strict;
@@ -168,7 +184,7 @@ MEMORY_RUNTIME: String =
         |blorp_allocation_sites=table;
         |blorp_allocation_site_capacity=capacity;
         |}
-        |/* Called after the allocator lock is released: the stack walk must not run inside it, and the table is its own critical section. */
+        |/* Called after the allocation is counted: the stack walk runs outside the lock, which guards only the table's update. */
         |static void blorp_memory_record_site(size_t requested,int is_resize){
         |struct blorp_allocation_site key={{0},0,0,0,0,0};
         |key.depth=blorp_allocation_capture(key.frames);
@@ -180,46 +196,64 @@ MEMORY_RUNTIME: String =
         |else{site->count=blorp_memory_add(site->count,1);site->bytes=blorp_memory_add(site->bytes,requested);}
         |blorp_memory_leave();
         |}
-        |void *blorp_memory_allocate(size_t requested){
-        |const size_t storage=blorp_memory_add(sizeof(union blorp_memory_header),requested);
+        |static BLORP_COLD struct blorp_memory_thread *blorp_memory_thread_start(void){
+        |struct blorp_memory_thread *const mine=calloc(1,sizeof *mine);
+        |if(mine==NULL)blorp_memory_fail("error: target memory accounting out of memory\n");
         |blorp_memory_enter();
-        |const size_t allocations=blorp_memory_add(blorp_memory_counts.allocations,1);
-        |const size_t live=blorp_memory_add(blorp_memory_counts.live,1);
-        |const size_t bytes=blorp_memory_add(blorp_memory_counts.bytes,requested);
-        |union blorp_memory_header *header=malloc(storage);
-        |if(header!=NULL){
-        |header->requested=requested;
-        |blorp_memory_counts=(struct blorp_memory_counts){allocations,blorp_memory_counts.releases,live,bytes};
-        |if(bytes>blorp_memory_peak_bytes)blorp_memory_peak_bytes=bytes;
-        |}
+        |mine->next=blorp_memory_threads;
+        |blorp_memory_threads=mine;
         |blorp_memory_leave();
-        |if(header!=NULL&&blorp_allocation_sites_output!=NULL)blorp_memory_record_site(requested,0);
-        |return header==NULL?NULL:header+1;
+        |blorp_memory_mine=mine;
+        |return mine;
         |}
-        |void *blorp_memory_resize(void *allocation,size_t requested){
+        |BLORP_ALWAYS_INLINE struct blorp_memory_thread *blorp_memory_thread(void){
+        |struct blorp_memory_thread *const mine=blorp_memory_mine;
+        |return mine!=NULL?mine:blorp_memory_thread_start();
+        |}
+        |/* Moves this thread's bytes by `change`, folding them in past the threshold; only growth can raise its peak. */
+        |BLORP_ALWAYS_INLINE void blorp_memory_count_bytes(struct blorp_memory_thread *mine,long long change){
+        |mine->unfolded+=change;
+        |if(mine->unfolded>BLORP_MEMORY_FOLD_BYTES||mine->unfolded<-BLORP_MEMORY_FOLD_BYTES){
+        |atomic_fetch_add_explicit(&blorp_memory_folded,mine->unfolded,memory_order_relaxed);
+        |mine->unfolded=0;
+        |}
+        |if(change<=0)return;
+        |const long long live=atomic_load_explicit(&blorp_memory_folded,memory_order_relaxed)+mine->unfolded;
+        |if(live>mine->peak)mine->peak=live;
+        |}
+        |/* These three stay out of line, as the lock made them: inlined, their thread-local read made each caller call
+        |   out on macOS, 2.4% more instructions in a diagnostic self-compile (TEST_SPEED_PLAN.md, "D11a results"). */
+        |BLORP_NOINLINE void *blorp_memory_allocate(size_t requested){
+        |const size_t storage=blorp_memory_add(sizeof(union blorp_memory_header),requested);
+        |union blorp_memory_header *header=malloc(storage);
+        |if(header==NULL)return NULL;
+        |header->requested=requested;
+        |struct blorp_memory_thread *const mine=blorp_memory_thread();
+        |mine->allocations++;
+        |blorp_memory_count_bytes(mine,(long long)requested);
+        |if(blorp_allocation_sites_output!=NULL)blorp_memory_record_site(requested,0);
+        |return header+1;
+        |}
+        |BLORP_NOINLINE void *blorp_memory_resize(void *allocation,size_t requested){
         |if(requested==0)blorp_memory_fail("error: target memory resize requires a positive size\n");
         |if(allocation==NULL)return blorp_memory_allocate(requested);
         |const size_t storage=blorp_memory_add(sizeof(union blorp_memory_header),requested);
         |union blorp_memory_header *header=(union blorp_memory_header *)allocation-1;
-        |blorp_memory_enter();
-        |const size_t bytes=blorp_memory_add(blorp_memory_subtract(blorp_memory_counts.bytes,header->requested),requested);
+        |const size_t previous=header->requested;
         |union blorp_memory_header *grown=realloc(header,storage);
-        |if(grown!=NULL){grown->requested=requested;blorp_memory_counts.bytes=bytes;if(bytes>blorp_memory_peak_bytes)blorp_memory_peak_bytes=bytes;}
-        |blorp_memory_leave();
-        |if(grown!=NULL&&blorp_allocation_sites_output!=NULL)blorp_memory_record_site(requested,1);
-        |return grown==NULL?NULL:grown+1;
+        |if(grown==NULL)return NULL;
+        |grown->requested=requested;
+        |blorp_memory_count_bytes(blorp_memory_thread(),(long long)requested-(long long)previous);
+        |if(blorp_allocation_sites_output!=NULL)blorp_memory_record_site(requested,1);
+        |return grown+1;
         |}
-        |void blorp_memory_release(void *allocation){
+        |BLORP_NOINLINE void blorp_memory_release(void *allocation){
         |if(allocation==NULL)return;
         |union blorp_memory_header *header=(union blorp_memory_header *)allocation-1;
-        |blorp_memory_enter();
-        |const size_t requested=header->requested;
-        |const size_t releases=blorp_memory_add(blorp_memory_counts.releases,1);
-        |const size_t live=blorp_memory_subtract(blorp_memory_counts.live,1);
-        |const size_t bytes=blorp_memory_subtract(blorp_memory_counts.bytes,requested);
-        |blorp_memory_counts=(struct blorp_memory_counts){blorp_memory_counts.allocations,releases,live,bytes};
+        |struct blorp_memory_thread *const mine=blorp_memory_thread();
+        |mine->releases++;
+        |blorp_memory_count_bytes(mine,-(long long)header->requested);
         |free(header);
-        |blorp_memory_leave();
         |}
         |static int blorp_allocation_site_order(const void *left_pointer,const void *right_pointer){
         |const struct blorp_allocation_site *left=left_pointer,*right=right_pointer;
@@ -273,19 +307,29 @@ MEMORY_RUNTIME: String =
         |blorp_allocation_sites_start();
         |}
         |/* Every program value is dead at exit, so each static object must be back at its base: drift is an
-        |   ownership bug its base would otherwise hide. Runs after every thread has been joined. */
+        |   ownership bug its base would otherwise hide. The sums are exact once every thread's last count happens before
+        |   this, as a join's or a blocking job's completion orders its thread's counts before its waiter; a thread that
+        |   counted after nothing waited for it, such as a detached task, would race with these reads. */
         |int blorp_memory_finish(int requested_exit_status){
         |const int report_status=blorp_allocation_sites_finish(requested_exit_status);
+        |size_t allocations=0,releases=0;
+        |long long bytes=atomic_load_explicit(&blorp_memory_folded,memory_order_relaxed),peak_bytes=0;
+        |blorp_memory_enter();
+        |for(const struct blorp_memory_thread *thread=blorp_memory_threads;thread!=NULL;thread=thread->next){
+        |allocations=blorp_memory_add(allocations,thread->allocations);
+        |releases=blorp_memory_add(releases,thread->releases);
+        |bytes+=thread->unfolded;
+        |if(thread->peak>peak_bytes)peak_bytes=thread->peak;
+        |}
+        |blorp_memory_leave();
+        |const size_t live=blorp_memory_subtract(allocations,releases);
+        |if(bytes<0)blorp_memory_fail("error: target memory accounting underflow\n");
         |if(!blorp_memory_strict)return report_status;
         |const long long off_base=atomic_load_explicit(&blorp_static_off_base,memory_order_relaxed);
         |if(off_base!=0)fprintf(stderr,"blorp: leak check: unbalanced static objects: %lld\n",off_base);
-        |blorp_memory_enter();
-        |const struct blorp_memory_counts counts=blorp_memory_counts;
-        |const size_t peak_bytes=blorp_memory_peak_bytes;
-        |blorp_memory_leave();
-        |fprintf(stderr,"blorp: leak check: %zu allocs, %zu releases, %zu leaked, %zu bytes\n",counts.allocations,counts.releases,counts.live,counts.bytes);
-        |fprintf(stderr,"blorp: peak heap: %zu bytes\n",peak_bytes);
-        |return off_base==0&&counts.allocations==counts.releases&&counts.live==0&&counts.bytes==0?report_status:BLORP_STRICT_LEAK_EXIT_STATUS;
+        |fprintf(stderr,"blorp: leak check: %zu allocs, %zu releases, %zu leaked, %lld bytes\n",allocations,releases,live,bytes);
+        |fprintf(stderr,"blorp: peak heap: %lld bytes\n",peak_bytes);
+        |return off_base==0&&live==0&&bytes==0?report_status:BLORP_STRICT_LEAK_EXIT_STATUS;
         |}
         |#else
         |#define blorp_size_count_add(count) atomic_fetch_add_explicit((count),1,memory_order_relaxed)

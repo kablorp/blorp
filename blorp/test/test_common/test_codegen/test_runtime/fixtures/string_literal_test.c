@@ -75,14 +75,14 @@ static int release_shared(int releases) {
     struct blorp_string *third = blorp_string_literal_acquire(&other.value);
     /* A read allocates nothing, and every read of a literal is the one object. */
     assert(first == second && first != third);
-    assert(blorp_memory_counts.allocations == 0);
+    assert(blorp_memory_thread()->allocations == 0);
     assert(first->length == 6 && memcmp(first->bytes, "shared", 7) == 0);
     assert(reference_count(first) == BLORP_STATIC_REFERENCES + 2);
     for (int index = 0; index < releases; index++) blorp_string_release(first);
     blorp_string_release(third);
     /* No release frees a literal, balanced or not, and the exit teardown has
      * nothing to free. */
-    assert(blorp_memory_counts.releases == 0);
+    assert(blorp_memory_thread()->releases == 0);
     return blorp_memory_finish(0);
 }
 

@@ -3120,9 +3120,15 @@ released at any one time, counted at each allocation and resize. It leaves out
 the runtime's header and the allocator's rounding, which differ between
 platforms and C libraries, so it depends only on what the program allocates
 and repeats exactly from run to run for a program that runs no tasks at
-once; tasks on the pool allocate in an order that varies. Plans set peak heap
-ceilings on it, not on the process's peak memory footprint, which varies by a
-few percent between runs.
+once. Each thread counts on its own, so that threads allocating at once do
+not wait for one another, and adds its bytes to a shared total once they
+move by more than 1 MiB. So with one thread allocating the peak is exact,
+and with n threads it is within (n − 1) MiB of the true peak, above or below,
+and varies from run to run. n counts every thread that has allocated: tasks
+on the pool, and the helper threads that run a fiber program's blocking
+calls, such as file reads, including helpers that have since ended. Plans
+set peak heap ceilings on it, not on the process's peak memory footprint,
+which varies by a few percent between runs.
 
 ### Allocation sites
 

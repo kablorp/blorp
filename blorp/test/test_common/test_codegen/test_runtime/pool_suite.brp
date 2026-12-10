@@ -11,7 +11,7 @@ import:
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
     ../../../../src/common/codegen/runtime/thread: THREAD_RUNTIME, THREAD_SIMULATION_RUNTIME
     ../../../driver/harness: CCompiler, ending, isolated
-    ../../../driver/reports: without_peak_heap
+    ../../../driver/reports: report_memory, without_peak_heap
     ./threaded_probes: ProbeRun, RuntimeProbe, build_probe, thread_sanitized, write_runtimes
 
 
@@ -92,6 +92,7 @@ private STEALING: List[(String, String, List[Int])] = [
     ("nested joins", "nested_joins", THREAD_COUNTS),
     ("uneven halves", "uneven_halves", THREAD_COUNTS),
     ("deep recursion", "deep_recursion", THREAD_COUNTS),
+    ("allocating on pool threads", "allocating_joins", THREAD_COUNTS),
     ("helping stays within the serial stack", "helping_stack", THREAD_COUNTS),
     ("a waiter whose thief finished takes nothing", "leapfrog_gap", GAP_THREADS),
     ("last task taken back or stolen", "take_back_race", THREAD_COUNTS),
@@ -115,6 +116,14 @@ private START_FAILURE_MESSAGE: String = "error: cannot start the thread pool: pt
 -- The pool allocates nothing through the Blorp allocator, so a strict run that
 -- joins and exits reports no allocation at all.
 private IDLE_EXIT_REPORT: String = "blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\n"
+
+
+-- "allocating_joins" allocates 64 blocks of 256 KiB in each of two rounds, all
+-- 64 live at once. With n threads the peak may be off by the runtime's fold
+-- threshold, 1 MiB, for each thread but one (blorp/README.md, "peak heap").
+private BLOCK_ALLOCATIONS: Int = 128
+private BLOCKS_PEAK: Int = 16777216
+private FOLD_BYTES: Int = 1048576
 
 
 -- The executables of the pool probe: with memory diagnostics, which count every
@@ -240,6 +249,45 @@ private func at_counts(
     report(checked)
 
 
+-- With BLORP_THREADS = `threads`, a strict "allocating_joins" counts every
+-- block, and its peak is within the bound of the true one.
+private func counts_blocks_with(executable: String, threads: Int) -> Result[Void, String]:
+    run ?= isolated(executable, ["allocating_joins"], CHILD_TIMEOUT_MS)
+    label = "allocating_joins with BLORP_THREADS=${threads}"
+
+    environment = run.environment
+        .set("BLORP_THREADS", Some("${threads}"))
+        .set("BLORP_LEAK_CHECK", Some("strict"))
+        .set("BLORP_ALLOCATION_SITES", None)
+
+    captured ?= capture({ run | environment = environment }).map_err(
+        pure func(error: CaptureError) -> String: "${label}: ${error}"
+    )
+
+    memory ?= report_memory(captured.stderr).map_err(
+        pure func(error: String) -> String: "${label}: ${error}: [${captured.stderr}]"
+    )
+
+    if (
+        (captured.exit == Exited(0))
+            .and(memory.allocations == BLOCK_ALLOCATIONS)
+            .and((memory.peak_heap - BLOCKS_PEAK).abs() <= (threads - 1) * FOLD_BYTES)
+    ):
+        Ok(void)
+    else:
+        Err("${label}: ${memory.allocations} allocations and a peak of ${memory.peak_heap}")
+
+
+private func counts_blocks(executable: String) -> Bool:
+    var checked: Result[Void, String] = Ok(void)
+
+    for threads in THREAD_COUNTS:
+        if checked.is_ok():
+            checked = counts_blocks_with(executable, threads)
+
+    report(checked)
+
+
 private func succeeds(executable: String, mode: String) -> Bool:
     at_counts(executable, mode, THREAD_COUNTS, False, "")
 
@@ -267,7 +315,8 @@ private func rejects_threads(executable: String, value: String) -> Bool:
         report(run_matches(executable, "start", Some(value), False, Exited(1), BAD_THREADS_MESSAGE))
 
 
--- The stealing cases, under ThreadSanitizer, at each of their pool sizes.
+-- The stealing cases, under ThreadSanitizer, at each of their pool sizes, with
+-- memory diagnostics so that it sees the threads' counts and the report's sums.
 func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSuite:
     runs = STEALING.fold(
         [],
@@ -286,7 +335,7 @@ func thread_sanitized_suite(c_compiler: CCompiler, directory: String) -> TestSui
         c_compiler,
         directory,
         PROBE,
-        ["-DBLORP_MEMORY_DIAGNOSTICS=0"],
+        DIAGNOSTIC,
         runs
     )
 
@@ -350,6 +399,10 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                         (
                             "a thread that cannot be created stops the program",
                             func(): stops_when_thread_creation_fails(probes.normal)
+                        ),
+                        (
+                            "pool threads count exactly, and their peak is within the bound",
+                            func(): counts_blocks(probes.diagnostic)
                         ),
                         (
                             "exit while idle leaves a clean strict report",

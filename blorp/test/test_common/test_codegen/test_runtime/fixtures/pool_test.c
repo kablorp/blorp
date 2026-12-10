@@ -229,6 +229,27 @@ static int leapfrog_gap(void) {
     return 0;
 }
 
+/* ---- allocating on pool threads ------------------------------------------ */
+
+/* Each leaf allocates a block on the thread that runs it, and the main thread releases them all once the tree is
+ * joined, across threads. All are live at once before the releases, whatever the schedule, so that is the true peak.
+ * The second round counts the first's bytes again if a thread's releases never reach the shared total. */
+enum { BLOCK_TREE_DEPTH = 6, BLOCKS = 1 << BLOCK_TREE_DEPTH, BLOCK_BYTES = 256 * 1024, BLOCK_ROUNDS = 2 };
+static void *blocks[BLOCKS];
+static atomic_int blocks_allocated;
+static uint64_t allocate_block(void) {
+    blocks[atomic_fetch_add(&blocks_allocated, 1) % BLOCKS] = blorp_memory_allocate(BLOCK_BYTES);
+    return 0;
+}
+static int allocating_joins(void) {
+    leaf = allocate_block;
+    for (int round = 0; round < BLOCK_ROUNDS; round++) {
+        assert(tree(BLOCK_TREE_DEPTH) == 0);
+        for (int block = 0; block < BLOCKS; block++) blorp_memory_release(blocks[block]);
+    }
+    return blorp_memory_finish(0);
+}
+
 /* ---- starting and stopping ---------------------------------------------- */
 
 
@@ -293,6 +314,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "uneven_halves") == 0) return uneven_halves();
     if (strcmp(mode, "deque_overflow") == 0) return deque_overflow();
     if (strcmp(mode, "deep_recursion") == 0) return deep_recursion();
+    if (strcmp(mode, "allocating_joins") == 0) return allocating_joins();
     if (strcmp(mode, "take_back_race") == 0) return take_back_race();
     if (strcmp(mode, "helping_stack") == 0) return helping_stack();
     if (strcmp(mode, "leapfrog_gap") == 0) return leapfrog_gap();

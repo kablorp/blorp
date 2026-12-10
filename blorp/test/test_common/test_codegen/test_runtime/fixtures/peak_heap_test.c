@@ -29,9 +29,10 @@ static void peak_by_resize(void) {
     blorp_memory_release(large);
 }
 
-/* Peak 800: each thread holds 100 bytes until all eight do, then releases them
- * and allocates and releases 100 bytes at a time, racing the others for the
- * lock, so no more than eight blocks are ever live. */
+/* Each thread holds 100 bytes until all eight do, then releases them and
+ * allocates and releases 100 bytes at a time, so no more than eight blocks,
+ * 800 bytes, are ever live. No thread's bytes move by the fold
+ * threshold, so each keeps them to itself and sees only its own 100. */
 enum { THREADS = 8, THREAD_ALLOCATIONS = 2000 };
 static atomic_int holding;
 
