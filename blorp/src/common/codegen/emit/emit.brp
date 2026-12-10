@@ -113,7 +113,7 @@ import:
         OwnedDefinition,
         OwnedFunction,
         OwnedJoin,
-        OwnedJoinParameter(UnmanagedJoinParameter, ManagedJoinParameter),
+        OwnedJoinParameter,
         OwnedValueOperation(
             ParameterDefinition,
             VoidDefinition,
@@ -143,7 +143,6 @@ import:
             ReleaseForReuse
         ),
         OwnershipProgram,
-        ResultOwnership(UnmanagedResult, BorrowedResult, OwnedResult),
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
         StoredPayload(UnmanagedPayload, OwnedPayload),
         OwnedRecordField,
@@ -265,7 +264,7 @@ import:
         EmissionFailure(
             MissingUnionLayout,
             MissingRecordLayout,
-            MissingOwnerType,
+            MissingOwner,
             MissingRuntimeArgument,
             MissingFunctionRow,
             MissingJoinTransfer,
@@ -298,6 +297,12 @@ private pure func c_name(index: Int) -> String:
 -- The `append_*` name writers below add a C identifier to `output` in place.
 -- Returning the name as a String would allocate one fragment per reference.
 -- A fragment that must be a String starts from `""`, as in `"".append_local_name(id)`.
+--
+-- An owner has no C name of its own: its drop, release and transfers name the
+-- value it holds. So a value's C variable must never be assigned while an owner
+-- of that value is live. Join results, arm inputs and loop results are assigned
+-- on a yield or edge, before any owner of them exists, and a recur assigns
+-- blorp_h_*, not the per-iteration blorp_vl_*.
 private pure func append_local_name(output: String, id: ValueId) -> String:
     output
         .concat("blorp_vl_")
@@ -330,12 +335,6 @@ private pure func append_loop_transfer_name(
         )
         .concat("_transfer_")
         .append_int(position)
-
-
-private pure func append_owner_name(output: String, id: OwnerId) -> String:
-    output
-        .concat("blorp_owner_")
-        .append_int(id.owner_number())
 
 
 -- Designated-Bool operations and system calls use statement dispatch and
@@ -1684,7 +1683,7 @@ private pure func append_operation(
             var operands: List[String] = []
 
             for field in fields:
-                operands = operands.append("".append_stored_name(field))
+                operands = operands.append("".append_local_name(field.stored_payload_value()))
 
             match cell:
                 FreshCell:
@@ -2947,7 +2946,10 @@ private pure func append_list_construction(
 
     for payload in payloads:
         result = result.concat(
-            name.list_slot_store("".append_int(slot), "".append_stored_name(payload))
+            name.list_slot_store(
+                "".append_int(slot),
+                "".append_local_name(payload.stored_payload_value())
+            )
         )
 
         slot = slot + 1
@@ -3064,29 +3066,6 @@ private pure func append_regular_value(
     )
 
 
--- The C that binds `owner` to `value`. Callers append it themselves: passing
--- in an accumulator that is still read after the call would keep a second
--- reference live across it, so the append would copy the whole accumulator.
-private pure func owner_alias(
-    owner: OwnerId,
-    value: ValueId,
-    value_type: TypeRef,
-    unions: List[ConcreteUnion],
-    span: Span
-) -> Result[String, Diagnostic]:
-    declaration ?= "".append_local_declaration(value_type, InitializedLocal, unions, span)
-
-    Ok(
-        declaration
-            .append_owner_name(owner)
-            .concat("=")
-            .append_local_name(value)
-            .concat(";(void)")
-            .append_owner_name(owner)
-            .concat(";")
-    )
-
-
 private pure func append_owned_definition(
     output: String,
     definition: OwnedDefinition,
@@ -3094,7 +3073,7 @@ private pure func append_owned_definition(
     records: List[ConcreteRecord],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
-    value ?= output.append_value(
+    output.append_value(
         definition.id,
         definition.value_type,
         definition.operation,
@@ -3103,14 +3082,6 @@ private pure func append_owned_definition(
         definition.span,
         fiber_blocks
     )
-
-    match definition.result:
-        UnmanagedResult | BorrowedResult(_):
-            Ok(value)
-        OwnedResult(owner):
-            match owner.owner_alias(definition.id, definition.value_type, unions, definition.span):
-                Ok(binding): Ok("${value}${binding}")
-                Err(error): Err(error)
 
 
 -- DestroyNested drops a child inside a drop helper, whose C parameter `depth`
@@ -3410,11 +3381,53 @@ private record LoopEmissionContext {
 }
 
 
+-- Releases the value `held` names, keeping a unique counted cell in `cell`.
+private pure func append_release_for_reuse(
+    output: String,
+    held: own.Owner,
+    cell: own.ReuseCell,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    span: Span
+) -> Result[String, Diagnostic]:
+    match held.value_type:
+        RecordType(id):
+            number = id.record_number()
+
+            match records.get(number):
+                Some(CountedFields(_)):
+                    Ok(
+                        "${output}blorp_r_${number} blorp_cell_${cell.reuse_cell_number()}=blorp_record_reuse_${number}("
+                            .append_local_name(held.value)
+                            .concat(");")
+                    )
+                _:
+                    Err(render(span, MisusedReuseCell(cell)))
+        UnionType(id):
+            number = id.union_number()
+
+            match unions.get(number):
+                Some(BoxedCases(_)):
+                    Ok(
+                        output
+                            .append_boxed_union_struct(number)
+                            .concat(
+                                "* blorp_cell_${cell.reuse_cell_number()}=blorp_union_reuse_${number}("
+                            )
+                            .append_local_name(held.value)
+                            .concat(");")
+                    )
+                _:
+                    Err(render(span, MisusedReuseCell(cell)))
+        _:
+            Err(render(span, MisusedReuseCell(cell)))
+
+
 private pure func append_ownership_operation(
     output: String,
     operation: OwnershipOperation,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -3423,85 +3436,51 @@ private pure func append_ownership_operation(
         DefineValue(definition):
             output.append_owned_definition(definition, unions, records, fiber_blocks)
         ExecuteJoin(matched_join):
-            output.append_join(matched_join, unions, types, records, nearest, fiber_blocks)
+            output.append_join(matched_join, unions, owners, records, nearest, fiber_blocks)
         ExecuteLoop(loop):
-            output.append_loop(loop, unions, types, records, fiber_blocks)
+            output.append_loop(loop, unions, owners, records, fiber_blocks)
         AcquireOwner(owner, borrowed, span):
-            match types.get(owner.owner_number()):
-                Some(value_type):
-                    match output.append_storage_operation(
-                        value_type,
+            match owners.get(owner.owner_number()):
+                Some(held):
+                    output.append_storage_operation(
+                        held.value_type,
                         DuplicateValue,
                         "".append_local_name(borrowed.value),
                         unions,
                         span
-                    ):
-                        Ok(retained):
-                            match owner.owner_alias(borrowed.value, value_type, unions, span):
-                                Ok(binding): Ok("${retained}${binding}")
-                                Err(error): Err(error)
-                        Err(error):
-                            Err(error)
+                    )
                 None:
-                    Err(render(span, MissingOwnerType(owner)))
+                    Err(render(span, MissingOwner(owner)))
         DropOwner(owner, span):
-            match types.get(owner.owner_number()):
-                Some(value_type):
+            match owners.get(owner.owner_number()):
+                Some(held):
                     output.append_storage_operation(
-                        value_type,
+                        held.value_type,
                         DestroyValue,
-                        "".append_owner_name(owner),
+                        "".append_local_name(held.value),
                         unions,
                         span
                     )
                 None:
-                    Err(render(span, MissingOwnerType(owner)))
+                    Err(render(span, MissingOwner(owner)))
         ReleaseForReuse(owner, cell, span):
-            match types.get(owner.owner_number()):
-                Some(RecordType(id)):
-                    number = id.record_number()
-
-                    match records.get(number):
-                        Some(CountedFields(_)):
-                            Ok(
-                                "${output}blorp_r_${number} blorp_cell_${cell.reuse_cell_number()}=blorp_record_reuse_${number}("
-                                    .append_owner_name(owner)
-                                    .concat(");")
-                            )
-                        _:
-                            Err(render(span, MisusedReuseCell(cell)))
-                Some(UnionType(id)):
-                    number = id.union_number()
-
-                    match unions.get(number):
-                        Some(BoxedCases(_)):
-                            Ok(
-                                output
-                                    .append_boxed_union_struct(number)
-                                    .concat(
-                                        "* blorp_cell_${cell.reuse_cell_number()}=blorp_union_reuse_${number}("
-                                    )
-                                    .append_owner_name(owner)
-                                    .concat(");")
-                            )
-                        _:
-                            Err(render(span, MisusedReuseCell(cell)))
-                _:
-                    Err(render(span, MisusedReuseCell(cell)))
+            match owners.get(owner.owner_number()):
+                Some(held): output.append_release_for_reuse(held, cell, unions, records, span)
+                None: Err(render(span, MissingOwner(owner)))
 
 
 private pure func append_ownership_operations(
     output: String,
     operations: List[OwnershipOperation],
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     operations
         .translated_list(pure func(operation: OwnershipOperation) -> Result[String, Diagnostic]:
-            "".append_ownership_operation(operation, unions, types, records, nearest, fiber_blocks)
+            "".append_ownership_operation(operation, unions, owners, records, nearest, fiber_blocks)
         )
         .map(
             pure func(emitted: List[String]) -> String: [output]
@@ -3691,32 +3670,15 @@ private pure func append_input_declarations(
         None: Ok(result)
 
 
-private pure func append_input_owners(
-    output: String,
-    inputs: List[own.OwnedJoinParameter],
-    unions: List[ConcreteUnion]
-) -> Result[String, Diagnostic]:
-    var result: Result[String, Diagnostic] = Ok(output)
+-- Every output and arm input is named, Void and unused ones included.
+private pure func append_input_uses(output: String, inputs: List[own.OwnedJoinParameter]) -> String:
+    var result = output
 
     for input in inputs:
-        fact = input.join_parameter()
-
-        result = match result:
-            Ok(written):
-                declared = written
-                    .concat("(void)")
-                    .append_local_name(fact.id)
-                    .concat(";")
-
-                match input:
-                    UnmanagedJoinParameter(_):
-                        Ok(declared)
-                    ManagedJoinParameter(_, owner):
-                        match owner.owner_alias(fact.id, fact.value_type, unions, fact.span):
-                            Ok(binding): Ok("${declared}${binding}")
-                            Err(error): Err(error)
-            Err(error):
-                Err(error)
+        result = result
+            .concat("(void)")
+            .append_local_name(input.join_parameter().id)
+            .concat(";")
 
     result
 
@@ -3727,7 +3689,7 @@ private pure func append_selection_edge(
     edge: own.OwnedSelectionEdge,
     arms: List[SelectionEmissionArm],
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -3739,7 +3701,7 @@ private pure func append_selection_edge(
     operations ?= output.append_ownership_operations(
         edge.operations,
         unions,
-        types,
+        owners,
         records,
         nearest,
         fiber_blocks
@@ -3798,7 +3760,7 @@ private pure func append_selection_node(
     node: own.OwnedDecisionNode,
     arms: List[SelectionEmissionArm],
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -3863,7 +3825,7 @@ private pure func append_selection_node(
                 edge,
                 arms,
                 unions,
-                types,
+                owners,
                 records,
                 nearest,
                 fiber_blocks
@@ -3876,7 +3838,7 @@ private pure func append_selection(
     selection: own.OwnedSelection,
     arms: List[SelectionEmissionArm],
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -3909,7 +3871,7 @@ private pure func append_selection(
             node,
             arms,
             unions,
-            types,
+            owners,
             records,
             nearest,
             fiber_blocks
@@ -3933,7 +3895,7 @@ private pure func append_selection(
         None: Ok(void)
 
     for arm in arms:
-        match scope.append_selection_body(arm, unions, types, records, nearest, fiber_blocks):
+        match scope.append_selection_body(arm, unions, owners, records, nearest, fiber_blocks):
             Ok(body):
                 result = result.concat(body)
             Err(error):
@@ -3949,7 +3911,7 @@ private pure func append_selection_body(
     scope: SelectionEmissionScope,
     arm: SelectionEmissionArm,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -3958,12 +3920,12 @@ private pure func append_selection_body(
         .append_selection_arm_name(scope, arm.id)
         .concat(":{")
 
-    inputs ?= opening.append_input_owners(arm.inputs, unions)
+    inputs = opening.append_input_uses(arm.inputs)
 
     body ?= inputs.append_ownership_operations(
         arm.operations,
         unions,
-        types,
+        owners,
         records,
         nearest,
         fiber_blocks
@@ -4053,20 +4015,20 @@ private pure func append_loop_block(
     context: LoopEmissionContext,
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
     body ?= output.append_ownership_operations(
         block.operations,
         unions,
-        types,
+        owners,
         records,
         Some(context),
         fiber_blocks
     )
 
-    body.append_loop_tail(block.tail, context, scope, unions, types, records, fiber_blocks)
+    body.append_loop_tail(block.tail, context, scope, unions, owners, records, fiber_blocks)
 
 
 private pure func append_loop_tail(
@@ -4075,7 +4037,7 @@ private pure func append_loop_tail(
     context: LoopEmissionContext,
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
@@ -4083,7 +4045,7 @@ private pure func append_loop_tail(
         own.ExitLoop(exit):
             output.append_loop_exit(exit, context, unions)
         own.MatchLoop(matched):
-            output.append_loop_match(matched, context, scope, unions, types, records, fiber_blocks)
+            output.append_loop_match(matched, context, scope, unions, owners, records, fiber_blocks)
 
 
 private pure func append_loop_match(
@@ -4092,7 +4054,7 @@ private pure func append_loop_match(
     context: LoopEmissionContext,
     scope: SelectionEmissionScope,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
@@ -4102,7 +4064,7 @@ private pure func append_loop_match(
     for arm in matched.arms:
         child = { scope | path = scope.path.append(arm.id) }
 
-        match "".append_loop_block(arm.body, context, child, unions, types, records, fiber_blocks):
+        match "".append_loop_block(arm.body, context, child, unions, owners, records, fiber_blocks):
             Err(error):
                 failure = Some(error)
                 break
@@ -4123,7 +4085,7 @@ private pure func append_loop_match(
         matched.selection,
         arms,
         unions,
-        types,
+        owners,
         records,
         Some(context),
         fiber_blocks
@@ -4134,7 +4096,7 @@ private pure func append_loop(
     output: String,
     loop: own.OwnedLoop,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     fiber_blocks: Bool
 ) -> Result[String, Diagnostic]:
@@ -4178,17 +4140,6 @@ private pure func append_loop(
                             .append_local_name(fact.id)
                             .concat(";")
 
-                match header.parameter:
-                    UnmanagedJoinParameter(_):
-                        void
-                    ManagedJoinParameter(_, owner):
-                        match owner.owner_alias(fact.id, fact.value_type, unions, fact.span):
-                            Ok(binding):
-                                snapshots = "${snapshots}${binding}"
-                            Err(error):
-                                failure = Some(error)
-                                break
-
     _: Void ?= match failure:
         Some(error): Err(error)
         None: Ok(void)
@@ -4207,7 +4158,7 @@ private pure func append_loop(
         match entered.append_ownership_operation(
             AcquireOwner(acquisition.owner, acquisition.borrow, loop.result.join_parameter().span),
             unions,
-            types,
+            owners,
             records,
             None,
             fiber_blocks
@@ -4222,7 +4173,7 @@ private pure func append_loop(
         Some(error): Err(error)
         None: Ok(void)
 
-    -- Acquisitions precede header initialization, which may move their aliases.
+    -- Acquisitions precede header initialization, which may move their owners.
     declared = entered.concat(declarations)
 
     body ?= snapshots.append_loop_block(
@@ -4230,7 +4181,7 @@ private pure func append_loop(
         context,
         scope,
         unions,
-        types,
+        owners,
         records,
         fiber_blocks
     )
@@ -4241,7 +4192,7 @@ private pure func append_loop(
         "goto ${context.target.c_loop_break()};${context.target.c_loop_break()}:;"
     )
 
-    completed.append_input_owners(parameters, unions)
+    Ok(completed.append_input_uses(parameters))
 
 
 -- Verified ordinary joins have a yielding continuation. Abrupt arms transfer
@@ -4250,7 +4201,7 @@ private pure func append_join(
     output: String,
     matched_join: OwnedJoin,
     unions: List[ConcreteUnion],
-    types: List[TypeRef],
+    owners: List[own.Owner],
     records: List[ConcreteRecord],
     nearest: Option[LoopEmissionContext],
     fiber_blocks: Bool
@@ -4302,7 +4253,7 @@ private pure func append_join(
                             context,
                             { root = scope.root, path = scope.path.append(arm.id) },
                             unions,
-                            types,
+                            owners,
                             records,
                             fiber_blocks
                         )
@@ -4356,15 +4307,13 @@ private pure func append_join(
         matched_join.selection,
         arms,
         unions,
-        types,
+        owners,
         records,
         nearest,
         fiber_blocks
     )
 
-    -- Every output is named, Void and unused ones included, exactly as an arm
-    -- input is.
-    "${selected}${done}:;".append_input_owners(parameters, unions)
+    Ok("${selected}${done}:;".append_input_uses(parameters))
 
 
 private pure func append_signature(
@@ -4389,14 +4338,7 @@ private pure func append_signature(
 
 private pure func append_transfer_name(output: String, result: ReturnTransfer) -> String:
     match result:
-        UnmanagedReturn(id): output.append_local_name(id)
-        OwnedReturn(_, owner): output.append_owner_name(owner)
-
-
-private pure func append_stored_name(output: String, payload: StoredPayload) -> String:
-    match payload:
-        UnmanagedPayload(value): output.append_local_name(value)
-        OwnedPayload(_, owner): output.append_owner_name(owner)
+        UnmanagedReturn(id) | OwnedReturn(id, _): output.append_local_name(id)
 
 
 private pure func append_return(output: String, result: ReturnTransfer) -> String:
@@ -4418,7 +4360,7 @@ private pure func append_function(
     body ?= "".append_ownership_operations(
         function.operations,
         unions,
-        function.owner_types,
+        function.owners,
         records,
         None,
         fiber_blocks
@@ -5018,12 +4960,19 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                         for output in [loop.result].concat(loop.carried):
                             types = types.append(output.join_parameter().value_type)
                     ReleaseForReuse(owner, _, _):
-                        match function.owner_types.get(owner.owner_number()):
-                            Some(RecordType(id)):
-                                reused_records = reused_records.set(id.record_number(), True)
-                            Some(UnionType(id)):
-                                reused_unions = reused_unions.set(id.union_number(), True)
-                            _:
+                        match function.owners.get(owner.owner_number()):
+                            Some(held):
+                                match held.value_type:
+                                    RecordType(id):
+                                        reused_records = reused_records.set(
+                                            id.record_number(),
+                                            True
+                                        )
+                                    UnionType(id):
+                                        reused_unions = reused_unions.set(id.union_number(), True)
+                                    _:
+                                        void
+                            None:
                                 void
                     AcquireOwner(_, _, _) | DropOwner(_, _):
                         void

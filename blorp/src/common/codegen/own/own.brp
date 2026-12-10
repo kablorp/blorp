@@ -347,12 +347,19 @@ pure func parameter_owned(parameter: OwnedParameter) -> Bool:
         ManagedParameter(passing): passing.owned
 
 
+-- The value an owner holds, and that value's type.
+record Owner {
+    value: ValueId,
+    value_type: TypeRef
+}
+
+
 record OwnedFunction {
     label: FunctionLabel,
     parameters: List[OwnedParameter],
     return_type: TypeRef,
     -- Dense by OwnerId, published after the final label solution and insertion.
-    owner_types: List[TypeRef],
+    owners: List[Owner],
     operations: List[OwnershipOperation],
     result: ReturnTransfer
 }
@@ -3696,7 +3703,7 @@ private pure func append_block(
 
 
 -- Label solving retains unpublished bodies; only the final insertion publishes
--- the owner-type table in OwnedFunction.
+-- the owner table in OwnedFunction.
 private record FunctionBody {
     label: FunctionLabel,
     parameters: List[OwnedParameter],
@@ -3759,16 +3766,20 @@ private pure func nearest_release(
     nearest
 
 
--- A function's owner-type table, and the drops its lists pair with later
+-- A function's owner table, and the drops its lists pair with later
 -- constructions that refill their cells.
 private record CellPairings {
-    owner_types: List[TypeRef],
+    owners: List[Owner],
     pairings: List[ReusePairing]
 }
 
 
+private pure func owner_row(parameter: ValueParameter) -> Owner:
+    { value = parameter.id, value_type = parameter.value_type }
+
+
 -- One walk of a function's operations, in dense owner and value order,
--- projects its owner-type table and pairs, in each list, a construction of a
+-- projects its owner table and pairs, in each list, a construction of a
 -- counted record or of any variant of a boxed union with the nearest earlier
 -- unpaired drop of a value in the same counted cell, if nothing between them
 -- may leave the list. A boxed union's one node fits every variant, so an End
@@ -3782,7 +3793,7 @@ private pure func cell_pairings(
 ) -> Result[CellPairings, Diagnostic]:
     blocks = function.operations.ownership_blocks()
     var values: List[TypeRef] = []
-    var owners: List[TypeRef] = []
+    var owners: List[Owner] = []
     var pairings: List[ReusePairing] = []
     var failure: Option[Diagnostic] = None
 
@@ -3793,7 +3804,7 @@ private pure func cell_pairings(
 
             match header.parameter:
                 UnmanagedJoinParameter(_): void
-                ManagedJoinParameter(_, _): owners = owners.append(fact.value_type)
+                ManagedJoinParameter(_, _): owners = owners.append(fact.owner_row())
 
         for input in block.inputs:
             fact = input.join_parameter()
@@ -3801,7 +3812,7 @@ private pure func cell_pairings(
 
             match input:
                 UnmanagedJoinParameter(_): void
-                ManagedJoinParameter(_, _): owners = owners.append(fact.value_type)
+                ManagedJoinParameter(_, _): owners = owners.append(fact.owner_row())
 
         var pending: List[PendingRelease] = []
         var position = 0
@@ -3812,8 +3823,13 @@ private pure func cell_pairings(
                     values = values.append(definition.value_type)
 
                     match definition.result:
-                        OwnedResult(_): owners = owners.append(definition.value_type)
-                        _: void
+                        OwnedResult(_):
+                            owners = owners.append({
+                                value = definition.id,
+                                value_type = definition.value_type
+                            })
+                        _:
+                            void
 
                     if pending.length() > 0:
                         -- A record's cell, or its union's for a variant.
@@ -3848,8 +3864,10 @@ private pure func cell_pairings(
                         values = values.append(parameter.value_type)
 
                         match output:
-                            UnmanagedJoinParameter(_): void
-                            ManagedJoinParameter(_, _): owners = owners.append(parameter.value_type)
+                            UnmanagedJoinParameter(_):
+                                void
+                            ManagedJoinParameter(_, _):
+                                owners = owners.append(parameter.owner_row())
 
                     if pending.length() > 0:
                         if join.may_leave():
@@ -3860,20 +3878,25 @@ private pure func cell_pairings(
                         values = values.append(parameter.value_type)
 
                         match output:
-                            UnmanagedJoinParameter(_): void
-                            ManagedJoinParameter(_, _): owners = owners.append(parameter.value_type)
+                            UnmanagedJoinParameter(_):
+                                void
+                            ManagedJoinParameter(_, _):
+                                owners = owners.append(parameter.owner_row())
 
                 AcquireOwner(_, borrowed, span):
                     match values.get(borrowed.value.value_number()):
                         Some(value_type):
-                            owners = owners.append(value_type)
+                            owners = owners.append({
+                                value = borrowed.value,
+                                value_type = value_type
+                            })
                         None:
                             failure = Some(internal_error(span, "missing inserted value type"))
                             break
                 DropOwner(owner, span):
                     match owners.get(owner.owner_number()):
-                        Some(value_type):
-                            match value_type.counted_cell(records, unions):
+                        Some(held):
+                            match held.value_type.counted_cell(records, unions):
                                 Some(cell):
                                     pending = pending.append({
                                         position = position,
@@ -3895,10 +3918,10 @@ private pure func cell_pairings(
 
     match failure:
         Some(error): Err(error)
-        None: Ok({ owner_types = owners, pairings = pairings })
+        None: Ok({ owners = owners, pairings = pairings })
 
 
--- The function with its cell pairings applied, and its owner-type table. Only
+-- The function with its cell pairings applied, and its owner table. Only
 -- a function with a pairing is rebuilt.
 private pure func publish_function(
     function: FunctionBody,
@@ -3923,7 +3946,7 @@ private pure func publish_function(
         label = function.label,
         parameters = function.parameters,
         return_type = function.return_type,
-        owner_types = paired.owner_types,
+        owners = paired.owners,
         operations = operations,
         result = function.result
     })

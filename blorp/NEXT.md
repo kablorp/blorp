@@ -590,6 +590,12 @@ None of these is planned yet. Each wants its own short design or brief.
     as a large record would want a boxing rule, as Rust's
     `large_enum_variant` lint suggests.
 
+- **Attribution `rc` markers.** `scripts/attribution/patch_emit_markers.py`
+  no longer finds its anchors in `emit.brp`, and it marked owner bindings,
+  which the emitter no longer writes (`STACK_FRAMES_PLAN.md`), so the stage
+  needs new anchors. A repair written for the old bindings waits on branch
+  `claude/attribution-tools-repair` (c0b49ce0b).
+
 - **Patterns.**
   - Guards, such as `Exited(status) if status != 0`.
   - Whole-value binding while destructuring.

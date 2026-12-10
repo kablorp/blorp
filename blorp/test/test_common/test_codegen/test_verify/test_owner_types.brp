@@ -18,13 +18,13 @@ import:
 
 
 -- Only opaque value and function identities come from lowering. Ownership,
--- expected type rows and every malformed table below are authored independently.
+-- expected owner rows and every malformed table below are authored independently.
 private pure func program_with(ids: InputIds, body: own.OwnedFunction) -> own.OwnershipProgram:
     main: own.OwnedFunction = {
         label = placeholder_label("main"),
         parameters = [],
         return_type = specialized.IntegerType(Int64Format),
-        owner_types = [],
+        owners = [],
         operations = [
             own.DefineValue({
                 id = ids.first,
@@ -51,13 +51,13 @@ private pure func worker(
     operations: List[own.OwnershipOperation],
     result: lower.ValueId,
     parameters: List[own.OwnedParameter],
-    types: List[specialized.TypeRef]
+    owners: List[own.Owner]
 ) -> own.OwnedFunction:
     {
         label = placeholder_label("worker"),
         parameters = parameters,
         return_type = specialized.StringType,
-        owner_types = types,
+        owners = owners,
         operations = operations,
         result = own.OwnedReturn(result, own.owner_id(0))
     }
@@ -76,6 +76,14 @@ private pure func parameter(value: lower.ValueId, owned: Bool) -> own.OwnershipO
         result = result,
         span = span(10)
     })
+
+
+private pure func held(value: lower.ValueId) -> own.Owner:
+    { value = value, value_type = specialized.StringType }
+
+
+private pure func held_list(value: lower.ValueId) -> own.Owner:
+    { value = value, value_type = specialized.ListType(specialized.StringType) }
 
 
 private pure func parameter_rows(owned: Bool) -> List[own.OwnedParameter]:
@@ -159,12 +167,12 @@ private pure func nested_worker(ids: InputIds) -> own.OwnedFunction:
         ids.second,
         parameter_rows(False),
         [
-            specialized.StringType,
-            specialized.StringType,
-            specialized.StringType,
-            specialized.StringType,
-            specialized.StringType,
-            specialized.StringType
+            held(ids.second),
+            held(ids.first),
+            held(ids.third),
+            held(ids.fourth),
+            held(ids.third),
+            held(ids.fifth)
         ]
     )
 
@@ -209,8 +217,8 @@ pure func test_owned_definition_type_is_checked() -> Bool:
 
             rejects(
                 ids,
-                worker([literal], ids.first, [], [specialized.ListType(specialized.StringType)]),
-                "owner type table disagrees with owner 0",
+                worker([literal], ids.first, [], [held_list(ids.first)]),
+                "owner table type disagrees with owner 0",
                 span(10)
             )
 
@@ -223,9 +231,9 @@ pure func test_owned_parameter_type_is_checked() -> Bool:
             rejects(
                 ids,
                 worker([parameter(ids.first, True)], ids.first, parameter_rows(True), [
-                    specialized.ListType(specialized.StringType)
+                    held_list(ids.first)
                 ]),
-                "owner type table disagrees with owner 0",
+                "owner table type disagrees with owner 0",
                 span(10)
             )
 
@@ -244,9 +252,9 @@ pure func test_acquisition_type_is_checked() -> Bool:
             rejects(
                 ids,
                 worker([parameter(ids.first, False), acquired], ids.first, parameter_rows(False), [
-                    specialized.ListType(specialized.StringType)
+                    held_list(ids.first)
                 ]),
-                "owner type table disagrees with owner 0",
+                "owner table type disagrees with owner 0",
                 span(15)
             )
 
@@ -258,17 +266,16 @@ private pure func rejects_nested_row(ordinal: Int, at: Int) -> Bool:
         Ok(ids):
             function = nested_worker(ids)
 
-            rejects(
-                ids,
-                { function |
-                    owner_types = function.owner_types.set(
-                        ordinal,
-                        specialized.ListType(specialized.StringType)
+            match function.owners.get(ordinal):
+                None:
+                    False
+                Some(row):
+                    rejects(
+                        ids,
+                        { function | owners = function.owners.set(ordinal, held_list(row.value)) },
+                        "owner table type disagrees with owner ${ordinal}",
+                        span(at)
                     )
-                },
-                "owner type table disagrees with owner ${ordinal}",
-                span(at)
-            )
 
 
 pure func test_join_result_type_is_checked() -> Bool:
@@ -295,6 +302,53 @@ pure func test_loop_header_type_is_checked() -> Bool:
     rejects_nested_row(5, 60)
 
 
+-- A drop names its row's value, so each introduction compares it: here a
+-- definition's, an acquisition's and a block parameter's.
+pure func test_owned_definition_value_is_checked() -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            literal: own.OwnershipOperation = own.DefineValue({
+                id = ids.first,
+                value_type = specialized.StringType,
+                operation = own.StringDefinition("text"),
+                result = own.OwnedResult(own.owner_id(0)),
+                span = span(10)
+            })
+
+            rejects(
+                ids,
+                worker([literal], ids.first, [], [held(ids.second)]),
+                "owner table value disagrees with owner 0",
+                span(10)
+            )
+
+
+-- Only owner 5 of `nested_worker` holds the fifth value.
+private pure func rejects_nested_value(ordinal: Int, at: Int) -> Bool:
+    match input_ids():
+        Err(_):
+            False
+        Ok(ids):
+            function = nested_worker(ids)
+
+            rejects(
+                ids,
+                { function | owners = function.owners.set(ordinal, held(ids.fifth)) },
+                "owner table value disagrees with owner ${ordinal}",
+                span(at)
+            )
+
+
+pure func test_selection_edge_value_is_checked() -> Bool:
+    rejects_nested_value(1, 30)
+
+
+pure func test_arm_input_value_is_checked() -> Bool:
+    rejects_nested_value(2, 40)
+
+
 pure func test_truncated_nested_table_is_rejected() -> Bool:
     match input_ids():
         Err(_):
@@ -305,15 +359,15 @@ pure func test_truncated_nested_table_is_rejected() -> Bool:
             rejects(
                 ids,
                 { function |
-                    owner_types = [
-                        specialized.StringType,
-                        specialized.StringType,
-                        specialized.StringType,
-                        specialized.StringType,
-                        specialized.StringType
+                    owners = [
+                        held(ids.second),
+                        held(ids.first),
+                        held(ids.third),
+                        held(ids.fourth),
+                        held(ids.third)
                     ]
                 },
-                "owner type table is missing owner 5",
+                "owner table is missing owner 5",
                 span(60)
             )
 
@@ -327,14 +381,14 @@ pure func test_surplus_nested_table_is_rejected() -> Bool:
 
             rejects(
                 ids,
-                { function | owner_types = function.owner_types.append(specialized.StringType) },
-                "owner type table length does not match verified owner count",
+                { function | owners = function.owners.append(held(ids.first)) },
+                "owner table length does not match verified owner count",
                 compiler_span()
             )
 
 
 TESTS: TestSuite = {
-    description = "Independent verification of published owner types",
+    description = "Independent verification of the published owner table",
     tests = [
         (
             "nested table uses the final verified extent",
@@ -349,6 +403,9 @@ TESTS: TestSuite = {
         ("loop result type is checked", test_loop_result_type_is_checked),
         ("loop entry acquisition type is checked", test_loop_entry_acquisition_type_is_checked),
         ("loop header type is checked", test_loop_header_type_is_checked),
+        ("owned definition value is checked", test_owned_definition_value_is_checked),
+        ("selection edge value is checked", test_selection_edge_value_is_checked),
+        ("arm input value is checked", test_arm_input_value_is_checked),
         ("truncated nested table is rejected", test_truncated_nested_table_is_rejected),
         ("surplus nested table is rejected", test_surplus_nested_table_is_rejected)
     ]
