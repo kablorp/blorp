@@ -353,13 +353,10 @@ PROCESS_LAUNCH_RUNTIME: String =
         |    }
         |    return 0;
         |}
-        |/* Builds argv and the environment. Returns 0, or the error code: with SIGCHLD ignored the
-        | * system would reap the child itself and the wait would report ECHILD, so that is reported
-        | * before anything starts. */
-        |static int64_t blorp_process_prepare(const struct blorp_string *program,
-        |                                     struct blorp_process_strings arguments,
-        |                                     struct blorp_process_strings environment,
-        |                                     struct blorp_process_launch *launch) {
+        |/* Returns 0 if the caller can wait for its child, or the error code: with SIGCHLD ignored
+        | * the system would reap the child itself and the wait would report ECHILD, so that is
+        | * reported before anything starts. */
+        |static int64_t blorp_process_check_waitable(void) {
         |    struct sigaction disposition;
         |    if (sigaction(SIGCHLD, NULL, &disposition) != 0) {
         |        return blorp_process_launch_error(errno);
@@ -367,6 +364,14 @@ PROCESS_LAUNCH_RUNTIME: String =
         |    if (disposition.sa_handler != SIG_DFL || (disposition.sa_flags & SA_NOCLDWAIT) != 0) {
         |        return blorp_process_launch_error(ECHILD);
         |    }
+        |    return 0;
+        |}
+        |/* Builds argv and the environment. It cannot fail, so it returns the launch rather than
+        | * filling one: no caller holds a launch that a failure left unset. GCC cannot see that
+        | * every error code is nonzero, and warned that such a launch could reach exec. */
+        |static struct blorp_process_launch blorp_process_prepare(const struct blorp_string *program,
+        |                                                         struct blorp_process_strings arguments,
+        |                                                         struct blorp_process_strings environment) {
         |    if ((uintmax_t)arguments.length > (uintmax_t)(SIZE_MAX / sizeof(char *) - 2)) {
         |        abort();
         |    }
@@ -404,9 +409,7 @@ PROCESS_LAUNCH_RUNTIME: String =
         |        }
         |    }
         |    envp[kept] = NULL;
-        |    launch->argv = argv;
-        |    launch->envp = envp;
-        |    return 0;
+        |    return (struct blorp_process_launch){argv, envp};
         |}
         |static void blorp_process_release_launch(struct blorp_process_launch *launch) {
         |    blorp_memory_release(launch->argv);
@@ -612,12 +615,13 @@ private CAPTURE_BODY: String =
         |    if (timeout_ms == 0) {
         |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_TIMED_OUT, 0), "", 0, "", 0);
         |    }
-        |    struct blorp_process_launch launch;
-        |    failure = blorp_process_prepare(program, argument_strings, environment_strings, &launch);
+        |    failure = blorp_process_check_waitable();
         |    if (failure != 0) {
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
+        |    struct blorp_process_launch launch =
+        |        blorp_process_prepare(program, argument_strings, environment_strings);
         |    struct blorp_process_output out = {-1, NULL, 0, 0}, err = {-1, NULL, 0, 0};
         |    struct blorp_process_input in = {-1, NULL, 0, 0, 0};
         |    int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1}, stdin_pipe[2] = {-1, -1};
@@ -922,13 +926,13 @@ private RUN_BODY: String =
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
-        |    /* Initialized only for GCC 13's -O2, which cannot see that prepare fills it before every use. */
-        |    struct blorp_process_launch launch = {NULL, NULL};
-        |    failure = blorp_process_prepare(program, argument_strings, environment_strings, &launch);
+        |    failure = blorp_process_check_waitable();
         |    if (failure != 0) {
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
+        |    struct blorp_process_launch launch =
+        |        blorp_process_prepare(program, argument_strings, environment_strings);
         |    struct blorp_process_dispositions caller;
         |    int report[2] = {-1, -1};
         |    int entered = 0, held = 0, status = 0;

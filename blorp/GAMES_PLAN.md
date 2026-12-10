@@ -620,7 +620,8 @@ need.
     - Seed CI run 46318175075 is green on every target on `468cff47d`.
   - **Found, not done:**
     - `capture` likely has `run`'s GCC 13 `-O2` maybe-uninitialized
-      `launch` warning;
+      `launch` warning. It did, under GCC 15 as well, and is fixed for both
+      (`FIBERS_PLAN.md`, "5d1 results");
     - compile allocations vary by about 10 with the output path's length,
       so a ceiling rounded up to ten can be crossed by the path alone;
     - the compiler checks every function of an imported library module.

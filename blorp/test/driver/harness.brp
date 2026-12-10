@@ -182,17 +182,21 @@ func compile_allocations(
         Ok(allocations)
 
 
+-- The language and warnings every build of a program's C is held to.
+private STRICT_C_FLAGS: List[String] = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"]
+
+
 -- The flags both modes link with, around the one that sets the mode.
-private COMPILE_FLAGS: List[String] = [
-    "-std=c11",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-pedantic",
+private COMPILE_FLAGS: List[String] = STRICT_C_FLAGS.concat([
     "-O0",
     "-fsanitize=address,undefined",
     "-fno-sanitize-recover=all"
-]
+])
+
+
+-- The levels an optimized build may use. GCC runs the flow analyses behind
+-- some warnings only when it optimizes, and each level runs its own set.
+private OPTIMIZING_LEVELS: List[String] = ["-O1", "-O2", "-O3", "-Os"]
 
 
 private LIBRARY_FLAGS: List[String] = ["-lm", "-lpthread"]
@@ -245,6 +249,53 @@ private func link_fixture(
     linked ?= run_expecting(output + ".link", link, 0)
     _ ?= expect(linked.stdout, "", "C compiler stdout")
     expect(linked.stderr, "", "C compiler stderr")
+
+
+-- Compiles `source` against `library_root`, then builds its C, without
+-- linking, at every optimizing level, as a user may build it; the programs'
+-- own builds are at -O0. GCC reports some defects at some levels alone:
+-- the library's fault read as endless recursion at -O2, and capture's launch
+-- as possibly unset at -O1. Clang reports neither, so only GCC lanes catch them.
+func verify_optimized_builds(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    source: String,
+    library_root: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/${name}"
+
+    -- Writes the C; its allocations are not held here.
+    _: Int ?= compile_allocations(compiler, library_root, [source], prefix)
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for level in OPTIMIZING_LEVELS:
+        match outcome:
+            Ok(_): outcome = optimized_build(c_compiler, prefix, level)
+            Err(_): void
+
+    outcome
+
+
+-- Under -Werror any warning fails the build, with the C compiler's report as
+-- the error.
+private func optimized_build(
+    c_compiler: CCompiler,
+    prefix: String,
+    level: String
+) -> Result[Void, String]:
+    build ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS
+            .concat([level, mode_definition(NormalNative), "-c"])
+            .concat([prefix + ".c", "-o", prefix + ".o"]),
+        COMPILATION_TIMEOUT_MS
+    )
+
+    _ ?= run_expecting("${prefix}.c at ${level}", build, 0)
+    Ok(void)
 
 
 -- Everything that decides what a link produces besides the C: the compiler

@@ -3567,16 +3567,41 @@ the branch rebased onto `f6ef9960b`, after the review:
   the `linux-arm64-gcc` lane: without the fix that lane fails on this
   case alone. Under GCC 15.2, `sleep_yields` was refused at `-O2`, `-O3`
   and `-Os`, and the three `jobs/` fixtures whose fibers capture at `-O3`
-  alone; none is refused for recursion now. Those three still fail at `-O1`
-  and `-Os`, before and after, with `-Wmaybe-uninitialized` on
-  `launch.argv` and `launch.envp` in `blorp_process_capture`: a separate
-  defect. `self-compile-cost --rounds 3 --stage2 b306c91fa` against the
-  fix, on an Apple M4 under load: allocations and peak heap +0 on the
+  alone; none is refused for recursion now. Those three also failed at
+  `-O1` and `-Os`, which this fix did not touch, with
+  `-Wmaybe-uninitialized` on `launch.argv` and `launch.envp` in
+  `blorp_process_capture`: a separate defect, fixed since (next bullet).
+  `self-compile-cost --rounds 3 --stage2 b306c91fa` against the fix, on an
+  Apple M4 under load: allocations and peak heap +0 on the
   fixed-input and stage-2 rows, and both compilers' C identical
   (`53f6a170a3fc2840`). The instruction medians, fixed input +0.11% and
   stage 2 −0.06%, are inside the rounds' own spread of up to 0.5%. The
   raw samples, the GCC matrix and the lanes' logs are in the main
   checkout's ignored `build/fault-recursion/`.
+- GCC 15.2 at `-O1` and `-Os`, and GCC 13.3 at `-O1` to `-Os`, refused
+  under `-Werror=maybe-uninitialized` the C of every program that calls
+  `capture`, with fiber blocks or without. **Fixed after 5d1:** the
+  runtime's `blorp_process_prepare` began with the SIGCHLD check and
+  filled its caller's launch only on success. GCC cannot see that every
+  error code is nonzero, so it saw a path to exec with the launch unset.
+  `run` had escaped it since W0 by initializing its launch for GCC 13.
+  The check is now its own call, `blorp_process_check_waitable`, and
+  `prepare`, which cannot fail, returns the launch; neither caller
+  initializes a placeholder. The harness's `verify_optimized_builds`
+  builds a program's C at `-O1`, `-O2`, `-O3` and `-Os` with warnings as
+  errors. The process e2e suite builds `natives_together` and
+  `natives_run` with it, and the jobs suite's `sleep_yields` case,
+  previously at `-O2` alone, uses it too. Without the fix the
+  `linux-arm64-gcc` lane fails on the `natives_together` case alone; with
+  it, 4,463 cases pass there. Under GCC 15.2 and 13.3, ten programs that
+  capture, run or fault, built at `-O0` to `-Og`, are now all clean.
+  `self-compile-cost --rounds 3 --stage2 aa6d037e9` against the fix, on
+  an Apple M4 under load: allocations and peak heap +0 on the
+  fixed-input and stage-2 rows, and both stage-2 compilers' C identical
+  (`5983d371511a2a06`). The instruction medians, fixed input +0.11% and
+  stage 2 −0.07%, are inside the rounds' own spread of up to 0.37%. The
+  raw samples, the GCC matrix and the lanes' logs are in the main
+  checkout's ignored `build/capture-uninit/`.
 - A sleep of years gives `blorp_idle_wait_for` a deadline centuries away.
   `time_t` is 64 bits on every supported platform, so it does not
   overflow, but no test covers `pthread_cond_timedwait` with such a
