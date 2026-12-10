@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run Blorp's Linux CI jobs in Docker, on this machine or another.
 #
-#   scripts/ci [--host NAME] [--job NAME]... [COMMIT]
+#   scripts/ci [--host NAME] [--after] [--job NAME]... [COMMIT]
 #   scripts/ci status
 #
 # Every job tests one commit, by default HEAD, in its own container made from
@@ -13,17 +13,25 @@
 # (~/blorp-seeds there, or BLORP_CI_SEED_STORE), mounted read-only. Jobs run
 # with no network.
 #
-# The jobs, all of which but the seed jobs run at once when no --job is given:
-#   linux-arm64-clang  make test, arm64, Clang
-#   linux-arm64-gcc    make test, arm64, GCC
+# A run is the before-landing run, or with --after the after-landing run
+# (blorp/CI_PLAN.md, C3). Before landing, the jobs marked "before" below run
+# at once, and a test lane leaves out the language fixtures: it runs the
+# format check, the components and `make -C blorp test-e2e-platform`. After
+# landing, every job runs at once, and a test lane runs all of make test.
+# --job NAME runs only the named jobs, in the run's form: without --after, a
+# test lane leaves out the language fixtures even when it is not marked.
+#
+# The jobs:
+#   linux-arm64-clang  make test, arm64, Clang; before
+#   linux-arm64-gcc    make test, arm64, GCC; before
 #   linux-amd64-gcc    make test, amd64, GCC; emulated on Apple Silicon
-#   tsan               the threaded runtime suites under ThreadSanitizer
+#   tsan               the threaded runtime suites under ThreadSanitizer; before
 #   bootstrap          the bootstrap resolver and recipe tests
 #   seed-arm64         scripts/blorp-seed-qualify, the Seed job, on arm64
 #   seed-amd64         the same on amd64, emulated: about an hour
 #
-# A run's record is build/ci/<start time>-<commit12>-<4 random>/, the suffix
-# keeping two runs started in one second apart: one log per job, which
+# A run's record is build/ci/<start time>-<commit12>-<before|after>-<4 random>/,
+# the suffix keeping two runs started in one second apart: one log per job, which
 # begins with the commit and the compiler's version; summary.txt, a line per
 # job with its result and time; and status, which is running, passed or
 # failed. A seed job also keeps in <job>/ its tree's dist/ when it passes:
@@ -42,7 +50,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
 
-# name, Docker platform, C compiler, what the job runs (run_job_steps below).
+# name, Docker platform, C compiler, what the job runs (ci-job below).
 jobs_table=(
     "linux-arm64-clang linux/arm64 clang test"
     "linux-arm64-gcc linux/arm64 gcc test"
@@ -52,6 +60,9 @@ jobs_table=(
     "seed-arm64 linux/arm64 clang seed"
     "seed-amd64 linux/amd64 clang seed"
 )
+# The jobs a before-landing run starts, which the help above marks "before";
+# an after-landing run starts them all.
+before_landing_jobs="linux-arm64-clang linux-arm64-gcc tsan"
 records_dir=$root/build/ci
 seed_store_name=blorp-seeds
 image_repository=blorp-ci
@@ -86,10 +97,11 @@ if [ "${1:-}" = status ]; then
     exit 0
 fi
 
-host="" commit="" selected=()
+host="" commit="" selected=() landing=before
 while [ $# -gt 0 ]; do
     case $1 in
         --host) [ $# -ge 2 ] || die "--host needs a name"; host=$2; shift 2 ;;
+        --after) landing=after; shift ;;
         --job) [ $# -ge 2 ] || die "--job needs a name"; selected+=("$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) die "unknown option: $1" ;;
@@ -106,10 +118,11 @@ commit_date=$(git show -s --format=%cI "$commit")
 
 run_jobs=()
 if [ ${#selected[@]} -eq 0 ]; then
-    # The seed jobs, an hour on amd64, run only when named until scripts/land
-    # runs them after landing (blorp/CI_PLAN.md, C3).
     for row in "${jobs_table[@]}"; do
-        [ "${row##* }" = seed ] || run_jobs+=("$row")
+        case " $before_landing_jobs " in
+            *" ${row%% *} "*) run_jobs+=("$row") ;;
+            *) [ "$landing" = before ] || run_jobs+=("$row") ;;
+        esac
     done
 else
     chosen=" "
@@ -147,7 +160,7 @@ dockerfile=$(git show "$commit:scripts/ci-image/Dockerfile" 2> /dev/null) \
 image_tag=$(printf '%s\n' "$dockerfile" | git hash-object --stdin | cut -c1-12)
 
 mkdir -p "$records_dir"
-record=$(mktemp -d "$records_dir/$(date -u +%Y%m%d-%H%M%S)-$short_commit-XXXX")
+record=$(mktemp -d "$records_dir/$(date -u +%Y%m%d-%H%M%S)-$short_commit-$landing-XXXX")
 echo $$ > "$record/pid"
 echo running > "$record/status"
 : > "$record/summary.txt"
@@ -195,6 +208,10 @@ mkdir -p "$HOME/work" && cp -R /src/. "$HOME/work/" && cd "$HOME/work"
 export BLORP_COMPILER_BOOTSTRAP_CACHE_DIR=/seeds
 case $1 in
     test) make -C blorp test ;;
+    # make test without the language fixtures, which wait until after landing.
+    test-before-landing)
+        make -C blorp test-compiler
+        make -C blorp format-check test-target-components test-e2e-platform ;;
     tsan) make -C blorp test-compiler && make -C blorp test-runtime-tsan ;;
     bootstrap) bash blorp/test/test_bootstrap/test_bootstrap.sh ;;
     seed) scripts/blorp-seed-qualify "$BLORP_CI_COMMIT" "$BLORP_CI_COMMIT_DATE" ;;
@@ -228,13 +245,15 @@ run_job() {
     echo "$status $(( $(date +%s) - start ))" > "$record/$name.result"
 }
 
-echo "CI for $short_commit${host:+ on $host}: $record"
+echo "CI $landing landing for $short_commit${host:+ on $host}: $record"
 pids=()
 for row in "${run_jobs[@]}"; do
     set -- $row
+    kind=$4
+    if [ "$landing" = before ] && [ "$kind" = test ]; then kind=test-before-landing; fi
     container=blorp-ci-$short_commit-$1-$$
     containers+=("$container")
-    run_job "$1" "$2" "$3" "$4" "$container" &
+    run_job "$1" "$2" "$3" "$kind" "$container" &
     pids+=($!)
 done
 wait "${pids[@]}" || true

@@ -58,7 +58,7 @@ TEST_DRIVER := $(TEST_DRIVER_DIRECTORY)/driver
 EMBED_LIBRARY := build/generated/embed_library
 EMBEDDED_LIBRARY := build/generated/embedded_library.brp
 
-.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-runtime-tsan build-test-driver
+.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-e2e-platform test-e2e-language test-runtime-tsan build-test-driver
 
 # Links the test compiler too, so that a test target run after `make compiler`
 # tests this C, not whatever test compiler an earlier build left.
@@ -119,8 +119,8 @@ cd ..; \
 	if [ ! -x "$$cc_path" ]; then printf '%s\n' 'C compiler must resolve to an executable file' >&2; exit 1; fi
 endef
 
-# One make invocation builds the driver once: test-target-components and test-e2e name
-# it as a prerequisite, so they share one build when given together.
+# One make invocation builds the driver once: test-target-components and the e2e groups
+# name it as a prerequisite, so they share one build when given together.
 test:
 	@$(MAKE) --no-print-directory test-compiler
 	@$(MAKE) --no-print-directory format-check test-target-components test-e2e
@@ -184,12 +184,28 @@ link-test-compiler:
 		&& "$(BLORP_CC)" $(TEST_COMPILER_FLAGS) -DBLORP_MEMORY_DIAGNOSTICS=1 \
 			"$(BLORP_COMPILER_C)" -o "$(BLORP_TEST_COMPILER)" $(TEST_COMPILER_LIBRARIES)
 
-test-e2e: build-test-driver
-	@set -eu; $(RESOLVE_TEST_TOOLS); \
-		temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
-		ulimit -S -s $(DEFAULT_STACK_KIB); \
-		BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" e2e "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
-			"$$temporary_parent"
+# Runs the e2e group the driver's mode $(1) names, at a user's default stack.
+define RUN_E2E_GROUP
+set -eu; $(RESOLVE_TEST_TOOLS); \
+	temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
+	ulimit -S -s $(DEFAULT_STACK_KIB); \
+	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" $(1) "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" \
+		"$$temporary_parent"
+endef
+
+# The e2e suites whose results can differ by platform or C compiler: the
+# runtime's C, the natives that call the OS and the programs that use them.
+# CI runs them before landing (CI_PLAN.md, C3).
+test-e2e-platform: build-test-driver
+	@$(call RUN_E2E_GROUP,e2e-platform)
+
+# The language fixtures: the C the compiler emits, which is the same on every
+# platform. CI runs them after landing.
+test-e2e-language: build-test-driver
+	@$(call RUN_E2E_GROUP,e2e-language)
+
+# Both groups, in that order: what `make test` runs.
+test-e2e: test-e2e-platform test-e2e-language
 
 # The runtime suites whose probes start threads or fibers, with their racing
 # cases built under ThreadSanitizer instead of AddressSanitizer. CI runs it on

@@ -456,7 +456,7 @@ grep -Fxq '# memory diagnostics: 0' "$fixture/blorp/build/blorp" || fail 'compil
 for target in test-target-components test-e2e; do
 	reset_driver_logs
 	TMPDIR="$link_parent" make -s -C "$fixture/blorp" "$target" BLORP_CC="$tools/fake cc" >"$scratch/make.stdout" 2>"$scratch/make.stderr" || { cat "$scratch/make.stderr" >&2; fail "$target after compiler"; }
-	given_compiler=$(cut -d '|' -f 2 "$TEST_DRIVER_ARGS")
+	given_compiler=$(cut -d '|' -f 2 "$TEST_DRIVER_ARGS" | sort -u)
 	[ "$given_compiler" = "$fixture/blorp/build/blorp-test" ] || fail "$target after compiler ran $given_compiler, not the test compiler"
 	grep -Fxq '# memory diagnostics: 1' "$given_compiler" || fail "$target after compiler ran a build without memory diagnostics"
 done
@@ -464,11 +464,21 @@ pass 'after compiler, every test target runs the diagnostic test compiler'
 
 reset_driver_logs
 if ! run_test_target test-e2e; then cat "$scratch/make.stderr" >&2; fail 'test-e2e must run the driver'; fi
-printf 'driver:e2e:strict:%s\n' "$fixture" >"$scratch/expected"
-cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not run exactly the e2e mode strictly from the repository root'
-printf 'e2e|%s|%s|%s|%s\n' "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent" >"$scratch/expected"
+printf 'driver:e2e-platform:strict:%s\ndriver:e2e-language:strict:%s\n' "$fixture" "$fixture" >"$scratch/expected"
+cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test-e2e did not run exactly the platform and language groups, in order, strictly from the repository root'
+for group in platform language; do
+	printf 'e2e-%s|%s|%s|%s|%s\n' "$group" "$expected_compiler" "$expected_cc" "$expected_probe" "$real_parent"
+done >"$scratch/expected"
 cmp -s "$TEST_DRIVER_ARGS" "$scratch/expected" || fail 'e2e arguments are not the absolute tools, the stack probe and the physical temporary parent'
-pass 'test-e2e runs the e2e mode with absolute tools, the stack probe and the symlink-resolved temporary parent'
+pass 'test-e2e runs both e2e groups with absolute tools, the stack probe and the symlink-resolved temporary parent'
+
+for group in platform language; do
+	reset_driver_logs
+	if ! run_test_target "test-e2e-$group"; then cat "$scratch/make.stderr" >&2; fail "test-e2e-$group must run the driver"; fi
+	printf 'driver:e2e-%s:strict:%s\n' "$group" "$fixture" >"$scratch/expected"
+	cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail "test-e2e-$group did not run exactly its own group"
+done
+pass 'each e2e group target runs only its own group'
 
 reset_driver_logs
 if ! run_test_target test-runtime-tsan; then cat "$scratch/make.stderr" >&2; fail 'test-runtime-tsan must run the driver'; fi
@@ -509,7 +519,8 @@ if ! TMPDIR="$link_parent" make -s -C "$fixture/blorp" test BLORP_CC="$tools/fak
 	fail 'test must run the self-hosted driver'
 fi
 [ "$(grep -c '^compiler:strict$' "$TEST_COMPILER_ARGS")" = 1 ] || fail 'test did not build the driver exactly once'
-printf 'driver:components:strict:%s\ndriver:e2e:strict:%s\n' "$fixture" "$fixture" >"$scratch/expected"
+printf 'driver:components:strict:%s\ndriver:e2e-platform:strict:%s\ndriver:e2e-language:strict:%s\n' \
+	"$fixture" "$fixture" "$fixture" >"$scratch/expected"
 cmp -s "$TEST_DRIVER_LOG" "$scratch/expected" || fail 'test did not run components and e2e in that order'
 [ "$(cut -d '|' -f 2 "$TEST_DRIVER_ARGS" | sort -u)" = "$expected_compiler" ] || fail 'test did not run the test compiler it linked'
 pass 'test builds the driver once and runs components and e2e in order'

@@ -2,9 +2,9 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
 recommended; he settled D2 himself the same day. The plan answers a
-soundness review's 6 major and 6 minor findings. L1 to L3 have landed
-(see [L1 results](#l1-results), [L2 results](#l2-results) and
-[L3 results](#l3-results)); L4 is next.
+soundness review's 6 major and 6 minor findings. L1 to L4 have landed
+(see [L1 results](#l1-results), [L2 results](#l2-results),
+[L3 results](#l3-results) and [L4 results](#l4-results)); L5 is next.
 
 ## Problem
 
@@ -488,6 +488,67 @@ run only when named.
   whose `dist/` cannot be kept, and reflowing to 100 columns. None could
   go without losing its fix.
 - Logs are in `build/ci-2026-12-09/l3/` in the main checkout.
+
+## L4 results
+
+The driver runs e2e as two explicit lists, each with a target:
+`test-e2e-platform`, 33 suites, and `test-e2e-language`, the 14
+language-fixture suites. `test-e2e` runs both, so `make test` runs what it
+ran before. `scripts/ci` runs the before-landing jobs by default and every
+job with `--after`.
+
+| Run | Where | Jobs | Time |
+| --- | --- | --- | ---: |
+| Before landing | mac-studio | `linux-arm64-clang` 470 s, `linux-arm64-gcc` 626 s, `tsan` 170 s | 627 s |
+| After landing | mac-studio | all seven; `seed-amd64` 3,779 s, `linux-amd64-gcc` 2,131 s | 3,781 s |
+| macOS, native | here | compiler 61 s, format check 2 s, components 193 s, platform e2e 190 s | 446 s |
+
+The two mac-studio runs shared its 18 CPUs with each other and with a
+rerun on main, 13 jobs at once. On macOS the language group, which now
+waits until after landing, took 403 s.
+
+- **Acceptance:** on each Linux test lane, landed `main` (`1fcec27a9`) and
+  L4's after-landing run ran the same 5,223 cases, all passing. The only
+  difference is the driver's renamed selection test.
+  - A before-landing lane ran 4,414 cases in 360 suites. The 14 suites it
+    left out hold 809, and 4,414 + 809 = 5,223.
+  - On macOS the platform group passed 782 cases and the language group
+    809.
+  - A swap of the two mode names fails the selection test that pins them.
+- **Seeds:** `seed-arm64`, `seed-amd64` and `scripts/blorp-fixpoint --prove`
+  here emitted the same compiler C, `43fdc728…`, as L3 did, and A and B
+  agreed on all 857 fixtures.
+- **Deviations:**
+  - The plan counted 46 suites; there were 47.
+  - Until L5, the gates rule runs the after-landing run on a landing commit
+    before it lands. That includes the seed jobs, so a change under
+    `blorp/` that does not touch the compiler's C inputs now waits for
+    them too.
+  - In a before-landing run, a test lane named with `--job` but not marked
+    "before" also leaves out the language fixtures.
+- **A run over `--host` lives as long as this Mac's ssh session.**
+  L3's first run on landed `main` lost its three test lanes at 1,481 s,
+  when this laptop's battery ran out and it slept from 20:10 to 20:29. The
+  rerun passed. L5's after-landing run, detached on mac-studio, removes
+  that for after-landing runs. A before-landing run still needs this Mac
+  awake.
+- **Review:** one major, three minor and two nits.
+  - The major was the gates rule: as first written, it asked for the seed
+    jobs twice and left `scripts/blorp-seed-qualify` out of its file list.
+    It is now one run.
+  - Fixed among the minors: the help says which test lanes leave out the
+    fixtures, and `scripts/README.md` names the jobs that wait for
+    `--after`.
+  - Left: the dispatch's `if`, and passing a constructor where a lambda
+    wraps it.
+  - The reviewer noted that the Float32 fixtures could vary with a C
+    compiler's float code. The after-landing run still runs them on every
+    lane.
+- **Ceiling:** the driver is 55 lines shorter net (`driver.brp` 63 fewer,
+  `selection.brp` 8 more), against 60 more. `scripts/ci` grew by 19, to 272
+  lines.
+- Logs are in `build/ci-2026-12-09/l4/` in the main checkout. Landed
+  `main`'s rerun is `build/ci/20261210-043032-1fcec27a9320-xNDn/`.
 
 ## Acceptance criteria
 

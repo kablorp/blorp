@@ -83,6 +83,8 @@ the C compiler `make` uses (default `clang`).
 ```sh
 make -C blorp test             # build the test compiler, run components and e2e
 make -C blorp test-e2e         # e2e only, with the test compiler already built
+make -C blorp test-e2e-platform   # e2e's runtime, OS and platform suites only
+make -C blorp test-e2e-language   # e2e's language fixtures only
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=blorp/test/test_common/test_utils/test_text.brp
 make -C blorp test-runtime-tsan   # threaded runtime races under ThreadSanitizer: Clang, test compiler built
 ```

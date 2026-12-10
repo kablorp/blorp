@@ -537,8 +537,12 @@ done.
     `build/ci/`.
   - **Landed:** L3, the Seed job's steps as `scripts/blorp-seed-qualify`,
     run by the `seed-arm64` and `seed-amd64` jobs of `scripts/ci`.
-  - **Next:** L4, the e2e groups `test-e2e-platform` and
-    `test-e2e-language`.
+  - **Landed:** L4, the e2e groups `test-e2e-platform` and
+    `test-e2e-language`, and `scripts/ci`'s before-landing run (its
+    default, 10.5 minutes) and after-landing run (`--after`, every
+    job).
+  - **Next:** L5, `scripts/land`, with the after-landing run detached
+    on mac-studio and releases.
 
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions

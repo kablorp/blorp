@@ -170,10 +170,14 @@ programs in [test/test_compile/fixtures/](test/test_compile/fixtures/), and the
 driver that runs them is [test/driver/driver.brp](test/driver/driver.brp); the
 runner API the cases share (`Program`, `verify_program` and the rest) is
 [test/driver/harness.brp](test/driver/harness.brp), which holds no case.
-`make -C blorp test-e2e` runs the native cases and process-runtime checks. Its approved orchestration entry is an ordinary `main(args)` that
+`make -C blorp test-e2e` runs the native cases and process-runtime checks in two
+groups, each an explicit list in the driver: `test-e2e-platform`, the suites whose
+results can differ by platform or C compiler (the runtime's C, the natives that call
+the OS and the programs that use them), and `test-e2e-language`, the language
+fixtures. A new suite joins one list. The driver's approved orchestration entry is an ordinary `main(args)` that
 constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once per
 invocation with the compiler under test and passes a mode (`components`,
-`e2e` or `runtime-tsan`), the exact compiler and C compiler paths, the C compiler's
+`e2e-platform`, `e2e-language` or `runtime-tsan`), the exact compiler and C compiler paths, the C compiler's
 stack-probing flag (`STACK_PROBE_FLAG`) and, for the
 component modes, the link libraries as argv; the driver makes its own e2e work
 directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
@@ -248,26 +252,29 @@ other documents point here.
 
 - `make -C blorp test` runs for every change under `blorp/`.
 - The Linux lanes run in Docker: `scripts/ci --host mac-studio` runs them on
-  mac-studio, and `scripts/ci` on this machine. Until `scripts/land`
-  (`CI_PLAN.md`, L5) splits the jobs, a change to a file other than Markdown
-  under `blorp/`, or to `scripts/blorp-compiler-bootstrap`,
-  `scripts/blorp-fixpoint` or `scripts/ci-image/Dockerfile`, gets one run of
-  every job on its landing commit. The run's `build/ci/` record is the
-  evidence.
+  mac-studio, and `scripts/ci` on this machine. Without `--after` it runs
+  the before-landing jobs, whose test lanes leave out the language
+  fixtures; with `--after` it runs every job, with all of e2e, the two seed
+  jobs included (`CI_PLAN.md`, C3). Until `scripts/land` (`CI_PLAN.md`, L5)
+  starts the after-landing run itself after landing, a change to a file
+  other than Markdown under `blorp/`, or to
+  `scripts/blorp-compiler-bootstrap`, `scripts/blorp-fixpoint`,
+  `scripts/blorp-seed-qualify` or `scripts/ci-image/Dockerfile`, gets
+  `scripts/ci --host mac-studio --after` on its landing commit before
+  landing. The run's `build/ci/` record is the evidence. This stands in for
+  dispatching the Blorp workflow (`gh workflow run blorp.yml --ref
+  <branch>`), which cannot run while the project's GitHub account is
+  suspended.
 - The fixpoint proof and the suites under compiler B are the Seed job's
-  steps, `scripts/blorp-seed-qualify`: B and C emit identical C, A and B
-  agree on every fixture, and the components and native e2e pass under B. A
-  change that touches what the compiler's C is built from (`blorp/src/`,
+  steps, `scripts/blorp-seed-qualify`, which the seed jobs run on both
+  Linux targets: B and C emit identical C, A and B agree on every fixture,
+  and the components and native e2e pass under B. A change that touches
+  what the compiler's C is built from (`blorp/src/`,
   `blorp/standard_library/`, `blorp/scripts/embed_library.brp`,
   `blorp/Makefile`, `blorp/bootstrap.env`, `scripts/blorp-compiler-bootstrap`,
-  `scripts/blorp-fixpoint` or `scripts/blorp-seed-qualify`) runs them on its
-  landing commit before landing, on both Linux targets with
-  `scripts/ci --host mac-studio --job seed-arm64 --job seed-amd64`, and
-  proves this machine's target with `scripts/blorp-fixpoint --prove`. These
-  stand in for dispatching the Blorp workflow (`gh workflow run blorp.yml
-  --ref <branch>`), which cannot run while the project's GitHub account is
-  suspended; `scripts/land` (`CI_PLAN.md`, L5) moves the seed jobs after
-  landing.
+  `scripts/blorp-fixpoint` or `scripts/blorp-seed-qualify`) also proves
+  this machine's target with `scripts/blorp-fixpoint --prove` on its
+  landing commit before landing.
 - `scripts/blorp-fixpoint --prove` also runs for a change to
   `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
   rotation changes `bootstrap.env`, so it runs all of these gates.

@@ -23,7 +23,11 @@ gates run again; it owns the rest of the validation rules too.
 arm64 with Clang and with GCC and on amd64 with GCC, the ThreadSanitizer
 suites, and the bootstrap shell test. The seed jobs, `seed-arm64` and
 `seed-amd64`, run `blorp-seed-qualify` and keep its seed and provenance in
-the run's record; they run only when named. A job gets the commit through
+the run's record. By default it runs the before-landing jobs: the two
+arm64 lanes, without the language fixtures (`make -C blorp
+test-e2e-language`), and the ThreadSanitizer suites. `--after` runs every
+job, with all of `make test`: the amd64 lane, the bootstrap test and the
+seed jobs run only then. A job gets the commit through
 `git archive` and builds the compiler from the pinned seed, which it reads,
 with no network, from the seed store of the machine that runs Docker.
 `--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
