@@ -65,6 +65,7 @@ import:
             FloatToString,
             ConcurrencyParallelMap,
             ConcurrencyParallelFilter,
+            ConcurrencySimulate,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -227,11 +228,13 @@ import:
             JoinTasks,
             StartFibers,
             MapElements,
-            FilterElements
+            FilterElements,
+            SimulateBody
         ),
         FiberTasks,
         FunctionInstanceId,
         MapCallback(DirectCallback, ClosureCallback),
+        SimulatedBody(DirectBody, ClosureBody),
         PureTaskCall(OnePureCall, JoinedPureCall),
         TaskJoin,
         fiber_count,
@@ -277,6 +280,7 @@ import:
             MissingInPlaceHelper,
             MissingJoinedTask,
             InvalidMapCallback,
+            InvalidSimulateBody,
             ConstantValueMismatch,
             NonCallableEntry,
             MisusedReuseCell
@@ -356,6 +360,12 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
             Some(
                 ""
                     .append_pool_job_name(FILTER_JOB, callback)
+                    .concat("_run")
+            )
+        SimulateBody(body):
+            Some(
+                ""
+                    .append_simulate_job_name(body)
                     .concat("_run")
             )
         UserFunction(id):
@@ -499,7 +509,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes a conversion as a C cast.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -2505,18 +2515,14 @@ private pure func append_pool_job_name(
 
 
 -- How a map's or filter's pieces call its callback on the element at
--- `index`: its element and result types, the job's member, the run
--- function's parameter and the job's initializer for the value the callback
--- borrows besides each element (empty when it borrows none), and the call. A
--- direct callback's job lends it the environment, if its instance takes one,
--- and a closure's job holds the closure, which the piece invokes as
--- InvokeCallable does.
+-- `index`: its element and result types, what the job lends the callback
+-- besides each element, and the call. A direct callback's job lends it the
+-- environment, if its instance takes one, and a closure's job holds the
+-- closure, which the piece invokes as InvokeCallable does.
 private record PieceCall {
     element: TypeRef,
     result: TypeRef,
-    member: String,
-    parameter: String,
-    initializer: String,
+    lent: LentValue,
     call: String
 }
 
@@ -2566,27 +2572,39 @@ private pure func piece_call(
                             Err(invalid)
 
     (taken, result, borrowed, call) = called
+    lent ?= borrowed.lent_value(unions)
 
-    lent: Option[(String, String)] ?= match borrowed:
+    Ok({ element = taken, result = result, lent = lent, call = call })
+
+
+-- The value a job lends its callable beside its arguments: a direct
+-- callable's environment, or a stored closure. Its job's member, its run
+-- function's parameter and its part of the job's initializer each start with
+-- their separator, and all three are empty when the job lends nothing.
+private record LentValue {
+    member: String,
+    parameter: String,
+    initializer: String
+}
+
+
+private pure func lent_value(
+    borrowed: Option[(String, TypeRef)],
+    unions: List[ConcreteUnion]
+) -> Result[LentValue, Diagnostic]:
+    match borrowed:
         None:
-            Ok(None)
+            Ok({ member = "", parameter = "", initializer = "" })
         Some((name, value_type)):
             ""
                 .append_type_name(value_type, unions, compiler_span())
-                .map(pure func(typed) -> Option[(String, String)]: Some(("${typed} ${name}", name)))
-
-    (member, parameter, initializer) = match lent:
-        None: ("", "", "")
-        Some((declared, name)): ("${declared};", ",${declared}", ",.${name}=${name}")
-
-    Ok({
-        element = taken,
-        result = result,
-        member = member,
-        parameter = parameter,
-        initializer = initializer,
-        call = call
-    })
+                .map(
+                    pure func(typed) -> LentValue: {
+                        member = "${typed} ${name};",
+                        parameter = ",${typed} ${name}",
+                        initializer = ",.${name}=${name}"
+                    }
+                )
 
 
 -- A parallel map's job: the job's struct, its piece and its run function,
@@ -2616,7 +2634,7 @@ private pure func append_map_job(
     allocation = results.list_root_allocation("result", "count")
 
     Ok(
-        "${output}struct ${job}{${values} values;${results} result;${piece.member}};"
+        "${output}struct ${job}{${values} values;${results} result;${piece.lent.member}};"
             .concat(
                 "static void ${job}_piece(void *job,int64_t low,int64_t high){struct ${job} *const slots=job;"
             )
@@ -2624,14 +2642,14 @@ private pure func append_map_job(
                 "for(int64_t index=low;index<high;index++)slots->result->values[index]=${piece.call};}"
             )
             .concat(
-                "static ${results} ${job}_run(${values} values${piece.parameter}){const int64_t count=values->length;"
+                "static ${results} ${job}_run(${values} values${piece.lent.parameter}){const int64_t count=values->length;"
             )
             .concat("if(count==0)return ${empty};")
             .concat(
                 "if((uintmax_t)count>(SIZE_MAX-sizeof *((${results})0))/sizeof ((${results})0)->values[0])abort();"
             )
             .concat(
-                "${allocation}struct ${job} job={.values=values,.result=result${piece.initializer}};"
+                "${allocation}struct ${job} job={.values=values,.result=result${piece.lent.initializer}};"
             )
             .concat(
                 "blorp_join_range(${job}_piece,&job,count);result->length=count;return result;}"
@@ -2708,7 +2726,7 @@ private pure func append_filter_job(
     over_elements = "for(int64_t offset=0;offset<length;offset++){const int64_t index=first+offset;"
 
     Ok(
-        "${output}struct ${job}{${values} values;int64_t block_size;int64_t *offsets;unsigned char *flags;${results} result;${piece.member}};"
+        "${output}struct ${job}{${values} values;int64_t block_size;int64_t *offsets;unsigned char *flags;${results} result;${piece.lent.member}};"
             .concat("static void ${job}_keep${over_blocks}int64_t kept=0;${over_elements}")
             .concat(
                 "const unsigned char flag=${piece.call}==${kept_value};slots->flags[index]=flag;kept+=flag;}"
@@ -2722,7 +2740,7 @@ private pure func append_filter_job(
             )
             .concat("slots->result->values[slot++]=element;}}}}")
             .concat(
-                "static ${results} ${job}_run(${values} values${piece.parameter}){const int64_t count=values->length;"
+                "static ${results} ${job}_run(${values} values${piece.lent.parameter}){const int64_t count=values->length;"
             )
             .concat(
                 "if(count==0)return ${empty};const int64_t block_size=(count-1)/${max_blocks}+1;"
@@ -2733,7 +2751,7 @@ private pure func append_filter_job(
                 "int64_t *const offsets=blorp_memory_allocate((size_t)blocks*sizeof(int64_t)+(size_t)count);if(!offsets)abort();"
             )
             .concat(
-                "struct ${job} job={.values=values,.block_size=block_size,.offsets=offsets,.flags=(unsigned char *)(offsets+blocks)${piece.initializer}};"
+                "struct ${job} job={.values=values,.block_size=block_size,.offsets=offsets,.flags=(unsigned char *)(offsets+blocks)${piece.lent.initializer}};"
             )
             .concat("blorp_join_range(${job}_keep,&job,blocks);int64_t kept=0;")
             .concat(
@@ -2745,6 +2763,94 @@ private pure func append_filter_job(
             )
             .concat("${allocation}job.result=result;blorp_join_range(${job}_copy,&job,blocks);")
             .concat("result->length=kept;blorp_memory_release(offsets);return result;}")
+    )
+
+
+-- The prefix of simulate's job names.
+private SIMULATE_JOB: String = "blorp_simulate_"
+
+
+-- simulate's job and its functions, after the prefix, as a map's are named:
+-- `blorp_simulate_7` for the instance blorp_f_7, and by its callable type's
+-- suffix for a closure.
+private pure func append_simulate_job_name(output: String, body: SimulatedBody) -> String:
+    match body:
+        DirectBody(id):
+            output
+                .concat(SIMULATE_JOB)
+                .append_int(id.function_number())
+        ClosureBody(result):
+            output
+                .concat(SIMULATE_JOB)
+                .append_callable_suffix([], result)
+
+
+-- simulate's job (FIBERS_PLAN.md, 5d2). blorp_simulate runs the body function
+-- as the first task of a scheduler of its own, on the calling context, and
+-- returns once that task and every task under it have finished, so the job
+-- and the result live in the run function's frame. The job holds where the
+-- body's value goes, and what the body borrows, its environment or its
+-- closure: the body function calls the body on the task's fiber and stores
+-- its owned value there, and the run function, which the call names, returns
+-- it, so it passes to the caller as any call's value does. A Void body stores
+-- the uint8_t that every Void call returns.
+private pure func append_simulate_job(
+    output: String,
+    body: SimulatedBody,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    job = "".append_simulate_job_name(body)
+
+    -- The body's result type, the value it borrows with its member's name,
+    -- and its call.
+    called: (TypeRef, Option[(String, TypeRef)], String) ?= match body:
+        ClosureBody(result):
+            Ok(
+                (
+                    result,
+                    Some(("closure", CallableType([], result))),
+                    "slots->closure.ops->invoke(slots->closure.environment)"
+                )
+            )
+        DirectBody(id):
+            callee = id
+                .function_number()
+                .c_name()
+
+            invalid = render(compiler_span(), InvalidSimulateBody(id.function_number()))
+
+            match functions.get(id.function_number()):
+                None:
+                    Err(invalid)
+                Some(function):
+                    match function.parameters.map(parameter_type):
+                        []:
+                            Ok((function.return_type, None, "${callee}()"))
+                        [environment]:
+                            Ok(
+                                (
+                                    function.return_type,
+                                    Some(("environment", environment)),
+                                    "${callee}(slots->environment)"
+                                )
+                            )
+                        _:
+                            Err(invalid)
+
+    (result, borrowed, call) = called
+    typed ?= "".append_type_name(result, unions, compiler_span())
+    lent ?= borrowed.lent_value(unions)
+
+    Ok(
+        "${output}struct ${job}{${typed} *result;${lent.member}};"
+            .concat(
+                "static void ${job}_body(void *job){struct ${job} *const slots=job;*slots->result=${call};}"
+            )
+            .concat(
+                "static ${typed} ${job}_run(int64_t seed${lent.parameter}){${typed} result;struct ${job} job={.result=&result${lent.initializer}};"
+            )
+            .concat("blorp_simulate(seed,${job}_body,&job);return result;}")
     )
 
 
@@ -4557,9 +4663,15 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                         Some(OnePureCall(_)) | None: False
                 )
             ),
+        -- simulate runs its body on a scheduler of its own.
         fibers = inventory.fiber_jobs
             .is_empty()
-            .not(),
+            .not()
+            .or(
+                inventory.simulate_jobs
+                    .is_empty()
+                    .not()
+            ),
         clock_origin = False,
         range_splitter = inventory.pool_jobs.any(pure func(job: PoolJob) -> Bool:
             match job:
@@ -4635,8 +4747,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             IntegerToString(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | StringByteLength | StringCodepointLength | StringByteAtUInt8(_) | StringCodepointAt(_) | StringFromCodepoint(_):
                 void
             -- Specialization turns a parallel map or filter into a MapElements
-            -- or FilterElements call: see pool_jobs.
-            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+            -- or FilterElements call, and simulate into a SimulateBody call: see
+            -- pool_jobs and simulate_jobs.
+            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | DebugLog(_) | DebugToString(_):
                 void
             -- Each takes or returns a Float or Float32, selecting FLOAT_RUNTIME
             -- (<math.h> for direct libm/*f calls, plus Float's helpers) and, for
@@ -4688,7 +4801,7 @@ private pure func called_native(
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString:
             None
         -- Specialization lowers these away, so emission never sees them.
-        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_):
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | DebugLog(_) | DebugToString(_):
             None
 
 
@@ -4800,6 +4913,8 @@ private record ProgramInventory {
     pool_jobs: List[PoolJob],
     -- Each fiber block's job, once, in the walk's order.
     fiber_jobs: List[FiberTasks],
+    -- Each simulate body's job, once, in the walk's order.
+    simulate_jobs: List[SimulatedBody],
     -- Whether some release keeps each record's cell, by RecordInstanceId.
     reused_records: List[Bool],
     -- Whether some release keeps each boxed union's node, by UnionInstanceId.
@@ -4844,6 +4959,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var callable_entries: List[CallableEntry] = []
     var pool_jobs: List[PoolJob] = []
     var fiber_jobs: List[FiberTasks] = []
+    var simulate_jobs: List[SimulatedBody] = []
     var reused_records: List[Bool] = repeat(False, program.records.length())
     var reused_unions: List[Bool] = repeat(False, program.unions.length())
 
@@ -4937,6 +5053,13 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             pool_jobs = pool_jobs.append(job)
+                                    SimulateBody(body):
+                                        if (
+                                            simulate_jobs
+                                                .contains(body)
+                                                .not()
+                                        ):
+                                            simulate_jobs = simulate_jobs.append(body)
                                     UserFunction(_):
                                         void
                             ListSuffixDefinition(_, _):
@@ -4999,6 +5122,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         callable_entries = callable_entries,
         pool_jobs = pool_jobs,
         fiber_jobs = fiber_jobs,
+        simulate_jobs = simulate_jobs,
         reused_records = reused_records,
         reused_unions = reused_unions
     }
@@ -6221,6 +6345,14 @@ pure func emit_program(
                 break
 
             match "".append_fiber_job(block, checked.functions, checked.unions):
+                Ok(code): fragments = fragments.append(code)
+                Err(error): failure = Some(error)
+
+        for body in inventory.simulate_jobs:
+            if failure.is_some():
+                break
+
+            match "".append_simulate_job(body, checked.functions, checked.unions):
                 Ok(code): fragments = fragments.append(code)
                 Err(error): failure = Some(error)
 

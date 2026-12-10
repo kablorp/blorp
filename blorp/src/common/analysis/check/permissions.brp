@@ -51,7 +51,7 @@ import:
         trait_number,
         union_number
     ../namespace/builtins:
-        OperationAuthority(Requires, LentResource, RuntimeFault),
+        OperationAuthority(Requires, LentResource, RuntimeFault, RuntimeScheduler),
         RuntimeEffect(PureEffect, ImpureEffect),
         RuntimeOperation(
             AudioCall,
@@ -60,6 +60,7 @@ import:
             AudioWaitOutput,
             ConcurrencyParallelFilter,
             ConcurrencyParallelMap,
+            ConcurrencySimulate,
             ListAppend,
             ListConcat,
             ListGet,
@@ -842,6 +843,13 @@ private BUILTIN_PARALLEL_MAP: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS
 }
 
 
+-- simulate runs its body at the call, so it needs what the body needs, and
+-- returns the body's value.
+private BUILTIN_SIMULATE: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
+    param_flows = [EMPTY_FLOW, { EMPTY_FLOW | invoked_ambient = True, result_returned = True }]
+}
+
+
 private BUILTIN_CONSOLE_ONLY: FunctionPermissions = { EMPTY_FUNCTION_PERMISSIONS |
     direct = single_permission(Console)
 }
@@ -859,13 +867,15 @@ private pure func seed_builtin_permissions(
             BUILTIN_LIST_SET
         ConcurrencyParallelMap(_):
             BUILTIN_PARALLEL_MAP
+        ConcurrencySimulate(_):
+            BUILTIN_SIMULATE
         StringPrint | StringPrintError:
             BUILTIN_CONSOLE_ONLY
         _:
             match operation.runtime_effect():
                 ImpureEffect(Requires(permissions)):
                     { EMPTY_FUNCTION_PERMISSIONS | direct = permissions }
-                PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault):
+                PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault) | ImpureEffect(RuntimeScheduler):
                     EMPTY_FUNCTION_PERMISSIONS
 
 
@@ -2995,7 +3005,7 @@ private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyConte
                         True
             RuntimeFunction(operation):
                 match operation:
-                    ListRepeat(_) | ListGet(_, _) | ListAppend(_) | ListConcat(_) | ListSet(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
+                    ListRepeat(_) | ListGet(_, _) | ListAppend(_) | ListConcat(_) | ListSet(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_):
                         True
                     _:
                         False
@@ -3431,39 +3441,10 @@ private pure func finish_value_call(
 
         after_args: Result[BodyState, CheckError] = if callee_is_impure:
             if has_callee:
-                match check_required_in_scope(
-                    context,
-                    scope,
-                    call_span,
-                    CallbackPermissionCallee,
-                    callee.value.invoked.direct,
-                    callee.value.invoked.internal_allows,
-                    mixed_record_notes(callee),
-                    None
-                ):
+                match callee.invoked_at(call_span, context, scope, state):
                     Err(error):
                         Err(error)
-                    Ok(_):
-                        bound = scope_bound_of(scope)
-
-                        var current = state.record_ambient_effects(
-                            context.mode,
-                            scope,
-                            callee.value.invoked.direct,
-                            callee.value.invoked.internal_allows
-                        )
-
-                        if context.track_params:
-                            current = current.mark_params_invoked(
-                                callee.direct_params,
-                                bound,
-                                False
-                            )
-
-                            current = current.mark_params_invoked(callee.result_params, bound, True)
-
-                        current = current.record_trait_refs_invoked(callee.trait_refs, bound)
-
+                    Ok(current):
                         check_indirect_args(
                             arg_summaries,
                             callee.value.arg_scope,
@@ -3485,19 +3466,60 @@ private pure func finish_value_call(
 
                 if type_may_carry_callable(context.env.callable_facts, result_type):
                     if has_callee:
-                        res = { EMPTY_EXPR |
-                            value = shift_nested(callee.value),
-                            direct_params = callee.wrapped_params,
-                            result_params = merge_ints(callee.direct_params, callee.result_params),
-                            wrapped_params = callee.wrapped_params,
-                            trait_refs = mark_trait_refs_from_result(callee.trait_refs)
-                        }
+                        res = callee.callback_result()
 
                     for arg in arg_summaries:
                         if is_empty_expr(arg).not():
                             res = union_expr(res, flatten_expr(arg))
 
                 finish_eval(res, next)
+
+
+-- `state` once `callee` runs at the call: the scope must allow what it needs,
+-- and a parameter it reads is invoked.
+private pure func invoked_at(
+    callee: ExprSummary,
+    call_span: Span,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> Result[BodyState, CheckError]:
+    _ ?= check_required_in_scope(
+        context,
+        scope,
+        call_span,
+        CallbackPermissionCallee,
+        callee.value.invoked.direct,
+        callee.value.invoked.internal_allows,
+        mixed_record_notes(callee),
+        None
+    )
+
+    bound = scope_bound_of(scope)
+
+    var current = state.record_ambient_effects(
+        context.mode,
+        scope,
+        callee.value.invoked.direct,
+        callee.value.invoked.internal_allows
+    )
+
+    if context.track_params:
+        current = current.mark_params_invoked(callee.direct_params, bound, False)
+        current = current.mark_params_invoked(callee.result_params, bound, True)
+
+    Ok(current.record_trait_refs_invoked(callee.trait_refs, bound))
+
+
+-- What a call's value carries from a callback whose result it returns.
+private pure func callback_result(callback: ExprSummary) -> ExprSummary:
+    { EMPTY_EXPR |
+        value = shift_nested(callback.value),
+        direct_params = callback.wrapped_params,
+        result_params = merge_ints(callback.direct_params, callback.result_params),
+        wrapped_params = callback.wrapped_params,
+        trait_refs = mark_trait_refs_from_result(callback.trait_refs)
+    }
 
 
 private pure func eval_value_call(
@@ -3573,6 +3595,14 @@ private pure func eval_runtime_call(
                             EMPTY_PERMISSIONS
                         )
                     )
+        -- simulate runs its body here, so the call needs what the body needs
+        -- (FIBERS_PLAN.md, "Permissions"), and its value is the body's.
+        ImpureEffect(RuntimeScheduler):
+            body = arg_summaries.get_or(1, EMPTY_EXPR)
+
+            match body.invoked_at(call_span, context, scope, state):
+                Err(error): ErrorOutcome(error)
+                Ok(next): finish_eval(body.callback_result(), next)
         PureEffect | ImpureEffect(LentResource) | ImpureEffect(RuntimeFault):
             res = match operation:
                 ListRepeat(_) | ListGet(_, _) | ConcurrencyParallelFilter(_, _):
@@ -3594,19 +3624,7 @@ private pure func eval_runtime_call(
                     if is_empty_expr(fn_arg):
                         items_arg
                     else:
-                        union_expr(
-                            items_arg,
-                            { EMPTY_EXPR |
-                                value = shift_nested(fn_arg.value),
-                                direct_params = fn_arg.wrapped_params,
-                                result_params = merge_ints(
-                                    fn_arg.direct_params,
-                                    fn_arg.result_params
-                                ),
-                                wrapped_params = fn_arg.wrapped_params,
-                                trait_refs = mark_trait_refs_from_result(fn_arg.trait_refs)
-                            }
-                        )
+                        union_expr(items_arg, fn_arg.callback_result())
                 _:
                     EMPTY_EXPR
 

@@ -39,6 +39,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
 | `argument_parser` | pure CLI argument parser read through typed handles (`Flag`, `Valued`, `Repeated`, `ArgumentParserBuilder`, `ArgumentParser`, `ParsedArguments`, `ParseOutcome`, `SpecificationError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
+| `first` | `simulate`, which runs concurrent work reproducibly for testing it: on a scheduler of its own, with a virtual clock and its choices drawn from a seed | impure: `simulate` | none (its call needs its body's; its native has the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |

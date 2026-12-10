@@ -168,10 +168,58 @@ func test_stdlib_builtin_resource_and_fault_mismatches_rejected() -> Bool:
         )
 
 
+-- `scheduler` is concurrency.simulate's authority and only its: check refuses
+-- it on another builtin, and another authority, or none, on simulate.
+func test_stdlib_builtin_scheduler_mismatches_rejected() -> Bool:
+    scheduler_on_read = "import:\n    _base: Int, Result, String\nfunc bad(path: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", scheduler)\n"
+    simulate_with_permission = "import:\n    _base: Int\nfunc bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\", Clock)\n"
+    simulate_undeclared = "import:\n    _base: Int\nfunc bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\")\n"
+
+    (rejects_containing(
+        "import:\n    test_scheduler_read: bad\nfunc main() -> Int:\n    0\n",
+        [{ path = "${LIBRARY_ROOT}/test_scheduler_read.brp", contents = scheduler_on_read }],
+        [
+            "4:5: error: builtin \"fs.read_text\" requires `FileRead`, but this declaration specifies `scheduler`",
+            "help: write `builtin(\"fs.read_text\", FileRead)`"
+        ]
+    ))
+        .and(
+            rejects_containing(
+                "import:\n    test_simulate_clock: bad\nfunc main() -> Int:\n    0\n",
+                [
+                    {
+                        path = "${LIBRARY_ROOT}/test_simulate_clock.brp",
+                        contents = simulate_with_permission
+                    }
+                ],
+                [
+                    "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, but this declaration specifies `Clock`",
+                    "help: write `builtin(\"concurrency.simulate\", scheduler)`"
+                ]
+            )
+        )
+        .and(
+            rejects_containing(
+                "import:\n    test_simulate_bare: bad\nfunc main() -> Int:\n    0\n",
+                [
+                    {
+                        path = "${LIBRARY_ROOT}/test_simulate_bare.brp",
+                        contents = simulate_undeclared
+                    }
+                ],
+                [
+                    "4:5: error: builtin \"concurrency.simulate\" is a `scheduler` operation, which must be declared explicitly",
+                    "help: write `builtin(\"concurrency.simulate\", scheduler)`"
+                ]
+            )
+        )
+
+
 func test_user_module_cannot_declare_impure_builtin() -> Bool:
     fs_user = "func bad(p: String) -> Result[String, Int]:\n    builtin(\"fs.read_text\", FileRead)\nfunc main() -> Int:\n    0\n"
     print_user = "func bad(s: String) -> Void:\n    builtin(\"string.print\", Console)\nfunc main() -> Int:\n    0\n"
     fault_user = "func bad(m: String) -> Result[Void, Int]:\n    builtin(\"process.fault\", fault)\nfunc main() -> Int:\n    0\n"
+    simulate_user = "func bad(seed: Int, body: () -> t) -> t:\n    builtin(\"concurrency.simulate\", scheduler)\nfunc main() -> Int:\n    0\n"
 
     (rejects(fs_user, [
         "error: impure builtin \"fs.read_text\" can only be declared in the standard library",
@@ -185,6 +233,11 @@ func test_user_module_cannot_declare_impure_builtin() -> Bool:
         .and(
             rejects(fault_user, [
                 "error: impure builtin \"process.fault\" can only be declared in the standard library"
+            ])
+        )
+        .and(
+            rejects(simulate_user, [
+                "2:13: error: impure builtin \"concurrency.simulate\" can only be declared in the standard library"
             ])
         )
 
@@ -811,6 +864,53 @@ func test_lent_resources_and_runtime_fault() -> Bool:
     accepts(lent_reader_ok)
         .and(rejects(lent_in_pure_bad, ["pure"]))
         .and(accepts(fault_no_process_ok))
+
+
+-- simulate needs no permission of its own, but it runs its body at the call,
+-- so the call needs the body's permissions, as a callable parameter's call
+-- does.
+func test_simulate_needs_its_bodys_permissions_at_the_call() -> Bool:
+    pure_body_ok =
+        |import:
+        |    first: simulate
+        |
+        |func main() -> Int:
+        |    simulate(7, pure func() -> Int: 3)
+        |
+
+    sleeping_body_allowed =
+        |import:
+        |    first: simulate
+        |    time: seconds, sleep
+        |
+        |func main() -> Int:
+        |    allow Clock:
+        |        simulate(7, func() -> Int:
+        |            sleep(seconds(5))
+        |            3
+        |        )
+        |
+
+    sleeping_body_bad =
+        |import:
+        |    first: simulate
+        |    time: seconds, sleep
+        |
+        |func main() -> Int:
+        |    simulate(7, func() -> Int:
+        |        sleep(seconds(5))
+        |        3
+        |    )
+        |
+
+    accepts(pure_body_ok)
+        .and(accepts(sleeping_body_allowed))
+        .and(
+            rejects(sleeping_body_bad, [
+                "6:5: error: `simulate` requires permission `Clock`, which is not allowed here",
+                "help: wrap this call in `allow Clock:`"
+            ])
+        )
 
 
 -- 8. Traits, generics, TraitDefault, MethodCallable, mutual recursion, @tail_recursive
@@ -1911,6 +2011,10 @@ TESTS: TestSuite = {
             test_stdlib_builtin_resource_and_fault_mismatches_rejected
         ),
         (
+            "stdlib builtin scheduler mismatches are rejected each way",
+            test_stdlib_builtin_scheduler_mismatches_rejected
+        ),
+        (
             "user module cannot declare impure builtin",
             test_user_module_cannot_declare_impure_builtin
         ),
@@ -1943,6 +2047,10 @@ TESTS: TestSuite = {
             test_dataflow_generic_id_var_capture_constant_match_record_concurrent
         ),
         ("lent resources and RuntimeFault permissions", test_lent_resources_and_runtime_fault),
+        (
+            "simulate needs its body's permissions at the call and none of its own",
+            test_simulate_needs_its_bodys_permissions_at_the_call
+        ),
         (
             "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and recursion",
             test_traits_generics_method_callable_defaults_and_recursion

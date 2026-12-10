@@ -1,13 +1,14 @@
--- Native cases for natives on fibers (FIBERS_PLAN.md, landings 5c1 and 5d1): a
--- blocking native that a fiber calls runs as its task's job on a blocking
--- helper while the carrier runs other fibers, console users wait for admission
--- one at a time, a block's fibers run to their first wait before its beside,
--- and a sleep parks its fiber. Each
+-- Native cases for natives on fibers (FIBERS_PLAN.md, landings 5c1, 5d1 and
+-- 5d2): a blocking native that a fiber calls runs as its task's job on a
+-- blocking helper while the carrier runs other fibers, console users wait for
+-- admission one at a time, a block's fibers run to their first wait before its
+-- beside, a sleep parks its fiber, and simulate runs its body on a scheduler of
+-- its own, with a virtual clock and its choices drawn from its seed. Each
 -- program compiles once within its ceiling, then runs its normal and its
 -- strict binary with exact stdout and stderr and a balanced report of exactly
--- its strict allocations. Two programs run through the shell, which the
--- harness's own runs cannot do: one is given standard input, the other a
--- standard output whose reader has gone.
+-- its strict allocations. Some programs run through the shell, which the
+-- harness's own runs cannot do: they are given standard input, or a standard
+-- output whose reader has gone.
 import:
     test: TestSuite
     ../driver/harness:
@@ -22,7 +23,8 @@ import:
         reported,
         run_expecting,
         strict_leak_check,
-        verify_program
+        verify_program,
+        with_arguments
     ../driver/reports: report_allocations
 
 
@@ -62,10 +64,20 @@ private CLOSED_PIPE_CEILING: CompileCeiling = { allocations = 74747 }
 private FILE_READERS_CEILING: CompileCeiling = { allocations = 143307 }
 private CHILD_MASK_CEILING: CompileCeiling = { allocations = 171037 }
 private SLEEP_YIELDS_CEILING: CompileCeiling = { allocations = 108913 }
+private VIRTUAL_SLEEP_CEILING: CompileCeiling = { allocations = 108044 }
+private NESTED_CLOCK_CEILING: CompileCeiling = { allocations = 111905 }
+private PURE_TASKS_SERIAL_CEILING: CompileCeiling = { allocations = 71386 }
+private FROM_FIBER_CEILING: CompileCeiling = { allocations = 110911 }
+private SEEDED_ORDER_CEILING: CompileCeiling = { allocations = 150416 }
+private NESTED_CONSOLE_ADMISSION_CEILING: CompileCeiling = { allocations = 98664 }
 
 
 -- The lines console_readers is given: "line 0" to "line 1999".
 private READER_LINES: Int = 2000
+
+
+-- The runs of seeded_order's simulate: twice with one seed, then 50 seeds.
+private SEEDED_ORDER_RUNS: Int = 52
 
 
 -- Runs the program, $1, with its standard output a pipe whose reader, `:`,
@@ -207,6 +219,16 @@ private func verify_many_captures(
     )
 
 
+-- seeded_order's input: a line for each of its four readers in each run.
+private pure func seeded_order_input() -> String:
+    var input = ""
+
+    for _ in 0..SEEDED_ORDER_RUNS:
+        input = "${input}a\nb\nc\nd\n"
+
+    input
+
+
 private pure func reader_input() -> String:
     var input = ""
 
@@ -291,6 +313,89 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                         SLEEP_YIELDS_CEILING,
                         run_given([], None, "True\nTrue\n", "", 0)
                     )
+                )
+            ),
+            (
+                "simulate's clock is virtual: a five-second sleep reads exactly five seconds, at once",
+                func(): run_program(
+                    fixture_program(
+                        "simulate_virtual_sleep",
+                        "simulate/virtual_sleep",
+                        VIRTUAL_SLEEP_CEILING,
+                        run_given([], None, "5000000000\nTrue\n", "", 1)
+                    )
+                )
+            ),
+            (
+                "a nested simulate's clock starts at zero, and its caller's holds while it runs",
+                func(): run_program(
+                    fixture_program(
+                        "simulate_nested_clock",
+                        "simulate/nested_clock",
+                        NESTED_CLOCK_CEILING,
+                        run_given([], None, "3 0 1 3\n", "", 8)
+                    )
+                )
+            ),
+            (
+                "under simulate a parallel map's elements and a block's pure tasks run in order, at four threads",
+                func(): run_program(
+                    fixture_program(
+                        "simulate_pure_tasks_serial",
+                        "simulate/pure_tasks_serial",
+                        PURE_TASKS_SERIAL_CEILING,
+                        [
+                            { with_arguments("threads-4", [], 0, "151\n", 21) |
+                                environment = { "BLORP_THREADS" => Some("4") },
+                                stderr = "element 0\nelement 1\nelement 2\nelement 3\nelement 4\nelement 5\nelement 6\nelement 7\ntask first\ntask second\n"
+                            }
+                        ]
+                    )
+                )
+            ),
+            (
+                "simulate called from a fiber runs on it, and the block's other task runs once it returns",
+                func(): run_program(
+                    fixture_program(
+                        "simulate_from_fiber",
+                        "simulate/from_fiber",
+                        FROM_FIBER_CEILING,
+                        run_given([], None, "napper woke at 30 s\nhello beside\n5 True\n", "", 3)
+                    )
+                )
+            ),
+            (
+                "the same seed gives the same order twice, and 50 seeds give at least two orders",
+                func(): run_shell(
+                    fixture_program(
+                        "simulate_seeded_order",
+                        "simulate/seeded_order",
+                        SEEDED_ORDER_CEILING,
+                        []
+                    ),
+                    {
+                        script = "exec \"$1\"",
+                        stdin = seeded_order_input(),
+                        stdout = "the same seed gives the same order: True\n50 seeds give at least two orders: True\n",
+                        allocations = 681
+                    }
+                )
+            ),
+            (
+                "a simulated reader is admitted when the outer reader's job ends, and the outer reader waiting behind it once simulate returns",
+                func(): run_shell(
+                    fixture_program(
+                        "simulate_nested_console_admission",
+                        "simulate/nested_console_admission",
+                        NESTED_CONSOLE_ADMISSION_CEILING,
+                        []
+                    ),
+                    {
+                        script = "exec \"$1\"",
+                        stdin = "A\nC\nB\n",
+                        stdout = "A read A, B read B, C read C\n",
+                        allocations = 11
+                    }
                 )
             ),
             (

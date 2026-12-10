@@ -1589,6 +1589,51 @@ task borrows what it captures from the code around the block, which holds it
 until every task has finished, so a task that updates a captured value always
 copies it.
 
+#### Running concurrent work reproducibly
+
+`simulate(seed, body)`, from the `first` module, runs `body` as the first
+fiber of a scheduler of its own, and returns its value once it and every task
+under it have finished. It is for testing concurrent code:
+
+- **The clock is virtual.** `elapsed()` starts at zero, and when no fiber can
+  run, the clock jumps to the next sleeper's deadline, so a sleep takes no real
+  time.
+- **Its choices come from the seed.** When several fibers' waits end together,
+  their order is drawn from `seed`, so the same seed gives the same order, and
+  other seeds explore others.
+- **Pure work runs serially.** A block's pure tasks, and a `parallel` map or
+  filter, run on the calling thread in order, so their `debug.log` lines come
+  in the order the code gives.
+- **It nests.** A `simulate` in a body, or called from a fiber, runs a
+  scheduler of its own, whose clock starts at zero. Its caller's scheduler
+  runs none of its tasks until it returns. A simulated caller's clock does not
+  move meanwhile; the real clock keeps time.
+
+```blorp
+import:
+    console/output: print
+    first: simulate
+    time: Duration, elapsed, seconds, sleep, to_seconds
+
+
+func main() -> Int:
+    allow Clock, Console:
+        waited = simulate(7, func() -> Duration:
+            sleep(seconds(5))
+            elapsed()
+        )
+        print("${waited.to_seconds()}")
+    0
+```
+
+This prints `5` at once. `simulate` needs no permission of its own, but it
+runs its body where it is called, so the call needs the body's: without
+`allow Clock:` it is refused with "`simulate` requires permission `Clock`,
+which is not allowed here". It is impure, so neither a pure function nor a
+constant can call it. The natives a body calls, such as the console's reads,
+still run as jobs on real helper threads, and console users are admitted one
+at a time, in the order they asked.
+
 #### Limits
 
 The pool's threads, and the fibers that impure tasks run on, have these
@@ -2547,10 +2592,11 @@ modules (or their owning first-party package: `audio.*` builtins are private to
 first-party package `audio`), where `Authority` is the exact permission name
 (`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
 `Random`, `Terminal`, `AudioOutput`), `resource` (for operations on a lent
-resource handle), or `fault` (for `process.fault`). User modules cannot declare
-impure builtins, and cannot import internal `_`-prefixed library modules
-(except `_base`). Selecting a custom `--library-root` explicitly trusts that
-library implementation.
+resource handle), `fault` (for `process.fault`), or `scheduler` (for
+`concurrency.simulate`, which runs its body on a scheduler of its own). User
+modules cannot declare impure builtins, and cannot import internal
+`_`-prefixed library modules (except `_base`). Selecting a custom
+`--library-root` explicitly trusts that library implementation.
 
 Raw filesystem handle builtins (`fs.open_read`, `fs.next_lines`, `fs.close`,
 `fs.read_chunk`, `fs.writer_begin`, `fs.writer_write_all`, `fs.writer_finish`

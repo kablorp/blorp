@@ -100,6 +100,7 @@ import:
             IntegerLessThanBuiltin,
             ConcurrencyParallelMapBuiltin,
             ConcurrencyParallelFilterBuiltin,
+            ConcurrencySimulateBuiltin,
             DebugLogBuiltin,
             DebugToStringBuiltin
         ),
@@ -369,6 +370,10 @@ union RuntimeOperation[variant, element]:
     -- for, possibly testing them at once, in their order. Specialization
     -- replaces it with a call that names the callback, as it does a map.
     ConcurrencyParallelFilter(element, DesignatedBoolean[variant])
+    -- Runs a body, of this result type, as the first task of a scheduler of
+    -- its own and returns its value (FIBERS_PLAN.md, 5d2). Specialization
+    -- replaces it with a call that names the body, as it does a map.
+    ConcurrencySimulate(element)
     -- Logs any value to standard error and returns it unchanged; elided in
     -- `--release` builds. Specialization lowers it away, so no later phase sees it.
     DebugLog(element)
@@ -408,15 +413,16 @@ union RuntimeType[variant, element]:
     StringListRuntimeType
     UInt8ListRuntimeType
     Float32ListRuntimeType
-    -- A pure callable a native calls: a join's task takes nothing, and a
-    -- parallel map's callback one element.
-    PureCallableRuntimeType(CallableTypes[element])
+    -- A callable a native calls, of this purity: a parallel map's callback
+    -- is pure and takes one element, and simulate's body is impure and takes
+    -- nothing.
+    CallableRuntimeType(Purity, CallableTypes[element])
     -- A parallel filter's callback, `pure (Element) -> Bool`, whose Bool is
     -- the designated one, as a BooleanResult's is.
     PurePredicateRuntimeType(element, DesignatedBoolean[variant])
 
 
--- A pure callable's parameter and result types, in one record so that a copy
+-- A callable's parameter and result types, in one record so that a copy
 -- of a RuntimeType acquires one count, whatever its form.
 record CallableTypes[element] {
     parameters: List[element],
@@ -436,11 +442,14 @@ union RuntimeResult[variant, element]:
     BooleanResult(DesignatedBoolean[variant])
 
 
--- The OS authority an impure runtime operation requires.
+-- The OS authority an impure runtime operation requires. RuntimeScheduler's
+-- operations touch only this program's fibers, and a callback they run brings
+-- its own permissions (FIBERS_PLAN.md, decision 12).
 fixed union OperationAuthority:
     Requires(PermissionSet)
     LentResource
     RuntimeFault
+    RuntimeScheduler
 
 
 -- Whether a runtime operation is pure or requires an OS authority.
@@ -501,6 +510,8 @@ pure func runtime_effect(operation: RuntimeOperation[variant, element]) -> Runti
             ImpureEffect(Requires(single_permission(AudioOutput)))
         AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_):
             ImpureEffect(LentResource)
+        ConcurrencySimulate(_):
+            ImpureEffect(RuntimeScheduler)
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
             PureEffect
 
@@ -515,6 +526,8 @@ pure func parsed_runtime_effect(operation: ParsedRuntimeOperation) -> RuntimeEff
             ImpureEffect(system.system_authority())
         AudioBuiltin(audio):
             ImpureEffect(audio.audio_authority())
+        ConcurrencySimulateBuiltin:
+            ImpureEffect(RuntimeScheduler)
         IntegerAddBuiltin(_) | IntegerSubtractBuiltin(_) | IntegerMultiplyBuiltin(_) | IntegerDivideBuiltin(_) | IntegerRemainderBuiltin(_) | IntegerToStringBuiltin(_) | IntegerConvertBuiltin(_, _) | IntegerBitwiseBuiltin(_, _) | FloatAddBuiltin(_) | FloatSubtractBuiltin(_) | FloatMultiplyBuiltin(_) | FloatDivideBuiltin(_) | FloatRemainderBuiltin(_) | FloatToStringBuiltin(_) | FloatCopySignBuiltin(_) | FloatEqualsBuiltin(_) | FloatLessThanBuiltin(_) | FloatUnaryBuiltin(_, _) | FloatBinaryBuiltin(_, _) | FloatToIntBuiltin(_) | IntToFloatBuiltin(_) | FloatConvertBuiltin(_) | FloatToBitsBuiltin(_) | FloatFromBitsBuiltin(_) | StringConcatBuiltin | StringAppendIntBuiltin | StringParseIntBuiltin | StringParseFloatBuiltin | StringByteAtUInt8Builtin | StringFromCodepointBuiltin | StringByteLengthBuiltin | StringByteSliceBuiltin | StringCodepointLengthBuiltin | StringCodepointSliceBuiltin | StringCodepointAtBuiltin | ListRepeatBuiltin | ListLengthBuiltin | ListGetBuiltin | ListAppendBuiltin | ListSetBuiltin | ListConcatBuiltin | StringEqualsBuiltin | StringToBytesBuiltin | BytesToTextBuiltin | IntegerEqualsBuiltin(_) | IntegerLessThanBuiltin(_) | ConcurrencyParallelMapBuiltin | ConcurrencyParallelFilterBuiltin | DebugLogBuiltin | DebugToStringBuiltin:
             PureEffect
 
@@ -873,7 +886,7 @@ pure func runtime_contract(
                 effect = PureEffect,
                 parameters = [
                     ListRuntimeType(types.element),
-                    PureCallableRuntimeType({
+                    CallableRuntimeType(Pure, {
                         parameters = [types.element],
                         result = types.result
                     })
@@ -885,6 +898,15 @@ pure func runtime_contract(
                 effect = PureEffect,
                 parameters = [ListRuntimeType(element), PurePredicateRuntimeType(element, boolean)],
                 return_type = ValueResult(ListRuntimeType(element))
+            }
+        ConcurrencySimulate(result):
+            {
+                effect = ImpureEffect(RuntimeScheduler),
+                parameters = [
+                    PrimitiveRuntimeType(BuiltinInt),
+                    CallableRuntimeType(Impure, { parameters = [], result = result })
+                ],
+                return_type = ValueResult(ElementRuntimeType(result))
             }
         DebugLog(element):
             {
@@ -1184,6 +1206,8 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             "declare parallel_map as a pure function with List[a] and pure (a) -> b parameters returning List[b]"
         ConcurrencyParallelFilterBuiltin:
             "declare parallel_filter as a pure function with List[a] and pure (a) -> Bool parameters returning List[a]"
+        ConcurrencySimulateBuiltin:
+            "declare native_simulate as an impure function with Int and () -> t parameters returning t"
         DebugLogBuiltin:
             "declare log as a pure function with one t parameter returning t"
         DebugToStringBuiltin:

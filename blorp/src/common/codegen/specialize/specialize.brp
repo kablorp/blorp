@@ -100,6 +100,7 @@ import:
             FloatToString,
             ConcurrencyParallelMap,
             ConcurrencyParallelFilter,
+            ConcurrencySimulate,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -113,7 +114,7 @@ import:
             StringListRuntimeType,
             UInt8ListRuntimeType,
             Float32ListRuntimeType,
-            PureCallableRuntimeType,
+            CallableRuntimeType,
             PurePredicateRuntimeType
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
@@ -402,6 +403,16 @@ union MapCallback:
     ClosureCallback(MapTypes[TypeRef])
 
 
+-- simulate's body: its own instance, called directly with its environment
+-- borrowed, or a stored closure the call lends, called through its
+-- operations, with its result type, which a direct body's instance gives.
+-- The call's arguments are the seed, then the instance's environment, if it
+-- takes one, or the closure.
+union SimulatedBody:
+    DirectBody(FunctionInstanceId)
+    ClosureBody(TypeRef)
+
+
 union CallTarget:
     UserFunction(FunctionInstanceId)
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
@@ -412,6 +423,8 @@ union CallTarget:
     -- Its value is the List of the elements the callback returns this
     -- designated Bool's True for, in order.
     FilterElements(MapCallback, DesignatedBoolean[VariantInstanceId])
+    -- Its value is the body's, which it runs on a simulated scheduler.
+    SimulateBody(SimulatedBody)
 
 
 record ConcreteCall {
@@ -448,7 +461,7 @@ pure func runtime_type_ref(
             Ok(ListType(IntegerType(UInt8Format)))
         Float32ListRuntimeType:
             Ok(ListType(FloatType(Float32Format)))
-        PureCallableRuntimeType(callable):
+        CallableRuntimeType(_, callable):
             Ok(CallableType(callable.parameters, callable.result))
         PurePredicateRuntimeType(element, boolean):
             Ok(CallableType([element], UnionType(boolean.true_variant.variant_owner())))
@@ -4166,7 +4179,7 @@ private pure func builtin_method(
                     .get(id.function_number())
                     .map(pure func(function) -> model.FunctionElaboration: function.elaboration)
             ):
-                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(DebugLog(_), _)) | Some(model.ElaboratedBuiltin(DebugToString(_), _)):
+                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(ConcurrencySimulate(_), _)) | Some(model.ElaboratedBuiltin(DebugLog(_), _)) | Some(model.ElaboratedBuiltin(DebugToString(_), _)):
                     None
                 Some(model.ElaboratedBuiltin(operation, _)):
                     Some({
@@ -4641,20 +4654,15 @@ private pure func prepare_call(
                 )
 
             each
-        -- Unlike a join's task, a parallel map's or filter's callback may be a
-        -- stored closure: the native calls it as a body calls a callable
-        -- parameter.
-        model.RuntimeFunction(builtins.ConcurrencyParallelMap(_)) | model.RuntimeFunction(builtins.ConcurrencyParallelFilter(_, _)):
+        -- Unlike a join's task, a parallel map's or filter's callback, or
+        -- simulate's body, may be a stored closure: the native calls it as a
+        -- body calls a callable parameter.
+        model.RuntimeFunction(builtins.ConcurrencyParallelMap(_)) | model.RuntimeFunction(builtins.ConcurrencyParallelFilter(_, _)) | model.RuntimeFunction(builtins.ConcurrencySimulate(_)):
             match call.operands:
                 [model.ValueOperand(_), model.CallableOperand(_, model.ForwardedCallable(parameter), span)]:
                     prepared.prepare_parameter_call(parameter, request, checked, span)
                 _:
-                    Err(
-                        internal_error(
-                            call.span,
-                            "a parallel map or filter takes a List and its callback"
-                        )
-                    )
+                    Err(internal_error(call.span, NATIVE_OPERANDS))
         model.RuntimeFunction(builtins.DebugToString(element)):
             match semantic_type(element, semantic, call.span):
                 Err(error):
@@ -5323,6 +5331,10 @@ private pure func translate_call(
                 .map(pure func(callback): MapElements(callback))
         model.RuntimeFunction(builtins.ConcurrencyParallelFilter(element, boolean)):
             context.filtered_callback(call, element, boolean)
+        model.RuntimeFunction(builtins.ConcurrencySimulate(result)):
+            context
+                .simulated_body(call, result)
+                .map(pure func(body): SimulateBody(body))
         model.RuntimeFunction(builtins.DebugToString(element)):
             match semantic_type(element, context.substitution, call.span):
                 Err(error):
@@ -5630,7 +5642,7 @@ private pure func concrete_operation(
             match boolean.translate_boolean(result_type, unions, span):
                 Ok(translated): Ok(builtins.StringEquals(translated))
                 Err(error): Err(error)
-        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _):
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_):
             Err(internal_error(span, "a native's call names its callables"))
         DebugLog(_) | DebugToString(_):
             Err(internal_error(span, "a debug operation is lowered during specialization"))
@@ -5710,9 +5722,42 @@ private pure func task_environments(
     Ok(values)
 
 
--- A parallel map's or filter's call names its callback as a call of its
--- callable parameter does: the instance of a static one, or a stored closure
--- of `types`.
+-- A native's call: a parallel map's or filter's List and its callback, or
+-- simulate's seed and its body, each a forwarded callable parameter.
+private NATIVE_OPERANDS: String = "a native takes a value and then its forwarded callable"
+
+
+-- What a native's call names for its callable, as a call of its callable
+-- parameter does: the instance a static callable chose, or a stored closure,
+-- which the call lends.
+private union ForwardedCallee:
+    StaticInstance(FunctionInstanceId)
+    StoredClosure
+
+
+private pure func forwarded_callee(
+    context: TranslationContext,
+    call: model.CheckedCall
+) -> Result[ForwardedCallee, Diagnostic]:
+    match call.operands:
+        [model.ValueOperand(_), model.CallableOperand(_, model.ForwardedCallable(parameter), span)]:
+            match context.callables.translated_callable(parameter, span):
+                Ok(ErasedCallableBinding(known, _)) | Ok(CapturedCallableBinding(known, _, _)):
+                    context.keys
+                        .runtime_instance(known.body, known.arguments, span)
+                        .map(pure func(id): StaticInstance(id))
+                Ok(RuntimeCallableBinding(_, _, _)):
+                    Ok(StoredClosure)
+                Ok(RuntimeValueBinding(_, _)):
+                    Err(internal_error(span, "ordinary binding used as a callable formal"))
+                Err(error):
+                    Err(error)
+        _:
+            Err(internal_error(call.span, NATIVE_OPERANDS))
+
+
+-- A parallel map's or filter's callback: the instance of a static one, or a
+-- stored closure of `types`.
 private pure func pooled_callback(
     context: TranslationContext,
     call: model.CheckedCall,
@@ -5720,22 +5765,26 @@ private pure func pooled_callback(
 ) -> Result[MapCallback, Diagnostic]:
     element ?= context.translated_type(types.element, call.span)
     result ?= context.translated_type(types.result, call.span)
+    callee ?= context.forwarded_callee(call)
 
-    match call.operands:
-        [model.ValueOperand(_), model.CallableOperand(_, model.ForwardedCallable(parameter), span)]:
-            match context.callables.translated_callable(parameter, span):
-                Ok(ErasedCallableBinding(known, _)) | Ok(CapturedCallableBinding(known, _, _)):
-                    context.keys
-                        .runtime_instance(known.body, known.arguments, span)
-                        .map(pure func(id): DirectCallback(id))
-                Ok(RuntimeCallableBinding(_, _, _)):
-                    Ok(ClosureCallback({ element = element, result = result }))
-                Ok(RuntimeValueBinding(_, _)):
-                    Err(internal_error(span, "ordinary binding used as a callable formal"))
-                Err(error):
-                    Err(error)
-        _:
-            Err(internal_error(call.span, "a parallel map or filter takes a List and its callback"))
+    match callee:
+        StaticInstance(id): Ok(DirectCallback(id))
+        StoredClosure: Ok(ClosureCallback({ element = element, result = result }))
+
+
+-- simulate's body: the instance of a static one, or a stored closure that
+-- returns `result`.
+private pure func simulated_body(
+    context: TranslationContext,
+    call: model.CheckedCall,
+    result: model.TypeRef
+) -> Result[SimulatedBody, Diagnostic]:
+    translated ?= context.translated_type(result, call.span)
+    callee ?= context.forwarded_callee(call)
+
+    match callee:
+        StaticInstance(id): Ok(DirectBody(id))
+        StoredClosure: Ok(ClosureBody(translated))
 
 
 -- A parallel filter's callback returns the designated Bool, whose constructors
@@ -7486,10 +7535,10 @@ private pure func expression_steps(
                     block
                         .fiber_instances()
                         .map(pure func(id): CallsInstance(id, call.span))
-                MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _):
+                MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _) | SimulateBody(DirectBody(id)):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | RuntimeFunction(_):
+                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | SimulateBody(ClosureBody(_)) | RuntimeFunction(_):
                     []
 
             found

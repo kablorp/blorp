@@ -83,9 +83,10 @@ done.
       removal), 5b (impure tasks as fibers, "5b results"), 5c1 (natives as
       generated jobs, console admission and choice 5's overlap, "5c1 results"),
       5c2 (S3's exit rules, idle helper retirement and `jobs/child_mask`,
-      "5c2 results") and 5d1 (timers, `sleep` parking its fiber, choice 6's
-      seeded batches and `simulate`'s runtime, "5d1 results") have landed;
-      5d2 to 5k follow. The 2026-12-07 refresh
+      "5c2 results"), 5d1 (timers, `sleep` parking its fiber, choice 6's
+      seeded batches and `simulate`'s runtime, "5d1 results") and 5d2
+      (`simulate` in the language, with decision 12's `scheduler` authority,
+      "5d2 results") have landed; 5d3 to 5k follow. The 2026-12-07 refresh
       added decisions 11 to 14 (`First`'s home, the scheduler natives'
       authority, whether 5f still deletes `Command.timeout`, and a task's
       permission scope), and Keith accepted them as recommended. Fiber
@@ -94,8 +95,8 @@ done.
       2026-12-08 ("S2 results", "S3 results", "S4 results"). S3 found macOS's
       SIGPIPE killing pool programs that print to a closed pipe, fixed by
       `8f0299333`. S4 found that a nested `simulate` can run on its calling
-      fiber with no refusal loosened, which 5d1 took. 5d2, `simulate` in the
-      language with decision 12's `scheduler` authority, is next.
+      fiber with no refusal loosened, which 5d1 took. 5d3, the serial check
+      only in programs that call `simulate`, is next.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

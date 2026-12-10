@@ -453,8 +453,10 @@ Two facts from main constrain every option:
   and `simulate` cannot join `First` there.
 
 `cancelled` and `simulate` need no designation in any option. Each is a
-`builtin(...)` body whose label is its identity, admitted only in library
-modules by a `restricted_builtin` row, as `parallel_map` is.
+`builtin(...)` body whose label is its identity. Each is impure, so only a
+library module may declare it: check refuses an impure builtin in a user
+module, and neither needs the `restricted_builtin` row of the pure
+`parallel_map`.
 
 **A. `first.brp`, a type module (recommended).** It holds `First`,
 `cancelled` and `simulate` ("The library"), and a user writes:
@@ -559,6 +561,10 @@ Runs `body` as the first fiber of its own scheduler, with a virtual clock and
 every choice drawn from `seed`.
 ---
 func simulate(seed: Int, body: () -> t) -> t: -- decision 2's B: -> Result[t, Deadlock]
+    native_simulate(seed, body)
+
+
+private func native_simulate(seed: Int, body: () -> t) -> t:
     builtin("concurrency.simulate", scheduler)
 ```
 
@@ -1089,7 +1095,8 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5c1 | Natives as generated jobs; admission; choice 5's overlap; the descriptor limit | +370, +1,050 (+540, +1,400, corrected from +460, +1,150, and +560, +1,430 for review growth, see "5c1 results"; split from 5c's +500, +950 on 2026-12-08, see below) | programs with fibers: each job operation's call site and its generated job (S2), `blorp_blocking_start()` in `main`, and a `beside`'s call of choice 5's entry. A program without fibers keeps its C, except the compiler's own and four console programs without fibers, by the renamed line-lock refusal (review) | no |
 | 5c2 | S3's exits; idle helper retirement; `jobs/child_mask` | +60, +750 (+100, +930, tests corrected from +850 and +900, see "5c2 results"; split from 5c) | programs with fiber blocks, by the blocking pool's retirement; every program that calls `exit_interrupted` or `run`, the compiler's own included, by the stdio locks and `run`'s leave; programs that enter a terminal scope, by a comment (corrected in 5c2, see "5c2 results") | no |
 | 5d1 | Timers, `sleep` parking, choice 6's seeded batches and `simulate`'s runtime | +342, +710 (+380, +810, tests corrected from +780 for review growth, see "5d1 results"; split from 5d's +560, +950 (+620, +1,050) on 2026-12-09, see below) | programs with fibers: the scheduler's timers, batches, admission and `simulate`, and the clock helpers where they had none; pool programs: the serial check in `blorp_join` and `blorp_join_range`; a `_call` for `sleep` and `elapsed` where a fiber program calls them. The compiler's fixed-input C is identical (measured, see "5d1 results") | no |
-| 5d2 | `simulate` in the language: its callable body, decision 12's `scheduler` authority, `first.brp` and its permissions | +274, +440 (+300, +490; split from 5d) | programs that call `simulate` | no |
+| 5d2 | `simulate` in the language: its callable body, decision 12's `scheduler` authority, `first.brp` and its permissions | +274, +440 (+350, +600, corrected from +300, +490 after a growth audit and tests from +560 for review growth, see "5d2 results"; split from 5d) | programs that call `simulate`, and the one fixture that compiles the compiler's syntax modules (see "5d2 results") | no |
+| 5d3 | The serial check only in programs that call `simulate` | +50, +6 (+60, +20; split from 5d2 on 2026-12-09, see below) | pool programs that do not call `simulate`, back to their C before 5d1 | no |
 | 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
 | 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
@@ -1132,6 +1139,18 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   calls 5d1's `blorp_simulate`. Every runtime rule has a direct-C case in
   5d1, so each of 5d's runtime bites fails there, and 5d2's programs under
   `simulate` prove them again end to end.
+- **The serial check's move to 5d3** (a coordinator correction,
+  2026-12-09). 5d1 found the serial check costing every pool program
+  (+4.5% instructions on `concurrency/fibonacci` at `BLORP_THREADS=1`),
+  and the coordinator added its removal to 5d2. 5d2's estimate then came
+  to about +324 production against +300
+  (`build/concurrency/landing5/5d2/estimate.md`), since a pool program
+  without `simulate` must keep its C exactly, so the runtime text splits
+  at both joins' entries. The removal has its own purpose and measurement,
+  so it became 5d3 (+60, +20), after 5d2, whose inventory of `simulate`
+  calls it reads. 5d2 kept its +300 and +490 then; after its growth
+  audit they were corrected to +350 and +560, and tests to +600 for
+  review growth (see "5d2 results").
 - **5c1's compiler C** is held to allocations +0, peak heap +0.01% and
   instructions ±0.15%, with stage 2 reported, and 5c2's, 5f's and 5s's the
   same way, since the compiler reads `process` and `terminal` (2026-12-07).
@@ -1322,10 +1341,7 @@ brief's §1 to §3; split from 5d, see "5d's split").
   `fault`, never reserved, since `emit.brp:5061` binds `scheduler`; the
   parser's authority list and its teaching errors; the formatter's round
   trip; and `RuntimeScheduler` in `OperationAuthority`. README:
-  `simulate`. The serial check in `blorp_join` and `blorp_join_range`
-  emitted only in programs that call `simulate`, since 5d1 measured it at
-  +4.5% instructions on `concurrency/fibonacci` with `BLORP_THREADS=1`
-  ("5d1 results"); that count returns to the base's.
+  `simulate`.
 - **Tests:**
   - under `simulate`: `virtual_sleep` (exactly `seconds(5)`),
     `same_seed_same_order`, `seeds_differ` (50 seeds, at least two orders),
@@ -1340,6 +1356,23 @@ brief's §1 to §3; split from 5d, see "5d's split").
 - **Bites:** the end-to-end forms of 5d1's, where a program can reach
   them: an ignored seed, a shared clock and admission handed to a
   suspended user, each through `simulate`; and the permissions arm.
+
+**5d3. The serial check only where `simulate` is called** (split from
+5d2, see "The serial check's move to 5d3").
+- **Contents:** `RuntimeRequirements` gains whether a program calls
+  `simulate`, from the inventory, as the range splitter's need is. The join
+  runtime's text splits at the entries of `blorp_join` and
+  `blorp_join_range`, so the depth test sits between the halves only in
+  such a program. `blorp_thread_simulation_depth` becomes a fragment of its
+  own, which every fiber program takes, since `blorp_root_wait` raises it.
+- **Tests:** the fixture comparison: a pool program that does not call
+  `simulate` emits its C before 5d1 (`f6ef9960b`), and one that does keeps
+  the check; the direct-C suites that build the check take the depth
+  fragment; `concurrency/fibonacci` at `BLORP_THREADS=1`, measured as 5d1
+  did (`-O2`, no diagnostics, 11 runs a side, alternating), returns to the
+  base's instructions.
+- **Bites:** the check emitted in no program, so 5d2's `pure_tasks_serial`
+  fails.
 
 **5e. `first:` and the cancellation tree.**
 - **Contents:** the syntax, grammar, formatter and LSP tokens; check's
@@ -3516,8 +3549,7 @@ the branch rebased onto `f6ef9960b`, after the review:
 - Every pool program pays the serial check on each join, about 13
   instructions on macOS (above), though only a program that calls
   `simulate` can raise the depth, and none can until 5d2. 5d2's emitter
-  knows which programs call it, so it emits the check in those alone
-  (5d2's entry).
+  knows which programs call it, so 5d3 emits the check in those alone.
 - GCC 15 at `-O2` refuses, under `-Werror=infinite-recursion`, the C of any
   program that calls the library's `fault`, since `fault` and
   `fault_again` call each other. That predates 5d1, since eight fixtures
@@ -3528,3 +3560,149 @@ the branch rebased onto `f6ef9960b`, after the review:
   `time_t` is 64 bits on every supported platform, so it does not
   overflow, but no test covers `pthread_cond_timedwait` with such a
   deadline; an `EINVAL` there would make the wait spin, not hang.
+
+## 5d2 results
+
+**What landed:** `simulate` in the language. `first.brp` declares
+`simulate(seed, body)`, which forwards to a private `native_simulate` whose
+body is `builtin("concurrency.simulate", scheduler)`; a user imports
+`first: simulate`.
+- **Decision 12's authority.** `scheduler` is a contextual word, seeded last
+  in `names.brp` and never reserved, so a function or binding may still be
+  named `scheduler`. The parser takes it as a `builtin(...)` authority,
+  refuses it in `allow` and mixed with permissions, and names it in the
+  authority lists of its two messages; the formatter writes it back; the
+  grammar's `builtin_authority` has it. Check accepts it exactly for
+  `RuntimeScheduler` labels and refuses a mismatch either way in `fault`'s
+  shape ("builtin "concurrency.simulate" is a `scheduler` operation, but this
+  declaration specifies `Clock`"). No `restricted_builtin` row: check already
+  refuses an impure builtin in a user module.
+- **`CallableRuntimeType(Purity, CallableTypes)`** replaces
+  `PureCallableRuntimeType`: parallel map passes `Pure` and `simulate`
+  `Impure`, so the variant cannot disagree with its callable's purity.
+- **Specialize:** `CallTarget.SimulateBody(SimulatedBody)`, a direct instance
+  or a stored closure of the result type. `forwarded_callee` finds what a
+  native's forwarded callable names, a `StaticInstance` or a
+  `StoredClosure`, for parallel map's callback and simulate's body alike.
+- **Own and verify:** a direct body's instance is pinned to the borrowed
+  callable ABI, as a map callback's is; verify checks the call's signature:
+  the seed, then the environment or the closure, and the body's value.
+- **Evaluate** refuses a `SimulateBody` call as a compiler fault. Check
+  refuses a constant's call of `simulate` first, since it is impure, so a
+  test holds that boundary.
+- **Emit:** a job per body. Its struct holds where the body's value goes and
+  what the body borrows, its environment or its closure; its `_body`
+  function runs the body on the simulated task's fiber and stores the value;
+  its `_run` function, which the call names, calls `blorp_simulate` and
+  returns the value, owned, as any call's. A Void body stores the `uint8_t`
+  every Void call returns. A program with a simulate job selects the fiber
+  runtime. `lent_value` writes the lent member, parameter and initializer for
+  the map, filter and simulate jobs alike.
+- **Permissions:** `simulate`'s call runs its body there, so it needs the
+  body's permissions, and `simulate` adds none: "`simulate` requires
+  permission `Clock`, which is not allowed here" at the call.
+
+**The ceilings' correction** (the coordinator's, 2026-12-10): production
+from +300 to +350, and tests from +490 to +560, after a growth audit. The
+growth is emit's three job forms (direct, direct with an environment, and a
+closure) with Void's slot; verify's `simulate_signature`; and the six e2e
+programs with their cases, two of which read standard input through the
+shell. The audit's cut, sharing the lending code between the map, filter and
+simulate jobs, saved 2 lines net, since the shared function has its own
+comment and signature.
+
+**Decisions** (mine, accepted by the coordinator on 2026-12-10):
+- the authority's phrase is "is a `scheduler` operation";
+- `first.brp`'s header is trimmed to `simulate`, and 5e restores `First`'s
+  lines;
+- `forwarded_callee` is shared by `pooled_callback` and `simulated_body`;
+- `invoked_at` and `callback_result` are shared by `finish_value_call`,
+  parallel map's arm and simulate's;
+- the job holds a pointer to the result, in the run function's frame, so it
+  starts with a field as a map's does and the lending code is shared;
+- evaluate's refusal is tested through check's, which keeps it unreachable;
+- the order tests read standard input, since console admission is the only
+  order a fiber can observe as a value;
+- the programs live in `jobs.brp`, beside 5d1's `time/sleep_yields`;
+- the whole-library audit names no module count.
+
+**Measurements,** with the logs in `build/concurrency/landing5/5d2/`, on
+`024a88a8b`, macOS 26.7.1 arm64:
+- **Lines** (`lines-2.txt`), from `b306c91fa`: production +479 and −136, so
+  +343 net (ceiling +350); tests +571 and −21, so +550 net (ceiling +560).
+  The production count includes `first.brp`'s 18 lines. After the review's
+  fixes (`lines-3.txt`): production +501 and −158, still +343 net, since the
+  two named types cost what the reshaped `simulate_signature` and the
+  record's fields saved; tests +617 and −21, so +596 net. The review's
+  growth is its contract-mismatch test (+32), the split `scheduler`-name
+  tests (+20) and the admission fixture's corrected premise (+2), less the
+  late input (−5) and the audit's row (−3). The coordinator corrected the
+  test ceiling from +560 to +600 for that review growth (2026-12-10).
+- **Cost** (`self-compile-cost b306c91fa 024a88a8b --rounds 3 --stage2`,
+  `cost-1.log`):
+
+  | Measure | Base | Candidate | Change |
+  | --- | --- | --- | --- |
+  | Fixed-input allocations | 16,266,261 | 16,266,261 | +0 |
+  | Fixed-input peak heap | 230,956,382 | 230,956,325 | −57 bytes |
+  | Fixed-input instructions, median of 3 | 17,735,700,611 | 17,739,241,585 | +0.020% |
+  | Stage 2 allocations | 16,266,261 | 16,266,261 | +0 |
+  | Stage 2 peak heap | 230,956,385 | 230,956,385 | +0 |
+  | Stage 2 instructions, median of 3 | 17,763,732,597 | 17,760,951,824 | −0.016% |
+
+  The fixed-input C and stage 2's are identical, since the compiler does
+  not call `simulate`, so both instruction changes are noise, well inside
+  ±0.15%. Compiling its own source costs +0.31% allocations and +0.33%
+  instructions, for the larger source.
+- **Fixture C** (`compare-2.txt`, against `b306c91fa`): 708 fixtures keep
+  their C, 149 are refused by both with the same message, and the six
+  `simulate/` programs are new. One differs:
+  `lookup_errors/append_modules`, which compiles the compiler's own syntax
+  modules, so its C carries the new word, label and authority.
+- **Gates:**
+  - `gate-1`, on `024a88a8b`, exited 0: 5,259 tests passing and none
+    failing;
+  - before it, `e2e-platform-1.log` exited 0, with the six programs among
+    its 814 passes, and `components-1.log` and `components-2.log` the
+    component suites;
+  - TSan was not run, since 5d2 changes no runtime text.
+- **The programs** run normal and strict, with exact output and balanced
+  allocation counts: `virtual_sleep` reads exactly `5000000000` ns, in less
+  real time; `nested_clock` reads `3 0 1 3`; `pure_tasks_serial` logs in
+  order at four threads, where the same work outside `simulate` races
+  (`fixtures-manual-1.log`); `from_fiber`; `seeded_order` gives 22 orders
+  over 50 seeds; and `nested_console_admission`, whose input comes a second
+  late, reads A, C, B.
+- **Bites** (`bites/summary.log`): an ignored seed fails `seeded_order`; a
+  shared clock fails `nested_clock` (`3 3 4 4`); admission handed to a
+  suspended user stops `nested_console_admission` with "a task ran under a
+  scheduler other than its own"; the seed arm of the permissions removed
+  fails the sleeping-body refusal; and `simulate` declared `pure func` fails
+  the check, evaluate and whole-library audit suites.
+
+**The review** (Opus, `build/concurrency/landing5/5d2/review-1/` holds its
+probes): 0 blockers, 1 major, 5 minor and 6 nits, all fixed before landing,
+with no second round. The major was rule 13's: the README's list of builtin
+authorities lacked `scheduler`. It found ownership sound and GCC 15 at `-O2`
+clean on all six programs, apart from the known `fault`/`fault_again`
+refusal. Its probes showed the one-second delay on
+`nested_console_admission`'s input was not load-bearing: given at once, it
+passed 300 runs in 300, and with the admission bite it stopped 30 in 30,
+since a pass runs the block's three tasks before any completion is routed.
+The input is now given at once.
+
+**Found, not done:**
+- `eval_runtime_call`'s `RuntimeScheduler` arm is not reached: a call of
+  `simulate` reaches `native_simulate` as a declared function, whose summary
+  is the seed's, and permissions does not evaluate a builtin's synthesized
+  body. Removing it fails no test. It stays, as parallel map's pair does.
+  The follow-up, for map and simulate together, is one source for a
+  builtin's flow, or both arms a loud internal error.
+- Each operation's effect is written three times, in `runtime_effect`,
+  `parsed_runtime_effect` and the contract's `effect`, which predates 5d2.
+  So making `simulate`'s `runtime_effect` pure fails no test: the authority
+  check reads the contract's. The comment above `runtime_effect` in
+  `builtins.brp`, that `RuntimeContract` uses it, is false. The follow-up is
+  `effect = operation.runtime_effect()` in each contract.
+- `grammar.ebnf`'s `builtin_label` list lacks six labels, `parallel_map` and
+  `parallel_filter` among them, which predates 5d2.
