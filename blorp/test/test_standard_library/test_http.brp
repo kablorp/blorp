@@ -48,10 +48,65 @@ import:
         get_field,
         is_server_wide,
         get_field_values,
-        response_status
+        response_status,
+        Exchange,
+        Response,
+        Status,
+        to_status,
+        to_field,
+        keeps_connection,
+        write_response,
+        write_rejection,
+        write_continue,
+        to_http_date,
+        OK,
+        CREATED,
+        ACCEPTED,
+        NON_AUTHORITATIVE_INFORMATION,
+        NO_CONTENT,
+        RESET_CONTENT,
+        PARTIAL_CONTENT,
+        MULTIPLE_CHOICES,
+        MOVED_PERMANENTLY,
+        FOUND,
+        SEE_OTHER,
+        NOT_MODIFIED,
+        TEMPORARY_REDIRECT,
+        PERMANENT_REDIRECT,
+        BAD_REQUEST,
+        UNAUTHORIZED,
+        PAYMENT_REQUIRED,
+        FORBIDDEN,
+        NOT_FOUND,
+        METHOD_NOT_ALLOWED,
+        NOT_ACCEPTABLE,
+        PROXY_AUTHENTICATION_REQUIRED,
+        REQUEST_TIMEOUT,
+        CONFLICT,
+        GONE,
+        LENGTH_REQUIRED,
+        PRECONDITION_FAILED,
+        CONTENT_TOO_LARGE,
+        URI_TOO_LONG,
+        UNSUPPORTED_MEDIA_TYPE,
+        RANGE_NOT_SATISFIABLE,
+        EXPECTATION_FAILED,
+        MISDIRECTED_REQUEST,
+        UNPROCESSABLE_CONTENT,
+        PRECONDITION_REQUIRED,
+        TOO_MANY_REQUESTS,
+        REQUEST_HEADER_FIELDS_TOO_LARGE,
+        INTERNAL_SERVER_ERROR,
+        NOT_IMPLEMENTED,
+        BAD_GATEWAY,
+        SERVICE_UNAVAILABLE,
+        GATEWAY_TIMEOUT,
+        HTTP_VERSION_NOT_SUPPORTED,
+        NETWORK_AUTHENTICATION_REQUIRED
     list: List methods, repeat
-    string: String methods
+    string: String methods, from_codepoint
     test: TestSuite
+    time: Instant, String methods, from_unix_seconds, minus, nanoseconds
 
 
 -- The README's examples, as written.
@@ -1841,6 +1896,882 @@ private pure func test_start_and_hint_clamps() -> Bool:
         )
 
 
+-- ---- The response writer ----
+
+private GET_REQUEST: String = "GET / HTTP/1.1\r\nHost: h\r\n\r\n"
+private HEAD_REQUEST: String = "HEAD / HTTP/1.1\r\nHost: h\r\n\r\n"
+private POST_WITH_CONTENT: String = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n"
+private POST_WITH_NO_CONTENT: String = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+private POST_CHUNKED: String = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+-- A response to write, and what the writer must write for the request it answers.
+private record ReplyCase {
+    label: String,
+    request: String,
+    body_read: Bool,
+    closing: Bool,
+    response: Response,
+    expected: String
+}
+
+
+private pure func response_of(status: Status, body: String) -> Response:
+    { status = status, fields = [], body = body.to_bytes() }
+
+
+-- The fields the writer accepts of these name and value pairs; the rest are dropped.
+private pure func fields_of(pairs: List[(String, String)]) -> List[Field]:
+    var fields: List[Field] = []
+
+    for (name, value) in pairs:
+        match to_field(name, value):
+            Some(field): fields = fields.append(field)
+            None: fields = fields
+
+    fields
+
+
+private pure func text_of(data: Bytes) -> String:
+    data
+        .to_text()
+        .get_or("<not UTF-8>")
+
+
+private pure func exchange_of(request: Bytes, body_read: Bool, closing: Bool) -> Option[Exchange]:
+    match request.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Complete(head, _): Some({ head = head, body_read = body_read, closing = closing })
+        _: None
+
+
+private pure func written_for(
+    request: String,
+    body_read: Bool,
+    closing: Bool,
+    response: Response,
+    now: Option[Instant]
+) -> String:
+    match exchange_of(request.to_bytes(), body_read, closing):
+        Some(exchange): text_of(response.write_response(exchange, now))
+        None: "no head in [${request}]"
+
+
+-- A case whose request's content was read and whose server keeps connections.
+private pure func reply(
+    label: String,
+    request: String,
+    response: Response,
+    expected: String
+) -> ReplyCase:
+    {
+        label = label,
+        request = request,
+        body_read = True,
+        closing = False,
+        response = response,
+        expected = expected
+    }
+
+
+private pure func reply_mismatches(cases: List[ReplyCase]) -> String:
+    var failures = ""
+
+    for row in cases:
+        actual = written_for(row.request, row.body_read, row.closing, row.response, None)
+
+        if actual != row.expected:
+            failures = "${failures} [${row.label}] wrote [${actual}]"
+
+    failures
+
+
+-- The text's first line, with its CRLF.
+private pure func first_line(text: String) -> String:
+    match text.split_once("\r\n"):
+        Some((line, _)): "${line}\r\n"
+        None: text
+
+
+private pure func status_line_of(status: Status) -> String:
+    first_line(written_for(GET_REQUEST, True, False, response_of(status, ""), None))
+
+
+private pure func status_line_for_code(code: Int) -> String:
+    match to_status(code):
+        Some(status): status_line_of(status)
+        None: "none"
+
+
+private pure func code_of(code: Int) -> Option[Int]:
+    to_status(code).map(pure func(status: Status) -> Int: status.code)
+
+
+private pure func test_to_status_accepts_only_final_codes() -> Bool:
+    refused = [-1, 0, 100, 199, 600].filter(pure func(code: Int) -> Bool: code_of(code) != None)
+
+    accepted = (code_of(200) == Some(200)).and(code_of(599) == Some(599))
+
+    accepted.and(refused.is_empty())
+
+
+private pure func test_every_status_constant_writes_its_code_and_phrase() -> Bool:
+    cases: List[(Status, Int, String)] = [
+        (OK, 200, "OK"),
+        (CREATED, 201, "Created"),
+        (ACCEPTED, 202, "Accepted"),
+        (NON_AUTHORITATIVE_INFORMATION, 203, "Non-Authoritative Information"),
+        (NO_CONTENT, 204, "No Content"),
+        (RESET_CONTENT, 205, "Reset Content"),
+        (PARTIAL_CONTENT, 206, "Partial Content"),
+        (MULTIPLE_CHOICES, 300, "Multiple Choices"),
+        (MOVED_PERMANENTLY, 301, "Moved Permanently"),
+        (FOUND, 302, "Found"),
+        (SEE_OTHER, 303, "See Other"),
+        (NOT_MODIFIED, 304, "Not Modified"),
+        (TEMPORARY_REDIRECT, 307, "Temporary Redirect"),
+        (PERMANENT_REDIRECT, 308, "Permanent Redirect"),
+        (BAD_REQUEST, 400, "Bad Request"),
+        (UNAUTHORIZED, 401, "Unauthorized"),
+        (PAYMENT_REQUIRED, 402, "Payment Required"),
+        (FORBIDDEN, 403, "Forbidden"),
+        (NOT_FOUND, 404, "Not Found"),
+        (METHOD_NOT_ALLOWED, 405, "Method Not Allowed"),
+        (NOT_ACCEPTABLE, 406, "Not Acceptable"),
+        (PROXY_AUTHENTICATION_REQUIRED, 407, "Proxy Authentication Required"),
+        (REQUEST_TIMEOUT, 408, "Request Timeout"),
+        (CONFLICT, 409, "Conflict"),
+        (GONE, 410, "Gone"),
+        (LENGTH_REQUIRED, 411, "Length Required"),
+        (PRECONDITION_FAILED, 412, "Precondition Failed"),
+        (CONTENT_TOO_LARGE, 413, "Content Too Large"),
+        (URI_TOO_LONG, 414, "URI Too Long"),
+        (UNSUPPORTED_MEDIA_TYPE, 415, "Unsupported Media Type"),
+        (RANGE_NOT_SATISFIABLE, 416, "Range Not Satisfiable"),
+        (EXPECTATION_FAILED, 417, "Expectation Failed"),
+        (MISDIRECTED_REQUEST, 421, "Misdirected Request"),
+        (UNPROCESSABLE_CONTENT, 422, "Unprocessable Content"),
+        (PRECONDITION_REQUIRED, 428, "Precondition Required"),
+        (TOO_MANY_REQUESTS, 429, "Too Many Requests"),
+        (REQUEST_HEADER_FIELDS_TOO_LARGE, 431, "Request Header Fields Too Large"),
+        (INTERNAL_SERVER_ERROR, 500, "Internal Server Error"),
+        (NOT_IMPLEMENTED, 501, "Not Implemented"),
+        (BAD_GATEWAY, 502, "Bad Gateway"),
+        (SERVICE_UNAVAILABLE, 503, "Service Unavailable"),
+        (GATEWAY_TIMEOUT, 504, "Gateway Timeout"),
+        (HTTP_VERSION_NOT_SUPPORTED, 505, "HTTP Version Not Supported"),
+        (NETWORK_AUTHENTICATION_REQUIRED, 511, "Network Authentication Required")
+    ]
+
+    var failures = ""
+
+    for (status, expected_code, phrase) in cases:
+        expected_line = "HTTP/1.1 ${expected_code} ${phrase}\r\n"
+
+        if (status.code != expected_code).or(status_line_of(status) != expected_line):
+            failures = "${failures} ${expected_code} ${phrase}"
+
+    failures == ""
+
+
+private pure func test_statuses_without_a_constant_write_their_phrase_or_none() -> Bool:
+    cases = [
+        (200, "HTTP/1.1 200 OK\r\n"),
+        (299, "HTTP/1.1 299 \r\n"),
+        (305, "HTTP/1.1 305 Use Proxy\r\n"),
+        (306, "HTTP/1.1 306 \r\n"),
+        (418, "HTTP/1.1 418 \r\n"),
+        (426, "HTTP/1.1 426 Upgrade Required\r\n"),
+        (451, "HTTP/1.1 451 \r\n"),
+        (599, "HTTP/1.1 599 \r\n"),
+        (100, "none"),
+        (600, "none")
+    ]
+
+    var failures = ""
+
+    for (code, expected) in cases:
+        if status_line_for_code(code) != expected:
+            failures = "${failures} ${code} wrote [${status_line_for_code(code)}]"
+
+    failures == ""
+
+
+private pure func field_shown(name: String, value: String) -> String:
+    match to_field(name, value):
+        Some(field): "${field.name}=<${field.value}>"
+        None: "none"
+
+
+private pure func code_point(code: Int) -> String:
+    from_codepoint(code).get_or("")
+
+
+private pure func test_to_field_accepts_valid_fields_lowercased() -> Bool:
+    cases = [
+        ("Content-Type", "text/html; charset=utf-8", "content-type=<text/html; charset=utf-8>"),
+        ("X-Empty", "", "x-empty=<>"),
+        ("X-Tab", "a\tb", "x-tab=<a\tb>"),
+        ("X", "a  b", "x=<a  b>"),
+        ("X", "a\t b", "x=<a\t b>"),
+        ("X", "a b\t\tc", "x=<a b\t\tc>"),
+        ("Upgrade-Insecure-Requests", "1", "upgrade-insecure-requests=<1>"),
+        ("X-Date", "yesterday", "x-date=<yesterday>"),
+        ("!#$%&'*+-.^_`|~09azAZ", "v", "!#$%&'*+-.^_`|~09azaz=<v>")
+    ]
+
+    var failures = ""
+
+    for (name, value, expected) in cases:
+        if field_shown(name, value) != expected:
+            failures = "${failures} [${name}] gave [${field_shown(name, value)}]"
+
+    failures == ""
+
+
+private pure func test_to_field_refuses_values_that_are_not_visible_ascii() -> Bool:
+    values = [
+        " a",
+        "a ",
+        "\ta",
+        "a\t",
+        " ",
+        "\t",
+        "a${code_point(13)}b",
+        "a${code_point(10)}b",
+        "a\r\nx: y",
+        "a${code_point(0)}b",
+        "a${code_point(31)}b",
+        "a${code_point(127)}b",
+        "café",
+        "€",
+        "a${code_point(255)}b",
+        "a${code_point(128)}b",
+        "a${code_point(65_536)}b"
+    ]
+
+    values
+        .filter(pure func(value: String) -> Bool: to_field("X", value) != None)
+        .is_empty()
+
+
+private pure func test_to_field_refuses_names_that_are_not_tokens_or_are_owned() -> Bool:
+    names = [
+        "",
+        " ",
+        "a b",
+        "a:b",
+        "a\r\nb",
+        "café",
+        "a(b)",
+        "content-length",
+        "Content-Length",
+        "TRANSFER-ENCODING",
+        "Transfer-Encoding",
+        "connection",
+        "Connection",
+        "upgrade",
+        "UPGRADE",
+        "date",
+        "Date"
+    ]
+
+    names
+        .filter(pure func(name: String) -> Bool: to_field(name, "v") != None)
+        .is_empty()
+
+
+private pure func test_framing_follows_the_status_and_the_method() -> Bool:
+    cases = [
+        reply(
+            "200 with a body",
+            GET_REQUEST,
+            response_of(OK, "hi"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi"
+        ),
+        reply(
+            "200 with no body",
+            GET_REQUEST,
+            response_of(OK, ""),
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+        ),
+        reply(
+            "201 with a body",
+            GET_REQUEST,
+            response_of(CREATED, "ab"),
+            "HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nab"
+        ),
+        reply(
+            "500 with a body",
+            GET_REQUEST,
+            response_of(INTERNAL_SERVER_ERROR, "oops"),
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\n\r\noops"
+        ),
+        reply(
+            "204 has no length and no content",
+            GET_REQUEST,
+            response_of(NO_CONTENT, "x"),
+            "HTTP/1.1 204 No Content\r\n\r\n"
+        ),
+        reply(
+            "304 has no length and no content",
+            GET_REQUEST,
+            response_of(NOT_MODIFIED, "x"),
+            "HTTP/1.1 304 Not Modified\r\n\r\n"
+        ),
+        reply(
+            "205 has length 0 and no content",
+            GET_REQUEST,
+            response_of(RESET_CONTENT, "x"),
+            "HTTP/1.1 205 Reset Content\r\ncontent-length: 0\r\n\r\n"
+        ),
+        reply(
+            "HEAD 200 writes the length of the GET body",
+            HEAD_REQUEST,
+            response_of(OK, "hi"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n"
+        ),
+        reply(
+            "HEAD 404 writes the length of the GET body",
+            HEAD_REQUEST,
+            response_of(NOT_FOUND, "gone"),
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 4\r\n\r\n"
+        ),
+        reply(
+            "HEAD 204 writes no length",
+            HEAD_REQUEST,
+            response_of(NO_CONTENT, "x"),
+            "HTTP/1.1 204 No Content\r\n\r\n"
+        ),
+        reply(
+            "HEAD 205 writes length 0",
+            HEAD_REQUEST,
+            response_of(RESET_CONTENT, "x"),
+            "HTTP/1.1 205 Reset Content\r\ncontent-length: 0\r\n\r\n"
+        ),
+        reply(
+            "a method that only looks like HEAD gets content",
+            "head / HTTP/1.1\r\nHost: h\r\n\r\n",
+            response_of(OK, "hi"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi"
+        )
+    ]
+
+    reply_mismatches(cases) == ""
+
+
+private pure func test_the_connection_field_follows_the_request_and_the_server() -> Bool:
+    keep_alive = get_1_0("Connection: keep-alive\r\n")
+    empty = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n"
+    closed = "${empty}connection: close\r\n\r\n"
+
+    cases: List[ReplyCase] = [
+        reply("HTTP/1.1 keeps the connection", GET_REQUEST, response_of(OK, ""), "${empty}\r\n"),
+        reply(
+            "HTTP/1.1 Connection: close closes",
+            get("Connection: close\r\n"),
+            response_of(OK, ""),
+            closed
+        ),
+        reply("HTTP/1.0 closes", get_1_0(""), response_of(OK, ""), closed),
+        reply(
+            "HTTP/1.0 keep-alive says so",
+            keep_alive,
+            response_of(OK, ""),
+            "${empty}connection: keep-alive\r\n\r\n"
+        ),
+        {
+            label = "HTTP/1.0 keep-alive on a closing server closes",
+            request = keep_alive,
+            body_read = True,
+            closing = True,
+            response = response_of(OK, ""),
+            expected = closed
+        },
+        {
+            label = "a closing server closes an HTTP/1.1 connection",
+            request = GET_REQUEST,
+            body_read = True,
+            closing = True,
+            response = response_of(OK, ""),
+            expected = closed
+        },
+        {
+            label = "unread content closes",
+            request = POST_WITH_CONTENT,
+            body_read = False,
+            closing = False,
+            response = response_of(OK, ""),
+            expected = closed
+        },
+        reply("read content keeps", POST_WITH_CONTENT, response_of(OK, ""), "${empty}\r\n"),
+        {
+            label = "unread chunked content closes",
+            request = POST_CHUNKED,
+            body_read = False,
+            closing = False,
+            response = response_of(OK, ""),
+            expected = closed
+        },
+        reply("read chunked content keeps", POST_CHUNKED, response_of(OK, ""), "${empty}\r\n"),
+        {
+            label = "a request with no body keeps without a read",
+            request = GET_REQUEST,
+            body_read = False,
+            closing = False,
+            response = response_of(OK, ""),
+            expected = "${empty}\r\n"
+        },
+        {
+            label = "Content-Length 0 keeps without a read",
+            request = POST_WITH_NO_CONTENT,
+            body_read = False,
+            closing = False,
+            response = response_of(OK, ""),
+            expected = "${empty}\r\n"
+        }
+    ]
+
+    reply_mismatches(cases) == ""
+
+
+private pure func test_keeps_connection_needs_all_three_conditions() -> Bool:
+    cases = [
+        (GET_REQUEST, True, False, True),
+        (GET_REQUEST, True, True, False),
+        (get("Connection: close\r\n"), True, False, False),
+        (POST_WITH_CONTENT, False, False, False),
+        (POST_WITH_CONTENT, True, False, True)
+    ]
+
+    var failures = ""
+
+    for (request, body_read, closing, expected) in cases:
+        match exchange_of(request.to_bytes(), body_read, closing):
+            Some(exchange):
+                if exchange.keeps_connection() != expected:
+                    failures = "${failures} [${request}] ${body_read} ${closing}"
+            None:
+                failures = "${failures} no head in [${request}]"
+
+    failures == ""
+
+
+private pure func test_caller_fields_keep_their_order_and_a_405_writes_allow() -> Bool:
+    ordered: Response = {
+        status = OK,
+        fields = fields_of([("X-First", "1"), ("X-Second", "2"), ("X-First", "3")]),
+        body = "".to_bytes()
+    }
+
+    not_allowed: Response = {
+        status = METHOD_NOT_ALLOWED,
+        fields = fields_of([("Allow", "GET, HEAD")]),
+        body = "no".to_bytes()
+    }
+
+    cases = [
+        reply(
+            "order and repeats",
+            GET_REQUEST,
+            ordered,
+            "HTTP/1.1 200 OK\r\nx-first: 1\r\nx-second: 2\r\nx-first: 3\r\ncontent-length: 0\r\n\r\n"
+        ),
+        reply(
+            "405 with allow",
+            GET_REQUEST,
+            not_allowed,
+            "HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD\r\ncontent-length: 2\r\n\r\nno"
+        )
+    ]
+
+    reply_mismatches(cases) == ""
+
+
+-- A response that copies every field of its request, which the guide says not to do.
+private pure func copied_fields_reply(request: String) -> String:
+    match exchange_of(request.to_bytes(), True, False):
+        Some(exchange):
+            copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
+            text_of(copy.write_response(exchange, None))
+        None:
+            "no head in [${request}]"
+
+
+private pure func test_a_response_never_writes_a_name_it_owns_even_when_copied() -> Bool:
+    with_length = copied_fields_reply(
+        "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nConnection: keep-alive\r\nUpgrade: x\r\nDate: y\r\nX-Kept: 1\r\n\r\n"
+    )
+
+    with_chunking = copied_fields_reply(
+        "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nConnection: TE\r\nX-Kept: 1\r\n\r\n"
+    )
+
+    expected = "HTTP/1.1 200 OK\r\nhost: h\r\nx-kept: 1\r\ncontent-length: 0\r\n\r\n"
+
+    (with_length == expected).and(with_chunking == expected)
+
+
+private pure func test_a_request_field_with_obs_text_is_written_back_as_its_byte() -> Bool:
+    obs_byte = from_list([233])
+
+    request = (
+        "GET / HTTP/1.1\r\nHost: h\r\nX-Name: caf".to_bytes()
+        + obs_byte
+        + "\r\n\r\n".to_bytes()
+    )
+
+    expected = (
+        "HTTP/1.1 200 OK\r\nhost: h\r\nx-name: caf".to_bytes()
+        + obs_byte
+        + "\r\ncontent-length: 0\r\n\r\n".to_bytes()
+    )
+
+    match exchange_of(request, True, False):
+        Some(exchange):
+            copy: Response = { status = OK, fields = exchange.head.fields, body = "".to_bytes() }
+            copy.write_response(exchange, None) == expected
+        None:
+            False
+
+
+private pure func test_date_is_written_first_when_there_is_a_clock() -> Bool:
+    moment = from_unix_seconds(784111777)
+
+    with_field: Response = {
+        status = OK,
+        fields = fields_of([("X-A", "1")]),
+        body = "hi".to_bytes()
+    }
+
+    cases = [
+        (
+            "none",
+            written_for(GET_REQUEST, True, False, with_field, None),
+            "HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-length: 2\r\n\r\nhi"
+        ),
+        (
+            "some",
+            written_for(GET_REQUEST, True, False, with_field, Some(moment)),
+            "HTTP/1.1 200 OK\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\nx-a: 1\r\ncontent-length: 2\r\n\r\nhi"
+        ),
+        (
+            "some on a 204",
+            written_for(GET_REQUEST, True, False, response_of(NO_CONTENT, ""), Some(moment)),
+            "HTTP/1.1 204 No Content\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n"
+        ),
+        (
+            "some on a 500",
+            written_for(
+                GET_REQUEST,
+                True,
+                False,
+                response_of(INTERNAL_SERVER_ERROR, ""),
+                Some(moment)
+            ),
+            "HTTP/1.1 500 Internal Server Error\r\ndate: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\n\r\n"
+        )
+    ]
+
+    var failures = ""
+
+    for (label, actual, expected) in cases:
+        if actual != expected:
+            failures = "${failures} [${label}] wrote [${actual}]"
+
+    failures == ""
+
+
+-- The moment `text` names, which the cases below know to be valid.
+private pure func moment_at(text: String) -> Instant:
+    text
+        .to_instant()
+        .get_or(from_unix_seconds(0))
+
+
+private pure func test_to_http_date_writes_imf_fixdate() -> Bool:
+    cases = [
+        (from_unix_seconds(784111777), "Sun, 06 Nov 1994 08:49:37 GMT"),
+        (from_unix_seconds(0), "Thu, 01 Jan 1970 00:00:00 GMT"),
+        (from_unix_seconds(1_709_164_800), "Thu, 29 Feb 2024 00:00:00 GMT"),
+        (from_unix_seconds(0).minus(nanoseconds(1)), "Wed, 31 Dec 1969 23:59:59 GMT"),
+        (moment_at("1994-11-06T08:49:37.999999999Z"), "Sun, 06 Nov 1994 08:49:37 GMT"),
+        (moment_at("2026-01-05T03:04:05Z"), "Mon, 05 Jan 2026 03:04:05 GMT"),
+        (moment_at("0000-01-01T00:00:00Z"), "Sat, 01 Jan 0000 00:00:00 GMT"),
+        (moment_at("0042-07-09T10:11:12Z"), "Wed, 09 Jul 0042 10:11:12 GMT"),
+        (moment_at("9999-12-31T23:59:59.999999999Z"), "Fri, 31 Dec 9999 23:59:59 GMT")
+    ]
+
+    var failures = ""
+
+    for (moment, expected) in cases:
+        if moment.to_http_date() != expected:
+            failures = "${failures} ${expected} gave ${moment.to_http_date()}"
+
+    failures == ""
+
+
+private pure func test_to_http_date_names_every_month_and_weekday() -> Bool:
+    cases = [
+        ("2026-01-01T00:00:00Z", "Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("2026-02-01T00:00:00Z", "Sun, 01 Feb 2026 00:00:00 GMT"),
+        ("2026-03-01T00:00:00Z", "Sun, 01 Mar 2026 00:00:00 GMT"),
+        ("2026-04-01T00:00:00Z", "Wed, 01 Apr 2026 00:00:00 GMT"),
+        ("2026-05-01T00:00:00Z", "Fri, 01 May 2026 00:00:00 GMT"),
+        ("2026-06-01T00:00:00Z", "Mon, 01 Jun 2026 00:00:00 GMT"),
+        ("2026-07-01T00:00:00Z", "Wed, 01 Jul 2026 00:00:00 GMT"),
+        ("2026-08-01T00:00:00Z", "Sat, 01 Aug 2026 00:00:00 GMT"),
+        ("2026-09-01T00:00:00Z", "Tue, 01 Sep 2026 00:00:00 GMT"),
+        ("2026-10-01T00:00:00Z", "Thu, 01 Oct 2026 00:00:00 GMT"),
+        ("2026-11-01T00:00:00Z", "Sun, 01 Nov 2026 00:00:00 GMT"),
+        ("2026-12-01T00:00:00Z", "Tue, 01 Dec 2026 00:00:00 GMT")
+    ]
+
+    var failures = ""
+
+    for (text, expected) in cases:
+        if moment_at(text).to_http_date() != expected:
+            failures = "${failures} ${text} gave ${moment_at(text).to_http_date()}"
+
+    failures == ""
+
+
+private pure func test_a_rejection_writes_its_status_with_no_content_and_close() -> Bool:
+    cases: List[(Rejection, String)] = [
+        (
+            InvalidRequestLine,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            MethodTooLong,
+            "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            UnsupportedVersion,
+            "HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            TargetTooLong,
+            "HTTP/1.1 414 URI Too Long\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidTarget,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            ConnectNotImplemented,
+            "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (BareLineEnd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        (
+            WhitespaceBeforeField,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (FoldedLine, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        (
+            InvalidFieldName,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            WhitespaceBeforeColon,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidFieldValue,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            HeaderSectionTooLarge,
+            "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (MissingHost, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        (
+            RepeatedHost,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (InvalidHost, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        (
+            InvalidContentLength,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            RepeatedContentLength,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            ConflictingLengths,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            TransferEncodingInHttp10,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidTransferEncoding,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            UnsupportedTransferCoding,
+            "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidChunk,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            ChunkLineTooLong,
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            BodyTooLarge,
+            "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            UnsupportedExpectation,
+            "HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    ]
+
+    moment = from_unix_seconds(784111777)
+    var failures = ""
+
+    for (rejection, expected) in cases:
+        actual = text_of(rejection.write_rejection(None))
+        dated = text_of(rejection.write_rejection(Some(moment)))
+
+        status_line = first_line(expected)
+        expected_dated = "${status_line}date: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+
+        if (actual != expected).or(dated != expected_dated):
+            failures = "${failures} ${rejection}"
+
+    failures == ""
+
+
+private pure func test_write_continue_is_the_interim_response() -> Bool:
+    text_of(write_continue()) == "HTTP/1.1 100 Continue\r\n\r\n"
+
+
+-- The README's server core: what to send for the bytes that have arrived.
+pure func html_fields() -> List[Field]:
+    match to_field("Content-Type", "text/html; charset=utf-8"):
+        Some(field): [field]
+        None: []
+
+
+pure func respond(head: RequestHead) -> Response:
+    if (head.method != "GET").and(head.method != "HEAD"):
+        { status = NOT_IMPLEMENTED, fields = [], body = "".to_bytes() }
+    else if head.target.path == "/":
+        { status = OK, fields = html_fields(), body = "<p>Hello from Blorp</p>\n".to_bytes() }
+    else:
+        { status = NOT_FOUND, fields = [], body = "".to_bytes() }
+
+
+pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> Option[Bytes]:
+    var offset = start
+    var content_read = 0
+    var result: Option[Bytes] = None
+    var reading = True
+
+    while reading:
+        match received.read_body_part(offset, head.framing, content_read, DEFAULT_LIMITS):
+            Complete(Content(part), used):
+                offset = offset + used
+                content_read = content_read + part.length()
+            Complete(End(_), _):
+                exchange: Exchange = { head = head, body_read = True, closing = False }
+                result = Some(respond(head).write_response(exchange, None))
+                reading = False
+            Incomplete:
+                reading = False
+            Rejected(rejection):
+                result = Some(rejection.write_rejection(None))
+                reading = False
+
+    result
+
+
+pure func answer_for(received: Bytes) -> Option[Bytes]:
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Incomplete: None
+        Rejected(rejection): Some(rejection.write_rejection(None))
+        Complete(head, used): answer_after_head(received, head, used)
+
+
+private pure func answered(request: String) -> String:
+    match answer_for(request.to_bytes()):
+        Some(response): text_of(response)
+        None: "incomplete"
+
+
+private pure func test_whole_exchanges_go_from_request_bytes_to_response_bytes() -> Bool:
+    page = "<p>Hello from Blorp</p>\n"
+    head = "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: 24\r\n\r\n"
+
+    cases = [
+        ("GET /", GET_REQUEST, "${head}${page}"),
+        ("HEAD /", HEAD_REQUEST, head),
+        (
+            "GET /missing",
+            "GET /missing HTTP/1.1\r\nHost: h\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+        ),
+        (
+            "POST / with content",
+            "${POST_WITH_CONTENT}hello",
+            "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\n\r\n"
+        ),
+        (
+            "chunked POST",
+            "${POST_CHUNKED}5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n",
+            "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\n\r\n"
+        ),
+        (
+            "no Host",
+            "GET / HTTP/1.1\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        ("a body still arriving", "${POST_WITH_CONTENT}hel", "incomplete"),
+        ("a head still arriving", "GET / HTTP/1.1\r\nHo", "incomplete"),
+        (
+            "a bad chunk",
+            "${POST_CHUNKED}zz\r\n",
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    ]
+
+    var failures = ""
+
+    for (label, request, expected) in cases:
+        if answered(request) != expected:
+            failures = "${failures} [${label}] gave [${answered(request)}]"
+
+    failures == ""
+
+
+private pure func test_an_early_final_answer_to_expect_continue_closes_the_connection() -> Bool:
+    request = "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+
+    unauthorized: Response = {
+        status = UNAUTHORIZED,
+        fields = fields_of([("WWW-Authenticate", "Basic")]),
+        body = "".to_bytes()
+    }
+
+    wrote = written_for(request, False, False, unauthorized, None)
+
+    expects = match head_of(request, DEFAULT_LIMITS):
+        Complete(head, _): head.expects_continue
+        _: False
+
+    expects.and(
+        (
+            wrote
+            == "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Basic\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    )
+
+
 TESTS: TestSuite = {
     description = "http",
     tests = [
@@ -1999,6 +2930,73 @@ TESTS: TestSuite = {
         ("chunk extension edge cases", test_chunk_extension_edge_cases),
         ("chunk terminators and trailers", test_chunk_terminators_and_trailers),
         ("start and hint clamps", test_start_and_hint_clamps),
-        ("the README's examples run", test_the_readmes_examples_run)
+        ("the README's examples run", test_the_readmes_examples_run),
+        ("to_status accepts only final codes", test_to_status_accepts_only_final_codes),
+        (
+            "every status constant writes its code and phrase",
+            test_every_status_constant_writes_its_code_and_phrase
+        ),
+        (
+            "statuses without a constant write their phrase or none",
+            test_statuses_without_a_constant_write_their_phrase_or_none
+        ),
+        (
+            "to_field accepts valid fields, lowercased",
+            test_to_field_accepts_valid_fields_lowercased
+        ),
+        (
+            "to_field refuses values that are not visible ASCII",
+            test_to_field_refuses_values_that_are_not_visible_ascii
+        ),
+        (
+            "to_field refuses names that are not tokens or are owned",
+            test_to_field_refuses_names_that_are_not_tokens_or_are_owned
+        ),
+        (
+            "framing follows the status and the method",
+            test_framing_follows_the_status_and_the_method
+        ),
+        (
+            "the connection field follows the request and the server",
+            test_the_connection_field_follows_the_request_and_the_server
+        ),
+        (
+            "keeps_connection needs all three conditions",
+            test_keeps_connection_needs_all_three_conditions
+        ),
+        (
+            "caller fields keep their order and a 405 writes allow",
+            test_caller_fields_keep_their_order_and_a_405_writes_allow
+        ),
+        (
+            "a response never writes a name it owns, even when copied",
+            test_a_response_never_writes_a_name_it_owns_even_when_copied
+        ),
+        (
+            "a request field with obs-text is written back as its byte",
+            test_a_request_field_with_obs_text_is_written_back_as_its_byte
+        ),
+        (
+            "date is written first when there is a clock",
+            test_date_is_written_first_when_there_is_a_clock
+        ),
+        ("to_http_date writes IMF-fixdate", test_to_http_date_writes_imf_fixdate),
+        (
+            "to_http_date names every month and weekday",
+            test_to_http_date_names_every_month_and_weekday
+        ),
+        (
+            "a rejection writes its status with no content and close",
+            test_a_rejection_writes_its_status_with_no_content_and_close
+        ),
+        ("write_continue is the interim response", test_write_continue_is_the_interim_response),
+        (
+            "whole exchanges go from request bytes to response bytes",
+            test_whole_exchanges_go_from_request_bytes_to_response_bytes
+        ),
+        (
+            "an early final answer to Expect continue closes the connection",
+            test_an_early_final_answer_to_expect_continue_closes_the_connection
+        )
     ]
 }

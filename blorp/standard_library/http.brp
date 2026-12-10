@@ -2,9 +2,10 @@
 -- `read_request_head` reads a request's request line and header section, and
 -- `read_body_part` reads its content one part at a time, from the bytes a connection
 -- has delivered so far. Each step gives the value and the bytes it used, a need for
--- more bytes, or a `Rejection` that names the status to answer. Not here: writing a
--- response, reading a response, HTTP/2, and the `CONNECT` method. Import it as
--- `http: read_request_head, read_body_part, response_status`.
+-- more bytes, or a `Rejection` that names the status to answer. `write_response`,
+-- `write_rejection` and `write_continue` write the answer as bytes. Not here: reading
+-- a response, chunked responses, HTTP/2, and the `CONNECT` method. Import it as
+-- `http: read_request_head, read_body_part, write_response`.
 import:
     _base:
         Int,
@@ -16,9 +17,23 @@ import:
         Result(Ok, Err),
         Stringable
     bytes: Bytes, from_list, String methods
+    int64: to_uint8
     list: List methods, repeat
     order: max, min
     string: String methods, from_codepoint
+    time:
+        Instant,
+        UTC,
+        Weekday(Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday),
+        date_at,
+        time_of_day_at,
+        weekday,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second
     uint8: UInt8 methods
     url: Url, to_url
 
@@ -57,8 +72,13 @@ private_create record Field {
 
 
 ---
-A status code from 100 to 599 (RFC 9110, section 15). Only this module builds one
-in this landing; the writer adds a checked constructor and reason phrases.
+A final status code, from 200 to 599 (RFC 9110, section 15). `to_status` builds any
+of them, and the codes RFC 9110 and RFC 6585 register have constants, such as
+`NOT_FOUND`. An interim (1xx) status is not a `Status`: the one interim response
+this module writes is `write_continue`'s. Some statuses need a field the writer
+cannot check: `405` needs `allow`, `401` `www-authenticate`, `407`
+`proxy-authenticate` and `206` `content-range` (RFC 9110, sections 10.2.1, 11.6.1,
+11.7.1 and 15.3.7).
 ---
 private_create record Status {
     code: Int
@@ -1556,37 +1576,456 @@ pure func get_field_values(head: RequestHead, name: String) -> List[String]:
     values_of(head.fields, ascii_lowercase(name))
 
 
+-- The registered final statuses (RFC 9110, section 15; RFC 6585), one per code. 305,
+-- 306, 418 and 426 have none: see `reason_phrase`.
+OK: Status = { code = 200 }
+CREATED: Status = { code = 201 }
+ACCEPTED: Status = { code = 202 }
+NON_AUTHORITATIVE_INFORMATION: Status = { code = 203 }
+NO_CONTENT: Status = { code = 204 }
+RESET_CONTENT: Status = { code = 205 }
+PARTIAL_CONTENT: Status = { code = 206 }
+MULTIPLE_CHOICES: Status = { code = 300 }
+MOVED_PERMANENTLY: Status = { code = 301 }
+FOUND: Status = { code = 302 }
+SEE_OTHER: Status = { code = 303 }
+NOT_MODIFIED: Status = { code = 304 }
+TEMPORARY_REDIRECT: Status = { code = 307 }
+PERMANENT_REDIRECT: Status = { code = 308 }
+BAD_REQUEST: Status = { code = 400 }
+UNAUTHORIZED: Status = { code = 401 }
+PAYMENT_REQUIRED: Status = { code = 402 }
+FORBIDDEN: Status = { code = 403 }
+NOT_FOUND: Status = { code = 404 }
+METHOD_NOT_ALLOWED: Status = { code = 405 }
+NOT_ACCEPTABLE: Status = { code = 406 }
+PROXY_AUTHENTICATION_REQUIRED: Status = { code = 407 }
+REQUEST_TIMEOUT: Status = { code = 408 }
+CONFLICT: Status = { code = 409 }
+GONE: Status = { code = 410 }
+LENGTH_REQUIRED: Status = { code = 411 }
+PRECONDITION_FAILED: Status = { code = 412 }
+CONTENT_TOO_LARGE: Status = { code = 413 }
+URI_TOO_LONG: Status = { code = 414 }
+UNSUPPORTED_MEDIA_TYPE: Status = { code = 415 }
+RANGE_NOT_SATISFIABLE: Status = { code = 416 }
+EXPECTATION_FAILED: Status = { code = 417 }
+MISDIRECTED_REQUEST: Status = { code = 421 }
+UNPROCESSABLE_CONTENT: Status = { code = 422 }
+PRECONDITION_REQUIRED: Status = { code = 428 }
+TOO_MANY_REQUESTS: Status = { code = 429 }
+REQUEST_HEADER_FIELDS_TOO_LARGE: Status = { code = 431 }
+INTERNAL_SERVER_ERROR: Status = { code = 500 }
+NOT_IMPLEMENTED: Status = { code = 501 }
+BAD_GATEWAY: Status = { code = 502 }
+SERVICE_UNAVAILABLE: Status = { code = 503 }
+GATEWAY_TIMEOUT: Status = { code = 504 }
+HTTP_VERSION_NOT_SUPPORTED: Status = { code = 505 }
+NETWORK_AUTHENTICATION_REQUIRED: Status = { code = 511 }
+
+
+-- The reason phrase RFC 9110 registers for `code`, and none for a code it does not name
+-- (306 and 418 are unused), which the status line writes as an empty phrase (RFC 9112,
+-- section 4).
+private pure func reason_phrase(code: Int) -> String:
+    match code:
+        200: "OK"
+        201: "Created"
+        202: "Accepted"
+        203: "Non-Authoritative Information"
+        204: "No Content"
+        205: "Reset Content"
+        206: "Partial Content"
+        300: "Multiple Choices"
+        301: "Moved Permanently"
+        302: "Found"
+        303: "See Other"
+        304: "Not Modified"
+        305: "Use Proxy"
+        307: "Temporary Redirect"
+        308: "Permanent Redirect"
+        400: "Bad Request"
+        401: "Unauthorized"
+        402: "Payment Required"
+        403: "Forbidden"
+        404: "Not Found"
+        405: "Method Not Allowed"
+        406: "Not Acceptable"
+        407: "Proxy Authentication Required"
+        408: "Request Timeout"
+        409: "Conflict"
+        410: "Gone"
+        411: "Length Required"
+        412: "Precondition Failed"
+        413: "Content Too Large"
+        414: "URI Too Long"
+        415: "Unsupported Media Type"
+        416: "Range Not Satisfiable"
+        417: "Expectation Failed"
+        421: "Misdirected Request"
+        422: "Unprocessable Content"
+        426: "Upgrade Required"
+        428: "Precondition Required"
+        429: "Too Many Requests"
+        431: "Request Header Fields Too Large"
+        500: "Internal Server Error"
+        501: "Not Implemented"
+        502: "Bad Gateway"
+        503: "Service Unavailable"
+        504: "Gateway Timeout"
+        505: "HTTP Version Not Supported"
+        511: "Network Authentication Required"
+        _: ""
+
+
 ---
 The status a server answers a rejection with. Every rejection also closes the
 connection, because the content may be unread (section 9.3).
 ---
 pure func response_status(rejection: Rejection) -> Status:
-    code = match rejection:
-        InvalidRequestLine: 400
-        MethodTooLong: 501
-        UnsupportedVersion: 505
-        TargetTooLong: 414
-        InvalidTarget: 400
-        ConnectNotImplemented: 501
-        BareLineEnd: 400
-        WhitespaceBeforeField: 400
-        FoldedLine: 400
-        InvalidFieldName: 400
-        WhitespaceBeforeColon: 400
-        InvalidFieldValue: 400
-        HeaderSectionTooLarge: 431
-        MissingHost: 400
-        RepeatedHost: 400
-        InvalidHost: 400
-        InvalidContentLength: 400
-        RepeatedContentLength: 400
-        ConflictingLengths: 400
-        TransferEncodingInHttp10: 400
-        InvalidTransferEncoding: 400
-        UnsupportedTransferCoding: 501
-        InvalidChunk: 400
-        ChunkLineTooLong: 400
-        BodyTooLarge: 413
-        UnsupportedExpectation: 417
+    match rejection:
+        InvalidRequestLine: BAD_REQUEST
+        MethodTooLong: NOT_IMPLEMENTED
+        UnsupportedVersion: HTTP_VERSION_NOT_SUPPORTED
+        TargetTooLong: URI_TOO_LONG
+        InvalidTarget: BAD_REQUEST
+        ConnectNotImplemented: NOT_IMPLEMENTED
+        BareLineEnd: BAD_REQUEST
+        WhitespaceBeforeField: BAD_REQUEST
+        FoldedLine: BAD_REQUEST
+        InvalidFieldName: BAD_REQUEST
+        WhitespaceBeforeColon: BAD_REQUEST
+        InvalidFieldValue: BAD_REQUEST
+        HeaderSectionTooLarge: REQUEST_HEADER_FIELDS_TOO_LARGE
+        MissingHost: BAD_REQUEST
+        RepeatedHost: BAD_REQUEST
+        InvalidHost: BAD_REQUEST
+        InvalidContentLength: BAD_REQUEST
+        RepeatedContentLength: BAD_REQUEST
+        ConflictingLengths: BAD_REQUEST
+        TransferEncodingInHttp10: BAD_REQUEST
+        InvalidTransferEncoding: BAD_REQUEST
+        UnsupportedTransferCoding: NOT_IMPLEMENTED
+        InvalidChunk: BAD_REQUEST
+        ChunkLineTooLong: BAD_REQUEST
+        BodyTooLarge: CONTENT_TOO_LARGE
+        UnsupportedExpectation: EXPECTATION_FAILED
 
-    { code = code }
+
+---
+The status with this code, or None outside 200 to 599.
+---
+pure func to_status(code: Int) -> Option[Status]:
+    if (code >= FIRST_FINAL_STATUS).and(code <= LAST_FINAL_STATUS):
+        Some({ code = code })
+    else:
+        None
+
+
+---
+A response to write.
+---
+record Response {
+    status: Status,
+    -- Written in order after `date`. A field whose name the writer owns
+    -- (`content-length`, `transfer-encoding`, `connection`, `upgrade`, `date`)
+    -- is not written, even one copied from a request's head, since it would
+    -- frame the response wrongly. Other hop-by-hop fields of a request, such as
+    -- `te` or `keep-alive`, are written as given: don't copy a request's fields
+    -- wholesale.
+    fields: List[Field],
+    -- The content a response to `GET` would carry; for `HEAD`, pass the same.
+    -- The writer decides what of it goes on the wire (`write_response`).
+    body: Bytes
+}
+
+
+---
+The request a response answers, and the state of its connection.
+---
+record Exchange {
+    head: RequestHead,
+    -- True once `read_body_part` has returned `End` for this request. A request
+    -- without content (`NoBody` or `Length(0)`) counts as read either way. A
+    -- response to a request whose content is unread closes the connection
+    -- (RFC 9112, section 9.3).
+    body_read: Bool,
+    -- True when the server closes the connection after this response whatever
+    -- the request allows: it does not keep connections, or it is shutting down.
+    closing: Bool
+}
+
+
+-- What goes on the wire, once the writer has decided each field of the head.
+private record Message {
+    status: Status,
+    fields: List[Field],
+    -- The `content-length` to write, if any.
+    length: Option[Int],
+    -- The `connection` option to write, if any.
+    connection: Option[String],
+    content: Bytes
+}
+
+
+private FIRST_FINAL_STATUS: Int = 200
+private LAST_FINAL_STATUS: Int = 599
+private STATUS_NO_CONTENT: Int = 204
+private STATUS_RESET_CONTENT: Int = 205
+private STATUS_NOT_MODIFIED: Int = 304
+private CRLF: Bytes = "\r\n".to_bytes()
+private NO_BYTES: Bytes = "".to_bytes()
+
+
+private MONTH_NAMES: List[String] = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec"
+]
+
+
+-- The names the writer sets itself, so it never writes a caller's (RFC 9110, sections
+-- 6.6.1, 7.6.1, 7.8 and 8.6; RFC 9112, section 6.1).
+private OWNED_NAMES: List[String] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "date"
+]
+
+
+---
+A field to send, or None when the name is not a token, when the value is not
+visible ASCII with spaces or tabs between (RFC 9110, section 5.5: no control
+character, no leading or trailing space or tab; runs of spaces and tabs inside
+are kept), or when the name is one the writer owns, in any case. The name is stored
+lowercased, as the reader's are. Non-ASCII text needs an encoding first, such as
+percent-encoding.
+---
+pure func to_field(name: String, value: String) -> Option[Field]:
+    name_bytes = name
+        .to_bytes()
+        .to_list()
+
+    lowered = ascii_lowercase(name)
+
+    is_name = name_bytes
+        .is_empty()
+        .not()
+        .and(
+            name_bytes.all(
+                pure func(byte: UInt8) -> Bool: TOKEN_BYTES.get_or(byte.to_int(), False)
+            )
+        )
+
+    is_value = value
+        .to_bytes()
+        .to_list()
+        .all(
+            pure func(byte: UInt8) -> Bool: (byte < ASCII_LIMIT).and(
+                VALUE_BYTES.get_or(byte.to_int(), False)
+            )
+        )
+        .and(value.trim() == value)
+
+    if (
+        is_name
+            .and(is_value)
+            .and(
+                OWNED_NAMES
+                    .contains(lowered)
+                    .not()
+            )
+    ):
+        Some({ name = lowered, value = value })
+    else:
+        None
+
+
+-- Whether the request's content is gone from the connection: read to its end, or
+-- there was none.
+private pure func is_content_read(exchange: Exchange) -> Bool:
+    if exchange.body_read:
+        True
+    else:
+        match exchange.head.framing:
+            NoBody: True
+            Length(size): size == 0
+            Chunked: False
+
+
+---
+Whether the connection stays open after the response: the request allows it
+(`persistent`), its content was read to the end or it had none, and the server
+is not `closing`. When False, the server closes after sending the response.
+---
+pure func keeps_connection(exchange: Exchange) -> Bool:
+    exchange.head.persistent
+        .and(is_content_read(exchange))
+        .and(exchange.closing.not())
+
+
+-- A field line: the name, `: `, the value a byte per code point, and CRLF. `String`'s
+-- `to_bytes` writes UTF-8, which would turn a value's `obs-text` into two bytes.
+private pure func field_line(name: String, value: String) -> Bytes:
+    -- Every value's code points are below 256 (`to_field` and the reader admit no
+    -- other), so the fallback is unreachable.
+    value_bytes = value
+        .codepoints()
+        .map(
+            pure func(code: Int) -> UInt8: code
+                .to_uint8()
+                .get_or(0)
+        )
+        .from_list()
+
+    "${name}: ".to_bytes() + value_bytes + CRLF
+
+
+private pure func weekday_name(day_of_week: Weekday) -> String:
+    match day_of_week:
+        Monday: "Mon"
+        Tuesday: "Tue"
+        Wednesday: "Wed"
+        Thursday: "Thu"
+        Friday: "Fri"
+        Saturday: "Sat"
+        Sunday: "Sun"
+
+
+-- `value` in decimal with leading zeros up to `width` digits.
+private pure func zero_padded(value: Int, width: Int) -> String:
+    var digits = "${value}"
+
+    while digits.byte_length() < width:
+        digits = "0${digits}"
+
+    digits
+
+
+---
+The moment as an HTTP date in IMF-fixdate (RFC 9110, section 5.6.7), as
+`Sun, 06 Nov 1994 08:49:37 GMT`, dropping any fraction of a second; for
+`last-modified` and similar fields.
+---
+pure func to_http_date(moment: Instant) -> String:
+    on = moment.date_at(UTC)
+    at = moment.time_of_day_at(UTC)
+
+    name = weekday_name(on.weekday())
+    -- A month is 1 to 12, so the fallback is unreachable.
+    month_name = MONTH_NAMES.get_or(on.month() - 1, "")
+    time_text = "${zero_padded(at.hour(), 2)}:${zero_padded(at.minute(), 2)}:${zero_padded(at.second(), 2)}"
+
+    "${name}, ${zero_padded(on.day(), 2)} ${month_name} ${zero_padded(on.year(), 4)} ${time_text} GMT"
+
+
+-- The message's bytes (RFC 9112, section 4): the status line, the `date` when there is a
+-- clock, the caller's fields but the owned ones, then the framing fields, the empty
+-- line and the content.
+private pure func message_bytes(message: Message, now: Option[Instant]) -> Bytes:
+    phrase = reason_phrase(message.status.code)
+    var written = "HTTP/1.1 ${message.status.code} ${phrase}\r\n".to_bytes()
+
+    match now:
+        Some(moment): written = written + field_line("date", to_http_date(moment))
+        None: written = written
+
+    for field in message.fields:
+        if (
+            OWNED_NAMES
+                .contains(field.name)
+                .not()
+        ):
+            written = written + field_line(field.name, field.value)
+
+    match message.length:
+        Some(length): written = written + field_line("content-length", "${length}")
+        None: written = written
+
+    match message.connection:
+        Some(option): written = written + field_line("connection", option)
+        None: written = written
+
+    written + CRLF + message.content
+
+
+-- The `connection` field to write: `close` when the connection will not be kept, and
+-- `keep-alive` when an HTTP/1.0 client, which keeps the connection only when told, is
+-- to keep it (RFC 9112, Appendix C.2.2).
+private pure func connection_option(exchange: Exchange) -> Option[String]:
+    if keeps_connection(exchange).not():
+        Some("close")
+    else:
+        match exchange.head.version:
+            Http10: Some("keep-alive")
+            Http11: None
+
+
+-- The `content-length` and the content to write (RFC 9110, section 8.6; RFC 9112,
+-- section 6.3), first match wins: none for `204` and `304`, an empty length for `205`,
+-- the body's length only for `HEAD`, and otherwise both.
+private pure func framed_content(code: Int, method: String, body: Bytes) -> (Option[Int], Bytes):
+    if (code == STATUS_NO_CONTENT).or(code == STATUS_NOT_MODIFIED):
+        (None, NO_BYTES)
+    else if code == STATUS_RESET_CONTENT:
+        (Some(0), NO_BYTES)
+    else if method == "HEAD":
+        (Some(body.length()), NO_BYTES)
+    else:
+        (Some(body.length()), body)
+
+
+---
+The bytes of a final response to the request `exchange` describes. `now` is the
+current time, or None for a server without a clock.
+---
+pure func write_response(response: Response, exchange: Exchange, now: Option[Instant]) -> Bytes:
+    (length, content) = framed_content(response.status.code, exchange.head.method, response.body)
+
+    message_bytes(
+        {
+            status = response.status,
+            fields = response.fields,
+            length = length,
+            connection = connection_option(exchange),
+            content = content
+        },
+        now
+    )
+
+
+---
+The bytes of the response to a rejected request: the rejection's status, no
+content, and `connection: close`. The server closes the connection after sending
+them, and logs `"${rejection}"`.
+---
+pure func write_rejection(rejection: Rejection, now: Option[Instant]) -> Bytes:
+    message_bytes(
+        {
+            status = response_status(rejection),
+            fields = [],
+            length = Some(0),
+            connection = Some("close"),
+            content = NO_BYTES
+        },
+        now
+    )
+
+
+---
+`HTTP/1.1 100 Continue` and an empty line: send it before reading the content of a
+request whose `expects_continue` is True.
+---
+pure func write_continue() -> Bytes:
+    "HTTP/1.1 100 Continue\r\n\r\n".to_bytes()

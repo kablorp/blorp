@@ -412,8 +412,8 @@ done.
       [`WEB_FOUNDATIONS_PLAN.md`](WEB_FOUNDATIONS_PLAN.md), five landings
       (base64 and hex, then SHA-1, SHA-256 and HMAC-SHA256, landed on
       2026-12-02; URLs and media types landed on 2026-12-08, then the
-      HTTP request reader (landing 5a); the response writer, 5b, is next, the
-      calendar having landed in `time`; revised
+      HTTP request reader (landing 5a), and the response writer (landing 5b,
+      2026-12-09, the calendar having landed in `time`); revised
       on 2026-12-08 to name the RFCs each follows, with Keith's decisions:
       RFC 3986 strictly, strict query parsing, and URL resolution in the
       URL landing); the

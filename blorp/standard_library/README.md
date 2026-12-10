@@ -33,7 +33,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `sha1`, `sha256` | FIPS 180-4 SHA-1 and SHA-256 digests, and RFC 2104 HMAC-SHA256 | pure | none |
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
-| `http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`); an explicit import, not in the prelude | pure | none |
+| `http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1265,8 +1265,8 @@ The types carry no parameters; a text type's `charset` is the server's to add.
 Import `http` to turn the bytes a connection has delivered into a request. It reads in
 two steps, so a server can act between them: `read_request_head` reads the request
 line and header section, and `read_body_part` reads the content one part at a time.
-The module is pure: it writes no response and opens no socket. A response writer
-follows once the library has the calendar its `Date` field needs.
+The module is pure and opens no socket: it also writes the answer, as `Bytes` (see
+"Writing a response", below).
 
 ```blorp
 import:
@@ -1447,8 +1447,141 @@ Trailer fields never govern framing, and a server must not merge `Content-Length
 `Transfer-Encoding` or `Host` from them into the head (RFC 9110, section 6.5.1);
 the reader returns them as read.
 
-Not here: the response writer, reading a response, HTTP/2, `CONNECT`, and
-content negotiation.
+#### Writing a response
+
+`write_response` turns a `Response` (a `Status`, fields and the body) into the bytes of
+an HTTP/1.1 response to the request an `Exchange` describes: the request's head, whether
+its content was read (`body_read`), and whether the server is closing (`closing`). The
+server sends the bytes, and closes the connection when `keeps_connection(exchange)`
+is False. `now` is the current time, or None: the library has no wall clock yet, so
+a server passes None until it has one, and then no `date` is written (RFC 9110,
+section 6.6.1: a server without a clock must not).
+
+```blorp
+import:
+    bytes: Bytes, String methods
+    http:
+        read_request_head,
+        read_body_part,
+        write_response,
+        write_rejection,
+        to_field,
+        DEFAULT_LIMITS,
+        OK,
+        NOT_FOUND,
+        NOT_IMPLEMENTED,
+        Exchange,
+        Field,
+        RequestHead,
+        Response,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        BodyPart(Content, End)
+
+
+-- The page's fields. A field from a literal is still an Option, so say what to send
+-- if it were refused: here, none.
+pure func html_fields() -> List[Field]:
+    match to_field("Content-Type", "text/html; charset=utf-8"):
+        Some(field): [field]
+        None: []
+
+
+-- A page at /, 404 elsewhere, and 501 for a method other than GET and HEAD, which a
+-- general-purpose server must answer (RFC 9110, section 9.1).
+pure func respond(head: RequestHead) -> Response:
+    if (head.method != "GET").and(head.method != "HEAD"):
+        { status = NOT_IMPLEMENTED, fields = [], body = "".to_bytes() }
+    else if head.target.path == "/":
+        { status = OK, fields = html_fields(), body = "<p>Hello from Blorp</p>\n".to_bytes() }
+    else:
+        { status = NOT_FOUND, fields = [], body = "".to_bytes() }
+
+
+-- Reads the content to its end, then answers; None while more bytes are due.
+pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> Option[Bytes]:
+    var offset = start
+    var content_read = 0
+    var result: Option[Bytes] = None
+    var reading = True
+
+    while reading:
+        match received.read_body_part(offset, head.framing, content_read, DEFAULT_LIMITS):
+            Complete(Content(part), used):
+                offset = offset + used
+                content_read = content_read + part.length()
+            Complete(End(_), _):
+                exchange = { head = head, body_read = True, closing = False }
+                result = Some(respond(head).write_response(exchange, None))
+                reading = False
+            Incomplete:
+                reading = False
+            Rejected(rejection):
+                result = Some(rejection.write_rejection(None))
+                reading = False
+
+    result
+
+
+-- The bytes to send for `received`, or None while more are due.
+pure func answer_for(received: Bytes) -> Option[Bytes]:
+    match received.read_request_head(0, 0, False, DEFAULT_LIMITS):
+        Incomplete: None
+        Rejected(rejection): Some(rejection.write_rejection(None))
+        Complete(head, used): answer_after_head(received, head, used)
+```
+
+For `GET / HTTP/1.1\r\nHost: example.com\r\n\r\n`, `answer_for` gives
+
+```text
+HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: 24\r\n\r\n<p>Hello from Blorp</p>\n
+```
+
+`HEAD /` gives the same head and no content; `GET /missing` gives
+`HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n`; `POST /` gives `501` the same
+way; and a request without `Host` gives
+`HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`.
+
+| Function | Result |
+| --- | --- |
+| `response.write_response(exchange, now)` | `Bytes`: a final response, status line, `date` (when `now` is `Some`), the response's fields, the framing fields, an empty line and the content |
+| `rejection.write_rejection(now)` | `Bytes`: the rejection's `response_status`, no content, `content-length: 0` and `connection: close`, for any method; the server closes after sending it, and logs `"${rejection}"` |
+| `write_continue()` | `Bytes`: `HTTP/1.1 100 Continue` and an empty line, for a request whose `expects_continue` is True, before its content is read |
+| `exchange.keeps_connection()` | `Bool`: the request allows it, its content was read or it had none, and the server is not `closing` |
+| `to_field(name, value)` | `Option[Field]`: a field to send, its name lowercased; None for a name that is not a token, a value with a control character, a non-ASCII character or leading or trailing space or tab, and the names the writer owns |
+| `to_status(code)` | `Option[Status]`: any code from 200 to 599 |
+| `to_http_date(moment)` | `String`: IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT`, for `last-modified` and similar fields |
+
+The writer decides what the protocol makes easy to get wrong, so a handler cannot:
+
+- **A `Status` is a final status, 200 to 599.** The constants are the registered
+  codes' phrases in upper snake case (`OK`, `NOT_FOUND`, `URI_TOO_LONG`, ...), 44 of
+  them, and `to_status` builds any other code (`451` is written with an empty phrase,
+  and its space). Import only the constants a program uses, since names such as
+  `FOUND` and `GONE` are short. The one interim response is `write_continue`'s. 305,
+  306, 418 and 426 have no constant (426 needs `upgrade`, which the writer owns).
+  Some statuses need a field the writer cannot check: `405` needs `allow`, `401`
+  `www-authenticate`, `407` `proxy-authenticate` and `206` `content-range`.
+- **Framing:** `204` and `304` carry no `content-length` and no content; `205`
+  carries `content-length: 0` and no content; a response to `HEAD` carries the
+  length of the body and none of it, so pass the body a `GET` would send, for both
+  methods; any other carries its body's length and the body.
+- **The connection:** `connection: close` when `keeps_connection` is False, which
+  includes a response written before the request's content was read, and a `closing`
+  server (one that does not keep connections, is shutting down, or answers `408`);
+  `connection: keep-alive` to an HTTP/1.0 request that keeps the connection; none
+  for HTTP/1.1.
+- **Fields:** the writer owns `content-length`, `transfer-encoding`, `connection`,
+  `upgrade` and `date`: `to_field` refuses them, and a `Response` that holds one, as
+  one copied from a request's head, has it dropped. Other hop-by-hop fields of a
+  request, such as `te` and `keep-alive`, are written as given, so don't copy a
+  request's fields wholesale. Field names go out lowercase, as `curl -i` shows
+  them. A value goes out a byte per code point, so a request's `obs-text` byte is
+  written back as itself.
+- **The version** is always `HTTP/1.1`, also to an HTTP/1.0 request.
+
+Not here: reading a response, chunked or streamed responses, trailers, interim
+responses but `100`, HTTP/2, `CONNECT`, reading an HTTP date, cookies, compression
+and content negotiation.
 
 ### WAV
 

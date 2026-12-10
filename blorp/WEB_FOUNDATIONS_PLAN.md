@@ -4,8 +4,8 @@ Status: landings 1, base64 and hex, and 2, SHA-1, SHA-256 and HMAC-SHA256,
 landed on 2026-12-02. Revised on 2026-12-08 after a standards review, with
 Keith's decisions W1 to W4 ("Standards"). Landings 3, URLs, and 4, media types,
 landed. Landing 5 is split in two: 5a, the request reader, landed on
-2026-12-08, and 5b, the response writer, which no longer waits: the calendar
-landed in `time`. Step 2 of
+2026-12-08, and 5b, the response writer, landed on 2026-12-09, the calendar
+having landed in `time`. Step 2 of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md)'s order: pure Blorp,
 with no compiler, runtime or prelude change. Five landings, each with its
 own tests, review and gates. This document holds the API every landing adds,
@@ -582,7 +582,7 @@ calendar yet (`time.brp` had `Duration` and a monotonic clock, and
 was a port in `LIBRARY_DOMAINS_PLAN.md`'s step 2 with its own brief, and has
 landed in `time`; the reader needed none of it. **Landing 5a** is the
 reader, with the `Field` and `Status` types the writer reuses; **landing
-5b** is the writer, now unblocked. "Writing a response" below is 5b's.
+5b** is the writer. "Writing a response" below is 5b's.
 
 **Reading a request.** The reader works in two steps, so a server can act
 between them:
@@ -713,37 +713,67 @@ step first and discards the body.
   unless it says `keep-alive`. Connection options compare without regard to
   case (RFC 9110 section 7.6.1).
 
-**Writing a response:**
+**Writing a response** (landing 5b, with these refinements of the first
+draft, each from its brief's review):
 
-- **A checked status:** a type built from 100 to 599 only. The status line
-  is `HTTP/1.1`, the code and the reason phrase, with the space before the
-  phrase written even when the phrase is empty (section 4, MUST).
-- **Checked fields:** a field type built by a function that checks the
-  name is a token and the value meets RFC 9110 section 5.5 (no control
-  character but tab, no leading or trailing whitespace), so a response
-  cannot carry an injected line (response splitting).
-- **The writer owns the framing:** `Content-Length`, `Transfer-Encoding`
-  and `Connection: close`; a caller cannot supply them. It frames by
+- **A checked status:** a `Status` is a *final* status, 200 to 599; the first
+  draft said 100 to 599. The one interim response written is `100 Continue`,
+  which has its own function, and a 1xx passed where a final response belongs
+  would be written as if it ended the exchange. `101` needs `Upgrade` and `103`
+  is not here, so a 1xx cannot be a `Status`. `to_status` builds any code in the
+  range; the 44 registered codes (RFC 9110 section 15, RFC 6585) have constants,
+  one per code. The status line is `HTTP/1.1`, the code and the reason phrase,
+  with the space before the phrase written even when the phrase is empty
+  (section 4, MUST). 305, 306, 418 and 426 have no constant (426 needs
+  `Upgrade`, which the writer owns).
+- **Checked fields:** `to_field` builds a field only when the name is a token
+  and the value is visible ASCII with spaces or tabs between (RFC 9110 section
+  5.5), so a response cannot carry an injected line (response splitting).
+- **The writer owns the framing:** `content-length`, `transfer-encoding`,
+  `connection`, `upgrade` and `date`; `to_field` refuses them and a `Response`
+  holding one (copied from a request's head, say) has it dropped. It frames by
   `Content-Length` and never writes `Transfer-Encoding` in this landing:
-  - a 1xx or 204 response has no body and no `Content-Length` (RFC 9110
-    section 8.6, MUST NOT);
-  - a response to `HEAD` has no body, and has `Content-Length` only when
-    the caller passes the length the same request would have had with
-    `GET`, whatever its status; a 304 response has no body, and has
-    `Content-Length` only when the caller passes the length a 200
-    response to the same request would have had (8.6, MUST NOT
-    otherwise);
+  - `204` and `304` carry no `Content-Length` and no content (RFC 9110 section
+    8.6, MUST NOT on 204; the 304 refines the first draft, since omitting the
+    length is never wrong);
+  - `205` carries `content-length: 0` and no content (RFC 9110 section 15.3.6),
+    since without a length it would be read until the connection closes
+    (section 6.3, item 8);
+  - a response to `HEAD` carries the body's length and none of it. The caller
+    passes the body a `GET` would send, not a length, so no wrong length can be
+    passed (an empty body would give `content-length: 0`, which section 8.6
+    forbids unless true), as Go's server does;
   - any other response's `Content-Length` is its body's length.
-- **Interim responses:** the writer writes `100 Continue` for the reader's
-  `Expect` step.
+- **The connection's state is the server's to say.** `Exchange` carries the
+  request head, `body_read` (a request without content counts as read) and
+  `closing` (a server that does not keep connections, or is shutting down, or
+  answers `408`, must say `close`: RFC 9112 section 9.6, RFC 9110 section
+  15.5.9). `keeps_connection` is the request's `persistent`, content read, and
+  not `closing`. When it is False the response says `connection: close`; when it
+  is True on an HTTP/1.0 request the response says `connection: keep-alive`
+  (Appendix C.2.2).
+- **Rejections have their own writer,** `write_rejection`: the rejection's
+  status, `content-length: 0` and `connection: close`, no content for any
+  method, since the reader can reject a request before its method is known
+  and a response to `HEAD` must not carry content (RFC 9110 section 9.3.2).
+- **Interim responses:** `write_continue` writes `HTTP/1.1 100 Continue` for
+  the reader's `Expect` step; the reader sets `expects_continue` only on
+  HTTP/1.1 requests, so it is never sent to a 1.0 client (RFC 9110 section
+  15.2, MUST NOT).
 - **`Date`** (RFC 9110 section 6.6.1): the writer takes the time as an
-  `Option`. With a time it writes `Date` in IMF-fixdate (5.6.7) on 2xx,
-  3xx and 4xx responses, as an origin server with a clock MUST; with
+  `Option`. With a time it writes `date` in IMF-fixdate (5.6.7) on every final
+  response (a MUST on 2xx to 4xx, a MAY on 5xx; one rule is simpler); with
   `None`, a server without a clock, it writes none, as such a server MUST
-  NOT. Reading an HTTP-date waits for its first consumer (conditional
+  NOT. `to_http_date` writes the same date for `last-modified` and similar
+  fields. Reading an HTTP-date waits for its first consumer (conditional
   requests, or the client); it must then accept all three formats and
   take the current time, which rfc850-date's two-digit years need (5.6.7,
   MUST).
+- **Field bytes:** names go out lowercase, as the reader stores them (names
+  ignore case, and HTTP/2 and HTTP/3 require lowercase), and a value goes out a
+  byte per code point, so a request's `obs-text` byte is written back as itself.
+  The version is always `HTTP/1.1`, also to a 1.0 request (RFC 9110 section
+  6.2).
 - **Methods:** a general-purpose server MUST support `GET` and `HEAD` (RFC
   9110 section 9.1) and answers 501 to a method it does not implement; the
   server's README example does both.
@@ -838,6 +868,14 @@ only outside the content; empty list elements are accepted (RFC 9110
 section 5.6.1.2, MUST); and a `HEAD` response's length is the `GET`
 response's, whatever its status. It also limited the HTTP/1.0 `Host`
 rejection to targets without their own authority.
+
+**Landing 5b's brief was reviewed for standards conformance and for
+ergonomics;** its findings are folded into "Writing a response" above. Two
+suggestions were declined: `encode_response` for `write_response`, because
+the reader's pure steps are `read_request_head` and `read_body_part`, and the
+writer pairs with them; and a `content_type_field(MediaType) -> Field`,
+because a `MediaType` itself comes from an `Option` or a `Result`, so it moves
+the unwrapping without removing it.
 
 Declined: one `percent_encode` name for `String` and `Bytes`, because a
 module cannot declare a name twice (probed: `duplicate function name`);
@@ -989,10 +1027,58 @@ reverted whole.
 - **Forgiving base64, IRIs and IDNA** wait for a named consumer: parsing
   data URLs as browsers do, or accepting a non-ASCII host (W1 rejects it).
 
+- **A field from a literal is an `Option`.** `to_field("Content-Type", "text/html")`
+  returns `Option[Field]`, so a handler that sends a fixed field writes a
+  three-line `match` (the README's `html_fields`) to turn it into a list. A
+  literal that cannot be wrong is the common case. Revisit after a server uses
+  it: options are a `fields_of(pairs)` that drops refused pairs, or a `Field`
+  built from a compile-time-checked literal.
+- **Reading an HTTP date:** landing 5's `Date` bullet says when, and what it
+  must accept.
+
 ## Measurements
 
 Each landing's record. Host: Apple M4, arm64, macOS. Raw logs and samples
 are under `build/libweb/` (ignored) in the landing's worktree.
+
+### Landing 5b: the response writer
+
+Base `31b90179c`, one commit on `claude/http-response`. Logs are under
+`build/libhttp-response/` in the landing's worktree.
+
+- **Lines:** `http.brp` 1,592 to 2,028 formatted (ceiling 2,140; 436 new
+  lines against about 310 estimated); `test_http.brp` 2,004 to 3,002; 76 cases
+  in the suite, 19 new (`narrow3.log`, whose 77th pass line is the suite's).
+- **Mutations** (eleven), each run and reverted, in `mutations.txt` and
+  `mutate.py`: every one fails only tests of its own subject. The record
+  joins two runs against `d47c9d38a`: the first stopped at mutation 8, whose
+  pattern did not match, and the second ran 8 to 11 after it was fixed;
+  `mutate.py` now runs all eleven.
+- **Hello world** (`effects/hello.brp`, the candidate's test compiler,
+  `BLORP_LEAK_CHECK=strict`): 55,336 allocations with main's library and
+  55,335 with the candidate's, byte-identical C.
+- **Importers pay for `time`.** A program that imports only `read_request_head`
+  compiles with 386,749 allocations against main's library and 418,493 with
+  the candidate's (+31,744, +8.2%), of which `time`'s calendar is about
+  19,000. `test_http.brp`, as a program with a trivial `main`: 728,508 to
+  982,478 allocations, with the suite itself 1,000 lines longer.
+- **Gate:** `make -C blorp test` on `d47c9d38a`: 5,220 passed, 0 failed
+  (`make-test.log`). The review's fixes then added two comments to
+  `http.brp` and changed this plan (the http suite: `narrow-amended.log`).
+  Rebased onto `d1cc406c7`, whose two new commits change code generation
+  and add the CI script: 5,223 passed, 0 failed (`make-test-rebased.log`).
+- **Self-compile cost** (`self-compile-cost 31b90179c d47c9d38a --rounds 3`,
+  `self-compile-cost.log`): fixed input allocations +0.0000% (ceiling
+  +0.05%) and instructions -0.011% (+0.3%), byte-identical C; own source
+  allocations +0.004% and instructions +0.140%, reported, not held. The
+  compiler does not import `http`, so it was not rerun after the rebase.
+- **Review** (one pass, no blockers): the probes held every rule, and no
+  input put a CR or LF outside the content or a second framing field into a
+  response. Taken: these counts, the follow-up's wording, the mutation
+  record's note, and comments on two unreachable fallbacks. Declined: naming
+  `"HEAD"`, `"close"` and `"keep-alive"`, since the reader writes every
+  protocol token as a literal beside its RFC citation, and naming only the
+  writer's would be inconsistent; and four style nits.
 
 ### Landing 5a: the request reader
 
