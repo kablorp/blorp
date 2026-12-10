@@ -136,7 +136,12 @@ pure func system_job_runtime() -> String:
             .join(""),
         native_jobs_runtime(jobs, lists),
         SYSTEM_OPERATIONS
-            .map(scheduler_call_runtime)
+            .map(
+                pure func(operation: SystemOperation) -> String: scheduler_call_runtime(
+                    operation,
+                    lists
+                )
+            )
             .join(""),
         "typedef ${lists.bytes} probe_bytes;\ntypedef ${lists.strings} probe_strings;\n",
         "void (*const blorp_probe_calls[])(void)={${calls.join(",")}};\n"
@@ -257,18 +262,18 @@ private func runs_alike(built: Result[String, String], directory: String) -> Boo
         Err(_): False
 
 
--- The scheduler calls' run, which needs the probe built.
-private func scheduler_calls_pass(built: Result[String, String]) -> Bool:
-    match built:
-        Ok(probe): reported(run_scheduler_calls(probe))
-        Err(_): False
-
-
--- The scheduler calls' run checks itself, and the strict leak check.
-private func run_scheduler_calls(probe: String) -> Result[Void, String]:
-    command ?= isolated(probe, ["scheduler_calls"], RUN_TIMEOUT_MS)
-    _ ?= run_expecting("scheduler calls", { command | environment = strict_leak_check() }, 0)
+-- A mode that checks itself, and the strict leak check: the scheduler calls,
+-- or the network jobs whose helpers cannot start or whose jobs are withdrawn.
+private func run_checked_mode(probe: String, mode: String) -> Result[Void, String]:
+    command ?= isolated(probe, [mode], RUN_TIMEOUT_MS)
+    _ ?= run_expecting(mode, { command | environment = strict_leak_check() }, 0)
     Ok(void)
+
+
+private func checked_mode_passes(built: Result[String, String], mode: String) -> Bool:
+    match built:
+        Ok(probe): reported(run_checked_mode(probe, mode))
+        Err(_): False
 
 
 func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
@@ -287,7 +292,19 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
             ),
             (
                 "sleep and elapsed ask their task's scheduler: sleeps on fibers start no helper, and simulate's clock is virtual",
-                func(): scheduler_calls_pass(built)
+                func(): checked_mode_passes(built, "scheduler_calls")
+            ),
+            (
+                "each tcp call on a fiber whose helper cannot start fails with OutOfResources, and the program goes on",
+                func(): checked_mode_passes(built, "start_failures")
+            ),
+            (
+                "a connect a cancel withdraws before its helper takes it fails with Cancelled",
+                func(): checked_mode_passes(built, "withdrawn_connect")
+            ),
+            (
+                "a receive whose wait a cancel withdraws before its helper takes it reports Cancelled",
+                func(): checked_mode_passes(built, "withdrawn_receive")
             )
         ]
     }

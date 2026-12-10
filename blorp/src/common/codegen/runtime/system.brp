@@ -41,7 +41,15 @@ import:
             TerminalEnterScreenModes,
             TerminalLeave,
             TerminalReadInput,
-            TerminalSize
+            TerminalSize,
+            TcpListen,
+            TcpClose,
+            TcpConnect,
+            TcpReceive,
+            TcpSend,
+            TcpFinishSending,
+            TcpDiscardInput,
+            TcpLocalPort
         )
     ./clock: CLOCK_ELAPSED_RUNTIME, CLOCK_HELPERS_RUNTIME, CLOCK_SLEEP_RUNTIME
     ./console:
@@ -92,8 +100,18 @@ import:
         PROCESS_FIND_PROGRAM_RUNTIME,
         PROCESS_FAULT_RUNTIME,
         PROCESS_EXIT_INTERRUPTED_RUNTIME
-    ./readiness: READINESS_RUNTIME
+    ./readiness: READINESS_RUNTIME, WAIT_OUTCOMES_RUNTIME, WRITABILITY_RUNTIME
     ./sigpipe: SIGPIPE_GUARD_RUNTIME, STDOUT_EXIT_RUNTIME
+    ./tcp:
+        TCP_HELPERS_RUNTIME,
+        TCP_LISTEN_RUNTIME,
+        TCP_CLOSE_RUNTIME,
+        TCP_CONNECT_RUNTIME,
+        tcp_receive_runtime,
+        tcp_send_runtime,
+        TCP_FINISH_SENDING_RUNTIME,
+        TCP_DISCARD_INPUT_RUNTIME,
+        TCP_LOCAL_PORT_RUNTIME
     ./terminal:
         TERMINAL_ENTER_ALTERNATE_SCREEN_RUNTIME,
         TERMINAL_ENTER_RAW_MODE_RUNTIME,
@@ -208,6 +226,14 @@ pure func system_symbol(operation: SystemOperation) -> String:
         TerminalLeave: "blorp_terminal_leave"
         TerminalReadInput: "blorp_terminal_read_input"
         TerminalSize: "blorp_terminal_size"
+        TcpListen: "blorp_tcp_listen"
+        TcpClose: "blorp_tcp_close"
+        TcpConnect: "blorp_tcp_connect"
+        TcpReceive: "blorp_tcp_receive"
+        TcpSend: "blorp_tcp_send"
+        TcpFinishSending: "blorp_tcp_finish_sending"
+        TcpDiscardInput: "blorp_tcp_discard_input"
+        TcpLocalPort: "blorp_tcp_local_port"
 
 
 -- How a system operation's call runs on a fiber (FIBERS_PLAN.md, "The C
@@ -216,13 +242,23 @@ pure func system_symbol(operation: SystemOperation) -> String:
 -- scheduler, with no helper.
 union SystemJob:
     InPlace -- never waits on a device or the file system
-    Blocking(BlockingJob)
+    Blocking(BlockingJob) -- a helper that cannot start it stops the program
+    -- A network native's job (NETWORKING_PLAN.md, section 6). Where Blocking's
+    -- program stops, its native fails with OutOfResources when no helper can
+    -- start it; a cancel that withdraws a Cancellable one fails it with
+    -- Cancelled. Only a kind that never counts against the cap may, so undoing
+    -- a start that failed has no place under the cap to give back.
+    FallibleBlocking(UncappedJob)
     -- Takes nanoseconds: on a fiber it parks on its scheduler's clock; off one,
     -- it sleeps in place.
     Timer
     -- Reads nanoseconds: on a fiber, its scheduler's clock, which is virtual
     -- under simulate; off one, the native in place.
     ClockReading
+    -- tcp.receive's: reads in place without blocking, and on a fiber waits for
+    -- its socket to be readable as a job that only waits, so that no helper
+    -- allocates its bytes (NETWORKING_PLAN.md, section 2).
+    TcpReceiveOnFiber
 
 
 -- A blocking job's kind (BLOCKING_RUNTIME's). A body has the native's shape plus
@@ -230,11 +266,17 @@ union SystemJob:
 -- before it, so that it can leave the cap.
 union BlockingJob:
     Bounded -- counts against the cap, and may queue
-    Unbounded -- may wait without bound, never queues, and runs to its end
+    Uncapped(UncappedJob) -- never counts against the cap, so never queues
+    FileRead(FileReadBody) -- its body classifies, and leaves the cap on a stream
+
+
+-- The kinds of blocking job that never count against the cap: the only ones
+-- that may fail softly (FallibleBlocking).
+union UncappedJob:
+    Unbounded -- may wait without bound, and runs to its end
     -- Its body, which waits beside the cancel, is this C function, defined beside
     -- its native in the fragment every program that calls it emits.
     Cancellable(String)
-    FileRead(FileReadBody) -- its body classifies, and leaves the cap on a stream
 
 
 -- A file read's job body. It calls the pool to leave the cap, so only a program
@@ -268,20 +310,20 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         FsReadChunk:
             Blocking(FileRead(FileReadChunkBody))
         ConsoleReadLine:
-            Blocking(Cancellable("blorp_console_read_line_cancellable"))
+            Blocking(Uncapped(Cancellable("blorp_console_read_line_cancellable")))
         ConsoleReadExact:
-            Blocking(Cancellable("blorp_console_read_exact_cancellable"))
+            Blocking(Uncapped(Cancellable("blorp_console_read_exact_cancellable")))
         -- The third reader of the console's buffer, waiting beside the cancel as
         -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
         TerminalReadInput:
-            Blocking(Cancellable("blorp_terminal_read_input_cancellable"))
+            Blocking(Uncapped(Cancellable("blorp_terminal_read_input_cancellable")))
         -- They may wait without bound and nothing cancels them yet (landing 5
         -- makes capture and run cancellable). Fault and exit_interrupted write
         -- to standard error and output, which can block.
         ProcessCapture | ProcessRun | ProcessFault | ProcessExitInterrupted:
-            Blocking(Unbounded)
+            Blocking(Uncapped(Unbounded))
         ConsoleWrite | ConsoleWriteError | ConsoleFlush:
-            Blocking(Unbounded)
+            Blocking(Uncapped(Unbounded))
         -- A sleep holds no thread on a fiber, and elapsed() reads simulate's
         -- clock under it.
         ClockSleep:
@@ -291,10 +333,21 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         -- Each flushes standard output first, which can block, and entry waits for
         -- the foreground, or for a stop in flight after a leave.
         TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave:
-            Blocking(Unbounded)
+            Blocking(Uncapped(Unbounded))
         -- They never wait on a device or the file system; the size is one ioctl.
         RandomSeed | TerminalSize:
             InPlace
+        -- A nonblocking socket's listen, close, shutdown and getsockname return at
+        -- once: with no SO_LINGER a close never waits.
+        TcpListen | TcpClose | TcpFinishSending | TcpLocalPort:
+            InPlace
+        TcpConnect:
+            FallibleBlocking(Cancellable("blorp_tcp_connect_body"))
+        TcpReceive:
+            TcpReceiveOnFiber
+        -- Each waits for the peer until its timeout, and nothing cancels it.
+        TcpSend | TcpDiscardInput:
+            FallibleBlocking(Unbounded)
         -- The file system: a write replaces a regular file through a new one beside
         -- it and refuses anything else, and an open never waits for a FIFO's writer.
         CurrentDirectory | ProcessFindProgram | FsOpenRead | FsClose | FsEntryKind | FsListDirectory:
@@ -325,6 +378,8 @@ pure func console_user(operation: SystemOperation) -> Bool:
             False
         TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave | TerminalSize:
             False
+        TcpListen | TcpClose | TcpConnect | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
+            False
 
 
 -- Whether an operation's call returns to its caller. A fault reports a runtime
@@ -346,12 +401,16 @@ pure func call_returns(operation: SystemOperation) -> Bool:
             True
         TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave | TerminalSize:
             True
+        TcpListen | TcpClose | TcpConnect | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
+            True
 
 
 -- C that more than one system operation's fragment calls, emitted once, in
 -- this order, before the operations' own fragments: the fs helpers first, then
--- what calls them. The clock helpers come before Readiness, whose deadline is
--- on their clock, and Readiness before the reads that wait for it.
+-- what calls them. The clock helpers come before the waits, whose deadlines
+-- are on their clock, and the waits' outcomes before both waits, which come
+-- before what waits for them. A fragment that selects a wait selects its
+-- outcomes too.
 fixed union SharedFragment:
     FsHelpers
     SigpipeGuard
@@ -359,7 +418,9 @@ fixed union SharedFragment:
     ProcessHelpers
     ProcessLaunch
     ClockHelpers
+    WaitOutcomes
     Readiness
+    Writability
     FileStreams
     FileReaderEnd
     FileReading
@@ -369,6 +430,7 @@ fixed union SharedFragment:
     ConsoleInput
     TerminalState
     TerminalEntry
+    TcpHelpers
 
 
 SHARED_FRAGMENTS: List[SharedFragment] = [
@@ -378,7 +440,9 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
     ProcessHelpers,
     ProcessLaunch,
     ClockHelpers,
+    WaitOutcomes,
     Readiness,
+    Writability,
     FileStreams,
     FileReaderEnd,
     FileReading,
@@ -387,7 +451,8 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
     ConsoleHelpers,
     ConsoleInput,
     TerminalState,
-    TerminalEntry
+    TerminalEntry,
+    TcpHelpers
 ]
 
 
@@ -398,7 +463,9 @@ pure func shared_fragment_runtime(fragment: SharedFragment) -> String:
         StdoutExit: STDOUT_EXIT_RUNTIME
         ProcessHelpers: PROCESS_HELPERS_RUNTIME
         ProcessLaunch: PROCESS_LAUNCH_RUNTIME
+        WaitOutcomes: WAIT_OUTCOMES_RUNTIME
         Readiness: READINESS_RUNTIME
+        Writability: WRITABILITY_RUNTIME
         FileStreams: FS_STREAM_RUNTIME
         FileReaderEnd: FS_READER_END_RUNTIME
         FileReading: FS_READ_RUNTIME
@@ -409,6 +476,7 @@ pure func shared_fragment_runtime(fragment: SharedFragment) -> String:
         ClockHelpers: CLOCK_HELPERS_RUNTIME
         TerminalState: TERMINAL_STATE_RUNTIME
         TerminalEntry: TERMINAL_ENTRY_RUNTIME
+        TcpHelpers: TCP_HELPERS_RUNTIME
 
 
 -- `shared` are the shared fragments the operation's own fragment calls.
@@ -435,6 +503,31 @@ private TERMINAL_ENTRY_SHARED: List[SharedFragment] = [
     ConsoleHelpers,
     TerminalState,
     TerminalEntry
+]
+
+
+-- The tcp helpers, which make sockets with the process helpers, and the waits
+-- of the operations that read or write until a deadline.
+private TCP_SHARED: List[SharedFragment] = [FsHelpers, ProcessHelpers, TcpHelpers]
+
+
+private TCP_READING_SHARED: List[SharedFragment] = [
+    FsHelpers,
+    ProcessHelpers,
+    ClockHelpers,
+    WaitOutcomes,
+    Readiness,
+    TcpHelpers
+]
+
+
+private TCP_WRITING_SHARED: List[SharedFragment] = [
+    FsHelpers,
+    ProcessHelpers,
+    ClockHelpers,
+    WaitOutcomes,
+    Writability,
+    TcpHelpers
 ]
 
 
@@ -479,12 +572,26 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         FsReadText:
             {
                 fragment = FS_READ_TEXT_RUNTIME,
-                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams, FileReading]
+                shared = [
+                    FsHelpers,
+                    ClockHelpers,
+                    WaitOutcomes,
+                    Readiness,
+                    FileStreams,
+                    FileReading
+                ]
             }
         FsReadBytes:
             {
                 fragment = fs_read_bytes_runtime(lists.bytes),
-                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams, FileReading]
+                shared = [
+                    FsHelpers,
+                    ClockHelpers,
+                    WaitOutcomes,
+                    Readiness,
+                    FileStreams,
+                    FileReading
+                ]
             }
         FsWriteText:
             { fragment = FS_WRITE_TEXT_RUNTIME, shared = [FsHelpers, FileReplacing] }
@@ -511,7 +618,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
         FsOpenRead:
             {
                 fragment = FS_OPEN_READ_RUNTIME,
-                shared = [FsHelpers, ClockHelpers, Readiness, FileStreams]
+                shared = [FsHelpers, ClockHelpers, WaitOutcomes, Readiness, FileStreams]
             }
         FsNextLines:
             {
@@ -520,6 +627,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
                     FsHelpers,
                     ProcessHelpers,
                     ClockHelpers,
+                    WaitOutcomes,
                     Readiness,
                     FileStreams,
                     FileReaderEnd
@@ -534,6 +642,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
                     FsHelpers,
                     ProcessHelpers,
                     ClockHelpers,
+                    WaitOutcomes,
                     Readiness,
                     FileStreams,
                     FileReaderEnd
@@ -569,6 +678,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
                     SigpipeGuard,
                     StdoutExit,
                     ClockHelpers,
+                    WaitOutcomes,
                     Readiness,
                     ConsoleHelpers,
                     ConsoleInput
@@ -582,6 +692,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
                     SigpipeGuard,
                     StdoutExit,
                     ClockHelpers,
+                    WaitOutcomes,
                     Readiness,
                     ConsoleHelpers,
                     ConsoleInput
@@ -612,6 +723,7 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
                     SigpipeGuard,
                     StdoutExit,
                     ClockHelpers,
+                    WaitOutcomes,
                     Readiness,
                     ConsoleHelpers,
                     ConsoleInput,
@@ -620,6 +732,22 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
             }
         TerminalSize:
             { fragment = TERMINAL_SIZE_RUNTIME, shared = [FsHelpers] }
+        TcpListen:
+            { fragment = TCP_LISTEN_RUNTIME, shared = TCP_SHARED }
+        TcpClose:
+            { fragment = TCP_CLOSE_RUNTIME, shared = [FsHelpers] }
+        TcpConnect:
+            { fragment = TCP_CONNECT_RUNTIME, shared = TCP_WRITING_SHARED }
+        TcpReceive:
+            { fragment = tcp_receive_runtime(lists.bytes), shared = TCP_READING_SHARED }
+        TcpSend:
+            { fragment = tcp_send_runtime(lists.bytes), shared = TCP_WRITING_SHARED }
+        TcpFinishSending:
+            { fragment = TCP_FINISH_SENDING_RUNTIME, shared = TCP_SHARED }
+        TcpDiscardInput:
+            { fragment = TCP_DISCARD_INPUT_RUNTIME, shared = TCP_READING_SHARED }
+        TcpLocalPort:
+            { fragment = TCP_LOCAL_PORT_RUNTIME, shared = TCP_SHARED }
 
 
 -- The C of `bodies`, the file reads' job bodies a program with fiber blocks

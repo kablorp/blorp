@@ -1,0 +1,337 @@
+/* Native probe of the tcp natives' bodies on loopback (NETWORKING_PLAN.md, section 2): receive's reads around its
+ * wait, connect's cancel and deadline, send's one deadline across partial writes, the listener's options, and the
+ * errors each reports. It is built with the unmodified production fragments and the byte List a program that calls
+ * them emits; the suite writes them as tcp_runtime.c, with probe_bytes as the List type. Each case is the one
+ * argument; a case that passes returns the strict leak check's status and prints nothing on standard output. A
+ * case's peer is plain sockets, so the natives under test make no part of it. */
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include "tcp_runtime.c"
+#include <pthread.h>
+#include <stdatomic.h>
+
+#define require(condition)                                                                    \
+    do {                                                                                      \
+        if (!(condition)) {                                                                   \
+            fprintf(stderr, "tcp_test: line %d: %s does not hold\n", __LINE__, #condition); \
+            exit(1);                                                                          \
+        }                                                                                     \
+    } while (0)
+
+enum { CASE_ALARM_SECONDS = 30, MAX_DESCRIPTOR = 1024 };
+static const int64_t MILLISECOND = 1000000;
+
+static struct blorp_string *text_of(const char *text) { return blorp_string_from_bytes(text, (int64_t)strlen(text)); }
+static int open_descriptors(void) {
+    int count = 0;
+    for (int descriptor = 0; descriptor < MAX_DESCRIPTOR; descriptor++) count += fcntl(descriptor, F_GETFD) >= 0;
+    return count;
+}
+static int64_t since(int64_t start) { return blorp_clock_now() - start; }
+
+/* A listener on loopback's port the system chooses, through the native, and that port. */
+static int64_t listening(int64_t *port) {
+    struct blorp_string *const loopback = text_of("127.0.0.1");
+    int64_t listener = -1, error = 0;
+    require(blorp_tcp_listen(loopback, 0, &listener, &error) == BLORP_FS_SUCCEEDED);
+    require(blorp_tcp_local_port(listener, port, &error) == BLORP_FS_SUCCEEDED && *port > 0);
+    blorp_string_release(loopback);
+    return listener;
+}
+/* A connection through the natives, and the peer's end of it, accepted with plain sockets once the listener holds it,
+ * and blocking, which a macOS accept from a nonblocking listener is not. */
+static int64_t connected(int64_t *listener, int *peer) {
+    int64_t port = 0, connection = -1, error = 0;
+    *listener = listening(&port);
+    struct blorp_string *const loopback = text_of("127.0.0.1");
+    require(blorp_tcp_connect(loopback, port, 1000 * MILLISECOND, &connection, &error) == BLORP_FS_SUCCEEDED);
+    blorp_string_release(loopback);
+    struct pollfd waiting = {(int)*listener, POLLIN, 0};
+    require(poll(&waiting, 1, 5000) == 1);
+    *peer = accept((int)*listener, NULL, NULL);
+    require(*peer >= 0 && fcntl(*peer, F_SETFL, fcntl(*peer, F_GETFL) & ~O_NONBLOCK) == 0);
+    return connection;
+}
+static void close_all(int64_t listener, int64_t connection, int peer) {
+    int64_t error = 0;
+    require(blorp_tcp_close(connection, &error) == BLORP_FS_SUCCEEDED);
+    require(blorp_tcp_close(listener, &error) == BLORP_FS_SUCCEEDED);
+    if (peer >= 0) require(close(peer) == 0);
+}
+/* What a receive replied: its tag, and its bytes, which must be `expected` when it is not NULL. */
+static uint8_t receive_with(int64_t connection, int64_t nanoseconds, blorp_tcp_receive_wait wait, const char *expected) {
+    probe_bytes reply = NULL;
+    int64_t error = 0;
+    require(blorp_tcp_receive_with(connection, nanoseconds, &reply, &error, wait) == BLORP_FS_SUCCEEDED);
+    require(reply->length >= 1);
+    const uint8_t tag = reply->values[reply->length - 1];
+    if (expected != NULL)
+        require((size_t)reply->length - 1 == strlen(expected) && memcmp(reply->values, expected, strlen(expected)) == 0);
+    blorp_list_drop_0_b(reply);
+    return tag;
+}
+static uint8_t received(int64_t connection, int64_t nanoseconds, const char *expected) {
+    return receive_with(connection, nanoseconds, blorp_tcp_receive_wait_here, expected);
+}
+
+/* ---- receive ---------------------------------------------------------------------------------------------------- */
+
+/* A cancel that comes with bytes, as a cancelled task's does when the peer has just sent: the wait sees the cancel
+ * win, and the bytes come first. Then, with nothing buffered, the cancel is Cancelled, never the end of input. */
+static int cancel_peer = -1, cancel_pipe[2] = {-1, -1};
+static int send_then_cancel(int descriptor, const int64_t *deadline, enum blorp_readiness *readiness, int64_t *error) {
+    (void)error;
+    if (cancel_peer >= 0) {
+        require(send(cancel_peer, "late", 4, 0) == 4);
+        cancel_peer = -1;
+        struct pollfd arrived = {descriptor, POLLIN, 0};
+        require(poll(&arrived, 1, 5000) == 1);
+        require(write(cancel_pipe[1], "", 1) == 1);
+    }
+    *readiness = blorp_wait_readable(descriptor, cancel_pipe[0], -1, deadline);
+    require(*readiness == BLORP_READINESS_CANCELLED);
+    return 1;
+}
+static void receive_delivers_bytes_before_cancelled(void) {
+    int64_t listener;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    require(pipe(cancel_pipe) == 0);
+    cancel_peer = peer;
+    require(receive_with(connection, 5000 * MILLISECOND, send_then_cancel, "late") == BLORP_TCP_CHUNK);
+    require(receive_with(connection, 5000 * MILLISECOND, send_then_cancel, "") == BLORP_TCP_RECEIVE_CANCELLED);
+    close_all(listener, connection, peer);
+    require(close(cancel_pipe[0]) == 0 && close(cancel_pipe[1]) == 0);
+}
+/* Nothing within the timeout is NothingYet, after the whole timeout. */
+static void receive_nothing_yet_at_its_deadline(void) {
+    int64_t listener;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    const int64_t start = blorp_clock_now();
+    require(received(connection, 30 * MILLISECOND, "") == BLORP_TCP_NOTHING_YET);
+    require(since(start) >= 30 * MILLISECOND);
+    close_all(listener, connection, peer);
+}
+/* Bytes sent before a FIN come first, then the end of input; a reset peer is Reset. */
+static void receive_end_of_input_and_reset(void) {
+    int64_t listener;
+    int peer;
+    int64_t connection = connected(&listener, &peer);
+    require(send(peer, "ab", 2, 0) == 2 && shutdown(peer, SHUT_WR) == 0);
+    require(received(connection, 5000 * MILLISECOND, "ab") == BLORP_TCP_CHUNK);
+    require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
+    close_all(listener, connection, peer);
+    connection = connected(&listener, &peer);
+    const struct linger abort_on_close = {1, 0};
+    require(setsockopt(peer, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof abort_on_close) == 0 && close(peer) == 0);
+    probe_bytes reply = NULL;
+    int64_t error = 0;
+    require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_RESET);
+    close_all(listener, connection, -1);
+}
+
+/* ---- connect ---------------------------------------------------------------------------------------------------- */
+
+/* A listener whose backlog is full, so that a connect to it waits: macOS and Linux both drop its SYN. Plain sockets
+ * make it, since the native listens with SOMAXCONN. Each filler is connected or waiting. */
+enum { MOST_FILLERS = 8, PENDING_MILLISECONDS = 100 };
+static int fillers[MOST_FILLERS], filler_count;
+static int full_listener(int64_t *port) {
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof address;
+    require(bind(listener, (struct sockaddr *)&address, length) == 0 && listen(listener, 1) == 0);
+    require(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
+    *port = ntohs(address.sin_port);
+    for (filler_count = 0; filler_count < MOST_FILLERS;) {
+        const int filler = socket(AF_INET, SOCK_STREAM, 0);
+        require(filler >= 0 && fcntl(filler, F_SETFL, O_NONBLOCK) == 0);
+        fillers[filler_count++] = filler;
+        require(connect(filler, (struct sockaddr *)&address, length) == 0 || errno == EINPROGRESS);
+        struct pollfd done = {filler, POLLOUT, 0};
+        if (poll(&done, 1, PENDING_MILLISECONDS) == 0) return listener;
+    }
+    require(!"no connect waited behind the full backlog");
+    return -1;
+}
+static void close_full(int listener) {
+    for (int index = 0; index < filler_count; index++) require(close(fillers[index]) == 0);
+    require(close(listener) == 0);
+}
+/* A cancel ends a waiting connect at once, and its deadline ends it after the timeout; either closes its socket. */
+static void connect_cancelled_and_timed_out(void) {
+    int64_t port;
+    const int listener = full_listener(&port);
+    const int before = open_descriptors();
+    struct blorp_string *const loopback = text_of("127.0.0.1");
+    int64_t connection = -1, error = 0;
+    int cancel[2];
+    require(pipe(cancel) == 0 && write(cancel[1], "", 1) == 1);
+    int64_t start = blorp_clock_now();
+    require(blorp_tcp_connect_body(loopback, port, 10000 * MILLISECOND, &connection, &error, cancel[0]) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_CANCELLED && since(start) < 5000 * MILLISECOND);
+    require(close(cancel[0]) == 0 && close(cancel[1]) == 0 && open_descriptors() == before);
+    start = blorp_clock_now();
+    require(blorp_tcp_connect(loopback, port, 50 * MILLISECOND, &connection, &error) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_TIMED_OUT && since(start) >= 50 * MILLISECOND && open_descriptors() == before);
+    blorp_string_release(loopback);
+    close_full(listener);
+}
+/* A closed port refuses. */
+static void connect_refused(void) {
+    int64_t port, error = 0, connection = -1;
+    const int64_t listener = listening(&port);
+    require(blorp_tcp_close(listener, &error) == BLORP_FS_SUCCEEDED);
+    struct blorp_string *const loopback = text_of("127.0.0.1");
+    require(blorp_tcp_connect(loopback, port, 1000 * MILLISECOND, &connection, &error) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_REFUSED);
+    blorp_string_release(loopback);
+}
+
+/* ---- send ------------------------------------------------------------------------------------------------------- */
+
+enum { SENT_BYTES = 64 << 20, SEND_TIMEOUT_MILLISECONDS = 300, SLOW_READ_BYTES = 64 << 10, SLOW_READ_MILLISECONDS = 100 };
+enum { SLOW_READER_SECONDS = 6 };
+static probe_bytes many_bytes(void) {
+    probe_bytes data = blorp_memory_allocate(sizeof *data + SENT_BYTES);
+    require(data != NULL);
+    atomic_init(&data->references, 1);
+    data->length = data->capacity = SENT_BYTES;
+    memset(data->values, 'x', SENT_BYTES);
+    return data;
+}
+/* A peer that reads in steps, each well within the timeout, until the send ends or SLOW_READER_SECONDS pass: so each
+ * wait of a send ends, and only a deadline that holds across them ends the send within its timeout. A deadline that
+ * restarts at each wait sends instead until the reader stops, or sends everything. Each step reads all that has
+ * arrived, which makes the sender writable again however large the platform's buffers have grown: on Linux, reading
+ * a fixed amount a step did not. */
+static atomic_int stop_reading;
+static void *read_slowly(void *argument) {
+    const int peer = *(int *)argument;
+    static char bytes[SLOW_READ_BYTES];
+    const int64_t start = blorp_clock_now();
+    while (!atomic_load(&stop_reading) && since(start) < (int64_t)SLOW_READER_SECONDS * 1000 * MILLISECOND) {
+        while (recv(peer, bytes, sizeof bytes, MSG_DONTWAIT) > 0) continue;
+        const struct timespec pause = {0, (long)(SLOW_READ_MILLISECONDS * MILLISECOND)};
+        nanosleep(&pause, NULL);
+    }
+    return NULL;
+}
+static void send_times_out(int slow_reader) {
+    int64_t listener;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    pthread_t reader;
+    if (slow_reader) require(pthread_create(&reader, NULL, read_slowly, &peer) == 0);
+    probe_bytes data = many_bytes();
+    int64_t error = 0;
+    const int64_t start = blorp_clock_now();
+    require(blorp_tcp_send(connection, data, SEND_TIMEOUT_MILLISECONDS * MILLISECOND, &error) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_TIMED_OUT);
+    require(since(start) >= SEND_TIMEOUT_MILLISECONDS * MILLISECOND && since(start) < 3000 * MILLISECOND);
+    atomic_store(&stop_reading, 1);
+    if (slow_reader) require(pthread_join(reader, NULL) == 0);
+    blorp_list_drop_0_b(data);
+    close_all(listener, connection, peer);
+}
+static void send_to_a_peer_that_never_reads(void) { send_times_out(0); }
+static void send_deadline_spans_partial_writes(void) { send_times_out(1); }
+/* A send to a peer that has gone is Reset, and never SIGPIPE, which would end this probe. */
+static void send_after_the_peer_has_gone(void) {
+    int64_t listener;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    const struct linger abort_on_close = {1, 0};
+    require(setsockopt(peer, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof abort_on_close) == 0 && close(peer) == 0);
+    probe_bytes data = many_bytes();
+    int64_t error = 0;
+    uint8_t sent = BLORP_FS_SUCCEEDED;
+    for (int attempt = 0; attempt < 3 && sent == BLORP_FS_SUCCEEDED; attempt++)
+        sent = blorp_tcp_send(connection, data, 1000 * MILLISECOND, &error);
+    require(sent == BLORP_FS_FAILED && error == BLORP_TCP_RESET);
+    blorp_list_drop_0_b(data);
+    close_all(listener, connection, -1);
+}
+
+/* ---- sockets and listeners -------------------------------------------------------------------------------------- */
+
+/* Every socket is above stderr, close-on-exec and nonblocking from its creation, even with stdin closed; a connected
+ * one has TCP_NODELAY. A second listener on the same port is AddressInUse, an address of no interface here is
+ * AddressNotAvailable, and an IPv6 listener takes no IPv4 connection. */
+static void sockets_and_listeners(void) {
+    require(close(STDIN_FILENO) == 0);
+    int64_t listener, port = 0, other = -1, error = 0;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    const int64_t sockets[] = {listener, connection};
+    for (int index = 0; index < 2; index++) {
+        require(sockets[index] > STDERR_FILENO && (fcntl((int)sockets[index], F_GETFD) & FD_CLOEXEC) != 0);
+        require((fcntl((int)sockets[index], F_GETFL) & O_NONBLOCK) != 0);
+    }
+    int on = 0;
+    socklen_t size = sizeof on;
+    require(getsockopt((int)connection, IPPROTO_TCP, TCP_NODELAY, &on, &size) == 0 && on != 0);
+    require(blorp_tcp_local_port(listener, &port, &error) == BLORP_FS_SUCCEEDED);
+    struct blorp_string *const loopback = text_of("127.0.0.1"), *const elsewhere = text_of("192.0.2.1"),
+                              *const any_ipv6 = text_of("::"), *const loopback_ipv6 = text_of("::1");
+    require(blorp_tcp_listen(loopback, port, &other, &error) == BLORP_FS_FAILED && error == BLORP_TCP_ADDRESS_IN_USE);
+    require(blorp_tcp_listen(elsewhere, 0, &other, &error) == BLORP_FS_FAILED && error == BLORP_TCP_ADDRESS_NOT_AVAILABLE);
+    int64_t ipv6 = -1, ipv6_port = 0, refused = -1;
+    require(blorp_tcp_listen(any_ipv6, 0, &ipv6, &error) == BLORP_FS_SUCCEEDED);
+    on = 0;
+    require(getsockopt((int)ipv6, IPPROTO_IPV6, IPV6_V6ONLY, &on, &size) == 0 && on != 0);
+    require(blorp_tcp_local_port(ipv6, &ipv6_port, &error) == BLORP_FS_SUCCEEDED);
+    require(blorp_tcp_connect(loopback, ipv6_port, 1000 * MILLISECOND, &refused, &error) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_REFUSED);
+    require(blorp_tcp_close(ipv6, &error) == BLORP_FS_SUCCEEDED);
+    struct blorp_string *const strings[] = {loopback, elsewhere, any_ipv6, loopback_ipv6};
+    for (int index = 0; index < 4; index++) blorp_string_release(strings[index]);
+    close_all(listener, connection, peer);
+}
+/* finish_sending's FIN reaches the peer as its end, and discard_input reads the peer's rest until its FIN, or until its
+ * deadline when the peer goes quiet. */
+static void finish_and_discard(void) {
+    int64_t listener;
+    int peer;
+    const int64_t connection = connected(&listener, &peer);
+    int64_t error = 0;
+    char byte;
+    require(blorp_tcp_finish_sending(connection, &error) == BLORP_FS_SUCCEEDED && recv(peer, &byte, 1, 0) == 0);
+    require(send(peer, "rest", 4, 0) == 4);
+    const int64_t start = blorp_clock_now();
+    require(blorp_tcp_discard_input(connection, 30 * MILLISECOND, &error) == BLORP_FS_FAILED && error == BLORP_TCP_TIMED_OUT);
+    require(since(start) >= 30 * MILLISECOND);
+    require(send(peer, "more", 4, 0) == 4 && shutdown(peer, SHUT_WR) == 0);
+    require(blorp_tcp_discard_input(connection, 5000 * MILLISECOND, &error) == BLORP_FS_SUCCEEDED);
+    close_all(listener, connection, peer);
+}
+
+struct case_entry {
+    const char *name;
+    void (*run)(void);
+};
+#define ENTRY(name) {#name, name}
+static const struct case_entry CASES[] = {
+    ENTRY(receive_delivers_bytes_before_cancelled), ENTRY(receive_nothing_yet_at_its_deadline),
+    ENTRY(receive_end_of_input_and_reset), ENTRY(connect_cancelled_and_timed_out), ENTRY(connect_refused),
+    ENTRY(send_to_a_peer_that_never_reads), ENTRY(send_deadline_spans_partial_writes), ENTRY(send_after_the_peer_has_gone),
+    ENTRY(sockets_and_listeners), ENTRY(finish_and_discard)};
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    alarm(CASE_ALARM_SECONDS);
+    blorp_memory_start();
+    for (size_t index = 0; index < sizeof CASES / sizeof CASES[0]; index++) {
+        if (strcmp(CASES[index].name, argv[1]) == 0) {
+            CASES[index].run();
+            return blorp_memory_finish(0);
+        }
+    }
+    return 2;
+}

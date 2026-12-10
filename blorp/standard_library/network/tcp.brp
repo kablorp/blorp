@@ -1,0 +1,450 @@
+-- TCP: listening, connecting, and receiving and sending bytes on a connection
+-- (NETWORKING_PLAN.md, section 2). with_listener and with_connection lend a
+-- Listener or a Connection to their body and close it when the body returns,
+-- as with_reader lends a Reader. src/common/codegen/runtime/tcp.brp owns the C
+-- side. A native reports a failure as an Int code: a kind the operation's error
+-- union names has its positive code below, and any other errno arrives negated,
+-- so OtherOs keeps the platform's number. A receive replies with its bytes and
+-- then one tag byte, as terminal's read_input does.
+import:
+    _base: Int, UInt8, String, Void, List, Option(Some, None), Result(Ok, Err), Stringable
+    _native_errors: fault, other_os_number
+    bytes: Bytes, from_list, to_list
+    int64: Int methods
+    list: List methods
+    network/ip_address: IpAddress
+    time: Duration, to_nanoseconds
+
+
+---
+A listening socket, lent to the body of `with_listener` and closed when it returns.
+---
+resource union Listener:
+    private Underlying(Int)
+
+
+---
+A connected socket and its peer, lent by `with_connection` and closed when the
+body returns.
+---
+resource union Connection:
+    private Underlying(Socket)
+
+
+-- The peer is recorded at connect, so reading it never fails, even after the
+-- peer has gone, when getpeername would.
+private fixed record Socket {
+    descriptor: Int,
+    address: IpAddress,
+    port: Int
+}
+
+
+---
+What `receive` found.
+---
+union Received:
+    -- At least one byte.
+    Chunk(Bytes)
+    -- Nothing arrived within the timeout, as `read_input`'s `NothingYet`.
+    NothingYet
+    -- The peer finished sending, as `read_input`'s `EndOfInput`.
+    EndOfInput
+    -- This task was cancelled, and nothing was buffered.
+    Cancelled
+
+
+---
+Why `with_listener` could not listen.
+
+`OtherOs` keeps the platform's own errno number.
+---
+fixed union ListenError:
+    -- Not 1 to 65535.
+    InvalidPort
+    -- EADDRINUSE.
+    AddressInUse
+    -- EADDRNOTAVAIL: not an address of this machine.
+    AddressNotAvailable
+    -- EACCES: a port below 1024 without the privilege.
+    PermissionDenied
+    -- EMFILE, ENFILE, ENOBUFS or ENOMEM: no descriptor to listen with.
+    OutOfResources
+    OtherOs(Int)
+
+
+---
+Why `with_connection` could not connect.
+
+`OtherOs` keeps the platform's own errno number.
+---
+fixed union ConnectError:
+    -- Not 1 to 65535.
+    InvalidPort
+    -- ECONNREFUSED: nothing listens on the port.
+    Refused
+    -- ENETUNREACH or EHOSTUNREACH.
+    Unreachable
+    -- The timeout passed, or ETIMEDOUT.
+    TimedOut
+    -- The task was cancelled while connecting.
+    Cancelled
+    -- No descriptor, memory or thread to connect with.
+    OutOfResources
+    OtherOs(Int)
+
+
+---
+Why a receive or a send on a connection failed.
+
+`OtherOs` keeps the platform's own errno number.
+---
+fixed union ConnectionError:
+    -- ECONNRESET or EPIPE: the peer is gone.
+    Reset
+    -- A send did not finish within its timeout.
+    TimedOut
+    -- No thread or memory to wait with.
+    OutOfResources
+    OtherOs(Int)
+
+
+-- A port is 1 to 65535 (NW5); 0 is bind(2)'s own "any port", which only
+-- with_listener_on_any_port passes.
+private LOWEST_PORT: Int = 1
+private HIGHEST_PORT: Int = 65535
+private ANY_PORT: Int = 0
+
+-- The natives' codes for the kinds the error unions name (BLORP_TCP_* in the
+-- C side).
+private RESET_CODE: Int = 1
+private TIMED_OUT_CODE: Int = 2
+private OUT_OF_RESOURCES_CODE: Int = 3
+private REFUSED_CODE: Int = 4
+private UNREACHABLE_CODE: Int = 5
+private CANCELLED_CODE: Int = 6
+private ADDRESS_IN_USE_CODE: Int = 7
+private ADDRESS_NOT_AVAILABLE_CODE: Int = 8
+private PERMISSION_DENIED_CODE: Int = 9
+
+-- The tag byte that ends a receive's reply.
+private CHUNK_TAG: UInt8 = 0
+private NOTHING_YET_TAG: UInt8 = 1
+private END_OF_INPUT_TAG: UInt8 = 2
+private CANCELLED_TAG: UInt8 = 3
+
+
+-- An address goes to the natives as the text IpAddress writes, dotted decimal
+-- or RFC 5952's form, which the C reads with inet_pton; a timeout goes as
+-- nanoseconds.
+private func native_listen(address: String, port: Int) -> Result[Int, Int]:
+    builtin("tcp.listen", Network)
+
+
+private func native_connect(address: String, port: Int, nanoseconds: Int) -> Result[Int, Int]:
+    builtin("tcp.connect", Network)
+
+
+private func native_close(descriptor: Int) -> Result[Void, Int]:
+    builtin("tcp.close", resource)
+
+
+private func native_receive(descriptor: Int, nanoseconds: Int) -> Result[List[UInt8], Int]:
+    builtin("tcp.receive", resource)
+
+
+private func native_send(descriptor: Int, data: List[UInt8], nanoseconds: Int) -> Result[Void, Int]:
+    builtin("tcp.send", resource)
+
+
+private func native_finish_sending(descriptor: Int) -> Result[Void, Int]:
+    builtin("tcp.finish_sending", resource)
+
+
+private func native_discard_input(descriptor: Int, nanoseconds: Int) -> Result[Void, Int]:
+    builtin("tcp.discard_input", resource)
+
+
+private func native_local_port(descriptor: Int) -> Result[Int, Int]:
+    builtin("tcp.local_port", resource)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated,
+-- as files' decoders do.
+pure func decode_listen_error(code: Int) -> ListenError:
+    if code == ADDRESS_IN_USE_CODE:
+        AddressInUse
+    else if code == ADDRESS_NOT_AVAILABLE_CODE:
+        AddressNotAvailable
+    else if code == PERMISSION_DENIED_CODE:
+        PermissionDenied
+    else if code == OUT_OF_RESOURCES_CODE:
+        ListenError.OutOfResources
+    else:
+        ListenError.OtherOs(other_os_number(code))
+
+
+-- Public for its test, as decode_listen_error is.
+pure func decode_connect_error(code: Int) -> ConnectError:
+    if code == REFUSED_CODE:
+        Refused
+    else if code == UNREACHABLE_CODE:
+        Unreachable
+    else if code == TIMED_OUT_CODE:
+        ConnectError.TimedOut
+    else if code == CANCELLED_CODE:
+        ConnectError.Cancelled
+    else if code == OUT_OF_RESOURCES_CODE:
+        ConnectError.OutOfResources
+    else:
+        ConnectError.OtherOs(other_os_number(code))
+
+
+-- Public for its test, as decode_listen_error is.
+pure func decode_connection_error(code: Int) -> ConnectionError:
+    if code == RESET_CODE:
+        Reset
+    else if code == TIMED_OUT_CODE:
+        ConnectionError.TimedOut
+    else if code == OUT_OF_RESOURCES_CODE:
+        ConnectionError.OutOfResources
+    else:
+        ConnectionError.OtherOs(other_os_number(code))
+
+
+-- receive's reply, the bytes and then one tag byte. Only Chunk has bytes, at
+-- least one; None is anything else, which the caller faults. Public for its
+-- test, as decode_listen_error is.
+pure func decode_received(reply: List[UInt8]) -> Option[Received]:
+    received = reply.length() - 1
+
+    match reply.get(received):
+        None:
+            None
+        Some(tag):
+            if received > 0:
+                if tag == CHUNK_TAG:
+                    Some(Chunk(from_list(reply.take(received))))
+                else:
+                    None
+            else if tag == NOTHING_YET_TAG:
+                Some(NothingYet)
+            else if tag == END_OF_INPUT_TAG:
+                Some(EndOfInput)
+            else if tag == CANCELLED_TAG:
+                Some(Received.Cancelled)
+            else:
+                None
+
+
+implements Stringable for ListenError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            ListenError.InvalidPort:
+                "a port is 1 to 65535; for a free port, use with_listener_on_any_port"
+            AddressInUse:
+                "another program, or an earlier run still exiting, is listening on this port"
+            AddressNotAvailable:
+                "this machine has no such address; listen on ANY_IPV4, or on one of its own addresses"
+            PermissionDenied:
+                "ports below 1024 need privileges: use 8080, behind a proxy"
+            ListenError.OutOfResources:
+                "no descriptor is left to listen with; close what is unused, or raise the open-file limit"
+            ListenError.OtherOs(number):
+                "operating system error ${number}"
+
+
+implements Stringable for ConnectError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            ConnectError.InvalidPort:
+                "a port is 1 to 65535"
+            Refused:
+                "nothing is listening on that port; start the server, or check the port"
+            Unreachable:
+                "no route reaches that address; check the address and the network"
+            ConnectError.TimedOut:
+                "no answer within the timeout; check that the server runs, or wait longer"
+            ConnectError.Cancelled:
+                "the task was cancelled while connecting"
+            ConnectError.OutOfResources:
+                "no descriptor, memory or thread is left to connect with; close what is unused, or raise the open-file limit"
+            ConnectError.OtherOs(number):
+                "operating system error ${number}"
+
+
+implements Stringable for ConnectionError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            Reset:
+                "the peer has gone: it reset or closed the connection"
+            ConnectionError.TimedOut:
+                "the peer did not take the bytes within the timeout; give it longer, or close the connection"
+            ConnectionError.OutOfResources:
+                "no thread or memory is left to wait with; serve fewer connections at once, or raise the thread limit"
+            ConnectionError.OtherOs(number):
+                "operating system error ${number}"
+
+
+---
+Listens on `port` of `address`, runs `body` with the listener, and closes it before
+returning. `ANY_IPV4` listens on every IPv4 interface; to serve IPv4 and IPv6, use two
+listeners.
+---
+func with_listener(
+    address: IpAddress,
+    port: Int,
+    body: scoped (Listener) -> Result[t, e],
+    on_error: pure (ListenError) -> e
+) -> Result[t, e]:
+    if (port < LOWEST_PORT).or(port > HIGHEST_PORT):
+        Err(on_error(ListenError.InvalidPort))
+    else:
+        listen_on(address, port, body, on_error)
+
+
+---
+As `with_listener`, on a free port the system chooses; read it with `local_port`.
+---
+func with_listener_on_any_port(
+    address: IpAddress,
+    body: scoped (Listener) -> Result[t, e],
+    on_error: pure (ListenError) -> e
+) -> Result[t, e]:
+    listen_on(address, ANY_PORT, body, on_error)
+
+
+private func listen_on(
+    address: IpAddress,
+    port: Int,
+    body: scoped (Listener) -> Result[t, e],
+    on_error: pure (ListenError) -> e
+) -> Result[t, e]:
+    opened ?= native_listen(address.to_string(), port)
+        .map_err(decode_listen_error)
+        .map_err(on_error)
+
+    outcome = body(Listener.Underlying(opened))
+    -- Bound because only a Void call can stand alone; a socket's close
+    -- releases the descriptor even when it reports a failure.
+    closed = native_close(opened)
+    outcome
+
+
+---
+Connects to `port` of `address`, waiting at most `timeout`, runs `body` with the
+connection, and closes it before returning.
+---
+func with_connection(
+    address: IpAddress,
+    port: Int,
+    timeout: Duration,
+    body: scoped (Connection) -> Result[t, e],
+    on_error: pure (ConnectError) -> e
+) -> Result[t, e]:
+    if (port < LOWEST_PORT).or(port > HIGHEST_PORT):
+        Err(on_error(ConnectError.InvalidPort))
+    else:
+        connect_to(address, port, timeout, body, on_error)
+
+
+private func connect_to(
+    address: IpAddress,
+    port: Int,
+    timeout: Duration,
+    body: scoped (Connection) -> Result[t, e],
+    on_error: pure (ConnectError) -> e
+) -> Result[t, e]:
+    opened ?= native_connect(address.to_string(), port, timeout.to_nanoseconds())
+        .map_err(decode_connect_error)
+        .map_err(on_error)
+
+    outcome = body(Connection.Underlying({ descriptor = opened, address = address, port = port }))
+    -- Bound as listen_on's close is.
+    closed = native_close(opened)
+    outcome
+
+
+---
+The port `listener` listens on: the one the system chose, for
+`with_listener_on_any_port`.
+---
+func local_port(listener: Listener) -> Int:
+    descriptor = match listener:
+        Listener.Underlying(descriptor): descriptor
+
+    match native_local_port(descriptor):
+        Ok(port):
+            port
+        Err(code):
+            fault(
+                "reading a listener's port failed with error ${other_os_number(code)}, which a listening socket does not report"
+            )
+
+
+---
+The address of `connection`'s peer, recorded at connect.
+---
+func peer_address(connection: Connection) -> IpAddress:
+    connection.socket().address
+
+
+---
+The port of `connection`'s peer, recorded at connect.
+---
+func peer_port(connection: Connection) -> Int:
+    connection.socket().port
+
+
+private func socket(connection: Connection) -> Socket:
+    match connection:
+        Connection.Underlying(held): held
+
+
+---
+Waits at most `timeout` for bytes from the peer, and returns up to 64 KiB of them.
+---
+func receive(connection: Connection, timeout: Duration) -> Result[Received, ConnectionError]:
+    reply ?= native_receive(connection.socket().descriptor, timeout.to_nanoseconds()).map_err(
+        decode_connection_error
+    )
+
+    match reply.decode_received():
+        Some(received):
+            Ok(received)
+        None:
+            fault(
+                "tcp.receive replied with ${reply.length()} bytes that are neither a chunk nor a tag"
+            )
+
+
+---
+Sends every byte of `data` within `timeout`, or fails with `TimedOut`. A send is
+never cancelled: its timeout bounds it.
+---
+func send(connection: Connection, data: Bytes, timeout: Duration) -> Result[Void, ConnectionError]:
+    native_send(connection.socket().descriptor, data.to_list(), timeout.to_nanoseconds()).map_err(
+        decode_connection_error
+    )
+
+
+---
+Tells the peer that no more bytes will come (a TCP FIN). Receiving goes on.
+---
+func finish_sending(connection: Connection) -> Void:
+    -- Bound because only a Void call can stand alone. It fails only when the
+    -- connection is already gone, which the next receive or send reports.
+    finished = native_finish_sending(connection.socket().descriptor)
+    void
+
+
+---
+Reads and discards what the peer still sends, until it finishes or `timeout`
+passes. It runs even in a cancelled task, so that a closing server's last
+response is not destroyed by a reset (RFC 9112, section 9.6).
+---
+func discard_input(connection: Connection, timeout: Duration) -> Void:
+    -- Bound as finish_sending's is: a peer that has gone has nothing to discard.
+    discarded = native_discard_input(connection.socket().descriptor, timeout.to_nanoseconds())
+    void

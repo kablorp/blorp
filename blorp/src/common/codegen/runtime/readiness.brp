@@ -1,15 +1,10 @@
--- The wait a cancellable read makes before each read(2) of a stream
--- (CONCURRENCY_PLAN.md, "Cancelling natives"): until the read will not block,
--- a cancel descriptor or a wake descriptor is readable, or a deadline passes.
--- The console's reads and terminal.read_input select it (`Readiness` in
--- system.brp). It is the one place where a read's wait differs by platform.
--- Every fragment that selects it calls it, so it is static. It comes after
--- CLOCK_HELPERS_RUNTIME, whose clock a deadline is on.
---
--- The line reads pass no wake descriptor and no deadline, so they wait with no
--- timeout and read no clock. terminal.read_input passes both
--- (TERMINAL_INPUT_PLAN.md, "read_input through the runtime's standard input").
-READINESS_RUNTIME: String =
+-- What a wait for a descriptor can end with, and how long its next sleep
+-- toward a deadline is: shared by the readable wait below and the writable one
+-- (WRITABILITY_RUNTIME), and emitted right before the first of them that a
+-- program selects (`WaitOutcomes` in system.brp). It was READINESS_RUNTIME's
+-- head, so a program that waits only to read emits the same C as before. It
+-- comes after CLOCK_HELPERS_RUNTIME, whose clock a deadline is on.
+WAIT_OUTCOMES_RUNTIME: String =
     raw
         |
         |#include <errno.h>
@@ -29,6 +24,22 @@ READINESS_RUNTIME: String =
         |const int64_t longest=(int64_t)BLORP_READINESS_LONGEST_SLEEP_SECONDS*BLORP_CLOCK_NANOSECONDS_PER_SECOND;
         |return left<0?0:left>longest?longest:left;
         |}
+        |
+
+
+-- The wait a cancellable read makes before each read(2) of a stream
+-- (CONCURRENCY_PLAN.md, "Cancelling natives"): until the read will not block,
+-- a cancel descriptor or a wake descriptor is readable, or a deadline passes.
+-- The console's reads, terminal.read_input, and tcp's receive and
+-- discard_input select it (`Readiness` in system.brp). It is the one place
+-- where a read's wait differs by platform. Every fragment that selects it
+-- calls it, so it is static. It comes right after WAIT_OUTCOMES_RUNTIME.
+--
+-- The line reads pass no wake descriptor and no deadline, so they wait with no
+-- timeout and read no clock. terminal.read_input passes both
+-- (TERMINAL_INPUT_PLAN.md, "read_input through the runtime's standard input").
+READINESS_RUNTIME: String =
+    raw
         |/* Waits until a read of `descriptor` will not block, `cancel` or `wake` is readable, or `deadline` has passed. A
         |   negative `cancel` or `wake` is none, and a NULL `deadline` is no timeout. A cancel wins over a wake, and a wake
         |   over input arriving with it. A sleep a signal interrupts, or the day's cap ends, waits again for what is left,
@@ -108,4 +119,39 @@ READINESS_RUNTIME: String =
         |}
         |}
         |#endif
+        |
+
+
+-- The wait a TCP connect or send makes while its socket cannot take more
+-- (NETWORKING_PLAN.md, section 2, "Job kinds"): until the socket is writable
+-- or has failed, a cancel descriptor is readable, or a deadline passes. A
+-- fragment of its own, after WAIT_OUTCOMES_RUNTIME and any READINESS_RUNTIME,
+-- so a program without networking emits the same C as before. As there, a
+-- cancel wins over readiness that arrives with it, a sleep rounds up and waits
+-- again for what is left, and a wait that fails otherwise is unknown. Every
+-- fragment that selects it calls it, so it is static.
+--
+-- It polls on both platforms. macOS's poll misses a FIFO writer's close and
+-- gives POLLNVAL for devices, which is why the readable wait selects there,
+-- but it watches a socket and a cancel pipe's byte as Linux's does, with no
+-- FD_SETSIZE limit: a probe on macOS 26 saw a connect's completion and its
+-- refusal, a full send buffer's timeout and its drain, and the cancel's byte.
+WRITABILITY_RUNTIME: String =
+    raw
+        |#include <poll.h>
+        |/* An error or hangup is ready too: the connect or send then reports it. */
+        |static enum blorp_readiness blorp_wait_writable(int descriptor,int cancel,const int64_t *deadline){
+        |if(descriptor<0)return BLORP_READINESS_UNKNOWN;
+        |for(;;){
+        |struct pollfd waits[2]={{descriptor,POLLOUT,0},{cancel,POLLIN,0}};
+        |const int timeout=deadline==NULL?-1:(int)((blorp_readiness_sleep(deadline)+999999)/1000000);
+        |const int found=poll(waits,2,timeout);
+        |if(found>0){
+        |if(waits[1].revents!=0)return BLORP_READINESS_CANCELLED;
+        |return (waits[0].revents&(POLLOUT|POLLERR|POLLHUP))!=0?BLORP_READINESS_READY:BLORP_READINESS_UNKNOWN;
+        |}
+        |if(found==0&&deadline!=NULL&&blorp_clock_now()>=*deadline)return BLORP_READINESS_TIMED_OUT;
+        |if(found<0&&errno!=EINTR)return BLORP_READINESS_UNKNOWN;
+        |}
+        |}
         |

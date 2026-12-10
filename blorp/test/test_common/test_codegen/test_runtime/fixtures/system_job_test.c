@@ -6,7 +6,11 @@
  *   system_job_test run CASE inplace|job DIR  prints the case's result, which must be the same in both modes, in a DIR
  *                                             of its own; on a fiber each case runs at least one job on a helper
  *   system_job_test scheduler_calls           checks sleep's and elapsed()'s calls, which ask their task's scheduler
- * Every thread the runtime starts is a helper, counted as it starts. */
+ *   system_job_test start_failures            checks that each tcp call on a fiber reports a helper that cannot start
+ *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
+ *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ * Every thread the runtime starts is a helper, counted as it starts. While `fail_starts` is set none starts, and while
+ * `withdraw_at_start` is set the next start first withdraws its helper's job. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -16,8 +20,12 @@
 /* Before the renaming macro below, so that it rewrites the runtime's calls and not this header's declaration. */
 #include <pthread.h>
 #include <stdatomic.h>
-static atomic_int helpers_started;
+#include <errno.h>
+static atomic_int helpers_started, fail_starts, withdraw_at_start;
+static void withdraw_handed(void *helper);
 static int counted_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
+    if (atomic_load(&fail_starts)) return EAGAIN;
+    if (atomic_exchange(&withdraw_at_start, 0)) withdraw_handed(argument);
     atomic_fetch_add(&helpers_started, 1);
     return pthread_create(thread, attributes, routine, argument);
 }
@@ -25,6 +33,7 @@ static int counted_pthread_create(pthread_t *thread, const pthread_attr_t *attri
 #include "system_job_runtime.c"
 #undef pthread_create
 #include <assert.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 
@@ -389,6 +398,61 @@ CASE(console_read_exact) {
     }
 }
 
+/* A loopback listener, the port it chose, and a connection to it made in place; the peer's end is accepted with
+ * plain sockets, and blocking. */
+static const int64_t SECOND = 1000000000;
+static const int64_t QUIET_NANOSECONDS = 10000000;
+static int64_t tcp_listener(struct blorp_string *loopback, int64_t *port) {
+    int64_t listener = -1, error = 0;
+    assert(blorp_tcp_listen(loopback, 0, &listener, &error) && blorp_tcp_local_port(listener, port, &error));
+    return listener;
+}
+static int tcp_accept(int64_t listener) {
+    struct pollfd waiting = {(int)listener, POLLIN, 0};
+    assert(poll(&waiting, 1, 5000) == 1);
+    const int peer = accept((int)listener, NULL, NULL);
+    assert(peer >= 0 && fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) & ~O_NONBLOCK) == 0);
+    return peer;
+}
+static void note_reply(uint8_t ok, probe_bytes reply, int64_t error) {
+    note_status(ok, error);
+    if (ok) {
+        note_bytes(reply);
+        blorp_list_drop_0_b(reply);
+    }
+}
+/* A connect, a quiet receive that waits, a send, an answer and the peer's end received, and a discard. */
+CASE(tcp) {
+    (void)directory;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    note("connect:");
+    note_status(blorp_tcp_connect_call(loopback, port, SECOND, &connection, &error), error);
+    const int peer = tcp_accept(listener);
+    probe_bytes reply = NULL, ping = bytes_of("ping", 4);
+    note(" quiet:");
+    uint8_t ok = blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error);
+    note_reply(ok, reply, error);
+    note(" send:");
+    note_status(blorp_tcp_send_call(connection, ping, SECOND, &error), error);
+    char heard[4];
+    assert(recv(peer, heard, sizeof heard, MSG_WAITALL) == 4 && send(peer, "pong", 4, 0) == 4 && shutdown(peer, SHUT_WR) == 0);
+    note(" answer:");
+    ok = blorp_tcp_receive_call(connection, SECOND, &reply, &error);
+    note_reply(ok, reply, error);
+    note(" end:");
+    ok = blorp_tcp_receive_call(connection, SECOND, &reply, &error);
+    note_reply(ok, reply, error);
+    note(" finish:");
+    note_status(blorp_tcp_finish_sending(connection, &error), error);
+    note(" discard:");
+    note_status(blorp_tcp_discard_input_call(connection, SECOND, &error), error);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_list_drop_0_b(ping);
+    blorp_string_release(loopback);
+}
+
 struct case_entry {
     const char *name;
     void (*run)(const char *directory);
@@ -397,7 +461,8 @@ struct case_entry {
 static const struct case_entry cases[] = {
     ENTRY(current_directory), ENTRY(process_find_program), ENTRY(fs_read_text), ENTRY(fs_read_bytes), ENTRY(fs_write),
     ENTRY(fs_entry_kind), ENTRY(fs_list_directory), ENTRY(fs_change_tree), ENTRY(fs_create_temporary_directory),
-    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact)};
+    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact),
+    ENTRY(tcp)};
 
 /* ---- on a fiber ------------------------------------------------------------------------------------------------- */
 
@@ -415,7 +480,6 @@ static void run_case(void *argument) {
 /* SLEEPERS fibers each sleep a millisecond on the real clock and start no helper. Under simulate a sleep takes exactly
  * its virtual time, which elapsed() reads, and the run far less real time. */
 enum { SLEEPERS = 1000, NANOSECONDS_PER_MILLISECOND = 1000000 };
-static const int64_t SECOND = 1000000000;
 static void sleep_for(int64_t nanoseconds) {
     int64_t error = 0;
     assert(blorp_clock_sleep_call(nanoseconds, &error) == BLORP_FS_SUCCEEDED);
@@ -443,10 +507,97 @@ static int scheduler_calls(void) {
     return blorp_memory_finish(0);
 }
 
+/* ---- network jobs that cannot start (NETWORKING_PLAN.md, section 6) ------------------------------------------------ */
+
+/* With no helper able to start, each tcp call that would wait on one fails with OutOfResources and the program goes on;
+ * once one can, the next call runs. Its connection is made in place, before any helper exists, so no idle helper
+ * takes the jobs. */
+static void network_jobs_without_helpers(void *argument) {
+    (void)argument;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, refused = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
+    const int peer = tcp_accept(listener);
+    probe_bytes reply = NULL, data = bytes_of("data", 4);
+    atomic_store(&fail_starts, 1);
+    assert(!blorp_tcp_connect_call(loopback, port, SECOND, &refused, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    error = 0;
+    assert(!blorp_tcp_send_call(connection, data, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    error = 0;
+    assert(!blorp_tcp_discard_input_call(connection, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    error = 0;
+    assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    atomic_store(&fail_starts, 0);
+    assert(atomic_load(&helpers_started) == 0);
+    assert(blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && reply->length == 1 && reply->values[0] == BLORP_TCP_NOTHING_YET);
+    assert(atomic_load(&helpers_started) == 1);
+    blorp_list_drop_0_b(reply);
+    blorp_list_drop_0_b(data);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_string_release(loopback);
+}
+
+/* ---- network jobs a cancel withdraws (FIBERS_PLAN.md, "Cancellation") ------------------------------------------- */
+
+/* The outcome a canceller ends a withdrawn job's wait with, which is neither of the pool's; landing 5e defines its
+ * own. */
+enum { CANCELLER_OUTCOME = BLORP_BLOCKING_NOT_STARTED + 1 };
+/* As a canceller that reaches a job between its hand-off and its helper's taking it: withdraws the job `argument`, a
+ * helper whose thread is about to start, holds, and ends its wait. The helper then starts with no job, and idles. */
+static void withdraw_handed(void *argument) {
+    struct blorp_helper *const helper = argument;
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    struct blorp_blocking_job *const job = helper->handed;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    assert(job != NULL && blorp_blocking_cancel(job) == BLORP_CANCEL_WITHDRAWN);
+    assert(blorp_wait_end(job->waiter, job->generation, CANCELLER_OUTCOME) == BLORP_WAIT_WOKEN);
+}
+/* Each starts the program's first helper, so each runs in a process of its own: no idle helper takes its job. */
+static void withdrawn_connect(void *argument) {
+    (void)argument;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    atomic_store(&withdraw_at_start, 1);
+    assert(!blorp_tcp_connect_call(loopback, port, SECOND, &connection, &error) && error == BLORP_TCP_CANCELLED);
+    assert(blorp_tcp_close(listener, &error));
+    blorp_string_release(loopback);
+}
+/* The peer sends nothing, so the look after the withdrawn wait finds nothing either. */
+static void withdrawn_receive(void *argument) {
+    (void)argument;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
+    const int peer = tcp_accept(listener);
+    probe_bytes reply = NULL;
+    atomic_store(&withdraw_at_start, 1);
+    assert(blorp_tcp_receive_call(connection, SECOND, &reply, &error));
+    assert(reply->length == 1 && reply->values[0] == BLORP_TCP_RECEIVE_CANCELLED);
+    blorp_list_drop_0_b(reply);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_string_release(loopback);
+}
+
+/* Runs `body` as a task, and then the strict leak check. */
+static int on_a_fiber(void (*body)(void *argument)) {
+    struct blorp_task task;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &task, body, NULL);
+    blorp_scope_wait(&scope);
+    return blorp_memory_finish(0);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     blorp_blocking_start();
     if (argc == 2 && strcmp(argv[1], "scheduler_calls") == 0) return scheduler_calls();
+    if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
     if (argc == 2 && strcmp(argv[1], "cases") == 0) {
         for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);
         return 0;

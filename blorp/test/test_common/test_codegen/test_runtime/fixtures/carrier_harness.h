@@ -47,10 +47,18 @@ void blorp_kernel_queue(struct blorp_fiber *fiber) {
     push(&carriers[task->carrier], fiber);
 }
 
+/* Starts an idle wait that is not in static storage; one that cannot start stops the probe. */
+static void start_idle(struct blorp_idle *idle) {
+    const char *step = NULL;
+    const int code = blorp_idle_start(idle, &step);
+    if (code == 0) return;
+    fprintf(stderr, "cannot start an idle wait: %s failed: %s\n", step, strerror(code));
+    abort();
+}
 static void use_carriers(int count) {
     assert(count >= 1 && count <= MAX_CARRIERS);
     carrier_count = count;
-    for (int index = 0; index < count; index++) blorp_idle_init(&carriers[index].idle);
+    for (int index = 0; index < count; index++) start_idle(&carriers[index].idle);
 }
 static void task_entry(void *argument) {
     struct task *const task = argument;

@@ -7,8 +7,9 @@ formula and reserve. Keith read NW7's memory threshold as a cost per
 connection on 2026-12-10, so landing 8 does not come before N5
 ("Decisions"). The same day Keith put network code under
 `standard_library/network/`, `http` included (NW6), and revision 5
-answered a proposal for receive helpers ("Reviews"). N1 is done
-("Landings"). Next: N2.
+answered a proposal for receive helpers ("Reviews"). N1 and N2 are done
+("Landings"). Next: N3, which waits for 5e, 5g and 5k, and N4, which waits
+for 5e.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -446,6 +447,13 @@ each result says what happened:
   decision 6 delivers a buffered console line. Only then does it give
   `Cancelled`. It is never `EndOfInput`, so a cut-off stream is never
   taken for a finished one.
+- **An obligation on 5f.** The pool withdraws a handed job of any kind.
+  For connect and receive, a withdrawal gives `Cancelled`. A send or
+  `discard_input` has no `Cancelled`, so N2 stops the program with a named
+  defect if one is withdrawn. Nothing cancels a native before 5f
+  (FIBERS_PLAN: 5e's "Natives are not cancelled yet"), so it cannot happen
+  today. 5f's cancel path must not withdraw a
+  `FallibleBlocking(Unbounded)` job, and must test that it does not.
 - `send` and `discard_input` are not cancelled, and their timeouts bound
   them. This is so a drain finishes the responses it owes (§5).
 
@@ -458,10 +466,10 @@ scope, never a magic 0.
 | Operation | Kind | How it waits |
 | --- | --- | --- |
 | listen (`socket`, `bind`, `listen`), close | `InPlace` | None of them waits: with no `SO_LINGER`, a socket's close returns at once. So neither needs a helper (§6). |
-| connect | `Cancellable("blorp_tcp_connect_body")` | For writability, with the timeout as the deadline. |
-| receive | `Cancellable("blorp_tcp_receive_body")` | It tries a nonblocking `recv` first, and waits for readability only if nothing is buffered. So a cancel can never drop bytes the kernel holds, though "cancel wins" in the shared wait. |
-| send | `Unbounded` | For writability, with the timeout as the deadline for the whole send. |
-| `discard_input` | `Unbounded` | For readability, with the timeout as the deadline. |
+| connect | `FallibleBlocking(Cancellable("blorp_tcp_connect_body"))` | For writability, with the timeout as the deadline. |
+| receive | `TcpReceiveOnFiber` | The fiber tries a nonblocking read first. Only if nothing is buffered does a helper wait for readability, in a job that only waits. The fiber then reads, with one allocation sized by `FIONREAD`, at most 64 KiB. On a cancel it reads once more, so bytes the kernel holds come before `Cancelled`. The helper allocates nothing, and no buffer is held across the wait. |
+| send | `FallibleBlocking(Unbounded)` | For writability, with the timeout as the deadline for the whole send. |
+| `discard_input` | `FallibleBlocking(Unbounded)` | For readability, with the timeout as the deadline. |
 | `finish_sending`, `local_port`, `peer_address`, `peer_port` | `InPlace` | `shutdown` and `getsockname` never wait, and the peer is in the record. |
 
 **Two parts are not table rows.**
@@ -469,7 +477,14 @@ scope, never a magic 0.
   scheduler native (§3), which submits it as a `Cancellable` job.
 - **The writability wait** (`blorp_wait_writable`) is a new fragment of
   its own, beside `READINESS_RUNTIME`. So programs without networking keep
-  identical C.
+  identical C. It uses `poll` on both platforms: it watches only a socket
+  and the cancel pipe's data, never a FIFO's close, which is what the
+  readable wait needs `select` for on macOS.
+
+**How an address reaches C.** `IpAddress` has no accessors, so the listen
+and connect natives take its canonical text, which `inet_pton` reads as
+`AF_INET` or `AF_INET6`. N3's accept needs the reverse direction, which is
+N3's to design.
 
 **Choices this plan makes,** which Keith may overturn:
 - **Every socket is nonblocking and close-on-exec from its creation.**
@@ -725,8 +740,16 @@ The accept and each send in progress hold a helper too.
   - **For a `tcp` job, every failure on that path reports instead of
     aborting:** `calloc` in `blorp_blocking_choose`, the cancel pipe and
     its `fcntl`, the `pthread_attr_*` calls, `pthread_sigmask`,
-    `blorp_idle_init` and `pthread_create`. The submit then returns a
-    status.
+    `blorp_idle_init` and `pthread_create`. The job's wait then ends as
+    not started, and its native fails with `OutOfResources`.
+  - **Which jobs may.** Only a `FallibleBlocking` job, whose kind never
+    counts against the cap. So a failed start never has a place under the
+    cap to give back. Check's types make a `Bounded` or `FileRead` job that
+    reports a failed start unrepresentable.
+  - **The start state.** While a helper's thread is being started outside
+    the lock, the helper is on no list. So no other job is handed a helper
+    whose thread may never run. A cancel that frees it meanwhile marks it,
+    and its starter makes it idle, or retires it, once the start settles.
   - **The undo runs under the pool's lock.** It withdraws the job if it is
     still handed to the helper, and takes it back out of `bounded` if it
     was counted. It also removes the helper from the pool, from its job or
@@ -814,8 +837,10 @@ sets the ceiling there at 65,401.
 
 **What SN1 did not test.** Its harness reads `pids.max` at the root of
 the cgroup it sees, which in a container is the container's own. The
-own-cgroup lookup above, and the pure pool's deduction, are N2's, and N2
-tests them.
+own-cgroup lookup above, and the pure pool's deduction, are N3's, and N3
+tests them. The formula lands with `connection_ceiling` and `serve`, its
+only user, as the landings table has it. Revision 4 gave them to N2. That
+was corrected by the coordinator on 2026-12-10, when N2 began.
 
 **What the formula does not see.** N2's soft fail (above) is the backstop
 for each:
@@ -1429,7 +1454,9 @@ arm's throughput falls with N, and the poller's does not.
 
 ### What N2 takes from it
 
-- **§6's formula,** with `BLORP_CONNECTION_RESERVE` at 128.
+- **§6's formula,** with `BLORP_CONNECTION_RESERVE` at 128. N3, not N2,
+  implements it, with `connection_ceiling` (§6, "What SN1 did not
+  test").
 - **No receive buffer held across the wait.** Allocate it after
   readiness, or free it before the wait. Held, it costs 64 KiB of every
   idle connection under huge pages "always", which is Docker Desktop's
@@ -1502,21 +1529,28 @@ typing rules.
 | --- | --- | --- | ---: | ---: |
 | SN1 | the spike | 5c, landed | none | none |
 | N1 | `network/ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
-| N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,300) |
+| N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,750) |
 | N3 | `serve`, `serve_at` and `connection_ceiling`: the `tcp.accept_each` native through specialize, own, verify and emit, as `FiberEach` goes; admission, the ceiling, accept's errors and the drain; the fallible fiber create and scope start; the capture diagnostic | N2, 5e, 5g, and 5k under NW4 | +780 (+940) | +950 (+1,150) |
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
 | N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
 | 8 | readiness I/O, only if NW7 says so | SN1, N3 | `CONCURRENCY_PLAN.md`'s own | |
 
 **Ceilings.** The line ceilings come from uncompiled sketches. Under
-AGENTS.md, passing one stops the landing for a growth audit. N3's estimate
+AGENTS.md, passing one stops the landing for a growth audit.
+- **N2's test ceiling,** two coordinator corrections (2026-12-10). The
+  growth is correctness coverage: a C peer for the e2e suite (133 lines),
+  since nothing in N2 can accept, and the direct-C suites for a failed
+  helper start and its race with a cancel.
+  - **1,300 to 1,700,** when N2 measured +1,596.
+  - **1,700 to 1,750,** when the review's tests (+119 lines) brought it to
+    +1,715. N3's estimate
 is set from 5g's: +470 production lines for `concurrently`, whose native
 goes through the same phases.
 
 **Order.**
 - **N1** can land at any time, beside landing 5.
 - **N2** needs SN1, and nothing that has not landed: `Cancellable` bodies
-  exist, though nothing cancels them before 5e.
+  exist, though nothing cancels them before 5f.
 - **N3** waits for 5e, 5g and 5k, since its free-port tests race a lent
   listener (NW4).
 - **N4** waits for 5e, and for N3 only for its e2e test.
@@ -1540,13 +1574,75 @@ importers:
   N4, by fragment selection, as 5c1 held programs without fibers. The
   writability wait is a fragment of its own for that reason. The e2e
   corpus is compared to show it.
+  - **One exception, Keith's (2026-12-10, "One shared pool"):** N2's
+    soft fail lives in the blocking pool that every fiber program emits.
+    So fiber programs without networking gain its start state, 201 lines
+    of C, with no change in behaviour. One start protocol is
+    simpler and safer than a network-only copy of the pool's start code.
+    Programs without fiber blocks still emit identical C.
 - **Importers.** A hello world that imports `network/tcp` pays at most
-  10,000 more compile allocations. One that imports `network/http_server`
+  36,000 more compile allocations. One that imports `network/http_server`
   pays at most 45,000 (`http` alone is +31,744, `WEB_FOUNDATIONS_PLAN.md`).
+  - **Keith, 2026-12-10 ("Raise it; split Duration"):** tcp's ceiling
+    was 10,000, which left out the modules tcp must import. N2 measured
+    +34,598: `time`, for `Duration`, is +20,587, `ip_address` +7,279, and
+    tcp's own share +6,674. Moving `Duration` out of `time.brp` is its own
+    change, which would cut about 20,000 from every importer of
+    `Duration`.
+  - **N5's 45,000** was set the same way, and `http` and tcp together
+    already pass it. N5 sets its ceiling again from measurement before
+    it starts.
 - **N5 reports, but holds to no ceiling,** requests per second and
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**N2's results** (2026-12-10):
+- **Lines:**
+  - production +1,275, against a ceiling of 1,350;
+  - tests +1,715, against 1,750 after two corrections ("Ceilings");
+  - docs +97.
+- **Cost** (`self-compile-cost`, 3 rounds, from `120e98476`): allocations
+  +0.0000% and retired instructions +0.0225%, both on the fixed inputs,
+  with the compiler's C identical. The importer ceiling, 36,000, holds at
+  +34,602 compile allocations for a hello world that imports
+  `network/tcp`. A `with_connection` program compiles with 133,855.
+- **C:**
+  - the 696 e2e fixtures without fiber blocks are identical;
+  - the 18 fiber fixtures gain the pool's start state, 201 lines each
+    (Keith's "One shared pool").
+- **Gates:**
+  - the format check;
+  - the tcp and ip_address suites, 10 of 10 and 11 of 11;
+  - platform e2e, 837 of 837;
+  - the runtime's TSan suite;
+  - and on mac-studio, the linux-arm64 clang and gcc lanes and TSan.
+- **Bites,** each caught by a test:
+  - buffered bytes dropped on a cancel;
+  - `EndOfInput` given for a cancel;
+  - a failed helper start that aborts;
+  - a send deadline that restarts after a partial write;
+  - a descriptor leaked on an `Err` body;
+  - `SO_NOSIGPIPE` removed;
+  - a withdrawn wait reported as `OutOfResources`;
+  - settle's idle push removed;
+  - retire's settled check removed;
+  - a failed idle start that aborts.
+- **Choices N2 made:**
+  - receive reads on its fiber (`TcpReceiveOnFiber`), so helpers allocate
+    nothing and the per-thread arenas' cost ("SN1 results") does not
+    arise;
+  - the start state (§6);
+  - typed soft-failing kinds (§6);
+  - addresses as text (§2).
+- **Review:** soundness, on Opus:
+  - first round: 0 blockers, 5 should-fixes and 6 nits, all taken. The
+    should-fix that mattered: once 5f cancels natives, a withdrawn connect
+    or receive would have failed with `OutOfResources` instead of
+    `Cancelled`.
+  - second round, on the fixes: 0 blockers, 0 should-fixes and 4 nits,
+    all taken. Each job kind now has one name, and the receive wait names
+    no body it does not run.
 
 **N1's results** (2026-12-10):
 - **Lines:** `network/ip_address.brp` 389, against a ceiling of 400;
@@ -1580,7 +1676,7 @@ also run TSan.
   - every refused form: a leading zero, five parts, 256, `:::`, two `::`,
     a zone, and an IPv4 tail in the wrong place.
 - **N2 in direct C,** as 4c's suites link the blocking runtime, since
-  nothing cancels a native before 5e and nothing accepts before N3:
+  nothing cancels a native before 5f and nothing accepts before N3:
   - the receive body: data sent before a cancel is delivered, then
     `Cancelled`; `NothingYet` at a short deadline; `EndOfInput` on a FIN;
   - the connect body: `Cancelled`, and its deadline;

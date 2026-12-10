@@ -1429,7 +1429,12 @@ brief's §1 to §3; split from 5d, see "5d's split").
     soft limit, and the children it starts inherit the raised limit. Each
     child gets back the soft limit the program started with, as Go
     restores it, in the child setup that 5f's launches change (moved from
-    "5c1 results" on 2026-12-09).
+    "5c1 results" on 2026-12-09);
+  - the networking plan's N2 obligation (2026-12-10). The cancel path must
+    not withdraw a `FallibleBlocking(Unbounded)` job, a tcp send or
+    `discard_input`, which have no `Cancelled` and stop the program with a
+    named defect if withdrawn. A test shows that it does not
+    (`NETWORKING_PLAN.md`, §2, "Cancellation").
 - **The seed** (2026-12-07). `process.capture` cannot lose `timeout_ms` in
   place: a label has one contract (`validate_builtin_body`,
   `signatures.brp:818`), and since `blorp run` (`67dd91df9`) the seed reads

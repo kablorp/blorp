@@ -2052,8 +2052,8 @@ func main() -> Int:
 
 Blorp has twelve permission names: `Console`, `Terminal`, `FileRead`,
 `FileWrite`, `Network`, `Process`, `Environment`, `Clock`, `Random`,
-`AudioOutput`, `AudioInput`, and `Foreign` (`Network`, `AudioInput`, and
-`Foreign` are reserved for future operations).
+`AudioOutput`, `AudioInput`, and `Foreign` (`AudioInput` and `Foreign` are
+reserved for future operations).
 
 - **`allow P1, P2:`** grants the listed permissions to its indented block. It may
   appear as a statement, a binding or `?=` right-hand side, an `if` or `match`
@@ -2579,6 +2579,9 @@ RFC 9112 HTTP/1.1 requests from the bytes a connection has delivered, a part at
 a time, with a rejection and a status for each fault, and writes the response as
 bytes, with the framing, `connection` and `date` fields the RFCs make easy to get
 wrong.
+The [`network/tcp` module](standard_library/README.md#tcp) connects to TCP ports
+and listens on them in scopes that close the socket, and sends and receives `Bytes`
+with a timeout on every wait; its scopes need `Network`.
 
 The library is ordinary Blorp under [`standard_library/`](standard_library/).
 `_base.brp` declares the builtin types `Int`, `UInt8`, `Int32`, `Float`,

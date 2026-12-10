@@ -1,0 +1,145 @@
+-- What a TCP program finds with no peer but its own listeners: invalid ports,
+-- a port in use, a refused connect, an IPv6 listener that IPv4 cannot reach,
+-- and the descriptors each scope closes, whether its body succeeds or fails.
+-- A connect to a listener of its own completes, since the system accepts it
+-- into the listener's backlog.
+import:
+    console/output: print
+    files/list: list_directory
+    list: List methods
+    network/ip_address: ANY_IPV6, LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Listener,
+        ListenError,
+        local_port,
+        with_connection,
+        with_listener,
+        with_listener_on_any_port
+    path: to_path
+    time: Duration, seconds
+
+
+private PATIENCE: Duration = seconds(5)
+
+
+-- The descriptors this process holds, from /dev/fd. The listing's own
+-- descriptor is among them each time.
+func open_descriptors() -> Int:
+    match "/dev/fd".to_path():
+        Ok(path):
+            match list_directory(path):
+                Ok(entries): entries.length()
+                Err(_): -1
+        Err(_):
+            -1
+
+
+pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+pure func connect_text(error: ConnectError) -> String:
+    "${error}"
+
+
+pure func outcome_text(outcome: Result[String, String]) -> String:
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+func listen_on(port: Int) -> String:
+    listened = with_listener(
+        LOOPBACK_IPV4,
+        port,
+        func(listener: Listener) -> Result[String, String]: Ok("listening"),
+        listen_text
+    )
+
+    "listen on ${port}: ${listened.outcome_text()}"
+
+
+func connect_to(port: Int) -> Result[String, String]:
+    with_connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        func(connection: Connection) -> Result[String, String]: Ok("connected"),
+        connect_text
+    )
+
+
+func listen_again(listener: Listener) -> Result[String, String]:
+    with_listener(
+        LOOPBACK_IPV4,
+        listener.local_port(),
+        func(again: Listener) -> Result[String, String]: Ok("listening twice"),
+        listen_text
+    )
+
+
+-- A port no one listens on: one the system chose for a listener now closed.
+func closed_port() -> Int:
+    chosen = with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[Int, String]: Ok(listener.local_port()),
+        listen_text
+    )
+
+    chosen.get_or(0)
+
+
+func ipv4_to_ipv6(listener: Listener) -> Result[String, String]:
+    connect_to(listener.local_port())
+
+
+-- Opens a listener and a connection to it whose body fails, and a listener
+-- whose body fails, and reports whether the descriptors held before are held
+-- after.
+func scopes_close(before: Int) -> String:
+    connected = with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[String, String]: with_connection(
+            LOOPBACK_IPV4,
+            listener.local_port(),
+            PATIENCE,
+            func(connection: Connection) -> Result[String, String]: Err("the body failed"),
+            connect_text
+        ),
+        listen_text
+    )
+
+    after_connection = open_descriptors()
+
+    listened = with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[String, String]: Err("the body failed"),
+        listen_text
+    )
+
+    after_listener = open_descriptors()
+
+    held = if (after_connection == before).and(after_listener == before):
+        "none left open"
+    else:
+        "${before}, ${after_connection}, ${after_listener}"
+
+    "${connected.outcome_text()}; ${listened.outcome_text()}; descriptors: ${held}"
+
+
+func main() -> Int:
+    allow Network, Console, FileRead:
+        print(listen_on(0))
+        print(listen_on(65536))
+        print("connect to 0: ${connect_to(0).outcome_text()}")
+        print("connect to 70000: ${connect_to(70000).outcome_text()}")
+        on_any_port = with_listener_on_any_port(LOOPBACK_IPV4, listen_again, listen_text)
+        print("listen on a port in use: ${on_any_port.outcome_text()}")
+        print("connect to a closed port: ${connect_to(closed_port()).outcome_text()}")
+        ipv6 = with_listener_on_any_port(ANY_IPV6, ipv4_to_ipv6, listen_text)
+        print("connect over IPv4 to an IPv6 listener: ${ipv6.outcome_text()}")
+        print(scopes_close(open_descriptors()))
+
+    0

@@ -470,9 +470,11 @@ done.
   - **Layout:** network code lives under `standard_library/network/`
     (Keith, 2026-12-10); `http` moved there as `network/http`.
   - **N1 done:** `network/ip_address`, addresses as values (2026-12-10).
-  - **Next:** N2, the TCP natives and their scopes.
-    N3 waits for 5e, 5g and 5k; N4 for 5e, and for N3 only for its e2e
-    test.
+  - **N2 done:** `network/tcp`, the TCP natives and scopes, and `Network`
+    made live (2026-12-10). It leaves 5f an obligation: never withdraw a
+    send or `discard_input` job (the plan's §2, "Cancellation").
+  - **Next:** N3 (`serve`) and N4 (`termination`). N3 waits for 5e, 5g
+    and 5k; N4 for 5e, and for N3 only for its e2e test.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

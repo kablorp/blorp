@@ -659,7 +659,7 @@ static void *take_items(void *argument) {
     return NULL;
 }
 static int idle_race(void) {
-    blorp_idle_init(&items_idle);
+    start_idle(&items_idle);
     uint64_t random = RANDOM_SEED;
     pthread_t waiter;
     watch();
@@ -689,7 +689,7 @@ static void *idle_once(void *argument) {
     return NULL;
 }
 static int idle_sleeps(void) {
-    blorp_idle_init(&items_idle);
+    start_idle(&items_idle);
     pthread_t idler;
     pthread_create(&idler, NULL, idle_once, NULL);
     while (atomic_load(&items_taken) == 0) {}

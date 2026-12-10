@@ -1,0 +1,363 @@
+-- The C half of standard_library/network/tcp.brp (NETWORKING_PLAN.md, section
+-- 2). A native reports a failure as an Int code that the module decodes: a
+-- kind its error union names has the positive code below, and any other errno
+-- is sent negated, so OtherOs keeps the platform's own number, as does a kind
+-- the operation's union lacks (the BLORP_TCP_*_KINDS masks, as fs.brp's). The
+-- codes agree with the library only by the tests that name each as a literal.
+--
+-- An address crosses as the text IpAddress writes: dotted decimal, or RFC
+-- 5952's form, which inet_pton reads as AF_INET or AF_INET6. IpAddress writes
+-- `:` only in IPv6 text, so the text reads as exactly one of them.
+--
+-- No network helper allocates. A connect, send or discard job waits on its
+-- helper with its buffers on the stack, and receive reads on the fiber, around
+-- a job that only waits (tcp_receive_call_runtime in native_jobs.brp). So no
+-- helper touches a malloc arena of its own (NETWORKING_PLAN.md, "What N2 takes
+-- from it").
+
+
+import:
+    ./list: list_root_allocation
+
+
+-- Emitted once, however many tcp operations a program calls, after the fs
+-- helpers, whose codes and OtherOs it uses, and the process helpers, whose
+-- fork lock and private descriptors its sockets take. Not every operation calls
+-- every function, so they have external linkage, as fs's helpers do.
+TCP_HELPERS_RUNTIME: String =
+    raw
+        |
+        |#include <arpa/inet.h>
+        |#include <netinet/in.h>
+        |#include <netinet/tcp.h>
+        |#include <sys/ioctl.h>
+        |#include <sys/socket.h>
+        |enum {
+        |BLORP_TCP_RESET=1,BLORP_TCP_TIMED_OUT=2,BLORP_TCP_OUT_OF_RESOURCES=3,BLORP_TCP_REFUSED=4,BLORP_TCP_UNREACHABLE=5,
+        |BLORP_TCP_CANCELLED=6,BLORP_TCP_ADDRESS_IN_USE=7,BLORP_TCP_ADDRESS_NOT_AVAILABLE=8,BLORP_TCP_PERMISSION_DENIED=9
+        |};
+        |/* Bit BLORP_TCP_<name> is set when an operation's error union names that kind: ListenError, ConnectError and
+        |   ConnectionError. */
+        |#define BLORP_TCP_KIND(name) (UINT32_C(1)<<BLORP_TCP_##name)
+        |enum {
+        |BLORP_TCP_LISTEN_KINDS=BLORP_TCP_KIND(ADDRESS_IN_USE)|BLORP_TCP_KIND(ADDRESS_NOT_AVAILABLE)
+        |    |BLORP_TCP_KIND(PERMISSION_DENIED)|BLORP_TCP_KIND(OUT_OF_RESOURCES),
+        |BLORP_TCP_CONNECT_KINDS=BLORP_TCP_KIND(REFUSED)|BLORP_TCP_KIND(UNREACHABLE)|BLORP_TCP_KIND(TIMED_OUT)
+        |    |BLORP_TCP_KIND(CANCELLED)|BLORP_TCP_KIND(OUT_OF_RESOURCES),
+        |BLORP_TCP_CONNECTION_KINDS=BLORP_TCP_KIND(RESET)|BLORP_TCP_KIND(TIMED_OUT)|BLORP_TCP_KIND(OUT_OF_RESOURCES)
+        |};
+        |/* The errno's kind if the mask `named` includes it, else the errno negated, as OtherOs keeps it. */
+        |int64_t blorp_tcp_error(int number,uint32_t named){
+        |int code;
+        |switch(number){
+        |case ECONNRESET:case EPIPE:code=BLORP_TCP_RESET;break;
+        |case ETIMEDOUT:code=BLORP_TCP_TIMED_OUT;break;
+        |case EMFILE:case ENFILE:case ENOBUFS:case ENOMEM:code=BLORP_TCP_OUT_OF_RESOURCES;break;
+        |case ECONNREFUSED:code=BLORP_TCP_REFUSED;break;
+        |case ENETUNREACH:case EHOSTUNREACH:code=BLORP_TCP_UNREACHABLE;break;
+        |case EADDRINUSE:code=BLORP_TCP_ADDRESS_IN_USE;break;
+        |case EADDRNOTAVAIL:code=BLORP_TCP_ADDRESS_NOT_AVAILABLE;break;
+        |case EACCES:code=BLORP_TCP_PERMISSION_DENIED;break;
+        |default:return blorp_fs_other_os_code(number);
+        |}
+        |return (named&(UINT32_C(1)<<code))!=0?code:blorp_fs_other_os_code(number);
+        |}
+        |/* Either family's address, written and read through its own member, so no cast aliases one as another. */
+        |union blorp_tcp_address {
+        |    struct sockaddr any;
+        |    struct sockaddr_in v4;
+        |    struct sockaddr_in6 v6;
+        |};
+        |/* `text` and `port`, 0 to 65535, which the library checks, as the socket calls take them; returns its length. */
+        |socklen_t blorp_tcp_address(const struct blorp_string *text,int64_t port,union blorp_tcp_address *address){
+        |memset(address,0,sizeof *address);
+        |if(inet_pton(AF_INET,text->bytes,&address->v4.sin_addr)==1){
+        |address->v4.sin_family=AF_INET;
+        |address->v4.sin_port=htons((uint16_t)port);
+        |return (socklen_t)sizeof address->v4;
+        |}
+        |if(inet_pton(AF_INET6,text->bytes,&address->v6.sin6_addr)==1){
+        |address->v6.sin6_family=AF_INET6;
+        |address->v6.sin6_port=htons((uint16_t)port);
+        |return (socklen_t)sizeof address->v6;
+        |}
+        |/* The library and this runtime ship together, so other text is a defect, never an outcome. */
+        |(void)fprintf(stderr,"blorp: tcp runtime defect: an address that IpAddress never writes\n");
+        |abort();
+        |}
+        |/* A TCP socket of `family`, nonblocking and close-on-exec from its creation, and above stderr, as the pool's pipes
+        |   are; -1 with errno, and nothing left open, when it cannot be made. Linux sets both flags as it makes the socket.
+        |   macOS makes it under the fork lock's read side, as blorp_process_pipe does, so no child forked meanwhile
+        |   inherits it, and sets SO_NOSIGPIPE, so a send to a peer that has gone is EPIPE and never SIGPIPE. */
+        |int blorp_tcp_socket(int family){
+        |#if defined(__APPLE__)
+        |blorp_process_fork_lock_read();
+        |const int descriptor=blorp_process_private(socket(family,SOCK_STREAM,0));
+        |/* Kept before the unlock, which may change errno, as blorp_process_pipe keeps it. */
+        |const int made=descriptor<0?errno:0;
+        |blorp_process_fork_lock_release();
+        |if(descriptor<0){errno=made;return -1;}
+        |const int on=1;
+        |const int flags=fcntl(descriptor,F_GETFL);
+        |if(flags<0||fcntl(descriptor,F_SETFL,flags|O_NONBLOCK)!=0||setsockopt(descriptor,SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on)!=0){
+        |const int number=errno;
+        |(void)close(descriptor);
+        |errno=number;
+        |return -1;
+        |}
+        |return descriptor;
+        |#else
+        |const int descriptor=socket(family,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        |return descriptor>=0&&descriptor<BLORP_PROCESS_PRIVATE_FD?blorp_process_private(descriptor):descriptor;
+        |#endif
+        |}
+        |/* The flags of every send: Linux's MSG_NOSIGNAL, as macOS's sockets carry SO_NOSIGPIPE. */
+        |#if defined(__APPLE__)
+        |enum {BLORP_TCP_SEND_FLAGS=0};
+        |#else
+        |enum {BLORP_TCP_SEND_FLAGS=MSG_NOSIGNAL};
+        |#endif
+        |
+
+
+-- A listener, with SO_REUSEADDR, as Go and Rust's standard library set on Unix,
+-- so a restarted server listens again at once, and a backlog of SOMAXCONN. An
+-- IPv6 listener sets IPV6_V6ONLY, so that ANY_IPV6 means the same on macOS and
+-- Linux. A port of 0 is bind(2)'s own: the system chooses a free one.
+TCP_LISTEN_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_listen(const struct blorp_string *text,int64_t port,int64_t *listener,int64_t *error){
+        |union blorp_tcp_address address;
+        |const socklen_t length=blorp_tcp_address(text,port,&address);
+        |const int descriptor=blorp_tcp_socket(address.any.sa_family);
+        |if(descriptor<0){*error=blorp_tcp_error(errno,BLORP_TCP_LISTEN_KINDS);return BLORP_FS_FAILED;}
+        |const int on=1;
+        |int failed=setsockopt(descriptor,SOL_SOCKET,SO_REUSEADDR,&on,sizeof on)!=0;
+        |if(!failed&&address.any.sa_family==AF_INET6)failed=setsockopt(descriptor,IPPROTO_IPV6,IPV6_V6ONLY,&on,sizeof on)!=0;
+        |if(!failed)failed=bind(descriptor,&address.any,length)!=0||listen(descriptor,SOMAXCONN)!=0;
+        |if(failed){
+        |const int number=errno;
+        |(void)close(descriptor);
+        |*error=blorp_tcp_error(number,BLORP_TCP_LISTEN_KINDS);
+        |return BLORP_FS_FAILED;
+        |}
+        |*listener=descriptor;
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- With no SO_LINGER, a socket's close never waits. A close is not retried
+-- after EINTR: Linux has already released the descriptor, and a retry could
+-- close another one.
+TCP_CLOSE_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_close(int64_t descriptor,int64_t *error){
+        |if(close((int)descriptor)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- A connected socket with TCP_NODELAY, as Go sets, since a server writes whole
+-- responses. Its job's body waits for the connect beside the cancel, which is
+-- -1 in place, until the deadline. A cancel, the deadline or a failure closes
+-- the socket it made. A connect that a signal interrupts goes on, as one in
+-- progress does. When the wait could not watch the socket, SO_ERROR may still
+-- be 0, so getpeername says whether it connected.
+TCP_CONNECT_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_connect_body(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error,int cancel){
+        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+        |union blorp_tcp_address address;
+        |const socklen_t length=blorp_tcp_address(text,port,&address);
+        |const int descriptor=blorp_tcp_socket(address.any.sa_family);
+        |if(descriptor<0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);return BLORP_FS_FAILED;}
+        |const int on=1;
+        |int64_t code=0;
+        |if(setsockopt(descriptor,IPPROTO_TCP,TCP_NODELAY,&on,sizeof on)!=0){
+        |code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
+        |}else if(connect(descriptor,&address.any,length)!=0){
+        |if(errno==EINPROGRESS||errno==EINTR){
+        |const enum blorp_readiness readiness=blorp_wait_writable(descriptor,cancel,&deadline);
+        |if(readiness==BLORP_READINESS_CANCELLED){
+        |code=BLORP_TCP_CANCELLED;
+        |}else if(readiness==BLORP_READINESS_TIMED_OUT){
+        |code=BLORP_TCP_TIMED_OUT;
+        |}else{
+        |int failure=0;
+        |socklen_t size=sizeof failure;
+        |if(getsockopt(descriptor,SOL_SOCKET,SO_ERROR,&failure,&size)!=0)failure=errno;
+        |union blorp_tcp_address peer;
+        |socklen_t peer_length=sizeof peer;
+        |if(failure==0&&readiness!=BLORP_READINESS_READY&&getpeername(descriptor,&peer.any,&peer_length)!=0)failure=errno;
+        |if(failure!=0)code=blorp_tcp_error(failure,BLORP_TCP_CONNECT_KINDS);
+        |}
+        |}else{
+        |code=blorp_tcp_error(errno,BLORP_TCP_CONNECT_KINDS);
+        |}
+        |}
+        |if(code!=0){
+        |(void)close(descriptor);
+        |*error=code;
+        |return BLORP_FS_FAILED;
+        |}
+        |*connection=descriptor;
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |uint8_t blorp_tcp_connect(const struct blorp_string *text,int64_t port,int64_t nanoseconds,int64_t *connection,int64_t *error){
+        |return blorp_tcp_connect_body(text,port,nanoseconds,connection,error,-1);
+        |}
+        |
+
+
+-- Up to 64 KiB of what the peer sent, or why there is none, within the
+-- timeout. The reply is the bytes and then one tag byte, as read_input's is;
+-- network/tcp.brp mirrors the tags. Every read is on the caller's thread and
+-- never waits: a look takes what the socket holds, as many bytes as FIONREAD
+-- says, into a reply allocated only for bytes that arrived, and a one-byte peek
+-- tells an empty socket from its end or its error. Only an empty look waits,
+-- with no buffer held, until the socket is readable, the deadline passes, or a
+-- cancel comes; then it looks once more. So bytes the socket holds come before
+-- Cancelled and NothingYet, and a cancel is never the end of input.
+pure func tcp_receive_runtime(byte_list_type: String) -> String:
+    |enum {BLORP_TCP_CHUNK=0,BLORP_TCP_NOTHING_YET=1,BLORP_TCP_END_OF_INPUT=2,BLORP_TCP_RECEIVE_CANCELLED=3};
+    |/* The most bytes one receive returns, as files' read_chunk reads. */
+    |enum {BLORP_TCP_RECEIVE_MOST=1<<16};
+    |enum blorp_tcp_look {BLORP_TCP_LOOK_BYTES,BLORP_TCP_LOOK_END,BLORP_TCP_LOOK_EMPTY,BLORP_TCP_LOOK_FAILED};
+    |static enum blorp_tcp_look blorp_tcp_look(int descriptor,${byte_list_type} *reply,int64_t *error){
+    |for(;;){
+    |int held=0;
+    |if(ioctl(descriptor,FIONREAD,&held)!=0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
+    |if(held>0){
+    |const size_t count=held<BLORP_TCP_RECEIVE_MOST?(size_t)held:BLORP_TCP_RECEIVE_MOST;
+    |${list_root_allocation(byte_list_type, "result", "count+1")}
+    |ssize_t received;
+    |do received=recv(descriptor,result->values,count,0); while(received<0&&errno==EINTR);
+    |if(received>0){
+    |result->values[received]=BLORP_TCP_CHUNK;
+    |result->length=(int64_t)received+1;
+    |*reply=result;
+    |return BLORP_TCP_LOOK_BYTES;
+    |}
+    |const int number=errno;
+    |blorp_memory_release(result);
+    |if(received<0&&number!=EAGAIN&&number!=EWOULDBLOCK){*error=blorp_tcp_error(number,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
+    |continue;
+    |}
+    |uint8_t byte;
+    |ssize_t peeked;
+    |do peeked=recv(descriptor,&byte,1,MSG_PEEK); while(peeked<0&&errno==EINTR);
+    |if(peeked==0)return BLORP_TCP_LOOK_END;
+    |if(peeked<0&&(errno==EAGAIN||errno==EWOULDBLOCK))return BLORP_TCP_LOOK_EMPTY;
+    |if(peeked<0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_TCP_LOOK_FAILED;}
+    |}   /* a byte arrived after FIONREAD looked: look again */
+    |}
+    |/* A reply of `tag` alone. */
+    |static uint8_t blorp_tcp_received(${byte_list_type} *reply,uint8_t tag){
+    |${list_root_allocation(byte_list_type, "result", "1")}
+    |result->values[0]=tag;
+    |result->length=1;
+    |*reply=result;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |/* How receive waits for its socket once a look found it empty: in place below, and on a fiber as a job of its own
+    |   (tcp_receive_call_runtime in native_jobs.brp). 1, with the readiness; or 0, with the error, when the wait could
+    |   not be made. */
+    |typedef int (*blorp_tcp_receive_wait)(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error);
+    |static int blorp_tcp_receive_wait_here(int descriptor,const int64_t *deadline,enum blorp_readiness *readiness,int64_t *error){
+    |(void)error;
+    |*readiness=blorp_wait_readable(descriptor,-1,-1,deadline);
+    |return 1;
+    |}
+    |/* One deadline holds across waits, so a readiness that a look then finds empty waits again only for what is left. A
+    |   wait that could not watch the socket is not repeated, since it could spin: the look's EAGAIN is the error. */
+    |static uint8_t blorp_tcp_receive_with(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error,blorp_tcp_receive_wait wait){
+    |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+    |enum blorp_readiness readiness=BLORP_READINESS_READY;
+    |for(;;){
+    |switch(blorp_tcp_look((int)descriptor,reply,error)){
+    |case BLORP_TCP_LOOK_BYTES:return BLORP_FS_SUCCEEDED;
+    |case BLORP_TCP_LOOK_END:return blorp_tcp_received(reply,BLORP_TCP_END_OF_INPUT);
+    |case BLORP_TCP_LOOK_FAILED:return BLORP_FS_FAILED;
+    |case BLORP_TCP_LOOK_EMPTY:break;
+    |}
+    |if(readiness==BLORP_READINESS_CANCELLED)return blorp_tcp_received(reply,BLORP_TCP_RECEIVE_CANCELLED);
+    |if(readiness==BLORP_READINESS_TIMED_OUT)return blorp_tcp_received(reply,BLORP_TCP_NOTHING_YET);
+    |if(readiness==BLORP_READINESS_UNKNOWN){*error=blorp_fs_other_os_code(EAGAIN);return BLORP_FS_FAILED;}
+    |if(!wait((int)descriptor,&deadline,&readiness,error))return BLORP_FS_FAILED;
+    |}
+    |}
+    |uint8_t blorp_tcp_receive(int64_t descriptor,int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
+    |return blorp_tcp_receive_with(descriptor,nanoseconds,reply,error,blorp_tcp_receive_wait_here);
+    |}
+    |
+
+
+-- Every byte of `data`, or a failure, within one deadline that bounds the whole
+-- send across partial writes, so a reader that drains a little at a time
+-- cannot hold it past its timeout. A send is never cancelled: on a fiber it is
+-- an Unbounded job, and its timeout bounds it.
+pure func tcp_send_runtime(byte_list_type: String) -> String:
+    |uint8_t blorp_tcp_send(int64_t descriptor,${byte_list_type} data,int64_t nanoseconds,int64_t *error){
+    |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+    |const size_t length=(size_t)data->length;
+    |size_t sent=0;
+    |while(sent<length){
+    |const size_t remaining=length-sent;
+    |const ssize_t written=send((int)descriptor,data->values+sent,remaining<BLORP_FS_REQUEST_MAXIMUM?remaining:BLORP_FS_REQUEST_MAXIMUM,BLORP_TCP_SEND_FLAGS);
+    |if(written>=0){sent+=(size_t)written;continue;}
+    |if(errno==EINTR)continue;
+    |if(errno!=EAGAIN&&errno!=EWOULDBLOCK){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
+    |const enum blorp_readiness readiness=blorp_wait_writable((int)descriptor,-1,&deadline);
+    |if(readiness==BLORP_READINESS_TIMED_OUT){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
+    |if(readiness==BLORP_READINESS_UNKNOWN){*error=blorp_fs_other_os_code(EAGAIN);return BLORP_FS_FAILED;}
+    |}
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |
+
+
+TCP_FINISH_SENDING_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_finish_sending(int64_t descriptor,int64_t *error){
+        |if(shutdown((int)descriptor,SHUT_WR)!=0){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- Reads and drops what the peer sends until its end, an error, or the
+-- deadline, which also bounds a peer that never stops sending. Its buffer is on
+-- the stack, so on a helper it allocates nothing.
+TCP_DISCARD_INPUT_RUNTIME: String =
+    raw
+        |enum {BLORP_TCP_DISCARD_STEP=4096};
+        |uint8_t blorp_tcp_discard_input(int64_t descriptor,int64_t nanoseconds,int64_t *error){
+        |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+        |uint8_t dropped[BLORP_TCP_DISCARD_STEP];
+        |for(;;){
+        |const ssize_t received=recv((int)descriptor,dropped,sizeof dropped,0);
+        |if(received==0)return BLORP_FS_SUCCEEDED;
+        |if(received<0&&errno==EINTR)continue;
+        |if(received<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK){*error=blorp_tcp_error(errno,BLORP_TCP_CONNECTION_KINDS);return BLORP_FS_FAILED;}
+        |if(blorp_clock_now()>=deadline){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
+        |if(received>0)continue;
+        |const enum blorp_readiness readiness=blorp_wait_readable((int)descriptor,-1,-1,&deadline);
+        |if(readiness==BLORP_READINESS_TIMED_OUT){*error=BLORP_TCP_TIMED_OUT;return BLORP_FS_FAILED;}
+        |if(readiness==BLORP_READINESS_UNKNOWN){*error=blorp_fs_other_os_code(EAGAIN);return BLORP_FS_FAILED;}
+        |}
+        |}
+        |
+
+
+TCP_LOCAL_PORT_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_local_port(int64_t descriptor,int64_t *port,int64_t *error){
+        |union blorp_tcp_address address;
+        |socklen_t length=sizeof address;
+        |if(getsockname((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
+        |*port=ntohs(address.any.sa_family==AF_INET6?address.v6.sin6_port:address.v4.sin_port);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |

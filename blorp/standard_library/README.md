@@ -35,6 +35,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
+| `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes and the operations on a lent socket; the errors are pure | `Network` (the scopes), none (`receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`) |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1302,6 +1303,99 @@ registers no type for those formats, but these are the types in common use.
 Any other extension gives `None`, `""` and `.html` included. A server then
 sends `application/octet-stream` or no `Content-Type` (RFC 9110, section 8.3).
 The types carry no parameters; a text type's `charset` is the server's to add.
+
+### TCP
+
+Import `network/tcp` to connect to a TCP port, or to listen on one. A scope lends
+the socket to its body and closes it when the body returns, whether the body
+succeeds or fails, as `with_reader` lends a file. The scopes need `Network`; the
+operations on a lent socket need nothing more.
+
+```blorp
+import:
+    bytes: to_bytes, to_text
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Received(Chunk, NothingYet, EndOfInput, Cancelled),
+        finish_sending,
+        receive,
+        send,
+        with_connection
+    time: seconds
+
+
+-- Sends `request` to the server on `port` of this machine, and returns the
+-- first part of its answer.
+func ask(port: Int, request: String) -> Result[String, String]:
+    with_connection(
+        LOOPBACK_IPV4,
+        port,
+        seconds(5),
+        func(connection: Connection) -> Result[String, String]: exchange(connection, request),
+        pure func(error: ConnectError) -> String: "cannot connect: ${error}"
+    )
+
+
+func exchange(connection: Connection, request: String) -> Result[String, String]:
+    _ ?= connection.send(request.to_bytes(), seconds(5)).map_err(
+        pure func(error) -> String: "cannot send: ${error}"
+    )
+
+    connection.finish_sending()
+
+    match connection.receive(seconds(5)):
+        Ok(Chunk(data)): data.to_text().to_result("the answer is not UTF-8")
+        Ok(NothingYet): Err("no answer within 5 seconds")
+        Ok(EndOfInput): Err("the server closed without answering")
+        Ok(Cancelled): Err("cancelled before an answer came")
+        Err(error): Err("cannot receive: ${error}")
+```
+
+A program calls `ask` inside `allow Network:`. A Blorp program cannot accept
+connections yet; a listener's port can already be connected to, since the system
+completes a connection into the listener's queue.
+
+| Function | What it does |
+| --- | --- |
+| `with_connection(address, port, timeout, body, on_error)` | connects, waiting at most `timeout`, and runs `body` with the `Connection` |
+| `with_listener(address, port, body, on_error)` | listens on `port` and runs `body` with the `Listener`; `ANY_IPV4` listens on every IPv4 interface |
+| `with_listener_on_any_port(address, body, on_error)` | the same on a free port the system chooses, which `local_port` reads: the shape for a test |
+| `receive(connection, timeout)` | waits at most `timeout` for bytes, and returns up to 64 KiB of them |
+| `send(connection, data, timeout)` | sends every byte of `data` within `timeout`, one deadline for the whole send; a send is never cancelled |
+| `finish_sending(connection)` | tells the peer no more bytes will come (a TCP FIN); receiving goes on |
+| `discard_input(connection, timeout)` | reads and drops what the peer still sends, until it finishes or `timeout` passes |
+| `local_port(listener)`, `peer_address(connection)`, `peer_port(connection)` | the port listened on, and the peer connected to, which never fail |
+
+`receive` says what it found:
+
+- `Chunk(data)`: at least one byte.
+- `NothingYet`: nothing arrived within the timeout. The connection is still open.
+- `EndOfInput`: the peer finished sending. A message cut off by it is not whole.
+- `Cancelled`: the task was cancelled while waiting. Bytes already buffered come
+  first, as `Chunk`s, and `Cancelled` is never the peer's end, so a reader of
+  messages must not take it, or `EndOfInput`, for the end of one.
+
+Ports are `Int`s. A scope refuses one outside 1 to 65535 with `InvalidPort`,
+since 0 means "any port" only to `with_listener_on_any_port`. Each error has an
+exact union, as the file modules' do, and its `Stringable` text says what to do:
+
+| Union | Variants |
+| --- | --- |
+| `ListenError` | `InvalidPort`, `AddressInUse`, `AddressNotAvailable` (not an address of this machine), `PermissionDenied` (a port below 1024 without the privilege), `OutOfResources` (no descriptor), `OtherOs(Int)` |
+| `ConnectError` | `InvalidPort`, `Refused`, `Unreachable`, `TimedOut`, `Cancelled` (the task was cancelled while connecting), `OutOfResources` (no descriptor, memory or thread to connect with), `OtherOs(Int)` |
+| `ConnectionError` | `Reset` (the peer reset or closed the connection), `TimedOut` (a send did not finish in time), `OutOfResources` (no thread or memory to wait with), `OtherOs(Int)` |
+
+`OtherOs` keeps the platform's errno number. Inside a `concurrent:` block, a
+connect, receive, send or discard waits on a helper thread; when none can start,
+the call fails with `OutOfResources` and the program goes on.
+
+Every socket is close-on-exec, so a program `process` starts does not inherit
+it. A listener sets `SO_REUSEADDR`, so a restarted server can listen at once, and
+an IPv6 listener `IPV6_V6ONLY`, so `ANY_IPV6` means the same on macOS and Linux:
+to serve IPv4 and IPv6, listen twice. A send to a peer that has gone is `Reset`,
+never `SIGPIPE`. Connections set `TCP_NODELAY`, so a small send goes out at once.
 
 ### HTTP requests
 

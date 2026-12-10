@@ -1,0 +1,193 @@
+-- End-to-end cases for network/tcp (NETWORKING_PLAN.md, section 2), on loopback
+-- and on ports the system chooses. fixtures/network/local.brp needs no peer: it
+-- runs as a harness program, with exact stdout and strict allocations. A Blorp
+-- program cannot accept a connection yet, so fixtures/network/client.brp talks
+-- to fixtures/network/peer.c, which listens, starts the client with its port,
+-- and serves it as each case's mode says. The client compiles once within its
+-- ceiling, and each case runs its normal and its strict binary through the peer
+-- with exact stdout. A strict run's report must balance, but its count is not
+-- held: how many receives a payload takes depends on how the kernel delivers
+-- it.
+import:
+    test: TestSuite
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        CompileCeiling,
+        Program,
+        ProgramBinaries,
+        build_program,
+        fixture_program,
+        isolated,
+        prints,
+        reported,
+        run_expecting,
+        strict_leak_check,
+        verify_program
+    ../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private PEER_SOURCE: String = "blorp/test/test_compile/fixtures/network/peer.c"
+
+
+-- Each ceiling is the compile's measured cost plus 15%.
+private LOCAL_CEILING: CompileCeiling = { allocations = 225839 }
+private CLIENT_CEILING: CompileCeiling = { allocations = 216083 }
+
+
+-- What local.brp prints. Each error is its Stringable text.
+private LOCAL_STDOUT: String =
+    |listen on 0: failed: a port is 1 to 65535; for a free port, use with_listener_on_any_port
+    |listen on 65536: failed: a port is 1 to 65535; for a free port, use with_listener_on_any_port
+    |connect to 0: failed: a port is 1 to 65535
+    |connect to 70000: failed: a port is 1 to 65535
+    |listen on a port in use: failed: another program, or an earlier run still exiting, is listening on this port
+    |connect to a closed port: failed: nothing is listening on that port; start the server, or check the port
+    |connect over IPv4 to an IPv6 listener: failed: nothing is listening on that port; start the server, or check the port
+    |failed: the body failed; failed: the body failed; descriptors: none left open
+    |
+
+
+private LOCAL_ALLOCATIONS: Int = 111
+
+
+-- One run of the client through the peer: the peer's own arguments, the
+-- client's mode, and what the client prints.
+record PeerCase {
+    peer: List[String],
+    mode: String,
+    stdout: String
+}
+
+
+private ECHOED: String = "echoed 200000 bytes, the same bytes, from 127.0.0.1, on the port it connected to\n"
+
+
+private func build_peer(c_compiler: CCompiler, work_directory: String) -> Result[String, String]:
+    peer = work_directory + "/network_peer"
+
+    build ?= isolated(
+        c_compiler.path,
+        ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", PEER_SOURCE, "-o", peer],
+        COMPILATION_TIMEOUT_MS
+    )
+
+    _ ?= run_expecting("the network peer's build", build, 0)
+    Ok(peer)
+
+
+-- The peer's run exits 0, the client prints `case.stdout`, and standard error
+-- is empty on the normal binary and a balanced report on the strict one.
+private func run_through_peer(
+    peer: String,
+    binary: String,
+    strict: Bool,
+    case: PeerCase
+) -> Result[Void, String]:
+    name = "${binary}.${case.mode}"
+    started ?= isolated(peer, case.peer.concat([binary, case.mode]), RUN_TIMEOUT_MS)
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(name, { started | environment = environment }, 0)
+
+    _: Void ?= if strict:
+        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${name}: ${error}")
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${name}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == case.stdout:
+        Ok(void)
+    else:
+        Err("${name}: expected stdout ${case.stdout}; got ${ran.stdout}")
+
+
+-- Builds the peer and the client, then runs each case on the client's normal
+-- binary and then its strict one, until one fails.
+private func verify_peer_cases(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    cases: List[PeerCase]
+) -> Result[Void, String]:
+    peer ?= build_peer(c_compiler, work_directory)
+
+    binaries: ProgramBinaries ?= build_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        fixture_program("network_client", "network/client", CLIENT_CEILING, [])
+    )
+
+    var outcome: Result[Void, String] = Ok(void)
+
+    for case in cases:
+        match outcome:
+            Ok(_):
+                outcome = run_through_peer(peer, binaries.normal, False, case)
+
+                match outcome:
+                    Ok(_): outcome = run_through_peer(peer, binaries.strict, True, case)
+                    Err(_): void
+            Err(_):
+                void
+
+    outcome
+
+
+-- The client's cases: an echo of more than one receive holds, the same from
+-- two fibers to a peer that serves one connection at a time, a receive from a
+-- peer that reset the connection, and sends after the peer's FIN until one
+-- finds it gone, which SIGPIPE must not end.
+private PEER_CASES: List[PeerCase] = [
+    { peer = ["echo", "1"], mode = "echo", stdout = ECHOED },
+    { peer = ["echo", "2"], mode = "echo_on_fibers", stdout = ECHOED + ECHOED },
+    {
+        peer = ["reset"],
+        mode = "reset",
+        stdout = "receive: the peer has gone: it reset or closed the connection\n"
+    },
+    {
+        peer = ["vanish"],
+        mode = "vanish",
+        stdout = "end of input, then send: the peer has gone: it reset or closed the connection\n"
+    }
+]
+
+
+pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
+    run_program = func(program: Program) -> Bool: reported(
+        verify_program(compiler, c_compiler, work_directory, program)
+    )
+
+    {
+        description = "Blorp TCP",
+        tests = [
+            (
+                "ports out of range, a port in use, a closed port and IPv4 to an IPv6 listener fail with their texts, and scopes close their descriptors whether the body succeeds or fails",
+                func(): run_program(
+                    prints(
+                        "network_local",
+                        "network/local",
+                        LOCAL_CEILING,
+                        LOCAL_STDOUT,
+                        LOCAL_ALLOCATIONS
+                    )
+                )
+            ),
+            (
+                "a client echoes more than a receive holds, alone and from two fibers, and a reset peer and one gone after its FIN are Reset without SIGPIPE",
+                func(): reported(
+                    verify_peer_cases(compiler, c_compiler, work_directory, PEER_CASES)
+                )
+            )
+        ]
+    }

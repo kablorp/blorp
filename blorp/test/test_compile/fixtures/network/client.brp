@@ -1,0 +1,155 @@
+-- The client side of the network e2e cases: test/test_compile/fixtures/network/peer.c
+-- starts it with a mode and then the port it listens on, and serves it as the mode
+-- says. Each mode prints what it found.
+import:
+    bytes: from_list, to_list
+    console/output: print
+    list: repeat, List methods
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ConnectError,
+        Received(Chunk, NothingYet, EndOfInput, Cancelled),
+        finish_sending,
+        peer_address,
+        peer_port,
+        receive,
+        send,
+        with_connection
+    string: parse_int
+    time: Duration, milliseconds, seconds, sleep
+
+
+-- More than one receive's most, 64 KiB, and more than loopback buffers hold at once.
+private PAYLOAD_BYTES: Int = 200000
+private PAYLOAD_BYTE: UInt8 = 120
+
+-- How long any one step may wait for the peer.
+private PATIENCE: Duration = seconds(5)
+
+-- After the peer has closed, a send that its reset has not yet reached succeeds;
+-- the client tries again every RETRY_PAUSE, at most RETRIES times.
+private RETRIES: Int = 200
+private RETRY_PAUSE: Duration = milliseconds(10)
+
+
+-- Everything the peer sends until its FIN, after `so_far`.
+func read_to_end(connection: Connection, so_far: List[UInt8]) -> Result[List[UInt8], String]:
+    match connection.receive(PATIENCE):
+        Ok(Chunk(data)): read_to_end(connection, so_far.concat(data.to_list()))
+        Ok(EndOfInput): Ok(so_far)
+        Ok(NothingYet): Err("nothing arrived in time")
+        Ok(Cancelled): Err("cancelled")
+        Err(error): Err("receive: ${error}")
+
+
+-- Sends the payload, finishes sending, and checks that the peer sent it all back.
+func echo(connection: Connection, port: Int) -> Result[String, String]:
+    payload = repeat(PAYLOAD_BYTE, PAYLOAD_BYTES)
+
+    _ ?= connection
+        .send(from_list(payload), PATIENCE)
+        .map_err(pure func(error) -> String: "send: ${error}")
+
+    connection.finish_sending()
+    echoed ?= read_to_end(connection, [])
+
+    same = if echoed == payload:
+        "the same bytes"
+    else:
+        "different bytes"
+
+    which_port = if connection.peer_port() == port:
+        "the port it connected to"
+    else:
+        "port ${connection.peer_port()}"
+
+    peer = "${connection.peer_address()}, on ${which_port}"
+    Ok("echoed ${echoed.length()} bytes, ${same}, from ${peer}")
+
+
+func expect_reset(connection: Connection) -> Result[String, String]:
+    match connection.receive(PATIENCE):
+        Err(error): Ok("receive: ${error}")
+        Ok(_): Err("a receive from a reset peer succeeded")
+
+
+-- Sends until a send finds the peer gone, which must not stop the program.
+func send_until_gone(connection: Connection, tries: Int) -> Result[String, String]:
+    match connection.send(from_list([PAYLOAD_BYTE]), PATIENCE):
+        Err(error):
+            Ok("send: ${error}")
+        Ok(_):
+            if tries == 0:
+                Err("the peer never went")
+            else:
+                sleep(RETRY_PAUSE)
+                send_until_gone(connection, tries - 1)
+
+
+func after_the_end(connection: Connection) -> Result[String, String]:
+    match connection.receive(PATIENCE):
+        Ok(EndOfInput):
+            sent = send_until_gone(connection, RETRIES)
+            sent.map(pure func(text: String) -> String: "end of input, then ${text}")
+        Ok(_):
+            Err("expected the end of input")
+        Err(error):
+            Err("receive: ${error}")
+
+
+func connect(port: Int, body: (Connection) -> Result[String, String]) -> String:
+    outcome = with_connection(
+        LOOPBACK_IPV4,
+        port,
+        PATIENCE,
+        body,
+        pure func(error: ConnectError) -> String: "connect: ${error}"
+    )
+
+    match outcome:
+        Ok(text): text
+        Err(text): "failed: ${text}"
+
+
+func run(mode: String, port: Int) -> String:
+    if mode == "echo":
+        connect(
+            port,
+            func(connection: Connection) -> Result[String, String]: echo(connection, port)
+        )
+    else if mode == "echo_on_fibers":
+        concurrent:
+            first = connect(
+                port,
+                func(connection: Connection) -> Result[String, String]: echo(connection, port)
+            )
+
+            second = connect(
+                port,
+                func(connection: Connection) -> Result[String, String]: echo(connection, port)
+            )
+
+        "${first}\n${second}"
+    else if mode == "reset":
+        connect(port, expect_reset)
+    else if mode == "vanish":
+        connect(port, after_the_end)
+    else:
+        "no mode ${mode}"
+
+
+func main(args: List[String]) -> Int:
+    match (
+        args.get(1),
+        args
+            .get(2)
+            .and_then(parse_int)
+    ):
+        (Some(mode), Some(port)):
+            allow Network, Console, Clock:
+                print(run(mode, port))
+
+            0
+        _:
+            1

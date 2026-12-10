@@ -1,0 +1,193 @@
+-- The tcp natives' bodies, called directly on loopback (NETWORKING_PLAN.md,
+-- section 2): fixtures/tcp_test.c includes their fragments as tcp_runtime.c, in
+-- the order a program that calls every tcp native emits them, and runs each
+-- case under ASan and UBSan and again at -O2, as the terminal suite does. A
+-- case passes with exit 0, nothing on stdout and a balanced strict report. The
+-- pool's side of a network job, a helper that cannot start, is the blocking
+-- suite's, and the `_call`s on fibers the system job suite's.
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/runtime/clock: CLOCK_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
+    ../../../../src/common/codegen/runtime/list:
+        list_runtime,
+        list_element_key,
+        list_c_type,
+        LIST_SHARED_RUNTIME
+    ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
+    ../../../../src/common/codegen/runtime/process: PROCESS_HELPERS_RUNTIME, PROCESS_POSIX_PRELUDE
+    ../../../../src/common/codegen/runtime/readiness:
+        READINESS_RUNTIME,
+        WAIT_OUTCOMES_RUNTIME,
+        WRITABILITY_RUNTIME
+    ../../../../src/common/codegen/runtime/string: STRING_RUNTIME
+    ../../../../src/common/codegen/runtime/tcp:
+        TCP_HELPERS_RUNTIME,
+        TCP_LISTEN_RUNTIME,
+        TCP_CLOSE_RUNTIME,
+        TCP_CONNECT_RUNTIME,
+        tcp_receive_runtime,
+        tcp_send_runtime,
+        TCP_FINISH_SENDING_RUNTIME,
+        TCP_DISCARD_INPUT_RUNTIME,
+        TCP_LOCAL_PORT_RUNTIME
+    ../../../../src/common/codegen/specialize/specialize: TypeRef(IntegerType)
+    ../../../../src/common/syntax/syntax: IntegerFormat(UInt8Format)
+    ../../../driver/file_access: write_file
+    ../../../driver/harness: isolated, reported, run_expecting, strict_leak_check
+    ../../../driver/reports: verify_accounting
+
+
+private COMPILE_TIMEOUT_MS: Int = 600000
+private CASE_TIMEOUT_MS: Int = 60000
+
+
+private PROBE_SOURCE: String = "blorp/test/test_common/test_codegen/test_runtime/fixtures/tcp_test.c"
+
+
+private SANITIZED: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all"
+]
+
+
+private OPTIMIZED: List[String] = ["-O2"]
+
+
+private record Probes {
+    sanitized: String,
+    optimized: String
+}
+
+
+private func build_probe(
+    c_compiler: String,
+    directory: String,
+    name: String,
+    flags: List[String]
+) -> Result[String, String]:
+    executable = directory + "/" + name
+
+    build ?= isolated(
+        c_compiler,
+        [
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-pthread",
+            "-DBLORP_MEMORY_DIAGNOSTICS=1"
+        ]
+            .concat(flags)
+            .concat(["-I", directory, PROBE_SOURCE, "-o", executable, "-lm"]),
+        COMPILE_TIMEOUT_MS
+    )
+
+    built ?= run_expecting("tcp native build", build, 0)
+
+    if built.stderr == "":
+        Ok(executable)
+    else:
+        Err("tcp native build: " + built.stderr)
+
+
+private func ready(c_compiler: String, directory: String) -> Result[Probes, String]:
+    bytes = list_c_type(list_element_key(IntegerType(UInt8Format)))
+
+    fragments = [
+        PROCESS_POSIX_PRELUDE,
+        MEMORY_RUNTIME,
+        STRING_RUNTIME,
+        "\n",
+        LIST_SHARED_RUNTIME,
+        list_runtime(list_element_key(IntegerType(UInt8Format)), "uint8_t", "", "", None),
+        FS_HELPERS_RUNTIME,
+        PROCESS_HELPERS_RUNTIME,
+        CLOCK_HELPERS_RUNTIME,
+        WAIT_OUTCOMES_RUNTIME,
+        READINESS_RUNTIME,
+        WRITABILITY_RUNTIME,
+        TCP_HELPERS_RUNTIME,
+        TCP_LISTEN_RUNTIME,
+        TCP_CLOSE_RUNTIME,
+        TCP_CONNECT_RUNTIME,
+        tcp_receive_runtime(bytes),
+        tcp_send_runtime(bytes),
+        TCP_FINISH_SENDING_RUNTIME,
+        TCP_DISCARD_INPUT_RUNTIME,
+        TCP_LOCAL_PORT_RUNTIME,
+        "typedef ${bytes} probe_bytes;\n"
+    ]
+
+    _ ?= write_file(directory + "/tcp_runtime.c", fragments.join(""))
+    sanitized ?= build_probe(c_compiler, directory, "tcp_test", SANITIZED)
+    optimized ?= build_probe(c_compiler, directory, "tcp_test_optimized", OPTIMIZED)
+    Ok({ sanitized = sanitized, optimized = optimized })
+
+
+private func native_case(executable: String, name: String) -> Result[Void, String]:
+    case ?= isolated(executable, [name], CASE_TIMEOUT_MS)
+    ran ?= run_expecting(name, { case | environment = strict_leak_check() }, 0)
+
+    if ran.stdout != "":
+        Err(name + ": wrote stdout: " + ran.stdout)
+    else:
+        verify_accounting(ran.stderr, False).map_err(
+            pure func(message: String): name + ": " + message + ": " + ran.stderr
+        )
+
+
+-- `name` passes on both probes; each reports its own failure.
+private func passes(probes: Probes, name: String) -> Bool:
+    reported(native_case(probes.sanitized, name)).and(reported(native_case(probes.optimized, name)))
+
+
+private CASES: List[(String, String)] = [
+    (
+        "receive_delivers_bytes_before_cancelled",
+        "a receive whose cancel comes with bytes delivers the bytes first, and with none buffered is Cancelled, not the end"
+    ),
+    (
+        "receive_nothing_yet_at_its_deadline",
+        "a receive with nothing to read is NothingYet after its whole timeout"
+    ),
+    (
+        "receive_end_of_input_and_reset",
+        "bytes before a FIN come first and then the end of input, and a reset peer is Reset"
+    ),
+    (
+        "connect_cancelled_and_timed_out",
+        "a waiting connect ends at a cancel and at its deadline, closing its socket"
+    ),
+    ("connect_refused", "a connect to a closed port is Refused"),
+    (
+        "send_to_a_peer_that_never_reads",
+        "a send to a peer that never reads is TimedOut after its timeout"
+    ),
+    (
+        "send_deadline_spans_partial_writes",
+        "a send's one deadline holds across the partial writes a slow reader allows"
+    ),
+    ("send_after_the_peer_has_gone", "a send to a peer that has gone is Reset, with no SIGPIPE"),
+    (
+        "sockets_and_listeners",
+        "sockets are private and nonblocking from creation, connections set TCP_NODELAY, and listeners report AddressInUse, AddressNotAvailable and IPV6_V6ONLY"
+    ),
+    (
+        "finish_and_discard",
+        "finish_sending's FIN ends the peer's input, and discard_input reads to the peer's FIN or its deadline"
+    )
+]
+
+
+func suite(c_compiler: String, directory: String) -> TestSuite:
+    -- A probe that does not build is one failing test.
+    tests: List[(String, () -> Bool)] = match ready(c_compiler, directory):
+        Err(error):
+            [("the tcp probe builds", func(): reported(Err(error)))]
+        Ok(probes):
+            CASES.map(pure func(case: (String, String)): (case[1], func(): passes(probes, case[0])))
+
+    { description = "tcp runtime", tests = tests }

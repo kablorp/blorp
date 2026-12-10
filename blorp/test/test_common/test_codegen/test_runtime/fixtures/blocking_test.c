@@ -1,5 +1,5 @@
 /* Native probe of BLOCKING_RUNTIME, built with the unmodified production fragments: helpers on demand and their mask,
- * the cap and the kinds, withdrawal, and the cancel pipes. The suite writes thread_runtime.c, fiber_runtime.c,
+ * the cap and the kinds, withdrawal, the cancel pipes, and the failed starts a network job reports. The suite writes thread_runtime.c, fiber_runtime.c,
  * process_helpers_runtime.c and blocking_runtime.c. Each case is the first argument, and the carrier count the second
  * where it applies; a case that passes returns 0 and prints nothing. */
 #define _POSIX_C_SOURCE 200809L
@@ -21,13 +21,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
 /* The pool's thread starts and pipes go through these, which count helpers and their threads' ends, hold a new helper
- * before it runs while `hold_helpers` is set, and fail on request. */
-static atomic_int helpers_started, helpers_ended, hold_helpers;
-static int fail_thread, fail_pipe;
+ * before it runs while `hold_helpers` is set, hold its starter after it runs while `hold_starter` is set, and fail on
+ * request. */
+static atomic_int helpers_started, helpers_ended, hold_helpers, hold_starter;
+static int fail_thread, fail_pipe, fail_calloc, fail_idle_start;
+/* When set, a failing thread start first cancels this job, as a canceller that reaches it between its hand-off and its
+ * helper's failed start does. */
+static struct probe_job *cancelled_at_failure;
+static void cancel_before_failure(void);
 struct held {
     void *(*routine)(void *);
     void *argument;
@@ -46,13 +52,14 @@ enum { LONG_IDLE_MILLISECONDS = 60000, SHORT_IDLE_MILLISECONDS = 20 };
 static long idle_milliseconds = LONG_IDLE_MILLISECONDS;
 #define BLORP_HELPER_IDLE_MILLISECONDS idle_milliseconds
 /* Retirement's races, each made one interleaving.
- * - While `holding_deadlines` is set, an idle wait that reaches its deadline holds its mutex until it is cleared, so
- *   its helper cannot retire before a submit hands it a job.
+ * - While `holding_deadlines` is set, an idle wait that reaches its deadline, from the `first_held_deadline`th the
+ *   helpers reach, holds its mutex until it is cleared, so its helper cannot retire before a submit hands it a job.
  * - The next lock of `stalled_mutex` by the thread that set it, a submit's notify, first ends the hold and then waits
  *   until a helper's thread has ended.
  * - A helper whose idle wait gave up, while `landing` is armed, waits after its wait's unlock, just before it would
  *   retire, until a submit has `landed`. */
-static atomic_int holding_deadlines, landing, retiring, landed;
+static atomic_int holding_deadlines, landing, retiring, landed, deadlines_reached;
+static int first_held_deadline = 1;
 static _Thread_local pthread_mutex_t *stalled_mutex;
 static _Thread_local int gave_up;
 static int probe_pthread_mutex_lock(pthread_mutex_t *mutex) {
@@ -68,7 +75,8 @@ static int probe_pthread_mutex_lock(pthread_mutex_t *mutex) {
 }
 static int probe_pthread_cond_timedwait(pthread_cond_t *wake, pthread_mutex_t *mutex, const struct timespec *deadline) {
     const int result = pthread_cond_timedwait(wake, mutex, deadline);
-    while (result == ETIMEDOUT && atomic_load(&holding_deadlines)) sched_yield();
+    const int reached = result == ETIMEDOUT ? atomic_fetch_add(&deadlines_reached, 1) + 1 : 0;
+    while (result == ETIMEDOUT && reached >= first_held_deadline && atomic_load(&holding_deadlines)) sched_yield();
     gave_up = result == ETIMEDOUT;
     return result;
 }
@@ -82,33 +90,48 @@ static int probe_pthread_mutex_unlock(pthread_mutex_t *mutex) {
     return result;
 }
 static int probe_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
-    if (fail_thread) return EAGAIN;
+    if (fail_thread) {
+        if (cancelled_at_failure != NULL) cancel_before_failure();
+        return EAGAIN;
+    }
     atomic_fetch_add(&helpers_started, 1);
     struct held *const held = malloc(sizeof *held);
     assert(held != NULL);
     *held = (struct held){routine, argument};
-    return pthread_create(thread, attributes, held_start, held);
+    const int code = pthread_create(thread, attributes, held_start, held);
+    /* Until the helper's idle wait has reached its second deadline: it has run its job and tried to retire, and holds. */
+    if (code == 0 && atomic_exchange(&hold_starter, 0))
+        while (atomic_load(&deadlines_reached) < 2) sched_yield();
+    return code;
 }
 static int probe_pipe(int ends[2]) {
     if (!fail_pipe) return pipe(ends);
     errno = EMFILE;
     return -1;
 }
+static void *probe_calloc(size_t count, size_t size) { return fail_calloc ? NULL : calloc(count, size); }
+static int probe_pthread_cond_init(pthread_cond_t *wake, const pthread_condattr_t *attributes) {
+    return fail_idle_start ? EAGAIN : pthread_cond_init(wake, attributes);
+}
 #define pthread_create probe_pthread_create
 #define pipe probe_pipe
 #define pthread_mutex_lock probe_pthread_mutex_lock
 #define pthread_mutex_unlock probe_pthread_mutex_unlock
 #define pthread_cond_timedwait probe_pthread_cond_timedwait
+#define pthread_cond_init probe_pthread_cond_init
 
 #include "thread_runtime.c"
 #include "fiber_runtime.c"
 #include "process_helpers_runtime.c"
+#define calloc probe_calloc
 #include "blocking_runtime.c"
+#undef calloc
 #undef pthread_create
 #undef pipe
 #undef pthread_mutex_lock
 #undef pthread_mutex_unlock
 #undef pthread_cond_timedwait
+#undef pthread_cond_init
 #include "carrier_harness.h"
 
 /* Signals 1 to 31, which Linux and macOS both define. */
@@ -684,6 +707,102 @@ static int notify_races_retirement(void) {
     return 0;
 }
 
+/* ---- failed starts ---------------------------------------------------------------- */
+
+/* A job that reports a failed start, as a network job does. */
+static void submit_reporting(struct blorp_fiber *self, struct probe_job *job) {
+    job->job.reports_start_failure = 1;
+    submit(self, job, BLORP_JOB_CANCELLABLE, note_run);
+}
+static struct probe_job unstarted, after_unstarted;
+static void cancel_before_failure(void) {
+    assert(blorp_blocking_cancel(&cancelled_at_failure->job) == BLORP_CANCEL_WITHDRAWN);
+    end_withdrawn(cancelled_at_failure);
+}
+/* The first job's helper cannot start, so its wait ends as not started, or, when a cancel withdrew it first, as the
+ * canceller ended it; the program goes on. Then the injected failure is lifted and a second job runs: on a helper
+ * with a thread, which a cancel that made a threadless helper idle would not give it. */
+static void start_then_retry(struct task *task) {
+    submit_reporting(task->fiber, &unstarted);
+    const int64_t outcome = await(&unstarted);
+    assert(outcome == (cancelled_at_failure != NULL ? withdrawn_outcome(&unstarted) : BLORP_BLOCKING_NOT_STARTED));
+    assert(atomic_load(&unstarted.ran) == 0);
+    fail_thread = fail_pipe = fail_calloc = fail_idle_start = 0;
+    submit_reporting(task->fiber, &after_unstarted);
+    assert(await(&after_unstarted) == BLORP_BLOCKING_COMPLETED);
+}
+/* No failed start leaves a helper, a descriptor or a thread behind: a helper whose record was made is retired, with its
+ * cancel pipe closed, and the second job reuses it. */
+static int failed_start(int *failure, int cancelled) {
+    static unsigned char before[MAX_DESCRIPTOR];
+    (void)opened(before, NULL);
+    blorp_blocking_start();
+    use_carriers(1);
+    *failure = 1;
+    if (cancelled) cancelled_at_failure = &unstarted;
+    spawn(0, start_then_retry);
+    run_carriers();
+    int idle, retired, all_private = 1;
+    (void)list_lengths(&idle, &retired);
+    assert(atomic_load(&after_unstarted.ran) == 1 && atomic_load(&helpers_started) == 1);
+    assert(idle == 1 && retired == 0 && opened(before, &all_private) == 2 && all_private);
+    return 0;
+}
+/* A helper's thread runs before its starter settles the start: the starter is held after pthread_create while the
+ * helper runs its job, gives it up, and reaches its idle deadline twice. Its retire between them, before the settle,
+ * leaves it, since it is on no list. Its second deadline holds until the case sees the settle make it idle; then it
+ * retires. */
+static struct probe_job early;
+static void submit_early(struct task *task) {
+    submit(task->fiber, &early, BLORP_JOB_UNBOUNDED, note_run);
+    assert(await(&early) == BLORP_BLOCKING_COMPLETED);
+    int idle, retired;
+    (void)list_lengths(&idle, &retired);
+    assert(idle == 1 && retired == 0);
+    atomic_store(&holding_deadlines, 0);
+}
+static int settles_late(void) {
+    idle_milliseconds = SHORT_IDLE_MILLISECONDS;
+    first_held_deadline = 2;
+    atomic_store(&holding_deadlines, 1);
+    atomic_store(&hold_starter, 1);
+    blorp_blocking_start();
+    use_carriers(1);
+    spawn(0, submit_early);
+    run_carriers();
+    until_ended(1);
+    int idle, retired;
+    (void)list_lengths(&idle, &retired);
+    assert(idle == 0 && retired == 1 && atomic_load(&helpers_started) == 1);
+    return 0;
+}
+/* The same under a real limit: with every descriptor below a lowered limit taken, the first job's helper cannot make
+ * its cancel pipe. Once the fillers close, the second job runs. */
+enum { SPARE_DESCRIPTORS = 3 };
+static int fillers[MAX_DESCRIPTOR], filler_count;
+static void limited_then_freed(struct task *task) {
+    submit_reporting(task->fiber, &unstarted);
+    assert(await(&unstarted) == BLORP_BLOCKING_NOT_STARTED);
+    for (int index = 0; index < filler_count; index++) close(fillers[index]);
+    submit_reporting(task->fiber, &after_unstarted);
+    assert(await(&after_unstarted) == BLORP_BLOCKING_COMPLETED);
+}
+static int descriptor_limit(void) {
+    blorp_blocking_start();
+    int highest = STDERR_FILENO;
+    for (int descriptor = STDERR_FILENO + 1; descriptor < MAX_DESCRIPTOR; descriptor++)
+        if (fcntl(descriptor, F_GETFD) >= 0) highest = descriptor;
+    const struct rlimit lowered = {(rlim_t)(highest + 1 + SPARE_DESCRIPTORS), (rlim_t)(highest + 1 + SPARE_DESCRIPTORS)};
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    for (int filler; (filler = dup(STDERR_FILENO)) >= 0;) fillers[filler_count++] = filler;
+    assert(errno == EMFILE && filler_count >= SPARE_DESCRIPTORS);
+    use_carriers(1);
+    spawn(0, limited_then_freed);
+    run_carriers();
+    assert(atomic_load(&after_unstarted.ran) == 1 && atomic_load(&helpers_started) == 1);
+    return 0;
+}
+
 /* ---- refusals ------------------------------------------------------------------ */
 
 /* The main thread runs one fiber that submits `refused`, then waits for the program to stop. */
@@ -719,6 +838,13 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "helper_retires_after_idle") == 0) return retires_after_idle();
     if (strcmp(mode, "submit_races_retirement") == 0) return submit_races_retirement();
     if (strcmp(mode, "notify_races_retirement") == 0) return notify_races_retirement();
+    if (strcmp(mode, "reported_calloc_fails") == 0) return failed_start(&fail_calloc, 0);
+    if (strcmp(mode, "reported_idle_start_fails") == 0) return failed_start(&fail_idle_start, 0);
+    if (strcmp(mode, "reported_pipe_fails") == 0) return failed_start(&fail_pipe, 0);
+    if (strcmp(mode, "reported_thread_fails") == 0) return failed_start(&fail_thread, 0);
+    if (strcmp(mode, "cancel_races_failed_start") == 0) return failed_start(&fail_thread, 1);
+    if (strcmp(mode, "reported_descriptor_limit") == 0) return descriptor_limit();
+    if (strcmp(mode, "settles_late") == 0) return settles_late();
     /* The rest must stop the program with a message. */
     if (strcmp(mode, "cancel_unsubmitted") == 0) return (int)blorp_blocking_cancel(&refused.job);
     if (strcmp(mode, "thread_fails") == 0) {
