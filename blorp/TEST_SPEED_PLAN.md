@@ -33,8 +33,9 @@ measured candidates (see [Candidates after T4a](#candidates-after-t4a)), and
 decided them the same day: T5 and T6 start with their spikes, T7 is
 approved, and T8 is declined, with the move of CI to GitLab deferred. Both
 spikes ran that day, and he approved what they led to, D10 and D11, the
-same day: D10 and D11's two runtime changes, more splits in `parallel` and
-per-thread allocation counts, have landed. T5a is next.
+same day: D10, D11's two runtime changes, more splits in `parallel` and
+per-thread allocation counts, and T5a, the formatter's corpus tests in
+parallel, have landed. T5b's design is next.
 
 ## Problem
 
@@ -978,6 +979,34 @@ two.
   elements. With the old budget it fails.
 - **Cost:** the compiler does not call `parallel`, so `self-compile-cost`
   does not move.
+
+#### T5a results
+
+The formatter's two corpus tests, in `test/test_format/test_meaning.brp`
+and `test_spans.brp`, now check each repository source in one `parallel`
+map, into a union that names the outcome (`SourceCheck`, `SpanCheck`), and
+then count and print the outcomes in the repository's order. Measured on
+this Mac on 2026-12-10, each test built alone in the diagnostics build as
+the driver builds it, base `e2c10d38a` (both D11 changes) against the
+change, alternating, 3 rounds; logs and binaries in
+`build/candidates-2026-12-10/t5a/` of the main checkout (`timing.txt`).
+
+| Test | One by one | `parallel` | Load |
+|---|---|---|---|
+| Meaning, 1,757 sources | 26.7 to 26.8 s | 7.5 to 7.7 s | 2.9 to 5.8 |
+| Spans | 4.8 to 4.9 s | 1.1 to 1.4 s | 3.0 to 5.2 |
+
+- **Output:** both print the same counts line as before, and the same
+  allocation counts within one; a failure injected for one file was
+  counted and printed.
+- **Peak heap:** the meaning test's was 37.9 MB one by one and 72.6 to
+  94.5 MB in parallel, and the spans test's 23.5 MB and 45.5 to 53.1 MB.
+  The parallel peaks vary from run to run with the schedule, since several
+  sources' work is live at once.
+- **Rough edge:** the map's result needs its type written,
+  `checks: List[SourceCheck] = files.parallel(pure func(items):
+  items.map(check_source))`; without it the checker reports that it cannot infer
+  the lambda's return type.
 
 #### D11a results
 

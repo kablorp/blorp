@@ -569,9 +569,10 @@ done.
   - **Landed:** D10, the GCC lanes' test compiler linked with
     `-flto=auto` (the plan's "T6"); D11b, `parallel` maps that start
     with eight splits per thread; and D11a, per-thread allocation counts in
-    diagnostics builds (the plan's "D11b results" and "D11a results").
-  - **Next:** T5a, the formatter's corpus tests in parallel, then T5b's
-    design.
+    diagnostics builds; and T5a, the formatter's corpus tests as `parallel`
+    maps, 26.8 s to 7.6 s (the plan's "D11b", "D11a" and "T5a results").
+  - **Next:** T5b's design, a runner that runs a suite's pure cases in
+    parallel, with ergonomics and data-engineer reviews.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as
