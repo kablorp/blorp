@@ -1,0 +1,253 @@
+#!/bin/bash
+# Qualify the compiler at one commit as a seed for this machine's target. These
+# are the Seed job's steps, which .github/workflows/blorp-seed.yml and the seed
+# jobs of scripts/ci run (blorp/CI_PLAN.md, C4); each prints its name, and the
+# first failure stops the run.
+#
+#   scripts/blorp-seed-qualify COMMIT COMMIT_DATE
+#
+# It runs at the root of a fresh tree that is exactly COMMIT, which the caller
+# makes sure of: a clean checkout, or `git archive COMMIT`, which has no .git.
+# Nothing here runs git, so the caller passes the full commit and its
+# committer date (`git show -s --format=%cI COMMIT`) for the provenance, and
+# the source inventories list the tree's files, which in such a tree are the
+# commit's. The work and its logs go to build/blorp-seed. A qualified seed
+# leaves dist/ with the normal B as blorp-<target>, its gzipped C and
+# provenance archive.
+set -euo pipefail
+
+usage() {
+    sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "blorp-seed-qualify: error: $*" >&2
+    exit 2
+}
+
+case ${1:-} in -h|--help) usage; exit 0 ;; esac
+[ $# -eq 2 ] || die "it takes the commit and its committer date (see --help)"
+commit=$1 commit_date=$2
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "not a full commit: $commit"
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+export LC_ALL=C
+target=$(scripts/target-triple)
+work=build/blorp-seed
+# GitHub's macOS may lack sha256sum; shasum's output is the same.
+if command -v sha256sum > /dev/null; then sha256=(sha256sum); else sha256=(shasum -a 256); fi
+
+step() {
+    echo
+    echo "== $1"
+}
+
+# The files the qualification reads, which must not change while it runs.
+qualified_inputs=(blorp/src blorp/test blorp/standard_library blorp/bootstrap.env
+    .github/workflows/blorp-seed.yml scripts/blorp-seed-qualify)
+input_inventory() {
+    find "${qualified_inputs[@]}" -type f -print0 | sort -z | xargs -0 "${sha256[@]}"
+}
+
+mkdir -p "$work/provenance"
+printf '%s\n' "$commit" > "$work/provenance/source-commit.txt"
+input_inventory > "$work/inputs-before.sha256"
+
+step "Generate the embedded standard library module"
+# src/common/analysis/load/load.brp imports this generated, untracked module.
+make -C blorp build/generated/embedded_library.brp
+
+step "Build reference A from the pinned seed"
+scripts/blorp-compiler-bootstrap --print-id > "$work/provenance/seed-identity.txt"
+seed_binary=$(scripts/blorp-compiler-bootstrap --print-path)
+"${sha256[@]}" "$seed_binary" > "$work/provenance/seed.sha256"
+cp blorp/bootstrap.env "$work/provenance/bootstrap.env"
+# The seed runs directly, not through the resolver, which names the
+# seed on stderr: this step proves the seed itself prints nothing.
+"$seed_binary" compile blorp/src/main.brp \
+    --library-root blorp/standard_library -o "$work/reference-a.c" \
+    > "$work/provenance/reference-a.stdout" 2> "$work/provenance/reference-a.stderr"
+test ! -s "$work/provenance/reference-a.stdout"
+test ! -s "$work/provenance/reference-a.stderr"
+clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0 "$work/reference-a.c" \
+    -o "$work/reference-a" -lm -lpthread > "$work/provenance/reference-a-link.log" 2>&1
+test ! -s "$work/provenance/reference-a-link.log"
+"${sha256[@]}" "$work/reference-a.c" "$work/reference-a" > "$work/provenance/reference-a.sha256"
+
+step "A emits B and B reproduces its compiler C"
+env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$work/reference-a" \
+    compile blorp/src/main.brp --library-root blorp/standard_library -o "$work/compiler.c" \
+    > "$work/provenance/a-emits.stdout" 2> "$work/provenance/a-emits.stderr"
+test ! -s "$work/provenance/a-emits.stdout"
+test ! -s "$work/provenance/a-emits.stderr"
+clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=0 "$work/compiler.c" \
+    -o "$work/compiler-b" -lm -lpthread > "$work/provenance/b-normal-link.log" 2>&1
+test ! -s "$work/provenance/b-normal-link.log"
+clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=1 "$work/compiler.c" \
+    -o "$work/compiler-b-diagnostic" -lm -lpthread > "$work/provenance/b-diagnostic-link.log" 2>&1
+test ! -s "$work/provenance/b-diagnostic-link.log"
+clang -O0 -DBLORP_MEMORY_DIAGNOSTICS=1 -fsanitize=address,undefined \
+    -fno-sanitize-recover=all "$work/compiler.c" -o "$work/compiler-b-sanitized" \
+    -lm -lpthread > "$work/provenance/b-sanitized-link.log" 2>&1
+test ! -s "$work/provenance/b-sanitized-link.log"
+env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$work/compiler-b" \
+    compile blorp/src/main.brp --library-root blorp/standard_library -o "$work/reproduced.c" \
+    > "$work/provenance/b-emits.stdout" 2> "$work/provenance/b-emits.stderr"
+test ! -s "$work/provenance/b-emits.stdout"
+test ! -s "$work/provenance/b-emits.stderr"
+cmp "$work/compiler.c" "$work/reproduced.c"
+"${sha256[@]}" "$work/compiler.c" "$work/reproduced.c" "$work/compiler-b" \
+    "$work/compiler-b-diagnostic" "$work/compiler-b-sanitized" > "$work/provenance/b.sha256"
+
+step "Every maintained fixture under A and B"
+parity=$work/provenance/fixture-parity
+fixture_root=blorp/test/test_compile/fixtures
+mkdir -p "$parity"
+find "$fixture_root" -name '*.brp' | sort > "$parity/fixtures.txt"
+test -s "$parity/fixtures.txt"
+: > "$parity/fixtures.sha256"
+count=0
+accepted=0
+rejected=0
+while IFS= read -r fixture; do
+    "${sha256[@]}" "$fixture" >> "$parity/fixtures.sha256"
+    relative=${fixture#"$fixture_root"/}
+    for stage in a b; do
+        case "$stage" in a) compiler=$work/reference-a ;; b) compiler=$work/compiler-b ;; esac
+        out=$parity/$stage/$relative
+        mkdir -p "$(dirname "$out")"
+        status=0
+        env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$compiler" \
+            compile "$fixture" --library-root blorp/standard_library -o "$out.c" \
+            < /dev/null > "$out.stdout" 2> "$out.stderr" || status=$?
+        printf '%s\n' "$status" > "$out.exit"
+        "${sha256[@]}" "$out.exit" "$out.stdout" "$out.stderr" > "$out.sha256"
+        if [ -e "$out.c" ]; then "${sha256[@]}" "$out.c" >> "$out.sha256"; fi
+        case "$status" in
+            0)
+                test -s "$out.c"
+                test ! -s "$out.stdout"
+                test ! -s "$out.stderr" ;;
+            1)
+                test ! -e "$out.c"
+                test ! -s "$out.stdout"
+                test -s "$out.stderr" ;;
+            *) echo "Invalid compiler exit $status for $stage on $fixture" >&2; exit 1 ;;
+        esac
+    done
+    out_a=$parity/a/$relative
+    out_b=$parity/b/$relative
+    for part in exit stdout stderr; do cmp "$out_a.$part" "$out_b.$part"; done
+    if [ -e "$out_a.c" ] || [ -e "$out_b.c" ]; then
+        test -e "$out_a.c" && test -e "$out_b.c"
+        cmp "$out_a.c" "$out_b.c"
+    fi
+    count=$((count + 1))
+    if [ "$(cat "$out_a.exit")" = 0 ]; then accepted=$((accepted + 1)); else rejected=$((rejected + 1)); fi
+done < "$parity/fixtures.txt"
+test "$count" -eq "$(wc -l < "$parity/fixtures.txt" | tr -d ' ')"
+printf 'identical=%s\naccepted=%s\nrejected=%s\n' "$count" "$accepted" "$rejected" > "$parity/counts.txt"
+
+step "Strict compiler accounting and ordinary B main smoke"
+env -u BLORP_MEMORY_STATS BLORP_LEAK_CHECK=strict "$work/compiler-b-sanitized" \
+    compile blorp/src/main.brp --library-root blorp/standard_library -o "$work/accounted.c" \
+    > "$work/provenance/b-accounted.stdout" 2> "$work/provenance/b-accounted.stderr"
+test ! -s "$work/provenance/b-accounted.stdout"
+report=$(cat "$work/provenance/b-accounted.stderr")
+accounting=$'^blorp: leak check: ([0-9]+) allocs, ([0-9]+) releases, 0 leaked, 0 bytes\nblorp: peak heap: ([0-9]+) bytes$'
+if [[ ! "$report" =~ $accounting ]] ||
+    [ "${BASH_REMATCH[1]:-0}" != "${BASH_REMATCH[2]:-}" ] ||
+    [ "${BASH_REMATCH[1]:-0}" -le 0 ] ||
+    [ "${BASH_REMATCH[3]:-0}" -le 0 ]; then
+    echo "Expected one positive balanced strict compiler report and its peak heap." >&2
+    exit 1
+fi
+printf '%s\n' "$report" > "$work/provenance/expected-accounting.txt"
+cmp "$work/provenance/expected-accounting.txt" "$work/provenance/b-accounted.stderr"
+cmp "$work/compiler.c" "$work/accounted.c"
+env -u BLORP_LEAK_CHECK -u BLORP_MEMORY_STATS "$work/compiler-b" \
+    compile blorp/test/test_compile/fixtures/return/zero.brp --library-root blorp/standard_library -o "$work/smoke.c" \
+    > "$work/provenance/smoke-compile.stdout" 2> "$work/provenance/smoke-compile.stderr"
+test ! -s "$work/provenance/smoke-compile.stdout"
+test ! -s "$work/provenance/smoke-compile.stderr"
+stack_probe=$(make -s --no-print-directory -C blorp stack-probe-flag)
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O0 "$stack_probe" -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -DBLORP_MEMORY_DIAGNOSTICS=1 "$work/smoke.c" \
+    -o "$work/smoke" -lm > "$work/provenance/smoke-link.log" 2>&1
+env -u BLORP_MEMORY_STATS BLORP_LEAK_CHECK=strict "$work/smoke" \
+    > "$work/provenance/smoke.stdout" 2> "$work/provenance/smoke.stderr"
+test ! -s "$work/provenance/smoke.stdout"
+printf 'blorp: leak check: 0 allocs, 0 releases, 0 leaked, 0 bytes\nblorp: peak heap: 0 bytes\n' \
+    > "$work/provenance/smoke-expected.stderr"
+cmp "$work/provenance/smoke-expected.stderr" "$work/provenance/smoke.stderr"
+
+step "Self-hosted components and first native e2e under B"
+make -C blorp test-target-components BLORP_TEST_COMPILER="$PWD/$work/compiler-b-diagnostic" \
+    2>&1 | tee "$work/provenance/components.log"
+make -C blorp test-e2e BLORP_TEST_COMPILER="$PWD/$work/compiler-b-diagnostic" \
+    2>&1 | tee "$work/provenance/native.log"
+
+step "Record source, platform and toolchain provenance"
+input_inventory | cmp - "$work/inputs-before.sha256"
+for tree in blorp/src blorp/standard_library; do
+    inventory=${tree//\//-}
+    find "$tree" -type f -print0 | sort -z | xargs -0 "${sha256[@]}" > "$work/provenance/$inventory.sha256"
+    test -s "$work/provenance/$inventory.sha256"
+done
+{
+    echo 'producer=pinned-seed-then-self-built-b'
+    echo "target=$target"
+    echo 'instruction_qualification=unmeasured-not-qualified'
+    echo 'compiler_c_flags=-O0'
+    echo 'normal_macro=BLORP_MEMORY_DIAGNOSTICS=0'
+    echo 'diagnostic_macro=BLORP_MEMORY_DIAGNOSTICS=1'
+    echo 'strict_compiler=compiler-b-sanitized'
+    echo 'strict_compiler_flags=-O0 -DBLORP_MEMORY_DIAGNOSTICS=1 -fsanitize=address,undefined -fno-sanitize-recover=all'
+    echo 'link_libraries=-lm -lpthread'
+    echo 'functional_qualification=self-hosted-components-first-native-e2e-fixpoint-smoke-fixture-parity'
+    echo 'self_hosted_components=PASS'
+    echo 'compiler_fixpoint=PASS'
+    echo 'native_smoke=PASS'
+    echo 'first_native_e2e=PASS (selected fixtures plus process lifecycle tests)'
+    echo 'full_native_e2e=DEFERRED'
+    echo 'resource_qualification=unmeasured-not-qualified'
+    echo 'native_resource_budget_checks=DEFERRED'
+    echo 'fixture_parity=fixture-parity/counts.txt'
+    echo 'b_link_diagnostics=empty-required'
+    echo "source=$commit"
+    echo "source_date=$commit_date"
+    uname -a
+} > "$work/provenance/provenance.txt"
+clang --version > "$work/provenance/clang-version.txt"
+if [ "$(uname -s)" = Darwin ]; then
+    test "$(lipo -archs "$work/compiler-b")" = arm64
+    file "$work/compiler-b" > "$work/provenance/b-file.txt"
+    sw_vers > "$work/provenance/os-version.txt"
+    xcodebuild -version > "$work/provenance/xcode-version.txt"
+    xcrun --show-sdk-version > "$work/provenance/sdk-version.txt"
+    otool -l "$work/compiler-b" > "$work/provenance/b-load-commands.txt"
+    otool -L "$work/compiler-b" > "$work/provenance/b-dependencies.txt"
+else
+    readelf -h "$work/compiler-b" > "$work/provenance/b-elf-header.txt"
+    case "$target" in
+        x86_64-unknown-linux-gnu) grep -Eq 'Machine:.*Advanced Micro Devices X86-64' "$work/provenance/b-elf-header.txt" ;;
+        aarch64-unknown-linux-gnu) grep -Eq 'Machine:.*AArch64' "$work/provenance/b-elf-header.txt" ;;
+        *) exit 1 ;;
+    esac
+    cat /etc/os-release > "$work/provenance/os-version.txt"
+    getconf GNU_LIBC_VERSION > "$work/provenance/libc-version.txt"
+    ldd "$work/compiler-b" > "$work/provenance/b-dependencies.txt"
+    ld --version > "$work/provenance/linker-version.txt"
+fi
+cp .github/workflows/blorp-seed.yml "$work/provenance/workflow.yml"
+cp scripts/blorp-seed-qualify "$work/provenance/blorp-seed-qualify"
+
+step "Package only the self-built B normal seed"
+mkdir -p dist
+cp "$work/compiler-b" "dist/blorp-$target"
+chmod 0755 "dist/blorp-$target"
+gzip -n -c "$work/compiler.c" > "dist/blorp-compiler-$target.c.gz"
+tar -czf "dist/blorp-provenance-$target.tar.gz" -C "$work" provenance
+echo
+echo "qualified: dist/blorp-$target"

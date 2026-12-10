@@ -2,9 +2,9 @@
 
 Status: approved by Keith on 2026-12-09 ("Approve all"), every decision as
 recommended; he settled D2 himself the same day. The plan answers a
-soundness review's 6 major and 6 minor findings. L1 and L2 have landed
-(see [L1 results](#l1-results) and [L2 results](#l2-results)); L3 is
-next.
+soundness review's 6 major and 6 minor findings. L1 to L3 have landed
+(see [L1 results](#l1-results), [L2 results](#l2-results) and
+[L3 results](#l3-results)); L4 is next.
 
 ## Problem
 
@@ -438,6 +438,56 @@ are in seconds, with all five jobs at once.
   later showed as `died`; an exit trap now marks it `failed`. A `--job`
   named twice removed its twin's container, and is now refused.
 - Logs are in `build/ci-2026-12-09/l2/` in the main checkout.
+
+## L3 results
+
+`scripts/blorp-seed-qualify` holds the Seed job's steps, and the workflow
+now calls it. The `seed-arm64` and `seed-amd64` jobs run it and keep its
+`dist/` in the run's record, or its provenance folder when it fails; they
+run only when named.
+
+| Target | Where | Time | Compiler C |
+| --- | --- | ---: | --- |
+| aarch64-unknown-linux-gnu | `seed-arm64`, mac-studio | 1,093 s | `c444b496…` |
+| x86_64-unknown-linux-gnu | `seed-amd64`, mac-studio, emulated | 3,573 s | `c444b496…` |
+| aarch64-apple-darwin | natively here, from an export | 1,353 s | `c444b496…` |
+
+- **Acceptance:** both seed jobs passed at `e88cd7e08` and emitted
+  byte-identical C; the darwin run here did too. All three logged the
+  workflow's eight steps by name, in its order, agreed on all 857 fixtures
+  (708 accepted, 149 rejected), and wrote identical source inventories.
+  After review, at `e99a68903` on the http response writer, `seed-arm64`
+  (992 s) and a darwin run with `sha256sum` hidden (1,212 s) passed and
+  emitted the same C, `43fdc728…`, with identical inventories; a passing
+  seed job's record kept its 34 MB `dist/` alone.
+- **What moving changed:** nothing in the script runs git, since a job's
+  tree is an archive. The caller passes the commit and its committer date,
+  where C4 had it take a work folder; the work stays in `build/blorp-seed`,
+  whose paths the workflow's publish job reads.
+  The source inventories list the tree's files, which for both trees are
+  exactly `git ls-files`. The check that the qualified inputs did not change
+  compares their checksums before and after, where the workflow ran
+  `git status`. `sha256sum` replaces `shasum -a 256` where it exists, since
+  the image has no `shasum`; their output matches byte for byte, and the
+  darwin run took the fallback. `file` runs on
+  macOS only, because the image has no `file`, and Linux records the ELF
+  header. The workflow's dead `BLORP_INSTRUCTION_CHECK` input is gone (the
+  check was removed in `ee9be4449`).
+- **Gates:** a change to what the compiler's C is built from now runs both
+  seed jobs and `scripts/blorp-fixpoint --prove` here before landing, in
+  place of the GitHub dispatch, until L5 moves the seed jobs after landing.
+- **Failure:** a commit whose qualification exits 1 as its second step starts
+  failed `seed-arm64`; the run said `failed` and exited 1, and its record
+  kept the provenance folder.
+- **Ceiling:** 47 lines net against 40, a routine correction to 47: the
+  script's 253, the workflow's 229 fewer and 23 more in `scripts/ci`. The
+  first cut was 49; its header repeated the step names the steps print,
+  and lost them, for 39. Keeping a passing job's `dist/` alone, whose
+  archive holds its 132 MB provenance folder in 21 MB, cost one line. The
+  review's fixes cost seven: the `shasum` fallback, failing a passing job
+  whose `dist/` cannot be kept, and reflowing to 100 columns. None could
+  go without losing its fix.
+- Logs are in `build/ci-2026-12-09/l3/` in the main checkout.
 
 ## Acceptance criteria
 

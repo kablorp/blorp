@@ -254,32 +254,26 @@ other documents point here.
   `scripts/blorp-fixpoint` or `scripts/ci-image/Dockerfile`, gets one run of
   every job on its landing commit. The run's `build/ci/` record is the
   evidence.
-- GitHub's workflows cannot run while the project's account is suspended, so
-  the next bullet's dispatch and the Seed job wait for `CI_PLAN.md`'s L3,
-  which runs them in Docker. Until then, a change the next bullet would
-  dispatch runs `scripts/blorp-fixpoint --prove` here instead; it proves the
-  fixpoint on this machine's target only, and the suites under compiler B
-  do not run.
-- The fixpoint proof runs in CI. A change that touches what the compiler's C
-  is built from (`blorp/src/`, `blorp/standard_library/`,
-  `blorp/scripts/embed_library.brp`, `blorp/Makefile`, `blorp/bootstrap.env`,
-  `scripts/blorp-compiler-bootstrap` or `scripts/blorp-fixpoint`) dispatches
-  the Blorp workflow on its landing branch before landing:
-  `gh workflow run blorp.yml --ref <branch>`. Its Seed job proves on all three
-  targets that B and C emit identical C and that A and B agree on every
-  fixture. A dispatched run publishes nothing.
-- `scripts/blorp-fixpoint --prove` runs locally only for a change to
-  `scripts/blorp-fixpoint`, `scripts/blorp-compiler-bootstrap`,
-  `blorp/bootstrap.env` or `.github/workflows/blorp-seed.yml`, or to debug a
-  failed Seed job. A seed rotation changes `bootstrap.env`, so it runs all
-  three gates.
+- The fixpoint proof and the suites under compiler B are the Seed job's
+  steps, `scripts/blorp-seed-qualify`: B and C emit identical C, A and B
+  agree on every fixture, and the components and native e2e pass under B. A
+  change that touches what the compiler's C is built from (`blorp/src/`,
+  `blorp/standard_library/`, `blorp/scripts/embed_library.brp`,
+  `blorp/Makefile`, `blorp/bootstrap.env`, `scripts/blorp-compiler-bootstrap`,
+  `scripts/blorp-fixpoint` or `scripts/blorp-seed-qualify`) runs them on its
+  landing commit before landing, on both Linux targets with
+  `scripts/ci --host mac-studio --job seed-arm64 --job seed-amd64`, and
+  proves this machine's target with `scripts/blorp-fixpoint --prove`. These
+  stand in for dispatching the Blorp workflow (`gh workflow run blorp.yml
+  --ref <branch>`), which cannot run while the project's GitHub account is
+  suspended; `scripts/land` (`CI_PLAN.md`, L5) moves the seed jobs after
+  landing.
+- `scripts/blorp-fixpoint --prove` also runs for a change to
+  `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
+  rotation changes `bootstrap.env`, so it runs all of these gates.
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
   `blorp/bootstrap.env`.
-- The component and native e2e suites run under compiler B only in the Seed
-  job of `.github/workflows/blorp-seed.yml`, on a dispatched branch run and
-  after each push to main. A change to that step also runs them locally with
-  the fixpoint's B, as the script's `--help` shows.
 - A docs-only change needs link and path checks and `git diff --check`, not a
   compiled gate.
 

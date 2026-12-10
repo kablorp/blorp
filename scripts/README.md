@@ -8,6 +8,7 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | `ci` | Runs the Linux CI jobs in Docker, here or on another machine. |
 | `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
+| `blorp-seed-qualify` | Qualifies the compiler at one commit as a seed for this machine's target: the Seed job's steps. |
 | `target-triple` | Prints the native release target, such as `aarch64-apple-darwin`. |
 
 ## Validating a change
@@ -20,7 +21,9 @@ gates run again; it owns the rest of the validation rules too.
 `scripts/ci` runs the Linux jobs, each in its own container made from
 `ci-image/Dockerfile` as the tested commit has it: `make -C blorp test` on
 arm64 with Clang and with GCC and on amd64 with GCC, the ThreadSanitizer
-suites, and the bootstrap shell test. A job gets the commit through
+suites, and the bootstrap shell test. The seed jobs, `seed-arm64` and
+`seed-amd64`, run `blorp-seed-qualify` and keep its seed and provenance in
+the run's record; they run only when named. A job gets the commit through
 `git archive` and builds the compiler from the pinned seed, which it reads,
 with no network, from the seed store of the machine that runs Docker.
 `--host NAME` runs the jobs on that machine's Docker over ssh, and `--job
@@ -36,10 +39,10 @@ fixpoint scripts change. It runs Linux x64 with Clang and
 GCC, Linux ARM64 with Clang, and macOS ARM64 with Clang. Each checks out
 source, runs `make -C blorp test` with the pinned seed and selected C
 compiler, then runs the bootstrap shell test. On a push to main that passes,
-`.github/workflows/blorp-seed.yml` builds the compiler with itself on all
-three native targets, verifies that the three emit identical C, runs the
-fixtures under both generations, and publishes that commit's seed as the
-immutable release `blorp-seed-<12hex>`, whose assets are `blorp-<target>`.
+`.github/workflows/blorp-seed.yml` runs `blorp-seed-qualify` on all three
+native targets, checks that the three emitted identical C, and publishes
+that commit's seed as the immutable release `blorp-seed-<12hex>`, whose
+assets are `blorp-<target>`.
 A manual run on a branch (`gh workflow run blorp.yml --ref <branch>`) runs
 the same Seed job with publishing off, which is how a change proves its
 fixpoint before landing.
@@ -116,8 +119,8 @@ and A/B exit/stdout/stderr/emitted-C parity for every fixture. It exits 0 for
 that bounded proof, 1 at a failed stage, and 2 for setup failure. Full resource
 qualification is DEFERRED; a successful fixpoint result claims only the named
 stages. The component and native e2e suites do not run under B here:
-`make -C blorp test` runs them with A's test compiler, and `blorp-seed.yml`
-runs them with B on every target after each push to main. The script's
+`make -C blorp test` runs them with A's test compiler, and
+`blorp-seed-qualify` runs them with B in the seed jobs. The script's
 `--help` shows how to run them with a local B.
 `--frontier` reports the first failed rung of the same ladder and exits 0
 except for setup failures. The old per-file parse inventory is
@@ -131,18 +134,18 @@ Artifacts, hashes and explicit coverage status stay under
 Before the compiler C, the same seed builds `blorp/scripts/embed_library.brp`,
 whose output `blorp/build/generated/embedded_library.brp` holds the standard
 library the compiler embeds. Both are Make file targets, so they are rebuilt only
-when the library or the generator changes; `blorp-seed.yml` runs the target
-before reference A.
+when the library or the generator changes; `blorp-seed-qualify` runs the
+target before reference A.
 `blorp/bootstrap.env` names the seed release and its three SHA-256 values.
 Rotate the tag, source commit and all three digests together, and only after
 `blorp-seed.yml` has published and qualified the release for every target.
 
 The seed is driven as `compile INPUT --library-root DIR -o OUTPUT` by
 `generate-compiler` and the generator target in `blorp/Makefile`, the seed step of
-`blorp-seed.yml`, and the fake seed in `blorp/test/test_bootstrap/test_bootstrap.sh` (its
+`blorp-seed-qualify`, and the fake seed in `blorp/test/test_bootstrap/test_bootstrap.sh` (its
 two seed argument lists). A change to the seed's command line moves those with the pin.
 
-The seed workflow's fixture parity step deliberately accepts only exit 0 and 1
+The seed qualification's fixture parity step deliberately accepts only exit 0 and 1
 for a fixture: an exit 4 (a fault in blorp) or 2 or 3 fails the step.
 A pin change runs all three gates against the new pin before it lands, as
 `blorp/AGENTS.md` ("Which gates a change runs") requires for `bootstrap.env`.

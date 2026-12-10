@@ -535,7 +535,10 @@ done.
   - **Landed:** L2, `scripts/ci`, which runs the Linux jobs in Docker here
     or on mac-studio (`--host mac-studio`) and records each run under
     `build/ci/`.
-  - **Next:** L3, the Seed qualification as `scripts/blorp-seed-qualify`.
+  - **Landed:** L3, the Seed job's steps as `scripts/blorp-seed-qualify`,
+    run by the `seed-arm64` and `seed-amd64` jobs of `scripts/ci`.
+  - **Next:** L4, the e2e groups `test-e2e-platform` and
+    `test-e2e-language`.
 
 - **Third-party dependencies:** no plan yet; discussed with Keith on
   2026-12-02 and not decided. What a package may do is now the permissions

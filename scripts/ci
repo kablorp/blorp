@@ -13,19 +13,25 @@
 # (~/blorp-seeds there, or BLORP_CI_SEED_STORE), mounted read-only. Jobs run
 # with no network.
 #
-# The jobs, all of which run at once when no --job is given:
+# The jobs, all of which but the seed jobs run at once when no --job is given:
 #   linux-arm64-clang  make test, arm64, Clang
 #   linux-arm64-gcc    make test, arm64, GCC
 #   linux-amd64-gcc    make test, amd64, GCC; emulated on Apple Silicon
 #   tsan               the threaded runtime suites under ThreadSanitizer
 #   bootstrap          the bootstrap resolver and recipe tests
+#   seed-arm64         scripts/blorp-seed-qualify, the Seed job, on arm64
+#   seed-amd64         the same on amd64, emulated: about an hour
 #
 # A run's record is build/ci/<start time>-<commit12>-<4 random>/, the suffix
 # keeping two runs started in one second apart: one log per job, which
 # begins with the commit and the compiler's version; summary.txt, a line per
 # job with its result and time; and status, which is running, passed or
-# failed. The exit status is 0 when every job passed, 1 when any failed, and
-# 2 for a usage or setup error.
+# failed. A seed job also keeps in <job>/ its tree's dist/ when it passes:
+# the seed, its gzipped C and its provenance archive. When it fails, it keeps
+# build/blorp-seed/provenance instead, and a passing job whose dist/ cannot be
+# kept fails.
+# The exit status is 0 when every job passed, 1 when any failed, and 2 for a
+# usage or setup error.
 #
 # `scripts/ci status` prints every recorded run's status and summary, oldest
 # first. A run whose process has gone while it still says running is died.
@@ -43,6 +49,8 @@ jobs_table=(
     "linux-amd64-gcc linux/amd64 gcc test"
     "tsan linux/arm64 clang tsan"
     "bootstrap linux/arm64 clang bootstrap"
+    "seed-arm64 linux/arm64 clang seed"
+    "seed-amd64 linux/amd64 clang seed"
 )
 records_dir=$root/build/ci
 seed_store_name=blorp-seeds
@@ -94,10 +102,15 @@ case $host in -*) die "not a machine name: $host" ;; esac
 requested=${commit:-HEAD}
 commit=$(git rev-parse --verify --quiet "$requested^{commit}") || die "not a commit: $requested"
 short_commit=${commit:0:12}
+commit_date=$(git show -s --format=%cI "$commit")
 
 run_jobs=()
 if [ ${#selected[@]} -eq 0 ]; then
-    run_jobs=("${jobs_table[@]}")
+    # The seed jobs, an hour on amd64, run only when named until scripts/land
+    # runs them after landing (blorp/CI_PLAN.md, C3).
+    for row in "${jobs_table[@]}"; do
+        [ "${row##* }" = seed ] || run_jobs+=("$row")
+    done
 else
     chosen=" "
     for name in "${selected[@]}"; do
@@ -184,23 +197,33 @@ case $1 in
     test) make -C blorp test ;;
     tsan) make -C blorp test-compiler && make -C blorp test-runtime-tsan ;;
     bootstrap) bash blorp/test/test_bootstrap/test_bootstrap.sh ;;
+    seed) scripts/blorp-seed-qualify "$BLORP_CI_COMMIT" "$BLORP_CI_COMMIT_DATE" ;;
     *) echo "unknown job kind: $1" >&2; exit 2 ;;
 esac
 JOB
 
 run_job() {
-    local name=$1 platform=$2 cc=$3 kind=$4 container=$5 start status
+    local name=$1 platform=$2 cc=$3 kind=$4 container=$5 start status kept
     start=$(date +%s)
     status=0
     {
         docker create --name "$container" --platform "$platform" --network none \
             --env BLORP_CC="$cc" --env BLORP_CI_COMMIT="$commit" \
+            --env BLORP_CI_COMMIT_DATE="$commit_date" \
             --volume "$seed_store:/seeds:ro" \
             "$image_repository:$image_tag-${platform#linux/}" bash /ci-job "$kind" > /dev/null \
             && git archive --prefix=src/ "$commit" | docker cp - "$container:/" \
             && docker cp "$record/ci-job" "$container:/ci-job" \
             && docker start --attach "$container"
     } > "$record/$name.log" 2>&1 || status=$?
+    if [ "$kind" = seed ]; then
+        # The job's tree is ci-job's $HOME/work. A passing job's dist/ holds
+        # its provenance as a 21 MB archive of a 132 MB folder.
+        mkdir -p "$record/$name"
+        if [ "$status" = 0 ]; then kept=dist; else kept=build/blorp-seed/provenance; fi
+        docker cp "$container:/home/ci/work/$kept" "$record/$name/" >> "$record/$name.log" 2>&1 \
+            || [ "$status" != 0 ] || status=1
+    fi
     docker rm -f "$container" > /dev/null 2>&1 || true
     echo "$status $(( $(date +%s) - start ))" > "$record/$name.result"
 }
