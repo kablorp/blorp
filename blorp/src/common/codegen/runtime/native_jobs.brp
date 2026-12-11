@@ -284,45 +284,39 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         ConsoleRead(_): "blorp_task_run_console_read(task,&self.job)"
         ConsoleLaunch: "blorp_task_run_console_launch(task,&self.job)"
 
-    -- A console read whose wait for admission a cancel ended gives its cancelled
-    -- reply, since its job never ran (system.brp's ConsoleRead).
-    runs = match job.console:
-        ConsoleRead(reply):
-            "if(${run}==BLORP_BLOCKING_CANCELLED){${reply.cancelled_reply_runtime(lists.bytes)}}"
-        NotConsoleUser | ConsoleLaunch:
-            "${run};"
-
-    -- A job that fails softly answers each outcome of its wait in turn (FIBERS_PLAN.md,
-    -- "Cancellation"): its run's; the pool's finding no helper (BLOCKING_RUNTIME);
-    -- and any other, a canceller's that withdrew it before a helper took it. Its
-    -- failure goes to its native's error, the last out-parameter. A send or a
-    -- discard is never cancelled (NETWORKING_PLAN.md, section 2), so a cancel that
-    -- withdraws one stops the program, naming the broken rule.
+    -- A job answers each outcome of its wait in turn (FIBERS_PLAN.md,
+    -- "Cancellation"): for a console read, a cancel's that ended its wait for
+    -- admission, so its job never ran (system.brp's ConsoleRead), which it
+    -- answers with its cancelled reply; its run's; for one that fails softly, the
+    -- pool's finding no helper (BLOCKING_RUNTIME); and for a FallibleCancellable
+    -- one, a canceller's that withdrew it before a helper took it. A soft failure
+    -- goes to its native's error, the last out-parameter. The scheduler's cancel
+    -- only signals a job, and withdraws none until landing 5f (FIBERS_PLAN.md,
+    -- "Cancellation"), and a helper that cannot start one stops the program, so
+    -- any other outcome is a broken rule.
     error = "result_${pointees.length() - 1}"
-    waited = "const int64_t outcome=${run};"
     not_started = "outcome==BLORP_BLOCKING_NOT_STARTED"
     soft_failing = soft_failing_kind_fields(job.kind.job_kind())
+    unexpected = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a job's wait ended without its run\");"
 
-    (kind_fields, submit) = match job.kind:
+    cancelled = match job.console:
+        ConsoleRead(reply):
+            ["if(outcome==BLORP_BLOCKING_CANCELLED){${reply.cancelled_reply_runtime(lists.bytes)}}"]
+        NotConsoleUser | ConsoleLaunch:
+            []
+
+    (kind_fields, outcomes) = match job.kind:
         Bounded | Uncapped(_) | FileRead(_):
-            (".kind=${job.kind.job_kind()}", runs)
+            (".kind=${job.kind.job_kind()}", [unexpected])
         FallibleUnbounded(code):
-            (
-                soft_failing,
-                [
-                    waited,
-                    fails_when(not_started, error, code),
-                    "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a cancel withdrew a network job that nothing cancels\");"
-                ].join("\n")
-            )
+            (soft_failing, [fails_when(not_started, error, code), unexpected])
         FallibleCancellable(_, codes):
             (
                 soft_failing,
                 [
-                    waited,
                     fails_when(not_started, error, codes.not_started),
                     fails_when("outcome!=BLORP_BLOCKING_COMPLETED", error, codes.withdrawn)
-                ].join("\n")
+                ]
             )
 
     -- A fault's job ends the program before the run returns, so its `_call` ends
@@ -346,7 +340,10 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         "struct blorp_task *const task=blorp_task_current();",
         "if(task==NULL)return ${symbol}(${names.join(",")});",
         "struct ${symbol}_job self={.job={.run=${symbol}_job_run,${kind_fields}},${initializers.join(",")}};",
-        submit,
+        "const int64_t outcome=${run};",
+        cancelled
+            .concat(outcomes)
+            .join("\n"),
         ending,
         "}\n"
     ].join("\n")

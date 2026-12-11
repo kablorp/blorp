@@ -9,9 +9,10 @@
  *   system_job_test start_failures            checks that each tcp call on a fiber reports a helper that cannot start
  *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
  * Every thread the runtime starts is a helper, counted as it starts. While `fail_starts` is set none starts, and while
- * `withdraw_at_start` is set the next start first withdraws its helper's job. */
+ * `cancel_at_start` is set the next start first cancels its helper's job. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -22,11 +23,11 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
-static atomic_int helpers_started, fail_starts, withdraw_at_start;
-static void withdraw_handed(void *helper);
+static atomic_int helpers_started, fail_starts, cancel_at_start;
+static void cancel_handed(void *helper);
 static int counted_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *argument) {
     if (atomic_load(&fail_starts)) return EAGAIN;
-    if (atomic_exchange(&withdraw_at_start, 0)) withdraw_handed(argument);
+    if (atomic_exchange(&cancel_at_start, 0)) cancel_handed(argument);
     atomic_fetch_add(&helpers_started, 1);
     return pthread_create(thread, attributes, routine, argument);
 }
@@ -541,15 +542,19 @@ static void network_jobs_without_helpers(void *argument) {
 
 /* ---- network jobs a cancel withdraws (FIBERS_PLAN.md, "Cancellation") ------------------------------------------- */
 
-/* As a canceller that reaches a job between its hand-off and its helper's taking it: withdraws the job `argument`, a
- * helper whose thread is about to start, holds, and ends its wait. The helper then starts with no job, and idles. */
-static void withdraw_handed(void *argument) {
+/* As a canceller that reaches a job between its hand-off and its helper's taking it: cancels the job `argument`, a
+ * helper whose thread is about to start, holds, and ends its wait if the cancel withdrew it. The helper then starts
+ * with no job, and idles. */
+static atomic_int handed_cancel = -1;
+static void cancel_handed(void *argument) {
     struct blorp_helper *const helper = argument;
     blorp_kernel_lock(&blorp_blocking_pool.lock);
     struct blorp_blocking_job *const job = helper->handed;
     blorp_kernel_unlock(&blorp_blocking_pool.lock);
-    assert(job != NULL && blorp_blocking_cancel(job) == BLORP_CANCEL_WITHDRAWN);
-    assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
+    assert(job != NULL);
+    const enum blorp_blocking_cancel result = blorp_blocking_cancel(job);
+    atomic_store(&handed_cancel, (int)result);
+    if (result == BLORP_CANCEL_WITHDRAWN) assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
 }
 /* Each starts the program's first helper, so each runs in a process of its own: no idle helper takes its job. */
 static void withdrawn_connect(void *argument) {
@@ -557,7 +562,7 @@ static void withdrawn_connect(void *argument) {
     struct blorp_string *loopback = text_of("127.0.0.1");
     int64_t port = 0, connection = -1, error = 0;
     const int64_t listener = tcp_listener(loopback, &port);
-    atomic_store(&withdraw_at_start, 1);
+    atomic_store(&cancel_at_start, 1);
     assert(!blorp_tcp_connect_call(loopback, port, SECOND, &connection, &error) && error == BLORP_TCP_CANCELLED);
     assert(blorp_tcp_close(listener, &error));
     blorp_string_release(loopback);
@@ -571,10 +576,28 @@ static void withdrawn_receive(void *argument) {
     assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
     const int peer = tcp_accept(listener);
     probe_bytes reply = NULL;
-    atomic_store(&withdraw_at_start, 1);
+    atomic_store(&cancel_at_start, 1);
     assert(blorp_tcp_receive_call(connection, SECOND, &reply, &error));
     assert(reply->length == 1 && reply->values[0] == BLORP_TCP_RECEIVE_CANCELLED);
     blorp_list_drop_0_b(reply);
+    assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
+    blorp_string_release(loopback);
+}
+
+/* A send runs to its end (FIBERS_PLAN.md, "Cancellation"): a cancel does not reach it, and the peer hears it. */
+static void cancelled_send(void *argument) {
+    (void)argument;
+    struct blorp_string *loopback = text_of("127.0.0.1");
+    int64_t port = 0, connection = -1, error = 0;
+    const int64_t listener = tcp_listener(loopback, &port);
+    assert(blorp_tcp_connect(loopback, port, SECOND, &connection, &error));
+    const int peer = tcp_accept(listener);
+    probe_bytes ping = bytes_of("ping", 4);
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_tcp_send_call(connection, ping, SECOND, &error) && atomic_load(&handed_cancel) == BLORP_CANCEL_NOT_REACHED);
+    char heard[4];
+    assert(recv(peer, heard, sizeof heard, MSG_WAITALL) == 4 && memcmp(heard, "ping", 4) == 0);
+    blorp_list_drop_0_b(ping);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
@@ -674,6 +697,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
     if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
     if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
+    if (argc == 2 && strcmp(argv[1], "cancelled_send") == 0) return on_a_fiber(cancelled_send);
     if (argc == 2 && strcmp(argv[1], "admission_wait_cancelled") == 0) return admission_wait_cancelled();
     if (argc == 2 && strcmp(argv[1], "cases") == 0) {
         for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);

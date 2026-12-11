@@ -273,9 +273,11 @@ static int never_queued(int count) {
     return 0;
 }
 
-/* TOTAL_JOBS bounded jobs, each held until the gate opens: exactly the cap run, so a job that has not started is
- * queued, and a cancel withdraws it. Once the gate opens, the rest run, never more than the cap at once. */
-static atomic_int submitted;
+/* TOTAL_JOBS jobs, each held until the gate opens, all bounded but the last to submit, a file read: exactly the cap run,
+ * so a job that has not started is queued. A cancel withdraws the queued file read, and reaches no queued bounded job,
+ * which runs to its end (FIBERS_PLAN.md, "Cancellation"). Once the gate opens, the rest run, never more than the cap
+ * at once. */
+static atomic_int submitting, submitted;
 static void hold_at_gate(struct blorp_blocking_job *job, int cancel) {
     note_run(job, cancel);
     pthread_mutex_lock(&gate_lock);
@@ -285,24 +287,29 @@ static void hold_at_gate(struct blorp_blocking_job *job, int cancel) {
     running--;
     pthread_mutex_unlock(&gate_lock);
 }
-static void submit_bounded(struct task *task) {
+static void submit_capped(struct task *task) {
     struct probe_job *const job = &jobs[task->index];
-    submit(task->fiber, job, BLORP_JOB_BOUNDED, hold_at_gate);
+    /* The last to count queues: no job ends before the gate opens, and each other carrier has at most one fiber between
+       its count and its submit, so more than the cap submitted before it. */
+    const int last = atomic_fetch_add(&submitting, 1) == TOTAL_JOBS - 1;
+    submit(task->fiber, job, last ? BLORP_JOB_FILE_READ : BLORP_JOB_BOUNDED, hold_at_gate);
     atomic_fetch_add(&submitted, 1);
     assert(await(job) == (atomic_load(&job->withdrawn) ? withdrawn_outcome(job) : BLORP_BLOCKING_COMPLETED));
 }
-static void *withdraw_one_queued(void *argument) {
+static void *cancel_queued(void *argument) {
     (void)argument;
     for (int full = 0; !full || atomic_load(&submitted) < TOTAL_JOBS; sched_yield()) {
         pthread_mutex_lock(&gate_lock);
         full = running >= BLORP_BLOCKING_BOUNDED_CAP;
         pthread_mutex_unlock(&gate_lock);
     }
-    struct probe_job *queued = NULL;
-    for (int index = 0; index < TOTAL_JOBS && queued == NULL; index++)
-        if (!atomic_load(&jobs[index].ran)) queued = &jobs[index];
-    assert(queued != NULL && blorp_blocking_cancel(&queued->job) == BLORP_CANCEL_WITHDRAWN);
-    end_withdrawn(queued);
+    for (int index = 0; index < TOTAL_JOBS; index++) {
+        struct probe_job *const queued = &jobs[index];
+        if (atomic_load(&queued->ran)) continue;
+        const int read = queued->job.kind == BLORP_JOB_FILE_READ;
+        assert(blorp_blocking_cancel(&queued->job) == (read ? BLORP_CANCEL_WITHDRAWN : BLORP_CANCEL_NOT_REACHED));
+        if (read) end_withdrawn(queued);
+    }
     pthread_mutex_lock(&gate_lock);
     gate_open = 1;
     pthread_cond_broadcast(&gate_changed);
@@ -312,9 +319,9 @@ static void *withdraw_one_queued(void *argument) {
 static int capped(int count) {
     blorp_blocking_start();
     use_carriers(count);
-    for (int index = 0; index < TOTAL_JOBS; index++) spawn(index, submit_bounded);
+    for (int index = 0; index < TOTAL_JOBS; index++) spawn(index, submit_capped);
     pthread_t controller;
-    pthread_create(&controller, NULL, withdraw_one_queued, NULL);
+    pthread_create(&controller, NULL, cancel_queued, NULL);
     run_carriers();
     pthread_join(controller, NULL);
     int withdrawn = 0;
@@ -602,6 +609,39 @@ static int cancel_counted_read(int uncaps) {
     return 0;
 }
 
+/* An unbounded job and a bounded one, each handed to a new helper held before it takes it: a cancel reaches neither
+ * (FIBERS_PLAN.md, "Cancellation"), and each runs to its end. Capped's queued bounded jobs are the other case. */
+static struct probe_job handed[2];
+static atomic_int handed_count;
+static void submit_handed(struct task *task) {
+    struct probe_job *const job = &handed[task->index];
+    submit(task->fiber, job, task->index == 0 ? BLORP_JOB_UNBOUNDED : BLORP_JOB_BOUNDED, note_run);
+    atomic_fetch_add(&handed_count, 1);
+    assert(await(job) == BLORP_BLOCKING_COMPLETED && atomic_load(&job->ran));
+}
+static void *cancel_handed(void *argument) {
+    (void)argument;
+    while (atomic_load(&handed_count) < 2) sched_yield();
+    assert(has(&handed[0].job, BLORP_JOB_UNBOUNDED, BLORP_JOB_HANDED) && has(&handed[1].job, BLORP_JOB_BOUNDED, BLORP_JOB_HANDED));
+    assert(blorp_blocking_cancel(&handed[0].job) == BLORP_CANCEL_NOT_REACHED);
+    assert(blorp_blocking_cancel(&handed[1].job) == BLORP_CANCEL_NOT_REACHED);
+    atomic_store(&hold_helpers, 0);
+    return NULL;
+}
+static int handed_runs(void) {
+    blorp_blocking_start();
+    atomic_store(&hold_helpers, 1);
+    use_carriers(1);
+    spawn(0, submit_handed);
+    spawn(1, submit_handed);
+    pthread_t canceller;
+    pthread_create(&canceller, NULL, cancel_handed, NULL);
+    run_carriers();
+    pthread_join(canceller, NULL);
+    assert(atomic_load(&helpers_started) == 2);
+    return 0;
+}
+
 /* ---- retirement ------------------------------------------------------------------ */
 
 /* More helpers than any case starts, so a list that loops counts past it. */
@@ -845,6 +885,7 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "never_queued") == 0) return never_queued(count);
     if (strcmp(mode, "capped") == 0) return capped(count);
     if (strcmp(mode, "cancels") == 0) return cancels();
+    if (strcmp(mode, "handed_runs") == 0) return handed_runs();
     if (strcmp(mode, "withdraw_race") == 0) return race(count, 0);
     if (strcmp(mode, "stale_cancel") == 0) return race(count, 1);
     if (strcmp(mode, "file_read_counts") == 0) return file_reads(0);
