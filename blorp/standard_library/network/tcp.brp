@@ -4,8 +4,8 @@
 -- as with_reader lends a Reader. src/common/codegen/runtime/tcp.brp owns the C
 -- side. A native reports a failure as an Int code: a kind the operation's error
 -- union names has its positive code below, and any other errno arrives negated,
--- so OtherOs keeps the platform's number. A receive replies with its bytes and
--- then one tag byte, as terminal's read_input does.
+-- so OtherOs keeps the platform's number. A receive replies with its bytes, or
+-- with a code that says why it has none.
 import:
     _base: Int, UInt8, String, Void, List, Option(Some, None), Result(Ok, Err), Stringable
     _native_errors: fault, other_os_number
@@ -126,12 +126,12 @@ private CANCELLED_CODE: Int = 6
 private ADDRESS_IN_USE_CODE: Int = 7
 private ADDRESS_NOT_AVAILABLE_CODE: Int = 8
 private PERMISSION_DENIED_CODE: Int = 9
-
--- The tag byte that ends a receive's reply.
-private CHUNK_TAG: UInt8 = 0
-private NOTHING_YET_TAG: UInt8 = 1
-private END_OF_INPUT_TAG: UInt8 = 2
-private CANCELLED_TAG: UInt8 = 3
+-- Not failures: why a receive has no bytes. A native returns one payload, the
+-- bytes, so these travel on its error channel, numbered after every kind so
+-- that none is a failure's code.
+private NOTHING_YET_CODE: Int = 10
+private END_OF_INPUT_CODE: Int = 11
+private RECEIVE_CANCELLED_CODE: Int = 12
 
 
 -- An address goes to the natives as the text IpAddress writes, dotted decimal
@@ -213,29 +213,37 @@ pure func decode_connection_error(code: Int) -> ConnectionError:
         ConnectionError.OtherOs(other_os_number(code))
 
 
--- receive's reply, the bytes and then one tag byte. Only Chunk has bytes, at
--- least one; None is anything else, which the caller faults. Public for its
--- test, as decode_listen_error is.
-pure func decode_received(reply: List[UInt8]) -> Option[Received]:
-    received = reply.length() - 1
-
-    match reply.get(received):
-        None:
-            None
-        Some(tag):
-            if received > 0:
-                if tag == CHUNK_TAG:
-                    Some(Chunk(from_list(reply.take(received))))
-                else:
-                    None
-            else if tag == NOTHING_YET_TAG:
-                Some(NothingYet)
-            else if tag == END_OF_INPUT_TAG:
-                Some(EndOfInput)
-            else if tag == CANCELLED_TAG:
-                Some(Received.Cancelled)
-            else:
+-- receive's native reply: at least one byte, a Chunk, or a code that is why
+-- there are none or a ConnectionError's, whose OtherOs is a negated errno. None
+-- is a reply no native writes: no bytes, or any other code, which the caller
+-- faults. Public for its test, as decode_listen_error is.
+pure func decode_received(
+    reply: Result[List[UInt8], Int]
+) -> Option[Result[Received, ConnectionError]]:
+    match reply:
+        Ok(bytes):
+            if bytes.is_empty():
                 None
+            else:
+                Some(Ok(Chunk(from_list(bytes))))
+        Err(code):
+            if code == NOTHING_YET_CODE:
+                Some(Ok(NothingYet))
+            else if code == END_OF_INPUT_CODE:
+                Some(Ok(EndOfInput))
+            else if code == RECEIVE_CANCELLED_CODE:
+                Some(Ok(Received.Cancelled))
+            else:
+                error = decode_connection_error(code)
+
+                match error:
+                    ConnectionError.OtherOs(_):
+                        if code < 0:
+                            Some(Err(error))
+                        else:
+                            None
+                    _:
+                        Some(Err(error))
 
 
 implements Stringable for ListenError:
@@ -406,17 +414,9 @@ private func socket(connection: Connection) -> Socket:
 Waits at most `timeout` for bytes from the peer, and returns up to 64 KiB of them.
 ---
 func receive(connection: Connection, timeout: Duration) -> Result[Received, ConnectionError]:
-    reply ?= native_receive(connection.socket().descriptor, timeout.to_nanoseconds()).map_err(
-        decode_connection_error
-    )
-
-    match reply.decode_received():
-        Some(received):
-            Ok(received)
-        None:
-            fault(
-                "tcp.receive replied with ${reply.length()} bytes that are neither a chunk nor a tag"
-            )
+    match native_receive(connection.socket().descriptor, timeout.to_nanoseconds()).decode_received():
+        Some(received): received
+        None: fault("tcp.receive replied with no bytes, or with a code that no receive reports")
 
 
 ---

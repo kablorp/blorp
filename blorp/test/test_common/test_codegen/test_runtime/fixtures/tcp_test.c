@@ -63,19 +63,17 @@ static void close_all(int64_t listener, int64_t connection, int peer) {
     require(blorp_tcp_close(listener, &error) == BLORP_FS_SUCCEEDED);
     if (peer >= 0) require(close(peer) == 0);
 }
-/* What a receive replied: its tag, and its bytes, which must be `expected` when it is not NULL. */
-static uint8_t receive_with(int64_t connection, int64_t nanoseconds, blorp_tcp_receive_wait wait, const char *expected) {
+/* What a receive found: BYTES, which must be `expected`, or the code it failed with. No code is 0. */
+enum { BYTES = 0 };
+static int64_t receive_with(int64_t connection, int64_t nanoseconds, blorp_tcp_receive_wait wait, const char *expected) {
     probe_bytes reply = NULL;
     int64_t error = 0;
-    require(blorp_tcp_receive_with(connection, nanoseconds, &reply, &error, wait) == BLORP_FS_SUCCEEDED);
-    require(reply->length >= 1);
-    const uint8_t tag = reply->values[reply->length - 1];
-    if (expected != NULL)
-        require((size_t)reply->length - 1 == strlen(expected) && memcmp(reply->values, expected, strlen(expected)) == 0);
+    if (blorp_tcp_receive_with(connection, nanoseconds, &reply, &error, wait) == BLORP_FS_FAILED) return error;
+    require((size_t)reply->length == strlen(expected) && memcmp(reply->values, expected, strlen(expected)) == 0);
     blorp_list_drop_0_b(reply);
-    return tag;
+    return BYTES;
 }
-static uint8_t received(int64_t connection, int64_t nanoseconds, const char *expected) {
+static int64_t received(int64_t connection, int64_t nanoseconds, const char *expected) {
     return receive_with(connection, nanoseconds, blorp_tcp_receive_wait_here, expected);
 }
 
@@ -103,7 +101,7 @@ static void receive_delivers_bytes_before_cancelled(void) {
     const int64_t connection = connected(&listener, &peer);
     require(pipe(cancel_pipe) == 0);
     cancel_peer = peer;
-    require(receive_with(connection, 5000 * MILLISECOND, send_then_cancel, "late") == BLORP_TCP_CHUNK);
+    require(receive_with(connection, 5000 * MILLISECOND, send_then_cancel, "late") == BYTES);
     require(receive_with(connection, 5000 * MILLISECOND, send_then_cancel, "") == BLORP_TCP_RECEIVE_CANCELLED);
     close_all(listener, connection, peer);
     require(close(cancel_pipe[0]) == 0 && close(cancel_pipe[1]) == 0);
@@ -124,16 +122,13 @@ static void receive_end_of_input_and_reset(void) {
     int peer;
     int64_t connection = connected(&listener, &peer);
     require(send(peer, "ab", 2, 0) == 2 && shutdown(peer, SHUT_WR) == 0);
-    require(received(connection, 5000 * MILLISECOND, "ab") == BLORP_TCP_CHUNK);
+    require(received(connection, 5000 * MILLISECOND, "ab") == BYTES);
     require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
     close_all(listener, connection, peer);
     connection = connected(&listener, &peer);
     const struct linger abort_on_close = {1, 0};
     require(setsockopt(peer, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof abort_on_close) == 0 && close(peer) == 0);
-    probe_bytes reply = NULL;
-    int64_t error = 0;
-    require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_FAILED);
-    require(error == BLORP_TCP_RESET);
+    require(received(connection, 5000 * MILLISECOND, "") == BLORP_TCP_RESET);
     close_all(listener, connection, -1);
 }
 
@@ -162,7 +157,7 @@ static int64_t high_connection(int64_t *listener) {
     require(dup2((int)connection, HIGH_DESCRIPTOR) == HIGH_DESCRIPTOR && close((int)connection) == 0);
     return HIGH_DESCRIPTOR;
 }
-static uint8_t receive_after(enum peer_move move, int64_t connection, int64_t nanoseconds, const char *expected) {
+static int64_t receive_after(enum peer_move move, int64_t connection, int64_t nanoseconds, const char *expected) {
     next_move = move;
     return receive_with(connection, nanoseconds, move_then_wait, expected);
 }
@@ -182,15 +177,11 @@ static void receive_above_fd_setsize(void) {
     require(receive_after(CANCEL, connection, 5000 * MILLISECOND, "") == BLORP_TCP_RECEIVE_CANCELLED);
     char drained;
     require(read(HIGH_CANCEL, &drained, 1) == 1);
-    require(receive_after(SEND_BYTES, connection, 5000 * MILLISECOND, "hi") == BLORP_TCP_CHUNK);
+    require(receive_after(SEND_BYTES, connection, 5000 * MILLISECOND, "hi") == BYTES);
     require(receive_after(SEND_FIN, connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
     close_all(listener, connection, high_peer);
     connection = high_connection(&listener);
-    probe_bytes reply = NULL;
-    int64_t error = 0;
-    next_move = RESET;
-    require(blorp_tcp_receive_with(connection, 5000 * MILLISECOND, &reply, &error, move_then_wait) == BLORP_FS_FAILED);
-    require(error == BLORP_TCP_RESET);
+    require(receive_after(RESET, connection, 5000 * MILLISECOND, "") == BLORP_TCP_RESET);
     close_all(listener, connection, -1);
     require(close(HIGH_CANCEL) == 0 && close(cancel_writer) == 0);
 }

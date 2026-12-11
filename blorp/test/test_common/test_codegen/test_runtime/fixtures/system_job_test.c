@@ -532,9 +532,8 @@ static void network_jobs_without_helpers(void *argument) {
     assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     atomic_store(&fail_starts, 0);
     assert(atomic_load(&helpers_started) == 0);
-    assert(blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && reply->length == 1 && reply->values[0] == BLORP_TCP_NOTHING_YET);
+    assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_NOTHING_YET);
     assert(atomic_load(&helpers_started) == 1);
-    blorp_list_drop_0_b(reply);
     blorp_list_drop_0_b(data);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
@@ -577,9 +576,7 @@ static void withdrawn_receive(void *argument) {
     const int peer = tcp_accept(listener);
     probe_bytes reply = NULL;
     atomic_store(&cancel_at_start, 1);
-    assert(blorp_tcp_receive_call(connection, SECOND, &reply, &error));
-    assert(reply->length == 1 && reply->values[0] == BLORP_TCP_RECEIVE_CANCELLED);
-    blorp_list_drop_0_b(reply);
+    assert(!blorp_tcp_receive_call(connection, SECOND, &reply, &error) && error == BLORP_TCP_RECEIVE_CANCELLED);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
