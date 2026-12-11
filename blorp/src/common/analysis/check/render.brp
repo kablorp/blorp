@@ -1681,6 +1681,10 @@ private LIBRARY_CALLBACK_HELP: String = "use a for loop for impure work"
 private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
 
 
+-- A lambda is never pure by inference.
+private LAMBDA_PURITY_HELP: String = "write 'pure func' if the body is pure (purity is never inferred)"
+
+
 -- A member is pure because its trait's method is, which only that trait's author can change.
 private REMOVE_PURE_HELP: String = "remove pure from the caller (and from the trait method it implements, if the trait is yours)"
 
@@ -1726,6 +1730,57 @@ private pure func render_library_callback(
     Ok(rendered(span, "${name} needs a pure function: ${label} is impure", LIBRARY_CALLBACK_HELP))
 
 
+-- A pure callable field of a union variant was given an impure function. The
+-- help names the variant that takes an impure one, when exactly one does.
+-- Otherwise the fix is the field's declared type, as for any callable field.
+private pure func render_variant_callback(
+    span: Span,
+    field: errors.VariantCallback,
+    callee: errors.ImpureCallee,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    label ?= callee.callee_label(context, span)
+    variant ?= field.variant.variant_spelling(context, span)
+    sibling ?= field.impure_sibling.sibling_name(context, span)
+
+    help = match sibling:
+        Some(name):
+            "if ${label} has side effects (printing, files, clock), use ${name}(...) instead; otherwise mark it 'pure func'"
+        None:
+            PURE_CALLABLE_HELP
+
+    Ok(rendered(span, "${variant.name} needs a pure function: ${label} is impure", help))
+
+
+private pure func render_variant_lambda(
+    span: Span,
+    field: errors.VariantCallback,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    variant ?= field.variant.variant_spelling(context, span)
+    sibling ?= field.impure_sibling.sibling_name(context, span)
+
+    help = match sibling:
+        Some(name): "${LAMBDA_PURITY_HELP}, or use ${name}(...) if it is not"
+        None: LAMBDA_PURITY_HELP
+
+    Ok(rendered(span, "${variant.name} needs a pure lambda", help))
+
+
+private pure func sibling_name(
+    sibling: errors.ImpureSibling,
+    context: RenderContext,
+    span: Span
+) -> Result[Option[String], Diagnostic]:
+    match sibling:
+        errors.NoImpureSibling:
+            Ok(None)
+        errors.ImpureSiblingVariant(id):
+            id
+                .variant_spelling(context, span)
+                .map(pure func(spelled): Some(spelled.name))
+
+
 private pure func render_call_error(
     span: Span,
     rejection: errors.CallError,
@@ -1736,8 +1791,12 @@ private pure func render_call_error(
             rendered(
                 span,
                 "pure callback requires a pure lambda",
-                "write 'pure func' if the body is pure (purity is never inferred), or use a for loop for impure work"
+                "${LAMBDA_PURITY_HELP}, or use a for loop for impure work"
             )
+        errors.ImpureVariantLambda(field):
+            match render_variant_lambda(span, field, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.LambdaArityMismatch(expected, _):
             rendered(
                 span,
@@ -1823,6 +1882,10 @@ private pure func render_call_error(
                 "debug.log cannot call an impure callable",
                 "compute the value before calling debug.log"
             )
+        errors.ImpureVariantCallback(field, callee):
+            match render_variant_callback(span, field, callee, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.ImpureCallback(errors.CalledFunction(_)):
             rendered(span, "a pure callable type requires a pure function", PURE_CALLABLE_HELP)
         errors.ImpureCallback(errors.CalledMethod(method)):

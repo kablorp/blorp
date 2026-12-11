@@ -1317,6 +1317,68 @@ test`.
   library instead is a loader change. Recommendation: a spike on the
   checker's program.
 
+**Keith, 2026-12-10: D12 to D16 approved as recommended.**
+
+#### D14 results
+
+Today's words and the new ones, for `Job.Quick("noisy", ...)` where `Quick`
+takes `pure () -> Bool` and `Slow` takes the same payload with `() -> Bool`:
+
+```text
+named function. Before:
+error: a pure callable type requires a pure function
+help: pass a pure function, or make the expected callable type impure
+After:
+error: Quick needs a pure function: noisy is impure
+help: if noisy has side effects (printing, files, clock), use Slow(...) instead; otherwise mark it 'pure func'
+
+lambda. Before:
+error: pure callback requires a pure lambda
+help: write 'pure func' if the body is pure (purity is never inferred), or use a for loop for impure work
+After:
+error: Quick needs a pure lambda
+help: write 'pure func' if the body is pure (purity is never inferred), or use Slow(...) if it is not
+```
+
+With no unique sibling the function help is today's `PURE_CALLABLE_HELP`,
+whoever declares the union, and the lambda help is the first clause alone. The message follows the library-callback shape ("map needs a
+pure function: x is impure") rather than the design's "Wanted" lines, so one
+concept has one phrasing. Calls, and constructors used as values, keep their
+words; only a constructor's own arguments changed.
+
+The owner is `VariantFieldCallee(VariantCallback)`; the sibling is computed in
+check from the declared field types (`impure_sibling`, `constructors.brp`),
+because the renderer holds only parsed declarations, whose field types are
+spellings. A fixed union cannot hold an `Option`, so `ImpureSibling` is a
+two-case fixed union.
+
+**Cost.** Production `blorp/src`: +220 -16 lines (+204 net); tests +254
+(`test_call_diagnostics.brp` +199, `test_private_variants.brp` +55). The
+ceilings were +90 and +150, so the change stopped for a growth audit. The
+coordinator corrected them under the standing delegation (AGENTS.md):
+production 90 to 210, tests 150 to 160, because the estimate missed the owner
+threaded through the constructor-argument work and the sibling computed at
+check time, since the renderer holds only spellings. The audit cut the
+read-only-module branch of the help (untested; no library union can reach it;
+a callable field renders `PURE_CALLABLE_HELP` whoever owns the declaration),
+26 lines. The review then added sibling visibility and two more cases, a
+routine correction: tests 160 to 260 (production stays inside 210). The
+sibling counts only variants the caller's module can construct, by
+`visible_variants` and `is_foreign_private_create`, the rules constructor
+resolution uses; a `private_create` or hidden variant is never named. A
+mutant without that filter fails both visibility tests.
+`self-compile-cost` rows, `6d6dac887` to the final commit, `--rounds 5`, fixed
+input: allocations 16,384,061 to 16,384,082 (+0.0001%); instructions
+17,943,224,840 to 17,939,839,226 (-0.019%); C identical. Own source, reported
+and not held: allocations +0.19%, instructions +0.14%.
+
+**Rough edges.** Messages use bare variant names, matching how `PureTest(...)`
+is written under an expected type; a generic field instantiated to a pure
+callable is not covered.
+
+**Mutants.** The sibling rule returning none failed the two sibling tests; the
+owner falling back to `UndeclaredCallee` failed all six.
+
 #### D11a results
 
 Each thread counts its allocations and bytes in a record of its own, made
@@ -1828,6 +1890,8 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   `PureTest` and `ImpureTest`, their names, the checker's helps for a
   callback in a constructor, overloading by purity, and T5c. They are in
   [T5b design](#t5b-design).
+  **Keith, 2026-12-10: approved as recommended** (D14 first, then a T5c
+  spike, then T5b and T5c together).
 
 ## Scope and non-goals
 

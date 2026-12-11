@@ -80,7 +80,10 @@ import:
         VariantId,
         TraitId,
         RecordId,
-        constant_number
+        constant_number,
+        union_number,
+        variant_number,
+        variant_owner
     ../namespace/builtins as builtins: RuntimeOperation, effect_purity, literal_value
     ../namespace/namespace:
         AliasedModule,
@@ -95,7 +98,7 @@ import:
         OfferedValue(OfferedMethod, OfferedFunction, OfferedConstant, OfferedConstructor),
         Namespace
     ./callables:
-        CallbackOwner(DeclaredCallee, PooledCallee, UndeclaredCallee),
+        CallbackOwner(DeclaredCallee, PooledCallee, UndeclaredCallee, VariantFieldCallee),
         FunctionContract,
         method_id_contract,
         declared_id_contract,
@@ -139,6 +142,7 @@ import:
         DeferredLiteral(DeferredInteger, DeferredFloat),
         DeclaredVariantCallable,
         expects_variant_owner,
+        impure_sibling,
         instantiate_variant,
         plan_list_literal,
         plan_tuple_literal,
@@ -172,6 +176,8 @@ import:
         CheckErrorKind(ConstructorRejection, RecordRejection),
         CallError(
             ImpureLambda,
+            ImpureVariantLambda,
+            ImpureVariantCallback,
             LambdaArityMismatch,
             LambdaInputNeedsType,
             LambdaCallbackNeedsResult,
@@ -187,6 +193,7 @@ import:
             UncallableBinding
         ),
         ImpureCallee(CalledFunction, CalledMethod),
+        VariantCallback,
         ConstantError(ConstantCalled),
         constant_error,
         ConcurrencyError(TaskRejection),
@@ -215,6 +222,7 @@ import:
             InvalidRecordField,
             GenericConstructorContract,
             InvalidInferenceWorklist,
+            InvalidCheckedUnion,
             MissingCallParameter
         ),
         call_error,
@@ -1234,6 +1242,14 @@ private pure func impure_callback(callee: ImpureCallee, owner: CallbackOwner) ->
         PooledCallee: ImpureParallelCallback(callee)
         DeclaredCallee(function): ImpureDeclaredCallback(function, callee)
         UndeclaredCallee: ImpureCallback(callee)
+        VariantFieldCallee(field): ImpureVariantCallback(field, callee)
+
+
+-- A lambda with side effects given to a callable parameter owned by `owner`.
+private pure func impure_lambda(owner: CallbackOwner) -> CallError:
+    match owner:
+        VariantFieldCallee(field): ImpureVariantLambda(field)
+        _: ImpureLambda
 
 
 -- Context can weaken outer purity; parameter/result equality stays exact.
@@ -1307,6 +1323,53 @@ private pure func callable_permission(
                                             )
                         _:
                             Ok(value)
+
+
+-- A constructor argument for a pure callable field enters as a callback, so its
+-- rejection names the variant and the impure sibling to use. Other fields are
+-- plain expressions.
+private pure func variant_argument_work(
+    contract: PendingVariantContract,
+    argument: ValueExpression,
+    position: Int,
+    field: InferenceUse,
+    context: ResolutionContext
+) -> Result[ExpressionWork, CheckError]:
+    hint = Some(field.value_type)
+
+    match field.value_type:
+        InferredCallable(Pure, _, _) | AcceptedType(CallableType(Pure, _, _)):
+            contract
+                .pure_field_owner(position, context, argument.span)
+                .map(pure func(owner): EnterCallable(argument, hint, owner))
+        _:
+            Ok(EnterExpression(argument, hint))
+
+
+-- The owner of a variant's pure callable field, with the variant to use for an
+-- impure callback, read from the declaration.
+private pure func pure_field_owner(
+    contract: PendingVariantContract,
+    position: Int,
+    context: ResolutionContext,
+    span: Span
+) -> Result[CallbackOwner, CheckError]:
+    owner = contract.variant.variant_owner()
+
+    declaration ?= context.unions
+        .get(owner.union_number())
+        .or_checker_invariant(span, InvalidCheckedUnion(owner))
+
+    written ?= declaration.variants
+        .get(contract.variant.variant_number())
+        .or_checker_invariant(span, InvalidCheckedUnion(owner))
+
+    Ok(
+        VariantFieldCallee({
+            variant = contract.variant,
+            impure_sibling = declaration.impure_sibling(context.module, written, position)
+        })
+    )
 
 
 private pure func argument_work(
@@ -2480,6 +2543,7 @@ private pure func elaborate_value(
 
                                 match id.admit_lambda(
                                     lambda,
+                                    owner,
                                     hint,
                                     scope,
                                     context,
@@ -3136,17 +3200,18 @@ private pure func elaborate_value(
                                                 )
                                             )
                                         Some(field):
-                                            work = work.push_at(
-                                                work_count,
-                                                Some(
-                                                    EnterExpression(
-                                                        argument,
-                                                        Some(field.value_type)
-                                                    )
-                                                )
-                                            )
+                                            match contract.variant_argument_work(
+                                                argument,
+                                                position,
+                                                field,
+                                                site.site_context()
+                                            ):
+                                                Err(error):
+                                                    failure = Some(error)
+                                                Ok(entered):
+                                                    work = work.push_at(work_count, Some(entered))
 
-                                            work_count = work_count + 1
+                                                    work_count = work_count + 1
                     FinishInterpolation(range, base_span, span):
                         match operands.call_operands(range, base_span):
                             Err(error):
@@ -6300,6 +6365,7 @@ private pure func qualified_uses(
 private pure func admit_lambda(
     id: LambdaId,
     written: ParsedLambda,
+    owner: CallbackOwner,
     expectation: Option[InferenceType],
     scope: List[ScopedValue],
     context: ResolutionContext,
@@ -6323,6 +6389,7 @@ private pure func admit_lambda(
                         InferredCallable(_, _, _) | AcceptedType(CallableType(_, _, _)):
                             id.admit_contextual_lambda(
                                 written,
+                                owner,
                                 expected,
                                 head,
                                 scope,
@@ -6337,6 +6404,7 @@ private pure func admit_lambda(
 private pure func admit_contextual_lambda(
     id: LambdaId,
     written: ParsedLambda,
+    owner: CallbackOwner,
     expected: InferenceType,
     head: InferenceType,
     scope: List[ScopedValue],
@@ -6348,12 +6416,12 @@ private pure func admit_contextual_lambda(
             if purity.permits_purity(written.purity):
                 Ok(void)
             else:
-                Err(call_error(written.span, ImpureLambda))
+                Err(call_error(written.span, owner.impure_lambda()))
         AcceptedType(CallableType(purity, _, _)):
             if purity.permits_purity(written.purity):
                 Ok(void)
             else:
-                Err(call_error(written.span, ImpureLambda))
+                Err(call_error(written.span, owner.impure_lambda()))
         _:
             Err(checker_invariant(written.span, InvalidInferenceWorklist))
 
