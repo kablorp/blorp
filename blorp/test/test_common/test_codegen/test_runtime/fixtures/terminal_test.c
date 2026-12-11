@@ -44,7 +44,8 @@
 /* These calls are renamed around the included runtime, as blorp/AGENTS.md's "The direct C exception" allows
  * (G33). Each wrapper records the call, then passes it through, returns an injected failure, or acts once before
  * passing it through, to make one interleaving deterministic: a stall, which first writes a byte to
- * `stall_notice` or waits for the terminal to be held again, or a flush of the input queue. A handler on any thread
+ * `stall_notice`, waits for the terminal to be held again or waits for standard input to have a byte, or a flush of
+ * the input queue. A handler on any thread
  * may call them, so their state is atomic. */
 static int probe_tcsetattr(int descriptor, int action, const struct termios *settings);
 static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout);
@@ -104,9 +105,15 @@ static _Thread_local int getpid_waits_for_a_continue;
  * that ended a stop: stops_ended has moved past `resume_baseline`. */
 static _Thread_local int claim_waits_for_a_resume;
 static int resume_baseline;
+/* On this thread, the next wait of standard input first stalls until standard input has a byte to read. A case sets
+ * it just before leaving, so the wait is leave's drain and the byte another thread's in-flight report: then the drain
+ * finds the report however late that thread runs. */
+static _Thread_local int drain_waits_for_input;
 /* The next read of standard input flushes its queue first, as a Ctrl-Z or a give-back can between a ready wait
  * and the read. */
 static atomic_int flush_before_read;
+/* The bytes the runtime's reads have taken from standard input. */
+static atomic_int input_bytes_read;
 
 /* How long a conditional stall waits at most, in milliseconds. */
 enum { EVENT_MILLISECONDS_FOR_STALLS = 5000 };
@@ -153,6 +160,13 @@ static void record_sleep(int64_t milliseconds) {
     }
 }
 
+/* Until standard input has a byte to read, or at most a few seconds. Standard input is a pty's device, which macOS
+ * polls, as until_readable relies on: its POLLNVAL, which makes the runtime select there, is /dev/tty's. */
+static void until_input_arrives(void) {
+    struct pollfd wait = {STDIN_FILENO, POLLIN, 0};
+    (void)poll(&wait, 1, EVENT_MILLISECONDS_FOR_STALLS);
+}
+
 #ifdef __APPLE__
 static int probe_select(int count, fd_set *readable, fd_set *writable, fd_set *failed, struct timeval *timeout) {
     atomic_fetch_add(&input_waits, 1);
@@ -162,6 +176,10 @@ static int probe_select(int count, fd_set *readable, fd_set *writable, fd_set *f
     if (take_one(&wait_interruptions)) {
         errno = EINTR;
         return -1;
+    }
+    if (drain_waits_for_input && readable != NULL && FD_ISSET(STDIN_FILENO, readable)) {
+        drain_waits_for_input = 0;
+        until_input_arrives();
     }
     return select(count, readable, writable, failed, timeout);
 }
@@ -212,6 +230,10 @@ static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout) {
             errno = EINTR;
             return -1;
         }
+        if (drain_waits_for_input && descriptors[0].fd == STDIN_FILENO) {
+            drain_waits_for_input = 0;
+            until_input_arrives();
+        }
     }
     return poll(descriptors, count, timeout);
 }
@@ -257,7 +279,11 @@ static ssize_t probe_read(int descriptor, void *bytes, size_t length) {
     if (descriptor == STDIN_FILENO && take_one(&flush_before_read)) {
         (void)tcflush(STDIN_FILENO, TCIFLUSH);
     }
-    return read(descriptor, bytes, length);
+    const ssize_t received = read(descriptor, bytes, length);
+    if (descriptor == STDIN_FILENO && received > 0) {
+        atomic_fetch_add(&input_bytes_read, (int)received);
+    }
+    return received;
 }
 
 typedef struct blorp_l_0_b *bytes_list;
@@ -2363,7 +2389,7 @@ static void bell_with_no_flag_keeps_waiting(void) {
 
 static int report_controller = -1;
 
-/* Waits until the controller sees the disable sequence, then sends an in-flight report 5 ms later. */
+/* Waits until the controller sees the disable sequence, then sends an in-flight report. */
 static const char *report_disable = NULL;
 static const char *report_payload = NULL;
 
@@ -2382,7 +2408,6 @@ static void *send_in_flight_report(void *unused) {
             break;
         }
     }
-    (void)poll(NULL, 0, 5);
     write_all(report_controller, report_payload, strlen(report_payload));
     return NULL;
 }
@@ -2396,8 +2421,15 @@ static void drain_report_in_child(int64_t mode, const char *disable, const char 
     REQUIRE(enter_modes_code(mode) == 0, "enter report mode");
     pthread_t sender;
     REQUIRE(pthread_create(&sender, NULL, send_in_flight_report, NULL) == 0, "pthread_create");
+    /* The report is on standard input before the drain first waits, so the case tests that leave drains it, not how
+     * long the drain waits for quiet. The give-back's flush would also discard a report already there, so the drain
+     * must be seen to read it. */
+    atomic_store(&input_bytes_read, 0);
+    drain_waits_for_input = 1;
     leave();
     REQUIRE(pthread_join(sender, NULL) == 0, "pthread_join");
+    REQUIRE(atomic_load(&input_bytes_read) == (int)strlen(payload), "leave did not drain the in-flight report");
+    REQUIRE(!drain_waits_for_input, "leave's drain did not wait for standard input");
     REQUIRE(is_as(STDIN_FILENO, &original), "leave did not restore settings after draining reports");
     /* Switch off ICANON briefly so even a partial line without '\n' (like an SGR mouse report) is readable. */
     struct termios peek = original;
