@@ -274,10 +274,11 @@ static int never_queued(int count) {
 }
 
 /* TOTAL_JOBS jobs, each held until the gate opens, all bounded but the last to submit, a file read: exactly the cap run,
- * so a job that has not started is queued. A cancel withdraws the queued file read, and reaches no queued bounded job,
- * which runs to its end (FIBERS_PLAN.md, "Cancellation"). Once the gate opens, the rest run, never more than the cap
- * at once. */
-static atomic_int submitting, submitted;
+ * so a job that has not started is queued. A cancel withdraws the queued file read, the queue's tail, and reaches no
+ * queued bounded job, which runs to its end (FIBERS_PLAN.md, "Cancellation"). One more bounded job queues behind the
+ * withdrawn tail. Once the gate opens, the rest run, never more than the cap at once. */
+static atomic_int submitting, submitted, resubmitted;
+static struct probe_job after_withdrawal;
 static void hold_at_gate(struct blorp_blocking_job *job, int cancel) {
     note_run(job, cancel);
     pthread_mutex_lock(&gate_lock);
@@ -289,12 +290,18 @@ static void hold_at_gate(struct blorp_blocking_job *job, int cancel) {
 }
 static void submit_capped(struct task *task) {
     struct probe_job *const job = &jobs[task->index];
-    /* The last to count queues: no job ends before the gate opens, and each other carrier has at most one fiber between
-       its count and its submit, so more than the cap submitted before it. */
+    /* The last to count submits last, so it queues at the tail: every other has counted, and a fiber does not yield
+       between its count and its submit, so each that has not submitted is in its submit on another carrier. */
     const int last = atomic_fetch_add(&submitting, 1) == TOTAL_JOBS - 1;
+    if (last) while (atomic_load(&submitted) < TOTAL_JOBS - 1) sched_yield();
     submit(task->fiber, job, last ? BLORP_JOB_FILE_READ : BLORP_JOB_BOUNDED, hold_at_gate);
     atomic_fetch_add(&submitted, 1);
     assert(await(job) == (atomic_load(&job->withdrawn) ? withdrawn_outcome(job) : BLORP_BLOCKING_COMPLETED));
+    if (!last) return;
+    /* A queue whose tail still names the withdrawn job would lose this one. */
+    submit(task->fiber, &after_withdrawal, BLORP_JOB_BOUNDED, hold_at_gate);
+    atomic_store(&resubmitted, 1);
+    assert(await(&after_withdrawal) == BLORP_BLOCKING_COMPLETED && atomic_load(&after_withdrawal.ran));
 }
 static void *cancel_queued(void *argument) {
     (void)argument;
@@ -310,6 +317,7 @@ static void *cancel_queued(void *argument) {
         assert(blorp_blocking_cancel(&queued->job) == (read ? BLORP_CANCEL_WITHDRAWN : BLORP_CANCEL_NOT_REACHED));
         if (read) end_withdrawn(queued);
     }
+    until(&resubmitted);
     pthread_mutex_lock(&gate_lock);
     gate_open = 1;
     pthread_cond_broadcast(&gate_changed);

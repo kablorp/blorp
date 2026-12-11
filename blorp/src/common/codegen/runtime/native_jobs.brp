@@ -32,7 +32,10 @@ import:
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
         SystemOperation
     ./audio: audio_direct_symbol
-    ./blocking: soft_failing_kind_fields
+    ./blocking:
+        UncappedKind(UnboundedKind, CancellableKind),
+        soft_failing_kind_fields,
+        uncapped_kind_name
     ./list: list_root_allocation
     ./system:
         BlockingJob(Bounded, Uncapped, FileRead, FallibleUnbounded, FallibleCancellable),
@@ -213,8 +216,8 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
 private pure func job_kind(job: BlockingJob) -> String:
     match job:
         Bounded: "BLORP_JOB_BOUNDED"
-        Uncapped(Unbounded) | FallibleUnbounded(_): "BLORP_JOB_UNBOUNDED"
-        Uncapped(Cancellable(_)) | FallibleCancellable(_, _): "BLORP_JOB_CANCELLABLE"
+        Uncapped(Unbounded) | FallibleUnbounded(_): uncapped_kind_name(UnboundedKind)
+        Uncapped(Cancellable(_)) | FallibleCancellable(_, _): uncapped_kind_name(CancellableKind)
         FileRead(_): "BLORP_JOB_FILE_READ"
 
 
@@ -290,14 +293,21 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     -- answers with its cancelled reply; its run's; for one that fails softly, the
     -- pool's finding no helper (BLOCKING_RUNTIME); and for a FallibleCancellable
     -- one, a canceller's that withdrew it before a helper took it. A soft failure
-    -- goes to its native's error, the last out-parameter. The scheduler's cancel
-    -- only signals a job, and withdraws none until landing 5f (FIBERS_PLAN.md,
-    -- "Cancellation"), and a helper that cannot start one stops the program, so
-    -- any other outcome is a broken rule.
+    -- goes to its native's error, the last out-parameter. A helper that cannot
+    -- start any other job stops the program.
     error = "result_${pointees.length() - 1}"
     not_started = "outcome==BLORP_BLOCKING_NOT_STARTED"
-    soft_failing = soft_failing_kind_fields(job.kind.job_kind())
-    unexpected = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a job's wait ended without its run\");"
+    plain_kind = ".kind=${job.kind.job_kind()}"
+
+    -- The pool never withdraws a bounded or an unbounded job, so a wait of one
+    -- that ends without its run breaks the pool's rule.
+    runs_to_its_end = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a job that runs to its end ended its wait without its run\");"
+
+    -- A cancel may withdraw a cancellable job or a file read, but the scheduler's
+    -- cancel only signals one, which still ends its wait with its run. Landing 5f
+    -- withdraws, and maps the withdrawal to the native's own result
+    -- (FIBERS_PLAN.md, "Cancellation"). Until then a withdrawal is a broken rule.
+    withdrawable = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a cancel withdrew a job, which its call cannot answer before landing 5f\");"
 
     cancelled = match job.console:
         ConsoleRead(reply):
@@ -306,13 +316,18 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
             []
 
     (kind_fields, outcomes) = match job.kind:
-        Bounded | Uncapped(_) | FileRead(_):
-            (".kind=${job.kind.job_kind()}", [unexpected])
+        Bounded | Uncapped(Unbounded):
+            (plain_kind, [runs_to_its_end])
+        Uncapped(Cancellable(_)) | FileRead(_):
+            (plain_kind, [withdrawable])
         FallibleUnbounded(code):
-            (soft_failing, [fails_when(not_started, error, code), unexpected])
+            (
+                soft_failing_kind_fields(UnboundedKind),
+                [fails_when(not_started, error, code), runs_to_its_end]
+            )
         FallibleCancellable(_, codes):
             (
-                soft_failing,
+                soft_failing_kind_fields(CancellableKind),
                 [
                     fails_when(not_started, error, codes.not_started),
                     fails_when("outcome!=BLORP_BLOCKING_COMPLETED", error, codes.withdrawn)

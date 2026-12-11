@@ -473,8 +473,13 @@ done.
     (Keith, 2026-12-10); `http` moved there as `network/http`.
   - **N1 done:** `network/ip_address`, addresses as values (2026-12-10).
   - **N2 done:** `network/tcp`, the TCP natives and scopes, and `Network`
-    made live (2026-12-10). It leaves 5f an obligation: never withdraw a
-    send or `discard_input` job (the plan's §2, "Cancellation").
+    made live (2026-12-10).
+  - **Before N3, done** (2026-12-10): an audit's fixes to N2's runtime.
+    Fallible job kinds carry their codes, a cancel never withdraws a job
+    that runs to its end, TCP's reads wait with `poll`, `receive` hands its
+    bytes over without a copy, and `IpAddress` is `Hashable`. The audit's
+    remaining items have owners: FIBERS_PLAN's "Before 5e2", and the plan's
+    "Before N3" for N5's.
   - **Next:** N3 (`serve`) and N4 (`termination`). N3 waits for 5e, 5g
     and 5k; N4 for 5e, and for N3 only for its e2e test.
 

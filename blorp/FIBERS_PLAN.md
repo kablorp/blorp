@@ -1445,6 +1445,21 @@ brief's §1 to §3; split from 5d, see "5d's split").
 - **Bites:** a cancel that claims joins (ASan); a walk without recursion;
   started-cancelled skipped; unshuffled ties (the deadline wins all 50
   seeds).
+- **Before 5e2,** each its own change, found by the audit before N3
+  (`NETWORKING_PLAN.md`, "Before N3", 2026-12-10):
+  - `blorp_idle_wait_for`'s deadline is on CLOCK_REALTIME
+    (`fiber.brp`), so a wall clock stepped back delays every fiber sleep,
+    and `first:`'s timeouts, by the step. Use
+    `pthread_cond_timedwait_relative_np` on macOS and a CLOCK_MONOTONIC
+    condition on Linux. Treat any error but ETIMEDOUT as a broken
+    invariant rather than retrying, and clamp `blorp_thread_stack_bytes`
+    to between PTHREAD_STACK_MIN and a real ceiling. Today a huge stack
+    limit gives every fiber that stack, and one near 2^64 wraps the size;
+  - `permissions.brp` takes every scheduler call's closure from argument
+    1. That is right for `simulate`, the only one today, but a new
+    scheduler call would get an empty summary. State each operation's
+    closures in one exhaustive function before `first:`'s race adds one.
+    Its rejection message should say "a pure `concurrent:` task".
 
 **5f. Cancellable natives.**
 - **Contents:**
@@ -1478,11 +1493,11 @@ brief's §1 to §3; split from 5d, see "5d's split").
     child gets back the soft limit the program started with, as Go
     restores it, in the child setup that 5f's launches change (moved from
     "5c1 results" on 2026-12-09);
-  - the networking plan's N2 obligation (2026-12-10). The cancel path must
-    not withdraw a `FallibleBlocking(Unbounded)` job, a tcp send or
-    `discard_input`, which have no `Cancelled` and stop the program with a
-    named defect if withdrawn. A test shows that it does not
-    (`NETWORKING_PLAN.md`, §2, "Cancellation").
+  - mapping a withdrawn job's outcome to its native's result. The pool
+    withdraws only a cancellable job or a file read, and every other job
+    runs to its end (2026-12-10). Until 5f, a withdrawn one stops the
+    program with "a cancel withdrew a job, which its call cannot answer
+    before landing 5f" (`native_jobs.brp`).
 - **The seed** (2026-12-07). `process.capture` cannot lose `timeout_ms` in
   place: a label has one contract (`validate_builtin_body`,
   `signatures.brp:818`), and since `blorp run` (`67dd91df9`) the seed reads

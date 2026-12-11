@@ -93,7 +93,8 @@ plan is for:
     pipe. It uses `READINESS_RUNTIME`'s `blorp_wait_readable`, which is
     `select` on macOS and `poll` on Linux, with an optional deadline. That
     wait watches only for reads (`POLLIN`), and a cancel wins over input
-    that arrives with it;
+    that arrives with it. TCP's waits use their own `poll` wait instead
+    (below);
   - `FileRead`, for reads that learn whether they are a file or a
     stream.
 - **Helpers** start on demand and retire after 10 seconds idle. Each is a
@@ -447,13 +448,10 @@ each result says what happened:
   decision 6 delivers a buffered console line. Only then does it give
   `Cancelled`. It is never `EndOfInput`, so a cut-off stream is never
   taken for a finished one.
-- **An obligation on 5f.** The pool withdraws a handed job of any kind.
-  For connect and receive, a withdrawal gives `Cancelled`. A send or
-  `discard_input` has no `Cancelled`, so N2 stops the program with a named
-  defect if one is withdrawn. Nothing cancels a native before 5f
-  (FIBERS_PLAN: 5e's "Natives are not cancelled yet"), so it cannot happen
-  today. 5f's cancel path must not withdraw a
-  `FallibleBlocking(Unbounded)` job, and must test that it does not.
+- **A cancel never withdraws a send or `discard_input`.** The pool
+  withdraws only a cancellable job or a file read. Any other job runs to
+  its end, as FIBERS_PLAN's cancellation table says (2026-12-10, "Before
+  N3"). For connect and receive, a withdrawal gives `Cancelled`.
 - `send` and `discard_input` are not cancelled, and their timeouts bound
   them. This is so a drain finishes the responses it owes (§5).
 
@@ -466,20 +464,23 @@ scope, never a magic 0.
 | Operation | Kind | How it waits |
 | --- | --- | --- |
 | listen (`socket`, `bind`, `listen`), close | `InPlace` | None of them waits: with no `SO_LINGER`, a socket's close returns at once. So neither needs a helper (§6). |
-| connect | `FallibleBlocking(Cancellable("blorp_tcp_connect_body"))` | For writability, with the timeout as the deadline. |
-| receive | `TcpReceiveOnFiber` | The fiber tries a nonblocking read first. Only if nothing is buffered does a helper wait for readability, in a job that only waits. The fiber then reads, with one allocation sized by `FIONREAD`, at most 64 KiB. On a cancel it reads once more, so bytes the kernel holds come before `Cancelled`. The helper allocates nothing, and no buffer is held across the wait. |
-| send | `FallibleBlocking(Unbounded)` | For writability, with the timeout as the deadline for the whole send. |
-| `discard_input` | `FallibleBlocking(Unbounded)` | For readability, with the timeout as the deadline. |
+| connect | `Blocking(FallibleCancellable("blorp_tcp_connect_body", codes))` | For writability, with the timeout as the deadline. |
+| receive | `TcpReceiveOnFiber` | The fiber tries a nonblocking read first. Only if nothing is buffered does a helper wait for readability, in a job that only waits. The fiber then reads, with one allocation sized by `FIONREAD`, at most 64 KiB, and that allocation is the chunk's bytes. On a cancel it reads once more, so bytes the kernel holds come before `Cancelled`. The helper allocates nothing, and no buffer is held across the wait. |
+| send | `Blocking(FallibleUnbounded(code))` | For writability, with the timeout as the deadline for the whole send. |
+| `discard_input` | `Blocking(FallibleUnbounded(code))` | For readability, with the timeout as the deadline. |
 | `finish_sending`, `local_port`, `peer_address`, `peer_port` | `InPlace` | `shutdown` and `getsockname` never wait, and the peer is in the record. |
 
 **Two parts are not table rows.**
 - **Accept** is not a system operation. Its body belongs to `serve`'s
   scheduler native (§3), which submits it as a `Cancellable` job.
-- **The writability wait** (`blorp_wait_writable`) is a new fragment of
-  its own, beside `READINESS_RUNTIME`. So programs without networking keep
-  identical C. It uses `poll` on both platforms: it watches only a socket
-  and the cancel pipe's data, never a FIFO's close, which is what the
-  readable wait needs `select` for on macOS.
+- **The socket wait** (`blorp_wait_socket`, for readability or
+  writability) is a fragment of its own, beside `READINESS_RUNTIME`. So
+  programs without networking keep identical C. It uses `poll` on both
+  platforms: it watches only a socket and the cancel pipe's data, never a
+  FIFO's close, which is what the console's wait needs `select` for on
+  macOS. `select` on macOS allocates its descriptor sets above
+  `FD_SETSIZE`, which a server with a few hundred waiting connections
+  passes, so no TCP wait uses it.
 
 **How an address reaches C.** `IpAddress` has no accessors, so the listen
 and connect natives take its canonical text, which `inet_pton` reads as
@@ -742,10 +743,13 @@ The accept and each send in progress hold a helper too.
     its `fcntl`, the `pthread_attr_*` calls, `pthread_sigmask`,
     `blorp_idle_init` and `pthread_create`. The job's wait then ends as
     not started, and its native fails with `OutOfResources`.
-  - **Which jobs may.** Only a `FallibleBlocking` job, whose kind never
-    counts against the cap. So a failed start never has a place under the
-    cap to give back. Check's types make a `Bounded` or `FileRead` job that
-    reports a failed start unrepresentable.
+  - **Which jobs may.** Only a `FallibleUnbounded` or
+    `FallibleCancellable` job, whose kind never counts against the cap. So
+    a failed start never has a place under the cap to give back. Each
+    carries the codes its native reports, a cancellable one for a
+    withdrawal as well, so a soft-failing native cannot compile without
+    them. The types make a `Bounded` or `FileRead` job that reports a
+    failed start unrepresentable.
   - **The start state.** While a helper's thread is being started outside
     the lock, the helper is on no list. So no other job is handed a helper
     whose thread may never run. A cancel that frees it meanwhile marks it,
@@ -1661,6 +1665,60 @@ importers:
     connect fail with `OtherOs(104)`. Whether `ConnectError` should name
     it is N3's question, since `serve`'s ceiling may close connections it
     accepts.
+
+**Before N3** (2026-12-10). An audit of N2 and the code around it made
+19 claims. Each was checked in the code, most with probes, and 12 needed
+fixing. Two were gaps N2 shipped: its "no network helper allocates" did
+not hold on macOS, and its soft-failing job kind held TCP's codes as file
+constants. These landed together before N3:
+- **Fallible kinds carry their codes.** `BlockingJob` gained
+  `FallibleUnbounded(String)` and `FallibleCancellable(String,
+  SoftFailureCodes)`, and `NativeJobKind` and `FallibleBlocking` are gone.
+  Emitted C was byte-identical for 717 fixtures. Self-compile: fixed-input
+  allocations +0.0000%, instructions +0.0631%.
+- **The pool never withdraws a job that runs to its end.** A cancel
+  reaches only a cancellable job or a file read. Every job's call checks
+  its wait's outcome, and a console read answers 5e1's cancelled
+  admission wait first. 5e1's cancel walk only signals, so only tests
+  withdraw before 5f. A withdrawn cancellable job or file read stops the
+  program with a named defect until 5f maps it (FIBERS_PLAN, 5f).
+- **TCP's reads wait with `poll`.** That makes "no network helper
+  allocates" true on macOS too. A tcp case waits at descriptors 1500 and
+  1501.
+- **`receive` hands its bytes over without a copy.** NothingYet,
+  EndOfInput and Cancelled travel as codes 10 to 12 on the native's error
+  channel, since a native returns one payload. A 64 KiB receive went
+  from 14 allocations to 13, and from 131,291 to 65,830 bytes of peak
+  heap.
+- **`IpAddress` is `Hashable`.** An importer compiles with 498 more
+  allocations, and a program that does not hash emits the same C.
+- **Lines,** rebased onto 5e1: production +14 net, from +1, 0, −9 and −6
+  for the four fixes plus +28 for the review's nits. Before the rebase
+  the first two were −3 and −4; they now carry 5e1's console-read reply.
+- **A coordinator correction:** the pool fix's test ceiling went from +80
+  to +81, for the review's case of a submit behind a withdrawn queue tail.
+- **Reviews:** one soundness review, on Opus, of each fix. It found 1
+  should-fix, the outcome codes' implicit C values, and 7 nits, all taken.
+- **Not fixed here, with their owners:**
+  - before 5e2: a monotonic deadline for fibers' timed waits, EINVAL as a
+    broken invariant, a clamped thread stack size, and permission
+    checking that states each scheduler call's closures (FIBERS_PLAN,
+    "Before 5e2");
+  - in N3: a test that a cancelled task's connect and receive end
+    `Cancelled` through the cancel their submit carries. A probe showed it
+    3 of 3, and each half has its own test, but none covers both;
+  - before N5: `MediaType.with_parameter`, a native `copy_range` for
+    `take` and `slice`, which needs a seed rotation, and one IP and ASCII
+    helper set for `url`, `media_type` and `http`;
+  - any time: `RuntimeEffect` from one source.
+- **Refuted or not worth changing:**
+  - the send deadline;
+  - two of the permission claims;
+  - merging the nine `SystemOperation` tables, eight of which are
+    exhaustive;
+  - the leap-second difference between `time` and `toml`;
+  - `join.brp`'s wake-up and signal mask;
+  - hand-written `CallShape`s.
 
 **N1's results** (2026-12-10):
 - **Lines:** `network/ip_address.brp` 389, against a ceiling of 400;
