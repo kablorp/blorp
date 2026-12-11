@@ -2562,7 +2562,7 @@ Terminal gotchas:
 `keys` is an explicit import, not part of the prelude. `read_events(terminal,
 decoder, timeout)` makes one `read_input` call and decodes what it returns into
 `TerminalEvent`s, so a program handles keys, not bytes. It returns a record: the
-`events` and the `decoder` to pass to the next call. `new_decoder()` makes the
+`events` and the `decoder` to pass to the next call. `EMPTY_DECODER` makes the
 first. Like `read_input`, `read_events` may run directly as the single
 lent-resource call in a `first:` branch; if that branch loses, pending bytes and
 events are restored and the caller's `KeyDecoder` stays unchanged.
@@ -2593,13 +2593,13 @@ events are restored and the caller's `KeyDecoder` stays unchanged.
 
 ```blorp
 import:
-    keys: Key(Character, Escape), TerminalEvent(Closed, KeyPressed), new_decoder, read_events
+    keys: Key(Character, Escape), TerminalEvent(Closed, KeyPressed), EMPTY_DECODER, read_events
     terminal: Terminal
     time: seconds
 
 -- Counts keys until q or Escape is typed, or the window closes.
 func count_keys(terminal: Terminal) -> Int:
-    var decoder = new_decoder()
+    var decoder = EMPTY_DECODER
     var counted = 0
     var open: Bool = True
 

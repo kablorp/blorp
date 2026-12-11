@@ -992,8 +992,8 @@ constants, and `STRING_CONCAT_RUNTIME` beside it, a builder of the same kind
 that the list above missed. The Bytes fixture's payload is the constant
 `PAYLOAD`; the `NEXT.md` note it answered was already gone. The other
 zero-argument builders, such as `root_module_id`, `compiler_span` and
-`empty_scope`, wait for a census: each wraps another constant, and converting
-them renames call sites across the tests.
+`empty_scope`, waited for a census, which made twelve of them constants on
+2026-12-16 (`docs/CODE_STYLE.md`, rule 2).
 
 Fixed-input self-compile against bf3e00efc, 5 rounds on macOS arm64: the C is
 identical, allocations -255 (-0.0018%), peak heap -0.0018%, instructions
@@ -1015,6 +1015,13 @@ accepted the cost on 2026-11-29 ([decision 10](#keith-2026-11-29)). By
 record-cell reuse, the loop variables' reference counts, and Dict insertion
 itself. Emit also still writes the C of functions that only initializers
 reach, such as `seeded_program_names`, which nothing calls.
+
+**The census, measured 2026-12-16,** with `self-compile-cost --rounds 5` at
+`-O2` on an Apple M4 (macOS 26.7.1, Apple clang 21.0.0), 7a5f4bf4c against the
+twelve constants. The C is identical (2fd375b369384f46). Fixed input:
+18,798,734 allocations from 18,798,741, the same peak heap, and instructions
+-0.04% (20,854,044,350 from 20,862,253,722). Own source: allocations -0.03%
+and instructions -0.01%, since each value is small and replaces a call.
 
 **After L4.** The sizes landings T1 (sizes in types), T2 (the bounds-checked
 read for `at`) and T3 (`vector.brp`) belong to the plan that T6 splits out.

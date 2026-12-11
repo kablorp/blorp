@@ -34,6 +34,14 @@ if in_loop_body(context):
 if context == InLoopBody:
 ```
 
+A pure function with no parameters can only ever return one value, so it is
+a constant: write `EMPTY_DECODER: KeyDecoder = KeyDecoder.Reading([], NO_WAIT)`,
+not `pure func new_decoder() -> KeyDecoder`. Four cases stay functions: a
+private helper whose statements compute one constant's value, since an
+initializer is a single expression; a value a constant cannot hold, such as
+a capturing closure; a generic result, since a constant has no type
+parameters; and a test case, which the harness runs.
+
 ## 3. Single-use functions are suspect
 
 A function called from one place is inlined unless it meets a reason in

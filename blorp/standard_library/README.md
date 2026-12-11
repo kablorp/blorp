@@ -292,7 +292,7 @@ the terminal supports colour is not detected here.
 timeout)` makes one `read_input` call (and may run directly as the single
 lent-resource call in a `first:` branch) and returns a `DecodedEvents` record of
 `events` (a `List[TerminalEvent]`) and the `decoder` for the next call;
-`new_decoder()`, `decode(decoder, input, waited)` and `read_deadline(decoder,
+`EMPTY_DECODER`, `decode(decoder, input, waited)` and `read_deadline(decoder,
 timeout)` are its pure parts. `KeyDecoder` has two private variants, an
 unfinished sequence with the silence since its last byte, and an open paste, so
 the pending state is a value the caller threads and cannot edit. `Modifiers` is a
@@ -879,11 +879,10 @@ Explicitly import `json` for a pure JSON codec:
 import:
     json: Json(Null, Boolean, Number, Text, Array, Object), parse, render, integer
 
-pure func response() -> String:
-    render(Array([Number(integer(42)), Text("ready"), Null]))
+RESPONSE: String = render(Array([Number(integer(42)), Text("ready"), Null]))
 ```
 
-This returns `[42,"ready",null]`. `parse(text) -> Result[Json, ParseError]`
+`RESPONSE` is `[42,"ready",null]`. `parse(text) -> Result[Json, ParseError]`
 accepts one complete JSON value with optional JSON whitespace. `Json` carries
 `Null`, `Boolean(Bool)`, `Number(JsonNumber)`, `Text(String)`,
 `Array(List[Json])` or `Object(Dict[String, Json])`. An object's `get` returns
@@ -1050,10 +1049,8 @@ Explicitly import `toml` for a pure TOML v1.0.0 codec:
 import:
     toml: Toml(Integer, Table, Text), parse, render
 
-pure func config_text() -> String:
-    render({
-        "package" => Table({ "name" => Text("blorp"), "edition" => Integer(1) })
-    })
+pure func package_config(name: String) -> String:
+    render({ "package" => Table({ "name" => Text(name), "edition" => Integer(1) }) })
 ```
 
 `parse(text) -> Result[Dict[String, Toml], ParseError]` parses a TOML v1.0.0
@@ -1189,9 +1186,10 @@ import:
     sha256: Sha256Digest, sha256, hmac_sha256, verify_hmac_sha256
 
 
--- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-pure func fingerprint() -> String:
-    "abc".to_bytes().sha256().to_hex()
+-- `fingerprint("abc")` is
+-- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".
+pure func fingerprint(text: String) -> String:
+    text.to_bytes().sha256().to_hex()
 
 
 -- Whether `signature` is the MAC of `payload` under `secret`.
@@ -1805,10 +1803,9 @@ import:
 
 -- The page's fields. A field from a literal is still an Option, so say what to send
 -- if it were refused: here, none.
-pure func html_fields() -> List[Field]:
-    match to_field("Content-Type", "text/html; charset=utf-8"):
-        Some(field): [field]
-        None: []
+HTML_FIELDS: List[Field] = match to_field("Content-Type", "text/html; charset=utf-8"):
+    Some(field): [field]
+    None: []
 
 
 -- A page at /, 404 elsewhere, and 501 for a method other than GET and HEAD, which a
@@ -1817,7 +1814,7 @@ pure func respond(head: RequestHead) -> Response:
     if (head.method != GET).and(head.method != HEAD):
         { status = NOT_IMPLEMENTED, fields = [], body = "".to_bytes() }
     else if head.target.path == "/":
-        { status = OK, fields = html_fields(), body = "<p>Hello from Blorp</p>\n".to_bytes() }
+        { status = OK, fields = HTML_FIELDS, body = "<p>Hello from Blorp</p>\n".to_bytes() }
     else:
         { status = NOT_FOUND, fields = [], body = "".to_bytes() }
 
@@ -1870,7 +1867,7 @@ way; and a request without `Host` gives
 | --- | --- |
 | `response.write_response(exchange, now)` | `Bytes`: a final response, status line, `date` (when `now` is `Some`), the response's fields, the framing fields, an empty line and the content |
 | `rejection.write_rejection(now)` | `Bytes`: the rejection's `response_status`, no content, `content-length: 0` and `connection: close`, for any method; the server closes after sending it, and logs `"${rejection}"` |
-| `write_continue()` | `Bytes`: `HTTP/1.1 100 Continue` and an empty line, for a request whose `expects_continue` is True, before its content is read |
+| `CONTINUE_RESPONSE` | `Bytes`: `HTTP/1.1 100 Continue` and an empty line, for a request whose `expects_continue` is True, before its content is read |
 | `exchange.keeps_connection()` | `Bool`: the request allows it, its content was read or it had none, and the server is not `closing` |
 | `to_field(name, value)` | `Option[Field]`: a field to send, its name lowercased; None for a name that is not a token, a value with a control character, a non-ASCII character or leading or trailing space or tab, and the names the writer owns |
 | `to_status(code)` | `Option[Status]`: any code from 200 to 599 |
@@ -1882,7 +1879,7 @@ The writer decides what the protocol makes easy to get wrong, so a handler canno
   codes' phrases in upper snake case (`OK`, `NOT_FOUND`, `URI_TOO_LONG`, ...), 44 of
   them, and `to_status` builds any other code (`451` is written with an empty phrase,
   and its space). Import only the constants a program uses, since names such as
-  `FOUND` and `GONE` are short. The one interim response is `write_continue`'s. 305,
+  `FOUND` and `GONE` are short. The one interim response is `CONTINUE_RESPONSE`'s. 305,
   306, 418 and 426 have no constant (426 needs `upgrade`, which the writer owns).
   Some statuses need a field the writer cannot check: `405` needs `allow`, `401`
   `www-authenticate`, `407` `proxy-authenticate` and `206` `content-range`.
