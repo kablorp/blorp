@@ -580,9 +580,12 @@ done.
     maps, 26.8 s to 7.6 s (the plan's "D11b", "D11a" and "T5a results").
   - **Approved:** D12 to D16 as recommended (Keith, 2026-12-10). **Done:**
     D14, the checker's helps for a callback in a constructor, and the T5c
-    spike. **Next:** the T5c design, in progress: one pure loader core with
-    the disk facts supplied by the caller. T5b and T5c land together after
-    it, running the tests that load programs in parallel.
+    spike.
+  - **Waits on Keith:** D17 to D19, from T5c's design (the plan's "T5c
+    design"): the loader as one pure core whose disk facts its caller
+    supplies, so the tests that load programs can be pure. Then three
+    landings: the core, proven unchanged; T5b with the checker's program;
+    the LSP's and ownership's.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as

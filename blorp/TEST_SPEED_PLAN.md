@@ -36,7 +36,9 @@ spikes ran that day, and he approved what they led to, D10 and D11, the
 same day: D10, D11's two runtime changes, more splits in `parallel` and
 per-thread allocation counts, and T5a, the formatter's corpus tests in
 parallel, have landed. [T5b's design](#t5b-design) is written, with its
-spike and its reviews, and waits for D12 to D16.
+spike and its reviews, and Keith approved D12 to D16 as recommended that
+day. D14 has landed, and [T5c's design](#t5c-design), from the T5c spike
+and a compiled prototype, waits for D17 to D19.
 
 ## Problem
 
@@ -1379,6 +1381,720 @@ callable is not covered.
 **Mutants.** The sibling rule returning none failed the two sibling tests; the
 owner falling back to `UndeclaredCallee` failed all six.
 
+#### T5c spike results
+
+On 2026-12-10 Keith approved T5b only together with T5c (D12), and a spike
+for T5c (D16). The spike made the checker program's tests that load a
+program pure, with a generated copy of the loader over `EmbeddedLibrary`,
+and ran them under T5b's runner. Its evidence is in
+`build/candidates-2026-12-10/t5c/` of the main checkout, called T5C below.
+
+The checker program's impure cases before the spike (`T5C/inventory.txt`):
+
+| Kind | Cases | Time |
+| --- | ---: | ---: |
+| Loads a program from source text | 156 | 24.7 s |
+| Only prints (`Console`) | 200 | 1.6 s |
+| Reads fixture files | 27 | 2.8 s |
+| Other | 7 | 1.2 s |
+
+After the spike, 246 impure cases were left, 24 of them loading programs
+(3.8 s; `T5C/inventory-after.txt`). The checker program as a diagnostics
+build, alternating, three rounds, each run passing the same 927 lines
+(`T5C/programs/timing.txt`):
+
+| Program | Rounds | Peak heap | Allocations |
+| --- | --- | ---: | ---: |
+| Base | 24.15, 23.01, 20.88 s | 11.3 MB | 20,025,680 |
+| T5b alone | 23.37, 21.96, 21.04 s | 11.9 MB | 20,035,690 |
+| Spike | 12.47, 12.07, 13.89 s | 15.9 to 20.0 MB | 20,044,183 |
+
+Four copies at once, as the shards run them, took 50.0 and 32.9 s for base
+and 25.6 and 22.5 s for the spike (`T5C/concurrent4.txt`). A load from the
+embedded library took 58 ms against 53 ms from disk; the time is lexing and
+parsing the library (`T5C/probe-load-cost.txt`).
+
+**What it would save.** A model, not a measurement: a longest-first schedule
+of `stamped-base/split.txt`'s 28 program spans on 4 shards, with the
+checker's span scaled by 12.8/22.7, moves the component phase's longest
+shard from 31.4 s to about 19 s. The LSP's and ownership's programs, with
+12.5 s and 10.0 s of impure cases, follow the same pattern; the formatter's
+program, 16.6 s, then bounds the phase at about 17 to 19 s.
+
+The spike cannot land. Its loader, `load_embedded.brp` (`T5C/patches/`), is
+a 1,559-line copy of `load.brp`. It skips the stem ambiguity check and
+treats `<standard library>/` as an absolute path.
+
+#### T5c design
+
+Written on 2026-12-10 from a compiled prototype, and revised the same day
+after its soundness review. The prototype is two scratch commits, exported
+as `T5C/design/0001-*.patch` (the loader and its tests) and `0002-*.patch`
+(one suite moved onto it); the first version's are in `T5C/design/first/`.
+Their logs, probes and scripts are in `T5C/design/`. Three decisions are
+for Keith: D17 to D19.
+
+**Problem.** A test that loads a program cannot be pure, so T5b cannot run
+it in parallel, and these tests hold the time (D16).
+`load_program_with_sources` (`load.brp:1510`) asks the environment for the
+working directory, and the traversal below it asks the disk in four places:
+
+- `stem_is_ambiguous` (`:622`), `library_has_name` (`:651`) and
+  `package_src_directory` (`:673`) call `entry_kind`;
+- `read_override_or_disk` (`:962`) calls `read_text`.
+
+All four sit under the recursive chain from `load_queue` (`:1287`) through
+`load_module`, `link_module`, `resolve_imports`, `import_path` and
+`join_parts`, so no pure function can call into it. A probe
+(`T5C/design/probes/impure.brp`):
+
+```blorp
+pure func accepts(source: String) -> Bool:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }]
+
+    load_program_with_sources(ROOT, LibraryDirectory("blorp/standard_library"), NoPackages, sources, None)
+        .is_ok()
+```
+
+```text
+build/t5c-probe/impure.brp:14:5: error: pure functions cannot call impure functions
+help: mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)
+```
+
+**Proposed solution.** The traversal becomes one pure core. Where it needs
+a fact about the disk, it stops and returns the question. A shell answers
+it and resumes the core, in a loop, until the load finishes. Two shells
+answer the same questions: one from the disk, behind today's entries, and
+one from the caller's sources, behind a new pure entry.
+
+- **Restarting, not suspending.** An import that reaches a path the load
+  has not asked about stops with that question. Once answered, the same
+  import is resolved again from its first part, with the answer known. This
+  is Bazel Skyframe's restart, the restarting scheduler of "Build Systems à
+  la Carte". The checkpoint is the `ImportCursor` at that import, which the
+  loader already threads. The repository's precedent is the LSP server's
+  pure `Step` and impure `perform` (`src/lsp/lsp_command.brp`), the shape of
+  Elm's commands.
+- **Rejected: suspending with continuations.** Each question would capture
+  a closure, and the core would read inside out.
+- **Rejected: gathering the facts first.** Which paths an import needs
+  depends on earlier answers. Stem ambiguity asks about a folder only when
+  the file beside it is a module, and a package import depends on whether
+  `src/` exists. A gathering pass would repeat resolution's logic.
+- **Rejected: passing the answering functions into the core.** A pure core
+  cannot call an impure function, and one core cannot be pure for memory
+  and impure for disk without overloading by purity, which D15 leaves out.
+- **Facts cannot drift.** The core reads every disk fact through
+  `entry_at`: when the table has no fact for a path, that missing fact is
+  itself the question. Only `answer_entry` writes the table, at the path of
+  the question it answers. An answer goes back inside its question record,
+  so a caller cannot give the text of another module, or a fact for another
+  path.
+- **The facts table is a cache, and D17 asks to approve it.**
+  `blorp/AGENTS.md` (design principle 6): "Add a table or cache only for a
+  measured repeated query, with its complete key, lifetime and cost
+  measured against the simpler alternative." Its key is the normalized
+  `Path`, the identity the loader already gives modules. It lives for one
+  load. The simpler alternative keeps each import's facts for that import
+  alone, which is how today's loader sees the disk. Compiling the compiler,
+  that asks 2,092 entry questions, each restarting its import; the table
+  asks 280 (`T5C/design/review/question-counts.txt`).
+- **The shells loop,** so the stack does not grow with the number of
+  questions. Within one answer the core still recurses: through one
+  module's imports, and through a run of embedded modules, which the
+  embedded copies bound. Today's `load_queue` recurses once per module: at
+  `-O2` it loads 30,120 modules and overflows at 60,220. The prototype's
+  first shells recursed once per question and overflowed at 30,120. The
+  loop loads 60,220 (Measured effect).
+- **What a load from memory sees (D18): exactly the sources given.**
+  - A file is there when a source has its path. A folder is there when a
+    source lies below it, as with the embedded copies today. The entry
+    builds its `MemoryDisk` once: the files by path, and the set of folders
+    above them. Stem ambiguity is decided from the sources, not skipped.
+  - A source that another source lies below, such as `a` beside `a/b.brp`,
+    would be a file and a folder at once, which no disk can be. The memory
+    entry refuses it when it builds its disk. The disk entry's overrides
+    accept it, since there the disk answers what is a folder.
+  - A module the caller did not give is not unreadable: the memory shell
+    answers `NotSupplied`, and the core says which module is missing and,
+    for a library module, to give the library's files or load with
+    `EmbeddedLibrary`. The answer's type carries this, not a flag in the
+    state.
+  - A `LibraryDirectory(root)` or `PackagesDirectory(root)` holds the
+    sources written below `root`. `EmbeddedLibrary` and `EmbeddedPackages`
+    read their embedded copies, as in every load.
+  - Relative paths are below the fixed working directory `/virtual`. It is
+    absolute, as a process's is, so no user module falls under the embedded
+    roots' relative names, and it names no real directory.
+  - A test that wants the library at `blorp/standard_library` gets its
+    files from `test/support/library_sources.brp`, with the files it
+    replaces and the files it adds in separate lists. A replacement that
+    names no library file, an addition that names one, and an unreadable
+    embedded library are errors.
+  - Rejected: (b), mounting the embedded library under a directory
+    library's root inside the entry. Every load from memory would then mix
+    the caller's sources with files it never gave, and a misspelled
+    replacement would read the library's own copy and pass. That is an
+    automatic fallback, which `blorp/AGENTS.md` reserves for approval. (a)
+    keeps the loader reading only what it is given, and its helper refuses
+    a misspelled path in either list.
+- **Phase.** All of this is loading (`AGENTS.md`, rule 8). Nothing after
+  `load` changes, and the loaded program is the same value.
+
+**Code.** The facts and the questions, new in `load.brp`:
+
+```blorp
+-- Why an import has no file yet: the import is refused, or the load has not
+-- asked the disk what is at a path the import passes through.
+private union PathStop:
+    Refused(Diagnostic)
+    Unasked(Path)
+
+
+-- What `entry_kind` reported at `path`, once the load has asked; until then,
+-- the question. Every disk fact import resolution reads comes through here,
+-- so it can neither read a fact the load never asked for nor skip asking.
+private pure func entry_at(
+    entries: Dict[Path, Option[EntryKind]],
+    path: Path
+) -> Result[Option[EntryKind], PathStop]:
+    match entries.get(path):
+        Some(kind): Ok(kind)
+        None: Err(Unasked(path))
+
+
+-- A load in progress: finished, or stopped on a question about the disk. Only
+-- the load asks, and each answer goes back with the question it answers, so a
+-- caller can supply no fact the load did not ask for, and of no other kind.
+private union LoadStep:
+    Finished(Result[LoadedProgram, LoadFailure])
+    NeedsText(TextQuestion)
+    NeedsEntry(EntryQuestion)
+
+
+private record TextQuestion {
+    state: LoadState,
+    module: RequestedModule
+}
+
+
+private record EntryQuestion {
+    cursor: ImportCursor,
+    path: Path
+}
+
+
+-- Why a module the load asked for has no text: reading it failed, or a load
+-- from memory was not given it.
+private union MissingText:
+    ReadFailed(ReadError)
+    NotSupplied
+```
+
+`LoadState` (`:1019`) loses `overrides`, which only the disk shell reads,
+and gains the table and what to do when the queue is empty, which was
+`load_input`'s tail and `load_test_entry`'s:
+
+```blorp
+private record LoadState {
+    layout: LibraryLayout,
+    -- What `entry_kind` reported at each path an import has passed through.
+    -- The load asks about a path once, the first time an import needs it.
+    entries: Dict[Path, Option[EntryKind]],
+    queue_end: QueueEnd,
+    ...
+}
+
+
+private union QueueEnd:
+    SealProgram
+    QueueTestEntry(List[RequestedModule])
+    JoinTestSuites(List[RequestedModule], ModuleId)
+```
+
+`ImportCursor` (`:1033`) held copies of the layout, the requests, and the
+parsed module's names and imports. It now holds the state and the parsed
+module, so the requests have one home while an import waits:
+
+```blorp
+private record ImportCursor {
+    state: LoadState,
+    importer: RequestedModule,
+    parsed: ParsedModule,
+    targets: List[ModuleId]
+}
+```
+
+A leaf before, `stem_is_ambiguous` at `load.brp:633`:
+
+```blorp
+                    match module_file(stem):
+                        Ok(file):
+                            match file.entry_kind():
+                                Ok(Some(File)):
+                                    match stem.entry_kind():
+                                        Ok(Some(Directory)): True
+                                        _: False
+                                _:
+                                    False
+                        Err(_):
+                            False
+```
+
+After, now pure. It still asks about the folder only when the file is a
+module:
+
+```blorp
+                    match entries.module_file_entry(stem):
+                        Ok(Some(File)): entries.folder_at(stem)
+                        Ok(_): Ok(False)
+                        Err(stop): Err(stop)
+```
+
+The chain above it, `join_parts` through `import_path`, becomes pure and
+returns `Result[_, PathStop]`, each diagnostic wrapped in `Refused`. The
+traversal before (`:1287`):
+
+```blorp
+private func load_queue(state: LoadState) -> Result[LoadState, LoadFailure]:
+    match state.requests.get(state.modules.length()):
+        None:
+            Ok(state)
+        Some(current):
+            match state.load_module(current):
+                Ok(next): next.load_queue()
+                Err(error): Err(error)
+```
+
+After. A module on disk stops the load, while the embedded copies are read
+in place:
+
+```blorp
+private pure func load_queue(state: LoadState) -> LoadStep:
+    match state.requests.get(state.modules.length()):
+        Some(current):
+            match module_store(state.layout, current.role, current.path):
+                Ok(DiskFile):
+                    NeedsText({ state = state, module = current })
+                Ok(EmbeddedLibraryFile(relative)):
+                    state.load_embedded(current, embedded_library_file(relative))
+                ...
+        None:
+            match state.queue_end:
+                SealProgram: Finished(state.sealed())
+                ...
+```
+
+`link_module` now resolves a parsed module's imports, adds it to the
+assembly and loads the next, the work of today's `resolve_imports` and the
+end of its `link_module`. It turns a stop into the question:
+
+```blorp
+                Err(Unasked(path)):
+                    NeedsEntry({ cursor = cursor, path = path })
+                Err(Refused(error)):
+                    state.failed(error)
+```
+
+An answer resumes it:
+
+```blorp
+-- What `entry_kind` reported at the path the load asked about. An entry that
+-- could not be examined is neither a module nor a folder, as when nothing is
+-- there.
+private pure func answer_entry(
+    question: EntryQuestion,
+    reported: Result[Option[EntryKind], EntryError]
+) -> LoadStep:
+    kind: Option[EntryKind] = match reported:
+        Ok(present): present
+        Err(_): None
+
+    link_module(question.cursor.with_entry(question.path, kind))
+```
+
+`with_entry` is a function of its own so that the question is released
+before the cursor is updated. The update then happens in place, and the
+table is not copied once per answer (Risks). A text question has two
+answers, `answer_text(question, contents)` and `answer_missing(question,
+reason)`, so the text itself is never wrapped again on its way in.
+
+The disk shell; the memory shell is the same loop over `answered_from_memory`:
+
+```blorp
+private func load_from_disk(
+    first: LoadStep,
+    overrides: SourceOverrides
+) -> Result[LoadedProgram, LoadFailure]:
+    var step = first
+
+    while step.waits():
+        step = step.answered_from_disk(overrides)
+
+    step.outcome()
+
+
+private func answered_from_disk(step: LoadStep, overrides: SourceOverrides) -> LoadStep:
+    match step:
+        Finished(result):
+            Finished(result)
+        NeedsText(question):
+            match question.module.path.text_on_disk(overrides):
+                Ok(contents): question.answer_text(contents)
+                Err(error): question.answer_missing(ReadFailed(error))
+        NeedsEntry(question):
+            question.answer_entry(question.path.entry_kind())
+```
+
+`outcome` reports a step that still waits as an internal error. The loop
+cannot reach it, but a loop over a step needs an arm for one that is not
+finished, and that arm fails loudly. The memory shell answers from its
+disk:
+
+```blorp
+-- The disk of a load from memory: the caller's files by normalized absolute
+-- path, and every folder above one of them. Only `memory_disk` builds one, and
+-- it refuses a file that is also a folder, which no disk can hold.
+private record MemoryDisk {
+    files: Dict[Path, String],
+    folders: Set[Path]
+}
+
+
+        NeedsText(question):
+            match disk.files.get(question.module.path):
+                Some(contents): question.answer_text(contents)
+                None: question.answer_missing(NotSupplied)
+        NeedsEntry(question):
+            kind: Option[EntryKind] = if disk.files.contains(question.path):
+                Some(File)
+            else if disk.folders.contains(question.path):
+                Some(Directory)
+            else:
+                None
+
+            question.answer_entry(Ok(kind))
+```
+
+The entries keep their signatures. `load_program_with_sources` before
+(`:1525`):
+
+```blorp
+    match root_path.load_input(
+        root,
+        library,
+        packages,
+        ApplicationInput,
+        directory,
+        overrides,
+        completion_hole
+    ):
+        Ok(loaded): Ok(loaded)
+        Err(error): Err(LoadingFailed(error))
+```
+
+After; `start_load` is `load_input`'s pure prefix:
+
+```blorp
+    state: LoadState ?= root_path
+        .start_load(root, library, packages, ApplicationInput, directory, completion_hole)
+        .map_err(LoadingFailed)
+
+    state
+        .load_queue()
+        .load_from_disk(overrides)
+        .map_err(LoadingFailed)
+```
+
+`load_program` and `load_test_program` change the same way. The pure entry
+is new:
+
+```blorp
+private MEMORY_WORKING_DIRECTORY: String = "/virtual"
+
+
+-- Loads `root_path` as `load_program_with_sources` does, but reads neither the
+-- disk nor the environment: relative paths are below MEMORY_WORKING_DIRECTORY,
+-- and the disk holds exactly `sources`. A library or packages directory holds
+-- only the sources written below it; the embedded copies read as in any load.
+pure func load_program_from_sources(
+    root_path: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    sources: List[SourceFile],
+    completion_hole: Option[CompletionHole]
+) -> Result[LoadedProgram, SourceLoadFailure]:
+    root ?= written_path(root_path)
+    directory ?= MEMORY_WORKING_DIRECTORY.to_path().map_err(...)
+    disk ?= directory.memory_disk(sources)
+
+    state: LoadState ?= root_path
+        .start_load(root, library, packages, ApplicationInput, directory, completion_hole)
+        .map_err(LoadingFailed)
+
+    state
+        .load_queue()
+        .load_from_memory(disk)
+        .map_err(LoadingFailed)
+```
+
+**A migrated test,** `test_check/test_concurrent_blocks.brp`, as the
+second scratch commit has it. Before:
+
+```blorp
+private func diagnose(source: String, library: List[SourceFile]) -> Result[Void, Diagnostics]:
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }].concat(library)
+
+    match load_program_with_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+        ...
+
+
+func test_a_block_in_a_pure_function_is_accepted() -> Bool:
+    allow FileRead, Environment:
+        source: String =
+            |pure func both(values: List[Int]) -> Int:
+            ...
+        accepts(source)
+```
+
+After. The test's own library module is added beside the library's files:
+
+```blorp
+private pure func diagnose(source: String, added: List[SourceFile]) -> Result[Void, Diagnostics]:
+    library: List[SourceFile] ?= library_sources(LIBRARY, [], added).map_err(broken_test)
+    sources: List[SourceFile] = [{ path = ROOT, contents = source }].concat(library)
+
+    match load_program_from_sources(ROOT, LibraryDirectory(LIBRARY), NoPackages, sources, None):
+        ...
+
+
+pure func test_a_block_in_a_pure_function_is_accepted() -> Bool:
+    source: String =
+        |pure func both(values: List[Int]) -> Int:
+        ...
+    accepts(source)
+```
+
+with the support module's entry:
+
+```blorp
+---
+The embedded library's files below `root`, as `make test` reads them from
+`blorp/standard_library`, with each of `replacing` in place of the library file
+at its path and each of `adding` beside them. ...
+---
+pure func library_sources(
+    root: String,
+    replacing: List[SourceFile],
+    adding: List[SourceFile]
+) -> Result[List[SourceFile], String]:
+```
+
+In landing 2 the suites share one `diagnose` and one `accepts` from
+`test/support/`, in place of the copies each suite carries today.
+`marked_rejection.brp`, `variant_inputs.brp` and `library_rejection.brp`
+then return `Bool` and report detail with `debug.log`, as T5b's "Failure
+detail" describes.
+
+**Which tests stay impure.**
+
+- Tests that read fixture files: 27 cases in the checker's program, 2.8 s.
+- `test_load`'s disk suites, which test the disk shell.
+- `test_debug_builtins`, whose library is a fixture directory.
+- Test programs (`load_test_program`, `test_grouped_suites`, 3 cases). No
+  pure entry is proposed for them.
+- Every other loading test can move, those with a `PackagesDirectory`
+  included. The spike stopped at 12 suites.
+
+**Measured effect,** the reviewed prototype `731b5983a` against `main`
+`6d6dac887` (`T5C/design/review/`; the first version's are in
+`T5C/design/logs/`):
+
+| Measure | Base | Prototype | Change |
+| --- | ---: | ---: | ---: |
+| Self-compile allocations, fixed input | 16,384,061 | 16,385,987 | +0.012% |
+| Self-compile instructions, fixed input, median of 3 | 17,884,419,602 | 17,856,189,462 | −0.16% |
+| Self-compile allocations, own source | 16,384,061 | 16,431,986 | +0.29% |
+| One disk load's allocations (probe) | 31,522 | 31,685 | +0.52% |
+| One memory load's, library as sources | 31,522 (disk) | 32,129 | +1.93% |
+| Compile allocations, 21 modules through folders | 61,971 | 62,633 | +1.07% |
+| Compile allocations, 57 modules through folders | 74,471 | 76,005 | +2.06% |
+| Entry questions compiling the compiler | 2,092 calls | 280 | 7.5 times fewer |
+| Largest program loaded, `-O2` | 30,120 modules | 60,220 | 60,220 tried |
+| Largest program loaded, `-O0` | under 30,120 | 60,220 | 60,220 tried |
+| `load.brp` lines | 1,688 | 2,023 | +335 |
+
+The own-source row compiles each side's own source, so it includes the new
+lines and `set.brp`, which `load.brp` now imports; it is reported, not
+held. The fixed-input C is identical.
+
+- **Production lines:** +184 for the core and +151 for the pure entry, its
+  shell and its disk (`tools/line_split.py`). The review added 52 to the
+  core: the loop, the two text answers and the typed missing text.
+- **Test lines:** +288 in the prototype: `test_memory_load.brp` (268, new),
+  `test_embedded_library.brp` (+19) and the driver's list (+1).
+- **Unchanged behaviour:** every component suite passes, 3,673 cases
+  against base's 3,668 and the five new. The base and prototype compilers
+  give byte-identical C and diagnostics on 2,643 jobs, listed in the
+  acceptance criteria (`T5C/design/review/c-identity/`).
+- **The demonstration:** `test_concurrent_blocks.brp`, loading from memory,
+  prints the same 33 lines as base. Its 13 accepting cases become pure; the
+  20 rejections stay impure only because `rejects_marked` prints. The
+  checker's program makes 391 loads, counted with a `debug.log` in
+  `start_load` (`T5C/design/review/check-load-count.log`).
+
+**Cost ceilings,** from the compiled prototype, which already holds the
+review's changes:
+
+- **Landing 1.** `load.brp` at most +350 production lines (the prototype's
+  +335). Tests at most +480 lines: the prototype's +288,
+  `library_sources.brp` (54), and about 120 for the cases and the e2e
+  fixture listed under Testing. `self-compile-cost`, fixed input:
+  allocations within +0.05%, instructions not above base. The probe's disk
+  load within +0.6% allocations, its memory load within +2.0% of base's
+  disk load. The e2e fixture's ceiling is its measured compile allocations
+  plus 0.05%: on the 21-module program that is 62,665, which the first
+  version's copies (62,874) exceed.
+- **Landing 2.** The checker's program at most +1.5% allocations over base's
+  20,025,680. If all 391 loads came from memory, each costing 607 more than
+  base's disk load, that is +1.19%; the margin is for programs larger than
+  the probe's. Its peak heap at most 24 MB: base's is 11.3 MB, the spike's
+  runs reached 20.0 MB with T5b's runner holding several loads at once, and
+  a load from memory also holds its sources. Under 15 s in the spike's
+  alternation, whose base takes 22.7 s.
+
+**Risks and unknowns.**
+
+- **Restarts repeat work.** An answered import is resolved again from its
+  first part. With the question records, that is most of the disk load's
+  extra allocations, about 27 per module on the 57-module program
+  (`T5C/design/review/guard/results.txt`). Resuming mid-import would need a
+  second checkpoint inside `join_parts`, which is not worth it at this cost.
+- **Ownership is easy to lose.** The prototype's first version copied the
+  cursor, the state and the whole table at every answer, and appended each
+  source row to a copied list. That cost +0.0167% of a self-compile, which
+  no self-compile ceiling would catch, so landing 1 adds the e2e allocation
+  ceiling above. The review's version found it again: splitting the
+  finishing arm out of `link_module` into a function that only read its
+  cursor made `own` borrow it, and the load state was copied once per
+  module. This is a rough edge in the compiler (`AGENTS.md`, rule 17):
+  nothing says a parameter was inferred borrowed; only the allocation count
+  moves. A bounded fix, for `own`: report, in a diagnostics mode, each
+  record update compiled as a copy because the record came from a borrowed
+  parameter.
+- **The shells are the trust boundary.** A shell can still answer a
+  question wrongly; the types stop it answering one that was not asked, or
+  for another path. The differential test (Testing) loads the same files
+  from disk and from memory.
+- **Memory loads read the library from the generated module.**
+  `blorp/AGENTS.md`'s Validation says tests "test the library on disk".
+  After landing 2 the moved suites read `embedded_library.brp`, which
+  `make -C blorp test` regenerates first and the freshness test checks.
+  Landing 2 rewords that paragraph.
+
+**Testing.** Landing 1's new suite,
+`test/test_common/test_analysis/test_load/test_memory_load.brp`, does not
+compile against today's loader, which has no pure entry. The prototype's
+copy has five cases:
+
+- a load from memory of every file below `test_load/library_inputs`
+  renders the same rows, import targets and failures as the load from disk
+  of each of the eight roots `test_nested_modules` loads, refusals
+  included;
+- a module in a folder loads from the given files;
+- `tools` beside `tools/helper.brp` is refused, with its message;
+- an import the caller did not give says it is "not among the given
+  sources";
+- a library not given points at its files or `EmbeddedLibrary`, not at
+  `--library-root`.
+
+The last three fail on the prototype's first version, which answered `tools`
+as a file and called a missing module unreadable. Landing 1 adds cases for
+`PackagesDirectory` from sources, a replaced library file, `library_sources`
+refusing a misspelled replacement or addition, and the root below
+`/virtual`. It also adds an e2e fixture,
+`test_compile/fixtures/import/folders/`: a root importing four modules that
+each import four more from a folder of their own, held to the compile
+allocation ceiling above. `test_embedded_library` asserts that the root's
+own import of `int64` names `<standard library>/int64.brp`; the prelude
+also imports `int64`, so finding its row anywhere would not show that.
+
+A broken shell is caught by the differential case: making the memory shell
+answer no folders fails it alone, the four other cases still passing
+(`T5C/design/review/mutant-folder-answer.log`). A broken disk shell fails
+every e2e fixture and the C identity below.
+
+The loop while working: `make -C blorp test-target-components
+TARGET_COMPONENT_SOURCES=blorp/test/test_common/test_analysis/test_load/test_memory_load.brp`.
+Then the `test_load` directory, the LSP and checker suites, and last
+`make -C blorp test`.
+
+**Acceptance criteria.** For landing 1:
+
+1. `test_memory_load.brp` passes; it cannot compile against the base
+   loader.
+2. The C identity script (`T5C/design/tools/c-identity.sh BASE CANDIDATE`)
+   reports no differing job: the compiler's source and every e2e fixture
+   with the library on disk, embedded, and with `--packages-root
+   blorp/packages`; the `test_entry` fixtures as test suites; `test_load`'s
+   `library_inputs`; and every component group compiled as the driver
+   compiles it. The prototype's run: 2,643 jobs, none differing.
+3. `blorp/scripts/self-compile-cost 6d6dac887 CANDIDATE --rounds 3`:
+   fixed-input C identical, and the ceilings above.
+4. The depth probe (`T5C/design/tools/depth_probe.sh`) loads the
+   30,120-module program at `-O2`. The prototype loads it, and the
+   60,220-module one, at `-O2` and `-O0`.
+5. The e2e fixture's compile allocations stay within its ceiling.
+6. `make -C blorp test` passes.
+
+For landing 2: the checker's program within its allocation and peak heap
+ceilings, every case passing, under 15 s in the spike's alternation.
+
+**Release strategy.**
+
+1. **Landing 1, the core and the pure entry, proven unchanged.** `load.brp`
+   as prototyped, `test/support/library_sources.brp`, the new suite, the
+   e2e fixture, and `README.md`'s Load phase.
+2. **Landing 2, T5b with the checker's program, per D12.** T5b's
+   `TestCase` across every suite (one commit, rule 14), the checker's
+   loading suites pure through the shared helpers, the three support
+   modules returning `Bool`, and `blorp/AGENTS.md`'s Validation paragraph.
+3. **Landing 3, the LSP's and ownership's programs:** 12.5 s and 10.0 s of
+   impure cases, with the same pattern.
+
+Each landing backs out alone. Landing 1 changes no caller, and the later
+two change tests only.
+
+**A separate candidate, not part of T5c:** build the foundation's
+`ParsedAssembly` once per program. About 9 s of base's 156 loading cases
+is lexing and parsing the same library files again. A test could load from
+an assembly built once, but that is a second entry into the core, and it
+only pays where loads stay serial. Measure it after landing 2.
+
+**Decisions for Keith.**
+
+- **D17. The loader restructure:** one pure core that stops on a typed
+  question, and two shells that loop answering it, from the disk and from
+  memory. This includes approving the per-load facts table as a cache.
+  Today's entries keep their signatures and their output. Recommendation:
+  yes. It is the only way found to make loading tests pure without a
+  second loader. It costs +335 production lines, over the design brief's
+  stop line of about 150 for the core (+184 here, after the review's loop
+  shells and typed missing text), so the cost is part of this decision.
+  It buys about 12 s off the component phase's longest shard (the model
+  in "T5c spike results"), loads past 60,000 modules where today's loader
+  overflows its stack, and a compile of the compiler that stats 7.5 times
+  fewer paths.
+- **D18. What a load from memory sees:** (a) exactly the sources given,
+  with tests adding the library through `library_sources`; or (b) the
+  embedded library mounted under a directory library's root by the entry
+  itself. Recommendation: (a). (b) is an automatic fallback inside the
+  loader, and a misspelled replacement would pass against the library's own
+  file.
+- **D19. The `ParsedAssembly` candidate:** spike it after landing 2, or
+  drop it. Recommendation: measure after landing 2, since parallel pure
+  tests may leave too little of its 9 s to matter.
+
 #### D11a results
 
 Each thread counts its allocations and bytes in a record of its own, made
@@ -1892,6 +2608,9 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   [T5b design](#t5b-design).
   **Keith, 2026-12-10: approved as recommended** (D14 first, then a T5c
   spike, then T5b and T5c together).
+- **D17 to D19. T5c's design:** the loader as one pure core with two shells,
+  what a load from memory sees, and the `ParsedAssembly` candidate. They are
+  in [T5c design](#t5c-design).
 
 ## Scope and non-goals
 
