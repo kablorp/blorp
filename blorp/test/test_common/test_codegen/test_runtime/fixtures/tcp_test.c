@@ -13,6 +13,7 @@
 #include "tcp_runtime.c"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 
 #define require(condition)                                                                    \
     do {                                                                                      \
@@ -92,7 +93,7 @@ static int send_then_cancel(int descriptor, const int64_t *deadline, enum blorp_
         require(poll(&arrived, 1, 5000) == 1);
         require(write(cancel_pipe[1], "", 1) == 1);
     }
-    *readiness = blorp_wait_readable(descriptor, cancel_pipe[0], -1, deadline);
+    *readiness = blorp_wait_socket(descriptor, POLLIN, cancel_pipe[0], deadline);
     require(*readiness == BLORP_READINESS_CANCELLED);
     return 1;
 }
@@ -134,6 +135,64 @@ static void receive_end_of_input_and_reset(void) {
     require(blorp_tcp_receive(connection, 5000 * MILLISECOND, &reply, &error) == BLORP_FS_FAILED);
     require(error == BLORP_TCP_RESET);
     close_all(listener, connection, -1);
+}
+
+/* A socket and a cancel above FD_SETSIZE, where select watches only with a set sized for them: receive's wait polls,
+ * and ends at bytes, the peer's end, its reset, the cancel and the deadline, as console_test.c's high_cancel_descriptor
+ * checks the readable wait's. Each wait first makes its peer's move. */
+enum { HIGH_DESCRIPTOR = 1500, HIGH_CANCEL = HIGH_DESCRIPTOR + 1 };
+enum peer_move { NO_MOVE, SEND_BYTES, SEND_FIN, RESET, CANCEL };
+static enum peer_move next_move;
+static int high_peer = -1, cancel_writer = -1;
+static int move_then_wait(int descriptor, const int64_t *deadline, enum blorp_readiness *readiness, int64_t *error) {
+    (void)error;
+    const struct linger abort_on_close = {1, 0};
+    if (next_move == SEND_BYTES) require(send(high_peer, "hi", 2, 0) == 2);
+    if (next_move == SEND_FIN) require(shutdown(high_peer, SHUT_WR) == 0);
+    if (next_move == RESET) require(setsockopt(high_peer, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof abort_on_close) == 0 && close(high_peer) == 0);
+    if (next_move == CANCEL) require(write(cancel_writer, "", 1) == 1);
+    next_move = NO_MOVE;
+    *readiness = blorp_wait_socket(descriptor, POLLIN, HIGH_CANCEL, deadline);
+    require(*readiness != BLORP_READINESS_UNKNOWN);
+    return 1;
+}
+/* A connection whose socket is HIGH_DESCRIPTOR. */
+static int64_t high_connection(int64_t *listener) {
+    const int64_t connection = connected(listener, &high_peer);
+    require(dup2((int)connection, HIGH_DESCRIPTOR) == HIGH_DESCRIPTOR && close((int)connection) == 0);
+    return HIGH_DESCRIPTOR;
+}
+static uint8_t receive_after(enum peer_move move, int64_t connection, int64_t nanoseconds, const char *expected) {
+    next_move = move;
+    return receive_with(connection, nanoseconds, move_then_wait, expected);
+}
+static void receive_above_fd_setsize(void) {
+    struct rlimit limit;
+    require(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    if (limit.rlim_cur <= HIGH_CANCEL) {
+        limit.rlim_cur = HIGH_CANCEL + 1;
+        require(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    }
+    int cancel[2];
+    require(pipe(cancel) == 0 && dup2(cancel[0], HIGH_CANCEL) == HIGH_CANCEL && close(cancel[0]) == 0);
+    cancel_writer = cancel[1];
+    int64_t listener;
+    int64_t connection = high_connection(&listener);
+    require(receive_after(NO_MOVE, connection, 30 * MILLISECOND, "") == BLORP_TCP_NOTHING_YET);
+    require(receive_after(CANCEL, connection, 5000 * MILLISECOND, "") == BLORP_TCP_RECEIVE_CANCELLED);
+    char drained;
+    require(read(HIGH_CANCEL, &drained, 1) == 1);
+    require(receive_after(SEND_BYTES, connection, 5000 * MILLISECOND, "hi") == BLORP_TCP_CHUNK);
+    require(receive_after(SEND_FIN, connection, 5000 * MILLISECOND, "") == BLORP_TCP_END_OF_INPUT);
+    close_all(listener, connection, high_peer);
+    connection = high_connection(&listener);
+    probe_bytes reply = NULL;
+    int64_t error = 0;
+    next_move = RESET;
+    require(blorp_tcp_receive_with(connection, 5000 * MILLISECOND, &reply, &error, move_then_wait) == BLORP_FS_FAILED);
+    require(error == BLORP_TCP_RESET);
+    close_all(listener, connection, -1);
+    require(close(HIGH_CANCEL) == 0 && close(cancel_writer) == 0);
 }
 
 /* ---- connect ---------------------------------------------------------------------------------------------------- */
@@ -319,7 +378,8 @@ struct case_entry {
 #define ENTRY(name) {#name, name}
 static const struct case_entry CASES[] = {
     ENTRY(receive_delivers_bytes_before_cancelled), ENTRY(receive_nothing_yet_at_its_deadline),
-    ENTRY(receive_end_of_input_and_reset), ENTRY(connect_cancelled_and_timed_out), ENTRY(connect_refused),
+    ENTRY(receive_end_of_input_and_reset), ENTRY(receive_above_fd_setsize), ENTRY(connect_cancelled_and_timed_out),
+    ENTRY(connect_refused),
     ENTRY(send_to_a_peer_that_never_reads), ENTRY(send_deadline_spans_partial_writes), ENTRY(send_after_the_peer_has_gone),
     ENTRY(sockets_and_listeners), ENTRY(finish_and_discard)};
 
