@@ -143,8 +143,8 @@ question, the decision and where its options and code are.
 5. **`first:` as a statement:** refuse it, with the help `bind it: done =
    first:`, rather than let a `First[Void]` stand (5e). See "`first:`".
 6. **A read in a task already cancelled:** deliver data already buffered
-   when admission is free, rather than return the end at once (5f). See
-   "Natives in a cancelled task".
+   when admission is free, rather than return the end at once (5e1, moved
+   from 5f on 2026-12-10). See "Natives in a cancelled task".
 7. **`concurrently`'s shape:** the chain `urls.concurrently(8).map(fetch)`,
    rather than Keith's pipeline lambda (5g). See "`concurrent_list.brp`".
 8. **The bound:** a required Int, which acts as 1 below 1 (5g). Same
@@ -843,23 +843,30 @@ landings, never across one.
 `BLOCKING_RUNTIME`.
 - **The carrier's static state, one per process in the MVP:** the inbox of
   wakes from helpers, under its lock, and its `blorp_idle`.
-- **`struct blorp_scheduler`,** the carrier's alone: the ready queue,
-  linked through the task records, the batch of tasks woken since its last
-  pass, which joins the ready queue in a drawn order (choice 6), a timer
-  heap, its own counts of live tasks and of jobs in flight, the clock, a
-  PRNG, and its carrier task: the task that called `simulate`, or none on
-  a thread's own context (S4).
+- **`struct blorp_scheduler`,** the carrier's alone: the ready queue of
+  turns, each a task or a race's deadline, linked through their records,
+  the batch of turns woken since its last pass, which joins the ready queue
+  in a drawn order (choice 6), a timer heap that records each turn's slot,
+  its own counts of live tasks and of jobs in flight, the clock, a PRNG,
+  and its carrier task: the task that called `simulate`, or none on a
+  thread's own context (S4).
   The real one is static; a simulated one lives in `simulate`'s frame.
 - **A process-wide count** of every scheduler's live tasks, which choice
   1's check reads on any thread. The outermost check reads its own
   scheduler's count, since a suspended scheduler's tasks stay live (S4).
-- **`struct blorp_scope`,** in its opener's frame: its kind, scheduler,
-  parent task, children and count, a cancelled flag, and for a race the
-  winner and the deadline's timer node.
-- **`struct blorp_task`,** per fiber: its `blorp_fiber`, scope (whose
-  scheduler is the task's), innermost open scope and count of open scopes,
-  cancelled flag, its wait's kind (join, timer, job or admission), its job,
-  and its timer node.
+- **`struct blorp_scope`,** in its opener's frame: its scheduler, parent
+  task, its race if it is a `first:` block's, its parent's previous
+  innermost open scope, its newest start (the rest through `sibling`), the
+  cancel walk's worklist link, its count of children, its join and a
+  cancelled flag.
+- **`struct blorp_race`,** in its opener's frame: its deadline's turn, its
+  scope, where the deadline is (armed, due or spent; it counts as a child
+  until spent) and its winner (5e1).
+- **`struct blorp_task`,** per fiber: its turn, which holds its timer
+  node, its `blorp_fiber`, scope (whose scheduler is the task's), its
+  previous sibling, its innermost open scope (the rest through `outer`),
+  its wait's kind (join, timer, job or admission) and generation, its job
+  while it waits for admission or on the job, and its cancelled flag.
 
 **The carrier (choice 1).** On a fiber, `blorp_scope_wait` arms a join wait
 and parks. With no current task, it runs the loop on its own stack until its
@@ -905,9 +912,12 @@ first ran under, as it stays on its thread.
 - **Jobs in flight** are counted down by the waiting fiber when its wait
   returns, on the carrier, or by the canceller that withdrew the job.
 
-**Lock order.** A task's leave lock comes before the blocking pool's lock,
-and before a `run` call's kill lock. The pool's and the kill lock are never
-held together.
+**Lock order.** The blocking pool's lock and a `run` call's kill lock are
+never held together. No canceller holds a lock against the task it cancels:
+the cancel walk runs on that task's carrier, which resumes it only after the
+walk, so the task cannot leave its wait, and free its job, while the walk
+reads it (choice 1). The leave lock planned for that is not needed (5e1,
+"5e1 results").
 - **The fork lock:** no kernel lock is taken under it. Under its write
   side, `run` and `exit_interrupted` take only the terminal's claim, and
   nothing takes the fork lock under the claim. Besides `exit_interrupted`'s
@@ -929,17 +939,32 @@ held together.
 
 **Cancellation.** A decided race, or a cancelled parent, calls
 `blorp_scope_cancel` on the carrier. It:
-- sets the scope's flag and each child's;
-- ends a timer wait or an admission wait itself, removing its node or
-  queue entry;
-- for a job wait, calls `blorp_blocking_cancel` under the task's leave
-  lock. It ends the wait itself only when the job was withdrawn. A signalled
-  job's wait, or one the cancel did not reach, ends with its helper (4c's
-  realization of change 6);
+- sets the scope's flag and each unfinished child's;
+- ends a timer wait or a console read's admission wait itself, removing
+  its node or queue entry, and queues the task in the pass's batch. A
+  terminal `run` waiting for admission waits on, since its job cannot see
+  a cancel until 5f;
+- for a job wait, calls `blorp_blocking_signal`, which reaches a
+  `Cancellable` or `FileRead` job through its helper's cancel pipe and
+  never withdraws a job: a running one at once, and one still queued or
+  handed when its helper takes it, which starts it with its cancel
+  readable. Its wait ends with its helper (4c's realization of
+  change 6). Only tcp's `_call` defines a withdrawn job's result, so a
+  withdrawn print would lose its output and a withdrawn write would return
+  its zeroed result as if it had run (the coordinator's decision for 5e1,
+  2026-12-10). 5f adds withdrawal, with each native's cancelled result;
 - never claims a join (change 5);
-- recurses into the children's open scopes.
+- never cancels the branch whose claim decided the race, which is the
+  running task;
+- decides a race not yet decided as `Timeout`, and takes its deadline out
+  of the heap;
+- walks the children's open scopes, innermost outward, through a worklist
+  threaded through the scopes, never the C stack.
 
-A task started in a cancelled scope starts cancelled.
+A task started in a cancelled scope starts cancelled. A job that a
+cancelled task submits is signalled at its submit, and a console read in a
+cancelled task never waits for admission another task holds (decision 6,
+"Natives in a cancelled task").
 - **`simulate` from a fiber.** It opens its root scope as its caller's open
   scope, so a caller already cancelled starts the root cancelled. The
   calling fiber runs the nested loop, so the outer scheduler is suspended
@@ -995,6 +1020,12 @@ per native, and the table's kinds carry it:
 Decision 6's alternative returns the end of input at once even when a line
 is buffered. A read cancelled while waiting already lets a buffered line win
 (4d), so delivery is consistent with it.
+
+5e1 lands the reads' rows, with decision 6, and the `sleep` row, through
+the signal a cancelled task's job gets at its submit; `capture` and `run`
+stay 5f's (the coordinator's decision, 2026-12-10). A branch that started a
+read after its race was decided would otherwise hold the race until input
+came, which 5e2's `first:` would expose before 5f.
 
 ```blorp
 union SystemJob:
@@ -1097,8 +1128,9 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5d1 | Timers, `sleep` parking, choice 6's seeded batches and `simulate`'s runtime | +342, +710 (+380, +810, tests corrected from +780 for review growth, see "5d1 results"; split from 5d's +560, +950 (+620, +1,050) on 2026-12-09, see below) | programs with fibers: the scheduler's timers, batches, admission and `simulate`, and the clock helpers where they had none; pool programs: the serial check in `blorp_join` and `blorp_join_range`; a `_call` for `sleep` and `elapsed` where a fiber program calls them. The compiler's fixed-input C is identical (measured, see "5d1 results") | no |
 | 5d2 | `simulate` in the language: its callable body, decision 12's `scheduler` authority, `first.brp` and its permissions | +274, +440 (+350, +600, corrected from +300, +490 after a growth audit and tests from +560 for review growth, see "5d2 results"; split from 5d) | programs that call `simulate`, and the one fixture that compiles the compiler's syntax modules (see "5d2 results") | no |
 | 5d3 | The serial check only in programs that call `simulate` | +50, +6 (+60, +20; split from 5d2 on 2026-12-09, see below) | pool programs that do not call `simulate`, back to their C before 5d1 | no |
-| 5e | `first:` and the cancellation tree | +1,100, +1,600 (+1,200, +1,750); ±0.3% | none | no |
-| 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +940) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
+| 5e1 | The cancellation tree in the runtime: races, the cancel walk and cancelled tasks; decision 6's reads | +350, +650 (+400, +790, tests corrected from +700, see below; split from 5e's +1,100, +1,600 (+1,200, +1,750) on 2026-12-10, see below) | programs with fibers, by the scheduler's text; fiber programs that call `read_line`, `read_exact` or `read_input`, by their `_call`'s entry and cancelled reply, and those that call `run`, by its entry (see "5e1 results") | no |
+| 5e2 | `first:`, `First` and `cancelled()` through every phase | +750, +950 (+800, +1,050; split from 5e); ±0.3% | none | no |
+| 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +870, tests corrected from +940, see below) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
 | 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
 | 5i | The prelude row | +10, +180 (+20, +200) | none | after 5h |
@@ -1151,6 +1183,19 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
   calls it reads. 5d2 kept its +300 and +490 then; after its growth
   audit they were corrected to +350 and +560, and tests to +600 for
   review growth (see "5d2 results").
+- **5e's split** (a coordinator correction, 2026-12-10). 5e's estimate,
+  +1,100 production and +1,600 tests against ceilings of +1,200 and
+  +1,750, is larger than 5d's, which needed three parts. So 5e became 5e1,
+  the runtime and its direct-C cases (+350, +650; ceilings +400, +700), and
+  5e2, `first:`, `First` and `cancelled()` through every phase, their Blorp
+  tests and the README (+750, +950; ceilings +800, +1,050). 5e2 starts from
+  the API 5e1 lands ("5e1 results").
+- **5e1's and 5f's test ceilings** (a coordinator correction under the
+  standing delegation, 2026-12-10). 5e1's goes from +700 to +790, and 5f's
+  from +940 to +870. Decision 6's reads moved from 5f to 5e1 with their
+  cases, +70, since the review's `late_loser` probe showed a branch that
+  started a read after its race was decided holding the race until input
+  came. The review's other cases add +20. Production stays at +400.
 - **5c1's compiler C** is held to allocations +0, peak heap +0.01% and
   instructions ±0.15%, with stage 2 reported, and 5c2's, 5f's and 5s's the
   same way, since the compiler reads `process` and `terminal` (2026-12-07).
@@ -1381,10 +1426,12 @@ brief's §1 to §3; split from 5d, see "5d's split").
   `DesignatedRace`, `cancelled()` and the `detach` and `select` messages;
   `RaceTasks`' permissions arm and the deadline's `Clock` (2026-12-07);
   `RaceTasks` through every phase; the race scope, cancel walk and ties;
-  4c's publication of a job to cancellers only after its submit, and the
-  leave lock a canceller holds. Natives are not cancelled yet, so a loser blocked in one delays the
-  block, as the plan allows. README: `first:`, `cancelled` and the
-  cancellation idioms.
+  4c's publication of a job to cancellers only after its submit (5e1,
+  which found the leave lock unneeded). 5e1 is the runtime and 5e2 the
+  rest ("5e's split"). 5e1 signals cancellable natives, a cancelled task's
+  too (decision 6), and withdraws none, so a loser blocked in another
+  native delays the block, as the plan allows. README: `first:`,
+  `cancelled` and the cancellation idioms.
 - **Tests,** under `simulate`:
   - `first/deadline_wins` gives `(Timeout, seconds(1))`;
   - `branch_wins` and `winner_kept_when_cancelled`;
@@ -1401,7 +1448,8 @@ brief's §1 to §3; split from 5d, see "5d's split").
 
 **5f. Cancellable natives.**
 - **Contents:**
-  - the cancel path and the per-native table above;
+  - the cancel path's withdrawal and the per-native table's `capture` and
+    `run` row; the reads' rows and decision 6 landed in 5e1;
   - `capture`, `output` and `run` made `Launch`;
   - `Command.timeout` (decision 13), `encode_timeout_ms`, `TIMED_OUT_KIND`
     and `TimedOut` deleted, and `RunExit.Cancelled`; the native's
@@ -1615,10 +1663,10 @@ terminal.
 | `THREAD_RUNTIME` once; the `PTHREAD_STACK_MIN` floor | 4b, 4c | 5b |
 | A repeatable TSan gate | 4b, 4c | deferred; by hand per step |
 | The pool started from main; the descriptor limit | 4c | 5c1 |
-| Publish after submit; the leave lock (moot until a cancel exists) | 4c | 5e |
+| Publish after submit; the leave lock (moot until a cancel exists) | 4c | 5e1 (no leave lock is needed, "5e1 results") |
 | `blorp_kernel_queue`; park once per wait; no touch after destroy | 4c | 5a |
 | One console user at a time, the next after the last job ends; console jobs from a fiber, kept alive; the flush; `read_input` among readers | 4d, 4e-1 | 5c1 |
-| A cancel ending an admission wait | 4d | 5e |
+| A cancel ending an admission wait | 4d | 5e1 |
 | No in-place read while readers are admitted | 4d | 5a (choice 1) |
 | `Terminal` refused in tasks | 4d | 5b |
 | A fiber parks during pool work | the plan, "Pure tasks" | 5j |
@@ -3789,3 +3837,310 @@ entries.
 - **Bites** (`bites/summary.log`): pool suite without the checks fails
   `serial_under_simulate`; the depth fragment left out fails to build a
   `simulate/` program.
+
+## 5e1 results
+
+**What landed:** the runtime half of 5e ("5e's split"): races, the cancel
+walk and cancelled tasks in `SCHEDULER_RUNTIME`, a cancel that only signals
+in `BLOCKING_RUNTIME`, and the console reads' cancelled reply in their
+generated `_call`. Nothing in Blorp calls them until 5e2. The evidence is
+under `build/concurrency/landing5/5e1/`, `5e1/` below.
+- **Turns.** The ready queue, the batch and the timer heap hold turns. A
+  `struct blorp_turn` heads both a task's record and a race's, and says
+  which it is. A race's deadline is a turn of its own, so its timer's firing
+  puts it in the pass's batch, and it decides the race at its drawn place
+  there (choice 6's ties). Two options were rejected. A deadline as a task
+  of its own would map a fiber stack per timed race, against Linux's limit
+  on mappings. A deadline that decides as its timer fires wins every tie,
+  which is the bite. The inbox and the admission queue still link tasks.
+- **Timers.** Each turn's timer records its slot in the heap, so a cancel
+  takes a sleeper out at once. The measurement is of the heap alone, 1,000
+  timers over 10,000 rounds (`5e1/heap-bench/`).
+  Firing costs 309 instructions a timer with the slot and 304 with a
+  search. Cancelling all 1,000 in the walk's order costs 70 with the slot
+  and 2,075 with a search. A sleep's wait generation moved to the task,
+  where the admission wait shares it.
+- **Scopes and tasks.** A scope holds its newest start (the rest through
+  `sibling`), its parent's previous innermost scope (`outer`), its race if
+  it has one, a cancelled flag and the walk's worklist link. A task holds
+  its innermost open scope, which replaces 5d's count of open scopes.
+  Waiting on any other scope is refused.
+  - A task started in a cancelled scope starts cancelled, and a scope that
+    a cancelled task opens opens cancelled.
+  - `simulate`'s root is its caller's innermost scope, so a cancelled
+    caller's body starts cancelled.
+  - `blorp_scope_wait` refuses a join that ended while children remain.
+- **The walk** (`blorp_scope_cancel`) is a loop over a worklist threaded
+  through the scopes' `pending` links, never the C stack. A scope's flag
+  guards its push, so each scope is visited once. For each unfinished task
+  but the claiming branch, which is not cancelled, it sets the flag, then
+  switches on the task's wait, with no default, so `-Wswitch` asks what a
+  cancel does to a new kind of wait:
+  - a timer: the walk claims the wait, removes the node and queues the task
+    in the batch;
+  - a console read's admission: the walk claims the wait with
+    `BLORP_BLOCKING_CANCELLED`, unlinks the task from the queue and queues
+    it, and never passes admission on;
+  - a terminal `run`'s admission: the walk leaves it, since its job cannot
+    see a cancel (5f);
+  - a job: the walk calls `blorp_blocking_signal`;
+  - a join: nothing.
+
+  The two admission waits are kinds of their own, set by
+  `blorp_task_run_console_read` and `blorp_task_run_console_launch`, which
+  emit chooses from the operation's `ConsoleUse`. So whether a cancel ends
+  the wait has one source; the walk first read it from the job's kind
+  (review). A race scope that the walk reaches is cancelled
+  (`blorp_race_cancel`): an undecided race gives `Timeout`, and an armed
+  deadline leaves the heap.
+- **Races.** A `struct blorp_race` holds its deadline's turn, its scope,
+  where its deadline is (armed, due or spent) and its winner. The deadline
+  counts as a child of the race's scope until it is spent. So the race's
+  wait cannot return while the deadline is in the heap, the batch or the
+  ready queue, and the wait checks on its way out that the deadline is out
+  of the heap and spent. A race
+  opened in a cancelled task is decided as `Timeout` at once and arms no
+  deadline.
+- **A deadline of 0 or less** is armed like any other and fires in the
+  next pass, after the turns already ready. A branch that finishes without
+  waiting therefore wins, and one that waits at all, even a yield, gives
+  `Timeout`.
+- **Jobs (§5, the coordinator's decision).** `blorp_blocking_signal`
+  reaches a `Cancellable` or `FileRead` job and never withdraws a job. A
+  running one is signalled at once. One still queued or handed keeps the
+  signal in its `cancel_pending`, under the pool's lock, and the helper
+  that takes it writes the byte to its own cancel pipe and starts it
+  `SIGNALLED` (the coordinator's decision, 2026-12-10). Its last job's
+  byte was drained before the take, so the pipe still holds at most one
+  byte. A regular file then reads as usual, bounded, and drains the byte,
+  and a stream ends at the cut. The flag is read only while the job is
+  queued or handed; two more states would make every queue and hand-off
+  check name four. Without it a cancel in that window was lost, and a read
+  waited for input. `blorp_blocking_signal_locked` keeps one source of
+  truth for the job's states and is shared with the withdrawing
+  `blorp_blocking_cancel`, which 5f will call. `BLORP_BLOCKING_CANCELLED`
+  is the outcome a cancel gives a wait that it ended before its job ran.
+- **Decision 6's reads** (moved from 5f, the coordinator's decision,
+  2026-12-10). `blorp_task_run_job` submits the job of a task already
+  cancelled with its cancel kept: `blorp_blocking_submit` sets
+  `cancel_pending` under the lock that publishes the job, so the helper
+  that takes it starts it signalled. The cancel reaches every
+  `Cancellable` job and every file read: a read starts with its cancel
+  readable, so a stream ends at the cut and a regular file reads as usual,
+  and tcp's connect, and its receive's wait for the socket, start
+  signalled too, as a cancel while they ran would leave them. A tcp send
+  and `discard_input` are `Unbounded`, so no cancel reaches them. A
+  console read in a cancelled task never waits for admission another task
+  holds: `blorp_task_run_console_read` yields once, as a cancelled sleep
+  does, so a loop of such reads still lets the holder's end be routed, and
+  returns `BLORP_BLOCKING_CANCELLED`; its `_call` gives the cancelled
+  reply, leaving the buffer. With admission free it runs, signalled, and a
+  buffered line is delivered. `capture` and `run` stay 5f's.
+  A signal sent just after the submit, as first written, raced the take:
+  in the Linux TSan lane a new helper took the job and ran it first, so
+  `late_loser` and `late_console_read` found the cancel unread in 50 of 50
+  runs, which macOS's scheduling hid. The fixture's `probe_submit` now
+  holds the job a case names in `retires_at_submit` until it retires, so
+  that order fails on every platform.
+- **Publication.** A task's `job` is set exactly while it waits for its
+  job, from its submit until its wait returns, and `wait` is cleared as
+  that wait ends, so a job wait always has its job.
+  `blorp_blocking_signal` refuses a job that was not submitted.
+- **The leave lock is not needed.** By choice 1, a scheduler's fibers and
+  its walk share one carrier. The walk runs on a claiming branch's fiber,
+  or in the carrier's loop for a deadline's turn. A parked waiter resumes
+  only when that carrier runs it, after the walk returns, so it cannot
+  leave its wait and free its job while the walk holds it. Helpers never
+  cancel, and a nested `simulate` suspends the outer scheduler, so no
+  outer cancel arrives during it. No interleaving that needs the lock was
+  found, so it is gone from the lock-order comment and from "Lock order"
+  above.
+- **Console reads.** `system.brp`'s `console_user` became `ConsoleUse`:
+  `NotConsoleUser`, `ConsoleRead(CancelledReply)` or `ConsoleLaunch`. A
+  read's `_call` gives its `CancelledReply` without reading when a cancel
+  ended its admission wait, or when its task was cancelled before it asked
+  while another task held admission. `read_line` and `read_exact` give no
+  bytes, which is the end of input. `read_input` gives `NothingYet`'s tag
+  byte alone, which is what a cancel during its wait gives and what the
+  terminal library accepts. What the console buffered stays for the next
+  reader.
+- **`cancelled()`'s C** is `int blorp_task_cancelled(void)`: the running
+  task's flag, or 0 off a fiber. It skips choice 1's check, since a pure
+  task may ask on any thread. A sleep in a cancelled task yields once.
+
+**The API 5e2 calls:**
+```c
+/* In the opener's frame; its branches start in race->scope, branch i the i-th. NULL arms no deadline. */
+void blorp_race_open(struct blorp_race *race,const int64_t *timeout);
+void blorp_scope_start(struct blorp_scope *scope,struct blorp_task *task,void (*entry)(void *argument),void *argument);
+/* On the branch's fiber once its work returns: 1 keeps its result, 0 drops it. */
+int blorp_race_claim(struct blorp_task *self);
+/* Once every branch has finished: the winner's index, or BLORP_RACE_TIMEOUT. */
+ptrdiff_t blorp_race_wait(struct blorp_race *race);
+int blorp_task_cancelled(void);
+```
+The timeout is a pointer, as tcp's natives take their deadline, so that no
+sentinel value means "none". A branch's index is counted from its
+`sibling` links at its claim, so the task needs no field for it.
+
+**Tests.** The scheduler suite gains 19 cases, each with its own
+`alarm()`:
+- `deadline_wins`, `branch_wins` (with and without a deadline, and the
+  winner not cancelled) and `zero_deadline`;
+- `winner_kept_when_cancelled` and `cancelled_without_deadline`;
+- `nested_cancel`, with sleepers three levels down. Each level's wait
+  returns only after its children's;
+- `deep_nesting`: 2,500 nested scopes on 64 KiB fiber stacks, or
+  `PTHREAD_STACK_MIN` where that is larger;
+- `started_cancelled` and `simulate_cancelled`;
+- `ties`: 50 seeds give both outcomes, and each seed gives the same one
+  twice;
+- `ticker`: the plan's ticker sleeps until 1, 2 and 3 s, its fourth sleep
+  is cut at 3.5 s, and its loop ends;
+- `signal_not_withdraw`, `admission_cancel_lost` and
+  `signal_before_take`, which race helpers and also run under
+  ThreadSanitizer. `admission_cancel_lost` is the "Admission handed to a
+  cancelled waiter" risk: the holder's job ends in the pass whose claim
+  cancels the next waiter, and that waiter keeps admission.
+  `signal_before_take` holds a helper's thread before it takes a handed
+  read until the claim's walk has reached the read, which then starts
+  with its cancel readable;
+- `launch_keeps_waiting`, `late_loser`, `late_console_read`,
+  `cancelled_read_held` and `cancelled_reads_yield`, which also run under
+  ThreadSanitizer. A terminal
+  run that a cancel finds waiting for admission waits on and runs. A loser
+  that starts a read after its race was decided starts it with its cancel
+  readable, as a plain job or as a console read with admission free. A
+  console read in a cancelled task gets the end of input at once while
+  another task holds admission, and never queues; a loop of them still
+  lets the holder finish.
+
+There are three refusals: a claim for another branch, a claim by a
+`concurrent:` task, and a wait on a scope out of order. The system job
+suite's `admission_wait_cancelled` pipes standard input: three reads
+cancelled behind a holder get their replies, and the holder reads the
+first line written. Once the holder's read returns, the cancelled
+`read_line` reads again, with admission free, and gets the second line,
+which was left buffered (decision 6). The blocking suite's
+`signal_queued_read` signals a file read queued behind the cap: the
+signal is kept once, and the read starts with its cancel readable.
+
+**Bites** (`5e1/bites/summary.log`, rerun on the final fixture in
+`summary-final.log`, and on the review round's runtime, every one, in
+`summary-review.log`), each failing in both probes:
+- the walk claims a join: fails `nested_cancel` by the join's refusal, or,
+  with that check also removed, by the case's own order check;
+- the walk recurses: fails `deep_nesting` with ASan's stack overflow, and
+  with SIGBUS at -O2, rerun at 2,500 levels;
+- started-cancelled skipped: fails `started_cancelled`;
+- the deadline decides as its timer fires: fails `ties`, since the deadline
+  wins all 50 seeds;
+- the walk withdraws a handed job: fails `signal_not_withdraw`;
+- a signal that finds a job queued or handed drops it, as before the
+  fix: fails `signal_before_take`, and the blocking probe's
+  `signal_queued_read`, whose signal is not kept;
+- the take ignores a kept signal: fails both, the read starting with no
+  cancel;
+- the deadline left in the heap: fails `branch_wins` by the race wait's
+  exit check;
+- the console reads' `_call` without its cancelled reply: fails the system
+  job probe's `admission_wait_cancelled`, since the cancelled `read_line`
+  no longer succeeds with no bytes;
+- the walk ends a terminal run's admission wait as a read's: fails
+  `launch_keeps_waiting`;
+- a cancelled task's job submitted unsignalled: fails `late_loser` and
+  `late_console_read`;
+- a console read in a cancelled task queued behind the holder: fails
+  `cancelled_read_held`, since it is admitted and runs;
+- that read's return without its yield: fails `cancelled_reads_yield`,
+  whose loop then starves the holder until the case's alarm;
+- the claim's walk cancels the winner: fails `branch_wins`;
+- a deadline's turn left due: fails `deadline_wins` by the race wait's new
+  exit check.
+
+**`deep_nesting`'s depth.** Each level holds a live fiber, so at 10,000
+levels the case peaked at 979 MB under ASan with fake stacks, as the suite
+runs it. The recursive-walk bite overflows from these depths
+(`5e1/deep-depth/`, bisected with `threshold.py`):
+
+| Platform, fiber stack | Compiler | ASan, fake stacks | -O2 |
+| --- | --- | ---: | ---: |
+| macOS arm64, 64 KiB | Apple clang | 90 | 690 |
+| Linux arm64, 128 KiB | GCC 15.2 | 2,737 | 1,646 |
+| Linux arm64, 128 KiB | clang 21 | 190 | 1,373 |
+
+The case now runs 2,500 levels. Each compiler catches the bite in at least
+one build, at 1.5 times the levels that overflow or more: Apple clang by
+28 and 3.6 times, clang 21 by 13 and 1.8, and GCC at -O2 by 1.5. GCC's
+ASan build no longer catches it: it overflows only from 2,737 levels,
+about 48 bytes a level on 128 KiB. Turning fake stacks off does not change
+that, since the bitten walk still passes at 2,500
+(`5e1/deep-depth/linux-arm64-fake-stacks.txt`), so the suite keeps them.
+Catching it there too, by 1.5 times, needs over 4,000 levels, which peak
+above 400 MB on macOS. Peak resident memory, from 10,000 levels to 2,500:
+
+| Platform | ASan, fake stacks | -O2 |
+| --- | ---: | ---: |
+| macOS arm64, Apple clang | 979 → 257 MB | 165 → 42 MB |
+| Linux arm64, GCC 15.2 | 747 → 199 MB | 42 → 12 MB |
+| Linux arm64, clang 21 | 539 → 149 MB | 42 → 12 MB |
+
+**Batch order.** A batch without a deadline holds the same tasks in the
+same order as before and draws the same permutation, so no existing order
+changes. `seeded_order`'s fixture, changed to print each of 50 seeds'
+orders, prints the same output before and after, with 22 distinct orders
+(`5e1/order-probe/`).
+
+**Fixture C** (`5e1/compare-review.txt`, at `fb58a464a`; before the
+review, `compare-1.txt`): 698 programs are identical, every program
+without fibers among them. 19 fiber programs differ: 16 by
+`SCHEDULER_RUNTIME`'s and `BLOCKING_RUNTIME`'s text alone, and the three
+that call `read_line` (`jobs/console_readers`,
+`simulate/nested_console_admission` and `simulate/seeded_order`) also by
+their `_call`, which calls `blorp_task_run_console_read` and gives the
+cancelled reply. No fixture calls `run` on a fiber, so none shows
+`blorp_task_run_console_launch`. The brief expected the scheduler's text
+alone, but §5's signal entry is in `BLOCKING_RUNTIME`, and §6's reply is
+in the `_call`.
+
+**Cost** (`self-compile-cost e2d29676f HEAD --rounds 3 --stage2`, on an
+Apple M4 under other sessions' load). Allocations, peak heap and the first
+instruction column are measured on the final code commit, `fb58a464a`
+(`5e1/cost-3.log`); the earlier rounds measured `a11dfaea8`, whose
+production code the kept signal and the review round have since changed:
+
+| Row | Allocations | Peak heap | Instructions at `fb58a464a`, 3 rounds (`5e1/cost-3/`) | Earlier: `a11dfaea8`, 3 rounds (`cost-1/`), then 5 (`cost-2/`) |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed input | +0 | +0 | +0.0701% | +0.1503%, +0.0447% |
+| Stage 2 | +0 | +0 | +0.0542% | −0.3906%, −0.0399% |
+| Own source | +0.0349% | +0.1106% | +0.1108% | −0.1028%, +0.0902% |
+
+The fixed-input and stage-2 C are identical (`efde2dd6ca824e24`), since
+the compiler starts no fiber, so the instruction changes are noise; the
+final fixed-input median is inside the ±0.15% ceiling. At `a11dfaea8` the
+3-round median was 0.0003 points over it, with the two sides' samples
+overlapping, and 5 rounds gave +0.0447%. Compiling its own source costs a
+little more, for the larger runtime text.
+
+**Lines** (`5e1/lines-5.txt`), from main `088ef9d6f` with the TSan lane's
+fix: production +582 and −212, so +370 net (estimate +350, ceiling +400),
+of which `scheduler.brp` is +277 net and `blocking.brp` +47; tests +820
+and −30, so +790 net (estimate +650, ceiling +790, corrected from +700,
+see "5e1's and 5f's test ceilings"), of which the scheduler fixture is
++591 net. The review rounds added +39 production and +110 tests, and the
+TSan lane's fix +4 and +5. The cost and fixture C above are `fb58a464a`'s;
+later changes touch only the runtime's text, which the compiler's own C
+does not hold.
+
+**Found, not done:**
+- **A terminal `run` ignores a cancel.** It waits for admission whatever
+  a cancel does, and runs to its end, as `capture` does, until 5f makes
+  both `Launch` with results of their own.
+- **The plan's ticker prints four times.** Its print follows the sleep
+  that the deadline cuts, so it prints "still working" a fourth time, at
+  3.5 s, before its loop sees the cancel. The case keeps the plan's shape.
+  5e2's README example may want `if cancelled(): break` after the sleep.
+- **`read_input`'s reply has no emitted caller yet.** No task can use a
+  terminal, which is a resource, so no emitted program has its `_call` on a
+  fiber. Only the system job probe compiles that reply until 5k lends a
+  resource to a `first:` branch.

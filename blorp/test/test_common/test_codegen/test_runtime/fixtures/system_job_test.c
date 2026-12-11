@@ -9,6 +9,7 @@
  *   system_job_test start_failures            checks that each tcp call on a fiber reports a helper that cannot start
  *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
  * Every thread the runtime starts is a helper, counted as it starts. While `fail_starts` is set none starts, and while
  * `withdraw_at_start` is set the next start first withdraws its helper's job. */
 #define _POSIX_C_SOURCE 200809L
@@ -540,9 +541,6 @@ static void network_jobs_without_helpers(void *argument) {
 
 /* ---- network jobs a cancel withdraws (FIBERS_PLAN.md, "Cancellation") ------------------------------------------- */
 
-/* The outcome a canceller ends a withdrawn job's wait with, which is neither of the pool's; landing 5e defines its
- * own. */
-enum { CANCELLER_OUTCOME = BLORP_BLOCKING_NOT_STARTED + 1 };
 /* As a canceller that reaches a job between its hand-off and its helper's taking it: withdraws the job `argument`, a
  * helper whose thread is about to start, holds, and ends its wait. The helper then starts with no job, and idles. */
 static void withdraw_handed(void *argument) {
@@ -551,7 +549,7 @@ static void withdraw_handed(void *argument) {
     struct blorp_blocking_job *const job = helper->handed;
     blorp_kernel_unlock(&blorp_blocking_pool.lock);
     assert(job != NULL && blorp_blocking_cancel(job) == BLORP_CANCEL_WITHDRAWN);
-    assert(blorp_wait_end(job->waiter, job->generation, CANCELLER_OUTCOME) == BLORP_WAIT_WOKEN);
+    assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
 }
 /* Each starts the program's first helper, so each runs in a process of its own: no idle helper takes its job. */
 static void withdrawn_connect(void *argument) {
@@ -581,6 +579,84 @@ static void withdrawn_receive(void *argument) {
     blorp_string_release(loopback);
 }
 
+/* ---- console reads whose wait for admission a cancel ends (FIBERS_PLAN.md, "Natives in a cancelled task") -------- */
+
+/* Standard input is a pipe the canceller writes. The holder's read_line waits on it, holding admission, while a
+ * read_line, a read_exact and a read_input wait behind it as branches of a race, whose last branch then decides it.
+ * Each read gets what a cancel during it would give, at once and without reading: no bytes, or read_input's NothingYet.
+ * The holder then reads the first line written. Once its read returns, the cancelled read_line reads again, with
+ * admission free, and gets the second line, which the cancelled reads left in the console's buffer (decision 6). */
+enum { READ_LINE, READ_EXACT, READ_INPUT, CANCELLER, CONSOLE_BRANCHES }; /* the readers first, so CANCELLER counts them */
+/* The case's own bound, well inside the suite's: a cancel that never ends a wait for admission would idle for good. */
+enum { CONSOLE_ALARM_SECONDS = 10 };
+static const char WRITTEN[] = "first\nsecond\n";
+static int input_writer;
+struct console_branch {
+    struct blorp_task task;
+    int which;
+    uint8_t ok;
+    probe_bytes reply;
+    probe_bytes buffered; /* the cancelled read_line's second read */
+};
+static int holder_read;
+static void read_holding_admission(void *argument) {
+    struct console_branch *const self = argument;
+    int64_t error = 0;
+    self->ok = blorp_console_read_line_call(&self->reply, &error);
+    holder_read = 1;
+}
+static void console_branch(void *argument) {
+    struct console_branch *const self = argument;
+    int64_t error = 0;
+    if (self->which == READ_LINE) self->ok = blorp_console_read_line_call(&self->reply, &error);
+    if (self->which == READ_EXACT) self->ok = blorp_console_read_exact_call(3, &self->reply, &error);
+    if (self->which == READ_INPUT) self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
+    while (self->which == READ_LINE && !holder_read) blorp_task_sleep(&self->task, 0);
+    if (self->which == READ_LINE) assert(blorp_console_read_line_call(&self->buffered, &error));
+    if (self->which != CANCELLER) {
+        assert(!blorp_race_claim(&self->task));
+        return;
+    }
+    size_t waiting = 0;
+    for (const struct blorp_task *task = blorp_admission.waiting.head; task != NULL; task = task->next) waiting++;
+    assert(waiting == CANCELLER && blorp_race_claim(&self->task));
+    assert(write(input_writer, WRITTEN, strlen(WRITTEN)) == (ssize_t)strlen(WRITTEN));
+}
+static void race_console_reads(void *argument) {
+    struct console_branch *const branches = argument;
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    for (int index = 0; index < CONSOLE_BRANCHES; index++)
+        blorp_scope_start(&race.scope, &branches[index].task, console_branch, &branches[index]);
+    assert(blorp_race_wait(&race) == CANCELLER);
+}
+static int admission_wait_cancelled(void) {
+    alarm(CONSOLE_ALARM_SECONDS);
+    int input[2];
+    assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
+    input_writer = input[1];
+    struct console_branch holder = {.which = READ_LINE}, branches[CONSOLE_BRANCHES];
+    for (int index = 0; index < CONSOLE_BRANCHES; index++) branches[index] = (struct console_branch){.which = index};
+    struct blorp_task racing;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &holder.task, read_holding_admission, &holder);
+    blorp_scope_start(&scope, &racing, race_console_reads, branches);
+    blorp_scope_wait(&scope);
+    assert(holder.ok && holder.reply->length == 6 && memcmp(holder.reply->values, "first\n", 6) == 0);
+    assert(branches[READ_LINE].ok && branches[READ_LINE].reply->length == 0);
+    const probe_bytes line = branches[READ_LINE].buffered;
+    assert(line->length == 7 && memcmp(line->values, "second\n", 7) == 0);
+    assert(branches[READ_EXACT].ok && branches[READ_EXACT].reply->length == 0);
+    assert(branches[READ_INPUT].ok && branches[READ_INPUT].reply->length == 1);
+    assert(branches[READ_INPUT].reply->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    blorp_list_drop_0_b(line);
+    blorp_list_drop_0_b(holder.reply);
+    for (int index = 0; index < CANCELLER; index++) blorp_list_drop_0_b(branches[index].reply);
+    assert(close(input_writer) == 0);
+    return blorp_memory_finish(0);
+}
+
 /* Runs `body` as a task, and then the strict leak check. */
 static int on_a_fiber(void (*body)(void *argument)) {
     struct blorp_task task;
@@ -598,6 +674,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
     if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
     if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
+    if (argc == 2 && strcmp(argv[1], "admission_wait_cancelled") == 0) return admission_wait_cancelled();
     if (argc == 2 && strcmp(argv[1], "cases") == 0) {
         for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);
         return 0;

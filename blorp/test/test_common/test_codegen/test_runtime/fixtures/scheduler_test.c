@@ -1,8 +1,9 @@
 /* Native probe of SCHEDULER_RUNTIME, built with the unmodified production fragments: scopes, spawn and join, the
  * carrier, wakes from helpers through the inbox, console admission, choice 5's entry, simulate's nested scheduler, timers,
- * choice 6's seeded batches, and the refusals. The suite writes memory_runtime.c, thread_runtime.c, fiber_runtime.c,
- * process_helpers_runtime.c, clock_helpers_runtime.c, blocking_runtime.c and scheduler_runtime.c. Each case is the only argument.
- * A case that passes returns the strict leak check's status and prints only its report; a refusal stops the program. */
+ * choice 6's seeded batches, races and the cancel walk, and the refusals. The suite writes memory_runtime.c,
+ * thread_runtime.c, fiber_runtime.c, process_helpers_runtime.c, clock_helpers_runtime.c, blocking_runtime.c and
+ * scheduler_runtime.c. Each case is the only argument. A case that passes returns the strict leak check's status and
+ * prints only its report; a refusal stops the program. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -11,7 +12,11 @@
 #endif
 /* Before the renaming macros below, so that they rewrite the runtime's calls and not these headers' declarations. */
 #include <assert.h>
+#ifdef NDEBUG
+#error the cases keep their work inside assert, so NDEBUG would skip it
+#endif
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -19,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,16 +52,45 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 #include "fiber_runtime.c"
 #include "process_helpers_runtime.c"
 #include "clock_helpers_runtime.c"
+/* While `stall_next_start` is set, the next helper's thread runs its routine only once `start_released` is, so the job
+ * the pool handed it stays handed, not yet taken. */
+static atomic_int stall_next_start, start_released;
+static void *(*stalled_routine)(void *);
+static void *stalled_argument;
+static void *start_when_released(void *argument) {
+    (void)argument;
+    while (!atomic_load(&start_released)) sched_yield();
+    return stalled_routine(stalled_argument);
+}
+static int probe_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *),
+                                void *argument) {
+    if (!atomic_exchange(&stall_next_start, 0)) return pthread_create(thread, attributes, routine, argument);
+    stalled_routine = routine;
+    stalled_argument = argument;
+    return pthread_create(thread, attributes, start_when_released, NULL);
+}
+#define pthread_create probe_pthread_create
 #include "blocking_runtime.c"
-/* The scheduler submits through this, which completes a job whose run is ended_at_submit at once, on the submitting
- * fiber, so its park finds its wait already ended and yields; every other job goes to the pool. */
+#undef pthread_create
+/* A job's state, read under the pool's lock, under which its helper writes it. */
+static enum blorp_job_state state_of(const struct blorp_blocking_job *job) {
+    blorp_kernel_lock(&blorp_blocking_pool.lock);
+    const enum blorp_job_state state = job->state;
+    blorp_kernel_unlock(&blorp_blocking_pool.lock);
+    return state;
+}
+/* The scheduler submits through this. A job whose run is ended_at_submit completes at once, on the submitting fiber,
+ * so its park finds its wait ended; it never reaches the pool, so it carries no cancel. The job retires_at_submit
+ * names retires before its submit returns, the latest its fiber can go on, so only the submit can carry it a cancel. */
 static void ended_at_submit(struct blorp_blocking_job *job, int cancel) {
     (void)job;
     (void)cancel;
 }
-static void probe_submit(struct blorp_blocking_job *job) {
+static const struct blorp_blocking_job *retires_at_submit;
+static void probe_submit(struct blorp_blocking_job *job, int cancelled) {
     if (job->run != ended_at_submit) {
-        blorp_blocking_submit(job);
+        blorp_blocking_submit(job, cancelled);
+        while (job == retires_at_submit && state_of(job) != BLORP_JOB_RETIRED) sched_yield();
         return;
     }
     job->run(job, -1);
@@ -330,7 +365,7 @@ static void reader_entry(void *argument) {
     for (int round = 0; round < READS; round++) {
         self->job = (struct blorp_blocking_job){.run = read_job, .kind = BLORP_JOB_CANCELLABLE};
         jitter(&self->random, READ_JITTER);
-        blorp_task_run_console_job(&self->task, &self->job);
+        blorp_task_run_console_read(&self->task, &self->job);
         assert(blorp_admission.holder != &self->task);
     }
 }
@@ -384,7 +419,7 @@ static void user_entry(void *argument) {
     }
     self->job = (struct blorp_blocking_job){.run = self->index == 0 ? held_until_both_wait : ended_at_submit,
                                             .kind = BLORP_JOB_CANCELLABLE};
-    blorp_task_run_console_job(&self->task, &self->job);
+    blorp_task_run_console_read(&self->task, &self->job);
     self->at = next_step();
     /* The third user left the queue, admitted, when the second's park yielded. */
     if (self->index == 1) assert(blorp_admission.holder != &self->task && blorp_admission.waiting.head == NULL);
@@ -545,12 +580,12 @@ static void expect_current(void *argument) { assert(blorp_task_current() == argu
 static void end_admission_wait(void *argument) {
     struct user *const self = argument;
     if (self->index == 2) {
-        (void)blorp_wait_end(users[1].task.fiber, users[1].task.admission, 0);
+        (void)blorp_wait_end(users[1].task.fiber, users[1].task.generation, 0);
         set_released(1);
         return;
     }
     self->job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_CANCELLABLE};
-    blorp_task_run_console_job(&self->task, &self->job);
+    blorp_task_run_console_read(&self->task, &self->job);
 }
 
 /* ---- simulate (S4, design A) ------------------------------------------------------------------- */
@@ -618,9 +653,9 @@ static int all_idle(void) {
            blorp_scheduler.ready.head == NULL && blorp_scheduler.batch.count == 0 && blorp_scheduler.jobs == 0 &&
            blorp_scheduler.timers.count == 0 && blorp_thread_simulation_depth == 0;
 }
-static int array_holds(const struct blorp_task_array *array, const struct blorp_task *task) {
+static int array_holds(const struct blorp_turn_array *array, const struct blorp_task *task) {
     for (size_t index = 0; index < array->count; index++)
-        if (array->items[index] == task) return 1;
+        if (array->items[index] == &task->turn) return 1;
     return 0;
 }
 
@@ -792,7 +827,7 @@ static void simulated_fourth_user(void *argument) {
     run_in_scope(&users[3].task, user_entry, &users[3]);
 }
 static void gives_way_back(struct blorp_task *holder) {
-    assert(blorp_admission.holder == holder && holder->wait == BLORP_TASK_WAIT_ADMISSION);
+    assert(blorp_admission.holder == holder && holder->wait == BLORP_TASK_WAIT_READ_ADMISSION);
     blorp_simulate(1, simulated_fourth_user, NULL);
     assert(blorp_admission.holder == holder && users[3].task.fiber == NULL);
 }
@@ -940,6 +975,518 @@ static int seeded_order(void) {
     return blorp_memory_finish(0);
 }
 
+/* ---- races and cancellation ---------------------------------------------------------------- */
+
+/* A race's branch, as a first: block's: it does its work, notes whether it was cancelled and its clock's reading, then
+ * claims the race, which keeps its result only if the claim decides it. */
+struct racer {
+    struct blorp_task task;
+    void (*work)(struct racer *self);
+    int64_t duration; /* its sleep, for sleep_for_duration */
+    void *argument;   /* its work's own */
+    int cancelled;    /* cancelled() once its work returned */
+    int64_t ended;    /* its clock's reading then: virtual under simulate */
+    int won;          /* its claim's result */
+};
+static void racer_entry(void *argument) {
+    struct racer *const self = argument;
+    self->work(self);
+    self->cancelled = blorp_task_cancelled();
+    if (!blorp_task_virtual_time(&self->task, &self->ended)) self->ended = -1;
+    self->won = blorp_race_claim(&self->task);
+}
+static void sleep_for_duration(struct racer *self) { blorp_task_sleep(&self->task, self->duration); }
+/* Seconds of a sleep that a cancel always ends first, so no case waits it out. */
+enum { LONG_SLEEP = 10 };
+static void finish_at_once(struct racer *self) { (void)self; }
+/* A race of `count` racers, started in order, with `timeout` or none; and its winner or BLORP_RACE_TIMEOUT. Under
+ * simulate its body notes its clock's reading once the race's wait returned, and its scheduler's timers then. */
+struct race_run {
+    struct racer *racers;
+    int count;
+    const int64_t *timeout;
+    ptrdiff_t result;
+    int64_t ended;
+    size_t timers_left;
+};
+static void run_race(void *argument) {
+    struct race_run *const run = argument;
+    struct blorp_race race;
+    blorp_race_open(&race, run->timeout);
+    for (int index = 0; index < run->count; index++)
+        blorp_scope_start(&race.scope, &run->racers[index].task, racer_entry, &run->racers[index]);
+    run->result = blorp_race_wait(&race);
+    run->timers_left = race.scope.scheduler->timers.count;
+    struct blorp_task *const self = blorp_task_current();
+    if (self == NULL || !blorp_task_virtual_time(self, &run->ended)) run->ended = -1;
+}
+
+/* A 1 s deadline against a 2 s sleep: Timeout at virtual 1 s, and the sleep ends early, cancelled. */
+static int deadline_wins(void) {
+    alarm(ALARM_SECONDS);
+    const int64_t timeout = SECOND;
+    struct racer sleeper = {.work = sleep_for_duration, .duration = 2 * SECOND};
+    struct race_run run = {.racers = &sleeper, .count = 1, .timeout = &timeout};
+    blorp_simulate(0, run_race, &run);
+    assert(run.result == BLORP_RACE_TIMEOUT && run.ended == SECOND && run.timers_left == 0);
+    assert(sleeper.ended == SECOND && sleeper.cancelled && !sleeper.won && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* The first branch to finish wins, by its index among the starts, the second here; the other's sleep and the deadline
+ * leave the heap, so the wait returns at virtual 1 s. Without a deadline, the same. */
+static int branch_wins(void) {
+    alarm(ALARM_SECONDS);
+    const int64_t timeout = 2 * SECOND;
+    for (int timed = 0; timed < 2; timed++) {
+        struct racer two[2] = {{.work = sleep_for_duration, .duration = 3 * SECOND},
+                               {.work = sleep_for_duration, .duration = SECOND}};
+        struct race_run run = {.racers = two, .count = 2, .timeout = timed ? &timeout : NULL};
+        blorp_simulate(0, run_race, &run);
+        assert(run.result == 1 && run.ended == SECOND && run.timers_left == 0);
+        assert(two[1].won && !two[1].task.cancelled && !two[0].won && two[0].cancelled && two[0].ended == SECOND);
+    }
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A deadline of 0 or less has come already, but fires only in the next pass, after the branches ready before it: one
+ * that finishes without waiting wins, and one that yields once gives Timeout. On the real scheduler, off a fiber. */
+static void yield_once(struct racer *self) { blorp_task_sleep(&self->task, 0); }
+static int zero_deadline(void) {
+    alarm(ALARM_SECONDS);
+    const int64_t timeouts[] = {0, -SECOND};
+    for (int index = 0; index < 2; index++) {
+        struct racer at_once = {.work = finish_at_once};
+        struct race_run run = {.racers = &at_once, .count = 1, .timeout = &timeouts[index]};
+        run_race(&run);
+        assert(run.result == 0 && at_once.won && run.timers_left == 0);
+        struct racer yielding = {.work = yield_once};
+        run = (struct race_run){.racers = &yielding, .count = 1, .timeout = &timeouts[index]};
+        run_race(&run);
+        assert(run.result == BLORP_RACE_TIMEOUT && !yielding.won && yielding.cancelled);
+    }
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A race that a branch has decided keeps its winner when a cancel from above reaches it before its wait returns. The
+ * outer race's second branch claims once the inner race is decided, while the inner race's loser still runs. */
+static struct blorp_race *inner_race;
+static void run_inner_race(struct racer *self) {
+    struct racer two[2] = {{.work = finish_at_once}, {.work = sleep_for_duration, .duration = LONG_SLEEP * SECOND}};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    inner_race = &race;
+    for (int index = 0; index < 2; index++) blorp_scope_start(&race.scope, &two[index].task, racer_entry, &two[index]);
+    *(ptrdiff_t *)self->argument = blorp_race_wait(&race);
+    inner_race = NULL;
+    assert(two[0].won && !two[1].won && two[1].cancelled);
+}
+static void claim_once_inner_decided(struct racer *self) {
+    while (inner_race == NULL || inner_race->winner == BLORP_RACE_UNDECIDED) blorp_task_sleep(&self->task, 0);
+    assert(inner_race->scope.children != 0);
+}
+static int winner_kept_when_cancelled(void) {
+    alarm(ALARM_SECONDS);
+    ptrdiff_t inner = BLORP_RACE_UNDECIDED;
+    struct racer two[2] = {{.work = run_inner_race, .argument = &inner}, {.work = claim_once_inner_decided}};
+    struct race_run run = {.racers = two, .count = 2};
+    run_race(&run);
+    assert(run.result == 1 && inner == 0 && two[0].cancelled && !two[0].won && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A race with no deadline, cancelled from above while its branches sleep, gives Timeout, and their sleeps end. */
+static void race_sleepers(struct racer *self) {
+    struct racer two[2] = {{.work = sleep_for_duration, .duration = LONG_SLEEP * SECOND},
+                           {.work = sleep_for_duration, .duration = LONG_SLEEP * SECOND}};
+    struct race_run run = {.racers = two, .count = 2};
+    run_race(&run);
+    *(ptrdiff_t *)self->argument = run.result;
+    for (int index = 0; index < 2; index++) assert(two[index].cancelled && two[index].ended == SECOND && !two[index].won);
+}
+static int cancelled_without_deadline(void) {
+    alarm(ALARM_SECONDS);
+    ptrdiff_t inner = BLORP_RACE_UNDECIDED;
+    struct racer two[2] = {{.work = race_sleepers, .argument = &inner}, {.work = sleep_for_duration, .duration = SECOND}};
+    struct race_run run = {.racers = two, .count = 2};
+    blorp_simulate(0, run_race, &run);
+    assert(run.result == 1 && inner == BLORP_RACE_TIMEOUT && run.ended == SECOND && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A nest of blocks `below` levels deep: each level's block starts the next level and, `with_sleeper`, a sleeper beside
+ * it; the bottom level sleeps. Each notes its step once its block's wait has returned, which must be after every child
+ * of its block noted its own: a walk that ended a join would let a level go on while its children ran. */
+struct nest {
+    struct blorp_task task;
+    int below;
+    int with_sleeper;
+    int at;
+    int cancelled;
+};
+static void nest_entry(void *argument) {
+    struct nest *const self = argument;
+    if (self->below == 0) {
+        blorp_task_sleep(&self->task, LONG_SLEEP * SECOND);
+    } else {
+        struct nest inner[2] = {{.below = self->below - 1, .with_sleeper = self->with_sleeper}, {.below = 0}};
+        const int started = self->with_sleeper ? 2 : 1;
+        struct blorp_scope scope;
+        blorp_scope_open(&scope);
+        for (int index = 0; index < started; index++)
+            blorp_scope_start(&scope, &inner[index].task, nest_entry, &inner[index]);
+        blorp_scope_wait(&scope);
+        for (int index = 0; index < started; index++) assert(inner[index].at != 0 && inner[index].cancelled);
+    }
+    self->cancelled = blorp_task_cancelled();
+    self->at = next_step();
+}
+static void run_nest(struct racer *self) { nest_entry(self->argument); }
+/* A race decided at virtual 1 s while its loser waits on the join of a nest `below` deep: every sleeper ends early. */
+static void race_nest(int below, int with_sleeper) {
+    struct nest top = {.below = below, .with_sleeper = with_sleeper};
+    struct racer two[2] = {{.work = run_nest, .argument = &top}, {.work = sleep_for_duration, .duration = SECOND}};
+    struct race_run run = {.racers = two, .count = 2};
+    blorp_simulate(0, run_race, &run);
+    assert(run.result == 1 && run.ended == SECOND && top.cancelled && two[0].ended == SECOND);
+}
+static int nested_cancel(void) {
+    alarm(ALARM_SECONDS);
+    race_nest(3, 1);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* The walk over DEEP nested scopes, each opened by a task of the scope above, on a fiber's stack of DEEP_STACK_BYTES,
+ * ASan's smallest, or PTHREAD_STACK_MIN where that is larger, as on arm64 Linux: a walk that recursed would overflow
+ * it. Each level holds a live fiber, which costs memory, so DEEP is near the least at which a recursive walk overflows,
+ * with a clear margin, in at least one of each compiler's builds (FIBERS_PLAN.md, "5e1 results"). */
+enum { DEEP = 2500, DEEP_STACK_BYTES = 64 * 1024 };
+static int deep_nesting(void) {
+    alarm(ALARM_SECONDS);
+    /* The first fiber's start reads the limit for every fiber; the main thread's own stack gets its limit back. */
+    struct rlimit limit;
+    assert(getrlimit(RLIMIT_STACK, &limit) == 0);
+    const rlim_t main_limit = limit.rlim_cur;
+    limit.rlim_cur = DEEP_STACK_BYTES;
+    assert(setrlimit(RLIMIT_STACK, &limit) == 0);
+    struct blorp_task first;
+    run_in_scope(&first, nothing, NULL);
+    limit.rlim_cur = main_limit;
+    assert(setrlimit(RLIMIT_STACK, &limit) == 0);
+    assert(blorp_fiber_mapping_bytes - BLORP_THREAD_GUARD_BYTES < blorp_thread_stack_bytes());
+    race_nest(DEEP, 0);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* In a cancelled task: a task started reads cancelled, and its sleep returns at once; a race opened is decided at once
+ * as Timeout, arms no deadline, and its branch starts cancelled. Off a fiber, nothing reads cancelled. */
+static void start_once_cancelled(struct racer *self) {
+    blorp_task_sleep(&self->task, LONG_SLEEP * SECOND);
+    struct nest sleeper = {.below = 0};
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &sleeper.task, nest_entry, &sleeper);
+    blorp_scope_wait(&scope);
+    assert(sleeper.cancelled);
+    const int64_t timeout = 5 * SECOND;
+    struct racer branch = {.work = sleep_for_duration, .duration = SECOND};
+    struct race_run run = {.racers = &branch, .count = 1, .timeout = &timeout};
+    run_race(&run);
+    assert(run.result == BLORP_RACE_TIMEOUT && branch.cancelled && !branch.won && run.ended == SECOND);
+}
+static int started_cancelled(void) {
+    alarm(ALARM_SECONDS);
+    struct racer two[2] = {{.work = start_once_cancelled}, {.work = sleep_for_duration, .duration = SECOND}};
+    struct race_run run = {.racers = two, .count = 2};
+    blorp_simulate(0, run_race, &run);
+    assert(run.result == 1 && two[0].ended == SECOND && two[0].cancelled && all_idle() && !blorp_task_cancelled());
+    return blorp_memory_finish(0);
+}
+
+/* Choice 6 for races: a deadline and a branch both at virtual 1 s fire in one batch, whose drawn order decides. One
+ * seed always gives one outcome, and SEEDS seeds give both. */
+static ptrdiff_t tie(int64_t seed) {
+    const int64_t timeout = SECOND;
+    struct racer sleeper = {.work = sleep_for_duration, .duration = SECOND};
+    struct race_run run = {.racers = &sleeper, .count = 1, .timeout = &timeout};
+    blorp_simulate(seed, run_race, &run);
+    assert(run.ended == SECOND && sleeper.ended == SECOND && sleeper.won == (run.result == 0));
+    return run.result;
+}
+static int ties(void) {
+    alarm(ALARM_SECONDS);
+    int timeouts = 0, wins = 0;
+    for (int64_t seed = 0; seed < SEEDS; seed++) {
+        const ptrdiff_t result = tie(seed);
+        assert(tie(seed) == result && (result == 0 || result == BLORP_RACE_TIMEOUT));
+        if (result == 0) wins++;
+        else timeouts++;
+    }
+    assert(wins > 0 && timeouts > 0 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* The plan's ticker (CONCURRENCY_PLAN.md, "Cancellation"), as C, under a 3.5 s deadline: it ticks at 1, 2 and 3 s,
+ * its fourth sleep is cut at 3.5 s, and the loop then ends. Its print follows each sleep, the cut one too. */
+enum { TICKS = 4 };
+static void tick_until_cancelled(struct racer *self) {
+    int64_t *const printed = self->argument;
+    int count = 0;
+    while (!blorp_task_cancelled()) {
+        blorp_task_sleep(&self->task, SECOND);
+        assert(count < TICKS && blorp_task_virtual_time(&self->task, &printed[count]));
+        count++;
+    }
+    assert(count == TICKS);
+}
+static int ticker(void) {
+    alarm(ALARM_SECONDS);
+    int64_t printed[TICKS] = {0};
+    const int64_t timeout = 3 * SECOND + SECOND / 2;
+    struct racer ticking = {.work = tick_until_cancelled, .argument = printed};
+    struct race_run run = {.racers = &ticking, .count = 1, .timeout = &timeout};
+    blorp_simulate(0, run_race, &run);
+    for (int index = 0; index < TICKS - 1; index++) assert(printed[index] == (index + 1) * SECOND);
+    assert(printed[TICKS - 1] == timeout && run.result == BLORP_RACE_TIMEOUT && run.ended == timeout && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* simulate from a cancelled task opens its root cancelled: its body reads cancelled, and its sleep takes no time. */
+static void read_cancel_in_simulate(void *argument) {
+    struct blorp_task *const self = blorp_task_current();
+    int64_t woke = -1;
+    blorp_task_sleep(self, LONG_SLEEP * SECOND);
+    assert(blorp_task_virtual_time(self, &woke) && woke == 0);
+    *(int *)argument = blorp_task_cancelled();
+}
+static void simulate_once_cancelled(struct racer *self) {
+    blorp_task_sleep(&self->task, 0);
+    assert(blorp_task_cancelled());
+    blorp_simulate(0, read_cancel_in_simulate, self->argument);
+}
+static int simulate_cancelled(void) {
+    alarm(ALARM_SECONDS);
+    int body_cancelled = 0;
+    struct racer two[2] = {{.work = simulate_once_cancelled, .argument = &body_cancelled}, {.work = finish_at_once}};
+    struct race_run run = {.racers = two, .count = 2};
+    run_race(&run);
+    assert(run.result == 1 && body_cancelled && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A cancel signals a running cancellable job, which ends, and leaves an unbounded job its helper has not taken yet to
+ * run, and return its result: the walk withdraws nothing (FIBERS_PLAN.md, "Cancellation"). The walk visits a scope's
+ * tasks newest first, so it meets the handed job before it signals the read, whose end lets the stalled helper start. */
+static atomic_int read_started;
+static void read_until_cancelled(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    atomic_store(&read_started, 1);
+    struct pollfd watched = {.fd = cancel, .events = POLLIN};
+    while (poll(&watched, 1, -1) < 0 && errno == EINTR) {}
+    atomic_store(&start_released, 1);
+}
+struct produced {
+    struct blorp_blocking_job job; /* first, so that the job's run finds its record */
+    int64_t value;
+};
+enum { PRODUCED = 42 };
+static void produce(struct blorp_blocking_job *job, int cancel) {
+    (void)cancel;
+    ((struct produced *)job)->value = PRODUCED;
+}
+static void read_cancellably(struct racer *self) {
+    struct blorp_blocking_job job = {.run = read_until_cancelled, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_job(&self->task, &job) == BLORP_BLOCKING_COMPLETED);
+}
+static struct produced *handed;
+static void produce_on_stalled_helper(struct racer *self) {
+    struct produced produced = {.job = {.run = produce, .kind = BLORP_JOB_UNBOUNDED}};
+    handed = &produced;
+    atomic_store(&stall_next_start, 1);
+    assert(blorp_task_run_job(&self->task, &produced.job) == BLORP_BLOCKING_COMPLETED && produced.value == PRODUCED);
+    handed = NULL;
+}
+static void claim_once_reading(struct racer *self) {
+    (void)self;
+    while (!atomic_load(&read_started)) sched_yield();
+    assert(state_of(&handed->job) == BLORP_JOB_HANDED);
+}
+static int signal_not_withdraw(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer three[3] = {{.work = read_cancellably}, {.work = produce_on_stalled_helper}, {.work = claim_once_reading}};
+    struct race_run run = {.racers = three, .count = 3};
+    run_race(&run);
+    assert(run.result == 2 && three[0].cancelled && three[1].cancelled && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A cancel that reaches a cancellable read handed to a helper that has not taken it is kept: the helper starts the read
+ * with its cancel readable, so it ends at the cut rather than wait for input. The helper's thread is held until the
+ * third branch sees the second's claim, whose walk reached the read while it was handed. */
+static atomic_int cancel_seen_at_start;
+static void note_cancel_at_start(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    struct pollfd watched = {.fd = cancel, .events = POLLIN};
+    atomic_store(&cancel_seen_at_start, poll(&watched, 1, 0) == 1);
+}
+static struct blorp_blocking_job *stalled_read;
+static void read_on_stalled_helper(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_cancel_at_start, .kind = BLORP_JOB_CANCELLABLE};
+    stalled_read = &job;
+    atomic_store(&stall_next_start, 1);
+    assert(blorp_task_run_job(&self->task, &job) == BLORP_BLOCKING_COMPLETED);
+    stalled_read = NULL;
+}
+static void claim_once_handed(struct racer *self) {
+    while (stalled_read == NULL || state_of(stalled_read) != BLORP_JOB_HANDED) blorp_task_sleep(&self->task, 0);
+}
+static void release_once_claimed(struct racer *self) {
+    const struct racer *const claimer = self->argument;
+    while (!claimer->won) blorp_task_sleep(&self->task, 0);
+    atomic_store(&start_released, 1);
+}
+static int signal_before_take(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer three[3] = {{.work = read_on_stalled_helper}, {.work = claim_once_handed},
+                             {.work = release_once_claimed, .argument = &three[1]}};
+    struct race_run run = {.racers = three, .count = 3};
+    run_race(&run);
+    assert(run.result == 1 && three[0].cancelled && atomic_load(&cancel_seen_at_start) && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* Decision 6: a loser that starts a read once its race is decided starts it with its cancel readable, so a stream ends
+ * at the cut rather than hold the race until input comes. A console read, with admission free, does too. */
+static void late_read(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_cancel_at_start, .kind = BLORP_JOB_CANCELLABLE};
+    const int console = self->argument != NULL;
+    retires_at_submit = &job;
+    assert((console ? blorp_task_run_console_read : blorp_task_run_job)(&self->task, &job) == BLORP_BLOCKING_COMPLETED);
+    retires_at_submit = NULL;
+}
+static int late_loser(int console) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer two[2] = {{.work = finish_at_once}, {.work = late_read, .argument = console ? &two[1] : NULL}};
+    struct race_run run = {.racers = two, .count = 2};
+    run_race(&run);
+    assert(run.result == 0 && two[1].cancelled && atomic_load(&cancel_seen_at_start) && blorp_admission.holder == NULL);
+    assert(all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* Risks, "Admission handed to a cancelled waiter": the holder's job ends, and admission passes to the waiter, in the
+ * pass whose claim cancels the waiter. The walk's claim of its admission wait loses, so it keeps admission, and runs
+ * its job, cancelled. */
+static struct blorp_blocking_job holder_job;
+static int holder_done;
+static void hold_admission(void *argument) {
+    holder_job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_read(argument, &holder_job) == BLORP_BLOCKING_COMPLETED);
+    holder_done = 1;
+}
+static atomic_int waiter_ran;
+static void note_waiter_ran(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    atomic_store(&waiter_ran, 1);
+}
+static void wait_for_admission(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    *(int64_t *)self->argument = blorp_task_run_console_read(&self->task, &job);
+}
+/* Once the waiter waits, releases the holder's job and yields only once its completion is in the inbox, so the next
+ * pass routes it, passing admission on, before this claims. */
+static void claim_as_admission_passes(struct racer *self) {
+    const struct racer *const waiting = self->argument;
+    while (blorp_admission.waiting.head != &waiting->task) blorp_task_sleep(&self->task, 0);
+    set_released(1);
+    for (int queued = 0; !queued; sched_yield()) {
+        blorp_kernel_lock(&blorp_inbox.lock);
+        queued = blorp_inbox.queued.head != NULL;
+        blorp_kernel_unlock(&blorp_inbox.lock);
+    }
+    blorp_task_sleep(&self->task, 0);
+}
+/* Runs `run`'s race beside a task that holds admission until released. */
+static void race_beside_holder(struct race_run *run) {
+    struct blorp_task holder, racing;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &holder, hold_admission, &holder);
+    blorp_scope_start(&scope, &racing, run_race, run);
+    blorp_scope_wait(&scope);
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL && all_idle());
+}
+static int admission_cancel_lost(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    int64_t outcome = -1;
+    struct racer two[2] = {{.work = wait_for_admission, .argument = &outcome},
+                           {.work = claim_as_admission_passes, .argument = &two[0]}};
+    struct race_run run = {.racers = two, .count = 2};
+    race_beside_holder(&run);
+    assert(run.result == 1 && outcome == BLORP_BLOCKING_COMPLETED && atomic_load(&waiter_ran) && two[0].cancelled);
+    return blorp_memory_finish(0);
+}
+
+/* A terminal run that waits for admission in a decided race waits on, since its job cannot see a cancel until 5f, and
+ * runs once the holder's job ends. Its claim releases the holder, whose end is routed only in a later pass. */
+static void launch_behind_holder(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_UNBOUNDED};
+    *(int64_t *)self->argument = blorp_task_run_console_launch(&self->task, &job);
+}
+static void claim_once_launch_waits(struct racer *self) {
+    const struct racer *const waiting = self->argument;
+    while (blorp_admission.waiting.head != &waiting->task) blorp_task_sleep(&self->task, 0);
+    set_released(1);
+}
+/* Decision 6: a console read in a cancelled task never waits for admission another task holds. It gets the cancelled
+ * reply at once, leaving the console's buffer, and never queues. It releases the holder first, whose end is routed only
+ * in a later pass, so a read that queued would be admitted and run. */
+static void read_behind_holder_once_cancelled(struct racer *self) {
+    set_released(1);
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    *(int64_t *)self->argument = blorp_task_run_console_read(&self->task, &job);
+}
+/* A cancelled task that loops on reads, ignoring their end of input, while another task holds admission: each read
+ * yields, as a cancelled sleep does, so the holder's end is routed and the holder finishes. */
+static void read_until_holder_done(struct racer *self) {
+    set_released(1);
+    while (!holder_done) {
+        struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+        (void)blorp_task_run_console_read(&self->task, &job);
+    }
+}
+static int cancelled_read_held(int looping) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    int64_t outcome = -1;
+    struct racer two[2] = {{.work = finish_at_once}, {.argument = &outcome}};
+    two[1].work = looping ? read_until_holder_done : read_behind_holder_once_cancelled;
+    struct race_run run = {.racers = two, .count = 2};
+    race_beside_holder(&run);
+    assert(run.result == 0 && (looping || (outcome == BLORP_BLOCKING_CANCELLED && !atomic_load(&waiter_ran))));
+    return blorp_memory_finish(0);
+}
+static int launch_keeps_waiting(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    int64_t outcome = -1;
+    struct racer two[2] = {{.work = launch_behind_holder, .argument = &outcome},
+                           {.work = claim_once_launch_waits, .argument = &two[0]}};
+    struct race_run run = {.racers = two, .count = 2};
+    race_beside_holder(&run);
+    assert(run.result == 1 && outcome == BLORP_BLOCKING_COMPLETED && atomic_load(&waiter_ran) && two[0].cancelled);
+    return blorp_memory_finish(0);
+}
+
 /* ---- refusals under simulate ------------------------------------------------------------------- */
 
 /* A simulated task that waits on nothing stops the program while an outer job is in flight: the nested loop neither
@@ -962,7 +1509,7 @@ static struct outer misrouted;
 static void misroute(void *argument) {
     (void)argument;
     struct blorp_task *const self = blorp_task_current();
-    blorp_task_queue_push(&self->scope->scheduler->ready, &misrouted.task);
+    blorp_turn_queue_push(&self->scope->scheduler->ready, &misrouted.task.turn);
     assert(blorp_wait_end(self->fiber, blorp_wait_arm(self->fiber), 0) == BLORP_WAIT_WOKEN);
     blorp_fiber_park(self->fiber);
 }
@@ -997,6 +1544,20 @@ static void simulate_holding(void *argument) {
     blorp_simulate(0, nothing, NULL);
 }
 
+/* ---- refusals of races and scopes ------------------------------------------------------------ */
+
+/* A race's branch that claims for its sibling, a concurrent: block's task that claims, and a task that waits on its
+ * outer scope before its inner one. */
+static void claim_for(void *argument) { (void)blorp_race_claim(argument); }
+static void claim_without_race(void *argument) { (void)blorp_race_claim(argument); }
+static void wait_outer_first(void *argument) {
+    (void)argument;
+    struct blorp_scope outer_scope, inner_scope;
+    blorp_scope_open(&outer_scope);
+    blorp_scope_open(&inner_scope);
+    blorp_scope_wait(&outer_scope);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     if (argc != 2) return 2;
@@ -1027,6 +1588,25 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "virtual_clock") == 0) return virtual_clock();
     if (strcmp(mode, "nested_clock") == 0) return nested_clock();
     if (strcmp(mode, "seeded_order") == 0) return seeded_order();
+    if (strcmp(mode, "deadline_wins") == 0) return deadline_wins();
+    if (strcmp(mode, "branch_wins") == 0) return branch_wins();
+    if (strcmp(mode, "zero_deadline") == 0) return zero_deadline();
+    if (strcmp(mode, "winner_kept_when_cancelled") == 0) return winner_kept_when_cancelled();
+    if (strcmp(mode, "cancelled_without_deadline") == 0) return cancelled_without_deadline();
+    if (strcmp(mode, "nested_cancel") == 0) return nested_cancel();
+    if (strcmp(mode, "deep_nesting") == 0) return deep_nesting();
+    if (strcmp(mode, "started_cancelled") == 0) return started_cancelled();
+    if (strcmp(mode, "ties") == 0) return ties();
+    if (strcmp(mode, "ticker") == 0) return ticker();
+    if (strcmp(mode, "simulate_cancelled") == 0) return simulate_cancelled();
+    if (strcmp(mode, "signal_not_withdraw") == 0) return signal_not_withdraw();
+    if (strcmp(mode, "admission_cancel_lost") == 0) return admission_cancel_lost();
+    if (strcmp(mode, "signal_before_take") == 0) return signal_before_take();
+    if (strcmp(mode, "launch_keeps_waiting") == 0) return launch_keeps_waiting();
+    if (strcmp(mode, "late_loser") == 0) return late_loser(0);
+    if (strcmp(mode, "late_console_read") == 0) return late_loser(1);
+    if (strcmp(mode, "cancelled_read_held") == 0) return cancelled_read_held(0);
+    if (strcmp(mode, "cancelled_reads_yield") == 0) return cancelled_read_held(1);
     /* The rest must stop the program with a message. */
     alarm(ALARM_SECONDS);
     struct blorp_task task;
@@ -1081,6 +1661,17 @@ int main(int argc, char **argv) {
         run_in_scope(&task, simulate_holding, NULL);
     } else if (strcmp(mode, "impure_off_fiber_under_simulate") == 0) {
         blorp_simulate(0, ask_from_another_thread, NULL);
+    } else if (strcmp(mode, "claim_for_another") == 0) {
+        static struct blorp_race race;
+        static struct blorp_task tasks[2];
+        blorp_race_open(&race, NULL);
+        blorp_scope_start(&race.scope, &tasks[0], claim_for, &tasks[1]);
+        blorp_scope_start(&race.scope, &tasks[1], nothing, NULL);
+        (void)blorp_race_wait(&race);
+    } else if (strcmp(mode, "claim_without_race") == 0) {
+        run_in_scope(&task, claim_without_race, &task);
+    } else if (strcmp(mode, "wait_out_of_order") == 0) {
+        run_in_scope(&task, wait_outer_first, NULL);
     } else if (strcmp(mode, "simulate_off_fiber_live") == 0) {
         /* simulate off a fiber while an outermost scope's fiber is live: choice 1's check. */
         blorp_scope_open(&scope);

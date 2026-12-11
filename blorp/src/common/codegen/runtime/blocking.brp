@@ -1,17 +1,22 @@
 -- The blocking pool, for the concurrency kernel (CONCURRENCY_PLAN.md,
--- "Concurrency: a kernel written in Blorp"): helper threads that run a fiber's
--- blocking native while its carrier runs other fibers. Helpers start on
--- demand and retire once idle. A native that can wait without bound never queues,
--- and bounded ones are capped. A cancel withdraws a job that no helper has
--- taken, or reaches a running cancellable one through its helper's cancel
--- pipe, so only a job, or the canceller that withdrew it, ends a native's wait
--- (Spike K's design change 6, as "Landing 4c results" refines it). A helper
--- that cannot start stops the program, except under a job that reports it, as
--- a network job does (NETWORKING_PLAN.md, section 6): that job's wait then
--- ends as not started, and nothing of the start is left behind. It comes after
--- FIBER_RUNTIME and PROCESS_HELPERS_RUNTIME, whose fork lock and private
--- descriptors its pipes use. A program with a fiber block emits it, and runs
--- each blocking native its fibers call as a job (native_jobs.brp).
+-- "Concurrency: a kernel written in Blorp"): helper threads that run a
+-- fiber's blocking native while its carrier runs other fibers. Helpers start
+-- on demand and retire once idle. A native that can wait without bound never
+-- queues, and bounded ones are capped. A cancel withdraws a job that no
+-- helper has taken, or reaches a running cancellable one through its helper's
+-- cancel pipe, so only a job, or the canceller that withdrew it, ends a
+-- native's wait (Spike K's design change 6, as "Landing 4c results" refines
+-- it). The scheduler only signals, and never withdraws, until 5f defines each
+-- native's withdrawn result: its cancel walk signals, and a cancelled task's
+-- submit carries the cancel (FIBERS_PLAN.md, "Cancellation" and decision 6). A
+-- cancellable job still waiting for its helper keeps the signal, and its
+-- helper starts it signalled. A helper that cannot start stops the program,
+-- except under a job that reports it, as a network job does
+-- (NETWORKING_PLAN.md, section 6): that job's wait then ends as not started,
+-- and nothing of the start is left behind. It comes after FIBER_RUNTIME and
+-- PROCESS_HELPERS_RUNTIME, whose fork lock and private descriptors its pipes
+-- use. A program with a fiber block emits it, and runs each blocking native
+-- its fibers call as a job (native_jobs.brp).
 BLOCKING_RUNTIME: String =
     raw
         |
@@ -39,10 +44,11 @@ BLOCKING_RUNTIME: String =
         |#ifndef BLORP_HELPER_IDLE_MILLISECONDS
         |#define BLORP_HELPER_IDLE_MILLISECONDS 10000
         |#endif
-        |/* The pool's outcomes of a job's wait: its completion, whose native's own result is in the job, or, for a job that
-        |   reports a failed start, its finding no helper to run it. A canceller that withdraws a job ends its wait with an
-        |   outcome of its own, which is neither (FIBERS_PLAN.md, "Cancellation"). */
-        |enum {BLORP_BLOCKING_COMPLETED=0,BLORP_BLOCKING_NOT_STARTED=1};
+        |/* The outcomes of a job's wait: its completion, whose native's own result is in the job; for a job that reports a
+        |   failed start, the pool's finding no helper to run it; and a cancel's, which ended the wait before the job ran. A
+        |   cancel ends a console read's wait for admission so (SCHEDULER_RUNTIME), and a canceller that withdraws a job
+        |   ends its wait so (FIBERS_PLAN.md, "Cancellation"). */
+        |enum {BLORP_BLOCKING_COMPLETED=0,BLORP_BLOCKING_NOT_STARTED=1,BLORP_BLOCKING_CANCELLED=2};
         |/* Whether a native can wait without bound, and whether it can be cancelled, are independent facts
         |   (CONCURRENCY_PLAN.md, "Cancelling natives"). A bounded native that can be cancelled has no use, so there are three
         |   kinds, and a fourth for a read that learns which of two it is. */
@@ -81,6 +87,8 @@ BLOCKING_RUNTIME: String =
         |    /* The pool's own, under its lock. */
         |    enum blorp_job_state state;
         |    struct blorp_helper *helper;       /* while HANDED, RUNNING or SIGNALLED: handed to, or running on */
+        |    int cancel_pending;                /* while QUEUED or HANDED: a signal reached it, or it was submitted cancelled, so its
+        |                                          helper starts it SIGNALLED */
         |    struct blorp_blocking_job *next;   /* while QUEUED: the next in line */
         |};
         |/* Whether a helper's thread is being started outside the lock. Until its starter settles the start, the helper is on no
@@ -156,9 +164,20 @@ BLOCKING_RUNTIME: String =
         |job->helper=helper;
         |job->state=BLORP_JOB_HANDED;
         |}
+        |/* Under the lock: the byte that makes `helper`'s cancel descriptor readable to the job it runs, which it drains before
+        |   it takes another. One is written per job, so the pipe never holds more than this one, and the write never blocks. */
+        |static void blorp_blocking_write_cancel(struct blorp_helper *helper){
+        |ssize_t written;
+        |do written=write(helper->cancel[1],"",1); while(written<0&&errno==EINTR);
+        |if(written!=1)blorp_blocking_broken("a cancel could not write its helper's cancel descriptor");
+        |}
         |/* Whether a job of `kind` holds a place under the cap. */
         |static int blorp_blocking_counts(enum blorp_job_kind kind){
         |return kind==BLORP_JOB_BOUNDED||kind==BLORP_JOB_FILE_READ;
+        |}
+        |/* Whether a job of `kind` is run with its helper's cancel descriptor, so a cancel reaches it. */
+        |static int blorp_blocking_sees_cancel(enum blorp_job_kind kind){
+        |return kind==BLORP_JOB_CANCELLABLE||kind==BLORP_JOB_FILE_READ;
         |}
         |/* Under the lock: an idle helper, or else a retired one, or else a new one; NULL, with the step that failed and its
         |   errno, when a new one cannot be made. The caller starts a thread for a retired or new one once it has released the
@@ -272,14 +291,19 @@ BLOCKING_RUNTIME: String =
         |if(job!=NULL){
         |helper->handed=NULL;
         |job->state=BLORP_JOB_RUNNING;
+        |/* A signal that reached it while it waited for this helper: it starts signalled. Its last job's byte, if any, was
+        |   drained before this take, so the pipe holds only this one. */
+        |if(job->cancel_pending){
+        |blorp_blocking_write_cancel(helper);
+        |job->state=BLORP_JOB_SIGNALLED;
+        |}
         |}
         |blorp_kernel_unlock(&blorp_blocking_pool.lock);
         |if(job==NULL){
         |if(blorp_idle_wait_for(&helper->idle,observed,(int64_t)(BLORP_HELPER_IDLE_MILLISECONDS)*BLORP_IDLE_NS_PER_MS)==0&&blorp_blocking_retire(helper))return NULL;
         |continue;
         |}
-        |const int cancellable=job->kind==BLORP_JOB_CANCELLABLE||job->kind==BLORP_JOB_FILE_READ;
-        |job->run(job,cancellable?helper->cancel[0]:-1);
+        |job->run(job,blorp_blocking_sees_cancel(job->kind)?helper->cancel[0]:-1);
         |blorp_blocking_finish(helper,job);
         |}
         |return NULL;
@@ -367,8 +391,10 @@ BLOCKING_RUNTIME: String =
         |/* On the waiter, after arming its wait and before parking. A job that can wait without bound goes to an idle helper,
         |   or else a new one, and never queues: behind a cap it could wait for the very write queued after it. A bounded job
         |   goes to an idle or new helper while fewer than the cap hold one, and otherwise waits in order. A job that reports a
-        |   failed start never counts, so it never queues, and no other job's vacate or uncap hands it a helper. */
-        |void blorp_blocking_submit(struct blorp_blocking_job *job){
+        |   failed start never counts, so it never queues, and no other job's vacate or uncap hands it a helper. A `cancelled`
+        |   job that can see a cancel keeps it from here, under the lock that publishes it, so its helper starts it signalled:
+        |   a signal after this would race the take. */
+        |void blorp_blocking_submit(struct blorp_blocking_job *job,int cancelled){
         |if(!atomic_load_explicit(&blorp_blocking_started,memory_order_acquire))blorp_blocking_broken("a job was submitted before the pool started");
         |if(job->reports_start_failure&&blorp_blocking_counts(job->kind))blorp_blocking_broken("a job that reports a failed start counts against the cap");
         |struct blorp_helper *helper=NULL;
@@ -376,6 +402,7 @@ BLOCKING_RUNTIME: String =
         |const char *step=NULL;
         |int code=0;
         |blorp_kernel_lock(&blorp_blocking_pool.lock);
+        |job->cancel_pending=cancelled&&blorp_blocking_sees_cancel(job->kind);
         |if(blorp_blocking_counts(job->kind)&&blorp_blocking_pool.bounded==BLORP_BLOCKING_BOUNDED_CAP){
         |job->state=BLORP_JOB_QUEUED;
         |job->next=NULL;
@@ -405,15 +432,31 @@ BLOCKING_RUNTIME: String =
         |    BLORP_CANCEL_SIGNALLED,     /* running: its helper's cancel descriptor is readable, and the job ends the wait */
         |    BLORP_CANCEL_NOT_REACHED    /* not cancellable, or signalled already, or finished: the job ends the wait as usual */
         |};
+        |/* Under the lock: reaches a job that can see a cancel, at most once per job. A running one is signalled at once. One
+        |   waiting for its helper, queued or handed, keeps the signal, and the helper that takes it starts it signalled, so no
+        |   signal is lost before the take. Returns whether it reached the job. A job is published to cancellers only once it
+        |   is submitted. */
+        |static int blorp_blocking_signal_locked(struct blorp_blocking_job *job){
+        |if(job->state==BLORP_JOB_UNSUBMITTED)blorp_blocking_broken("a job was cancelled before it was submitted");
+        |if(!blorp_blocking_sees_cancel(job->kind))return 0;
+        |if(job->state==BLORP_JOB_QUEUED||job->state==BLORP_JOB_HANDED){
+        |if(job->cancel_pending)return 0;
+        |job->cancel_pending=1;
+        |return 1;
+        |}
+        |if(job->state!=BLORP_JOB_RUNNING)return 0;
+        |blorp_blocking_write_cancel(job->helper);
+        |job->state=BLORP_JOB_SIGNALLED;
+        |return 1;
+        |}
         |/* A cancel never claims a native's wait, as change 5 says a cancel must not claim a join's: it goes through the job,
         |   under the pool's lock. So a waiter never moves on while a helper can still touch it. The caller keeps the job alive
-        |   through the call: its waiter frees it only after its wait ends, so landing 5's canceller must hold off the waiter's
-        |   leaving its wait while it cancels. A job is published to cancellers only once it is submitted. */
+        |   through the call: its waiter frees it only after its wait ends, which it cannot leave while the cancel walk runs on
+        |   its carrier (SCHEDULER_RUNTIME's lock order). */
         |enum blorp_blocking_cancel blorp_blocking_cancel(struct blorp_blocking_job *job){
         |struct blorp_helper *notified=NULL;
         |enum blorp_blocking_cancel result=BLORP_CANCEL_NOT_REACHED;
         |blorp_kernel_lock(&blorp_blocking_pool.lock);
-        |if(job->state==BLORP_JOB_UNSUBMITTED)blorp_blocking_broken("a job was cancelled before it was submitted");
         |if(job->state==BLORP_JOB_QUEUED){
         |struct blorp_blocking_job **link=&blorp_blocking_pool.queued,*previous=NULL;
         |for(;*link!=job;link=&(*link)->next)previous=*link;
@@ -426,18 +469,22 @@ BLOCKING_RUNTIME: String =
         |job->state=BLORP_JOB_RETIRED;
         |result=BLORP_CANCEL_WITHDRAWN;
         |if(blorp_blocking_vacate(job->helper,job->kind))notified=job->helper;
-        |}else if(job->state==BLORP_JOB_RUNNING&&(job->kind==BLORP_JOB_CANCELLABLE||job->kind==BLORP_JOB_FILE_READ)){
-        |/* At most once per job, and only while it runs on this helper, which drains the byte before taking another. The
-        |   pipe never holds more than this one byte, so the write never blocks. */
-        |ssize_t written;
-        |do written=write(job->helper->cancel[1],"",1); while(written<0&&errno==EINTR);
-        |if(written!=1)blorp_blocking_broken("a cancel could not write its helper's cancel descriptor");
-        |job->state=BLORP_JOB_SIGNALLED;
+        |}else if(blorp_blocking_signal_locked(job)){
         |result=BLORP_CANCEL_SIGNALLED;
         |}
         |blorp_kernel_unlock(&blorp_blocking_pool.lock);
         |if(notified!=NULL)blorp_idle_notify(&notified->idle);
         |return result;
+        |}
+        |/* The scheduler's, for its cancel walk: reaches a job that can see a cancel, running or waiting for its helper, and
+        |   leaves every other job to run to its end. It never withdraws one, since only tcp's `_call` defines a withdrawn
+        |   job's result: a withdrawn print would lose its output, and a withdrawn write would return its zeroed result as if
+        |   it had run. 5f adds withdrawal with each native's result. Returns whether it reached the job. */
+        |int blorp_blocking_signal(struct blorp_blocking_job *job){
+        |blorp_kernel_lock(&blorp_blocking_pool.lock);
+        |const int signalled=blorp_blocking_signal_locked(job);
+        |blorp_kernel_unlock(&blorp_blocking_pool.lock);
+        |return signalled;
         |}
         |/* On the job's helper, from its run, once its descriptor proves to be a stream: the job leaves the cap, whose place
         |   passes to the oldest queued job on an idle or new helper, and becomes cancellable. Only a running FILE_READ job

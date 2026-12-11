@@ -5,7 +5,7 @@
 static void run_job(struct blorp_fiber *self, struct blorp_blocking_job *job) {
     job->waiter = self;
     job->generation = blorp_wait_arm(self);
-    blorp_blocking_submit(job);
+    blorp_blocking_submit(job, /* cancelled */ 0);
     blorp_fiber_park(self);
     assert(blorp_wait_outcome(self, job->generation) == BLORP_BLOCKING_COMPLETED);
 }

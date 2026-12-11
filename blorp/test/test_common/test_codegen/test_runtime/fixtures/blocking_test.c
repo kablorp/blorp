@@ -153,7 +153,7 @@ static void submit(struct blorp_fiber *self, struct probe_job *job, enum blorp_j
     job->job.kind = kind;
     job->job.waiter = self;
     job->job.generation = blorp_wait_arm(self);
-    blorp_blocking_submit(&job->job);
+    blorp_blocking_submit(&job->job, /* cancelled */ 0);
 }
 /* What a canceller that withdrew a job ends its wait with, as landing 5's cancelled code will: negative, so never the
  * pool's BLORP_BLOCKING_COMPLETED, and naming the wait, so a waiter that read an earlier wait's outcome fails. */
@@ -478,9 +478,15 @@ static int race(int count, int from_start) {
 
 /* The cap of FILE_READ jobs, each held at `go`, and then one bounded job, held too: the file reads hold the cap, so it
  * queues. With `uncapping`, the first then leaves the cap from its run, and the queued job takes its place and runs on
- * another helper while the first still waits. */
+ * another helper while the first still waits. With `signalling`, the last is a file read that a cancel reaches while
+ * it queues: the cancel is not lost, since its helper starts it with its cancel readable, and as a regular file's read
+ * it runs to its end. */
 static struct probe_job reads[BLORP_BLOCKING_BOUNDED_CAP + 1];
-static atomic_int reads_held, uncapping, uncap_now;
+static atomic_int reads_held, uncapping, uncap_now, signalling;
+static void note_cancel_at_start(struct blorp_blocking_job *job, int cancel) {
+    note_run(job, cancel);
+    atomic_store(&((struct probe_job *)job)->cancelled, readable(cancel));
+}
 static void held_read(struct blorp_blocking_job *job, int cancel) {
     note_run(job, cancel);
     atomic_fetch_add(&reads_held, 1);
@@ -492,8 +498,9 @@ static void held_read(struct blorp_blocking_job *job, int cancel) {
 }
 static void submit_read(struct task *task) {
     struct probe_job *const job = &reads[task->index];
-    submit(task->fiber, job, task->index < BLORP_BLOCKING_BOUNDED_CAP ? BLORP_JOB_FILE_READ : BLORP_JOB_BOUNDED,
-           task->index < BLORP_BLOCKING_BOUNDED_CAP ? held_read : await_go);
+    if (task->index < BLORP_BLOCKING_BOUNDED_CAP) submit(task->fiber, job, BLORP_JOB_FILE_READ, held_read);
+    else if (atomic_load(&signalling)) submit(task->fiber, job, BLORP_JOB_FILE_READ, note_cancel_at_start);
+    else submit(task->fiber, job, BLORP_JOB_BOUNDED, await_go);
     atomic_fetch_add(&submitted, 1);
     assert(await(job) == BLORP_BLOCKING_COMPLETED);
 }
@@ -515,7 +522,9 @@ static void *release_reads(void *argument) {
     (void)argument;
     while (atomic_load(&submitted) <= BLORP_BLOCKING_BOUNDED_CAP || atomic_load(&reads_held) < BLORP_BLOCKING_BOUNDED_CAP) sched_yield();
     struct probe_job *const queued = &reads[BLORP_BLOCKING_BOUNDED_CAP];
-    assert(has(&queued->job, BLORP_JOB_BOUNDED, BLORP_JOB_QUEUED) && !atomic_load(&queued->ran));
+    const enum blorp_job_kind kind = atomic_load(&signalling) ? BLORP_JOB_FILE_READ : BLORP_JOB_BOUNDED;
+    assert(has(&queued->job, kind, BLORP_JOB_QUEUED) && !atomic_load(&queued->ran));
+    if (atomic_load(&signalling)) assert(blorp_blocking_signal(&queued->job) && !blorp_blocking_signal(&queued->job));
     if (atomic_load(&uncapping)) {
         atomic_store(&uncap_now, 1);
         until(&queued->ran);
@@ -534,6 +543,7 @@ static int file_reads(int uncap) {
     run_carriers();
     pthread_join(controller, NULL);
     assert(atomic_load(&helpers_started) == BLORP_BLOCKING_BOUNDED_CAP + uncap);
+    assert(!atomic_load(&signalling) || atomic_load(&reads[BLORP_BLOCKING_BOUNDED_CAP].cancelled));
     return 0;
 }
 
@@ -839,6 +849,10 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "stale_cancel") == 0) return race(count, 1);
     if (strcmp(mode, "file_read_counts") == 0) return file_reads(0);
     if (strcmp(mode, "uncap_passes_place") == 0) return file_reads(1);
+    if (strcmp(mode, "signal_queued_read") == 0) {
+        atomic_store(&signalling, 1);
+        return file_reads(0);
+    }
     if (strcmp(mode, "cancel_before_uncap") == 0) return cancel_counted_read(1);
     if (strcmp(mode, "file_read_ignores_cancel") == 0) return cancel_counted_read(0);
     if (strcmp(mode, "helper_retires_after_idle") == 0) return retires_after_idle();

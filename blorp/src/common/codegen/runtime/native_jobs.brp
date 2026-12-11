@@ -32,14 +32,17 @@ import:
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio),
         SystemOperation
     ./audio: audio_direct_symbol
+    ./list: list_root_allocation
     ./system:
         BlockingJob(Bounded, Uncapped, FileRead),
+        ConsoleUse(NotConsoleUser, ConsoleRead, ConsoleLaunch),
+        CancelledReply(NoBytes, NothingYetByte),
         FileReadBody,
         NativeListTypes,
         SystemJob(InPlace, Blocking, FallibleBlocking, Timer, ClockReading, TcpReceiveOnFiber),
         UncappedJob(Unbounded, Cancellable),
         call_returns,
-        console_user,
+        console_use,
         file_read_body_symbol,
         job_body_runtime,
         system_job,
@@ -78,7 +81,7 @@ union NativeJobKind:
 private_create record NativeJob {
     native: CalledNative,
     kind: NativeJobKind,
-    console_user: Bool, -- waits for console admission before its job (choice 4)
+    console: ConsoleUse, -- whether it waits for console admission before its job (choice 4)
     call_returns: Bool, -- false for a fault, whose job ends the program
     shape: CallShape
 }
@@ -179,7 +182,7 @@ private pure func system_native_job(operation: SystemOperation, kind: NativeJobK
     {
         native = SystemCallNative(operation),
         kind = kind,
-        console_user = operation.console_user(),
+        console = operation.console_use(),
         call_returns = operation.call_returns(),
         shape = {
             parameters = signature.parameters,
@@ -203,7 +206,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
                     pure func(shape: CallShape) -> NativeJob: {
                         native = native,
                         kind = StopsWhenUnstarted(Uncapped(Unbounded)),
-                        console_user = False,
+                        console = NotConsoleUser,
                         call_returns = True,
                         shape = shape
                     }
@@ -213,7 +216,7 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
             Some({
                 native = native,
                 kind = StopsWhenUnstarted(Uncapped(Unbounded)),
-                console_user = False,
+                console = NotConsoleUser,
                 call_returns = True,
                 shape = { parameters = [StringParameter], results = [] }
             })
@@ -279,6 +282,17 @@ private pure func not_run_outcomes(kind: UncappedJob, error: String) -> String:
     ].join("\n")
 
 
+-- The C that gives a console read's `reply` in its success out-parameter,
+-- when a cancel ended its wait for admission so its job never ran (system.brp's
+-- ConsoleRead). read_input's tag is console.brp's.
+private pure func cancelled_reply_runtime(reply: CancelledReply, byte_list_type: String) -> String:
+    (count, tag) = match reply:
+        NoBytes: ("0", "")
+        NothingYetByte: ("1", "unread->values[0]=BLORP_TERMINAL_NOTHING_YET;unread->length=1;")
+
+    "${list_root_allocation(byte_list_type, "unread", count)}${tag}*result_0=unread;return BLORP_FS_SUCCEEDED;"
+
+
 -- The job's C: its struct, its run on a helper, and its `_call`. The run calls
 -- a Cancellable body with the cancel, a FileRead body with the job and then the
 -- cancel, and a bounded or unbounded native as its own body. The `_call` parks
@@ -323,19 +337,23 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
                 ""
             )
 
-    run = if job.console_user:
-        "blorp_task_run_console_job"
-    else:
-        "blorp_task_run_job"
+    run = match job.console:
+        NotConsoleUser: "blorp_task_run_job(task,&self.job)"
+        ConsoleRead(_): "blorp_task_run_console_read(task,&self.job)"
+        ConsoleLaunch: "blorp_task_run_console_launch(task,&self.job)"
 
     -- A job that fails softly writes its failure to its native's error, the
     -- last out-parameter: every network native's error is an Int.
     submit = match job.kind:
         StopsWhenUnstarted(_):
-            "${run}(task,&self.job);"
+            match job.console:
+                ConsoleRead(reply):
+                    "if(${run}==BLORP_BLOCKING_CANCELLED){${reply.cancelled_reply_runtime(lists.bytes)}}"
+                NotConsoleUser | ConsoleLaunch:
+                    "${run};"
         FailsWhenNotRun(kind):
             error = "result_${pointees.length() - 1}"
-            "const int64_t outcome=${run}(task,&self.job);\n${kind.not_run_outcomes(error)}"
+            "const int64_t outcome=${run};\n${kind.not_run_outcomes(error)}"
 
     -- A fault's job ends the program before the run returns, so its `_call` ends
     -- in abort() where another returns the job's result. The C compiler then
