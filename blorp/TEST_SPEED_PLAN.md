@@ -35,7 +35,8 @@ approved, and T8 is declined, with the move of CI to GitLab deferred. Both
 spikes ran that day, and he approved what they led to, D10 and D11, the
 same day: D10, D11's two runtime changes, more splits in `parallel` and
 per-thread allocation counts, and T5a, the formatter's corpus tests in
-parallel, have landed. T5b's design is next.
+parallel, have landed. [T5b's design](#t5b-design) is written, with its
+spike and its reviews, and waits for D12 to D16.
 
 ## Problem
 
@@ -1008,6 +1009,314 @@ change, alternating, 3 rounds; logs and binaries in
   items.map(check_source))`; without it the checker reports that it cannot infer
   the lambda's return type.
 
+#### T5b design
+
+Written on 2026-12-10, revised after the ergonomics and data-model reviews,
+which approve (a) and the names; Keith decides D12 to D16. The probes, the
+spike's two scratch commits as patches, and every log are in
+`build/candidates-2026-12-10/t5b/` of the main checkout; `probes/INDEX.txt`
+lists them.
+
+**Problem.** `run_suite_with` (`standard_library/test.brp:39`) runs each case
+in turn. A case is `(String, () -> Bool)`, and a pure function fits that type
+(probe `p01a`), so its purity is gone before the runner sees it.
+
+**What the checker allows,** each row a probe compiled with
+`blorp/build/blorp` at 6e186ea85:
+
+| Form | Probe | Result |
+| --- | --- | --- |
+| A pure function where `() -> Bool` is expected | `p01a` | accepted |
+| An impure function or lambda where `pure () -> Bool` is expected | `p01b`, `p01c` | rejected |
+| One name, two bodies, one per callback purity | `p02a` | "duplicate function name" |
+| An impure signature without a body, then the pure one | `p02b` | "expected an indented block" |
+| The same name from two modules, one per purity | `p02c` | "test is already imported" |
+| A trait implemented for a callable type | `p03`, `p03b` | parse errors |
+
+So `test("adds", adds)`, with the callback's type choosing how it runs, is
+not available, and each case restates its function's purity.
+
+**Options.**
+
+- **(a) A union per case,** recommended: one list in the author's order,
+  each case checked where it is written.
+- **(b) Two lists,** `pure_tests` and `tests` (`p07a`, `p07b`): a mixed suite
+  loses its order, and every consumer, the shards included, handles two.
+- **(c) Purity per suite** (`p08`): the 33 mixed `TESTS` suites of 333 would
+  split, or run their pure cases one at a time.
+
+**Code.** `test.brp:13` today:
+
+```blorp
+record TestSuite {
+    description: String,
+    tests: List[(String, () -> Bool)]
+}
+```
+
+After, as the spike has it, with the docstring planned for the landing:
+
+```blorp
+---
+One case of a `TestSuite`: its name, and a callback that returns `True` when
+it passes. A suite's pure tests run at once on the thread pool, so a
+`PureTest`'s callback must be pure; an `ImpureTest` runs alone, in its place
+in the suite. A pure function may be an `ImpureTest`; it then just runs alone.
+---
+union TestCase:
+    PureTest(String, pure () -> Bool)
+    ImpureTest(String, () -> Bool)
+
+
+record TestSuite {
+    description: String,
+    tests: List[TestCase]
+}
+
+
+-- A case once its suite's pure tests have run: a pure test's result, or an
+-- impure test still to run.
+private union Started:
+    Finished(String, Bool)
+    Waiting(String, () -> Bool)
+
+
+private pure func start(entry: TestCase) -> Started:
+    match entry:
+        PureTest(name, run): Finished(name, run())
+        ImpureTest(name, run): Waiting(name, run)
+```
+
+and `run_suite_with`'s loop (`test.brp:45`) becomes:
+
+```blorp
+    -- The pure tests run first, at once. The impure ones run here, in the
+    -- suite's order, so what each prints comes just before its line.
+    started: List[Started] = suite.tests.parallel(pure func(entries): entries.map(start))
+    var passed: Int = 0
+    var failed: Int = 0
+
+    for entry in started:
+        (name, result) = match entry:
+            Finished(name, result): (name, result)
+            Waiting(name, run): (name, run())
+
+        match result:
+            ...
+```
+
+- **`Started`, not a zip:** mapping the cases to `Option[Bool]` and zipping
+  with `suite.tests` relies on the two lists keeping one length; `Started`
+  carries each case through the map, so there is one list.
+- **The name in each variant:** a case is exactly one variant, so its name
+  is stored once.
+- **Not `Pure` and `Impure`:** the 7 test files that import the compiler's
+  `Purity(Pure, Impure)` could not import them too (`p04e`).
+- **No lint** for an `ImpureTest` of a pure function (`p04a`): running a
+  heavy case alone is a reason to write one.
+
+A real suite, `test/test_common/test_syntax/test_parse/test_int_comparisons.brp`,
+whose first test is impure only to print its failure:
+
+```blorp
+import:
+    test: TestSuite
+...
+    tests = [
+        (
+            "int.less_than accepts an ordinary comparison declaration",
+            test_less_than_label_is_accepted_with_its_span
+        ),
+        (
+            "constructor arguments do not configure Bool tags",
+            test_constructor_arguments_after_the_label_are_rejected
+        )
+    ]
+```
+
+After:
+
+```blorp
+import:
+    test: TestCase(PureTest, ImpureTest), TestSuite
+...
+    tests = [
+        ImpureTest(
+            "int.less_than accepts an ordinary comparison declaration",
+            test_less_than_label_is_accepted_with_its_span
+        ),
+        PureTest(
+            "constructor arguments do not configure Bool tags",
+            test_constructor_arguments_after_the_label_are_rejected
+        )
+    ]
+```
+
+**Mistakes.** Each is rejected at the callback; the first two, the usual
+slips, need better words (D14):
+
+```text
+p04b, an impure function in PureTest. Today:
+error: a pure callable type requires a pure function
+help: pass a pure function, or make the expected callable type impure
+Wanted:
+error: PureTest needs a pure callback, but 'test_x' is impure
+help: if it has side effects (printing, files, clock), wrap it in ImpureTest("name", test_x); otherwise mark it 'pure func'
+
+p04c, a lambda without `pure`. Today:
+error: pure callback requires a pure lambda
+help: write 'pure func' if the body is pure (purity is never inferred), or use a for loop for impure work
+Wanted:
+error: PureTest needs a 'pure func' lambda
+help: write 'pure func: ...' if the body is pure, or use ImpureTest("name", func: ...) if it is not
+
+p04d, today's tuple:
+error: list elements must have one type: element 1 is (String, pure () -> Bool), the expected List holds TestCase
+help: give every element the type TestCase
+```
+
+The checker cannot word these today. Calls carry a `CallbackOwner`
+(`check/callables.brp:91`), which already words a library callback as
+"map needs a pure function: x is impure" (`check/render.brp:1726`), but a
+constructor's arguments enter as plain expressions
+(`check/expressions.brp:3142`), and a lambda is admitted without its owner
+(`:2475`, `:6351`). The change is bounded: constructor fields get an owner
+and enter as callables, as call arguments do (`:1336`), and lambda
+admission receives the owner. Naming `ImpureTest` needs one more rule: the
+union's variant whose fields differ only in the callback's purity. The
+floor, if not: the docstring above, and a README table from each error to
+its fix.
+
+**Output and order.** A suite prints the same lines in the same order. Its
+pure tests run between the header and the first case line, so a slow one
+shows as a pause after the header; an impure test runs when the loop reaches
+it, so its output comes just before its line (`p04a`). A pure test cannot
+print: `print` and `allow Console:` are rejected in it (`p05a`, `p05b`).
+`debug.log` is pure: its lines reach stderr before the suite's, in no fixed
+order (`p05c`: first, second, third, fourth in one run; fourth first in the
+next). When a pure case crashes, the suite's earlier lines are lost: on a
+terminal, today's runner printed the passing cases before the stack
+overflow, and the spike's only the header (`p05d`, `p05e`). Written to a
+file, buffered as the driver's pipe is, both lost every line. The
+landing's README says all three.
+
+**Failure detail.** 247 of the component suites' 865 impure test
+functions grant only `Console`, to print a failure. Their 244 timed cases
+take 3.9 s (`tools/console_only_time.py`), so their cost is parallelism
+forgone and a false sign that they touch the world, not time. The README
+should show a pure test returning `Bool`, with `debug.log` for detail that
+names its case, since it is unordered.
+
+**Nesting and threads.** A pure test may run its own `parallel`: output and
+allocation counts are the same at `BLORP_THREADS` 1, 4 and unset (`p06`).
+Four copies of the formatter's program, the heaviest `parallel` user (T5a),
+ran at once, alternating the default pool with `BLORP_THREADS=3` each
+(`spike/oversubscribe/`, load 10 to 57):
+
+| Pool per copy | Round 1 | Round 2 | Round 3 |
+| --- | ---: | ---: | ---: |
+| One thread per core, 10 | 34.3 s | 43.3 s | 39.9 s |
+| 3 threads | 43.7 s | 52.5 s | 43.4 s |
+
+The capped pools lost every round; idle pool threads sleep after 64 spins
+(`blorp_join_idle`, `join.brp`). So the driver sets no `BLORP_THREADS`.
+
+**API surface.** New: `TestCase`, `PureTest`, `ImpureTest`, and
+`TestSuite.tests: List[TestCase]`. The rest stays, `run_suite_with`
+included, so the compiler's test entry (`prepare_test_entry`), which calls
+it by name, does not change. No serial mode: `BLORP_THREADS=1` runs every
+map in order, and a test that times itself needs `Clock`, so it is impure.
+
+**Migration,** on the spike's scratch branch:
+
+- 386 test files, 333 of them `TESTS` suites. The script
+  (`tools/test_cases.py`) counted 4,757 cases in `tests = [...]` lists:
+  2,781 pure and 1,976 impure (869 named functions, 1,107 lambdas).
+- It rewrote those and their imports from each callback's declaration,
+  then 419 cases built in functions and 44 `(String, () -> Bool)` types,
+  among them the shards' (`selection.brp:349`). By hand: 3 driver files and
+  5 suites in two tests' Strings.
+- Docs: `README.md`'s "Tests", and `standard_library/README.md`'s module
+  table and "Test registration".
+
+**Measurements,** on this Mac with other sessions' load. Each base program
+alone, a case's time the gap before its line (`spike/stamped-base/`, load
+10 to 11; the 3,642 component cases that ran):
+
+| Cases | Count | Time |
+| --- | ---: | ---: |
+| Pure | 2,775 | 7.2 s |
+| Impure | 867 | 64.9 s |
+| The formatter's corpus count lines | | 15.7 s |
+
+The impure time is in tests that load a program, which reads the library
+from disk: the checker's 30.3 s, the LSP's 12.5 s, ownership's 10.0 s.
+
+The spike's programs, diagnostics build, alternating, 3 rounds
+(`spike/programs/timing.txt`), same lines and one more allocation per suite:
+
+| Program | Base | Spike | Load |
+| --- | --- | --- | --- |
+| Checker, 927 cases | 26.9, 24.4, 21.8 s | 24.9, 25.8, 20.1 s | 5.2 to 11.5 |
+| Formatter, 94 cases | 17.4, 15.2, 13.3 s | 16.1, 15.1, 13.0 s | 4.9 to 9.8 |
+
+`make -C blorp test-target-components`, alternating, each run building every
+program, each passing 3,668 lines (`spike/make/`):
+
+| Shards | Base | Spike | Load |
+| --- | --- | --- | --- |
+| 4 | 92.5, 107.0, 95.8 s | 118.0, 102.9, 95.2, 167.7 s | 4.0 to 16.5 |
+| 1 | 176.5, 226.1, 204.7, 187.6 s | 150.6, 150.6, 171.2, 174.8 s | 3.0 to 7.5 |
+
+Measured alone, the parts do not differ: every program's run (`spike/all/`,
+same output), 54.1 and 58.1 s against 57.1 and 54.6 s; every compile and
+link (`spike/build/`), 79.1 against 79.0 s. The spike's lead at one shard is
+unexplained: a stamped pair puts 10 of its 13 s in the driver's build and
+the first group's, which T5b does not change, so I read it as load and the
+first-run check of new binaries (D4). Peak heap: every program within
+0.4 MB of the base's, except the formatter's, which follows its T5a schedule.
+
+So T5b alone saves about 1 s of `make test`: the slowest shard holds the
+checker's program, 31.4 s of cases of which 1.1 s are pure
+(`spike/stamped-base/split.txt`). The time is in impure tests (D16).
+
+**Cost ceilings.** `test.brp` at most 130 lines (95 today, the spike's
+126); tests at most +1,600 lines net (the spike's +1,530); a program's run
+at most one more allocation per suite, and its compile +0.1% (the
+checker's: 19,307,358 to 19,318,447, +0.06%). `self-compile-cost` should not
+move, since the compiler embeds `test.brp` only as text; the landing
+measures it.
+
+**Landing, if D12 approves.** One commit (rule 14, no shim): `test.brp`,
+every suite, the driver and both READMEs, after D14's change or with its
+floor. Tests: a `test_entry` fixture mixing both kinds, its impure case
+printing, with its exact output in `test_compile/control.brp`; must-fail
+fixtures for `p04b` and `p04c` with their messages. Gate: `make -C blorp
+test`.
+
+**Decisions for Keith.**
+
+- **D12. T5b as designed:** (a), migrating every suite in one landing, once
+  D14 is settled: now, for users' pure tests and readers who see which
+  tests touch the world; with T5c (D16), when it saves time here; or not
+  at all. Recommendation: with T5c; alone it saves about 1 s for 386
+  changed files.
+- **D13. The names** `TestCase`, `PureTest` and `ImpureTest`.
+  Recommendation: keep them; they state the contract and echo `pure`. The
+  ergonomics review weighed `Parallel` and `Serial`, which describe the
+  effect instead.
+- **D14. The helps for a callback in a constructor,** above, as a checker
+  change before T5b. Recommendation: yes, with the rule that names
+  `ImpureTest`. If declined, T5b lands with the floor.
+- **D15. Overloading by purity,** so that one `test` chooses the variant.
+  Recommendation: defer; it is a language feature, and only this API needs
+  it.
+- **D16. T5c, a candidate:** make the tests that load programs pure, so T5b
+  runs their 64.9 s at once. `load_program_with_sources` reads the working
+  directory and the disk; loading from given sources and the embedded
+  library instead is a loader change. Recommendation: a spike on the
+  checker's program.
+
 #### D11a results
 
 Each thread counts its allocations and bytes in a record of its own, made
@@ -1515,6 +1824,10 @@ D4 comes first, because it decides what T2 is worth. Keith declined it on
   program's `parallel` divides its work. **Keith, 2026-12-10: approved.**
   Since `self-compile-cost` cannot see runtime changes, both are measured
   with stage-2 compilers and `parallel` workloads.
+- **D12 to D16. T5b's design:** whether and when to migrate every suite to
+  `PureTest` and `ImpureTest`, their names, the checker's helps for a
+  callback in a constructor, overloading by purity, and T5c. They are in
+  [T5b design](#t5b-design).
 
 ## Scope and non-goals
 

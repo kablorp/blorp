@@ -571,8 +571,10 @@ done.
     with eight splits per thread; and D11a, per-thread allocation counts in
     diagnostics builds; and T5a, the formatter's corpus tests as `parallel`
     maps, 26.8 s to 7.6 s (the plan's "D11b", "D11a" and "T5a results").
-  - **Next:** T5b's design, a runner that runs a suite's pure cases in
-    parallel, with ergonomics and data-engineer reviews.
+  - **Waits on Keith:** D12 to D16, from T5b's design (the plan's "T5b
+    design"), a runner that runs a suite's pure cases in parallel. Alone it
+    saves about 1 s; the recommendation is to land it with T5c, which would
+    make the tests that load programs pure.
 
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as
