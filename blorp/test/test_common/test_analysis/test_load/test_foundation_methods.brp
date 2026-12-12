@@ -1,16 +1,27 @@
 import:
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
+    path: Path, join, parent, to_path
     test: TestSuite
+    ../../../../src/common/analysis/check/check: check
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages),
         SourceLoadFailure(LoadingFailed),
         load_program,
         load_program_with_sources
-    ../../../../src/common/syntax/source: ModuleId, ModuleSource, root_module_id
+    ../../../../src/common/syntax/source:
+        ModuleId,
+        ModuleKind(FoundationMethodsModule),
+        ModuleSource,
+        foundation_methods_module_id,
+        root_module_id
     ../../../support/loader_rows: absolute, module_of
 
 
--- The loader reads `_methods.brp` as the third foundation input. Library
+-- The loader reads `_library_prelude.brp` (falling back to `_methods.brp`
+-- during the bootstrap transition) as the third foundation input. Library
 -- modules receive its selections, so no module may import it, it is never an
 -- application root, and a module it imports cannot reach a library module
 -- that receives it.
@@ -21,6 +32,328 @@ private ROOT: String = "build/foundation-methods/main.brp"
 
 
 private IMPORT_CYCLE_HELP: String = "move the declarations both modules need into a third module that both import"
+
+
+private MINIMAL_BASE: String =
+    |type Int = builtin
+    |type UInt8 = builtin
+    |type Int32 = builtin
+    |type Float = builtin
+    |type Float32 = builtin
+    |type String = builtin
+    |type Void = builtin
+    |type List[t] = builtin
+    |
+    |fixed union Bool:
+    |    True
+    |    False
+    |
+    |union Option[a]:
+    |    Some(a)
+    |    None
+    |
+    |union Result[a, e]:
+    |    Ok(a)
+    |    Err(e)
+    |
+
+
+private MINIMAL_PRELUDE: String =
+    |import:
+    |    _base: Int, UInt8, Int32, Float, Float32, String, Void, List, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    |
+
+
+private pure func path_under(base: Path, relative: String) -> Path:
+    match relative.to_path():
+        Ok(rel): base.join(rel)
+        Err(_): base
+
+
+private func write_tree_file(
+    base: Path,
+    relative: String,
+    contents: String
+) -> Result[Path, String]:
+    full = base.path_under(relative)
+    _ ?= create_directories(full.parent()).map_err(pure func(_) -> String: "mkdir failed")
+    _ ?= write_text(full, contents).map_err(pure func(_) -> String: "write failed")
+    Ok(full)
+
+
+private func in_temp_dir(prefix: String, body: (Path) -> Result[Bool, String]) -> Bool:
+    allow Console, FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                False
+            Ok(tmp):
+                match with_temporary_directory(
+                    tmp,
+                    prefix,
+                    body,
+                    pure func(_: TemporaryDirectoryError) -> String: "tmp failed"
+                ):
+                    Ok(passed):
+                        passed
+                    Err(message):
+                        print_error(message)
+                        False
+
+
+func test_an_explicit_library_prelude_import_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        contents = "import:\n    _library_prelude: unused\n"
+
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [{ path = ROOT, contents = contents }],
+            None
+        ):
+            Err(LoadingFailed(failure)):
+                error = failure.diagnostic
+
+                (error.message == "_library_prelude cannot be imported explicitly")
+                    .and(
+                        (
+                            error.help
+                            == "remove this import; library modules receive its methods automatically"
+                        )
+                    )
+                    .and(
+                        (
+                            error.span
+                            == { source = root_module_id().module_source(), start = 12, end = 36 }
+                        )
+                    )
+            _:
+                False
+
+
+func test_the_library_prelude_module_is_not_an_application_root() -> Bool:
+    allow FileRead, Environment:
+        match load_program(
+            LIBRARY_ROOT + "/_library_prelude.brp",
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages
+        ):
+            Err(failure):
+                error = failure.diagnostic
+
+                (error.message == "foundation modules cannot be application roots")
+                    .and(
+                        (
+                            error.help
+                            == "choose an application module; foundation inputs come from the standard library"
+                        )
+                    )
+                    .and(
+                        (
+                            error.span
+                            == { source = root_module_id().module_source(), start = 0, end = 0 }
+                        )
+                    )
+            _:
+                False
+
+
+private func verify_library_prelude_disk_load(
+    dir: Path,
+    include_legacy_methods: Bool
+) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_tree_file(lib_dir, "_base.brp", MINIMAL_BASE)
+    _ ?= write_tree_file(lib_dir, "prelude.brp", MINIMAL_PRELUDE)
+
+    prelude_file ?= write_tree_file(
+        lib_dir,
+        "_library_prelude.brp",
+        |import:
+        |    _base: Bool()
+        |    bool: Bool methods
+        |
+    )
+
+    _: Void ?= if include_legacy_methods:
+        write_tree_file(lib_dir, "_methods.brp", "").map(pure func(_) -> Void: void)
+    else:
+        Ok(void)
+
+    _ ?= write_tree_file(
+        lib_dir,
+        "bool.brp",
+        |import:
+        |    _base: Bool(True, False)
+        |
+        |
+        |pure func flip(self: Bool) -> Bool:
+        |    match self:
+        |        True: False
+        |        False: True
+        |
+    )
+
+    _ ?= write_tree_file(
+        lib_dir,
+        "caller.brp",
+        |import:
+        |    _base: Bool(True, False)
+        |
+        |
+        |pure func inverted(flag: Bool) -> Bool:
+        |    flag.flip()
+        |
+    )
+
+    main_file ?= write_tree_file(
+        dir,
+        "main.brp",
+        |import:
+        |    caller: inverted
+        |
+        |
+        |func main() -> Int:
+        |    if inverted(True):
+        |        1
+        |    else:
+        |        0
+        |
+    )
+
+    match load_program(main_file.to_string(), LibraryDirectory(lib_dir.to_string()), NoPackages):
+        Err(failure):
+            Err("unexpected load error: ${failure.diagnostic.message}")
+        Ok(loaded):
+            expected_path = prelude_file.to_string()
+
+            row_ok = match loaded.sources.modules.get(
+                foundation_methods_module_id().module_number()
+            ):
+                Some(row): (row.path == expected_path).and(row.role == FoundationMethodsModule)
+                None: False
+
+            Ok(row_ok.and(check(loaded.program).is_ok()))
+
+
+func test_library_prelude_is_loaded_from_disk_without_methods_file() -> Bool:
+    in_temp_dir(
+        "blorp-library-prelude-",
+        func(dir: Path) -> Result[Bool, String]: verify_library_prelude_disk_load(dir, False)
+    )
+
+
+func test_library_prelude_wins_over_methods_file_when_both_exist() -> Bool:
+    in_temp_dir(
+        "blorp-library-prelude-both-",
+        func(dir: Path) -> Result[Bool, String]: verify_library_prelude_disk_load(dir, True)
+    )
+
+
+func test_library_prelude_override_wins_over_disk_methods_file() -> Bool:
+    allow FileRead, Environment:
+        override_path = LIBRARY_ROOT + "/_library_prelude.brp"
+
+        match load_program_with_sources(
+            ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            [
+                { path = ROOT, contents = "func main() -> Int:\n    0\n" },
+                { path = override_path, contents = "" }
+            ],
+            None
+        ):
+            Ok(loaded):
+                expected_path = absolute(override_path)
+
+                match loaded.sources.modules.get(foundation_methods_module_id().module_number()):
+                    Some(row):
+                        (row.path == expected_path)
+                            .and(row.role == FoundationMethodsModule)
+                            .and(row.contents == "")
+                    None:
+                        False
+            Err(_):
+                False
+
+
+private func verify_library_prelude_cycle(dir: Path) -> Result[Bool, String]:
+    lib_dir = dir.path_under("lib")
+    _ ?= write_tree_file(lib_dir, "_base.brp", MINIMAL_BASE)
+    _ ?= write_tree_file(lib_dir, "prelude.brp", MINIMAL_PRELUDE)
+
+    prelude_file ?= write_tree_file(
+        lib_dir,
+        "_library_prelude.brp",
+        |import:
+        |    _base: Bool()
+        |    bool: Bool methods
+        |
+    )
+
+    bool_file ?= write_tree_file(
+        lib_dir,
+        "bool.brp",
+        |import:
+        |    _base: Bool(True, False)
+        |    order: flag
+        |
+    )
+
+    order_source =
+        |import:
+        |    _base: Bool(True)
+        |
+        |
+        |pure func flag() -> Bool:
+        |    True
+        |
+
+    order_file ?= write_tree_file(lib_dir, "order.brp", order_source)
+
+    main_file ?= write_tree_file(
+        dir,
+        "main.brp",
+        |func main() -> Int:
+        |    0
+        |
+    )
+
+    match load_program(main_file.to_string(), LibraryDirectory(lib_dir.to_string()), NoPackages):
+        Err(failure):
+            error = failure.diagnostic
+            prelude_text = prelude_file.to_string()
+            bool_text = bool_file.to_string()
+            order_text = order_file.to_string()
+            rows = failure.sources.modules
+
+            match rows.module_of(order_text):
+                Some(id):
+                    order_length = order_source.byte_length()
+
+                    Ok(
+                        (error.message == "import cycle: ${prelude_text} -> ${bool_text} -> ${order_text} -> ${prelude_text}")
+                            .and(error.help == IMPORT_CYCLE_HELP)
+                            .and(
+                                (
+                                    error.span
+                                    == {
+                                        source = id.module_source(),
+                                        start = order_length,
+                                        end = order_length
+                                    }
+                                )
+                            )
+                    )
+                None:
+                    Ok(False)
+        Ok(_):
+            Ok(False)
+
+
+func test_library_prelude_cycle_names_library_prelude() -> Bool:
+    in_temp_dir("blorp-library-prelude-cycle-", verify_library_prelude_cycle)
 
 
 func test_an_explicit_methods_import_is_rejected() -> Bool:
@@ -134,6 +467,30 @@ func test_a_member_importing_a_receiving_module_closes_a_cycle() -> Bool:
 TESTS: TestSuite = {
     description = "the foundation methods module in the loader",
     tests = [
+        (
+            "an explicit _library_prelude import is rejected",
+            test_an_explicit_library_prelude_import_is_rejected
+        ),
+        (
+            "the _library_prelude module is not an application root",
+            test_the_library_prelude_module_is_not_an_application_root
+        ),
+        (
+            "_library_prelude is loaded from disk without _methods",
+            test_library_prelude_is_loaded_from_disk_without_methods_file
+        ),
+        (
+            "_library_prelude wins over _methods when both exist",
+            test_library_prelude_wins_over_methods_file_when_both_exist
+        ),
+        (
+            "a _library_prelude source override wins over _methods on disk",
+            test_library_prelude_override_wins_over_disk_methods_file
+        ),
+        (
+            "a _library_prelude member importing a receiving module closes a cycle",
+            test_library_prelude_cycle_names_library_prelude
+        ),
         ("an explicit methods import is rejected", test_an_explicit_methods_import_is_rejected),
         (
             "the methods module is not an application root",

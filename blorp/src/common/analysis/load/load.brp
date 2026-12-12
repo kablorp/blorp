@@ -67,7 +67,10 @@ private FOUNDATION_TYPES_PATH: String = "_base.brp"
 
 private FOUNDATION_PRELUDE_PATH: String = "prelude.brp"
 
-private FOUNDATION_METHODS_PATH: String = "_methods.brp"
+private FOUNDATION_LIBRARY_PRELUDE_PATH: String = "_library_prelude.brp"
+
+-- Temporary fallback until a seed that reads _library_prelude.brp is pinned.
+private LEGACY_FOUNDATION_METHODS_PATH: String = "_methods.brp"
 
 private LIBRARY_TEST_PATH: String = "test.brp"
 
@@ -178,6 +181,7 @@ private record LibraryContents {
     types_path: Path,
     prelude_path: Path,
     methods_path: Path,
+    legacy_methods_path: Path,
     test_path: Path
 }
 
@@ -236,7 +240,8 @@ private pure func directory_prefix(root: Path) -> String:
 private pure func root_contents(root: Path) -> Result[LibraryContents, PathError]:
     types_file ?= FOUNDATION_TYPES_PATH.to_path()
     prelude_file ?= FOUNDATION_PRELUDE_PATH.to_path()
-    methods_file ?= FOUNDATION_METHODS_PATH.to_path()
+    methods_file ?= FOUNDATION_LIBRARY_PRELUDE_PATH.to_path()
+    legacy_methods_file ?= LEGACY_FOUNDATION_METHODS_PATH.to_path()
     test_file ?= LIBRARY_TEST_PATH.to_path()
 
     Ok({
@@ -245,6 +250,7 @@ private pure func root_contents(root: Path) -> Result[LibraryContents, PathError
         types_path = path_ops.join(root, types_file),
         prelude_path = path_ops.join(root, prelude_file),
         methods_path = path_ops.join(root, methods_file),
+        legacy_methods_path = path_ops.join(root, legacy_methods_file),
         test_path = path_ops.join(root, test_file)
     })
 
@@ -430,7 +436,7 @@ pure func module_role(layout: LibraryLayout, path: Path) -> ModuleKind:
         FoundationTypesModule
     else if path == contents.prelude_path:
         FoundationPreludeModule
-    else if path == contents.methods_path:
+    else if (path == contents.methods_path).or(path == contents.legacy_methods_path):
         FoundationMethodsModule
     else:
         text = path.to_string()
@@ -1046,6 +1052,7 @@ private pure func import_diagnostic(
     importer_package: Option[String],
     target: ModuleKind,
     target_package: Option[String],
+    target_is_legacy_methods: Bool,
     span: Span
 ) -> Option[Diagnostic]:
     match target:
@@ -1058,10 +1065,15 @@ private pure func import_diagnostic(
                 )
             )
         FoundationMethodsModule:
+            name = if target_is_legacy_methods:
+                "_methods"
+            else:
+                "_library_prelude"
+
             Some(
                 diagnostic(
                     span,
-                    "_methods cannot be imported explicitly",
+                    "${name} cannot be imported explicitly",
                     "remove this import; library modules receive its methods automatically"
                 )
             )
@@ -1169,7 +1181,19 @@ private pure func import_allowed(
     else:
         None
 
-    match import_diagnostic(cursor.importer.role, importer_package, role, target_package, span):
+    target_is_legacy_methods: Bool = if role == FoundationMethodsModule:
+        path == layout_contents(cursor.layout).legacy_methods_path
+    else:
+        False
+
+    match import_diagnostic(
+        cursor.importer.role,
+        importer_package,
+        role,
+        target_package,
+        target_is_legacy_methods,
+        span
+    ):
         Some(error):
             Err(error)
         None:
@@ -1595,6 +1619,31 @@ private pure func layout_failure(error: LayoutError) -> LoadFailure:
             )
 
 
+-- Resolves `_library_prelude.brp`, falling back to `_methods.brp` while the
+-- repository still ships `_methods.brp` for the pinned seed.
+private func foundation_methods_path(layout: LibraryLayout, overrides: SourceOverrides) -> Path:
+    match layout:
+        LibraryLayout.Underlying(ReadFromEmbedded(contents), _):
+            if embedded_library_file(FOUNDATION_LIBRARY_PRELUDE_PATH).is_some():
+                contents.methods_path
+            else:
+                contents.legacy_methods_path
+        LibraryLayout.Underlying(ReadFromDirectory(contents), _):
+            sources = match overrides:
+                SourceOverrides.Underlying(entries): entries
+
+            if sources.contains(contents.methods_path.to_string()):
+                contents.methods_path
+            else if contents.methods_path.entry_kind() != Ok(None):
+                contents.methods_path
+            else if sources.contains(contents.legacy_methods_path.to_string()):
+                contents.legacy_methods_path
+            else if contents.legacy_methods_path.entry_kind() != Ok(None):
+                contents.legacy_methods_path
+            else:
+                contents.methods_path
+
+
 private func load_input(
     root_path: String,
     root: Path,
@@ -1636,7 +1685,7 @@ private func load_input(
         ),
         designated(
             foundation_methods_module_id(),
-            foundation.methods_path,
+            layout.foundation_methods_path(overrides),
             FoundationMethodsModule
         )
     ]
