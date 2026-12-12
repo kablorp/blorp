@@ -2070,6 +2070,9 @@ reserved for future operations).
   constant initializers, and inside pure `concurrent:` tasks (an `allow` block may
   wrap a `concurrent:` block, or a pure task needs none). An impure task's
   `allow` and `disallow` follow these rules as any line of its block does.
+  A rejected task scope reports "`allow` cannot be used in a pure
+  `concurrent:` task", or the same message for `disallow`, with help to move
+  the scope outside the block.
 - **Higher-order and trait propagation**: the checker tracks required permissions
   through function values, closures, constants, records/unions carrying callables,
   generic functions, and trait implementations, and reports the full call chain

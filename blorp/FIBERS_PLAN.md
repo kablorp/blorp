@@ -1455,11 +1455,91 @@ brief's §1 to §3; split from 5d, see "5d's split").
     invariant rather than retrying, and clamp `blorp_thread_stack_bytes`
     to between PTHREAD_STACK_MIN and a real ceiling. Today a huge stack
     limit gives every fiber that stack, and one near 2^64 wraps the size;
-  - `permissions.brp` takes every scheduler call's closure from argument
-    1. That is right for `simulate`, the only one today, but a new
-    scheduler call would get an empty summary. State each operation's
-    closures in one exhaustive function before `first:`'s race adds one.
-    Its rejection message should say "a pure `concurrent:` task".
+  - Scheduler permission flows are implemented on
+    `codex/scheduler-closure-permissions` (not yet landed; results below).
+    `permissions.brp` states each operation's flows exhaustively instead of
+    taking every scheduler call's closure from argument 1. Its rejection
+    message identifies "a pure `concurrent:` task".
+
+**Scheduler closure prerequisite results (2026-12-11).** The bounded
+change on `codex/scheduler-closure-permissions` starts from `96fef89c3`.
+The existing `seed_builtin_permissions` now matches every runtime operation
+exhaustively. `BUILTIN_SIMULATE.param_flows` is the sole declaration of its
+callback invocation and returned-value provenance, consumed through the
+existing `apply_param_flows` engine. Scheduler authority activates operand
+summaries, without another `simulate` whitelist. There is no new record,
+operation table or parallel list of closure positions. This does not add
+`first:` or change runtime clocks or stacks.
+
+The shortest feedback loop is the checker permissions TestSuite, including
+exact pure-task diagnostics and named, forwarded and returned callbacks.
+Deleting `simulate` from the authoritative operation match must fail
+exhaustiveness checking. Before implementation, the fixed-input self-compile
+ceilings are set at +0.10% allocations and peak heap and +0.30% retired
+instructions, using three matched rounds against `96fef89c3`. The estimated
+production growth ceiling is +60 lines, with necessary test growth reported
+separately (initial target +180). Exceeding the production estimate triggers
+a growth audit; code must not be compressed to fit it. Raw evidence stays in
+`build/scheduler-closure-permissions/`.
+
+- **Functional evidence.** The valid callback fixtures pass against both the
+  base and candidate; only the expected pure-task diagnostic case fails in
+  the baseline red run (1/25). The candidate checker suite passes 25/25 under
+  ASan/UBSan with strict accounting. Named and forwarded callbacks require
+  their permissions at invocation; returned callables, including one stored
+  in a record, retain their permissions without invoking them early. Removing
+  the `ConcurrencySimulate` arm from the exhaustive lookup makes compilation
+  fail with `non-exhaustive match` and help naming `ConcurrencySimulate(_)`.
+  The source was restored byte for byte after that bite.
+- **Fresh owning gates.** `make -C blorp compiler` succeeds. The ordinary
+  `test-target-components` gate passes 31/31 tests: checker permissions 25,
+  runtime effects 5 and whole-library permission audit 1; all three directory
+  groups have balanced strict accounting and no leaks. `make -C blorp
+  format-check` and `git diff --check` pass. The diagnostic compiler SHA256
+  and tested-source hashes are in `test-provenance.json`; full logs are in
+  `compiler-build.log`, `owning-suites.log` and `format-check.log` beside it.
+- **Size and review.** Production grows by 59 lines: 45 constructor imports
+  needed by the exhaustive match and 14 lines of dispatch, flow and comments.
+  Tests grow by 79 lines, reported separately from documentation. These stay
+  within the original estimates without a correction. Independent code and
+  diagnostic review reports no findings.
+
+**Matched self-compile cost.** Measured base
+`96fef89c36d445314cc39e59b7fd9b3ffe3165e0`, candidate
+`a1019cd41a3eb409b6acc902e93982d37848f580`, using the unmodified
+`blorp/scripts/self-compile-cost` tool. Both sides were built from the same
+pinned seed `43e2a3e1f6f4`, at `-O2`, on Apple M4 / arm64 macOS 26.7.1 with
+Apple Clang 21.0.0. Each row uses three normal runs per side for the instruction
+median and one strict diagnostic run per side for allocations and peak heap.
+The fixed input is the base's compiler source and library. Own-source growth
+also includes parsing and checking the additional source above; its rows are
+reported separately from the fixed-input ceilings. No runtime or C-emission
+logic changes, so stage-2 rows are not required.
+
+| Workload / metric | Base | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | 16,415,248 | 16,415,248 | 0.0000% |
+| Fixed-input peak heap (bytes) | 232,712,478 | 232,712,478 | 0.0000% |
+| Fixed-input instructions (median of 3) | 17,929,229,326 | 17,914,646,393 | -0.0813% |
+| Own-source allocations | 16,415,248 | 16,430,970 | +0.0958% |
+| Own-source peak heap (bytes) | 232,712,477 | 232,759,530 | +0.0202% |
+| Own-source instructions (median of 3) | 17,914,035,212 | 17,931,368,852 | +0.0968% |
+
+All fixed-input ceilings pass. The small instruction difference is not a
+speedup claim. Fixed-input C is byte-identical, SHA256 prefix
+`19f93fc7c6ee4b9f` on both sides. The final amendment after measurement changes
+only this plan's results, with production and test sources unchanged.
+
+```sh
+blorp/scripts/self-compile-cost \
+  96fef89c36d445314cc39e59b7fd9b3ffe3165e0 \
+  a1019cd41a3eb409b6acc902e93982d37848f580 \
+  --rounds 3 --output build/scheduler-closure-permissions/cost
+```
+
+The raw samples, emitted C and `report.txt` are under that output directory;
+`cost-run.log` records the build identities and summary. Landing runs the
+broader gates through `scripts/land`, per `blorp/AGENTS.md`.
 
 **5f. Cancellable natives.**
 - **Contents:**

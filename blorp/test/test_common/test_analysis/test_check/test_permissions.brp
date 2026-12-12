@@ -929,6 +929,74 @@ func test_simulate_needs_its_bodys_permissions_at_the_call() -> Bool:
         )
 
 
+-- A wrapper must invoke the scheduler body's permissions at its caller, and
+-- returning a callable must carry its permissions without invoking it early.
+func test_simulate_preserves_forwarded_and_returned_callable_permissions() -> Bool:
+    header =
+        |import:
+        |    first: simulate
+        |
+        |record Work { run: () -> Void }
+        |
+        |func forward(body: () -> t) -> t:
+        |    simulate(7, body)
+        |
+        |func noisy() -> Int:
+        |    print("hello")
+        |    3
+        |
+        |pure func make_work() -> Work:
+        |    { run = func(): print("later") }
+        |
+
+    named_bad = header + "func main() -> Int:\n    forward(noisy)\n"
+    named_ok = header + "func main() -> Int:\n    allow Console:\n        forward(noisy)\n"
+
+    returned_prefix = (
+        header
+        + "func main() -> Int:\n    work = simulate(7, pure func() -> Work: make_work())\n"
+    )
+
+    result_unused = returned_prefix + "    0\n"
+    result_bad = returned_prefix + "    callback = work.run\n    callback()\n    0\n"
+
+    result_ok = (
+        returned_prefix
+        + "    callback = work.run\n    allow Console:\n        callback()\n    0\n"
+    )
+
+    callback_prefix = (
+        header
+        + "func main() -> Int:\n    callback = simulate(7, pure func() -> () -> Void: func(): print(\"later\"))\n"
+    )
+
+    callback_bad = callback_prefix + "    callback()\n    0\n"
+    callback_ok = callback_prefix + "    allow Console:\n        callback()\n    0\n"
+
+    accepts(named_ok)
+        .and(accepts(result_unused))
+        .and(accepts(result_ok))
+        .and(accepts(callback_ok))
+        .and(
+            rejects(named_bad, [
+                "`forward` requires permission `Console`, which is not allowed here",
+                "help: wrap this call in `allow Console:`"
+            ])
+        )
+        .and(
+            rejects(result_bad, [
+                "requires permission `Console`, which is not allowed here",
+                "help: wrap this call in `allow Console:`"
+            ])
+        )
+        .and(
+            rejects(callback_bad, [
+                "requires permission `Console`, which is not allowed here",
+                "help: wrap this call in `allow Console:`"
+            ])
+        )
+
+
 -- 8. Traits, generics, TraitDefault, MethodCallable, mutual recursion, @tail_recursive
 
 func test_traits_generics_method_callable_defaults_and_recursion() -> Bool:
@@ -1060,6 +1128,7 @@ func test_placement_bans_library_pure_and_concurrent_task() -> Bool:
     pure_fn = "pure func bad() -> Int:\n    allow Console:\n        0\nfunc main() -> Int:\n    bad()\n"
     pure_lam = "func main() -> Int:\n    f = pure func() -> Int:\n        allow Console:\n            0\n    f()\n"
     task_allow = "func main() -> Int:\n    concurrent:\n        a = allow Console:\n            1\n        b = 2\n    a + b\n"
+    task_disallow = "func main() -> Int:\n    allow Console:\n        concurrent:\n            a = disallow Console:\n                1\n            b = 2\n        a + b\n"
 
     (rejects_containing(
         root_uses_lib,
@@ -1083,8 +1152,14 @@ func test_placement_bans_library_pure_and_concurrent_task() -> Bool:
         )
         .and(
             rejects(task_allow, [
-                "error: `allow` cannot be used in a `concurrent:` task",
+                "error: `allow` cannot be used in a pure `concurrent:` task",
                 "help: move `allow` outside the `concurrent:` block"
+            ])
+        )
+        .and(
+            rejects(task_disallow, [
+                "error: `disallow` cannot be used in a pure `concurrent:` task",
+                "help: move `disallow` outside the `concurrent:` block"
             ])
         )
 
@@ -2066,6 +2141,10 @@ TESTS: TestSuite = {
         (
             "simulate needs its body's permissions at the call and none of its own",
             test_simulate_needs_its_bodys_permissions_at_the_call
+        ),
+        (
+            "simulate preserves forwarded and returned callable permissions",
+            test_simulate_preserves_forwarded_and_returned_callable_permissions
         ),
         (
             "traits, generics, TraitDefault, returned lambdas, scoped trait calls, and recursion",
