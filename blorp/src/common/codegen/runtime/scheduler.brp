@@ -159,13 +159,24 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_kernel_lock lock; /* guards `queued` */
         |    struct blorp_task_queue queued;
         |    struct blorp_idle idle;        /* where the carrier waits when nothing is ready */
-        |} blorp_inbox={BLORP_KERNEL_LOCK_INITIALIZER,{NULL,NULL},BLORP_IDLE_INITIALIZER};
+        |} blorp_inbox={.lock=BLORP_KERNEL_LOCK_INITIALIZER};
+        |static pthread_once_t blorp_inbox_once=PTHREAD_ONCE_INIT;
         |/* The task whose fiber is running on this thread; NULL on a thread's own context. Between the fibers a loop runs, its
         |   scheduler's carrier task. */
         |static _Thread_local struct blorp_task *blorp_task_running;
         |static void blorp_scheduler_broken(const char *rule){
         |fprintf(stderr,"error: scheduler invariant broken: %s\n",rule);
         |abort();
+        |}
+        |/* Scope constructors publish the inbox before any fiber can run, including run_started's pass before beside.
+        |   Real and simulated roots share it; once-published initialization preserves completions queued before a wait. */
+        |static void blorp_inbox_start(void){
+        |const char *step=NULL;
+        |const int code=blorp_idle_start(&blorp_inbox.idle,&step);
+        |if(code!=0)blorp_fiber_fail(step,code,NULL);
+        |}
+        |static void blorp_inbox_require_ready(void){
+        |if(pthread_once(&blorp_inbox_once,blorp_inbox_start)!=0)blorp_scheduler_broken("inbox initialization failed");
         |}
         |static void blorp_task_queue_push(struct blorp_task_queue *queue,struct blorp_task *task){
         |task->next=NULL;
@@ -348,6 +359,7 @@ SCHEDULER_RUNTIME: String =
         |/* Opens a block's scope, on its opener's scheduler. Off a fiber it is an outermost scope of the real scheduler, whose
         |   wait makes the calling thread the carrier. */
         |void blorp_scope_open(struct blorp_scope *scope){
+        |blorp_inbox_require_ready();
         |struct blorp_task *const parent=blorp_task_running;
         |if(parent==NULL){
         |blorp_scheduler_require_idle();
@@ -780,6 +792,7 @@ SCHEDULER_RUNTIME: String =
         |   innermost open scope, so a cancelled caller opens it cancelled, and the body starts cancelled (FIBERS_PLAN.md,
         |   "Cancellation"); off one it is outermost, so choice 1's check applies. */
         |void blorp_root_open(struct blorp_scope *root,struct blorp_scheduler *scheduler){
+        |blorp_inbox_require_ready();
         |struct blorp_task *const caller=scheduler->carrier;
         |*root=(struct blorp_scope){.scheduler=scheduler};
         |if(caller==NULL)blorp_scheduler_require_idle();

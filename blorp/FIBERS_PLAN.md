@@ -1541,6 +1541,134 @@ The raw samples, emitted C and `report.txt` are under that output directory;
 `cost-run.log` records the build identities and summary. Landing runs the
 broader gates through `scripts/land`, per `blorp/AGENTS.md`.
 
+**Monotonic waits and stack bounds prerequisite (2026-12-11; validated 2026-12-12).**
+The bounded change on `codex/monotonic-fiber-waits` starts from `a773c6b60`,
+keeping the permission prerequisite as its parent. Every idle condition is
+initialized before publication; the scheduler's shared inbox uses its own
+one-time startup before any fiber can run or submit a helper job. Linux
+conditions use `CLOCK_MONOTONIC`; macOS uses the relative condition wait,
+recomputing time left against one monotonic deadline after spurious wakes.
+Unexpected clock/wait errors are runtime invariant failures. The shared
+8 MiB stack cap becomes a real ceiling for finite stack limits too, with the
+platform's minimum rounded up and selected sizes rounded down to whole pages.
+
+The regression loop is the ordinary fiber/scheduler runtime TestSuites,
+using approved syscall wrappers to inject wall-clock steps, spurious wakes,
+errors and resource-limit extremes. macOS and Linux runs, sanitized and
+optimized, precede review. Resource hypotheses are wall-clock-independent
+duration waits and bounded stack reservations, with no speedup claim.
+Before implementation, fixed-input self-compile ceilings are +0.10% for
+allocations/peak heap and +0.30% retired instructions, three matched rounds
+against `a773c6b60`, with stage-2 rows reported for the runtime change. The
+estimated production ceiling is +130 lines; tests initially target +260,
+with necessary growth reported separately. Growth beyond the production
+estimate triggers an audit rather than compressed formatting. Raw evidence
+stays in `build/monotonic-fiber-waits/`.
+
+**Implementation and integration evidence.** The scheduler inbox is initialized
+by both scope constructors (`blorp_scope_open` and `blorp_root_open`), before
+any fiber can submit a job. Review found that carrier-loop-only startup missed
+the mixed block's `blorp_scope_run_started` entry. A fresh-process regression
+observes a helper notification before the enclosing wait; restoring the old
+startup placement makes it fail. Both README stack descriptions now state
+the 8 MiB ceiling.
+
+The focused macOS runtime suites pass 47 fiber and 57 scheduler cases, using
+their ordinary runtime probes under ASan/UBSan and optimized C. The outer
+strict run reports 7,067 allocations and releases with no leaks. Clock and
+wait error injection, fractional and maximum deadlines, spurious wakes,
+spin-budget consumption, zero and negative waits, and extreme stack limits
+have separate oracles. Moving the deadline anchor back after spinning makes
+the spin regression fail. The fresh compiler build succeeds on macOS and
+Linux arm64 from the pinned seed.
+
+The normal macOS platform gate passed 856 cases and found one fixture build
+failure: the blocking probe still wrapped the absolute Darwin wait after
+production switched to its relative API. Its wrapper now follows the same
+platform choice, preserving the retirement interleavings. The owning suite
+then passes 29/29, as does the exact base runtime and fixture with the same
+host compiler. Linux's first platform run found one new stack-test assumption:
+its aarch64 `PTHREAD_STACK_MIN` is 131,072, above the simulated 64 KiB page.
+Production already respected that minimum. The corrected oracle combines
+minimum and alignment bounds with an upper bound of minimum plus one page,
+requiring the first valid page boundary. Final focused reruns are recorded
+below when complete; neither initial platform failure is reported as green.
+
+Production grows by 63 lines, below the +130 estimate; tests grow separately
+by 336 lines versus the initial +260 target. The extra tests cover invariant
+error paths, startup ordering, platform-specific wrappers and the minimum's
+page rounding. This is necessary correctness coverage, without a production
+budget correction or compressed formatting. Independent review approved the
+production change, startup correction and two platform fixture corrections.
+Raw logs and source/probe identities are under the evidence directory above.
+
+**Final platform reruns.** The reviewed fixture corrections pass the ordinary
+runtime suites: macOS Clang fiber 47/47; Linux arm64 Clang fiber 47/47; Linux
+arm64 GCC fiber 47/47 and scheduler 57/57. Their strict outer wrappers report
+3,115, 3,119 and 7,079 allocations/releases respectively, with no leaks.
+The normal Linux arm64 ThreadSanitizer gate passes 91/91 (fiber 8, scheduler
+22, blocking 24, exit 1, pool 36), without warnings or skips. This is an
+aarch64 run, not the CI x86_64 job. The final fiber and blocking fixture
+hashes match between host and container. The earlier platform failures are
+resolved by these focused owning reruns; the complete platform gates were
+not repeated.
+
+The Linux run uses Ubuntu 26.04.1 / Linux 7.0.14-linuxkit aarch64, Clang
+21.1.8 and GCC 15.2.0, with existing CI image
+`sha256:f553a29af9694530e57799b18d267f339a89dc25889a8a55154832a09340fa18`.
+Both native builds use seed `43e2a3e1f6f4` and the repository's normal
+Makefile/compiler recipes. The platform driver ran with
+`make -C blorp test-e2e-platform`; the final focused wrappers call the
+existing public fiber and scheduler TestSuites and their unchanged probe
+entrypoints. Linux's race check ran `make -C blorp test-runtime-tsan`.
+Full commands, compiler/fixture hashes and logs are in
+`linux-final-provenance.txt`, `final-fixture-hashes.txt`,
+`mac-fiber-final.log`, `linux-clang-focused-final.log`,
+`linux-gcc-focused-final.log` and `linux-arm64-tsan.log`.
+
+**Matched self-compile cost (2026-12-12).** The unmodified
+`blorp/scripts/self-compile-cost` measured base
+`a773c6b60945c60fb63ca3d7705de38afd883ffc` and candidate
+`6667881ac56870d87de213e37ffd5317f2ea7d0c`, serially on Apple M4 / arm64
+macOS 26.7.1 (25G241), using Apple Clang 21.0.0 and `-O2`. Each side was
+built from the same pinned seed `43e2a3e1f6f4` by the normal Makefile recipes;
+the fixed input is the base's compiler source and standard library. Each
+instruction row is the median of three normal runs per side, alternating
+order, and each allocation/peak row is one strict diagnostic run per side.
+Stage 2 links the fixed-input C emitted by each stage-1 compiler and measures
+those binaries on the same input. No other task ran native builds or tests
+during measurement.
+
+| Workload / metric | Base | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | 16,430,970 | 16,430,970 | 0.0000% |
+| Fixed-input peak heap (bytes) | 232,757,799 | 232,757,799 | 0.0000% |
+| Fixed-input instructions (median of 3) | 17,934,743,889 | 17,935,507,388 | +0.0043% |
+| Own-source allocations | 16,430,970 | 16,431,033 | +0.0004% |
+| Own-source peak heap (bytes) | 232,757,798 | 232,762,489 | +0.0020% |
+| Own-source instructions (median of 3) | 17,926,664,693 | 17,929,498,945 | +0.0158% |
+| Stage-2 allocations | 16,430,970 | 16,430,970 | 0.0000% |
+| Stage-2 peak heap (bytes) | 232,757,802 | 232,757,802 | 0.0000% |
+| Stage-2 instructions (median of 3) | 17,961,718,898 | 17,969,639,728 | +0.0441% |
+
+The fixed-input ceilings pass without a correction. Own-source and stage-2
+rows are reported separately; these small instruction differences are not a
+speed claim. Fixed-input C is byte-identical in both stages, SHA256
+`27c95c7d9c5c27c571d554fb8d1da3032e8d213e3daf3abfda7fd02c5b1f9cdd`.
+
+```sh
+blorp/scripts/self-compile-cost \
+  a773c6b60945c60fb63ca3d7705de38afd883ffc \
+  6667881ac56870d87de213e37ffd5317f2ea7d0c \
+  --rounds 3 --stage2 --output build/monotonic-fiber-waits/cost
+```
+
+The raw samples, emitted C and `report.txt` remain in that output directory;
+`cost-run.log` records the build and measurement sequence. The amendment after
+this measurement changes only this plan's results. Production and tests are
+unchanged from the measured and validated candidate. The prerequisites are
+committed on their branches; neither has landed or been pushed.
+
 **5f. Cancellable natives.**
 - **Contents:**
   - the cancel path's withdrawal and the per-native table's `capture` and

@@ -74,7 +74,11 @@ static int probe_pthread_mutex_lock(pthread_mutex_t *mutex) {
     return pthread_mutex_lock(mutex);
 }
 static int probe_pthread_cond_timedwait(pthread_cond_t *wake, pthread_mutex_t *mutex, const struct timespec *deadline) {
+#if defined(__APPLE__)
+    const int result = pthread_cond_timedwait_relative_np(wake, mutex, deadline);
+#else
     const int result = pthread_cond_timedwait(wake, mutex, deadline);
+#endif
     const int reached = result == ETIMEDOUT ? atomic_fetch_add(&deadlines_reached, 1) + 1 : 0;
     while (result == ETIMEDOUT && reached >= first_held_deadline && atomic_load(&holding_deadlines)) sched_yield();
     gave_up = result == ETIMEDOUT;
@@ -117,7 +121,11 @@ static int probe_pthread_cond_init(pthread_cond_t *wake, const pthread_condattr_
 #define pipe probe_pipe
 #define pthread_mutex_lock probe_pthread_mutex_lock
 #define pthread_mutex_unlock probe_pthread_mutex_unlock
+#if defined(__APPLE__)
+#define pthread_cond_timedwait_relative_np probe_pthread_cond_timedwait
+#else
 #define pthread_cond_timedwait probe_pthread_cond_timedwait
+#endif
 #define pthread_cond_init probe_pthread_cond_init
 
 #include "thread_runtime.c"
@@ -130,7 +138,11 @@ static int probe_pthread_cond_init(pthread_cond_t *wake, const pthread_condattr_
 #undef pipe
 #undef pthread_mutex_lock
 #undef pthread_mutex_unlock
+#if defined(__APPLE__)
+#undef pthread_cond_timedwait_relative_np
+#else
 #undef pthread_cond_timedwait
+#endif
 #undef pthread_cond_init
 #include "carrier_harness.h"
 

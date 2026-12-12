@@ -1,13 +1,13 @@
--- What the runtime's own threads and fibers share: a stack of the main
--- thread's size, with a guard below it, and the pause of a spinning wait. Pool
--- threads (JOIN_RUNTIME) and fibers (FIBER_RUNTIME) follow it, so a function
--- that runs on the main thread does not overflow on either
+-- What the runtime's own threads and fibers share: the main thread's stack
+-- limit bounded by the platform minimum and 8 MiB, a guard below it, and the
+-- pause of a spinning wait. Pool threads (JOIN_RUNTIME) and fibers
+-- (FIBER_RUNTIME) follow this shared stack policy
 -- (CONCURRENCY_PLAN.md, "Stack overflow"). It comes before the fragments that
 -- use it. It is the stack part then the pause, byte for byte.
 THREAD_RUNTIME: String = THREAD_STACK_RUNTIME + THREAD_PAUSE_RUNTIME
 
 
--- A stack of the main thread's size, with a guard below it. It ends without a
+-- A bounded stack following the main thread's limit, with a guard below it. It ends without a
 -- line break: the pause after it starts with one.
 private THREAD_STACK_RUNTIME: String =
     raw
@@ -15,25 +15,38 @@ private THREAD_STACK_RUNTIME: String =
         |#include <limits.h>
         |#include <stddef.h>
         |#include <stdint.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
         |#include <sys/resource.h>
         |#include <unistd.h>
-        |/* A stack's size when RLIMIT_STACK is unlimited or unreadable: the 8 MiB Linux and macOS give the main thread. */
+        |/* The maximum runtime stack, also used when RLIMIT_STACK is unlimited or unreadable. */
         |#define BLORP_THREAD_STACK_CAP_BYTES ((size_t)8<<20)
         |/* Guard below each pool thread's and fiber's stack, so running out of stack faults instead of writing into other
         |   memory (CONCURRENCY_PLAN.md, "Stack overflow"). It catches a frame up to this size. A larger frame steps over it
         |   unless the C build probes the stack, as the README's build commands do: -fstack-clash-protection on Linux, and
-        |   -fstack-check with Apple's clang. A multiple of every supported page size, 4 KiB and Apple's 16 KiB. */
+        |   -fstack-check with Apple's clang. A multiple of supported 4 KiB, Apple's 16 KiB and Linux's 64 KiB pages. */
         |#define BLORP_THREAD_GUARD_BYTES ((size_t)64<<10)
-        |/* The main thread's stack size, so deep recursion does not overflow on a pool thread or a fiber where it would
-        |   not on the main one: macOS gives secondary threads 512 KiB by default. Never less than PTHREAD_STACK_MIN, a
-        |   thread's least, which pthread_attr_setstacksize would refuse, and a whole number of pages, as macOS requires. */
+        |/* A runtime stack follows the main thread's limit, bounded by the minimum and 8 MiB. Round the minimum upward
+        |   before rounding a chosen size down, since a Linux page can exceed PTHREAD_STACK_MIN. Clamp before any guard
+        |   is added, so an extreme finite RLIMIT_STACK cannot wrap a fiber mapping's size. */
+        |static void blorp_thread_stack_broken(void){
+        |fputs("error: system stack minimum or page size cannot fit the runtime stack ceiling\n",stderr);
+        |abort();
+        |}
         |static size_t blorp_thread_stack_bytes(void){
         |struct rlimit limit;
         |size_t bytes=BLORP_THREAD_STACK_CAP_BYTES;
-        |if(getrlimit(RLIMIT_STACK,&limit)==0&&limit.rlim_cur!=RLIM_INFINITY&&limit.rlim_cur<=SIZE_MAX)bytes=(size_t)limit.rlim_cur;
-        |if(bytes<(size_t)PTHREAD_STACK_MIN)bytes=(size_t)PTHREAD_STACK_MIN;
+        |if(getrlimit(RLIMIT_STACK,&limit)==0&&limit.rlim_cur!=RLIM_INFINITY&&limit.rlim_cur<(rlim_t)bytes)bytes=(size_t)limit.rlim_cur;
+        |size_t minimum=(size_t)PTHREAD_STACK_MIN;
         |const long page=sysconf(_SC_PAGESIZE);
-        |return page>0?bytes-bytes%(size_t)page:bytes;
+        |if(page<=0||(uintmax_t)page>BLORP_THREAD_STACK_CAP_BYTES||minimum>BLORP_THREAD_STACK_CAP_BYTES)blorp_thread_stack_broken();
+        |const size_t page_bytes=(size_t)page;
+        |minimum+=(page_bytes-minimum%page_bytes)%page_bytes;
+        |const size_t maximum=BLORP_THREAD_STACK_CAP_BYTES-BLORP_THREAD_STACK_CAP_BYTES%page_bytes;
+        |if(minimum>maximum)blorp_thread_stack_broken();
+        |if(bytes<minimum)bytes=minimum;
+        |if(bytes>maximum)bytes=maximum;
+        |return bytes-bytes%page_bytes;
         |}
 
 

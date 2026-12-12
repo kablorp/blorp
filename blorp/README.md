@@ -1580,8 +1580,8 @@ runs, the calling thread included: one per online processor when it is unset
 or empty, none beside the caller for `1`, and at most 64. Any other value
 stops the program before it runs any of its code, with
 `error: BLORP_THREADS must be a positive integer or unset` and status 1. A
-pool thread's stack is the main thread's size, so pure recursion that fits on
-the main thread fits in a task. A parallel map or filter also nests three
+pool thread's stack follows `RLIMIT_STACK`, bounded by the platform's minimum
+and an 8 MiB ceiling. A parallel map or filter also nests three
 runtime frames per halving of its List, about log2 of its length deep, which
 `map` and `filter` do not.
 A program's output and allocation counts are the same at every thread count: a
@@ -1644,8 +1644,9 @@ of 8 MiB, which sets each stack's size:
 - **One carrier.** Fibers run on one carrier thread, so a fiber that computes
   without waiting delays every other fiber and timer; heavy work belongs in a
   pure task, which runs on the pool ("The concurrency MVP").
-- **Stack reservation.** A pool thread's or fiber's stack is the main thread's
-  size, 8 MiB, behind a 64 KiB guard, and only the pages it touches are
+- **Stack reservation.** A pool thread's or fiber's stack follows the process
+  stack limit, bounded by the platform's minimum and an 8 MiB ceiling and
+  rounded to whole pages. It sits behind a 64 KiB guard; only touched pages are
   committed: a parked fiber holds about 16 KB on macOS arm64, and about 8 KB on
   Linux arm64, half of it page tables ("Landing 4b results"). A frame larger
   than the guard stops at it only when the C build probes the stack, as the

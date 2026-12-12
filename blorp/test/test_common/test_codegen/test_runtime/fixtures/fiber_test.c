@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,12 +56,117 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 #define munmap probe_munmap
 #define mprotect probe_mprotect
 
+/* Deterministic idle deadlines and stack limits: other cases pass through to the operating system unchanged. */
+enum { IDLE_REAL, IDLE_SPURIOUS, IDLE_WAIT_ERROR, IDLE_CLOCK_ERROR, IDLE_LARGE, IDLE_NOTIFY, IDLE_SPIN, IDLE_FRACTION, IDLE_OVERFLOW };
+static int idle_probe, idle_waits, idle_clock_reads, idle_spin_elapsed, stack_probe;
+static void probe_pause(void);
+static struct timespec idle_now;
+static rlim_t stack_limit;
+static long stack_page;
+static int probe_clock_gettime(clockid_t clock, struct timespec *value);
+static int probe_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes);
+int probe_cond_timedwait(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline);
+#if defined(__APPLE__)
+int probe_cond_relative(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *remaining);
+#endif
+static int probe_getrlimit(int resource, struct rlimit *limit);
+static long probe_sysconf(int name);
+#define clock_gettime probe_clock_gettime
+#define pthread_cond_init probe_cond_init
+#define pthread_cond_timedwait probe_cond_timedwait
+#if defined(__APPLE__)
+#define pthread_cond_timedwait_relative_np probe_cond_relative
+#endif
+#define getrlimit probe_getrlimit
+#define sysconf probe_sysconf
+
 #include "memory_runtime.c"
 /* The deep drop's one counted layout, declared before the release runtime as emission declares its kinds. */
 enum blorp_release_kind { node_kind, blorp_release_kinds };
 #include "release_runtime.c"
 #include "thread_runtime.c"
+#define blorp_thread_pause probe_pause
 #include "fiber_runtime.c"
+#undef blorp_thread_pause
+#undef clock_gettime
+#undef pthread_cond_init
+#undef pthread_cond_timedwait
+#if defined(__APPLE__)
+#undef pthread_cond_timedwait_relative_np
+#endif
+#undef getrlimit
+#undef sysconf
+
+static struct blorp_idle *idle_under_test;
+static void probe_pause(void) {
+    if (idle_probe == IDLE_SPIN && !idle_spin_elapsed) {
+        assert(idle_clock_reads == 1); /* The budget must already have started before spinning. */
+        idle_now.tv_sec++;
+        idle_spin_elapsed = 1;
+    }
+    blorp_thread_pause();
+}
+static int probe_clock_gettime(clockid_t clock, struct timespec *value) {
+    if (!idle_probe) return clock_gettime(clock, value);
+#if defined(__APPLE__)
+    assert(clock == CLOCK_UPTIME_RAW); /* Match the scheduler's clock, which excludes suspend. */
+#else
+    assert(clock == CLOCK_MONOTONIC);
+#endif
+    idle_clock_reads++;
+    if (idle_probe == IDLE_CLOCK_ERROR) { errno = EIO; return -1; }
+    *value = idle_now;
+    return 0;
+}
+static int probe_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes) {
+#if !defined(__APPLE__)
+    if (idle_probe) {
+        clockid_t clock;
+        assert(attributes != NULL && pthread_condattr_getclock(attributes, &clock) == 0);
+        assert(clock == CLOCK_MONOTONIC);
+    }
+#endif
+    return pthread_cond_init(condition, attributes);
+}
+static int waited(void) {
+    idle_waits++;
+    if (idle_probe == IDLE_WAIT_ERROR && idle_waits == 1) return EINVAL;
+    if (idle_probe == IDLE_SPURIOUS && idle_waits == 1) { idle_now.tv_sec++; return 0; }
+    if (idle_probe == IDLE_NOTIFY) atomic_fetch_add(&idle_under_test->epoch, 1);
+    return ETIMEDOUT;
+}
+int probe_cond_timedwait(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline) {
+    if (!idle_probe) return pthread_cond_timedwait(condition, mutex, deadline);
+    (void)condition; (void)mutex;
+#if defined(__APPLE__)
+    (void)deadline;
+    assert(!"macOS idle deadlines must use the relative wait");
+#else
+    const int64_t seconds = idle_probe == IDLE_LARGE ? INT64_MAX / 1000000000 : idle_probe == IDLE_FRACTION ? 3 : 2;
+    const long fraction = idle_probe == IDLE_LARGE ? (long)(INT64_MAX % 1000000000) : idle_probe == IDLE_FRACTION ? 100000000 : 0;
+    assert(deadline->tv_sec == 100 + seconds && deadline->tv_nsec == fraction);
+#endif
+    return waited();
+}
+#if defined(__APPLE__)
+int probe_cond_relative(pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *remaining) {
+    if (!idle_probe) return pthread_cond_timedwait_relative_np(condition, mutex, remaining);
+    (void)condition; (void)mutex;
+    const int64_t seconds = idle_probe == IDLE_LARGE ? INT64_MAX / 1000000000 : 2 - idle_waits - idle_spin_elapsed;
+    const long fraction = idle_probe == IDLE_LARGE ? (long)(INT64_MAX % 1000000000) : idle_probe == IDLE_FRACTION ? 200000000 : 0;
+    assert(remaining->tv_sec == seconds && remaining->tv_nsec == fraction);
+    return waited();
+}
+#endif
+static int probe_getrlimit(int resource, struct rlimit *limit) {
+    if (!stack_probe || resource != RLIMIT_STACK) return getrlimit(resource, limit);
+    *limit = (struct rlimit){stack_limit, RLIM_INFINITY};
+    return 0;
+}
+static long probe_sysconf(int name) {
+    return stack_probe && name == _SC_PAGESIZE ? stack_page : sysconf(name);
+}
+
 #include "carrier_harness.h"
 
 /* The main thread's own context. */
@@ -702,6 +808,57 @@ static int idle_sleeps(void) {
     return 1;
 }
 
+/* Neither a wall-clock change nor a spurious wake can move the original monotonic deadline. The wrappers enforce
+ * the clock and two-second deadline, then return one second early once and expire the remaining second. */
+static int idle_deadline(int mode) {
+    struct blorp_idle idle;
+    idle_probe = mode;
+    idle_now = (struct timespec){mode == IDLE_OVERFLOW ? (time_t)INT64_MAX : 100, mode == IDLE_FRACTION ? 900000000 : 0};
+    idle_under_test = &idle;
+    start_idle(&idle);
+    const int moved = blorp_idle_wait_for(&idle, 0, mode == IDLE_LARGE ? INT64_MAX : mode == IDLE_FRACTION ? INT64_C(2200000000) : INT64_C(2000000000));
+    assert(moved == (mode == IDLE_NOTIFY));
+    assert(idle_clock_reads >= 1 && idle_waits == (mode == IDLE_SPURIOUS ? 2 : 1));
+    assert(atomic_load(&idle.sleepers) == 0);
+    assert(pthread_cond_destroy(&idle.wake) == 0 && pthread_mutex_destroy(&idle.sleep) == 0);
+    return 0;
+}
+static int idle_elapsed(void) {
+    struct blorp_idle idle;
+    idle_probe = IDLE_SPURIOUS;
+    start_idle(&idle);
+    assert(blorp_idle_wait_for(&idle, 0, 0) == 0);
+    assert(blorp_idle_wait_for(&idle, 0, INT64_MIN) == 0);
+    atomic_fetch_add(&idle.epoch, 1);
+    assert(blorp_idle_wait_for(&idle, 0, -1) == 1);
+    assert(idle_waits == 0 && idle_clock_reads == 0);
+    assert(pthread_cond_destroy(&idle.wake) == 0 && pthread_mutex_destroy(&idle.sleep) == 0);
+    return 0;
+}
+static int invalid_stack_page(void) {
+    stack_probe = 1;
+    stack_limit = RLIM_INFINITY;
+    stack_page = 0;
+    (void)blorp_thread_stack_bytes();
+    return 1;
+}
+static int stack_limits(void) {
+    stack_probe = 1;
+    const rlim_t limits[] = {0, 1, 65537, BLORP_THREAD_STACK_CAP_BYTES - 1,
+                            BLORP_THREAD_STACK_CAP_BYTES + 65536, (rlim_t)-2, RLIM_INFINITY};
+    for (size_t index = 0; index < sizeof limits / sizeof *limits; index++) {
+        stack_limit = limits[index];
+        stack_page = 65536; /* Linux can have a page larger than PTHREAD_STACK_MIN. */
+        const size_t bytes = blorp_thread_stack_bytes();
+        assert(bytes >= (size_t)PTHREAD_STACK_MIN && bytes <= BLORP_THREAD_STACK_CAP_BYTES);
+        assert(bytes % (size_t)stack_page == 0 && bytes >= (size_t)stack_page);
+        /* A tiny soft limit selects the first page boundary meeting the platform minimum. On Linux aarch64 with
+         * extended register state, that minimum can itself exceed our simulated 64 KiB page. */
+        if (stack_limit == 65537) assert(bytes < (size_t)PTHREAD_STACK_MIN + (size_t)stack_page);
+    }
+    return 0;
+}
+
 /* ---- refusals -------------------------------------------------------------------- */
 
 /* A fiber destroys another that is suspended, which the runtime refuses. It does so on the fiber's stack, so ASan
@@ -885,6 +1042,17 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "claim_race") == 0 && argc == 3) return race(atoi(argv[2]), PARTIES);
     if (strcmp(mode, "idle_race") == 0) return idle_race();
     if (strcmp(mode, "idle_sleeps") == 0) return idle_sleeps();
+    if (strcmp(mode, "idle_overflow") == 0) return idle_deadline(IDLE_OVERFLOW);
+    if (strcmp(mode, "invalid_stack_page") == 0) return invalid_stack_page();
+    if (strcmp(mode, "idle_spin") == 0) return idle_deadline(IDLE_SPIN);
+    if (strcmp(mode, "idle_fraction") == 0) return idle_deadline(IDLE_FRACTION);
+    if (strcmp(mode, "idle_elapsed") == 0) return idle_elapsed();
+    if (strcmp(mode, "idle_deadline") == 0) return idle_deadline(IDLE_SPURIOUS);
+    if (strcmp(mode, "idle_large") == 0) return idle_deadline(IDLE_LARGE);
+    if (strcmp(mode, "idle_notify") == 0) return idle_deadline(IDLE_NOTIFY);
+    if (strcmp(mode, "idle_wait_error") == 0) return idle_deadline(IDLE_WAIT_ERROR);
+    if (strcmp(mode, "idle_clock_error") == 0) return idle_deadline(IDLE_CLOCK_ERROR);
+    if (strcmp(mode, "stack_limits") == 0) return stack_limits();
     if (strcmp(mode, "nested_carried") == 0) return nested_carried();
     /* The rest must stop the program with a message. */
     struct blorp_fiber *fiber;

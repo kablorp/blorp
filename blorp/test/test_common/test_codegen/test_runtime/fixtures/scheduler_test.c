@@ -49,7 +49,11 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 
 #include "memory_runtime.c"
 #include "thread_runtime.c"
+static int inbox_condition_starts;
+static int probe_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes);
+#define pthread_cond_init probe_cond_init
 #include "fiber_runtime.c"
+#undef pthread_cond_init
 #include "process_helpers_runtime.c"
 #include "clock_helpers_runtime.c"
 /* While `stall_next_start` is set, the next helper's thread runs its routine only once `start_released` is, so the job
@@ -98,6 +102,18 @@ static void probe_submit(struct blorp_blocking_job *job, int cancelled) {
 }
 #define blorp_blocking_submit probe_submit
 #include "scheduler_runtime.c"
+/* The inbox starts before its first fiber can submit a helper, on either scheduler kind, and is never reinitialized. */
+static int probe_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes) {
+    if (condition == &blorp_inbox.idle.wake) {
+        inbox_condition_starts++;
+#if !defined(__APPLE__)
+        clockid_t clock;
+        assert(attributes != NULL && pthread_condattr_getclock(attributes, &clock) == 0);
+        assert(clock == CLOCK_MONOTONIC);
+#endif
+    }
+    return pthread_cond_init(condition, attributes);
+}
 #undef blorp_blocking_submit
 #undef mmap
 #undef mprotect
@@ -1558,10 +1574,74 @@ static void wait_outer_first(void *argument) {
     blorp_scope_wait(&outer_scope);
 }
 
+/* A first concurrent block may run its fibers before beside and before entering the carrier's wait loop. Hold its
+ * helper until that first pass returned, then require its completion to notify the inbox before scope_wait begins. */
+struct early_inbox {
+    struct blorp_blocking_job job;
+    struct blorp_task task;
+    atomic_int released;
+    int entered;
+};
+static void early_inbox_job(struct blorp_blocking_job *job, int cancel) {
+    (void)cancel;
+    const struct early_inbox *const self = (const struct early_inbox *)job;
+    while (!atomic_load(&self->released)) sched_yield();
+}
+static void early_inbox_entry(void *argument) {
+    struct early_inbox *const self = argument;
+    assert(inbox_condition_starts == 1);
+    self->entered = 1;
+    self->job = (struct blorp_blocking_job){.run = early_inbox_job, .kind = BLORP_JOB_UNBOUNDED};
+    blorp_task_run_job(&self->task, &self->job);
+}
+static int inbox_before_beside(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct early_inbox self = {0};
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &self.task, early_inbox_entry, &self);
+    blorp_scope_run_started(&scope);
+    assert(self.entered && inbox_condition_starts == 1);
+    const uint64_t observed = blorp_idle_epoch(&blorp_inbox.idle);
+    atomic_store(&self.released, 1);
+    while (blorp_idle_epoch(&blorp_inbox.idle) == observed) sched_yield();
+    blorp_scope_wait(&scope);
+    assert(self.task.fiber == NULL && inbox_condition_starts == 1 && all_idle());
+    return blorp_memory_finish(0);
+}
+static int inbox_without_branches(void) {
+    alarm(ALARM_SECONDS);
+    struct blorp_race race;
+    const int64_t timeout = MILLISECOND;
+    blorp_race_open(&race, &timeout);
+    blorp_scope_wait(&race.scope);
+    assert(race.winner == BLORP_RACE_TIMEOUT && inbox_condition_starts == 1 && all_idle());
+    return blorp_memory_finish(0);
+}
+
+static void inbox_entry(void *argument) {
+    (void)argument;
+    assert(inbox_condition_starts == 1);
+}
+static int inbox_initialization(int simulated_first) {
+    struct blorp_task task;
+    if (simulated_first) blorp_simulate(7, inbox_entry, NULL);
+    else run_in_scope(&task, inbox_entry, NULL);
+    run_in_scope(&task, inbox_entry, NULL);
+    blorp_simulate(7, inbox_entry, NULL);
+    assert(inbox_condition_starts == 1);
+    return blorp_memory_finish(0);
+}
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     if (argc != 2) return 2;
     const char *const mode = argv[1];
+    if (strcmp(mode, "inbox_before_beside") == 0) return inbox_before_beside();
+    if (strcmp(mode, "inbox_without_branches") == 0) return inbox_without_branches();
+    if (strcmp(mode, "inbox_real_init") == 0) return inbox_initialization(0);
+    if (strcmp(mode, "inbox_virtual_init") == 0) return inbox_initialization(1);
     /* Which platform the probe was built for, since only Linux's map-limit message has a help line. */
 #if defined(__linux__)
     if (strcmp(mode, "linux") == 0) return 0;

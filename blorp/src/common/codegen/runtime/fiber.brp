@@ -134,15 +134,26 @@ FIBER_RUNTIME: String =
         |    atomic_int sleepers;
         |    _Atomic uint64_t epoch;
         |};
-        |/* For static storage only, as BLORP_KERNEL_LOCK_INITIALIZER is; blorp_idle_start starts any other. */
-        |#define BLORP_IDLE_INITIALIZER {PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0}
         |/* 0, or the errno of the step it names in `step`, with nothing left to destroy: the blocking pool's network jobs
         |   report a helper that cannot start. */
         |int blorp_idle_start(struct blorp_idle *idle,const char **step){
+        |*step="pthread_mutex_init";
         |int code=pthread_mutex_init(&idle->sleep,NULL);
-        |if(code!=0){*step="pthread_mutex_init";return code;}
+        |if(code!=0)return code;
+        |#if defined(__linux__)
+        |pthread_condattr_t attributes;
+        |*step="pthread_condattr_init";
+        |code=pthread_condattr_init(&attributes);
+        |if(code!=0){(void)pthread_mutex_destroy(&idle->sleep);return code;}
+        |*step="pthread_condattr_setclock";
+        |code=pthread_condattr_setclock(&attributes,CLOCK_MONOTONIC);
+        |if(code==0){*step="pthread_cond_init";code=pthread_cond_init(&idle->wake,&attributes);}
+        |if(pthread_condattr_destroy(&attributes)!=0)blorp_fiber_broken("idle condition attributes could not be destroyed");
+        |#else
+        |*step="pthread_cond_init";
         |code=pthread_cond_init(&idle->wake,NULL);
-        |if(code!=0){(void)pthread_mutex_destroy(&idle->sleep);*step="pthread_cond_init";return code;}
+        |#endif
+        |if(code!=0){(void)pthread_mutex_destroy(&idle->sleep);return code;}
         |atomic_init(&idle->sleepers,0);
         |atomic_init(&idle->epoch,0);
         |return 0;
@@ -173,25 +184,51 @@ FIBER_RUNTIME: String =
         |atomic_fetch_sub_explicit(&idle->sleepers,1,memory_order_relaxed);
         |pthread_mutex_unlock(&idle->sleep);
         |}
-        |/* As blorp_idle_wait, but gives up once `nanoseconds` have passed: 1 once the epoch moved, 0 at the deadline. The
-        |   deadline is on CLOCK_REALTIME, which pthread_cond_timedwait uses on macOS, where pthread_condattr_setclock does
-        |   not exist; a step of the wall clock only moves the deadline. Nanoseconds, so a sleeping fiber's carrier is not
-        |   held to a millisecond. */
+        |/* Elapsed waits share the scheduler's awake-time clock: macOS's CLOCK_MONOTONIC includes suspend, so there use
+        |   CLOCK_UPTIME_RAW and relative condition waits. Linux conditions are initialized with CLOCK_MONOTONIC. */
         |enum {BLORP_IDLE_NS_PER_MS=1000000,BLORP_IDLE_NS_PER_SECOND=1000000000};
+        |static struct timespec blorp_idle_now(void){
+        |struct timespec now;
+        |#if defined(__APPLE__)
+        |const clockid_t clock=CLOCK_UPTIME_RAW;
+        |#else
+        |const clockid_t clock=CLOCK_MONOTONIC;
+        |#endif
+        |if(clock_gettime(clock,&now)!=0)blorp_fiber_broken("monotonic idle clock read failed");
+        |return now;
+        |}
+        |/* Gives up at one elapsed deadline. Spurious wakes recompute the remaining time, never restart the duration. */
         |int blorp_idle_wait_for(struct blorp_idle *idle,uint64_t observed,int64_t nanoseconds){
+        |if(nanoseconds<=0)return atomic_load_explicit(&idle->epoch,memory_order_acquire)!=observed;
+        |struct timespec deadline=blorp_idle_now();
         |if(blorp_idle_spin(idle,observed))return 1;
-        |struct timespec deadline;
-        |(void)clock_gettime(CLOCK_REALTIME,&deadline);
-        |deadline.tv_sec+=(time_t)(nanoseconds/BLORP_IDLE_NS_PER_SECOND);
-        |deadline.tv_nsec+=(long)(nanoseconds%BLORP_IDLE_NS_PER_SECOND);
-        |if(deadline.tv_nsec>=BLORP_IDLE_NS_PER_SECOND){deadline.tv_sec++;deadline.tv_nsec-=BLORP_IDLE_NS_PER_SECOND;}
-        |pthread_mutex_lock(&idle->sleep);
+        |const long fraction=deadline.tv_nsec+(long)(nanoseconds%BLORP_IDLE_NS_PER_SECOND);
+        |const uintmax_t seconds=(uintmax_t)(nanoseconds/BLORP_IDLE_NS_PER_SECOND)+(uintmax_t)(fraction/BLORP_IDLE_NS_PER_SECOND);
+        |/* Supported time_t values are signed and fit uintmax_t; compare before adding, including on a narrower time_t. */
+        |_Static_assert((time_t)-1<0&&sizeof(time_t)<=sizeof(uintmax_t),"idle deadlines require signed time_t fitting uintmax_t");
+        |const uintmax_t last=(UINTMAX_MAX>>1)>>((sizeof(uintmax_t)-sizeof(time_t))*CHAR_BIT);
+        |if(deadline.tv_sec<0||seconds>last-(uintmax_t)deadline.tv_sec)blorp_fiber_broken("idle deadline overflow");
+        |deadline.tv_sec+=(time_t)seconds;
+        |deadline.tv_nsec=fraction%BLORP_IDLE_NS_PER_SECOND;
+        |if(pthread_mutex_lock(&idle->sleep)!=0)blorp_fiber_broken("timed idle mutex lock failed");
         |atomic_fetch_add_explicit(&idle->sleepers,1,memory_order_seq_cst);
-        |int expired=0;
-        |while(!expired&&atomic_load_explicit(&idle->epoch,memory_order_seq_cst)==observed)expired=pthread_cond_timedwait(&idle->wake,&idle->sleep,&deadline)==ETIMEDOUT;
+        |while(atomic_load_explicit(&idle->epoch,memory_order_seq_cst)==observed){
+        |#if defined(__APPLE__)
+        |const struct timespec now=blorp_idle_now();
+        |if(now.tv_sec>deadline.tv_sec||(now.tv_sec==deadline.tv_sec&&now.tv_nsec>=deadline.tv_nsec))break;
+        |struct timespec remaining={deadline.tv_sec-now.tv_sec,deadline.tv_nsec-now.tv_nsec};
+        |if(remaining.tv_nsec<0){remaining.tv_sec--;remaining.tv_nsec+=BLORP_IDLE_NS_PER_SECOND;}
+        |const int code=pthread_cond_timedwait_relative_np(&idle->wake,&idle->sleep,&remaining);
+        |#else
+        |const int code=pthread_cond_timedwait(&idle->wake,&idle->sleep,&deadline);
+        |#endif
+        |if(code==ETIMEDOUT)break;
+        |if(code!=0)blorp_fiber_broken("timed idle wait failed");
+        |}
+        |/* A notify that moved the epoch while the timeout returned still wins. */
         |const int moved=atomic_load_explicit(&idle->epoch,memory_order_seq_cst)!=observed;
         |atomic_fetch_sub_explicit(&idle->sleepers,1,memory_order_relaxed);
-        |pthread_mutex_unlock(&idle->sleep);
+        |if(pthread_mutex_unlock(&idle->sleep)!=0)blorp_fiber_broken("timed idle mutex unlock failed");
         |return moved;
         |}
         |/* After making work visible. */
@@ -356,7 +393,7 @@ FIBER_RUNTIME: String =
         |/* Stacks of fibers that ended, kept for the next ones with the pages their fibers touched. Releasing those pages
         |   (madvise) made a create-to-destroy cycle about 60 times slower on macOS, and the bound already caps what the cache
         |   holds (CONCURRENCY_PLAN.md, "Landing 4b results"). 64 is enough for a burst of short fibers on one carrier to
-        |   reuse stacks, and small enough that the worst case, 64 stacks of the main thread's 8 MiB, is 512 MiB of address
+        |   reuse stacks, and small enough that the worst case, 64 stacks of the maximum 8 MiB, is 512 MiB of address
         |   space, which only the pages those fibers touched make resident. */
         |enum {BLORP_FIBER_CACHED_STACKS=64};
         |static struct blorp_kernel_lock blorp_fiber_cache_lock=BLORP_KERNEL_LOCK_INITIALIZER;
