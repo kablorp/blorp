@@ -41,6 +41,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
 | `argument_parser` | pure CLI argument parser read through typed handles (`Flag`, `Valued`, `Repeated`, `ArgumentParserBuilder`, `ArgumentParser`, `ParsedArguments`, `ParseOutcome`, `SpecificationError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
+| `concurrent_list` | `concurrently` over a `ConcurrentList`, whose `map` and `each` run impure callbacks on bounded worker fibers; explicit import (`concurrent_list: ConcurrentList, concurrently`) for now | mixed: `concurrently` is pure; `map` and `each` are impure | none directly (callbacks propagate their permissions by dataflow; the private natives use `scheduler` authority) |
 | `first` | `First(Finished, Timeout)`, the result of `first:`; `cancelled`; and `simulate` for reproducible concurrent tests | impure: `cancelled`, `simulate` | none (a race's deadline needs `Clock`, and work needs its own permissions; the natives have the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
@@ -930,6 +931,16 @@ Parsing rendered values reconstructs their scalar contents, container members
 and exact numeric lexemes. Source whitespace and escape spelling normalize.
 There is no library size or digit-count limit. Memory follows the input and
 result, and parsing and rendering cost time linear in them.
+
+### Concurrent List (`concurrent_list`)
+
+Import `concurrent_list: ConcurrentList, concurrently` (importing `ConcurrentList` brings its `map` and `each` methods into scope; it remains an explicit import until moved into `prelude.brp` after seed rotation).
+
+- `pure func concurrently(values: List[t], limit: Int) -> ConcurrentList[t]` wraps `values` with a concurrency bound `limit`. Limits below 1 act as 1.
+- `func map(items: ConcurrentList[a], transform: (a) -> b) -> List[b]` runs `transform` on every item across at most `limit` worker fibers, allocating its result `List` once and preserving input order (0 allocations on an empty `List`).
+- `func each(items: ConcurrentList[a], action: (a) -> Void) -> Void` runs `action` on every item across at most `limit` worker fibers for its effect, making 0 managed allocations.
+
+Use `concurrent:` for a fixed set of heterogeneous tasks, `parallel` for pure CPU-bound pipelines over a `List`, `concurrently` for bounded impure fan-out over a `List`, and a plain `for` loop for sequential work. `ConcurrentList` offers only `map` and `each` (call `List` methods on `map`'s result), and `ConcurrentList.Underlying` is private to `concurrent_list`. Nested `concurrently` calls each enforce their own limit (so fibers multiply), and a cancelled `concurrently` still runs every element of the input (observing `cancelled() == True` once cancelled), so cooperative callbacks can exit early and returned results may be cut short. Both `map` and `each` delegate to private `scheduler`-authority natives (`concurrency.fiber_map` and `concurrency.fiber_each`) and propagate callback and element-callable permissions by dataflow at the call site.
 
 ### First
 

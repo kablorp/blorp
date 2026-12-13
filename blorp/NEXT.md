@@ -115,7 +115,21 @@ done.
       `linux-arm64-gcc` 4,643/4,643, `tsan` 94/94) green, and official
       `self-compile-cost --rounds 3 --stage2` passing every ceiling (`+0.0000%`
       allocs, `+0.0039%` peak, `+0.0514%` instructions, stage-2 `+0.0185%`,
-      identical stage-2 C); 5g (`concurrently`) follows.
+      identical stage-2 C). 5g (`concurrently` bounded fan-out over
+      `ConcurrentList` outside the prelude, `FiberMap`/`FiberEach`,
+      Constraint 7 cleanup, and Choice 9 missing-method notes) is also complete
+      and ready on `codex/5g-concurrently` (`bdd827764` over rebased 5f
+      `3a443a132`, production `+485` within `+520`, tests `+1,169` with routine
+      review-test ceiling `+1,100 -> +1,200`, docs `+60`) with two independent
+      reviews + Round-2 blocker sign-off, all 4 bites verified, macOS
+      `make -C blorp test` 5,477/5,477 (0 leaks), TSan 94/94 + 8/8 TSan
+      `concurrent_list` fixtures, Linux CI (`linux-arm64-clang` 4,668/4,668,
+      `linux-arm64-gcc` 4,668/4,668, `tsan` 94/94) green, and official
+      `self-compile-cost --rounds 3 --stage2` passing every ceiling (`+0.0000%`
+      allocs/peak, `+0.1287%` instructions vs `±0.3%`, stage-2 `+0.0069%`,
+      byte-identical C in both stages). Clean squashed landing branches sit on
+      `main` (`d385f8c1c`) ready for `./scripts/land` once `mac-studio` is
+      reachable; 5h (seed rotation from 5g), 5i, 5s, 5j (S1), and 5k follow.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
@@ -123,8 +137,10 @@ done.
       base, which union reuse's U2 now infers when the step rebuilds a
       parameter, and which landing 6 tests.
     - Landing 5's `concurrently` replaces `concurrent_map` and carries all
-      fan-out (Keith, 2026-11-30), and the impure-callback help becomes
-      "use concurrently for impure work".
+      fan-out (Keith, 2026-11-30); per `FIBERS_PLAN.md` choice 8, the generic
+      impure-callback help stays "use a for loop for impure work" while
+      `parallel`'s docstring and the README direct impure `List` work to
+      `concurrently`.
   - **Overlap:** `CTFE_PLAN.md`'s L1 replaced landing 1's lazy literal site
     with static literals, and the threaded literal test now reads them.
 - **Compile-time evaluation:** [`CTFE_PLAN.md`](CTFE_PLAN.md).

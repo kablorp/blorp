@@ -1151,7 +1151,7 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5e1 | The cancellation tree in the runtime: races, the cancel walk and cancelled tasks; decision 6's reads | +350, +650 (+400, +790, tests corrected from +700, see below; split from 5e's +1,100, +1,600 (+1,200, +1,750) on 2026-12-10, see below) | programs with fibers, by the scheduler's text; fiber programs that call `read_line`, `read_exact` or `read_input`, by their `_call`'s entry and cancelled reply, and those that call `run`, by its entry (see "5e1 results") | no |
 | 5e2 | `first:`, `First` and `cancelled()` through every phase | +1,757 production, +2,057 tests (owner-approved +1,600/+1,800 on 2026-12-12, final post-review +1,757/+2,057 approved by Keith on 2026-12-13); ±0.3% | fiber programs gain the scheduler invariant helper's `static _Noreturn` annotation; fixed-input compiler C remains byte-identical | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +870, tests corrected from +940, see below) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
-| 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
+| 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,200, tests corrected from +1,100 for review blocker/permission regressions, see "5g results"); ±0.3% | none | no |
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
 | 5i | The prelude row | +10, +180 (+20, +200) | none | after 5h |
 | 5s | `capture` switched to 5f's label, the old one deleted (2026-12-07) | −50, 0 (at most −20, +50) | the compiler's own, and `capture` programs' native call | after 5h |
@@ -2111,6 +2111,108 @@ Raw samples, emitted C, and `report.txt` remain under
   refused outside `allow` for what `fetch` needs, and admitted inside it.
 - **Bites:** completion order; the limit ignored; user modules admitted;
   `each` collecting results.
+
+#### 5g results (2026-12-13, branch `codex/5g-concurrently`)
+
+Implemented on commit `bdd827764c1467b12a1b9c4e1959b61c7bdf9044` over rebased
+5f (`3a443a1326bbe6dc6231ec2c46927c4b80f88c96`, `land/concurrency-5f-final`):
+- Added `blorp/standard_library/concurrent_list.brp` (`ConcurrentList[t]`,
+  `concurrently`, `map`, `each`, kept outside `prelude.brp` until 5i) backed by
+  library-private `scheduler`-authority natives `concurrency.fiber_map` and
+  `concurrency.fiber_each`, with `CallableResult` in `builtins.brp` and
+  `BUILTIN_FIBER_MAP` / `BUILTIN_FIBER_EACH` permission flows in
+  `permissions.brp` (including element-callable invocation and unwrapped /
+  double-wrapped returned-closure flows).
+- Lowered through `FiberMap(MapCallback)` and `FiberEach(MapCallback)` in
+  `specialize`, `own`, `verify`, `evaluate`, and `emit` (`FiberJob` driving
+  `RuntimeRequirements.fibers` even when `concurrently` is a program's only
+  concurrency; single-allocation `map`, zero-allocation `each`, `workers == 1`
+  in-place sequential path, heap-allocated `struct blorp_task` array for
+  `workers >= 2`, Choice 7 cancellation running all elements).
+- Deleted Constraint 7 pooled-callback marking (`pools_callbacks`,
+  `PooledCallee`, `callback_owner`, `ImpureParallelCallback`,
+  `PARALLEL_CALLBACK_HELP`) and updated `parallel_list.brp` docstring (Choice 8).
+- Implemented Choice 9 (`no method X for T is in scope` note listing up to 8
+  in-scope methods on `T`, omitting unconstrained generics and trait methods,
+  suppressed when an import/keyword suggestion applies, preserving candidate
+  declaration notes via `NoteLines`).
+- Updated `blorp/grammar.ebnf`, `blorp/README.md`, and
+  `blorp/standard_library/README.md`.
+- Verified all 4 bites (completion order, limit ignored, user modules admitted,
+  `each` collecting results) failing and byte-identically restored
+  (`build/5g-concurrently/bites.log`).
+
+**Official self-compile cost (`3a443a132` -> `bdd827764`, `--rounds 3 --stage2`).**
+Measured on macOS arm64 (`Darwin 25.6.0`, Apple clang `21.0.0`, `-O2`, pinned
+seed `43e2a3e1f6f4`), serialized with no competing builds:
+
+| Metric | Base (`3a443a132`) | Candidate (`bdd827764`) | Change | Ceiling |
+| --- | ---: | ---: | ---: | --- |
+| Fixed-input allocations | 16,814,761 | 16,814,761 | +0.0000% | <= +0.01% |
+| Fixed-input peak heap (B) | 237,987,038 | 237,987,038 | +0.0000% | <= +0.01% |
+| Fixed-input instructions (median of 3) | 16,827,061,078 | 16,848,709,238 | +0.1287% | ±0.3% |
+| Own-source allocations | 16,814,761 | 16,906,145 | +0.5435% | reported |
+| Own-source peak heap (B) | 237,987,037 | 238,988,378 | +0.4208% | reported |
+| Own-source instructions (median of 3) | 16,833,706,083 | 16,930,291,117 | +0.5738% | reported |
+| Stage-2 allocations | 16,814,761 | 16,814,761 | +0.0000% | reported |
+| Stage-2 peak heap (B) | 237,987,041 | 237,987,041 | +0.0000% | reported |
+| Stage-2 instructions (median of 3) | 16,873,869,383 | 16,875,041,451 | +0.0069% | reported |
+
+- **Output identity:** both fixed-input C and stage-2 fixed-input C are
+  byte-identical (`f60f065b51b09ec5`).
+- **Individual instruction samples:**
+  - fixed-input base: `16,860,854,512`, `16,825,931,432`, `16,827,061,078`;
+    candidate: `16,865,018,549`, `16,834,175,884`, `16,848,709,238`.
+  - own-source base: `16,828,946,329`, `16,833,706,083`, `16,834,865,985`;
+    candidate: `16,926,280,288`, `16,930,291,117`, `16,938,237,206`.
+  - stage-2 base: `16,872,501,758`, `16,873,869,383`, `16,874,490,190`;
+    candidate: `16,879,882,489`, `16,864,164,562`, `16,875,041,451`.
+
+```sh
+blorp/scripts/self-compile-cost \
+  3a443a1326bbe6dc6231ec2c46927c4b80f88c96 \
+  bdd827764c1467b12a1b9c4e1959b61c7bdf9044 \
+  --rounds 3 --stage2 --output build/5g-concurrently/cost-final
+```
+
+Raw samples, emitted C, and `report.txt` remain under
+`build/5g-concurrently/cost-final/`.
+
+**Final line counts over `3a443a132` (at `bdd827764`, reported separately):**
+- **Production (`blorp/grammar.ebnf`, `blorp/src/`, `blorp/standard_library/*.brp`):**
+  `+621 / -136` (**net `+485`**, 17 files — within the `+520` ceiling).
+- **Tests (`blorp/test/`):** `+1,202 / -33` (**net `+1,169`**, 22 files;
+  coordinator routine test-ceiling correction `+1,100` -> `+1,200` for `+78`
+  lines of Round-2 review regression coverage closing the `BUILTIN_FIBER_MAP`
+  unwrapped/double-wrapped closure escape, generic trait calls, `disallow` /
+  internal-`allow` non-escalation, and non-vacuous Choice 9 suppression;
+  uncompressed).
+- **Docs (`README.md`, `standard_library/README.md`):** `+62 / -2` (**net
+  `+60`**, 2 files) prior to recording these results.
+
+**Validation & Reviews:**
+- **macOS (`bdd827764`):** `make -C blorp format-check` PASS; `make -C blorp test`
+  **5,477 `[PASS]`**, 0 fail, 0 leaks (`build/5g-concurrently/5g-full-test-r2.log`);
+  `make -C blorp test-runtime-tsan` **94 `[PASS]`**, 0 fail, 0 races
+  (`build/5g-concurrently/5g-tsan-r2.log`); direct `-fsanitize=thread` run of
+  all 8 `concurrent_list/` E2E fixtures **8/8 PASS**, 0 races, 0 leaks.
+- **Linux CI (`./scripts/ci bdd827764`, `build/ci/20261213-175647-bdd827764c14-before-Yl0j`):**
+  Ubuntu 26.04.1 arm64, seed `43e2a3e1f6f4`, all three before-landing jobs
+  passed on the first run:
+  - `linux-arm64-clang` (Ubuntu clang 21.1.8): **4,668 `[PASS]`**, 0 fail (`310 s`).
+  - `linux-arm64-gcc` (GCC 15.2.0): **4,668 `[PASS]`**, 0 fail (`336 s`).
+  - `tsan` (Ubuntu clang 21.1.8 ThreadSanitizer): **94 `[PASS]`**, 0 fail (`204 s`).
+- **Pre-commit reviews:** Two independent reviews (code/permissions/codegen
+  soundness + ergonomics/diagnostics/docs) plus Round-2 soundness blocker
+  verification approved `bdd827764` with 0 blockers and 0 should-fixes. **5g is
+  complete and ready** on `codex/5g-concurrently` / `land/concurrency-5g-final`;
+  5h (seed rotation after landing 5g), 5i (prelude row), 5s (capture switch),
+  5j (S1 spike), and 5k (lent-resource `first:` branch) follow.
+- **Out-of-scope ergonomic follow-up surfaced (Rule 17):** `methods_import`
+  (`render.brp`) suggests `import <module>: <T> methods` even when `<T>` is not
+  yet imported in the caller, which triggers `ReceiverNotVisible` if followed
+  literally; suggesting `import <module>: <T>` when the provider declares `<T>`
+  would remove that two-step trap across explicit-import modules.
 
 **5h. Rotation:** the three gates in `blorp/AGENTS.md`, as 3b's step 2 ran
 them.

@@ -1556,10 +1556,15 @@ use gets the general diagnostic for its construct:
 | `items.append(2)` | `no method append for ParallelList[Int] is in scope` |
 | `for item in items` | `for iterable must be a List or an Int range` |
 
+When no import or keyword suggestion applies, `no method X for T is in scope`
+also adds a note listing `T`'s methods currently in scope (for example,
+`ParallelList[Int] has methods in scope: map, filter`).
+
 Call a List's methods on the result of `parallel`. Every callback must be
 pure whatever calls it: `items.map(read_text)` is rejected with "map needs a
 pure function: read_text is impure" and the help "use a for loop for impure
-work", and `items.filter(shout)` likewise names `filter`. A callback may be
+work", and `items.filter(shout)` likewise names `filter`. For impure work over
+a List on fibers, use `concurrently` (below). A callback may be
 anything `map` takes: a named function, a method, a payload-taking union
 constructor, a lambda or a stored closure.
 
@@ -1589,6 +1594,48 @@ A program's output and allocation counts are the same at every thread count: a
 task borrows what it captures from the code around the block, which holds it
 until every task has finished, so a task that updates a captured value always
 copies it.
+
+#### Bounded fan-out over a List (`concurrently`)
+
+Blorp has three ways to run work concurrently:
+
+- **`concurrent:`** runs a fixed set of named, possibly heterogeneous tasks side by side.
+- **`parallel`** runs a pure `map`/`filter` pipeline over a `List` on the thread pool for CPU-bound work.
+- **`concurrently`** runs impure work over a `List` on cooperative fibers with an explicit concurrency bound (a plain `for` loop is always sequential).
+
+Import `concurrently` and `ConcurrentList` from `concurrent_list` (importing `ConcurrentList` brings its `map` and `each` methods into scope; it stays an explicit import until a later seed rotation moves it into the prelude):
+
+```blorp
+import:
+    concurrent_list: ConcurrentList, concurrently
+    console/output: print
+
+
+func load(item: String) -> String:
+    "loaded:${item}"
+
+
+func main() -> Int:
+    allow Console:
+        results = ["a", "b", "c"].concurrently(2).map(load)
+        results.concurrently(2).each(print)
+
+    0
+```
+
+`values.concurrently(limit)` is pure and returns a `ConcurrentList[t]` carrying `values` and its concurrency bound `limit`. A `ConcurrentList` offers two methods:
+
+- `map(transform: (a) -> b) -> List[b]` runs `transform` on every item using at most `limit` worker fibers at once, allocating its result `List` once and returning results in the order of the input.
+- `each(action: (a) -> Void) -> Void` runs `action` on every item for its side effects using at most `limit` worker fibers at once, without allocating a result `List`.
+
+Other `List` methods do not exist on `ConcurrentList` (calling `.filter(...)` or `.length()` reports `no method ... for ConcurrentList[...] is in scope` with the note `ConcurrentList[...] has methods in scope: map, each`); call `List` methods on `map`'s result instead. `ConcurrentList.Underlying` is private to `concurrent_list`, and the underlying natives `concurrency.fiber_map` and `concurrency.fiber_each` (authority `scheduler`) are private to the standard library.
+
+Key rules for `concurrently`:
+
+- **Limits below 1 act as 1.** Passing `0` or a negative `limit` runs items one at a time in order without spawning worker fibers.
+- **Nested calls multiply fibers.** Each `concurrently` call keeps its own limit, so nesting `concurrently(8)` inside `concurrently(8)` can run up to 64 worker fibers at once.
+- **Cancellation runs every element.** Inside a cancelled `first:` branch (or a branch cancelled mid-flight), `concurrently` still runs every element of the input (observing `cancelled() == True` once cancelled), so cooperative callbacks can exit early and returned results may be cut short.
+- **Permissions and resources.** `concurrently` itself needs no permission; `map` and `each` require their callback's permissions (and any permissions of callables stored in the input list) at the call site, and returned closures from `map` keep their permissions. Callbacks cannot capture lent resources.
 
 #### Waiting for the first result
 
@@ -2055,7 +2102,9 @@ declares a `join` that fits and the calling module can name it, by its own
 import of it or by a library path, the help names its methods import, here
 `import path: Path methods`. A module is loaded only when some module imports
 it; where none does, the help is the general one, to use a value of a declared
-receiver type or import a function accepting it.
+receiver type or import a function accepting it, and when no import or keyword
+suggestion applies and the receiver has methods in scope, a note lists up to
+eight of them (`T has methods in scope: ...`).
 
 The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its

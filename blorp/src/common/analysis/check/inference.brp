@@ -2544,7 +2544,9 @@ pure func receiver_can_fit(
 -- first parameter has the receiver's head and could take the receiver, so that
 -- the module's methods import of that head would bring it into scope. Functions
 -- are numbered module by module, and a module offers one function per name, so
--- providers follow module order and each appears once.
+-- providers follow module order and each appears once. `available` lists the
+-- receiver's own in-scope method names (matching its head and admitting the
+-- receiver) for rendering when no import or keyword suggestion applies.
 pure func missing_method(
     context: ResolutionContext,
     callee: WrittenName,
@@ -2555,6 +2557,7 @@ pure func missing_method(
     sites ?= candidates.method_sites(context.signatures, callee.span)
     receiver ?= actual.value_type.publish_inference_type(slots, DiagnosticInference, actual.span)
     var providers: List[ModuleId] = []
+    var available: List[NameId] = []
     var failure: Option[CheckError] = None
     head = receiver.type_head()
 
@@ -2592,11 +2595,54 @@ pure func missing_method(
             if failure.is_some():
                 break
 
+        if failure.is_none():
+            for (method_name, lookup) in context.receiver_scope.names.entries():
+                match lookup:
+                    VisibleFunctions(rows):
+                        for candidate in rows:
+                            match accepted_function(actual.span, candidate.id, context.signatures):
+                                Err(invariant):
+                                    failure = Some(invariant)
+                                    break
+                                Ok(accepted):
+                                    if accepted.signature.receiver_head() == head:
+                                        match accepted.signature.parameters.get(0):
+                                            Some(parameter):
+                                                match parameter.value_type.admits(
+                                                    accepted.signature.type_parameters,
+                                                    actual.value_type,
+                                                    slots,
+                                                    actual.span
+                                                ):
+                                                    Err(invariant):
+                                                        failure = Some(invariant)
+                                                        break
+                                                    Ok(True):
+                                                        available = available.append(method_name)
+                                                        break
+                                                    Ok(False):
+                                                        void
+                                            None:
+                                                void
+                    -- Trait methods (such as operators and derived `Equatable`) are
+                    -- omitted so the note stays focused on the receiver's methods.
+                    VisibleMethod(_):
+                        void
+
+                if failure.is_some():
+                    break
+
     match failure:
         Some(invariant):
             Err(invariant)
         None:
-            Ok({ name = callee.id, receiver = receiver, candidates = sites, providers = providers })
+            Ok({
+                name = callee.id,
+                receiver = receiver,
+                candidates = sites,
+                providers = providers,
+                available = available
+            })
 
 
 -- The one candidate whose receiver the receiver's type, as far as it is known,

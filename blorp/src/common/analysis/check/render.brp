@@ -1591,6 +1591,18 @@ private pure func render_builtin_error(span: Span, rejection: errors.BuiltinErro
                 "concurrency.parallel_filter is private to the standard library",
                 "call filter on the ParallelList inside parallel(values, pipeline)"
             )
+        errors.BuiltinRestricted(errors.FiberMapNative):
+            rendered(
+                span,
+                "concurrency.fiber_map is private to the standard library",
+                "call map on a ConcurrentList from concurrently(values, limit)"
+            )
+        errors.BuiltinRestricted(errors.FiberEachNative):
+            rendered(
+                span,
+                "concurrency.fiber_each is private to the standard library",
+                "call each on a ConcurrentList from concurrently(values, limit)"
+            )
         errors.BuiltinRestricted(errors.AudioNative(operation)):
             rendered(
                 span,
@@ -1679,14 +1691,8 @@ private PURE_CALLABLE_HELP: String = "pass a pure function, or make the expected
 
 
 -- A library function's callable parameter is the library's to declare, so the
--- fix is in the caller's code. It reads like the parallel map's below, but that
--- one changes in landing 5 and this one does not, so they stay separate.
+-- fix is in the caller's code.
 private LIBRARY_CALLBACK_HELP: String = "use a for loop for impure work"
-
-
--- A parallel map's callback runs on the thread pool. Landing 5 of
--- CONCURRENCY_PLAN.md changes this to "use concurrent_map for impure work".
-private PARALLEL_CALLBACK_HELP: String = "use a for loop for impure work"
 
 
 -- A lambda is never pure by inference.
@@ -1903,16 +1909,6 @@ private pure func render_call_error(
                         span,
                         "a pure callable type requires a pure method, and ${label} is impure",
                         PURE_CALLABLE_HELP
-                    )
-                Err(fault):
-                    fault
-        errors.ImpureParallelCallback(callee):
-            match callee.callee_label(context, span):
-                Ok(label):
-                    rendered(
-                        span,
-                        "parallel_map needs a pure function: ${label} is impure",
-                        PARALLEL_CALLBACK_HELP
                     )
                 Err(fault):
                     fault
@@ -3225,9 +3221,44 @@ private pure func render_recursion_error(
             )
 
 
+private MAX_LISTED_METHODS: Int = 8
+
+
+private pure func available_methods_note(
+    available: List[NameId],
+    receiver: String,
+    span: Span,
+    names: NameTable
+) -> Result[NoteLine, Diagnostic]:
+    var listed: List[String] = []
+    var failure: Option[Diagnostic] = None
+
+    for method_name in available.take(MAX_LISTED_METHODS):
+        match method_name.parsed_spelling(names, span):
+            Ok(spelling):
+                listed = listed.append(spelling)
+            Err(fault):
+                failure = Some(fault)
+                break
+
+    match failure:
+        Some(fault):
+            Err(fault)
+        None:
+            extra = available.length() - MAX_LISTED_METHODS
+
+            summary = if extra > 0:
+                "${listed.join(", ")}, and ${extra} more"
+            else:
+                listed.join(", ")
+
+            Ok({ span = span, text = "${receiver} has methods in scope: ${summary}" })
+
+
 -- A receiver call that reaches no function for its receiver's type. The help
 -- names a provider's methods import when the caller can write one; the note
--- shows the functions the name does reach, if any.
+-- lists the receiver's methods in scope (when no import or keyword help
+-- applies) and any functions the name does reach.
 private pure func render_missing_method(
     context: RenderContext,
     span: Span,
@@ -3238,22 +3269,49 @@ private pure func render_missing_method(
     suggested ?= context.methods_import(span, missing)
     message = "no method ${name} for ${receiver} is in scope"
 
-    help = match suggested:
+    (help, special_help) = match suggested:
         Some(import_hint):
-            import_hint
+            (import_hint, True)
         None:
             match context.parsed.names.name_spelling(missing.name):
                 Some("cancelled"):
-                    "cancelled() takes no arguments; import first: cancelled and call cancelled() directly"
+                    (
+                        "cancelled() takes no arguments; import first: cancelled and call cancelled() directly",
+                        True
+                    )
                 Some("timeout"):
-                    "timeout(...) is a first: block's deadline, written directly inside it"
+                    ("timeout(...) is a first: block's deadline, written directly inside it", True)
                 _:
-                    "use a value of a declared receiver type, or import a function accepting this type"
+                    (
+                        "use a value of a declared receiver type, or import a function accepting this type",
+                        False
+                    )
 
-    if missing.candidates.is_empty():
-        Ok(rendered(span, message, help))
+    methods_note: Option[NoteLine] ?= if special_help.or(missing.available.is_empty()):
+        Ok(None)
     else:
-        Ok(method_diagnostic(span, missing.candidates, message, help))
+        missing.available
+            .available_methods_note(receiver, span, context.parsed.names)
+            .map(pure func(line): Some(line))
+
+    match (missing.candidates.is_empty(), methods_note):
+        (True, None):
+            Ok(rendered(span, message, help))
+        (True, Some(line)):
+            Ok(noted(span, message, help, NoteLines([line])))
+        (False, None):
+            Ok(method_diagnostic(span, missing.candidates, message, help))
+        (False, Some(line)):
+            candidate_notes = missing.candidates
+                .candidate_spans()
+                .map(
+                    pure func(location: Span) -> NoteLine: {
+                        span = location,
+                        text = "candidate declaration or import here"
+                    }
+                )
+
+            Ok(noted(span, message, help, NoteLines([line].concat(candidate_notes))))
 
 
 -- `module: T methods` for the first provider whose path names it from the
@@ -3331,12 +3389,7 @@ private pure func head_spelling(
             Ok(None)
 
 
-private pure func method_diagnostic(
-    span: Span,
-    sites: List[errors.MethodCandidateSite],
-    message: String,
-    help: String
-) -> Diagnostic:
+private pure func candidate_spans(sites: List[errors.MethodCandidateSite]) -> List[Span]:
     var locations: List[Span] = []
 
     for site in sites:
@@ -3346,7 +3399,16 @@ private pure func method_diagnostic(
             Some(import_site): locations = locations.append(import_site)
             None: void
 
-    noted(span, message, help, CompetingDeclarations(locations))
+    locations
+
+
+private pure func method_diagnostic(
+    span: Span,
+    sites: List[errors.MethodCandidateSite],
+    message: String,
+    help: String
+) -> Diagnostic:
+    noted(span, message, help, CompetingDeclarations(sites.candidate_spans()))
 
 
 private pure func builtin_spelling(
