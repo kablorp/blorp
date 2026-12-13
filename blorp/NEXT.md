@@ -350,10 +350,12 @@ done.
     - C4 (2026-12-05): `blorp lsp` `PermissionReferent` semantic tokens,
       `PermissionSite` header completions, scope-aware `analyze_completion`
       filtering, and `textDocument/hover`.
-  - **Later (separate plans):** manifests/packages (optional app `restrict-to`
-    and deny-by-default dependency ceilings), LD9 pure user `builtin(...)` ban
-    once `STRING_PLAN.md` L3 and W5 L3 land, core device builtin libraries
-    (C5, amending LD8/LD9 and `FFI_PLAN.md`), and scoped path/host resources.
+  - **Later (separate plans):** manifests/packages, finer-grained gateway
+    permissions, and test-only `mock` (now planned in
+    [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md)), LD9 pure
+    user `builtin(...)` ban once `STRING_PLAN.md` L3 and W5 L3 land, core device
+    builtin libraries (C5, amending LD8/LD9 and `FFI_PLAN.md`), and scoped
+    path/host resources.
 
 - **First-party packages (`blorp/packages/`) and audio:**
   [`PACKAGES_AUDIO_PLAN.md`](PACKAGES_AUDIO_PLAN.md).
@@ -615,25 +617,29 @@ done.
   - **Next:** none planned. L6, hosted CI on GitLab or GitHub, waits
     until it is wanted.
 
-- **Third-party dependencies:** no plan yet; discussed with Keith on
-  2026-12-02 and not decided. What a package may do is now the permissions
-  model's: the Permissions entry's "Later" item names manifests with
-  deny-by-default dependency ceilings. Where the discussion ended:
-  - one layer of third-party packages, each pinned exactly by version and
-    content hash in the application's manifest, with no resolver;
-  - layer zero below them: the standard library, the first-party packages
-    in `blorp/packages/`, and shared vocabulary types such as `Request`,
-    `Response`, `Json` and `Frame`;
-  - source-only, content-addressed packages with no build scripts;
-  - API compatibility within a major version enforced at publish,
-    permissions included;
-  - whole-package replacement for urgent fixes; aliased major versions to
-    coexist; a promotion path into layer zero;
-  - components over frameworks: the application owns `main` and the glue.
-
-  The legacy package system (`git show 01af568c7:docs/PACKAGES.md`) is a
-  starting point. Next: a dependencies plan, when Keith asks for one, which
-  also takes the manifests item.
+- **Third-party dependencies, manifests, finer-grained permissions, and test
+  mocking:** [`MANIFEST_PERMISSIONS_PLAN.md`](MANIFEST_PERMISSIONS_PLAN.md).
+  - **Status:** drafted on 2026-12-13 (revision 2, after soundness and
+    ergonomics/parser reviews), awaiting Keith's sign-off on D1 to D3 before
+    L1. Unifies:
+    - `blorp.toml` (parsed via `standard_library/toml.brp`, SHA-256 via
+      `sha256.brp`) with top-level content-addressed `[dependencies]`
+      (supporting aliased multi-version coexistence), per-program `restrict_to`
+      ceilings, deny-by-default per-dependency grants, `DependencyModule` trust
+      tier, and coarse `verify.brp` defense-in-depth;
+    - compact 16-byte bitwise `CapabilitySet` and flat stdlib/package gateways
+      (`check_permission` / `deny =` / `mockable_gateway`) for static narrowing
+      (`allow Network(http.send):`, `disallow Network(tcp.with_connection):`)
+      and runtime `pure (...) -> Bool` checks (`allow Network(http.send(check)):`)
+      returning `Err(PermissionDenied)` on `False`;
+    - test-only stateless `mock` on value-returning gateways (`--test` /
+      `--test-suite` only), executing after production `allow` checks with zero
+      code emitted in application binaries.
+  - **Prior notes (2026-12-02):** one flat third-party layer with no solver,
+    layer zero below them (`standard_library/` + `blorp/packages/`),
+    source-only content-addressed packages with no build scripts, major-version
+    API and permission stability at publish, and components over frameworks
+    (`git show 01af568c7:docs/PACKAGES.md`).
 
 ## Smaller follow-ups
 
