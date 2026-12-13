@@ -7,6 +7,7 @@ import:
     ../../../support/current_directory_inputs: current_directory_seed
     ../../../support/fs_native_inputs: LIBRARY_IMPORT
     ../../../support/module_input: test_base
+    ../../../support/race_inputs: checked_races
 
 
 pure func test_current_directory_lowers_complete_zero_argument_call() -> Bool:
@@ -41,9 +42,87 @@ pure func test_current_directory_lowers_complete_zero_argument_call() -> Bool:
                     False
 
 
+-- A captured race keeps environments before its deadline in the ABI; the
+-- uncaptured race makes that deadline call the first argument of a call chain.
+func test_race_deadlines_complete_once_before_environments() -> Bool:
+    allow FileRead, Environment:
+        match (
+            checked_races()
+                .and_then(specialized.specialize)
+                .and_then(lower.lower)
+        ):
+            Err(_): False
+            Ok(program): lowered_races_in_order(lower.lowered_functions(program))
+
+
+private pure func lowered_races_in_order(contents: lower.LoweredFunctions) -> Bool:
+    var races = 0
+    var valid = True
+
+    for function in contents.functions:
+        var definitions: List[lower.ValueDefinition] = []
+
+        for step in function.steps:
+            match step:
+                lower.Define(definition):
+                    match definition.operation:
+                        lower.CallValue(specialized.RaceTasks(_), arguments):
+                            races = races + 1
+                            valid = valid.and(deadline_before_environments(definitions, arguments))
+                        _:
+                            void
+
+                    definitions = definitions.append(definition)
+                _:
+                    void
+
+    valid.and(races == 2)
+
+
+private pure func deadline_before_environments(
+    definitions: List[lower.ValueDefinition],
+    arguments: List[lower.ValueId]
+) -> Bool:
+    deadline = arguments.get(arguments.length() - 1)
+
+    match (
+        definitions
+            .enumerate()
+            .find(pure func(entry): Some(entry[1].id) == deadline)
+    ):
+        Some((position, value)):
+            match value.operation:
+                lower.CallValue(specialized.UserFunction(callee), _):
+                    calls = definitions.filter(pure func(other):
+                        match other.operation:
+                            lower.CallValue(specialized.UserFunction(id), _): id == callee
+                            _: False
+                    )
+
+                    ids: List[lower.ValueId] = definitions.map(pure func(other): other.id)
+
+                    (calls.length() == 1).and(
+                        arguments
+                            .take(arguments.length() - 1)
+                            .all(pure func(environment):
+                                match ids.index_of(environment):
+                                    Some(found): position < found
+                                    None: False
+                            )
+                    )
+                _:
+                    False
+        None:
+            False
+
+
 TESTS: TestSuite = {
     description = "Blorp runtime Result lowering",
     tests = [
+        (
+            "race deadlines complete once before environments",
+            test_race_deadlines_complete_once_before_environments
+        ),
         (
             "current directory preserves its concrete call and source span",
             test_current_directory_lowers_complete_zero_argument_call

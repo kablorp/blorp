@@ -1,0 +1,333 @@
+-- A race lends each branch its environment until every branch finishes. Its
+-- result owns exactly the winner's value, in the designated First instance.
+import:
+    test: TestSuite
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize as specialized
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/syntax: Span
+    ./native_call_inputs: borrows, called_instance, owned_program
+
+
+private ROOT: String = "build/races/root.brp"
+
+
+private SOURCE: String =
+    |import:
+    |    first: First(Finished, Timeout)
+    |    time: seconds
+    |
+    |func kept(value: String) -> String:
+    |    value
+    |
+    |pure func total(left: Int, right: Int) -> Int:
+    |    left + right
+    |
+    |func main() -> Int:
+    |    text = "kept"
+    |    other = Some(text)
+    |    allow Clock:
+    |        result = first:
+    |            timeout(seconds(1))
+    |            kept(text)
+    |            kept(text)
+    |        match result:
+    |            Finished(value): value.length() + total(1, 2)
+    |            Timeout: 0
+    |
+
+
+private record FoundRace {
+    race: specialized.TaskRace,
+    arguments: List[own.OwnedArgument],
+    span: Span
+}
+
+
+private pure func found_race(program: own.OwnershipProgram) -> Option[FoundRace]:
+    var found: Option[FoundRace] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.RaceTasks(race), arguments):
+                            found = Some({
+                                race = race,
+                                arguments = arguments,
+                                span = definition.span
+                            })
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+-- A structurally matching Option[String] union from the same program, owned
+-- by a different concrete union than the race's designated First[String].
+private pure func foreign_owner(
+    program: own.OwnershipProgram
+) -> Option[specialized.UnionInstanceId]:
+    var found: Option[specialized.UnionInstanceId] = None
+
+    for function in program.functions:
+        for operation in function.operations:
+            match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.ConstructDefinition(variant, _, _):
+                            found = Some(specialized.variant_owner(variant))
+                        _:
+                            void
+                _:
+                    void
+
+    found
+
+
+private pure func refused(
+    program: own.OwnershipProgram,
+    found: FoundRace,
+    race: specialized.TaskRace,
+    arguments: List[own.OwnedArgument],
+    message: String
+) -> Bool:
+    var functions: List[own.OwnedFunction] = []
+
+    for function in program.functions:
+        var operations: List[own.OwnershipOperation] = []
+
+        for operation in function.operations:
+            next = match operation:
+                own.DefineValue(definition):
+                    match definition.operation:
+                        own.CallDefinition(specialized.RaceTasks(_), _):
+                            own.DefineValue(
+                                { definition |
+                                    operation = own.CallDefinition(
+                                        specialized.RaceTasks(race),
+                                        arguments
+                                    )
+                                }
+                            )
+                        _:
+                            operation
+                _:
+                    operation
+
+            operations = operations.append(next)
+
+        functions = functions.append({ function | operations = operations })
+
+    match verify({ program | functions = functions }):
+        Ok(_):
+            False
+        Err(error):
+            (error.message == "ownership verification failed: " + message).and(
+                error.span == found.span
+            )
+
+
+func test_a_race_lends_its_environments_and_verifies() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned):
+            None:
+                False
+            Some(program):
+                match program.found_race():
+                    None:
+                        False
+                    Some(found):
+                        [found.race.first]
+                            .concat(found.race.more)
+                            .all(pure func(task) -> Bool:
+                                match program.functions.get(specialized.function_number(task)):
+                                    Some(function):
+                                        borrows(function).and(
+                                            function.return_type == specialized.StringType
+                                        )
+                                    None:
+                                        False
+                            )
+                            .and(verify(program).is_ok())
+
+
+func test_a_races_repeated_result_constructor_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match program.found_race():
+                    None:
+                        False
+                    Some(found):
+                        program.refused(
+                            found,
+                            { found.race |
+                                result = { found.race.result |
+                                    timeout = found.race.result.finished
+                                }
+                            },
+                            found.arguments,
+                            "variant field count does not match its operation"
+                        )
+
+
+func test_a_race_with_a_foreign_result_owner_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match (program.found_race(), program.foreign_owner()):
+                    (Some(found), Some(other)):
+                        program.refused(
+                            found,
+                            { found.race | result = { found.race.result | owner = other } },
+                            found.arguments,
+                            "a race's result is not its designated First"
+                        )
+                    _:
+                        False
+
+
+func test_a_race_with_a_missing_deadline_operand_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match program.found_race():
+                    None:
+                        False
+                    Some(found):
+                        program.refused(
+                            found,
+                            found.race,
+                            found.arguments.take(found.arguments.length() - 1),
+                            "call is missing its argument"
+                        )
+
+
+func test_a_race_with_an_extra_deadline_operand_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match program.found_race():
+                    None:
+                        False
+                    Some(found):
+                        program.refused(
+                            found,
+                            { found.race | has_deadline = False },
+                            found.arguments,
+                            "call has an unexpected argument"
+                        )
+
+
+func test_a_race_with_a_non_scalar_deadline_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match program.found_race():
+                    None:
+                        False
+                    Some(found):
+                        match found.arguments.get(0):
+                            None:
+                                False
+                            Some(environment):
+                                program.refused(
+                                    found,
+                                    found.race,
+                                    found.arguments.set(found.arguments.length() - 1, environment),
+                                    "call argument type does not match its contract"
+                                )
+
+
+func test_a_race_with_an_owning_task_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.AllOwnedExceptPinned):
+            None:
+                False
+            Some(program):
+                match (
+                    program.found_race(),
+                    program.called_instance(pure func(callee) -> Bool: borrows(callee).not())
+                ):
+                    (Some(found), Some(owning)):
+                        program.refused(
+                            found,
+                            { found.race | first = owning },
+                            found.arguments,
+                            "pinned instance has an owned parameter"
+                        )
+                    _:
+                        False
+
+
+func test_a_race_with_a_two_parameter_task_is_rejected() -> Bool:
+    allow FileRead, Environment:
+        match owned_program(ROOT, SOURCE, own.InferredLabels):
+            None:
+                False
+            Some(program):
+                match (
+                    program.found_race(),
+                    program.called_instance(
+                        pure func(callee) -> Bool: callee.parameters.length() == 2
+                    )
+                ):
+                    (Some(found), Some(two)):
+                        program.refused(
+                            found,
+                            { found.race | first = two },
+                            found.arguments,
+                            "a joined task takes no argument but its environment"
+                        )
+                    _:
+                        False
+
+
+TESTS: TestSuite = {
+    description = "Verified races",
+    tests = [
+        (
+            "a race lends its environments and verifies",
+            test_a_race_lends_its_environments_and_verifies
+        ),
+        (
+            "a race's repeated result constructor is rejected",
+            test_a_races_repeated_result_constructor_is_rejected
+        ),
+        (
+            "a race with a foreign result owner is rejected",
+            test_a_race_with_a_foreign_result_owner_is_rejected
+        ),
+        (
+            "a race with a missing deadline operand is rejected",
+            test_a_race_with_a_missing_deadline_operand_is_rejected
+        ),
+        (
+            "a race with an extra deadline operand is rejected",
+            test_a_race_with_an_extra_deadline_operand_is_rejected
+        ),
+        (
+            "a race with a non-scalar deadline is rejected",
+            test_a_race_with_a_non_scalar_deadline_is_rejected
+        ),
+        ("a race with an owning task is rejected", test_a_race_with_an_owning_task_is_rejected),
+        (
+            "a race with a two-parameter task is rejected",
+            test_a_race_with_a_two_parameter_task_is_rejected
+        )
+    ]
+}

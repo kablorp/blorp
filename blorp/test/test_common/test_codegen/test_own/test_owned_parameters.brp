@@ -1,10 +1,12 @@
 import:
     test: TestSuite
+    ../../../../src/common/codegen/lower/lower as lower
     ../../../../src/common/codegen/own/own as own
     ../../../../src/common/codegen/specialize/specialize as specialized
     ../../../../src/common/codegen/verify/verify: verify
-    ../../../../src/common/syntax/syntax: entry_function
+    ../../../../src/common/syntax/syntax: Diagnostic, entry_function
     ../../../support/list_update_inputs: lowered, UPDATE_DECLARATIONS
+    ../../../support/race_inputs: checked_races
 
 
 -- Scalar helpers beside the List ones `UPDATE_DECLARATIONS` supplies.
@@ -657,9 +659,139 @@ pure func test_both_oracles_verify() -> Bool:
             False
 
 
+func test_race_environments_and_loop_values_live_through_calls() -> Bool:
+    allow FileRead, Environment:
+        match (
+            checked_races()
+                .and_then(specialized.specialize)
+                .and_then(lower.lower)
+                .and_then(
+                    pure func(program) -> Result[own.OwnershipProgram, Diagnostic]: own.insert_ownership(
+                        program,
+                        own.AllOwnedExceptPinned
+                    )
+                )
+        ):
+            Err(_): False
+            Ok(program): race_owners(program).and(loop_value_survives(program))
+
+
+private pure func race_owners(program: own.OwnershipProgram) -> Bool:
+    var races = 0
+    var valid = True
+
+    for function in program.functions:
+        for (position, operation) in function.operations.enumerate():
+            match operation:
+                own.DefineValue(definition):
+                    match (definition.operation, definition.result):
+                        (own.CallDefinition(specialized.RaceTasks(race), arguments), own.OwnedResult(owner)):
+                            races = races + 1
+
+                            valid = valid
+                                .and(function.result == own.OwnedReturn(definition.id, owner))
+                                .and(
+                                    specialized.race_instances(race).all(pure func(task):
+                                        match program.functions.get(
+                                            specialized.function_number(task)
+                                        ):
+                                            Some(branch):
+                                                rows(branch).all(pure func(owned): owned.not())
+                                            None:
+                                                False
+                                    )
+                                )
+                                .and(
+                                    arguments
+                                        .take(arguments.length() - 1)
+                                        .all(
+                                            pure func(argument): environment_dropped_after(
+                                                function.operations,
+                                                position,
+                                                argument,
+                                                owner
+                                            )
+                                        )
+                                )
+                        _:
+                            void
+                _:
+                    void
+
+    valid.and(races == 2)
+
+
+private pure func environment_dropped_after(
+    operations: List[own.OwnershipOperation],
+    call_position: Int,
+    argument: own.OwnedArgument,
+    result_owner: own.OwnerId
+) -> Bool:
+    match argument:
+        own.BorrowedArgument(borrow):
+            match borrow.source:
+                own.OwnerBorrow(owner):
+                    drops = operations
+                        .enumerate()
+                        .filter(pure func(entry):
+                            match entry:
+                                (_, own.DropOwner(dropped, _)): dropped == owner
+                                _: False
+                        )
+
+                    match drops:
+                        [(position, _)]: (position > call_position).and(owner != result_owner)
+                        _: False
+                _:
+                    False
+        _:
+            False
+
+
+private pure func loop_value_survives(program: own.OwnershipProgram) -> Bool:
+    match program.functions.get(specialized.function_number(entry_function(program.entrypoint))):
+        None:
+            False
+        Some(entry):
+            var text: Option[own.OwnerId] = None
+            var passed_loop = False
+            var released = False
+
+            for operation in entry.operations:
+                match operation:
+                    own.DefineValue(definition):
+                        match (definition.operation, definition.result):
+                            (own.StringDefinition(_), own.OwnedResult(owner)):
+                                text = Some(owner)
+                            (own.CallDefinition(_, arguments), _):
+                                held = text
+
+                                if arguments.any(pure func(argument):
+                                    match argument:
+                                        own.ConsumedArgument(_, owner): held == Some(owner)
+                                        _: False
+                                ):
+                                    released = passed_loop
+                            _:
+                                void
+                    own.ExecuteLoop(_):
+                        passed_loop = True
+                    own.DropOwner(owner, _):
+                        if text == Some(owner):
+                            released = passed_loop
+                    _:
+                        void
+
+            released
+
+
 TESTS: TestSuite = {
     description = "Owned-parameter contracts and their inference",
     tests = [
+        (
+            "race environments and loop values live through calls",
+            test_race_environments_and_loop_values_live_through_calls
+        ),
         (
             "a reusing update makes its operand parameter owned",
             test_a_reusing_update_makes_its_operand_parameter_owned

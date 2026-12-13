@@ -86,6 +86,7 @@ import:
             RuntimeFunction,
             JoinTasks,
             StartFibers,
+            RaceTasks,
             MapElements,
             FilterElements,
             SimulateBody
@@ -95,6 +96,9 @@ import:
         FiberTasks,
         PureTaskCall(JoinedPureCall),
         TaskJoin,
+        TaskRace,
+        race_finished,
+        race_timeout,
         fiber_count,
         fiber_instances,
         ConcretePatternPlace,
@@ -561,6 +565,8 @@ private pure func call_signature(
             tasks.join_signature(value_type, span, functions, records)
         StartFibers(block):
             block.fiber_signature(value_type, span, functions, records)
+        RaceTasks(race):
+            race.race_signature(value_type, span, functions, unions)
         MapElements(callback):
             callback.map_signature(span, functions)
         FilterElements(callback, boolean):
@@ -679,6 +685,58 @@ private pure func fiber_signature(
         Ok({ parameters = parameters, return_type = value_type })
     else:
         Err(verification_error(span, "a fiber block's result does not hold its tasks' results"))
+
+
+-- A race lends its task environments, then takes its optional Duration.
+-- Its first task's signature owns T; the designated First must hold that T.
+private pure func race_signature(
+    race: TaskRace,
+    value_type: TypeRef,
+    span: Span,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[FunctionSignature, Diagnostic]:
+    first ?= race.first.task_slot(functions, span)
+
+    more ?= race.more.translated_list(
+        pure func(task: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            task.task_slot(functions, span)
+    )
+
+    _: Void ?= if more.all(pure func(slot) -> Bool: slot.return_type == first.return_type):
+        Ok(void)
+    else:
+        Err(verification_error(span, "a race's tasks return different types"))
+
+    var parameters = first.parameters.map(parameter_type)
+
+    for slot in more:
+        parameters = parameters.concat(slot.parameters.map(parameter_type))
+
+    _: Void ?= race.result
+        .race_finished()
+        .verify_two_variant_union(
+            [first.return_type],
+            race.result.race_timeout(),
+            [],
+            unions,
+            span,
+            "a race's First constructors do not cover one union"
+        )
+
+    _: Void ?= if value_type == UnionType(race.result.owner):
+        Ok(void)
+    else:
+        Err(verification_error(span, "a race's result is not its designated First"))
+
+    -- Duration's nominal proof was consumed before ordinary one-payload
+    -- erasure; the deadline is now exactly its Int64 scalar.
+    operands = if race.has_deadline:
+        parameters.append(IntegerType(Int64Format))
+    else:
+        parameters
+
+    Ok({ parameters = operands, return_type = value_type })
 
 
 -- A parallel map's arguments are its List, then what its pieces lend the
@@ -962,7 +1020,7 @@ private pure func transferred_borrows(
         -- A join lends each environment to its task, a parallel map or filter
         -- its List and its callback's environment or closure to its pieces,
         -- and simulate its body's to its trampoline.
-        JoinTasks(_) | StartFibers(_) | MapElements(_) | FilterElements(_, _) | SimulateBody(_):
+        JoinTasks(_) | StartFibers(_) | RaceTasks(_) | MapElements(_) | FilterElements(_, _) | SimulateBody(_):
             Ok(arguments)
         UserFunction(id):
             match functions.get(id.function_number()):

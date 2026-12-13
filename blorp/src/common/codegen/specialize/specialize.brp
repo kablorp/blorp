@@ -101,6 +101,7 @@ import:
             ConcurrencyParallelMap,
             ConcurrencyParallelFilter,
             ConcurrencySimulate,
+            ConcurrencyCancelled,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -367,6 +368,38 @@ record FiberTasks {
 }
 
 
+-- A race's concrete First union and its two constructor positions, sharing
+-- one owner so a TaskRace cannot pair variants of different unions.
+fixed record RaceResult {
+    owner: UnionInstanceId,
+    finished: Int,
+    timeout: Int
+}
+
+
+-- A first: block's nonempty branches. Its arguments lend each environment
+-- in branch order, then the optional deadline. The result names the concrete
+-- First instance and its constructors; task signatures own the branch type.
+record TaskRace {
+    first: FunctionInstanceId,
+    more: List[FunctionInstanceId],
+    has_deadline: Bool,
+    result: RaceResult
+}
+
+
+pure func race_instances(race: TaskRace) -> List[FunctionInstanceId]:
+    [race.first].concat(race.more)
+
+
+pure func race_finished(result: RaceResult) -> VariantInstanceId:
+    VariantInstanceId.Underlying({ owner = result.owner, position = result.finished })
+
+
+pure func race_timeout(result: RaceResult) -> VariantInstanceId:
+    VariantInstanceId.Underlying({ owner = result.owner, position = result.timeout })
+
+
 -- What RunTask and JoinTasks run: one task's instance, or a join.
 union PureTaskCall:
     OnePureCall(FunctionInstanceId)
@@ -418,6 +451,7 @@ union CallTarget:
     RuntimeFunction(RuntimeOperation[VariantInstanceId, TypeRef])
     JoinTasks(TaskJoin)
     StartFibers(FiberTasks)
+    RaceTasks(TaskRace)
     -- Its value is the List of the callback's results.
     MapElements(MapCallback)
     -- Its value is the List of the elements the callback returns this
@@ -3398,7 +3432,7 @@ private record CallLink {
 -- called value's types precede the operands', so a value call ends a chain.
 private pure func chained_operand(call: model.CheckedCall) -> Option[CallLink]:
     match call.target:
-        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_):
+        model.ValueCall(_) | model.RunTask(_) | model.JoinTasks(_, _) | model.StartFibers(_) | model.RaceTasks(_):
             None
         model.TraitMethod(_) | model.UserFunction(_, _) | model.CallableParameter(_) | model.RuntimeFunction(_):
             match call.operands:
@@ -3536,6 +3570,13 @@ private pure func append_node_types(
                     for capture in (
                         block
                             .fiber_block_tasks()
+                            .block_captures()
+                    ):
+                        types = types.append_value_types(capture)
+                model.RaceTasks(block):
+                    for capture in (
+                        [block.first]
+                            .concat(block.more)
                             .block_captures()
                     ):
                         types = types.append_value_types(capture)
@@ -4654,6 +4695,15 @@ private pure func prepare_call(
                 )
 
             each
+        model.RaceTasks(block):
+            var each: Result[PreparedInstances, Diagnostic] = Ok(prepared)
+
+            for task in [block.first].concat(block.more):
+                each = each.and_then(pure func(current) -> Result[PreparedInstances, Diagnostic]:
+                    current.prepare_task(task, request, storage_arguments, checked)
+                )
+
+            each
         -- Unlike a join's task, a parallel map's or filter's callback, or
         -- simulate's body, may be a stored closure: the native calls it as a
         -- body calls a callable parameter.
@@ -5325,6 +5375,10 @@ private pure func translate_call(
             context
                 .fiber_tasks(block)
                 .map(pure func(tasks): StartFibers(tasks))
+        model.RaceTasks(block):
+            context
+                .task_race(block, call, result_type)
+                .map(pure func(race): RaceTasks(race))
         model.RuntimeFunction(builtins.ConcurrencyParallelMap(types)):
             context
                 .pooled_callback(call, types)
@@ -5642,6 +5696,10 @@ private pure func concrete_operation(
             match boolean.translate_boolean(result_type, unions, span):
                 Ok(translated): Ok(builtins.StringEquals(translated))
                 Err(error): Err(error)
+        ConcurrencyCancelled(boolean):
+            boolean
+                .translate_boolean(result_type, unions, span)
+                .map(pure func(translated): builtins.ConcurrencyCancelled(translated))
         ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_):
             Err(internal_error(span, "a native's call names its callables"))
         DebugLog(_) | DebugToString(_):
@@ -5690,6 +5748,44 @@ private pure func fiber_tasks(
                 .map(pure func(tasks): Some(JoinedPureCall(tasks)))
 
     Ok({ first = first, more = more, beside = beside })
+
+
+-- The checked race carries its sealed declaration identities. No designation
+-- is recovered from a concrete layout or from a library spelling here.
+private pure func task_race(
+    context: TranslationContext,
+    block: model.BlockRace,
+    call: model.CheckedCall,
+    result_type: TypeRef
+) -> Result[TaskRace, Diagnostic]:
+    first ?= context.task_instance(block.first)
+
+    more ?= block.more.translated_list(
+        pure func(task: model.BlockTask) -> Result[FunctionInstanceId, Diagnostic]:
+            context.task_instance(task)
+    )
+
+    owner ?= result_type.concrete_union_owner(call.span)
+    finished ?= block.designation.first.finished.translate_variant(owner, context.unions, call.span)
+    timeout ?= block.designation.first.timeout.translate_variant(owner, context.unions, call.span)
+
+    -- Check accepted a designated Duration. Ordinary type erasure makes its
+    -- one Int payload the last argument; no Duration layout survives here.
+    has_deadline: Bool ?= match call.operands:
+        []: Ok(False)
+        [model.ValueOperand(_)]: Ok(True)
+        _: Err(internal_error(call.span, "a race takes at most its deadline"))
+
+    Ok({
+        first = first,
+        more = more,
+        has_deadline = has_deadline,
+        result = {
+            owner = owner,
+            finished = finished.variant_number(),
+            timeout = timeout.variant_number()
+        }
+    })
 
 
 private pure func task_join(
@@ -6462,6 +6558,10 @@ private pure func translate_call_arguments(
             context.task_environments([left, right])
         model.StartFibers(block):
             context.task_environments(block.fiber_block_tasks())
+        model.RaceTasks(block):
+            context
+                .task_environments([block.first].concat(block.more))
+                .map(pure func(environments): environments.concat(values))
         model.TraitMethod(_) | model.RuntimeFunction(_) | model.UserFunction(_, _) | model.ValueCall(_):
             Ok(values)
 
@@ -7534,6 +7634,10 @@ private pure func expression_steps(
                 StartFibers(block):
                     block
                         .fiber_instances()
+                        .map(pure func(id): CallsInstance(id, call.span))
+                RaceTasks(race):
+                    race
+                        .race_instances()
                         .map(pure func(id): CallsInstance(id, call.span))
                 MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _) | SimulateBody(DirectBody(id)):
                     [CallsInstance(id, call.span)]

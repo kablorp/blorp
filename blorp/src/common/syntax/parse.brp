@@ -61,6 +61,7 @@ import:
             PermissionExpression,
             IfExpression,
             MatchExpression,
+            FirstExpression,
             CompletionNameHole
         ),
         ComparisonOperator(
@@ -116,11 +117,15 @@ import:
             DisallowKeyword,
             ForeignKeyword,
             ResourceKeyword,
-            ScopedKeyword
+            ScopedKeyword,
+            DetachKeyword
         ),
         LexedProgram,
         ParsedBinding,
         ParsedBlock,
+        ParsedFirstBlock,
+        ParsedDeadline,
+        ParsedFirstLine(FirstBranch, FirstDeadline),
         ParsedBody(ParsedBuiltinBody, ParsedValueBody, ParsedMatchBody),
         ParsedBuiltin,
         ParsedBuiltinAuthority(
@@ -181,6 +186,7 @@ import:
         ParsedFor,
         ParsedConcurrentBlock,
         statement_end,
+        statement_start,
         ParsedStatement(
             BindingStatement,
             TupleBinding,
@@ -291,11 +297,15 @@ private fixed union StatementContext:
     ConcurrentTask
 
 
--- Whether the parser stands inside an open bracket, where a block's last
--- line may wrongly carry the closing bracket (host 4.9).
+-- Whether the parser stands inside an open bracket (where a block's last line
+-- may wrongly carry the closing bracket, host 4.9) and/or inside a control
+-- header (which owns a trailing name's colon). Packed into one field so
+-- ParserState stays 24 bytes across every cursor pass.
 private fixed union Enclosure:
     Unbracketed
+    UnbracketedHeader
     Bracketed
+    BracketedHeader
 
 
 -- `aliases` are the module aliases its import block declared so far; a name
@@ -305,7 +315,12 @@ private fixed union Enclosure:
 -- input snapshot; all other cursor updates retain the existing one.
 private record ParserInput {
     lexed: LexedProgram,
-    aliases: List[NameId]
+    aliases: List[NameId],
+    -- Cached once per module so hot statement and operand checks avoid copying
+    -- NameTable by value.
+    concurrent_word: NameId,
+    first_word: NameId,
+    select_word: NameId
 }
 
 
@@ -325,10 +340,26 @@ private pure func with_enclosure(state: ParserState, enclosure: Enclosure) -> Pa
     { state | enclosure = enclosure }
 
 
+private pure func in_header(state: ParserState) -> Bool:
+    match state.enclosure:
+        UnbracketedHeader | BracketedHeader: True
+        Unbracketed | Bracketed: False
+
+
+private pure func with_header(state: ParserState, header: Bool) -> ParserState:
+    enclosure: Enclosure = match (state.enclosure, header):
+        (Unbracketed | UnbracketedHeader, True): UnbracketedHeader
+        (Unbracketed | UnbracketedHeader, False): Unbracketed
+        (Bracketed | BracketedHeader, True): BracketedHeader
+        (Bracketed | BracketedHeader, False): Bracketed
+
+    { state | enclosure = enclosure }
+
+
 private pure func bracketed(state: ParserState) -> Bool:
     match state.enclosure:
-        Bracketed: True
-        Unbracketed: False
+        Bracketed | BracketedHeader: True
+        Unbracketed | UnbracketedHeader: False
 
 
 fixed union ImportOrigin:
@@ -1595,8 +1626,11 @@ private pure func consume_owed_dedents(
 -- An `if`, `while`, `for` or `match` header's value. An indented method
 -- chain there would still own its Indent when the header's `:` opens the
 -- block, leaving its Dedent inside the block; the host rejects it too.
+-- Leaves `in_header` set; each caller clears it when opening its block.
 private pure func consume_header_value(state: ParserState) -> Result[ParsedValue, Diagnostic]:
-    value ?= state.consume_value()
+    value ?= state
+        .with_header(True)
+        .consume_value()
 
     if value.owed == 0:
         Ok(value)
@@ -2815,12 +2849,12 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                     start
                         .as_value_position()
                         .consume_if()
-                        .resume_context(start.context)
+                        .resume_context(start.context, start.enclosure)
                 KeywordToken(MatchKeyword):
                     start
                         .as_value_position()
                         .consume_match_value()
-                        .resume_context(start.context)
+                        .resume_context(start.context, start.enclosure)
                 KeywordToken(FunctionKeyword):
                     start.consume_lambda()
                 KeywordToken(PureKeyword):
@@ -2829,28 +2863,57 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                     start
                         .as_nested_value()
                         .consume_permission_block()
-                        .resume_context(start.context)
+                        .resume_context(start.context, start.enclosure)
+                KeywordToken(DetachKeyword):
+                    Err(
+                        expected_syntax(
+                            start,
+                            "Blorp has no detach: every task belongs to a block that waits for it",
+                            "start the work inside a concurrent: block"
+                        )
+                    )
+                IdentifierToken(id, _):
+                    match start.input.block_head_word(id):
+                        Some(FirstWord):
+                            if start.at_race_colon():
+                                start.consume_first_block()
+                            else:
+                                start.consume_base_operand(token)
+                        Some(SelectWord):
+                            if start.at_race_colon():
+                                Err(start.reject_select_block())
+                            else:
+                                start.consume_base_operand(token)
+                        Some(ConcurrentWord) | None:
+                            start.consume_base_operand(token)
                 _:
-                    match start.consume_base(token):
-                        Ok(base):
-                            match base.next.consume_postfixes([], base.span.end):
-                                Ok(postfixes):
-                                    Ok({
-                                        body = {
-                                            base = base.base,
-                                            base_span = base.span,
-                                            applications = postfixes.applications,
-                                            parentheses = [],
-                                            span = { token.span | end = postfixes.end }
-                                        },
-                                        next = postfixes.next,
-                                        ending = postfixes.ending,
-                                        owed = postfixes.owed
-                                    })
-                                Err(error):
-                                    Err(error)
-                        Err(error):
-                            Err(error)
+                    start.consume_base_operand(token)
+
+
+private pure func consume_base_operand(
+    start: ParserState,
+    token: Token
+) -> Result[ParsedValue, Diagnostic]:
+    match start.consume_base(token):
+        Ok(base):
+            match base.next.consume_postfixes([], base.span.end):
+                Ok(postfixes):
+                    Ok({
+                        body = {
+                            base = base.base,
+                            base_span = base.span,
+                            applications = postfixes.applications,
+                            parentheses = [],
+                            span = { token.span | end = postfixes.end }
+                        },
+                        next = postfixes.next,
+                        ending = postfixes.ending,
+                        owed = postfixes.owed
+                    })
+                Err(error):
+                    Err(error)
+        Err(error):
+            Err(error)
 
 
 -- An `if` or `match` block starts a restricted function context while
@@ -3173,7 +3236,10 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
         INDENTED_BLOCK_HELP
     )
 
-    body ?= opened.consume_block()
+    body ?= opened
+        .with_header(False)
+        .consume_block()
+
     span = { keyword | end = body.block.span.end }
 
     form: ParsedPermissionBlock = {
@@ -3201,10 +3267,12 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
 -- The operand's caller's context returns once its value is read.
 private pure func resume_context(
     parsed: Result[ParsedValue, Diagnostic],
-    context: StatementContext
+    context: StatementContext,
+    enclosure: Enclosure
 ) -> Result[ParsedValue, Diagnostic]:
     value ?= parsed
-    Ok({ value | next = value.next.with_context(context) })
+
+    Ok({ value | next = { value.next | context = context, enclosure = enclosure } })
 
 
 private KEYWORD_HELP: String = "a keyword is missing or misspelled: `in` follows a loop variable and `func` starts a lambda"
@@ -3281,7 +3349,7 @@ private pure func consume_lambda(start: ParserState) -> Result[ParsedValue, Diag
             parentheses = [],
             span = span
         },
-        next = body.next.with_context(start.context),
+        next = { body.next | context = start.context, enclosure = start.enclosure },
         ending = body.ending,
         owed = body.owed
     })
@@ -3362,7 +3430,11 @@ private pure func consume_lambda_body(
 
         match newline.expect(newline.at_indent(), INDENTED_BLOCK_MESSAGE, INDENTED_BLOCK_HELP):
             Ok(first):
-                match first.consume_block():
+                match (
+                    first
+                        .with_header(False)
+                        .consume_block()
+                ):
                     Ok(block):
                         Ok({
                             body = BlockBody(block.block),
@@ -3426,6 +3498,7 @@ private pure func consume_if_form(start: ParserState) -> Result[IfResult, Diagno
 
     then_block ?= condition.next
         .as_function_block()
+        .with_header(False)
         .consume_header_block("expected `:` after if condition")
 
     otherwise ?= then_block.next
@@ -3479,6 +3552,7 @@ private pure func consume_else_branch(state: ParserState) -> Result[ElseResult, 
             state
                 .shifted(1)
                 .as_function_block()
+                .with_header(False)
                 .consume_header_block("expected `:` after else")
         ):
             Ok(block):
@@ -3604,12 +3678,21 @@ private pure func consume_enclosed_member(
                 .or(after.at_right_paren())
         )
 
-    if (
-        state
-            .at_identifier()
-            .or(state.at_wildcard())
-            .and(after.at_colon())
-    ):
+    is_annotated_binder = if after.at_colon():
+        if (
+            state
+                .at_identifier()
+                .or(state.at_wildcard())
+        ):
+            match state.contextual_block():
+                Some(FirstWord) | Some(SelectWord): False
+                Some(ConcurrentWord) | None: True
+        else:
+            False
+    else:
+        False
+
+    if is_annotated_binder:
         Err(expected_syntax(after, BINDER_ANNOTATION_MESSAGE, BINDER_ANNOTATION_HELP))
     else if bare:
         state.consume_bare_member()
@@ -4752,7 +4835,7 @@ private pure func consume_initializer_value(state: ParserState) -> Result[Parsed
         state
             .as_value_position()
             .consume_permission_block()
-            .resume_context(state.context)
+            .resume_context(state.context, state.enclosure)
     else:
         state.consume_value()
 
@@ -5207,20 +5290,29 @@ private pure func consume_line_form(state: ParserState) -> Result[LineForm, Diag
             )
     ):
         Err(expected_syntax(state, "expected a return expression", EXPRESSION_HELP))
-    else if state.at_concurrent_block():
-        state.consume_concurrent_block()
-    else if state.at_binding():
-        state.consume_binding()
-    else if state.at_left_paren():
-        state.consume_parenthesized_line()
-    else if state.at_keyword(WhileKeyword):
-        state.consume_while()
-    else if state.at_for():
-        state.consume_for()
     else:
-        match variant_binding_equals(state):
-            Some(head): Err(state.reject_variant_binding(head))
-            None: state.consume_loop_control_or_value_line()
+        match state.contextual_block():
+            Some(ConcurrentWord):
+                state.consume_concurrent_block()
+            Some(FirstWord):
+                state
+                    .consume_first_block()
+                    .map(pure func(value: ParsedValue): ValueForm(value))
+            Some(SelectWord):
+                Err(state.reject_select_block())
+            None:
+                if state.at_binding():
+                    state.consume_binding()
+                else if state.at_left_paren():
+                    state.consume_parenthesized_line()
+                else if state.at_keyword(WhileKeyword):
+                    state.consume_while()
+                else if state.at_for():
+                    state.consume_for()
+                else:
+                    match variant_binding_equals(state):
+                        Some(head): Err(state.reject_variant_binding(head))
+                        None: state.consume_loop_control_or_value_line()
 
 
 private pure func consume_loop_control_or_value_line(
@@ -5244,14 +5336,202 @@ private pure func consume_loop_control_or_value_line(
                 Err(error): Err(error)
 
 
--- `concurrent` heads a block only before `:` and a line end, so
--- `concurrent: Int = 5` and `concurrent = 5` stay bindings. Every line asks,
--- so only a line that starts with the word looks further.
-private pure func at_concurrent_block(state: ParserState) -> Bool:
-    if state.at_word(state.recognized_words().concurrent_word):
-        and(at_colon(shifted(state, 1)), at_newline(shifted(state, 2)))
+private fixed union ContextualBlockWord:
+    ConcurrentWord
+    FirstWord
+    SelectWord
+
+
+-- `concurrent`, `first` and `select` head a block only before `:` and a line
+-- end, so `concurrent: Int = 5`, `first: Int = 5` and `select: Int = 5` stay
+-- bindings, and `first:` / `select:` stay ordinary names inside control headers.
+private pure func block_head_word(input: ParserInput, id: NameId) -> Option[ContextualBlockWord]:
+    if id == input.concurrent_word:
+        Some(ConcurrentWord)
+    else if id == input.first_word:
+        Some(FirstWord)
+    else if id == input.select_word:
+        Some(SelectWord)
+    else:
+        None
+
+
+private pure func at_block_colon(state: ParserState) -> Bool:
+    if state.symbol_at(state.position + 1) == Some(Colon):
+        state.symbol_at(state.position + 2) == Some(Newline)
     else:
         False
+
+
+private pure func at_race_colon(state: ParserState) -> Bool:
+    if state.in_header():
+        False
+    else:
+        state.at_block_colon()
+
+
+private pure func contextual_block(state: ParserState) -> Option[ContextualBlockWord]:
+    match state.current_token():
+        Some(token):
+            match token.kind:
+                IdentifierToken(id, _):
+                    match state.input.block_head_word(id):
+                        Some(ConcurrentWord):
+                            if state.at_block_colon():
+                                Some(ConcurrentWord)
+                            else:
+                                None
+                        Some(FirstWord):
+                            if state.at_race_colon():
+                                Some(FirstWord)
+                            else:
+                                None
+                        Some(SelectWord):
+                            if state.at_race_colon():
+                                Some(SelectWord)
+                            else:
+                                None
+                        None:
+                            None
+                _:
+                    None
+        None:
+            None
+
+
+private pure func reject_select_block(state: ParserState) -> Diagnostic:
+    expected_syntax(
+        state,
+        "Blorp has no select: block",
+        "use first: to wait for the first branch to finish"
+    )
+
+
+-- The parser owns the contextual deadline and the one-expression branch rule.
+-- Its lines retain source order; checking owns deadline-first evaluation.
+private pure func consume_first_block(state: ParserState) -> Result[ParsedValue, Diagnostic]:
+    keyword = state.parser_span()
+    opened = state.shifted(3)
+
+    _: Void ?= if opened.at_indent():
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                keyword,
+                "a first: block needs at least one branch",
+                "indent at least one branch expression under first:"
+            )
+        )
+
+    body ?= opened
+        .shifted(1)
+        .with_context(ConcurrentTask)
+        .consume_block()
+
+    statements = match body.block.value:
+        Some(value): body.block.statements.append(ExpressionStatement(value))
+        None: body.block.statements
+
+    lines ?= statements.translated_list(
+        pure func(statement: ParsedStatement) -> Result[ParsedFirstLine, Diagnostic]:
+            statement.first_line(state.recognized_words().timeout_word, keyword)
+    )
+
+    var has_branch = False
+    var has_deadline = False
+    var failure: Option[Diagnostic] = None
+
+    for line in lines:
+        match line:
+            FirstBranch(_):
+                has_branch = True
+            FirstDeadline(deadline):
+                if has_deadline:
+                    failure = Some(
+                        diagnostic(
+                            deadline.keyword.span,
+                            "a first: block has one deadline",
+                            "remove one"
+                        )
+                    )
+
+                    break
+
+                has_deadline = True
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    _: Void ?= if has_branch:
+        Ok(void)
+    else:
+        Err(
+            diagnostic(
+                keyword,
+                "first: needs a branch that gives its value",
+                "add the work to race against the deadline"
+            )
+        )
+
+    form: ParsedFirstBlock = { keyword = keyword, lines = lines }
+    span = { keyword | end = body.block.span.end }
+
+    Ok({
+        body = {
+            base = FirstExpression(form),
+            base_span = span,
+            applications = [],
+            parentheses = [],
+            span = span
+        },
+        next = body.next.with_context(state.context),
+        ending = BlockEnding,
+        owed = 0
+    })
+
+
+private pure func first_line(
+    statement: ParsedStatement,
+    timeout: NameId,
+    keyword: Span
+) -> Result[ParsedFirstLine, Diagnostic]:
+    value: ValueExpression ?= match statement:
+        ExpressionStatement(value):
+            Ok(value)
+        _:
+            Err(
+                diagnostic(
+                    { keyword |
+                        start = statement.statement_start(),
+                        end = statement.statement_end()
+                    },
+                    "a first: branch is one expression",
+                    "move the steps into a function and call it"
+                )
+            )
+
+    match value.base:
+        DirectApplication(name, arguments):
+            if and(name.id == timeout, value.applications.is_empty()).and(
+                value.parentheses.is_empty()
+            ):
+                match arguments:
+                    [duration]:
+                        Ok(FirstDeadline({ keyword = name, value = duration, span = value.span }))
+                    _:
+                        Err(
+                            diagnostic(
+                                name.span,
+                                "timeout(...) takes one Duration",
+                                "import seconds or milliseconds from time and write e.g. timeout(seconds(30))"
+                            )
+                        )
+            else:
+                Ok(FirstBranch(value))
+        _:
+            Ok(FirstBranch(value))
 
 
 -- `state` is at `concurrent`, which `:` and a line end follow. Each line of
@@ -5297,6 +5577,7 @@ private pure func consume_while(state: ParserState) -> Result[LineForm, Diagnost
 
     body ?= condition.next
         .with_context(LoopBody)
+        .with_header(False)
         .consume_header_block("expected `:` after while condition")
 
     loop: ParsedWhile = {
@@ -5327,6 +5608,7 @@ private pure func consume_for(state: ParserState) -> Result[LineForm, Diagnostic
 
     body ?= iterable.next
         .with_context(LoopBody)
+        .with_header(False)
         .consume_header_block("expected `:` after for loop iterable")
 
     loop: ParsedFor = {
@@ -5664,6 +5946,7 @@ private pure func consume_match_form(start: ParserState) -> Result[MatchResult, 
 
     arms ?= opened
         .as_function_block()
+        .with_header(False)
         .consume_arms([])
 
     Ok({
@@ -8560,9 +8843,17 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
     -- Whether a declaration other than an import block has been read.
     var declared: Bool = False
 
+    words = input.names.contextual_words()
+
     -- One Result carries the parser to the end of the module or to the first error.
     var scan: Result[ParserState, Diagnostic] = Ok({
-        input = { lexed = input, aliases = [] },
+        input = {
+            lexed = input,
+            aliases = [],
+            concurrent_word = words.concurrent_word,
+            first_word = words.first_word,
+            select_word = words.select_word
+        },
         position = 0,
         context = FunctionBody,
         enclosure = Unbracketed

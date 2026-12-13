@@ -98,7 +98,14 @@ done.
       SIGPIPE killing pool programs that print to a closed pipe, fixed by
       `8f0299333`. S4 found that a nested `simulate` can run on its calling
       fiber with no refusal loosened, which 5d1 took. 5e2, `first:` through
-      every phase, is next.
+      every phase, is ready on `codex/first-language-continue` (parent
+      prerequisite `39f7807de`, code commit `6e07acfab`) with all reviews
+      approved, full macOS `make -C blorp test` green (5,429/5,429, 0 leaks),
+      Linux CI (`linux-arm64-clang` 4,620/4,620, `linux-arm64-gcc` 4,620/4,620,
+      `tsan` 91/91) green, official `self-compile-cost --rounds 3 --stage2`
+      passing all ceilings (`-0.0106%` allocs, `+0.0000%` peak, `+0.1400%`
+      instructions, identical C), and Keith's `+1,757` line-count approval;
+      5f (cancellable natives) is now in progress on `codex/5f-cancellable-natives`.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

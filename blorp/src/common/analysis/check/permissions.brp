@@ -10,7 +10,7 @@ import:
     ../../syntax/permissions:
         ALL_PERMISSIONS,
         EMPTY_PERMISSIONS,
-        Permission(Console),
+        Permission(Console, Clock),
         PermissionSet,
         has_permission,
         intersect_permissions,
@@ -62,6 +62,7 @@ import:
             ConcurrencyParallelFilter,
             ConcurrencyParallelMap,
             ConcurrencySimulate,
+            ConcurrencyCancelled,
             DebugLog,
             DebugLogLine,
             DebugQuoteString,
@@ -125,7 +126,8 @@ import:
             BuiltinPermissionCallee,
             CallbackPermissionCallee,
             MethodPermissionCallee,
-            NamedPermissionCallee
+            NamedPermissionCallee,
+            DeadlinePermissionCallee
         ),
         PermissionError(
             CallbackScopeViolation,
@@ -167,6 +169,7 @@ import:
             RunTask,
             RuntimeFunction,
             StartFibers,
+            RaceTasks,
             TraitMethod,
             UserFunction,
             ValueCall
@@ -916,6 +919,8 @@ private pure func seed_builtin_permissions(
             BUILTIN_PARALLEL_MAP
         ConcurrencySimulate(_):
             BUILTIN_SIMULATE
+        ConcurrencyCancelled(_):
+            EMPTY_FUNCTION_PERMISSIONS
         StringPrint | StringPrintError:
             BUILTIN_CONSOLE_ONLY
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_) | ListLength(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
@@ -3062,7 +3067,7 @@ private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyConte
                                 False
             CallableParameter(_) | ValueCall(_):
                 True
-            RunTask(_) | JoinTasks(_, _) | StartFibers(_):
+            RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
                 False
 
 
@@ -3072,7 +3077,7 @@ private pure func call_needs_arg_summaries(call: CheckedCall, context: BodyConte
 -- allocating a wrapper record per link.
 private pure func chained_operand(call: CheckedCall) -> Option[CheckedExpr]:
     match call.target:
-        ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_):
+        ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
             None
         TraitMethod(_) | UserFunction(_, _) | CallableParameter(_) | RuntimeFunction(_):
             match call.operands:
@@ -3470,6 +3475,36 @@ private pure func eval_call_target(
             eval_block_tasks([left, right], context, scope, state)
         StartFibers(block):
             eval_block_tasks(block.fiber_block_tasks(), context, scope, state)
+        RaceTasks(race):
+            required = if call.operands.is_empty():
+                EMPTY_PERMISSIONS
+            else:
+                single_permission(Clock)
+
+            match check_required_in_scope(
+                context,
+                scope,
+                call.span,
+                DeadlinePermissionCallee,
+                required,
+                EMPTY_PERMISSIONS,
+                [],
+                None
+            ):
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(_):
+                    eval_block_tasks(
+                        [race.first].concat(race.more),
+                        context,
+                        scope,
+                        state.record_ambient_effects(
+                            context.mode,
+                            scope,
+                            required,
+                            EMPTY_PERMISSIONS
+                        )
+                    )
 
 
 private pure func finish_value_call(

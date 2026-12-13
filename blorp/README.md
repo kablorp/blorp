@@ -241,9 +241,10 @@ list admits a trailing comma.
 Identifiers are ASCII letters, digits and `_`, not starting with a digit.
 [`grammar.ebnf`](grammar.ebnf) lists the reserved words; declaring one reports
 "`match` is a reserved keyword and cannot be used as a name". `fixed`,
-`methods`, `tail_recursive`, `concurrent`, `private_create`, `and`, `or` and
-`not` are ordinary names; `concurrent` heads a block only before `:` and a line
-end.
+`methods`, `tail_recursive`, `concurrent`, `first`, `timeout`, `private_create`,
+`and`, `or` and `not` are ordinary names. `concurrent` and `first` head blocks
+only before `:` and a line end; `timeout(...)` directly inside `first:` is
+its deadline clause.
 
 ### Naming
 
@@ -1589,6 +1590,89 @@ task borrows what it captures from the code around the block, which holds it
 until every task has finished, so a task that updates a captured value always
 copies it.
 
+#### Waiting for the first result
+
+`first:` races impure expressions that return the same type. It returns
+`First[t]`, from the `first` module: `Finished(value)` when a branch finishes
+first, or `Timeout` when its deadline arrives or its enclosing task is
+cancelled. Every module that writes `first:` must itself import `first`.
+
+```blorp
+import:
+    console/output: print
+    first: First(Finished, Timeout)
+    time: Duration, milliseconds, sleep
+
+
+func later(delay: Duration, answer: String) -> String:
+    sleep(delay)
+    answer
+
+
+func main() -> Int:
+    allow Clock, Console:
+        answer = first:
+            timeout(milliseconds(50))
+            later(milliseconds(10), "ready")
+            later(milliseconds(100), "late")
+
+        match answer:
+            Finished(value): print(value)
+            Timeout: print("the deadline came first")
+
+    0
+```
+
+The optional `timeout(duration)` is a clause of this block. Its `Duration`
+is evaluated once before the branches capture their values, even when the
+clause is written after a branch. It needs `Clock`; a block without a
+deadline needs only its branches' permissions. An `Int` is refused with
+"the deadline is a Duration, not Int" and help to import `seconds` or
+`milliseconds` from `time` and write e.g. `timeout(seconds(30))`. There must be at least one branch and at most one
+deadline. A callable named `timeout` in scope is refused beside the clause;
+rename it so the line's meaning is clear.
+
+A branch is one impure expression. Move several steps into a function and
+call it. Pure work belongs in `concurrent:`, since it cannot cooperate with
+cancellation. As with concurrent tasks, branches cannot capture resources,
+scoped callables or mutable bindings. They inherit the enclosing permission
+scope. A `first:` stands only as a binding's value or a body's last
+expression; bind its result and match it to handle `Timeout`.
+
+The block cancels losing branches and waits for all of them to finish before
+returning. Cancellation is cooperative: `sleep` wakes, and a longer-running
+loop can import `first: cancelled` and check `cancelled()` after waiting so
+it exits cleanly. Put lasting side effects after the race in the `Finished`
+arm rather than inside a branch that may lose:
+
+```blorp
+func poll(step: Duration) -> Int:
+    var ticks = 0
+
+    while ticks < 3:
+        sleep(step)
+
+        if cancelled():
+            break
+
+        ticks = ticks + 1
+
+    ticks
+```
+
+`cancelled()` is impure, needs no permission, and returns `False` off a fiber.
+Cancellation also reaches tasks in nested blocks; a nested `first:` without
+a winner returns `Timeout`. A winner already chosen keeps its result. A
+branch that computes without waiting, or waits in a native that cannot yet
+be cancelled, can delay the whole block past its deadline.
+
+`first: Int = 5` remains an ordinary binding; `if first:`, `while first:`,
+`for item in first:` and `match second < first:` read the ordinary name in
+their headers. A `select:` block is refused with help to use `first:`, while
+`select` remains an ordinary name (`select = 5`, `select: Int = 5`,
+`if select:`). `detach` is refused because every task belongs to a block that
+waits for it.
+
 #### Running concurrent work reproducibly
 
 `simulate(seed, body)`, from the `first` module, runs `body` as the first
@@ -2073,7 +2157,10 @@ reserved for future operations).
   `allow` and `disallow` follow these rules as any line of its block does.
   A rejected task scope reports "`allow` cannot be used in a pure
   `concurrent:` task", or the same message for `disallow`, with help to move
-  the scope outside the block.
+  the scope outside the block. `first:` branches inherit the enclosing
+  permission scope and reject `allow`/`disallow` inside a `timeout(...)`
+  expression; a `timeout(...)` clause itself requires `Clock` (without one,
+  a `first:` block needs only its branches' permissions).
 - **Higher-order and trait propagation**: the checker tracks required permissions
   through function values, closures, constants, records/unions carrying callables,
   generic functions, and trait implementations, and reports the full call chain
@@ -2190,10 +2277,11 @@ and at once when it already has, so a frame loop that adds its frame to the
 deadline and sleeps until it keeps its rate when one frame runs long. Both are
 impure and infallible.
 
-On a fiber, a task of a `concurrent:` block, `sleep` parks the fiber and holds
-no thread, so the block's other fibers run meanwhile, and a zero `Duration`
-lets them run once before it returns. Elsewhere it blocks its thread, and a
-zero `Duration` returns at once.
+On a fiber, a task of a `concurrent:` block or a `first:` branch, `sleep`
+parks the fiber and holds no thread, so other fibers run meanwhile; it wakes
+early if the fiber is cancelled, and a zero `Duration` lets them run once
+before it returns. Elsewhere it blocks its thread, and a zero `Duration`
+returns at once.
 
 `time` also holds the calendar: `Instant`, a moment on the UTC timeline; the
 civil `Date`, `TimeOfDay` and `TimeOffset`; and RFC 3339, read by `to_instant`
@@ -2604,7 +2692,8 @@ first-party package `audio`), where `Authority` is the exact permission name
 (`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
 `Random`, `Terminal`, `AudioOutput`), `resource` (for operations on a lent
 resource handle), `fault` (for `process.fault`), or `scheduler` (for
-`concurrency.simulate`, which runs its body on a scheduler of its own). User
+`concurrency.simulate`, which runs its body on a scheduler of its own, and
+`concurrency.cancelled`, which reads the current task's cancellation). User
 modules cannot declare impure builtins, and cannot import internal
 `_`-prefixed library modules (except `_base`). Selecting a custom
 `--library-root` explicitly trusts that library implementation.
@@ -2844,7 +2933,9 @@ lines is sent once per line. A file whose program never checked gets only the le
 that does not lex gets those before its first error. The names in an import path (its `..` and `/` are
 operators), a module alias where it is declared, the words `fixed`,
 `methods` and `concurrent`, and a trait requirement's parameters are not
-coloured.
+coloured. The contextual `first` block head and its `timeout` clause are
+coloured as keywords from their parsed spans; ordinary bindings with those
+names keep their resolved name's colour.
 
 While a file's program fails to load or check, the server keeps answering from
 the last analysis of that program that checked, so editing a file does not

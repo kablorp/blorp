@@ -1,0 +1,156 @@
+---
+Contextual keyword spans come from parsed forms, never identifier spellings.
+The analysis already retains these declarations; this walk retains no new AST.
+---
+import:
+    ../common/analysis/ids: DeclarationInventory
+    ../common/syntax/source: ModuleId
+    ../common/syntax/syntax as parsed
+
+
+private pure func statement_keywords(
+    statements: List[parsed.ParsedStatement],
+    previous: List[parsed.Span]
+) -> List[parsed.Span]:
+    var found = previous
+
+    for statement in statements:
+        found = match statement:
+            parsed.BindingStatement(binding):
+                binding.initializer.value_keywords(found)
+            parsed.TupleBinding(_, value, _) | parsed.ExpressionStatement(value):
+                value.value_keywords(found)
+            parsed.PropagatingBinding(binding):
+                binding.value.value_keywords(found)
+            parsed.WhileLoop(loop):
+                loop.body.block_keywords(loop.condition.value_keywords(found))
+            parsed.ForLoop(loop):
+                loop.body.block_keywords(loop.iterable.value_keywords(found))
+            parsed.ConcurrentBlock(block):
+                block.tasks.statement_keywords(found)
+            parsed.Break(_) | parsed.Continue(_):
+                found
+
+    found
+
+
+private pure func block_keywords(
+    block: parsed.ParsedBlock,
+    previous: List[parsed.Span]
+) -> List[parsed.Span]:
+    found = block.statements.statement_keywords(previous)
+
+    match block.value:
+        Some(value): value.value_keywords(found)
+        None: found
+
+
+private pure func if_keywords(
+    form: parsed.ParsedIf,
+    previous: List[parsed.Span]
+) -> List[parsed.Span]:
+    found = form.then_block.block_keywords(form.condition.value_keywords(previous))
+
+    match form.else_branch:
+        Some(parsed.ElseIf(next)): next.if_keywords(found)
+        Some(parsed.ElseBlock(block)): block.block_keywords(found)
+        None: found
+
+
+private pure func match_keywords(
+    form: parsed.ParsedMatch,
+    previous: List[parsed.Span]
+) -> List[parsed.Span]:
+    var found = form.scrutinee.value_keywords(previous)
+
+    for arm in form.arms:
+        found = arm.block.block_keywords(found)
+
+    found
+
+
+private pure func value_keywords(
+    value: parsed.ValueExpression,
+    previous: List[parsed.Span]
+) -> List[parsed.Span]:
+    var found = previous
+
+    match value.base:
+        parsed.FirstExpression(form):
+            found = found.append(form.keyword)
+
+            for line in form.lines:
+                match line:
+                    parsed.FirstBranch(branch):
+                        found = branch.value_keywords(found)
+                    parsed.FirstDeadline(deadline):
+                        found = found.append(deadline.keyword.span)
+                        found = deadline.value.value_keywords(found)
+        parsed.IfExpression(form):
+            found = form.if_keywords(found)
+        parsed.MatchExpression(form):
+            found = form.match_keywords(found)
+        parsed.PermissionExpression(form):
+            found = form.body.block_keywords(found)
+        parsed.LambdaExpression(lambda):
+            found = match lambda.body:
+                parsed.InlineBody(body): body.value_keywords(found)
+                parsed.BlockBody(body): body.block_keywords(found)
+        parsed.DirectApplication(_, children) | parsed.QualifiedApplication(_, children) | parsed.VariantApplication(_, children) | parsed.ListExpression(children) | parsed.TupleExpression(children) | parsed.InterpolatedString(children):
+            for child in children:
+                found = child.value_keywords(found)
+        parsed.RangeExpression(left, right) | parsed.ComparisonExpression(_, _, left, right) | parsed.ArithmeticExpression(_, _, left, right):
+            found = left.value_keywords(found)
+            found = right.value_keywords(found)
+        parsed.NegationExpression(_, operand):
+            found = operand.value_keywords(found)
+        parsed.RecordExpression(fields):
+            for field in fields:
+                found = field.value.value_keywords(found)
+        parsed.RecordUpdateExpression(updated, fields):
+            found = updated.value_keywords(found)
+
+            for field in fields:
+                found = field.value.value_keywords(found)
+        parsed.DictExpression(entries):
+            for entry in entries:
+                found = entry.key.value_keywords(found)
+                found = entry.value.value_keywords(found)
+        parsed.VoidExpression | parsed.IntegerExpression(_) | parsed.FloatExpression(_) | parsed.StringExpression(_) | parsed.NameExpression(_) | parsed.QualifiedName(_) | parsed.VariantName(_) | parsed.CompletionNameHole(_):
+            void
+
+    for application in value.applications:
+        match application:
+            parsed.ReceiverInvocation(call):
+                for argument in call.arguments:
+                    found = argument.value_keywords(found)
+            parsed.TupleIndex(index, _):
+                found = index.value_keywords(found)
+            parsed.FieldAccess(_) | parsed.CompletionMemberHole(_):
+                void
+
+    found
+
+
+pure func contextual_keywords(
+    inventory: DeclarationInventory,
+    module: ModuleId
+) -> List[parsed.Span]:
+    var spans: List[parsed.Span] = []
+
+    for row in inventory.inventory_functions():
+        function = row.declaration
+
+        if function.module == module:
+            spans = function.statements.statement_keywords(spans)
+
+            spans = match function.body:
+                parsed.ParsedValueBody(value): value.value_keywords(spans)
+                parsed.ParsedMatchBody(form): form.match_keywords(spans)
+                parsed.ParsedBuiltinBody(_): spans
+
+    for row in inventory.inventory_constants():
+        if row.declaration.module == module:
+            spans = row.declaration.value.value_keywords(spans)
+
+    spans

@@ -16,7 +16,14 @@ import:
         ParsedPropagation,
         compiler_span,
         ExpressionBase(
+            NameExpression,
+            DirectApplication,
             MatchExpression,
+            FirstExpression,
+            VariantName,
+            VariantApplication,
+            QualifiedName,
+            QualifiedApplication,
             IfExpression,
             PermissionExpression,
             VoidExpression,
@@ -30,6 +37,9 @@ import:
         ParsedWhile,
         ParsedFor,
         ParsedConcurrentBlock,
+        ParsedFirstBlock,
+        ParsedDeadline,
+        ParsedFirstLine(FirstBranch, FirstDeadline),
         ParsedBinder(NamedBinder, DiscardBinder),
         ElseBranch(ElseIf, ElseBlock),
         ParsedMatch,
@@ -75,12 +85,13 @@ import:
         function_number,
         inventory_constants
     ../namespace/builtins:
+        DesignatedRace,
         DesignatedResult,
         DesignatedBoolean,
         DesignatedOption,
         DesignatedUnions,
         RuntimeOperation
-    ../namespace/namespace: Namespace
+    ../namespace/namespace: Namespace, NamedValue(NamedFunction, NamedMethod, NamedConstant)
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./callables: ResolutionContext
     ./completion_facts:
@@ -101,9 +112,20 @@ import:
     ./errors:
         CheckError,
         DeclaredLiteral(DeclaredInteger, DeclaredFloat),
-        CheckErrorKind(CallRejection, ValueRejection),
+        CheckErrorKind(CallRejection, ValueRejection, ConstructorRejection),
         CallError(UnknownFunction),
-        ConcurrencyError(TaskRejection, UnboundTaskValue),
+        ConcurrencyError(
+            TaskRejection,
+            UnboundTaskValue,
+            FirstNeedsImport,
+            UnusedFirstValue,
+            FirstInPureBody,
+            PureFirstBranch,
+            FirstDeadlineType,
+            FirstCannotInfer,
+            TimeoutCollision
+        ),
+        PureRaceSite(PureFunctionRace, PureLambdaRace, ConstantRace),
         TaskRule(TaskSiblingBinding, TaskAssignment),
         concurrency_error,
         RecursionError(
@@ -134,8 +156,10 @@ import:
             JoinWithoutArms,
             UnerasedPermissionScope
         ),
+        ConstructorError(ConstructorNeedsExpectedType),
         ExpectedTypeSite(
             FirstArmValue,
+            FirstRaceBranchValue,
             FirstIfBranchValue,
             InferredBindingDeclaration,
             SourceAnnotation,
@@ -177,7 +201,7 @@ import:
         ResourceError(ResourceMatchedOutsideModule),
         resource_error,
         Option methods,
-        UnsupportedForm(CharPattern, IfValue, PermissionInExpression),
+        UnsupportedForm(CharPattern, IfValue, PermissionInExpression, FirstInExpression),
         unsupported_form
     ./expressions:
         CheckedValueResult,
@@ -242,7 +266,8 @@ import:
             ValueCall,
             RunTask,
             JoinTasks,
-            StartFibers
+            StartFibers,
+            RaceTasks
         ),
         CheckedArm,
         CheckedBody(CheckedMatchBody, CheckedValueBody),
@@ -709,6 +734,15 @@ private pure func resolve_value(
     context: ResolutionContext
 ) -> Result[ResolvedValue, CheckError]:
     match written.base:
+        FirstExpression(race):
+            if (
+                written.applications
+                    .is_empty()
+                    .and(written.parentheses.is_empty())
+            ):
+                race.resolve_first(block, expectation, written.span, context)
+            else:
+                Err(unsupported_form(written.base_span, FirstInExpression))
         IfExpression(branch):
             if written.applications.is_empty():
                 branch.resolve_if(block, expectation, context)
@@ -2346,6 +2380,264 @@ private pure func task_lambda(
 
     result: TaskResult = { made = made, result = lambda.result, holds = lambda.result }
     Ok({ lambda = lambda, results = [result] })
+
+
+-- A race branch returns its expression rather than binding or discarding it.
+-- Its inferred purity must be impure so cancellation can stop it at a yield.
+private pure func race_branch(
+    written: ValueExpression,
+    expectation: ValueExpectation,
+    lambdas: List[LambdaRow],
+    site: TaskSite
+) -> Result[TaskLambda, CheckError]:
+    id = lambda_id(lambdas.length())
+
+    task_context = { site.context |
+        caller = { body = LambdaBody(id), purity = Impure, concurrent_task = True },
+        in_source_loop = False
+    }
+
+    start = lambdas.lambda_start(site.context.caller.body, site)
+
+    resolved ?= start
+        .resolve_value(written, expectation, task_context)
+        .map_err(pure func(error: CheckError) -> CheckError:
+            match (expectation, written.base, written.applications, error.kind):
+                (UntypedValue, NameExpression(_) | DirectApplication(_, _) | VariantName(_) | VariantApplication(_, _) | QualifiedName(_) | QualifiedApplication(_, _), [], ConstructorRejection(ConstructorNeedsExpectedType(_))):
+                    concurrency_error(error.span, FirstCannotInfer)
+                _:
+                    error
+        )
+
+    prefix = { start |
+        lambdas = resolved.lambdas,
+        bindings = resolved.bindings,
+        reassigned = resolved.reassigned,
+        uses = resolved.uses,
+        has_permission_scope = resolved.has_permission_scope
+    }
+
+    branch ?= finished_lambda(
+        id,
+        site.context.caller.body,
+        prefix,
+        resolved.value,
+        BlockTask,
+        written.span,
+        site.context
+    )
+
+    if branch.purity == Pure:
+        Err(concurrency_error(written.span, PureFirstBranch))
+    else:
+        Ok(branch)
+
+
+-- A lexical binding shadows the module value; its accepted type decides
+-- whether the contextual clause would hide a callable.
+-- The parser-issued lowercase word cannot name a module constant or
+-- constructor: those names are validated uppercase, with no symbol aliases.
+private pure func timeout_callable(
+    scope: List[ScopedValue],
+    name: NameId,
+    context: ResolutionContext
+) -> Bool:
+    match scope.lookup_binding(name):
+        Some(CallableLocal(_)):
+            True
+        Some(DataLocal(local)):
+            match local.binding_definition().value_type:
+                CallableType(_, _, _): True
+                _: False
+        None:
+            match context.namespace.named_value(context.module, name):
+                Some(NamedFunction(_, _)) | Some(NamedMethod(_)): True
+                _: False
+
+
+private pure func resolve_first(
+    written: ParsedFirstBlock,
+    block: ResolvedStatements,
+    expectation: ValueExpectation,
+    span: Span,
+    context: ResolutionContext
+) -> Result[ResolvedValue, CheckError]:
+    designation ?= context.race.to_result(concurrency_error(written.keyword, FirstNeedsImport))
+
+    _: Void ?= if context.caller.purity == Pure:
+        pure_site: PureRaceSite = match context.caller.body:
+            InitializerBody(_):
+                ConstantRace
+            LambdaBody(_):
+                if context.caller.concurrent_task:
+                    PureFunctionRace
+                else:
+                    PureLambdaRace
+            _:
+                PureFunctionRace
+
+        Err(concurrency_error(written.keyword, FirstInPureBody(pure_site)))
+    else:
+        Ok(void)
+
+    _: Void ?= match expectation:
+        StatementValue | StatementArm | AbsentElseBranch(_) | TaskStatementValue | VoidTail:
+            Err(concurrency_error(written.keyword, UnusedFirstValue))
+        ConditionValue(_):
+            Err(unsupported_form(written.keyword, FirstInExpression))
+        UntypedValue | CheckedAgainst(_, _):
+            Ok(void)
+
+    var branches: List[ValueExpression] = []
+    var deadline: Option[ParsedDeadline] = None
+
+    for line in written.lines:
+        match line:
+            FirstBranch(value): branches = branches.append(value)
+            FirstDeadline(value): deadline = Some(value)
+
+    -- The deadline is checked as an ordinary value expression before branch
+    -- environments, rejecting control forms like `allow`, `if`, `match` and `first:`.
+    var before_lambdas = block.lambdas
+    var before_uses: List[NameUse] = []
+    var operands: List[CheckedCallOperand] = []
+    var call_span = written.keyword
+
+    _: Void ?= match deadline:
+        None:
+            Ok(void)
+        Some(written_deadline):
+            duration: TypeRef = NominalType(
+                UnionAggregate(designation.duration.variant_owner()),
+                []
+            )
+
+            checked_deadline: Result[CheckedValueResult, CheckError] = if block.scope.timeout_callable(
+                written_deadline.keyword.id,
+                context
+            ):
+                Err(concurrency_error(written_deadline.keyword.span, TimeoutCollision))
+            else:
+                block.scope.check_value(
+                    written_deadline.value,
+                    duration,
+                    SourceAnnotation(written_deadline.keyword.span),
+                    context,
+                    block.lambdas,
+                    resolve_lambda_block
+                )
+
+            match checked_deadline:
+                Err(error):
+                    match error.kind:
+                        ValueRejection(ExpressionTypeMismatch(mismatch)):
+                            Err(
+                                concurrency_error(
+                                    error.span,
+                                    FirstDeadlineType(mismatch.actual.value_type)
+                                )
+                            )
+                        _:
+                            Err(error)
+                Ok(value):
+                    before_lambdas = value.lambdas
+                    before_uses = value.uses
+                    operands = [ValueOperand(value.value)]
+                    call_span = written_deadline.keyword.span
+                    Ok(void)
+
+    site: TaskSite = {
+        keyword = written.keyword,
+        end = span.end,
+        scope = block.scope,
+        siblings = [],
+        context = context
+    }
+
+    var expected: ValueExpectation = match expectation:
+        CheckedAgainst(NominalType(UnionAggregate(owner), [element]), source):
+            if owner == designation.first.finished.variant_owner():
+                CheckedAgainst(element, source)
+            else:
+                UntypedValue
+        _:
+            UntypedValue
+
+    var tasks: List[TaskLambda] = []
+    var lambdas = before_lambdas
+    var uses = before_uses
+    var has_scope = block.has_permission_scope
+    var failure: Option[CheckError] = None
+
+    for branch in branches:
+        match branch.race_branch(expected, lambdas, site):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(task):
+                match expected:
+                    UntypedValue: expected = CheckedAgainst(task.result, FirstRaceBranchValue)
+                    _: void
+
+                tasks = tasks.append(task)
+                lambdas = task.lambdas
+                uses = uses.concat(task.uses)
+                has_scope = or(has_scope, task.has_permission_scope)
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    first: TaskLambda ?= match tasks:
+        [first, ..._]: Ok(first)
+        []: Err(checker_invariant(written.keyword, InvalidInferenceWorklist))
+
+    value_type: TypeRef = NominalType(UnionAggregate(designation.first.finished.variant_owner()), [
+        first.result
+    ])
+
+    _: Void ?= match expectation:
+        CheckedAgainst(expected_type, source):
+            if expected_type == value_type:
+                Ok(void)
+            else:
+                Err(
+                    value_error(
+                        span,
+                        ExpressionTypeMismatch({
+                            expected = expected_type,
+                            actual = { value_type = value_type, span = span },
+                            expected_site = source
+                        })
+                    )
+                )
+        _:
+            Ok(void)
+
+    rows ?= lambdas.record_impure_call(context.caller, written.keyword)
+
+    Ok({
+        value = {
+            form = InvokeFunction({
+                target = RaceTasks({
+                    first = first.block_task(),
+                    more = tasks
+                        .drop(1)
+                        .map(block_task),
+                    designation = designation
+                }),
+                operands = operands,
+                span = call_span
+            }),
+            value_type = value_type,
+            span = span
+        },
+        lambdas = rows,
+        bindings = block.bindings,
+        reassigned = block.reassigned,
+        uses = uses,
+        has_permission_scope = has_scope
+    })
 
 
 -- A block's call of its task lambdas, each created where the call is.
@@ -4480,7 +4772,7 @@ private pure func reach_calls(
                 reached = reached.append(id.function_number())
             TraitMethod(method):
                 reached = reached.reach_method(method, traits, members)
-            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_):
+            RuntimeFunction(_) | CallableParameter(_) | ValueCall(_) | RunTask(_) | JoinTasks(_, _) | StartFibers(_) | RaceTasks(_):
                 void
 
         for operand in call.operands:
@@ -4510,6 +4802,26 @@ private pure func calls_of(
     }
 
 
+private pure func race_in(
+    race: Option[DesignatedRace[VariantId]],
+    module: ModuleId,
+    modules: List[ParsedModuleRow],
+    home: Option[ModuleId]
+) -> Option[DesignatedRace[VariantId]]:
+    match race:
+        None:
+            None
+        Some(designation):
+            match modules.get(module.module_number()):
+                Some(row):
+                    if row.imports.any(pure func(imported): Some(imported.target) == home):
+                        Some(designation)
+                    else:
+                        None
+                None:
+                    None
+
+
 -- Every user body is elaborated, and with `whole_library` every library body
 -- too. Otherwise a library body is elaborated only when a constant, a
 -- structural-equality template or an elaborated body can reach it, or a
@@ -4535,6 +4847,8 @@ pure func resolve_functions(
     result: DesignatedResult[VariantId],
     boolean: DesignatedBoolean[VariantId],
     option: DesignatedOption[VariantId],
+    race: Option[DesignatedRace[VariantId]],
+    first_home: Option[ModuleId],
     entrypoint: Option[FunctionId],
     synthesized_entry: Option[FunctionId],
     completion_body: Option[FunctionId]
@@ -4633,6 +4947,7 @@ pure func resolve_functions(
                     callable_facts = callable_facts,
                     constants = constants,
                     designated = designated,
+                    race = race.race_in(declaration.module, modules, first_home),
                     in_source_loop = False,
                     collect_uses = collect_uses,
                     completion_scope = const_completion_scope
@@ -4792,6 +5107,7 @@ pure func resolve_functions(
                             callable_facts = callable_facts,
                             constants = constants,
                             designated = designated,
+                            race = race.race_in(accepted.body_types.module, modules, first_home),
                             in_source_loop = False,
                             collect_uses = collect_uses,
                             completion_scope = fn_completion_scope

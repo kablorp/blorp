@@ -102,6 +102,7 @@ import:
             ConcurrencyParallelMapBuiltin,
             ConcurrencyParallelFilterBuiltin,
             ConcurrencySimulateBuiltin,
+            ConcurrencyCancelledBuiltin,
             DebugLogBuiltin,
             DebugToStringBuiltin
         ),
@@ -189,6 +190,18 @@ record DesignatedOption[variant] {
 record DesignatedResult[variant] {
     ok: variant,
     err: variant
+}
+
+
+record DesignatedFirst[variant] {
+    finished: variant,
+    timeout: variant
+}
+
+
+record DesignatedRace[variant] {
+    first: DesignatedFirst[variant],
+    duration: variant
 }
 
 
@@ -383,6 +396,7 @@ union RuntimeOperation[variant, element]:
     -- its own and returns its value (FIBERS_PLAN.md, 5d2). Specialization
     -- replaces it with a call that names the body, as it does a map.
     ConcurrencySimulate(element)
+    ConcurrencyCancelled(DesignatedBoolean[variant])
     -- Logs any value to standard error and returns it unchanged; elided in
     -- `--release` builds. Specialization lowers it away, so no later phase sees it.
     DebugLog(element)
@@ -523,7 +537,7 @@ pure func runtime_effect(operation: RuntimeOperation[variant, element]) -> Runti
             ImpureEffect(Requires(single_permission(AudioOutput)))
         AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_):
             ImpureEffect(LentResource)
-        ConcurrencySimulate(_):
+        ConcurrencySimulate(_) | ConcurrencyCancelled(_):
             ImpureEffect(RuntimeScheduler)
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
             PureEffect
@@ -539,7 +553,7 @@ pure func parsed_runtime_effect(operation: ParsedRuntimeOperation) -> RuntimeEff
             ImpureEffect(system.system_authority())
         AudioBuiltin(audio):
             ImpureEffect(audio.audio_authority())
-        ConcurrencySimulateBuiltin:
+        ConcurrencySimulateBuiltin | ConcurrencyCancelledBuiltin:
             ImpureEffect(RuntimeScheduler)
         IntegerAddBuiltin(_) | IntegerSubtractBuiltin(_) | IntegerMultiplyBuiltin(_) | IntegerDivideBuiltin(_) | IntegerRemainderBuiltin(_) | IntegerToStringBuiltin(_) | IntegerConvertBuiltin(_, _) | IntegerBitwiseBuiltin(_, _) | FloatAddBuiltin(_) | FloatSubtractBuiltin(_) | FloatMultiplyBuiltin(_) | FloatDivideBuiltin(_) | FloatRemainderBuiltin(_) | FloatToStringBuiltin(_) | FloatCopySignBuiltin(_) | FloatEqualsBuiltin(_) | FloatLessThanBuiltin(_) | FloatUnaryBuiltin(_, _) | FloatBinaryBuiltin(_, _) | FloatToIntBuiltin(_) | IntToFloatBuiltin(_) | FloatConvertBuiltin(_) | FloatToBitsBuiltin(_) | FloatFromBitsBuiltin(_) | StringConcatBuiltin | StringAppendIntBuiltin | StringParseIntBuiltin | StringParseFloatBuiltin | StringByteAtUInt8Builtin | StringFromCodepointBuiltin | StringByteLengthBuiltin | StringByteSliceBuiltin | StringCodepointLengthBuiltin | StringCodepointSliceBuiltin | StringCodepointAtBuiltin | ListRepeatBuiltin | ListLengthBuiltin | ListGetBuiltin | ListAppendBuiltin | ListSetBuiltin | ListConcatBuiltin | StringEqualsBuiltin | StringToBytesBuiltin | BytesToTextBuiltin | IntegerEqualsBuiltin(_) | IntegerLessThanBuiltin(_) | ConcurrencyParallelMapBuiltin | ConcurrencyParallelFilterBuiltin | DebugLogBuiltin | DebugToStringBuiltin:
             PureEffect
@@ -912,6 +926,12 @@ pure func runtime_contract(
                 parameters = [ListRuntimeType(element), PurePredicateRuntimeType(element, boolean)],
                 return_type = ValueResult(ListRuntimeType(element))
             }
+        ConcurrencyCancelled(boolean):
+            {
+                effect = ImpureEffect(RuntimeScheduler),
+                parameters = [],
+                return_type = BooleanResult(boolean)
+            }
         ConcurrencySimulate(result):
             {
                 effect = ImpureEffect(RuntimeScheduler),
@@ -1256,6 +1276,8 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             "declare parallel_map as a pure function with List[a] and pure (a) -> b parameters returning List[b]"
         ConcurrencyParallelFilterBuiltin:
             "declare parallel_filter as a pure function with List[a] and pure (a) -> Bool parameters returning List[a]"
+        ConcurrencyCancelledBuiltin:
+            "declare cancelled as an impure nongeneric function with no parameters returning Bool"
         ConcurrencySimulateBuiltin:
             "declare native_simulate as an impure function with Int and () -> t parameters returning t"
         DebugLogBuiltin:
@@ -1321,6 +1343,8 @@ fixed union DesignatedUnionRole:
     BoolUnion
     OptionUnion
     ResultUnion
+    FirstUnion
+    DurationUnion
 
 
 fixed union BuiltinTypeErrorKind:
@@ -1483,32 +1507,37 @@ private record UnionShape {
 }
 
 
-private pure func designated_shape(role: DesignatedUnionRole, words: FoundationWords) -> UnionShape:
+private pure func designated_shape(
+    role: DesignatedUnionRole,
+    words: FoundationWords
+) -> Option[UnionShape]:
     match role:
         BoolUnion:
-            {
+            Some({
                 name = words.bool_word,
                 parameters = 0,
                 first = { name = words.true_word, payload = None },
                 second = { name = words.false_word, payload = None },
                 fixed = True
-            }
+            })
         OptionUnion:
-            {
+            Some({
                 name = words.option_word,
                 parameters = 1,
                 first = { name = words.some_word, payload = Some(0) },
                 second = { name = words.none_word, payload = None },
                 fixed = False
-            }
+            })
         ResultUnion:
-            {
+            Some({
                 name = words.result_word,
                 parameters = 2,
                 first = { name = words.ok_word, payload = Some(0) },
                 second = { name = words.err_word, payload = Some(1) },
                 fixed = False
-            }
+            })
+        FirstUnion | DurationUnion:
+            None
 
 
 -- A payload matches when it is exactly the union's own lowercase type parameter
@@ -1554,7 +1583,10 @@ private pure func designated_pair(
     role: DesignatedUnionRole,
     end: Span
 ) -> Result[DesignatedPair, BuiltinTypeError]:
-    shape = role.designated_shape(parsed.names.foundation_words())
+    shape ?= role
+        .designated_shape(parsed.names.foundation_words())
+        .to_result(builtin_type_error(end, MalformedDesignatedUnion(role)))
+
     var declaration: Option[UnionRow] = None
 
     for row in parsed.declarations.inventory_unions():
@@ -1600,7 +1632,8 @@ private pure func designate_unions(
 -- The accepted foundation, published once for this compilation: the designated
 -- unions. Its ids are this compilation's.
 record CheckedFoundation {
-    designated: DesignatedUnions
+    designated: DesignatedUnions,
+    race: Option[DesignatedRace[VariantId]]
 }
 
 
@@ -1633,7 +1666,7 @@ pure func check_builtin_types(
     _ ?= accepted.builtin_head(Float32Role, end)
     _ ?= accepted.builtin_head(ListRole, end)
     designated ?= parsed.designate_unions(end)
-    Ok({ designated = designated })
+    Ok({ designated = designated, race = None })
 
 
 private pure func integer_role(format: IntegerFormat) -> FoundationTypeRole:
@@ -1684,6 +1717,8 @@ private pure func designated_union_spelling(role: DesignatedUnionRole) -> String
         BoolUnion: "Bool"
         OptionUnion: "Option"
         ResultUnion: "Result"
+        FirstUnion: "First"
+        DurationUnion: "Duration"
 
 
 private pure func designated_union_declaration(role: DesignatedUnionRole) -> String:
@@ -1691,6 +1726,8 @@ private pure func designated_union_declaration(role: DesignatedUnionRole) -> Str
         BoolUnion: "fixed union Bool with exactly the variants True and False"
         OptionUnion: "union Option[a] with exactly the variants Some(a) and None"
         ResultUnion: "union Result[value, error] with exactly the variants Ok(value) and Err(error)"
+        FirstUnion: "union First[t] with exactly the variants Finished(t) and Timeout"
+        DurationUnion: "fixed union Duration with one variant carrying Int"
 
 
 pure func render_builtin_type_error(error: BuiltinTypeError) -> Diagnostic:
@@ -1708,13 +1745,21 @@ pure func render_builtin_type_error(error: BuiltinTypeError) -> Diagnostic:
                 "add ${role.builtin_type_declaration()} to _base.brp"
             )
         MissingDesignatedUnion(role):
+            home = match role:
+                FirstUnion | DurationUnion: "its designated library module"
+                BoolUnion | OptionUnion | ResultUnion: "_base.brp"
+
             span.builtin_problem(
                 "missing ${role.designated_union_spelling()} union declaration",
-                "add ${role.designated_union_declaration()} to _base.brp"
+                "add ${role.designated_union_declaration()} to ${home}"
             )
         MalformedDesignatedUnion(role):
+            owner = match role:
+                FirstUnion | DurationUnion: "designated"
+                BoolUnion | OptionUnion | ResultUnion: "foundation"
+
             span.builtin_problem(
-                "foundation union ${role.designated_union_spelling()} does not have its designated shape",
+                "${owner} union ${role.designated_union_spelling()} does not have its designated shape",
                 "declare it as ${role.designated_union_declaration()}"
             )
         BuiltinOutsideFoundation:

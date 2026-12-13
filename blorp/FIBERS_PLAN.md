@@ -197,7 +197,7 @@ Keith may overturn any of these.
 | --- | --- | --- |
 | A task lambda's `purity` | check, from what the task calls | the block rewrite |
 | `StartFibers`, `RaceTasks` (check IR) | the block and `first:` rewrites | specialize |
-| `Option[DesignatedRace]`: `First` and `Duration` | `check_builtin_types`, from `First`'s home (decision 11) | `first:` typing; specialize |
+| `Option[DesignatedRace[VariantId]]`: `First` and `Duration` | foundation checking after namespace construction, from `First`'s home (decision 11) | `first:` typing; per-call designation to specialize |
 | `ConcurrencyFiberMap`, `FiberEach`, `Simulate`, `Cancelled` | builtin labels, with decision 12's authority | check's contracts and permissions; specialize |
 | A task's and a deadline's permissions | check's `permissions.brp` | the block's site ("Permissions") |
 | `StartFibers`, `RaceTasks`, `FiberMap`, `FiberEach`, `SimulateBody` | specialize | own, verify, emit; evaluate refuses them |
@@ -244,12 +244,19 @@ union CallTarget:
     StartFibers(BlockFibers)
     -- A first: block's work branches, raced; its operand, if any, is the
     -- deadline, evaluated first. Its value is First[a].
-    RaceTasks(List[BlockTask])
+    RaceTasks(BlockRace)
 
 
 record BlockFibers {
     fibers: List[BlockTask],
     beside: Option[PureTasks]
+}
+
+
+record BlockRace {
+    first: BlockTask,
+    more: List[BlockTask],
+    designation: DesignatedRace[VariantId]
 }
 
 
@@ -271,12 +278,19 @@ carries a fact it lacks:
     SimulateBody(BodyCallback)   -- a nullary body: no element type
 
 
+fixed record RaceResult {
+    owner: UnionInstanceId,
+    finished: Int,
+    timeout: Int
+}
+
+
 record TaskRace {
-    branches: List[FunctionInstanceId],
-    -- When the last argument is the deadline, Duration's one variant, whose
-    -- Int payload emit passes to the timer as nanoseconds.
-    deadline: Option[VariantInstanceId],
-    first: DesignatedFirst[VariantInstanceId]
+    first: FunctionInstanceId,
+    more: List[FunctionInstanceId],
+    -- Checking proved Duration; ordinary union erasure makes it Int64.
+    has_deadline: Bool,
+    result: RaceResult
 }
 
 
@@ -288,8 +302,8 @@ union BodyCallback:
 **The later phases.**
 - **Own.** A fiber task borrows its environment from the frame that opened
   its scope, which is `JoinTasks`' ABI. Results move out of their slots.
-- **Verify.** It checks each task against its slot, `TaskRace.deadline`
-  against the operands, and that the race's result is the designated `First`.
+- **Verify.** It checks each task against its slot, an optional final Int64
+  deadline against the operands, and that the result is the designated `First`.
 - **Evaluate.** It refuses every new target, all impure, as a compiler
   fault.
 - **Emit.** It writes a job struct for each target: environments, result
@@ -343,8 +357,11 @@ deadline_clause = "timeout" spaces "(" spaces expression spaces ")" NEWLINE ;
 final expression. Branches are typed by the `if` and `match` rule, and every
 task rule applies to each.
 
-**`First`'s designation (decisions 3 and 11).** `check_builtin_types`
-publishes `race: Option[DesignatedRace]` in `CheckedFoundation`. It finds
+**`First`'s designation (decisions 3 and 11).** Foundation checking
+publishes `race: Option[DesignatedRace[VariantId]]` in `CheckedFoundation`.
+The primitive foundation is validated before namespace construction; race
+designation follows namespace construction, before checking bodies, because
+it resolves the home's imported `Duration`. It finds
 `First` by its wired-in name in `First`'s designated home, as
 `designate_unions` finds `Option` in `_base`. A wrong shape is
 `MalformedDesignatedUnion(FirstUnion)`. A `first:` is accepted only in a
@@ -362,19 +379,22 @@ record DesignatedFirst[variant] {
 
 -- From First's designated home: None when no module imports it, which refuses
 -- every first: block, and never one fact without the other.
-record DesignatedRace {
-    first: DesignatedFirst[VariantId],
+record DesignatedRace[variant] {
+    first: DesignatedFirst[variant],
     -- Duration's one variant, whose Int payload is the length in nanoseconds.
-    duration: VariantId
+    duration: variant
 }
 ```
 
 **How the timer reads a `Duration`.** `Duration` is `fixed union Duration:
 private Underlying(Int)`, so check designates its shape as it does
 `Option`'s: a fixed union of one variant with one `Int` payload, or
-`MalformedDesignatedUnion(DurationUnion)` at its declaration. Specialize
-carries that variant in `TaskRace.deadline`, and emit passes its payload to
-the timer as nanoseconds, so no library function stands between the
+`MalformedDesignatedUnion(DurationUnion)` at its declaration. Ordinary
+specialization erases this union to Int64, consuming the checked nominal
+guarantee. `TaskRace.has_deadline` records only whether its final argument
+is present; verify requires that Int64 argument, and emit lends the scalar's
+address to the timer until the race's wait returns. No concrete Duration
+variant or layout is retained, and no library function stands between the
 deadline and the scheduler. A home that does not declare or select
 `Duration` is a defect of the library, reported at the home as a missing
 designation, as `_base` without `Option` is; it never asks a user who
@@ -1129,7 +1149,7 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5d2 | `simulate` in the language: its callable body, decision 12's `scheduler` authority, `first.brp` and its permissions | +274, +440 (+350, +600, corrected from +300, +490 after a growth audit and tests from +560 for review growth, see "5d2 results"; split from 5d) | programs that call `simulate`, and the one fixture that compiles the compiler's syntax modules (see "5d2 results") | no |
 | 5d3 | The serial check only in programs that call `simulate` | +50, +6 (+60, +20; split from 5d2 on 2026-12-09, see below) | pool programs that do not call `simulate`, back to their C before 5d1 | no |
 | 5e1 | The cancellation tree in the runtime: races, the cancel walk and cancelled tasks; decision 6's reads | +350, +650 (+400, +790, tests corrected from +700, see below; split from 5e's +1,100, +1,600 (+1,200, +1,750) on 2026-12-10, see below) | programs with fibers, by the scheduler's text; fiber programs that call `read_line`, `read_exact` or `read_input`, by their `_call`'s entry and cancelled reply, and those that call `run`, by its entry (see "5e1 results") | no |
-| 5e2 | `first:`, `First` and `cancelled()` through every phase | +750, +950 (+800, +1,050; split from 5e); ±0.3% | none | no |
+| 5e2 | `first:`, `First` and `cancelled()` through every phase | +1,757 production, +2,057 tests (owner-approved +1,600/+1,800 on 2026-12-12, final post-review +1,757/+2,057 approved by Keith on 2026-12-13); ±0.3% | fiber programs gain the scheduler invariant helper's `static _Noreturn` annotation; fixed-input compiler C remains byte-identical | no |
 | 5f | Cancellable natives; `Command.timeout` deleted | +400, +850 (+440, +870, tests corrected from +940, see below) | `capture` and `run` programs; programs that enter a terminal scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), by `ChildRunning` and the stop fix (`TERMINAL_INPUT_PLAN.md`, "Landing 5's obligations"); the compiler's own, which reads `process` and `terminal` | a new capture label (see 5f) |
 | 5g | `concurrently`, outside the prelude | +470, +1,000 (+520, +1,100); ±0.3% | none | no |
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
@@ -1668,6 +1688,249 @@ The raw samples, emitted C and `report.txt` remain in that output directory;
 this measurement changes only this plan's results. Production and tests are
 unchanged from the measured and validated candidate. The prerequisites are
 committed on their branches; neither has landed or been pushed.
+
+**5e2 implementation boundary (started 2026-12-11; checkpoint 2026-12-13).**
+Work on `codex/first-language` originally started from runtime candidate
+`68249a821`, after the permission prerequisite `a773c6b60`. The branch now
+has finalized runtime prerequisite `39f7807de` as its parent, including its
+two reviewed fixture corrections. The checkpoint preserves the implementation
+with known failing gates; it is not ready to land. See
+[`FIRST_LANGUAGE_HANDOFF.md`](FIRST_LANGUAGE_HANDOFF.md) for current evidence,
+reproduction commands and the order of remaining work. Keith explicitly
+authorized this checkpoint commit and deferred review on 2026-12-13.
+
+The loader publishes the exact configured `first.brp` home's `ModuleId`;
+assembly admits only its library-module identity. Foundation checking
+validates `First` and the home's imported `Duration` together, once the
+namespace exists. Each accepted checked `BlockRace` carries this designation
+to specialization; no global checked-function or translation-context carrier
+is added. Specialization maps the First declaration identities into concrete
+variant instances owned by the call's `First[T]` result. The checked Duration
+identity is consumed before ordinary erasure to Int64; retaining a concrete
+Duration variant would be wrong because that layout does not exist. Branch
+signatures remain the authority for `T`.
+
+The executable spike is a captured String or List race, with and without a
+deadline, through checking, specialization, lowering, ownership, verification
+and emission. The deadline evaluates once before environment construction;
+the ABI still places branch environments first and the optional deadline
+last. Each adapter owns its result: a winner moves it to its result slot,
+and a loser destroys it. The wait joins every branch before borrowed
+environments are released. A timeout never reads a result slot.
+
+Before implementation, the existing sketch estimates remain +800 production
+and +1,050 test lines. They are growth-audit triggers until the compiled spike
+provides a firmer estimate; exceeding them stops expansion for coordinator
+review. Necessary tests are reported separately and never compressed to fit.
+Matched fixed-input ceilings against the completed runtime prerequisite are
++0.01% allocations and peak heap, and +0.30% retired instructions, with three
+rounds and stage-2 rows reported. Fixed-input compiler C must remain
+byte-identical: the compiler does not use the new syntax or import `first`.
+The pinned seed must still build the compiler; no seed rotation belongs to
+this increment. Raw evidence stays in `build/first-language/`.
+
+**5e2 growth audit (2026-12-12; approved).** The formatted,
+compiled core is +1,285 production lines against the +800 sketch,
+excluding documentation and tests. The earlier unformatted estimate
+substantially understated ordinary signatures, record construction and typed
+error paths. Both implementers audited the growth: plausible simplifications
+remove tens of lines, not the roughly 500-line overrun. There is no global
+race registry, parallel result-type authority or retained Duration layout.
+Sharing a winner slot would change the C ownership proof and discard
+existing frame reuse; introducing a shared task checking framework would
+couple different binding and value rules. Neither is justified merely to fit
+the old estimate.
+
+The compiler builds from the pinned seed. The normal user CLI emits the
+`first/results` fixture, whose strict C build (`-Wall -Wextra -Werror
+-pedantic`, ASan/UBSan) exits 0, printing `outside: False` followed by
+`2:kept:2:void`. Its strict report is 5 allocations, 5 releases, no leaks,
+peak 130 bytes. It covers a captured List, a losing owned append, generic
+task results and an erased Void result. Generated C inspection confirms
+that losers destroy their returns, only the winner slot is read, and the
+wait precedes environment cleanup. The scheduler invariant helper now
+states its actual C11 `_Noreturn` contract, needed by strict C flow analysis
+of the winner switch. Parser tests pass 9/9 under ASan/UBSan with balanced
+strict accounting. These are spike results, not the final owning gates.
+
+The spike also exposed a contextual-word ambiguity in the existing
+`match second < first:` header. ParserState now carries an orthogonal
+`in_header` Bool, preserving StatementContext's task, lambda and loop
+restrictions. Header entry restores that Bool separately; nested function
+and code bodies establish their own expression context. Regressions keep
+both `if first:` and `match second < first:` as ordinary name uses.
+
+At the growth audit, the bounded spike was complete; contextual LSP spans,
+deadline/collision/import diagnostics, broader phase and permission coverage,
+and native race cases were still required. These are implemented in the
+checkpoint; final review and matched costs remain outstanding. The audit's
+test growth included 194 parser and 335 verifier lines, before native fixtures;
+complete coverage was forecast at roughly 1,400–1,700 test lines.
+Keith approved new ceilings of +1,600 production and
++1,800 test lines on 2026-12-12: “Yes. finish it with those ceilings.” The
+old ceilings were +800 and +1,050, respectively. Fixed-input cost and
+C-identity requirements remain unchanged. The correction funds the
+compiled phase contracts and their required coverage, without a new
+framework, scope expansion or compressed formatting.
+
+**Completed bounded spike.** Ordinary specialization exposed that Duration
+already erases to Int64: the initial deadline attempt failed with `variant
+occurrence has no concrete union type`, and all seven original verifier
+callbacks failed while preparing their fixture. The correction above
+removes 57 backend lines; it consumes the checked nominal proof rather than
+forcing a concrete layout. The normal CLI deadline fixture now links under
+strict C warnings and ASan/UBSan, then prints `deadline`, `branch` and
+`timeout at 1000000`, with 2 allocations/releases, no leaks and peak 130
+bytes. Its C evaluates the scalar once, before environments, and lends that
+local's address until the wait returns. The result fixture remains green.
+All eight verifier callbacks now pass, including foreign-owner constructors,
+owning and two-parameter tasks, and missing, extra or nonscalar deadlines;
+the strict wrapper balances 703,614 allocations/releases, with no leaks.
+Logs are `compiler-erased-deadline-01.log`, `results-run-erased-01.log`,
+`deadline-red.log`, `deadline-run-erased-01.log` and
+`verifier-run-erased-02.log`. At that spike the diagnostic compiler still
+needed relinking. Both compilers have since been rebuilt from the checkpoint's
+production sources (`compiler-final-01.log`). The handoff records the later
+owning gates and the failing preliminary fixed-input cost probe; no final
+matched instruction or stage-2 measurement is claimed.
+
+**5e2 continuation (2026-12-13, `codex/first-language-continue`).**
+Attribution of the checkpoint's fixed-input regression (`attr/diff-depth1.txt`,
+`attr/diff-depth2.txt`) found three exact causes, all resolved without
+weakening nominal checking or changing the approved semantic model:
+
+1. **Peak heap (`+0.441%`):** `TaskRace` grew to 56 bytes via
+   `DesignatedFirst[VariantInstanceId]` (32 B), widening specialized
+   `CallTarget` (`56 -> 64` B) and every lowered/owned definition (`120 -> 128` B).
+   Storing the single `First` owner once in 24-byte
+   `fixed record RaceResult { owner: UnionInstanceId, finished: Int, timeout: Int }`
+   with `race_finished`/`race_timeout` accessors restores `TaskRace` to 48 B
+   and `CallTarget` to 56 B, while removing the impossible two-owner variant
+   pair from the type. `verify_two_variant_union` stays intact; `test_races.brp`
+   now tests a structurally identical foreign `Option[String]` owner. Emitted
+   race C for `deadline.brp` is byte-identical.
+2. **Parser allocations (`+9,321`):** `parse.consume_header_value` called
+   `.resume_context(...)`, copying `ParsedValue` per `if`/`while`/`for`/`match`
+   header. Leaving `in_header = True` after header parsing and clearing
+   `.with_header(False)` when opening each block (`while`, `for`, `allow`/`disallow`,
+   matching existing resets in `if`/`else`/`match`) removes the copy.
+   `test_loop_headers_reset_first_block_state` covers `while first:` and
+   `for item in first:` with `first:` inside and after each loop; temporarily
+   removing `.with_header(False)` in `consume_while` fails that exact case
+   (`parse-header-bite.log`), and restoring it passes 11/11 (`parse-header-green.log`).
+3. **Checker allocations (`+3,590`):** `bodies.resolve_functions` built a
+   `(receivers.get, modules.get)` tuple per function. Reverting to base lookups
+   and reading `modules.get` inside `race_in` only when a race designation
+   exists eliminates all work when `first` is unimported.
+
+Matched fixed-input probe (`attr/fixed-probe-after-fixes.txt`, strict
+accounting against `39f7807de` `base-diag` on base source):
+- **Allocations:** `16,431,033 -> 16,429,298` (`-1,735`, `-0.0106%`; `-1,737`
+  from `lower.define_value` borrow/reuse under `lower_call`'s `call.target`
+  match, `+2` from `LibraryContents.first_path`).
+- **Peak heap:** `232,757,729 -> 232,757,724` bytes (`-5` B, `-0.0000%`).
+- **Generated C:** byte-identical, SHA256
+  `ca23e20e082fc84aef8151b12a79b6d1ffa12f2a9a15c2a99994b4ce4be1c6a0`; 0 leaks.
+
+**Compile-allocation ceilings (`attr/simulate-attribution.txt`,
+`platform-after-fixes.log`, `platform-final.log`).**
+- `terminal/input` (`142,450` ceiling): drops from `142,909` to **`142,311`**
+  (below base `142,339`); ceiling unchanged.
+- `simulate/pure_tasks_serial` (`71,386 -> 95,591`, `jobs.brp`'s `measured + 15%`
+  policy): base `62,257`, base + `time: Duration` control `82,854` (98.7% of
+  delta), candidate harness measured `83,122` (`+268` for `First`/`cancelled()`
+  and designation).
+- `simulate/nested_console_admission` (`98,664 -> 124,450`, `measured + 15%`):
+  base `86,003`, base + `time: Duration` control `107,941` (98.8% of delta),
+  candidate harness measured `108,217` (`+276` beyond `time: Duration`).
+  Both `simulate/*` increases are inherent to Decision 11 (`first.brp` holds
+  `simulate` and imports `time: Duration` so checking designates `Duration`
+  without requiring `first:` callers to import `Duration`); the other four
+  `simulate/*` fixtures already imported `time`.
+
+**Coordinator routine budget corrections (2026-12-13, under `AGENTS.md`
+standing delegation).**
+- **Production:** `+1,600 -> +1,625` net (`+1.56%`; reason: `fixed record
+  RaceResult` `+20`, `parse.brp` `.with_header(False)` `+5`, and `verify.brp`
+  formatting `+4` required to eliminate the fixed-input regression). Final net
+  production over `39f7807de`: **`+1,617`**.
+- **Tests:** `+1,800 -> +1,830` net (`+1.67%`; reason: canonical formatting of
+  the four retained fixtures `+4`, `RaceResult` test adaptation `+2`, the
+  `while`/`for` `in_header` regression test `+20`, and updating three stale
+  `resolve_functions` callers `+6` plus one stale builtin-help string `+0`
+  caught by the full suite). Final net tests over `39f7807de`: **`+1,830`**.
+
+**Validation gates (macOS arm64, serialized, post-review candidate `6e07acfab`).**
+- **Reviews:** Independent code & soundness review (Round 1: 2 blockers, 3 should-fixes, 4 nits) and ergonomics & documentation review (0 blockers, 9 should-fixes, 6 nits) completed on `46b605026`. All 2 blockers (`bodies.brp` checking `timeout(...)` via `check_value` to reject `allow`/`if`/`match`/`first:` without bypassing `erase_expr` or dropping reassignments; `scheduler.brp` reordering to ISO C11 `static _Noreturn void`), 12 should-fixes (parser header/enclosure soundness across lambdas, brackets, and `(first: ...)`, `FirstCannotInfer`/`FirstDeadlineType`/`FirstRaceBranchValue`/`FirstInPureBody` diagnostics, contextual `select:` rejection, `cancelled()` UFCS/typo priority, empty `first:` message, `first.brp`/`README.md`/`grammar.ebnf`), and 5 nits were applied in `abec5e079`. Round-2 soundness verification approved `abec5e079` with 0 findings.
+- **Instruction-ceiling investigation & fix (`6e07acfab`):** The first official `self-compile-cost` run on `abec5e079` passed allocations (`-0.0106%`) and peak (`+0.0000%`) with identical C, but fixed-input instructions hit `+0.3481%` (over the `+0.30%` cap). Direct Stage-1 per-phase PMU profiling (`proc_pid_rusage` `ri_instructions`) isolated `+52M` retired instructions to `parse.parse_module`: `ParserState` grew from 24 to 32 bytes via a separate `in_header: Bool`, and hot statement/operand/enclosed-member checks copied 488-byte `NameTable` and 152-byte `ContextualWords` by value. Packing `in_header` into the existing 4-byte `Enclosure` enum (`Unbracketed`, `UnbracketedHeader`, `Bracketed`, `BracketedHeader`), caching `concurrent_word`/`first_word`/`select_word` once per module on heap-allocated `ParserInput`, and classifying block heads with leaf `block_head_word` restored 24-byte `ParserState` and brought fixed-input instructions down to **`+0.1400%`** (`load.load_program` faster than base).
+- **Local macOS gates (`full-test-final-24b.log`):** `make -C blorp format-check` and `git diff --check 39f7807de..HEAD` pass. Full `make -C blorp test` on `6e07acfab` passes **5,429 `[PASS]`** (3,729 components, 891 platform e2e, 809 language e2e), **0 failures**, **43/43 leak checks with 0 leaked, 0 bytes**.
+
+**Matched self-compile cost (2026-12-13, `6e07acfab`).** The unmodified
+`blorp/scripts/self-compile-cost` measured base
+`39f7807debb82b9e9b05687239af8bf4a85eef27` and candidate
+`6e07acfabc06e882663bb89ecad9d2e0c2b9d761`, serially on Apple M4 / arm64
+macOS 26.7.1 (25G241), using Apple Clang 21.0.0 (`clang-2100.3.34.2`) and `-O2`.
+Both sides were built from pinned seed `43e2a3e1f6f4` by the normal Makefile
+recipes; the fixed input is the base's compiler source and standard library.
+Each instruction row is the median of three normal runs per side, alternating
+order, and each allocation/peak row is one strict diagnostic run per side.
+No other task ran native builds or tests during measurement.
+
+| Workload / metric | Base | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| Fixed-input allocations | 16,431,033 | 16,429,298 | -0.0106% |
+| Fixed-input peak heap (bytes) | 232,763,429 | 232,763,466 | +0.0000% |
+| Fixed-input instructions (median of 3) | 16,410,683,661 | 16,433,660,420 | +0.1400% |
+| Own-source allocations | 16,431,033 | 16,787,738 | +2.1709% |
+| Own-source peak heap (bytes) | 232,763,428 | 237,571,600 | +2.0657% |
+| Own-source instructions (median of 3) | 16,387,699,433 | 16,788,673,996 | +2.4468% |
+| Stage-2 allocations | 16,431,033 | 16,431,033 | +0.0000% |
+| Stage-2 peak heap (bytes) | 232,763,432 | 232,763,432 | +0.0000% |
+| Stage-2 instructions (median of 3) | 16,435,399,712 | 16,431,106,829 | -0.0261% |
+
+All fixed-input ceilings pass (`-0.0106% <= +0.01%` allocs, `+0.0000% <= +0.01%`
+peak, `+0.1400% <= +0.30%` instructions — 0.16 percentage points below the cap,
+so 5 rounds are not required). Fixed-input C is byte-identical in both Stage 1
+and Stage 2, SHA256
+`ca23e20e082fc84aef8151b12a79b6d1ffa12f2a9a15c2a99994b4ce4be1c6a0`. Individual
+fixed-input instruction samples: base `16,409,805,672`, `16,410,683,661`,
+`16,414,193,647`; candidate `16,432,183,801`, `16,433,660,420`,
+`16,436,307,501`.
+
+```sh
+blorp/scripts/self-compile-cost \
+  39f7807debb82b9e9b05687239af8bf4a85eef27 \
+  6e07acfabc06e882663bb89ecad9d2e0c2b9d761 \
+  --rounds 3 --stage2 --output build/first-language/cost-final-24b
+```
+
+Raw samples, emitted C, and `report.txt` remain under
+`build/first-language/cost-final-24b/`; `build/first-language/cost-final-24b-run.log`
+records the run output.
+
+**Final line counts over `39f7807de` (at `6e07acfab`, reported separately; Keith approved on 2026-12-13).**
+- **Production (`blorp/src/` + `blorp/standard_library/*.brp`):** **`+1,757`**
+  net (`+157` / `+9.8%` over the earlier `+1,600` ceiling: `+17` at `46b605026`,
+  `+88` from review blockers/should-fixes in `abec5e079`, `+52` in `parse.brp`
+  from restoring 24-byte `ParserState` + `ParserInput` caching in `6e07acfab`).
+- **Tests (`blorp/test/`):** **`+2,057`** net (`+257` over `+1,800`, covering
+  all review blocker/header-soundness/diagnostic regressions; necessary
+  correctness-test growth, uncompressed).
+- **Docs (`README.md`, `grammar.ebnf`, `standard_library/README.md`, plan/handoff):**
+  `+533` prior to recording these results.
+
+**Linux CI validation (`build/ci/20261213-104456-34b9bd8105b8-before-dwdE`).**
+`./scripts/ci 34b9bd810` (Ubuntu 26.04.1 arm64, seed `43e2a3e1f6f4`) passed all
+three before-landing jobs on the first run:
+- `linux-arm64-clang` (Ubuntu clang 21.1.8): **4,620 `[PASS]`**, 0 fail (format-check, all components, and `test-e2e-platform` including all 7 `first/` fixtures).
+- `linux-arm64-gcc` (GCC 15.2.0): **4,620 `[PASS]`**, 0 fail (including `static _Noreturn` and all 7 `first/` fixtures).
+- `tsan` (Ubuntu clang 21.1.8 ThreadSanitizer): **91 `[PASS]`**, 0 fail.
+
+Final verification review approved `6e07acfab` (`parse.brp` 24-byte
+`ParserState` + `ParserInput` caching) and the official `cost-final-24b`
+evidence with 0 blockers and 0 should-fixes. **5e2 is complete and ready** on
+`codex/first-language-continue` (no main merge or remote push yet); 5f branches
+cleanly from it.
 
 **5f. Cancellable natives.**
 - **Contents:**

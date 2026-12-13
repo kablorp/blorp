@@ -200,6 +200,8 @@ private pure func invariant_message(invariant: errors.CheckerInvariant) -> Strin
             "invalid function contract"
         errors.InvalidReceiverScope:
             "invalid admitted receiver scope"
+        errors.InvalidDesignatedModule(_):
+            "invalid designated module identity"
         errors.LoopControlOutsideLoop:
             "loop control outside a loop body"
         errors.NestedPropagation:
@@ -521,6 +523,12 @@ private pure func render_unsupported_form(span: Span, form: errors.UnsupportedFo
                 span,
                 "a `match` inside a larger expression is not supported yet",
                 "bind the match first with name = match ..., then use the name"
+            )
+        errors.FirstInExpression:
+            rendered(
+                span,
+                "first: stands only as a binding's value or a body's last expression",
+                "bind it first: answer = first:, then pass answer"
             )
         errors.PermissionInExpression:
             rendered(
@@ -1918,11 +1926,15 @@ private pure func render_call_error(
                 "callback argument must be a pure function",
                 "pass a pure named function or pure func literal, or forward a callable parameter unchanged"
             )
-        errors.UnknownFunction(_):
+        errors.UnknownFunction(name):
             rendered(
                 span,
                 "unknown function",
-                "declare the function locally or import it by name; type selections enable receiver calls only"
+                task_api_help(
+                    name,
+                    "declare the function locally or import it by name; type selections enable receiver calls only",
+                    context.parsed.names
+                )
             )
         errors.ArgumentTypeMismatch(mismatch):
             type_diagnostic(
@@ -2000,6 +2012,15 @@ private pure func render_call_error(
                 "cannot infer the type parameter from the argument",
                 "pass a value whose type determines the declared type parameter; use a concrete helper when no argument can determine it"
             )
+
+
+-- Diagnostic-only task API hints; these spellings grant no authority and do
+-- not load or resolve a module.
+private pure func task_api_help(name: NameId, fallback: String, names: NameTable) -> String:
+    match names.name_spelling(name):
+        Some("cancelled"): "import it: first: cancelled"
+        Some("timeout"): "timeout(...) is a first: block's deadline, written directly inside it"
+        _: fallback
 
 
 -- Arity wording teaches the direct versus receiver-call form when the callee is nullary.
@@ -2496,11 +2517,15 @@ private pure func render_value_error(
                 "this `${word}` block has no final expression",
                 "end the block with a value expression, or use it as a statement on its own line"
             )
-        errors.UnknownValue(_):
+        errors.UnknownValue(name):
             rendered(
                 span,
                 "unknown value",
-                "use this function's parameter name, a declared variant, or a call"
+                task_api_help(
+                    name,
+                    "use this function's parameter name, a declared variant, or a call",
+                    context.parsed.names
+                )
             )
         errors.VariantNeedsUnion(first, rest):
             match (rest.translated_list(
@@ -2543,6 +2568,19 @@ private pure func render_value_error(
                                 )
         errors.ExpressionTypeMismatch(mismatch):
             match mismatch.expected_site:
+                errors.FirstRaceBranchValue:
+                    match (
+                        mismatch.actual.value_type.type_spelling(context, span),
+                        mismatch.expected.type_spelling(context, span)
+                    ):
+                        (Ok(actual), Ok(first)):
+                            rendered(
+                                span,
+                                "the branches of first: have different types: this one is ${actual}, the first is ${first}",
+                                "give every branch the same type, for example by wrapping each in a variant of one union"
+                            )
+                        (Err(error), _) | (_, Err(error)):
+                            error
                 errors.FirstIfBranchValue:
                     match mismatch.expected.type_spelling(context, span):
                         Err(error):
@@ -2879,6 +2917,66 @@ private pure func render_concurrency_error(
             match parsed_spelling(name, context.parsed.names, span):
                 Ok(spelled): rule.render_task_rule(span, spelled)
                 Err(fault): fault
+        errors.FirstDeadlineType(actual):
+            match actual.type_spelling(context, span):
+                Ok(name):
+                    rendered(
+                        span,
+                        "the deadline is a Duration, not ${name}",
+                        "import seconds or milliseconds from time and write e.g. timeout(seconds(30))"
+                    )
+                Err(error):
+                    error
+        errors.FirstCannotInfer:
+            rendered(
+                span,
+                "cannot infer the result type of this first: block",
+                "annotate the result, as in reply: First[Reply] = first:"
+            )
+        errors.TimeoutCollision:
+            rendered(
+                span,
+                "`timeout(...)` here is this first: block's deadline, but `timeout` is also your function",
+                "rename the function; a line written timeout(...) directly inside first: is the deadline"
+            )
+        errors.FirstNeedsImport:
+            rendered(
+                span,
+                "first: needs First, from the first module",
+                "import it: first: First(Finished, Timeout)"
+            )
+        errors.UnusedFirstValue:
+            rendered(
+                span,
+                "this first: block's value is unused",
+                "bind it: done = first:, and match done to see whether the deadline came first"
+            )
+        errors.FirstInPureBody(site):
+            match site:
+                errors.PureFunctionRace:
+                    rendered(
+                        span,
+                        "first: is impure, so a pure function cannot use it",
+                        "remove pure from the function"
+                    )
+                errors.PureLambdaRace:
+                    rendered(
+                        span,
+                        "first: is impure, so a pure lambda cannot use it",
+                        "remove pure from the lambda"
+                    )
+                errors.ConstantRace:
+                    rendered(
+                        span,
+                        "first: is impure and cannot initialize a module constant",
+                        "compute this inside an impure function instead"
+                    )
+        errors.PureFirstBranch:
+            rendered(
+                span,
+                "this branch is pure, so first: cannot stop it",
+                "run pure work before or after the race, as its own concurrent: task"
+            )
         errors.UnboundTaskValue:
             rendered(
                 span,
@@ -3140,9 +3238,17 @@ private pure func render_missing_method(
     suggested ?= context.methods_import(span, missing)
     message = "no method ${name} for ${receiver} is in scope"
 
-    help = suggested.get_or(
-        "use a value of a declared receiver type, or import a function accepting this type"
-    )
+    help = match suggested:
+        Some(import_hint):
+            import_hint
+        None:
+            match context.parsed.names.name_spelling(missing.name):
+                Some("cancelled"):
+                    "cancelled() takes no arguments; import first: cancelled and call cancelled() directly"
+                Some("timeout"):
+                    "timeout(...) is a first: block's deadline, written directly inside it"
+                _:
+                    "use a value of a declared receiver type, or import a function accepting this type"
 
     if missing.candidates.is_empty():
         Ok(rendered(span, message, help))

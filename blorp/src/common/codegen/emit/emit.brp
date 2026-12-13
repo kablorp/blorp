@@ -66,6 +66,7 @@ import:
             ConcurrencyParallelMap,
             ConcurrencyParallelFilter,
             ConcurrencySimulate,
+            ConcurrencyCancelled,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -233,6 +234,7 @@ import:
             RuntimeFunction,
             JoinTasks,
             StartFibers,
+            RaceTasks,
             MapElements,
             FilterElements,
             SimulateBody
@@ -243,6 +245,10 @@ import:
         SimulatedBody(DirectBody, ClosureBody),
         PureTaskCall(OnePureCall, JoinedPureCall),
         TaskJoin,
+        TaskRace,
+        race_finished,
+        race_instances,
+        race_timeout,
         fiber_count,
         fiber_instances,
         ConcreteRecord(InlineFields, ValueFields, CountedFields),
@@ -354,7 +360,7 @@ private pure func append_loop_transfer_name(
 -- `_call` (native_jobs.brp).
 private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[String]:
     match target:
-        JoinTasks(_) | StartFibers(_):
+        JoinTasks(_) | StartFibers(_) | RaceTasks(_):
             None
         MapElements(callback):
             Some(
@@ -515,7 +521,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes a conversion as a C cast.
-                StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | DebugLog(_) | DebugToString(_):
+                ConcurrencyCancelled(_) | StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -2363,6 +2369,28 @@ private pure func append_fiber_job(
                 .to_result(render(compiler_span(), MissingJoinedTask(task.function_number())))
     )
 
+    framed ?= output.append_task_frame(job, tasks, block.fiber_count(), unions)
+    var code = framed
+    var position = 0
+    var lent = 0
+
+    for (instance, function) in instances.zip(tasks):
+        code = code.append_trampoline(job, position, instance, function, lent)
+        position = position + 1
+        lent = lent + function.parameters.length()
+
+    Ok(code)
+
+
+-- The opener's frame lends the task environments and holds their result
+-- slots and fiber records until the scope has joined every child.
+private pure func append_task_frame(
+    output: String,
+    job: String,
+    tasks: List[OwnedFunction],
+    fibers: Int,
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
     var parameters: List[own.OwnedParameter] = []
 
     for function in tasks:
@@ -2388,19 +2416,169 @@ private pure func append_fiber_job(
     for slot in results:
         members = members.concat(slot)
 
-    for index in 0..block.fiber_count():
+    for index in 0..fibers:
         members = members.append("struct blorp_task task_${index};")
 
-    var code = "${output}struct ${job}{${members.join("")}};"
+    Ok("${output}struct ${job}{${members.join("")}};")
+
+
+private pure func race_job_name(race: TaskRace) -> String:
+    "blorp_race_".append_int(race.first.function_number())
+
+
+private pure func append_race_job(
+    output: String,
+    race: TaskRace,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    job = race.race_job_name()
+    instances = race.race_instances()
+
+    tasks ?= instances.translated_list(
+        pure func(task: FunctionInstanceId) -> Result[OwnedFunction, Diagnostic]:
+            functions
+                .get(task.function_number())
+                .to_result(render(compiler_span(), MissingJoinedTask(task.function_number())))
+    )
+
+    framed ?= output.append_task_frame(job, tasks, instances.length(), unions)
+    var code: Result[String, Diagnostic] = Ok(framed)
     var position = 0
-    var lent = 0
+    var environment = 0
 
     for (instance, function) in instances.zip(tasks):
-        code = code.append_trampoline(job, position, instance, function, lent)
-        position = position + 1
-        lent = lent + function.parameters.length()
+        index = position
+        lent = environment
 
-    Ok(code)
+        code = code.and_then(pure func(written) -> Result[String, Diagnostic]:
+            written.append_race_trampoline(job, index, instance, function, lent, unions)
+        )
+
+        position = position + 1
+        environment = environment + function.parameters.length()
+
+    code
+
+
+-- The branch returns an owned value even when it aliases a lent capture.
+-- A losing return is destroyed here; the borrowed environment stays lent.
+private pure func append_race_trampoline(
+    output: String,
+    job: String,
+    position: Int,
+    instance: FunctionInstanceId,
+    function: OwnedFunction,
+    environment: Int,
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    argument = if function.parameters.is_empty():
+        ""
+    else:
+        "slots->environment_${environment}"
+
+    call = "${instance.function_number().c_name()}(${argument})"
+    typed ?= "".append_type_name(function.return_type, unions, compiler_span())
+
+    dropped ?= "".append_storage_operation(
+        function.return_type,
+        DestroyValue,
+        "result",
+        unions,
+        compiler_span()
+    )
+
+    body = if function.return_type == VoidType:
+        "(void)${call};(void)blorp_race_claim(&slots->task_${position});"
+    else:
+        "${typed} result=${call};if(blorp_race_claim(&slots->task_${position})){slots->result_${position}=result;}else{${dropped}}"
+
+    Ok(
+        output.concat(
+            "static void ${job}_${position}(void *argument){struct ${job} *const slots=argument;${body}}"
+        )
+    )
+
+
+-- Claims happen after a branch returns. Only its winning slot is read, after
+-- race_wait has joined every loser and retired the deadline. The First value
+-- takes that slot's owner; a timeout reads none of the result slots.
+private pure func append_race_start(
+    output: String,
+    id: ValueId,
+    value_type: TypeRef,
+    race: TaskRace,
+    arguments: List[OwnedArgument],
+    unions: List[ConcreteUnion],
+    span: Span
+) -> Result[String, Diagnostic]:
+    job = race.race_job_name()
+    slots = "blorp_runtime_${id.value_number()}"
+    scope = "blorp_race_scope_${id.value_number()}"
+
+    -- The erased Duration scalar is already a local, evaluated before the
+    -- environments. Its address stays live until synchronous race_wait ends.
+    address: String ?= if race.has_deadline:
+        arguments
+            .get(arguments.length() - 1)
+            .to_result(render(span, InvalidOperationShape(id)))
+            .map(pure func(argument):
+                "&".append_local_name(argument.argument_value())
+            )
+    else:
+        Ok("NULL")
+
+    environments = if race.has_deadline:
+        arguments.take(arguments.length() - 1)
+    else:
+        arguments
+
+    var code = "${output}struct ${job} ${slots}=${environments.lent_environments()};struct blorp_race ${scope};blorp_race_open(&${scope},${address});"
+
+    for position in 0..race.more.length() + 1:
+        code = code.concat(
+            "blorp_scope_start(&${scope}.scope,&${slots}.task_${position},${job}_${position},&${slots});"
+        )
+
+    code = code.concat("const ptrdiff_t ${slots}_winner=blorp_race_wait(&${scope});")
+    local = "".append_local_name(id)
+    published ?= code.append_local_declaration(value_type, JoinLocal, unions, span)
+    empty ?= "".append_union_value(race.result.race_timeout(), [], unions, span)
+
+    var selected: Result[String, Diagnostic] = Ok(
+        "${published}${local};switch(${slots}_winner){case BLORP_RACE_TIMEOUT:${local}=${empty};break;"
+    )
+
+    layout ?= unions
+        .get(race.result.owner.union_number())
+        .to_result(render(span, MissingUnionLayout(race.result.owner)))
+
+    payload ?= layout
+        .union_variants()
+        .get(race.result.finished)
+        .to_result(render(span, InvalidOperationShape(id)))
+
+    finished_variant = race.result.race_finished()
+
+    for position in 0..race.more.length() + 1:
+        value = if payload == [VoidType]:
+            "(uint8_t)0"
+        else:
+            "${slots}.result_${position}"
+
+        selected = selected.and_then(pure func(written) -> Result[String, Diagnostic]:
+            ""
+                .append_union_value(finished_variant, [value], unions, span)
+                .map(pure func(finished):
+                    written.concat("case ${position}:${local}=${finished};break;")
+                )
+        )
+
+    selected.map(
+        pure func(written): written.concat(
+            "default:blorp_scheduler_broken(\"invalid race winner\");}(void)${local};"
+        )
+    )
 
 
 -- A fiber block's call (FIBERS_PLAN.md, "Impure tasks"): it opens a scope,
@@ -2885,6 +3063,10 @@ private pure func append_value(
                         records,
                         span
                     )
+                RaceTasks(race):
+                    output.append_race_start(id, value_type, race, arguments, unions, span)
+                RuntimeFunction(ConcurrencyCancelled(boolean)):
+                    output.append_boolean(id, boolean, "blorp_task_cancelled()", unions, span)
                 RuntimeFunction(StringParseInt(option)):
                     output.append_unary_option(
                         id,
@@ -4671,13 +4853,18 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 )
             ),
         -- simulate runs its body on a scheduler of its own.
-        fibers = inventory.fiber_jobs
+        fibers = inventory.race_jobs
             .is_empty()
             .not()
             .or(
-                inventory.simulate_jobs
+                inventory.fiber_jobs
                     .is_empty()
                     .not()
+                    .or(
+                        inventory.simulate_jobs
+                            .is_empty()
+                            .not()
+                    )
             ),
         clock_origin = False,
         range_splitter = inventory.pool_jobs.any(pure func(job: PoolJob) -> Bool:
@@ -4718,6 +4905,8 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | uint8_arithmetic = True }
             IntegerAdd(Int32Format) | IntegerSubtract(Int32Format) | IntegerMultiply(Int32Format) | IntegerDivide(Int32Format) | IntegerRemainder(Int32Format) | IntegerConvert(_, Int32Format):
                 requirements = { requirements | int32_arithmetic = True }
+            ConcurrencyCancelled(_):
+                requirements = { requirements | fibers = True }
             StringPrint:
                 requirements = { requirements | string_output = True }
             StringPrintError | DebugLogLine:
@@ -4805,7 +4994,7 @@ private pure func called_native(
             Some(AudioCallNative(DirectAudio(audio)))
         -- debug.log's line stays in place on any thread: pure tasks write it off a
         -- fiber, where a `_call` would find fibers live and stop the program (choice 1).
-        DebugLogLine:
+        DebugLogLine | ConcurrencyCancelled(_):
             None
         -- Pure computations, which never wait.
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString:
@@ -4923,6 +5112,7 @@ private record ProgramInventory {
     pool_jobs: List[PoolJob],
     -- Each fiber block's job, once, in the walk's order.
     fiber_jobs: List[FiberTasks],
+    race_jobs: List[TaskRace],
     -- Each simulate body's job, once, in the walk's order.
     simulate_jobs: List[SimulatedBody],
     -- Whether some release keeps each record's cell, by RecordInstanceId.
@@ -4969,6 +5159,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
     var callable_entries: List[CallableEntry] = []
     var pool_jobs: List[PoolJob] = []
     var fiber_jobs: List[FiberTasks] = []
+    var race_jobs: List[TaskRace] = []
     var simulate_jobs: List[SimulatedBody] = []
     var reused_records: List[Bool] = repeat(False, program.records.length())
     var reused_unions: List[Bool] = repeat(False, program.unions.length())
@@ -5047,6 +5238,13 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             fiber_jobs = fiber_jobs.append(fibers)
+                                    RaceTasks(race):
+                                        if (
+                                            race_jobs
+                                                .contains(race)
+                                                .not()
+                                        ):
+                                            race_jobs = race_jobs.append(race)
                                     MapElements(callback):
                                         if (
                                             pool_jobs
@@ -5132,6 +5330,7 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
         callable_entries = callable_entries,
         pool_jobs = pool_jobs,
         fiber_jobs = fiber_jobs,
+        race_jobs = race_jobs,
         simulate_jobs = simulate_jobs,
         reused_records = reused_records,
         reused_unions = reused_unions
@@ -6374,6 +6573,14 @@ pure func emit_program(
                 break
 
             match "".append_fiber_job(block, checked.functions, checked.unions):
+                Ok(code): fragments = fragments.append(code)
+                Err(error): failure = Some(error)
+
+        for race in inventory.race_jobs:
+            if failure.is_some():
+                break
+
+            match "".append_race_job(race, checked.functions, checked.unions):
                 Ok(code): fragments = fragments.append(code)
                 Err(error): failure = Some(error)
 

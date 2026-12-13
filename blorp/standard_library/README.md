@@ -41,7 +41,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
 | `argument_parser` | pure CLI argument parser read through typed handles (`Flag`, `Valued`, `Repeated`, `ArgumentParserBuilder`, `ArgumentParser`, `ParsedArguments`, `ParseOutcome`, `SpecificationError`, `ArgumentError`); an explicit import, not in the prelude | pure | none |
 | `parallel_list` | `parallel` over a `ParallelList`, whose `map` and `filter` run on the thread pool; the prelude selects `parallel` and `ParallelList` | pure | none |
-| `first` | `simulate`, which runs concurrent work reproducibly for testing it: on a scheduler of its own, with a virtual clock and its choices drawn from a seed | impure: `simulate` | none (its call needs its body's; its native has the `scheduler` authority) |
+| `first` | `First(Finished, Timeout)`, the result of `first:`; `cancelled`; and `simulate` for reproducible concurrent tests | impure: `cancelled`, `simulate` | none (a race's deadline needs `Clock`, and work needs its own permissions; the natives have the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
 | `test` | `TestSuite` and its runner | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |
@@ -930,6 +930,29 @@ Parsing rendered values reconstructs their scalar contents, container members
 and exact numeric lexemes. Source whitespace and escape spelling normalize.
 There is no library size or digit-count limit. Memory follows the input and
 result, and parsing and rendering cost time linear in them.
+
+### First
+
+Import `first: First(Finished, Timeout)` in each module that writes a `first:`
+block. `First[t]` is `Finished(t)` when a branch wins, or `Timeout` when the
+deadline wins or the enclosing task is cancelled. The block cancels and joins
+its losing branches before returning; a deadline chooses the result, and
+does not promise that cleanup is finished at that instant. The main
+[language reference](../README.md#waiting-for-the-first-result) owns the
+block's syntax, capture rules and permissions.
+
+`cancelled() -> Bool` is impure and needs no permission. It returns True once
+an enclosing race has cancelled this task, and False off a fiber. A branch
+can check it in a loop and return early. Cancellation is cooperative, so
+uninterrupted computation or a native that cannot yet be cancelled can delay
+the race's return.
+
+`simulate(seed: Int, body: () -> t) -> t` runs the body and its tasks on a
+scheduler of their own, using a virtual clock and seeded choices between
+ready tasks. It is impure and needs the body's permissions at the call.
+Repeat a seed to replay a run; use different seeds to explore ties between
+a deadline and a branch. See
+[running concurrent work reproducibly](../README.md#running-concurrent-work-reproducibly).
 
 ### Time
 

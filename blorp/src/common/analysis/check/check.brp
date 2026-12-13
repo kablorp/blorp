@@ -6,6 +6,7 @@ analysis whose root declares the entry function) or a CheckFailure carrying
 the first error.
 ---
 import:
+    bool: and, or, not
     ../../syntax/names: NameTable, name_spelling
     ../../syntax/source: ModuleId, ModuleKind(UserModule), module_number, source_module
     ../../syntax/syntax:
@@ -15,6 +16,9 @@ import:
         ParsedBuiltinAuthority(DeclaredPermissions),
         ParsedConstant,
         Purity(Pure),
+        IntegerFormat(Int64Format),
+        UnionKind(OrdinaryUnion, FixedUnion),
+        VariantVisibility(PublicVariant),
         Span,
         WrittenName,
         compiler_span,
@@ -38,8 +42,19 @@ import:
         union_number,
         variant_number,
         variant_owner
-    ../namespace/builtins: CheckedFoundation, DesignatedUnions, ParsedProgram methods
-    ../namespace/namespace: Namespace, NamespaceProblem, ParsedProgram methods, resolved_names
+    ../namespace/builtins:
+        CheckedFoundation,
+        DesignatedUnions,
+        DesignatedRace,
+        BuiltinTypeErrorKind(MissingDesignatedUnion, MalformedDesignatedUnion),
+        DesignatedUnionRole(FirstUnion, DurationUnion),
+        ParsedProgram methods
+    ../namespace/namespace:
+        Namespace,
+        NamespaceProblem,
+        TypeHead(UnionHead),
+        ParsedProgram methods,
+        resolved_names
     ./bodies: erase_permission_scopes, resolve_functions
     ./callable_types: nominal_callable_facts
     ./completion_facts: CompletionFacts
@@ -51,12 +66,15 @@ import:
         CheckError,
         CheckErrorKind(CompletionHoleReached),
         CheckErrors,
-        CheckerInvariant(CompletionHoleUnreached),
+        CheckerInvariant(CompletionHoleUnreached, InvalidCheckedUnion, InvalidDesignatedModule),
         builtin_error,
         checker_invariant,
+        or_checker_invariant,
         namespace_rejection,
         signature_error
     ./model:
+        TypeRef(ParameterType, IntegerType),
+        TypeUse,
         AcceptedTraits,
         BindingDefinition,
         CheckedConstant,
@@ -333,6 +351,109 @@ private fixed record AnalysisOptions {
 }
 
 
+-- Namespace has resolved the home's ordinary Duration import; declaration
+-- checking supplies the field types. This is the only race-shape admission.
+private pure func designate_race(
+    parsed: ParsedContents,
+    home: ModuleId,
+    namespace: Namespace,
+    unions: List[CheckedUnion]
+) -> Result[DesignatedRace[VariantId], CheckError]:
+    words = parsed.names.foundation_words()
+
+    home_row ?= parsed.modules
+        .get(home.module_number())
+        .or_checker_invariant(parsed.end, InvalidDesignatedModule(home))
+
+    home_end = home_row.end
+
+    missing = pure func(role: DesignatedUnionRole) -> CheckError: builtin_error(
+        home_end,
+        BuiltinTypesRejected({ span = home_end, kind = MissingDesignatedUnion(role) })
+    )
+
+    first ?= unions
+        .find(pure func(row: CheckedUnion) -> Bool:
+            (row.module == home).and(row.name.id == words.first_word)
+        )
+        .to_result(missing(FirstUnion))
+
+    malformed = pure func(role: DesignatedUnionRole, span: Span) -> CheckError: builtin_error(
+        span,
+        BuiltinTypesRejected({ span = span, kind = MalformedDesignatedUnion(role) })
+    )
+
+    first_source ?= parsed.declarations
+        .inventory_unions()
+        .get(first.id.union_number())
+        .or_checker_invariant(first.name.span, InvalidCheckedUnion(first.id))
+
+    finished: CheckedVariant ?= match (
+        first_source.kind,
+        first.type_parameters,
+        first.requirements,
+        first.variants
+    ):
+        (OrdinaryUnion, [parameter], [], [_, _]):
+            first.variants
+                .find(pure func(variant: CheckedVariant) -> Bool:
+                    match (variant.visibility, variant.fields):
+                        (PublicVariant, [field]):
+                            (variant.name.id == words.finished_word).and(
+                                field.value_type == ParameterType(parameter)
+                            )
+                        _:
+                            False
+                )
+                .to_result(malformed(FirstUnion, first.name.span))
+        _:
+            Err(malformed(FirstUnion, first.name.span))
+
+    timeout ?= first.variants
+        .find(pure func(variant: CheckedVariant) -> Bool:
+            (variant.name.id == words.timeout_word)
+                .and(variant.visibility == PublicVariant)
+                .and(variant.fields.is_empty())
+        )
+        .to_result(malformed(FirstUnion, first.name.span))
+
+    duration_id: UnionId ?= match namespace.named_type(home, words.duration_word):
+        Some(named):
+            match named.head:
+                UnionHead(id): Ok(id)
+                _: Err(missing(DurationUnion))
+        None:
+            Err(missing(DurationUnion))
+
+    duration ?= unions
+        .get(duration_id.union_number())
+        .or_checker_invariant(home_end, InvalidCheckedUnion(duration_id))
+
+    duration_source ?= parsed.declarations
+        .inventory_unions()
+        .get(duration.id.union_number())
+        .or_checker_invariant(duration.name.span, InvalidCheckedUnion(duration.id))
+
+    variant: VariantId ?= match (
+        duration_source.kind,
+        duration.type_parameters,
+        duration.requirements,
+        duration.variants
+    ):
+        (FixedUnion, [], [], [variant]):
+            if (
+                variant.fields.map(pure func(field: TypeUse) -> TypeRef: field.value_type)
+                == [IntegerType(Int64Format)]
+            ):
+                Ok(variant.id)
+            else:
+                Err(malformed(DurationUnion, duration.name.span))
+        _:
+            Err(malformed(DurationUnion, duration.name.span))
+
+    Ok({ first = { finished = finished.id, timeout = timeout.id }, duration = variant })
+
+
 -- Setting `collect_uses = False` leaves `Analysis.uses` and per-function
 -- `type_parameter_spans` empty and must only be used by callers that discard
 -- `Analysis` (`check`, `analyze_completion`).
@@ -348,7 +469,7 @@ private pure func analyze_program(
         Ok(accepted): Ok(accepted)
         Err(error): Err(builtin_error(error.span, BuiltinTypesRejected(error)))
 
-    foundation ?= foundation_result.map_err(fail_plain)
+    primitives ?= foundation_result.map_err(fail_plain)
 
     namespace_result: Result[Namespace, CheckError] = match program.build_namespace():
         Ok(accepted): Ok(accepted)
@@ -361,7 +482,7 @@ private pure func analyze_program(
         error,
         [],
         [],
-        Some({ namespace = namespace, designated = foundation.designated })
+        Some({ namespace = namespace, designated = primitives.designated })
     )
 
     declared_types ?= parsed
@@ -369,6 +490,17 @@ private pure func analyze_program(
         .map_err(fail_scoped)
 
     type_declarations = declared_types.declarations
+
+    race: Option[DesignatedRace[VariantId]] ?= match parsed.first_home:
+        None:
+            Ok(None)
+        Some(home):
+            parsed
+                .designate_race(home, namespace, type_declarations.unions)
+                .map(Some)
+                .map_err(fail_scoped)
+
+    foundation: CheckedFoundation = { primitives | race = race }
     callable_facts = type_declarations.nominal_callable_facts()
 
     annotations ?= parsed
@@ -459,6 +591,8 @@ private pure func analyze_program(
             foundation.designated.result,
             foundation.designated.boolean,
             foundation.designated.option,
+            foundation.race,
+            parsed.first_home,
             entrypoint_id,
             synthesized_entry,
             parsed.completion_body
@@ -648,6 +782,13 @@ pure func declarations(analysis: Analysis) -> List[Referent]:
                 contents.lambdas,
                 contents.constants
             )
+
+
+-- The retained source declarations an editor traverses; no checked facts are
+-- reconstructed from them.
+pure func declaration_inventory(analysis: Analysis) -> DeclarationInventory:
+    match analysis:
+        Analysis.Underlying(contents): contents.declarations
 
 
 -- What a declared function is: free, an implementation's method or a trait's
