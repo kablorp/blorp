@@ -44,8 +44,8 @@ CACHED_LINK = scripts/cached-link "$(BLORP_LINK_CACHE)" "$(BLORP_LINK_TOOLCHAIN)
 # instead of stepping over it (CONCURRENCY_PLAN.md, "Stack overflow"). GCC and
 # Clang on Linux spell it -fstack-clash-protection. Apple's clang spells it
 # -fstack-check, on by default except under AddressSanitizer, and under -Werror
-# refuses the Linux spelling as unused. The compiler's own links and the test
-# driver's leave it out: neither starts a fiber or thread. The spelling follows
+# refuses the Linux spelling as unused. Only the compiler's own links leave it
+# out: the compiler starts no fiber or thread. The spelling follows
 # the host, which is the target of every build here, since each is run here.
 # On macOS it assumes Apple's clang: Homebrew's LLVM clang accepts -fstack-check
 # and ignores it, which the fiber suite's large-frame case reports. Set
@@ -183,7 +183,7 @@ build-test-driver:
 			--library-root blorp/standard_library -o "$(TEST_DRIVER).c"; \
 		$(CACHED_LINK) "$(TEST_DRIVER).c" "$(TEST_DRIVER)" -- \
 			"$$cc_path" -std=c11 -Wall -Wextra -Werror -pedantic -O0 \
-			-fsanitize=undefined -fno-sanitize-recover=all \
+			$(STACK_PROBE_FLAG) -fsanitize=undefined -fno-sanitize-recover=all \
 			-DBLORP_MEMORY_DIAGNOSTICS=1 "$(TEST_DRIVER).c" -o "$(TEST_DRIVER)" $(TEST_COMPILER_LIBRARIES)
 
 # One program per phase directory, built and run under strict leak checking in

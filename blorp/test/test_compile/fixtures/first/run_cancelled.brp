@@ -1,0 +1,123 @@
+-- terminal.run cancelled in a FIFO-synchronized first: race kills only its
+-- child's own PID (never the shared process group, so parent and sibling
+-- survive), and a first: deadline returns Timeout cleanly.
+import:
+    files/read: read_text
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    first: First(Finished, Timeout)
+    list: get
+    path: Path, to_path
+    process: capture, command
+    terminal: RunExit(Cancelled, Exited, Signaled), run, terminal_command
+    time: milliseconds
+
+
+private func run_sh(sh: Path, dir: Path, script: String) -> String:
+    match capture(command(sh, ["-c", script, "sh", dir.to_string()])):
+        Ok(captured): captured.stdout
+        Err(error): "err:${error}"
+
+
+private func run_child(sh: Path, dir: Path) -> String:
+    script = "printf '%s\\n' \"$$\" > \"$1/pid\"; echo ready > \"$1/ready\"; exec sleep 60"
+
+    match run(terminal_command(sh, ["-c", script, "sh", dir.to_string()])):
+        Ok(Cancelled):
+            print("run cancelled")
+            "cancelled"
+        Ok(Exited(code)):
+            print("unexpected exit ${code}")
+            "exited"
+        Ok(Signaled(sig)):
+            print("unexpected signal ${sig}")
+            "signaled"
+        Err(error):
+            print("run error: ${error}")
+            "error"
+
+
+private func wait_ready(dir: Path) -> String:
+    match "${dir}/ready".to_path():
+        Err(error):
+            "path:${error}"
+        Ok(ready):
+            match read_text(ready):
+                Ok(text): text
+                Err(error): "read:${error}"
+
+
+private func run_sleep_child(sh: Path) -> String:
+    match run(terminal_command(sh, ["-c", "exec sleep 60"])):
+        Ok(Cancelled): "cancelled"
+        _: "unexpected"
+
+
+private func verify_run(sh: Path, dir: Path) -> Result[Void, TemporaryDirectoryError]:
+    made = run_sh(sh, dir, "mkfifo \"$1/ready\"")
+
+    winner = first:
+        run_child(sh, dir)
+        wait_ready(dir)
+
+    match winner:
+        Finished(text):
+            if text == "ready\n":
+                print("winner ready")
+            else:
+                print("unexpected winner: ${text}")
+        Timeout:
+            print("unexpected timeout")
+
+    check_script =
+        |read c < "$1/pid"
+        |i=0
+        |while [ "$i" -lt 100 ]; do
+        |    if ! kill -0 "$c" 2>/dev/null; then
+        |        printf 'child dead'
+        |        exit 0
+        |    fi
+        |    sleep 0.02
+        |    i=$((i + 1))
+        |done
+        |kill -9 "$c" 2>/dev/null || true
+        |printf 'still alive'
+
+    print(run_sh(sh, dir, check_script))
+
+    deadline_outcome = first:
+        timeout(milliseconds(20))
+        run_sleep_child(sh)
+
+    match deadline_outcome:
+        Timeout: print("timeout")
+        Finished(text): print("unexpected finished: ${text}")
+
+    Ok(void)
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, FileRead, FileWrite, Process:
+        match (get(arguments, 1), "/bin/sh".to_path()):
+            (Some(text), Ok(sh)):
+                match text.to_path():
+                    Err(error):
+                        print("${error}")
+                        2
+                    Ok(parent):
+                        match with_temporary_directory(
+                            parent,
+                            "run-cancelled",
+                            func(dir: Path) -> Result[Void, TemporaryDirectoryError]: verify_run(
+                                sh,
+                                dir
+                            ),
+                            pure func(error: TemporaryDirectoryError) -> TemporaryDirectoryError: error
+                        ):
+                            Ok(_):
+                                0
+                            Err(error):
+                                print("${error}")
+                                1
+            _:
+                print("missing directory")
+                2

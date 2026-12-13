@@ -121,7 +121,12 @@ pure func system_job_runtime() -> String:
         AUDIO_RING_RUNTIME,
         AUDIO_BACKEND_RUNTIME,
         SHARED_FRAGMENTS
-            .map(pure func(fragment: SharedFragment) -> String: shared_fragment_runtime(fragment))
+            .map(
+                pure func(fragment: SharedFragment) -> String: shared_fragment_runtime(
+                    fragment,
+                    lists
+                )
+            )
             .join(""),
         KERNEL_LOCK_RUNTIME,
         FIBER_RUNTIME,
@@ -173,11 +178,10 @@ private func build_probe(c_compiler: CCompiler, directory: String) -> Result[Str
             "-o",
             executable,
             "-lm"
-        ].concat(audio),
-        COMPILE_TIMEOUT_MS
+        ].concat(audio)
     )
 
-    built ?= run_expecting("system job probe build", build, 0)
+    built ?= run_expecting("system job probe build", build, COMPILE_TIMEOUT_MS, 0)
 
     if built.stderr == "":
         Ok(executable)
@@ -212,8 +216,14 @@ private func run_in(
     mode: String,
     directory: Path
 ) -> Result[(String, Int), String]:
-    command ?= isolated(probe, ["run", case, mode, directory.to_string()], RUN_TIMEOUT_MS)
-    ran ?= run_expecting("${case} ${mode}", { command | environment = strict_leak_check() }, 0)
+    command ?= isolated(probe, ["run", case, mode, directory.to_string()])
+
+    ran ?= run_expecting(
+        "${case} ${mode}",
+        { command | environment = strict_leak_check() },
+        RUN_TIMEOUT_MS,
+        0
+    )
 
     allocations ?= report_allocations(ran.stderr).map_err(
         pure func(error: String) -> String: "${case} ${mode}: ${error}"
@@ -240,8 +250,8 @@ private func run_table(probe: String, directory: String) -> Result[Void, String]
         .to_path()
         .map_err(pure func(error: PathError) -> String: "${directory}: ${error}")
 
-    command ?= isolated(probe, ["cases"], RUN_TIMEOUT_MS)
-    listed ?= run_expecting("system job cases", command, 0)
+    command ?= isolated(probe, ["cases"])
+    listed ?= run_expecting("system job cases", command, RUN_TIMEOUT_MS, 0)
     var outcome: Result[Void, String] = Ok(void)
 
     for case in listed.stdout.split("\n"):
@@ -266,8 +276,8 @@ private func runs_alike(built: Result[String, String], directory: String) -> Boo
 -- the network jobs whose helpers cannot start or whose jobs are withdrawn, or
 -- the console reads a cancel stops waiting for admission.
 private func run_checked_mode(probe: String, mode: String) -> Result[Void, String]:
-    command ?= isolated(probe, [mode], RUN_TIMEOUT_MS)
-    _ ?= run_expecting(mode, { command | environment = strict_leak_check() }, 0)
+    command ?= isolated(probe, [mode])
+    _ ?= run_expecting(mode, { command | environment = strict_leak_check() }, RUN_TIMEOUT_MS, 0)
     Ok(void)
 
 
@@ -308,12 +318,45 @@ func suite(c_compiler: CCompiler, directory: String) -> TestSuite:
                 func(): checked_mode_passes(built, "withdrawn_receive")
             ),
             (
+                "withdrawn read_text, read_bytes and read_chunk jobs succeed with empty results",
+                func(): checked_mode_passes(built, "withdrawn_read_text")
+                    .and(checked_mode_passes(built, "withdrawn_read_bytes"))
+                    .and(checked_mode_passes(built, "withdrawn_read_chunk"))
+            ),
+            (
+                "a withdrawn next_lines job returns its non-empty carried line and empty when carried is empty",
+                func(): checked_mode_passes(built, "withdrawn_next_lines_carried").and(
+                    checked_mode_passes(built, "withdrawn_next_lines_empty")
+                )
+            ),
+            (
+                "withdrawn process.capture_command and process.run jobs return Cancelled without starting a child",
+                func(): checked_mode_passes(built, "withdrawn_capture_command").and(
+                    checked_mode_passes(built, "withdrawn_run")
+                )
+            ),
+            (
+                "capture_command and run in an already-cancelled task return Cancelled without starting any blocking helper",
+                func(): checked_mode_passes(built, "launch_when_cancelled_starts_no_helper")
+            ),
+            (
                 "a send a cancel meets before its helper takes it is not reached, and completes",
                 func(): checked_mode_passes(built, "cancelled_send")
             ),
             (
                 "console reads whose wait for admission a cancel ends give no input at once, and once admission is free a cancelled read gets the line they left buffered",
                 func(): checked_mode_passes(built, "admission_wait_cancelled")
+            ),
+            (
+                "a read_input whose job finished before cancellation restores its typed bytes and returns NothingYet",
+                func(): checked_mode_passes(built, "read_input_completed_then_cancelled")
+            ),
+            (
+                "a cancelled read_input holds console admission until its discarded bytes return ahead of a queued read_line",
+                func(): checked_mode_passes(
+                    built,
+                    "read_input_discard_preserves_order_for_waiting_read_line"
+                )
             )
         ]
     }

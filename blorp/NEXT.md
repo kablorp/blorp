@@ -104,8 +104,18 @@ done.
       Linux CI (`linux-arm64-clang` 4,620/4,620, `linux-arm64-gcc` 4,620/4,620,
       `tsan` 91/91) green, official `self-compile-cost --rounds 3 --stage2`
       passing all ceilings (`-0.0106%` allocs, `+0.0000%` peak, `+0.1400%`
-      instructions, identical C), and Keith's `+1,757` line-count approval;
-      5f (cancellable natives) is now in progress on `codex/5f-cancellable-natives`.
+      instructions, identical C), and Keith's `+1,757` line-count approval. 5f
+      (cancellable natives, `Command.timeout` removal, `first:` deadline
+      migration, terminal obligations, and `time.sleep_until` cancellation fix)
+      is now complete and ready on `codex/5f-cancellable-natives` (`f3b90d9f7` +
+      `f14a50942` over `dae1327fe`, production `+356` net within `+400`/`+440`,
+      tests `+1,873`, docs `+60`) with two independent reviews + Round-2
+      sign-offs per commit, macOS `make -C blorp test` 5,452/5,452 (0 leaks),
+      TSan 94/94, bootstrap 44/44, Linux CI (`linux-arm64-clang` 4,643/4,643,
+      `linux-arm64-gcc` 4,643/4,643, `tsan` 94/94) green, and official
+      `self-compile-cost --rounds 3 --stage2` passing every ceiling (`+0.0000%`
+      allocs, `+0.0039%` peak, `+0.0514%` instructions, stage-2 `+0.0185%`,
+      identical stage-2 C); 5g (`concurrently`) follows.
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

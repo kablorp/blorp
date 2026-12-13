@@ -248,7 +248,7 @@ natives declare `Terminal` authority (`terminal.enter_raw_mode`,
 `terminal.enter_alternate_screen`, `terminal.enter_screen_modes`, `terminal.size`),
 while `terminal.leave` and `terminal.read_input` declare `resource` authority
 behind the lent `Terminal` handle: entry fails with terminal's own codes (1 for `InputNotATerminal`,
-2 for `InUse`, 3 for `OutputNotATerminal`) or an errno negated; `terminal.read_input`
+2 for `InUse`, 3 for `OutputNotATerminal`, 4 for `ChildRunning`) or an errno negated; `terminal.read_input`
 takes nanoseconds and returns the bytes typed and then one tag byte (0 `Typed`,
 1 `NothingYet`, 2 `Resumed`, 3 `EndOfInput`, 4 `Resized`); and `terminal.size`
 returns columns times 65,536 plus rows.
@@ -944,7 +944,7 @@ block's syntax, capture rules and permissions.
 `cancelled() -> Bool` is impure and needs no permission. It returns True once
 an enclosing race has cancelled this task, and False off a fiber. A branch
 can check it in a loop and return early. Cancellation is cooperative, so
-uninterrupted computation or a native that cannot yet be cancelled can delay
+uninterrupted computation or a non-cancellable native can delay
 the race's return.
 
 `simulate(seed: Int, body: () -> t) -> t` runs the body and its tasks on a
@@ -1939,8 +1939,9 @@ A caller that mixes operations writes its own error union and wraps with a
   constructor, projection or close operation exists. Reader values cannot
   escape through results, storage, generic arguments or retained callbacks;
   owned data returned by the body remains valid after close.
-- `read_chunk(reader)` returns `Result[Option[Bytes], ReadError]`: `None` only
-  at EOF, otherwise a nonempty chunk of at most 64 KiB, possibly shorter. A
+- `read_chunk(reader)` returns `Result[Option[Bytes], ReadError]`: `None` at
+  EOF (or when the calling task is cancelled while waiting on a non-regular
+  file), otherwise a nonempty chunk of at most 64 KiB, possibly shorter. A
   FIFO's EOF is final: there the reader lets go of the FIFO, so a later writer
   finds no reader, and every later `read_chunk` returns `None` at once. A
   regular file's is not: bytes appended after it are read.
@@ -2199,7 +2200,7 @@ records the design and its decisions.
 ```blorp
 import:
     process:
-        Command, Exit(Exited, Signaled, TimedOut), Captured, CaptureError, FindProgramError,
+        Command, Exit(Exited, Signaled, Cancelled), Captured, CaptureError, FindProgramError,
         OutputError, command, capture, output, find_program
     path: Path
 
@@ -2220,32 +2221,32 @@ value, so the wrapping is a `match` or a lambda.
 
 - `command(program, arguments)` builds a `Command`; change its `directory`,
   `environment` (`Some` sets a variable, `None` removes it, the rest is
-  inherited), `stdin` (`None` is `/dev/null`) and `timeout` (`Option[Duration]`)
-  by record update. `program` is a `Path`, such as the one `find_program`
-  returns, and `directory` an `Option[Path]`. There is no shell and no PATH
-  search, and every argument is literal. A relative program is found from
-  `directory`.
-- `capture(command)` returns `Ok(Captured { exit, stdout, stderr })` for
-  every way the child can end: `Exited(status)`, `Signaled(signal)` or
-  `TimedOut`; its error is a `CaptureError`. `output(command)` returns stdout
+  inherited) and `stdin` (`None` is `/dev/null`) by record update. `program` is
+  a `Path`, such as the one `find_program` returns, and `directory` an
+  `Option[Path]`. There is no shell and no PATH search, and every argument is
+  literal. A relative program is found from `directory`. Deadlines are written
+  with a `first:` block and `timeout(...)` rather than a field on `Command`.
+- `capture(command)` returns `Ok` of a `Captured` record (`exit`, `stdout`,
+  `stderr`) for every way the child can end: `Exited(status)`, `Signaled(signal)` or
+  `Cancelled`; its error is a `CaptureError`. `output(command)` returns stdout
   after `Exited(0)`, `CaptureFailed(error)` when `capture` failed, and
   otherwise `Unsuccessful(captured)` in an `OutputError`, so `?=` over `output` stops a sequence
   at the first failure with everything the command printed.
-- The child never outlives the call: when it exits or the deadline passes,
-  its process group is killed and only what is already buffered is read, so a
-  grandchild holding a pipe open cannot hang the call. A process that left the
-  group, through `setsid` for example, is outside this guarantee, and at most
-  16 MiB more of its output per stream is read.
+- The child never outlives the call: when it exits or the calling task is
+  cancelled, its process group is killed and only what is already buffered is
+  read, so a grandchild holding a pipe open cannot hang the call. In a task that
+  is already cancelled, `capture` starts no child and returns
+  `Ok({ exit = Cancelled, stdout = "", stderr = "" })` immediately (and
+  `output` returns `Err(Unsuccessful(...))`). A process that left the group,
+  through `setsid` for example, is outside this guarantee, and at most 16 MiB
+  more of its output per stream is read.
 - `stdin` is written while both outputs are read; a child that exits without
   reading it is not an error. SIGPIPE is blocked in the calling thread while
   writing and the SIGPIPE a write raised is consumed. The first guarded write
   also installs a handler that does nothing, over the default only, so no
-  SIGPIPE ends the program; a launched program starts with the default. A zero
-  `Duration` timeout is `TimedOut` at once, without starting the program; any
-  positive `Duration` rounds up to whole milliseconds (so sub-millisecond
-  durations become 1 ms).
+  SIGPIPE ends the program; a launched program starts with the default.
 - Output must be UTF-8: otherwise the error is `StdoutNotUtf8(exit)` or
-  `StderrNotUtf8(exit)`. After `Signaled` or `TimedOut`, up to three bytes of a
+  `StderrNotUtf8(exit)`. After `Signaled` or `Cancelled`, up to three bytes of a
   character cut off at the end of a stream are dropped first.
 - `CaptureError` has no program in it. `InvalidVariableName` (an empty name
   or one with `=`) and `ContainsNul` (in an argument or the environment; a
@@ -2285,7 +2286,7 @@ terminal and gets its Ctrl-C, and the caller survives it.
 ```blorp
 import:
     terminal:
-        INTERRUPT_SIGNAL, RunExit(Exited, Signaled), RunError, terminal_command, run, exit_interrupted
+        INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled), RunError, terminal_command, run, exit_interrupted
     path: Path
 
 -- How a program that ran another one ends: the child's status, or by SIGINT
@@ -2298,6 +2299,8 @@ func exit_status(ended: RunExit) -> Int:
             if signal == INTERRUPT_SIGNAL:
                 exit_interrupted()
             128 + signal
+        Cancelled:
+            128 + 9
 
 func run_suite(suite: Path) -> Result[RunExit, RunError]:
     run({ terminal_command(suite, []) | environment = { "BLORP_LEAK_CHECK" => Some("strict") } })
@@ -2305,16 +2308,18 @@ func run_suite(suite: Path) -> Result[RunExit, RunError]:
 
 - `terminal_command(program, arguments)` builds a `TerminalCommand` with the
   `program`, `arguments`, `directory` and `environment` of a `Command`, which mean
-  the same here; there is no `stdin` text and no `timeout`.
-- `run(command)` returns `Ok(Exited(status))` or `Ok(Signaled(signal))` when the
-  child ends; every `RunExit` is `Ok`. Its error is a `RunError`: `CaptureError`
-  without the UTF-8 variants, with the same checks, the same causes and the same
-  text, and `TerminalHeld`. There is no shell and no PATH search, and a relative
-  program is found from `directory`.
+  the same here; there is no `stdin` text.
+- `run(command)` returns `Ok(Exited(status))`, `Ok(Signaled(signal))` or
+  `Ok(Cancelled)` when the child ends; every `RunExit` is `Ok`. Its error is a
+  `RunError`: `CaptureError` without the UTF-8 variants, with the same checks,
+  the same causes and the same text, and `TerminalHeld`. There is no shell and
+  no PATH search, and a relative program is found from `directory`.
 - Inside a terminal scope (`with_raw_mode`, `with_alternate_screen` or
   `with_screen_modes`), `run` is `Err(TerminalHeld)` before
   anything starts, since the child would get the raw terminal; `exit_interrupted`
-  gives the terminal back before it raises SIGINT.
+  gives the terminal back before it raises SIGINT. Conversely, entering any
+  terminal scope while another task's `terminal.run` child is running fails with
+  `TerminalError.ChildRunning`.
 - The child keeps this process's stdin, stdout, stderr and process group, so
   its output appears as it is written, it reads the real stdin, and Ctrl-C, Ctrl-\
   and Ctrl-Z reach both it and this process. With no terminal (a pipe, a file, CI)
@@ -2337,6 +2342,10 @@ func run_suite(suite: Path) -> Result[RunExit, RunError]:
   does not end this process: the child still starts, and stdout is closed at exit
   under the same guard, so this process ends with its own status.
   Input this process read ahead and did not consume is not the child's.
-- Nothing is killed afterwards, and there is no timeout: a process the child started
-  and left running goes on. SIGCHLD must keep its default disposition, as for
-  `capture`.
+- On normal exit, nothing is killed afterwards: a process the child started and
+  left running goes on. If the calling task is cancelled while waiting (for
+  example by `first:` with `timeout(...)`), `run` sends `SIGKILL` to the child's
+  own PID only—leaving grandchildren and the shared process group untouched—and
+  returns `Ok(Cancelled)`. In a task already cancelled, `run` starts no child
+  and returns `Ok(Cancelled)` immediately. SIGCHLD must keep its default
+  disposition, as for `capture`.

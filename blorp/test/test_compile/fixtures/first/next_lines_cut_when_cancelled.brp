@@ -1,0 +1,130 @@
+-- Streaming fold_lines on a FIFO with a carried partial line cut by first:
+-- delivers both the completed line and the carried partial line without hanging.
+import:
+    files/read: ReadError, fold_lines, read_text
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    first: First(Finished, Timeout)
+    list: List methods, get
+    path: Path, to_path
+    process: capture, command
+
+
+private func run_sh(sh: Path, dir: Path, script: String) -> String:
+    match capture(command(sh, ["-c", script, "sh", dir.to_string()])):
+        Ok(captured): captured.stdout
+        Err(error): "err:${error}"
+
+
+private func write_fifo(sh: Path, fifo: Path, text: String) -> String:
+    match capture(command(sh, ["-c", "printf '%s' \"$2\" > \"$1\"", "sh", fifo.to_string(), text])):
+        Ok(captured): captured.stdout
+        Err(error): "err:${error}"
+
+
+private pure func join_lines(lines: List[String]) -> String:
+    var joined = ""
+
+    for line in lines:
+        if joined == "":
+            joined = line
+        else:
+            joined = "${joined},${line}"
+
+    joined
+
+
+private func record_line(
+    sh: Path,
+    got_first: Path,
+    lines: List[String],
+    line: String
+) -> Result[List[String], ReadError]:
+    if line == "first":
+        signalled = write_fifo(sh, got_first, "go")
+
+    Ok(lines.append(line))
+
+
+private func stream_reader(sh: Path, stream: Path, got_first: Path) -> String:
+    folded = fold_lines(
+        stream,
+        [],
+        func(lines: List[String], line: String) -> Result[List[String], ReadError]: record_line(
+            sh,
+            got_first,
+            lines,
+            line
+        ),
+        pure func(error: ReadError) -> ReadError: error
+    )
+
+    match folded:
+        Ok(lines):
+            print("folded: ${join_lines(lines)}")
+            "folded"
+        Err(error):
+            print("fold error: ${error}")
+            "error"
+
+
+private func wait_got_first(got_first: Path) -> String:
+    match read_text(got_first):
+        Ok(text): text
+        Err(error): "read:${error}"
+
+
+private func run_reader(sh: Path, stream: Path, got_first: Path, done: Path) -> Void:
+    winner = first:
+        stream_reader(sh, stream, got_first)
+        wait_got_first(got_first)
+
+    match winner:
+        Finished(text): print("winner: ${text}")
+        Timeout: print("unexpected timeout")
+
+    closed = write_fifo(sh, done, "done")
+    void
+
+
+private func verify_cut(sh: Path, dir: Path) -> Result[Void, TemporaryDirectoryError]:
+    made = run_sh(sh, dir, "mkfifo \"$1/stream\" \"$1/got_first\" \"$1/done\"")
+
+    match ("${dir}/stream".to_path(), "${dir}/got_first".to_path(), "${dir}/done".to_path()):
+        (Ok(stream), Ok(got_first), Ok(done)):
+            writer_script = "exec 3>\"$1/stream\"; printf 'first\\ncarried' >&3; cat \"$1/done\" >/dev/null; exec 3>&-"
+
+            concurrent:
+                written = run_sh(sh, dir, writer_script)
+                run_reader(sh, stream, got_first, done)
+        _:
+            print("bad paths")
+
+    Ok(void)
+
+
+func main(arguments: List[String]) -> Int:
+    allow Console, FileRead, FileWrite, Process:
+        match (get(arguments, 1), "/bin/sh".to_path()):
+            (Some(text), Ok(sh)):
+                match text.to_path():
+                    Err(error):
+                        print("${error}")
+                        2
+                    Ok(parent):
+                        match with_temporary_directory(
+                            parent,
+                            "next-lines-cut",
+                            func(dir: Path) -> Result[Void, TemporaryDirectoryError]: verify_cut(
+                                sh,
+                                dir
+                            ),
+                            pure func(error: TemporaryDirectoryError) -> TemporaryDirectoryError: error
+                        ):
+                            Ok(_):
+                                0
+                            Err(error):
+                                print("${error}")
+                                1
+            _:
+                print("missing directory")
+                2

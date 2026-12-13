@@ -1295,8 +1295,9 @@ static int simulate_cancelled(void) {
 }
 
 /* A cancel signals a running cancellable job, which ends, and leaves an unbounded job its helper has not taken yet to
- * run, and return its result: the walk withdraws nothing (FIBERS_PLAN.md, "Cancellation"). The walk visits a scope's
- * tasks newest first, so it meets the handed job before it signals the read, whose end lets the stalled helper start. */
+ * run, and return its result: the walk withdraws only cancellable and file-read jobs (FIBERS_PLAN.md, "Cancellation").
+ * The walk visits a scope's tasks newest first, so it meets the handed job before it signals the read, whose end lets
+ * the stalled helper start. */
 static atomic_int read_started;
 static void read_until_cancelled(struct blorp_blocking_job *job, int cancel) {
     (void)job;
@@ -1341,9 +1342,8 @@ static int signal_not_withdraw(void) {
     return blorp_memory_finish(0);
 }
 
-/* A cancel that reaches a cancellable read handed to a helper that has not taken it is kept: the helper starts the read
- * with its cancel readable, so it ends at the cut rather than wait for input. The helper's thread is held until the
- * third branch sees the second's claim, whose walk reached the read while it was handed. */
+/* A cancel that reaches a cancellable job handed to a helper that has not taken it withdraws it: its wait ends with
+ * BLORP_BLOCKING_CANCELLED and its run never executes. The helper's thread is released after the claim so it exits cleanly. */
 static atomic_int cancel_seen_at_start;
 static void note_cancel_at_start(struct blorp_blocking_job *job, int cancel) {
     (void)job;
@@ -1355,7 +1355,7 @@ static void read_on_stalled_helper(struct racer *self) {
     struct blorp_blocking_job job = {.run = note_cancel_at_start, .kind = BLORP_JOB_CANCELLABLE};
     stalled_read = &job;
     atomic_store(&stall_next_start, 1);
-    assert(blorp_task_run_job(&self->task, &job) == BLORP_BLOCKING_COMPLETED);
+    assert(blorp_task_run_job(&self->task, &job) == BLORP_BLOCKING_CANCELLED);
     stalled_read = NULL;
 }
 static void claim_once_handed(struct racer *self) {
@@ -1366,14 +1366,14 @@ static void release_once_claimed(struct racer *self) {
     while (!claimer->won) blorp_task_sleep(&self->task, 0);
     atomic_store(&start_released, 1);
 }
-static int signal_before_take(void) {
+static int withdraw_before_take(void) {
     alarm(ALARM_SECONDS);
     blorp_blocking_start();
     struct racer three[3] = {{.work = read_on_stalled_helper}, {.work = claim_once_handed},
                              {.work = release_once_claimed, .argument = &three[1]}};
     struct race_run run = {.racers = three, .count = 3};
     run_race(&run);
-    assert(run.result == 1 && three[0].cancelled && atomic_load(&cancel_seen_at_start) && all_idle());
+    assert(run.result == 1 && three[0].cancelled && !atomic_load(&cancel_seen_at_start) && all_idle());
     return blorp_memory_finish(0);
 }
 
@@ -1452,10 +1452,9 @@ static int admission_cancel_lost(void) {
     return blorp_memory_finish(0);
 }
 
-/* A terminal run that waits for admission in a decided race waits on, since its job cannot see a cancel until 5f, and
- * runs once the holder's job ends. Its claim releases the holder, whose end is routed only in a later pass. */
+/* A terminal run that waits for admission in a decided race is cancelled at once without running its job. */
 static void launch_behind_holder(struct racer *self) {
-    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_UNBOUNDED};
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
     *(int64_t *)self->argument = blorp_task_run_console_launch(&self->task, &job);
 }
 static void claim_once_launch_waits(struct racer *self) {
@@ -1491,7 +1490,7 @@ static int cancelled_read_held(int looping) {
     assert(run.result == 0 && (looping || (outcome == BLORP_BLOCKING_CANCELLED && !atomic_load(&waiter_ran))));
     return blorp_memory_finish(0);
 }
-static int launch_keeps_waiting(void) {
+static int launch_admission_cancelled(void) {
     alarm(ALARM_SECONDS);
     blorp_blocking_start();
     int64_t outcome = -1;
@@ -1499,7 +1498,111 @@ static int launch_keeps_waiting(void) {
                            {.work = claim_once_launch_waits, .argument = &two[0]}};
     struct race_run run = {.racers = two, .count = 2};
     race_beside_holder(&run);
-    assert(run.result == 1 && outcome == BLORP_BLOCKING_COMPLETED && atomic_load(&waiter_ran) && two[0].cancelled);
+    assert(run.result == 1 && outcome == BLORP_BLOCKING_CANCELLED && !atomic_load(&waiter_ran) && two[0].cancelled);
+    return blorp_memory_finish(0);
+}
+
+/* Already-cancelled tasks calling blorp_task_run_launch and blorp_task_run_console_launch start nothing and return
+ * BLORP_BLOCKING_CANCELLED, whether console admission is free or held. */
+static void launch_after_cancel(struct racer *self) {
+    struct blorp_blocking_job first = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    struct blorp_blocking_job second = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_launch(&self->task, &first) == BLORP_BLOCKING_CANCELLED);
+    assert(blorp_task_run_console_launch(&self->task, &second) == BLORP_BLOCKING_CANCELLED);
+    if (self->argument != NULL) set_released(1);
+}
+static int launch_when_cancelled(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer free_two[2] = {{.work = finish_at_once}, {.work = launch_after_cancel}};
+    struct race_run free_run = {.racers = free_two, .count = 2};
+    run_race(&free_run);
+    assert(free_run.result == 0 && free_two[1].cancelled && !atomic_load(&waiter_ran));
+    assert(blorp_admission.holder == NULL && all_idle());
+    struct racer held_two[2] = {{.work = finish_at_once}, {.work = launch_after_cancel, .argument = &held_two[1]}};
+    struct race_run held_run = {.racers = held_two, .count = 2};
+    race_beside_holder(&held_run);
+    assert(held_run.result == 0 && held_two[1].cancelled && !atomic_load(&waiter_ran));
+    return blorp_memory_finish(0);
+}
+
+/* Withdrawing a console holder's handed job passes admission on to the next waiting console user. */
+static atomic_int follower_ran;
+static void note_follower_ran(struct blorp_blocking_job *job, int cancel) {
+    (void)job;
+    (void)cancel;
+    atomic_store(&follower_ran, 1);
+}
+static void follow_admission(void *argument) {
+    struct blorp_task *const self = argument;
+    while (blorp_admission.holder == NULL) blorp_task_sleep(self, 0);
+    struct blorp_blocking_job job = {.run = note_follower_ran, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_read(self, &job) == BLORP_BLOCKING_COMPLETED);
+}
+static void hold_stalled_console(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    stalled_read = &job;
+    atomic_store(&stall_next_start, 1);
+    assert(blorp_task_run_console_read(&self->task, &job) == BLORP_BLOCKING_CANCELLED);
+    stalled_read = NULL;
+}
+static void claim_once_follower_waits(struct racer *self) {
+    while (stalled_read == NULL || state_of(stalled_read) != BLORP_JOB_HANDED || blorp_admission.waiting.head == NULL)
+        blorp_task_sleep(&self->task, 0);
+}
+static int withdrawn_console_holder(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer three[3] = {{.work = hold_stalled_console}, {.work = claim_once_follower_waits},
+                             {.work = release_once_claimed, .argument = &three[1]}};
+    struct race_run run = {.racers = three, .count = 3};
+    struct blorp_task racing, follower;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &racing, run_race, &run);
+    blorp_scope_start(&scope, &follower, follow_admission, &follower);
+    blorp_scope_wait(&scope);
+    assert(run.result == 1 && !atomic_load(&waiter_ran) && atomic_load(&follower_ran));
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* A launch granted admission in the same pass as a cancel must pass admission on to a waiting user without running. */
+static void follow_after_launch(void *argument) {
+    struct blorp_task *const self = argument;
+    while (blorp_admission.waiting.head == NULL) blorp_task_sleep(self, 0);
+    struct blorp_blocking_job job = {.run = note_follower_ran, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_read(self, &job) == BLORP_BLOCKING_COMPLETED);
+}
+static void claim_as_launch_admitted(struct racer *self) {
+    const struct racer *const waiting = self->argument;
+    while (blorp_admission.waiting.head != &waiting->task || blorp_admission.waiting.head->next == NULL)
+        blorp_task_sleep(&self->task, 0);
+    set_released(1);
+    for (int queued = 0; !queued; sched_yield()) {
+        blorp_kernel_lock(&blorp_inbox.lock);
+        queued = blorp_inbox.queued.head != NULL;
+        blorp_kernel_unlock(&blorp_inbox.lock);
+    }
+    blorp_task_sleep(&self->task, 0);
+}
+static int cancelled_launch_handed_admission(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    int64_t outcome = -1;
+    struct racer two[2] = {{.work = launch_behind_holder, .argument = &outcome},
+                           {.work = claim_as_launch_admitted, .argument = &two[0]}};
+    struct race_run run = {.racers = two, .count = 2};
+    struct blorp_task holder, racing, follower;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &holder, hold_admission, &holder);
+    blorp_scope_start(&scope, &racing, run_race, &run);
+    blorp_scope_start(&scope, &follower, follow_after_launch, &follower);
+    blorp_scope_wait(&scope);
+    assert(run.result == 1 && outcome == BLORP_BLOCKING_CANCELLED && !atomic_load(&waiter_ran));
+    assert(atomic_load(&follower_ran) && two[0].cancelled);
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL && all_idle());
     return blorp_memory_finish(0);
 }
 
@@ -1681,8 +1784,11 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "simulate_cancelled") == 0) return simulate_cancelled();
     if (strcmp(mode, "signal_not_withdraw") == 0) return signal_not_withdraw();
     if (strcmp(mode, "admission_cancel_lost") == 0) return admission_cancel_lost();
-    if (strcmp(mode, "signal_before_take") == 0) return signal_before_take();
-    if (strcmp(mode, "launch_keeps_waiting") == 0) return launch_keeps_waiting();
+    if (strcmp(mode, "withdraw_before_take") == 0) return withdraw_before_take();
+    if (strcmp(mode, "launch_admission_cancelled") == 0) return launch_admission_cancelled();
+    if (strcmp(mode, "launch_when_cancelled") == 0) return launch_when_cancelled();
+    if (strcmp(mode, "withdrawn_console_holder") == 0) return withdrawn_console_holder();
+    if (strcmp(mode, "cancelled_launch_handed_admission") == 0) return cancelled_launch_handed_admission();
     if (strcmp(mode, "late_loser") == 0) return late_loser(0);
     if (strcmp(mode, "late_console_read") == 0) return late_loser(1);
     if (strcmp(mode, "cancelled_read_held") == 0) return cancelled_read_held(0);

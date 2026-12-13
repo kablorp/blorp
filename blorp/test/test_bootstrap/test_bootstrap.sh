@@ -517,11 +517,11 @@ pass 'test-runtime-tsan runs the runtime-tsan mode with the absolute C compiler,
 
 printf 'compiler:strict\ncompile blorp/test/driver/driver.brp --library-root blorp/standard_library -o blorp/build/self-hosted-tests/driver/driver.c\n' >"$scratch/expected"
 cmp -s "$TEST_COMPILER_ARGS" "$scratch/expected" || fail 'the driver was not compiled strictly from the driver entry'
-printf '%s\0' -std=c11 -Wall -Wextra -Werror -pedantic -O0 -fsanitize=undefined -fno-sanitize-recover=all \
+printf '%s\0' -std=c11 -Wall -Wextra -Werror -pedantic -O0 "$expected_probe" -fsanitize=undefined -fno-sanitize-recover=all \
 	-DBLORP_MEMORY_DIAGNOSTICS=1 blorp/build/self-hosted-tests/driver/driver.c -o blorp/build/self-hosted-tests/driver/driver \
 	-lm -lpthread >"$scratch/expected"
 cmp -s "$TEST_CC_ARGS" "$scratch/expected" || fail 'driver link flags or operand argv'
-pass 'the driver is built by the compiler under test, strictly, with sanitizers'
+pass 'the driver is built by the compiler under test, strictly, with stack probing and sanitizers'
 
 reset_driver_logs
 if ! run_test_target test-target-components TARGET_COMPONENT_SOURCES='a b/test_one.brp c.brp'; then cat "$scratch/make.stderr" >&2; fail 'test-target-components must run the driver'; fi

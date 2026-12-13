@@ -10,7 +10,7 @@ import:
     _launch:
         EXITED_KIND,
         SIGNALED_KIND,
-        TIMED_OUT_KIND,
+        CANCELLED_KIND,
         LAUNCH_FAILED_TAG,
         NOT_EXECUTABLE_TAG,
         DIRECTORY_FAILED_TAG,
@@ -30,12 +30,12 @@ import:
     list: List methods
     path: Path, to_path
     string: String methods
-    time: Duration, to_nanoseconds
 
 
 ---
 A child process specification. Build one with `command`, then customize fields
-by record update.
+by record update. To bound how long `capture` or `output` may wait, run it
+inside a `first:` block with `timeout(...)`.
 ---
 record Command {
     -- The program's path; find_program searches PATH.
@@ -47,11 +47,7 @@ record Command {
     -- Some sets, None removes, and every other variable is inherited.
     environment: Dict[String, Option[String]],
     -- None is /dev/null; Some is written, then closed.
-    stdin: Option[String],
-    -- None waits; Some(zero) times out at once, without starting the program.
-    -- Any positive Duration rounds up to whole milliseconds (so sub-millisecond
-    -- durations become 1 ms). Only time the machine is awake counts.
-    timeout: Option[Duration]
+    stdin: Option[String]
 }
 
 
@@ -63,8 +59,8 @@ fixed union Exit:
     Exited(Int)
     -- The signal number.
     Signaled(Int)
-    -- The deadline passed, and the child's process group was killed.
-    TimedOut
+    -- The task was cancelled, and the child's process group was killed.
+    Cancelled
 
 
 ---
@@ -125,9 +121,9 @@ union OutputError:
     Unsuccessful(Captured)
 
 
--- The native's timeout when there is none; any other is at least 0.
+-- Passed as timeout_ms to 6-parameter process.capture until landing 5s
+-- switches native_capture to process.capture_command (after the 5h seed rotation).
 private NO_TIMEOUT: Int = -1
-private NANOSECONDS_PER_MILLISECOND: Int = 1000000
 
 
 -- Program, arguments, then the directory and stdin as lists of zero or one
@@ -150,17 +146,10 @@ private func native_find_program(name: String) -> Result[String, Int]:
 
 ---
 Builds a default `Command` for `program` and `arguments`, inheriting the
-working directory and environment, with `/dev/null` stdin and no timeout.
+working directory and environment, with `/dev/null` stdin.
 ---
 pure func command(program: Path, arguments: List[String]) -> Command:
-    {
-        program = program,
-        arguments = arguments,
-        directory = None,
-        environment = {},
-        stdin = None,
-        timeout = None
-    }
+    { program = program, arguments = arguments, directory = None, environment = {}, stdin = None }
 
 
 ---
@@ -169,7 +158,7 @@ Returns True only for `Exited(0)`.
 pure func succeeded(exit: Exit) -> Bool:
     match exit:
         Exited(status): status == 0
-        Signaled(_) | TimedOut: False
+        Signaled(_) | Cancelled: False
 
 
 private pure func decode_exit(code: Int) -> Option[Exit]:
@@ -179,8 +168,8 @@ private pure func decode_exit(code: Int) -> Option[Exit]:
                 Some(Exited(value))
             else if kind == SIGNALED_KIND:
                 Some(Signaled(value))
-            else if (kind == TIMED_OUT_KIND).and(value == 0):
-                Some(TimedOut)
+            else if (kind == CANCELLED_KIND).and(value == 0):
+                Some(Cancelled)
             else:
                 None
         None:
@@ -248,33 +237,17 @@ private pure func decode_captured(reply: List[String]) -> Option[Captured]:
             None
 
 
--- Public so that process_suite tests its boundary values directly; not API for
--- programs. Converts an Option[Duration] to the native's millisecond timeout:
--- None is NO_TIMEOUT (-1), a zero Duration is 0, and any positive Duration
--- rounds up to whole milliseconds (so sub-millisecond durations become 1 ms).
--- `(total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1` cannot overflow at INT_MAX.
-pure func encode_timeout_ms(timeout: Option[Duration]) -> Int:
-    match timeout:
-        None:
-            NO_TIMEOUT
-        Some(limit):
-            total_ns = limit.to_nanoseconds()
-
-            if total_ns <= 0:
-                0
-            else:
-                (total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1
-
-
 ---
 Runs `invocation` with no shell and no `PATH` search, writes `stdin`, waits for
 completion, and returns its exit outcome plus captured stdout and stderr.
 
-Every `Exit` is returned as `Ok`. When the child exits or its timeout passes,
-its process group is killed and only already-buffered output is read so a
-grandchild holding a pipe cannot hang the call. After `Signaled` or `TimedOut`,
-up to three trailing bytes of a cut-off UTF-8 character are dropped before
-UTF-8 validation.
+Every `Exit` is returned as `Ok`. When the child exits or the calling task is
+cancelled, its process group is killed and only already-buffered output is read
+so a grandchild holding a pipe cannot hang the call. In a task that is already
+cancelled, starts no child and returns `Ok({ exit = Cancelled, stdout = "", stderr = "" })`
+immediately. After `Signaled` or `Cancelled`, up to three trailing bytes of a
+cut-off UTF-8 character are dropped before UTF-8 validation. Deadlines use a
+`first:` block with `timeout(...)`.
 
 If `SIGCHLD` is not at its default (possible only via foreign code), returns
 `LaunchFailed(OtherOs(ECHILD))` before starting the child.
@@ -290,7 +263,7 @@ func capture(invocation: Command) -> Result[Captured, CaptureError]:
                 invocation.directory.directory_argument(),
                 invocation.environment.environment_entries(),
                 invocation.stdin.zero_or_one(),
-                invocation.timeout.encode_timeout_ms()
+                NO_TIMEOUT
             )
 
             match reply:
@@ -310,7 +283,9 @@ func capture(invocation: Command) -> Result[Captured, CaptureError]:
 
 ---
 Runs `capture` and returns stdout on `Exited(0)`, or `Unsuccessful` with the
-full `Captured` output for any other exit outcome.
+full `Captured` output for any other exit outcome (including `Cancelled`, when
+the task is cancelled before or during the run). Deadlines use a `first:` block
+with `timeout(...)`.
 ---
 func output(invocation: Command) -> Result[String, OutputError]:
     match capture(invocation):
@@ -349,7 +324,7 @@ private pure func exit_phrase(exit: Exit) -> String:
     match exit:
         Exited(status): "exited ${status}"
         Signaled(signal): "killed by signal ${signal}"
-        TimedOut: "timed out"
+        Cancelled: "cancelled"
 
 
 -- The fixed phrase for a cause, as the files/ errors word the same kinds.

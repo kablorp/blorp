@@ -1,10 +1,11 @@
 import:
+    first: First(Finished, Timeout), cancelled
     int64: INT_MIN, INT_MAX
     path: Path, PathError, to_path
     process:
         Captured,
         Command,
-        Exit(Exited, Signaled, TimedOut),
+        Exit(Exited, Signaled, Cancelled),
         CaptureError(
             InvalidVariableName,
             ContainsNul,
@@ -22,7 +23,6 @@ import:
         decode_capture_error,
         decode_find_program_error,
         decode_system_call_error,
-        encode_timeout_ms,
         find_program,
         output
     terminal:
@@ -34,7 +34,7 @@ import:
         run,
         terminal_command
     test: TestSuite
-    time: milliseconds, nanoseconds
+    time: milliseconds, sleep
     ../../../../src/common/codegen/runtime/console: CONSOLE_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/fs: FS_HELPERS_RUNTIME
     ../../../../src/common/codegen/runtime/list:
@@ -57,14 +57,13 @@ import:
     ../../../../src/common/codegen/runtime/terminal: TERMINAL_STATE_RUNTIME
     ../../../../src/common/codegen/specialize/specialize: TypeRef(StringType)
     ../../../driver/file_access: make_directories, path_of, read_file, write_file
-    ../../../driver/harness: run_expecting, strict_leak_check, without_diagnostics
+    ../../../driver/harness: capture_within, run_expecting, strict_leak_check, without_diagnostics
     ../../../driver/reports: verify_accounting
 
 
 private ENVIRONMENT_TOOL: String = "/usr/bin/env"
 private COMPILE_TIMEOUT_MS: Int = 600000
 private CHILD_TIMEOUT_MS: Int = 10000
-private TIMEOUT_PROBE_MS: Int = 1000
 
 
 private func child_ready(c_compiler: String, directory: String) -> Result[Path, String]:
@@ -124,11 +123,7 @@ private func child_ready(c_compiler: String, directory: String) -> Result[Path, 
         "-lpthread"
     ])
 
-    built ?= run_expecting(
-        "process probe build",
-        { build | timeout = Some(milliseconds(COMPILE_TIMEOUT_MS)) },
-        0
-    )
+    built ?= run_expecting("process probe build", build, COMPILE_TIMEOUT_MS, 0)
 
     _ ?= expect_text(built.stdout + built.stderr, "")
     Ok(executable)
@@ -155,7 +150,7 @@ private func native_probe_printing(
     allocates: Bool
 ) -> Result[Void, String]:
     probe = child_command(child, [mode, "${child}", directory + "/" + mode])
-    ran ?= run_expecting(mode, { probe | environment = strict_leak_check() }, 0)
+    ran ?= run_expecting(mode, { probe | environment = strict_leak_check() }, CHILD_TIMEOUT_MS, 0)
     _ ?= expect_text(ran.stdout, printed)
     verify_accounting(ran.stderr, allocates)
 
@@ -170,7 +165,7 @@ private pure func exit_text(exit: Exit) -> String:
     match exit:
         Exited(status): "Exited(${status})"
         Signaled(signal): "Signaled(${signal})"
-        TimedOut: "TimedOut"
+        Cancelled: "Cancelled"
 
 
 private pure func captured_text(captured: Captured) -> String:
@@ -218,16 +213,21 @@ private pure func expect_text(actual: String, expected: String) -> Result[Void, 
 -- The fixture child reports leaks and statistics when the diagnostics variables
 -- are set, so every child runs without them, which also exercises removal.
 private pure func child_command(child: Path, arguments: List[String]) -> Command:
-    { command(child, arguments) |
-        environment = without_diagnostics(),
-        timeout = Some(milliseconds(CHILD_TIMEOUT_MS))
-    }
+    { command(child, arguments) | environment = without_diagnostics() }
 
 
 private func captured_as(invocation: Command, expected: String) -> Result[Void, String]:
-    capture(invocation)
-        .outcome()
-        .expect_text(expected)
+    raced = first:
+        timeout(milliseconds(CHILD_TIMEOUT_MS))
+        capture(invocation)
+
+    match raced:
+        Finished(result):
+            result
+                .outcome()
+                .expect_text(expected)
+        Timeout:
+            Err("process capture: timed out after ${CHILD_TIMEOUT_MS} ms")
 
 
 private func exits_case(child: Path) -> Result[Void, String]:
@@ -245,16 +245,58 @@ private func signaled_case(child: Path) -> Result[Void, String]:
     child_command(child, ["partial-signal"]).captured_as("Signaled(15) [ok] []")
 
 
-private func timed_out_case(child: Path, directory: String) -> Result[Void, String]:
-    ready_path = directory + "/capture-timeout.ready"
+private func capture_partial_and_missing(
+    child: Path,
+    ready_path: String,
+    missing: Path,
+    recorded_path: String
+) -> String:
+    partial = capture(child_command(child, ["partial", ready_path])).outcome()
+    pre_cancelled = capture(command(missing, [])).outcome()
 
-    timed = { child_command(child, ["partial", ready_path]) |
-        timeout = Some(milliseconds(TIMEOUT_PROBE_MS))
-    }
+    match write_file(recorded_path, "${partial}\n${pre_cancelled}"):
+        Ok(_): "captured"
+        Err(error): "write:${error}"
 
-    _ ?= timed.captured_as("TimedOut [ok] [er]")
+
+private func wait_ready_file(ready_path: String) -> String:
+    var ready = False
+
+    while (
+        ready
+            .not()
+            .and(cancelled().not())
+    ):
+        match read_file(ready_path):
+            Ok(text):
+                if text == "ready\n":
+                    ready = True
+                else:
+                    sleep(milliseconds(10))
+            Err(_):
+                sleep(milliseconds(10))
+
+    "ready"
+
+
+private func cancelled_case(child: Path, directory: String) -> Result[Void, String]:
+    ready_path = directory + "/capture-cancelled.ready"
+    recorded_path = directory + "/capture-cancelled.recorded"
+    missing ?= path_of(directory + "/never-started")
+
+    winner = first:
+        timeout(milliseconds(CHILD_TIMEOUT_MS))
+        capture_partial_and_missing(child, ready_path, missing, recorded_path)
+        wait_ready_file(ready_path)
+
+    _ ?= match winner:
+        Finished(text): expect_text(text, "ready")
+        Timeout: Err("process capture cancel: timed out after ${CHILD_TIMEOUT_MS} ms")
+
     ready: String ?= read_file(ready_path)
-    expect_text(ready, "ready\n")
+    _ ?= expect_text(ready, "ready\n")
+    recorded: String ?= read_file(recorded_path)
+    expect_text(recorded, "Cancelled [ok] [er]\nCancelled [] []")
 
 
 -- The call returns when the child exits, and the group kill ends the
@@ -284,16 +326,17 @@ private pure func large_text() -> String:
 
 private func stdin_case(child: Path) -> Result[Void, String]:
     text = large_text()
-    echoed = capture({ child_command(child, ["echo-stdin"]) | stdin = Some(text) })
 
-    _ ?= match echoed:
-        Ok(captured):
-            if captured.stdout == text:
-                expect_text(captured.exit.exit_text(), "Exited(0)")
-            else:
-                Err("stdin was not echoed whole: ${captured.stdout.byte_length()} bytes")
-        Err(error):
-            Err(error.capture_error_text())
+    echoed ?= capture_within(
+        "echo-stdin",
+        { child_command(child, ["echo-stdin"]) | stdin = Some(text) },
+        CHILD_TIMEOUT_MS
+    )
+
+    _ ?= if echoed.stdout == text:
+        expect_text(echoed.exit.exit_text(), "Exited(0)")
+    else:
+        Err("stdin was not echoed whole: ${echoed.stdout.byte_length()} bytes")
 
     _ ?= child_command(child, ["stdin"]).captured_as("Exited(0) [] []")
     { child_command(child, ["stdin"]) | stdin = Some("") }.captured_as("Exited(0) [] []")
@@ -327,8 +370,10 @@ private func environment_case() -> Result[Void, String]:
 
     env ?= path_of(ENVIRONMENT_TOOL)
 
-    listed: Captured ?= capture({ command(env, []) | environment = changed }).map_err(
-        capture_error_text
+    listed: Captured ?= capture_within(
+        "env",
+        { command(env, []) | environment = changed },
+        CHILD_TIMEOUT_MS
     )
 
     _ ?= expect_text(
@@ -342,7 +387,7 @@ private func environment_case() -> Result[Void, String]:
         "Exited(0) | BLORP_PROCESS_SET=one=two |  | HOME=/replaced | "
     )
 
-    inherited: Captured ?= capture(command(env, [])).map_err(capture_error_text)
+    inherited: Captured ?= capture_within("env", command(env, []), CHILD_TIMEOUT_MS)
 
     if (
         inherited.stdout
@@ -414,30 +459,6 @@ private func launch_case(child: Path, directory: String) -> Result[Void, String]
     command(script_file, []).captured_as("NotExecutable")
 
 
-private pure func test_timeout_encoder_rounds_positive_durations_up_without_overflow() -> Bool:
-    (encode_timeout_ms(None) == -1)
-        .and(encode_timeout_ms(Some(milliseconds(0))) == 0)
-        .and(encode_timeout_ms(Some(milliseconds(-5))) == 0)
-        .and(encode_timeout_ms(Some(nanoseconds(1))) == 1)
-        .and(encode_timeout_ms(Some(nanoseconds(999999))) == 1)
-        .and(encode_timeout_ms(Some(milliseconds(1))) == 1)
-        .and(encode_timeout_ms(Some(nanoseconds(1000001))) == 2)
-        .and(encode_timeout_ms(Some(nanoseconds(INT_MAX))) == 9223372036855)
-
-
-private func zero_timeout_case(directory: String) -> Result[Void, String]:
-    missing ?= path_of(directory + "/never-started")
-    _ ?= { command(missing, []) | timeout = Some(milliseconds(0)) }.captured_as("TimedOut [] []")
-    _ ?= { command(missing, []) | timeout = Some(milliseconds(-5)) }.captured_as("TimedOut [] []")
-
-    -- A positive Duration enters launch instead of taking the zero-timeout early exit.
-    -- Sub-millisecond rounding to 1 ms is covered deterministically by encode_timeout_ms
-    -- and capture_reap (which checks that timeout_ms = 1 forks without racing a 1 ms clock).
-    { command(missing, []) | timeout = Some(milliseconds(CHILD_TIMEOUT_MS)) }.captured_as(
-        "LaunchFailed(NotFound)"
-    )
-
-
 private pure func expect_output_error(
     result: Result[String, OutputError],
     expected: String
@@ -447,17 +468,28 @@ private pure func expect_output_error(
         Err(error): expect_text(error.output_error_text(), expected)
 
 
+private func output_within(invocation: Command) -> Result[Result[String, OutputError], String]:
+    raced = first:
+        timeout(milliseconds(CHILD_TIMEOUT_MS))
+        output(invocation)
+
+    match raced:
+        Finished(result): Ok(result)
+        Timeout: Err("process output: timed out after ${CHILD_TIMEOUT_MS} ms")
+
+
 private func output_case(child: Path, directory: String) -> Result[Void, String]:
-    _ ?= match output(child_command(child, ["streams"])):
+    streams ?= output_within(child_command(child, ["streams"]))
+
+    _ ?= match streams:
         Ok(text): expect_text(text, "stdout café\n")
         Err(error): Err(error.output_error_text())
 
     missing ?= path_of(directory + "/output-missing-program")
-    _ ?= output(command(missing, [])).expect_output_error("CaptureFailed(LaunchFailed(NotFound))")
-
-    output(child_command(child, ["fail-streams"])).expect_output_error(
-        "Unsuccessful(Exited(7) [out\n] [err\n])"
-    )
+    missing_result ?= output_within(command(missing, []))
+    _ ?= missing_result.expect_output_error("CaptureFailed(LaunchFailed(NotFound))")
+    failed ?= output_within(child_command(child, ["fail-streams"]))
+    failed.expect_output_error("Unsuccessful(Exited(7) [out\n] [err\n])")
 
 
 -- SIGABRT is 6 on macOS and Linux.
@@ -567,7 +599,7 @@ private pure func test_capture_decoder_maps_every_tag() -> Bool:
         (decoded_text(4), "ContainsNul"),
         (decoded_text(5 + 16 * 4), "StdoutNotUtf8(Exited(4))"),
         (decoded_text(6 + 16 * 265), "StderrNotUtf8(Signaled(9))"),
-        (decoded_text(5 + 16 * 512), "StdoutNotUtf8(TimedOut)")
+        (decoded_text(5 + 16 * 512), "StdoutNotUtf8(Cancelled)")
     ])
 
 
@@ -641,7 +673,7 @@ private pure func test_to_string_words_every_capture_error() -> Bool:
         (NotExecutable, "not a program the system can run; a script needs a #! line"),
         (DirectoryFailed(NotFound), "cannot enter the directory: no such file"),
         (StdoutNotUtf8(Exited(0)), "exited 0, and its stdout is not UTF-8"),
-        (StderrNotUtf8(TimedOut), "timed out, and its stderr is not UTF-8"),
+        (StderrNotUtf8(Cancelled), "cancelled, and its stderr is not UTF-8"),
         (StdoutNotUtf8(Signaled(9)), "killed by signal 9, and its stdout is not UTF-8")
     ]
 
@@ -676,7 +708,7 @@ private pure func test_succeeded_is_exited_zero() -> Bool:
         (Exited(0), True),
         (Exited(1), False),
         (Signaled(9), False),
-        (TimedOut, False)
+        (Cancelled, False)
     ]
 
     cases.all(pure func(case: (Exit, Bool)) -> Bool:
@@ -696,8 +728,8 @@ private func capture_tests(child: Path, directory: String) -> List[(String, () -
             func(): reported(signaled_case(child))
         ),
         (
-            "capture: TimedOut kills the child, keeps its output and drops a cut-off character",
-            func(): reported(timed_out_case(child, directory))
+            "capture: Cancelled kills the child, keeps its output, drops a cut-off character, and starts nothing when already cancelled",
+            func(): reported(cancelled_case(child, directory))
         ),
         (
             "capture: a grandchild holding the pipes open neither hangs the call nor outlives it",
@@ -730,14 +762,6 @@ private func capture_tests(child: Path, directory: String) -> List[(String, () -
         (
             "capture: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable",
             func(): reported(launch_case(child, directory))
-        ),
-        (
-            "capture: zero timeout times out without starting, while a positive Duration launches",
-            func(): reported(zero_timeout_case(directory))
-        ),
-        (
-            "the timeout encoder maps None, zero, sub-millisecond, exact ms and INT_MAX nanoseconds",
-            test_timeout_encoder_rounds_positive_durations_up_without_overflow
         ),
         (
             "output: stdout after Exited(0), and Unsuccessful carrying the capture otherwise",
@@ -823,6 +847,7 @@ private pure func run_exit_text(ended: RunExit) -> String:
     match ended:
         RunExit.Exited(status): "Exited(${status})"
         RunExit.Signaled(signal): "Signaled(${signal})"
+        RunExit.Cancelled: "Cancelled"
 
 
 private pure func run_error_text(error: RunError) -> String:
@@ -934,15 +959,15 @@ private pure func decoded_run_exit_text(code: Int) -> String:
         None: "None"
 
 
--- The native never sends the kind that means a timeout, since run has no deadline.
-private pure func test_run_exit_decoder_maps_two_kinds() -> Bool:
+private pure func test_run_exit_decoder_maps_three_kinds() -> Bool:
     cases_hold([
         (decoded_run_exit_text(0), "Exited(0)"),
         (decoded_run_exit_text(23), "Exited(23)"),
         (decoded_run_exit_text(255), "Exited(255)"),
         (decoded_run_exit_text(256 + 2), "Signaled(2)"),
         (decoded_run_exit_text(256 + 15), "Signaled(15)"),
-        (decoded_run_exit_text(512), "None"),
+        (decoded_run_exit_text(512), "Cancelled"),
+        (decoded_run_exit_text(513), "None"),
         (decoded_run_exit_text(768), "None"),
         (decoded_run_exit_text(0 - 1), "None")
     ])
@@ -1032,7 +1057,7 @@ private func run_tests(child: Path, directory: String) -> List[(String, () -> Bo
             "run: a missing or unexecutable program is LaunchFailed, a file without #! NotExecutable",
             func(): reported(run_launch_case(child, directory))
         ),
-        ("the run exit decoder maps two kinds", test_run_exit_decoder_maps_two_kinds),
+        ("the run exit decoder maps three kinds", test_run_exit_decoder_maps_three_kinds),
         (
             "the run error decoder maps every tag and refuses what the native never sends",
             test_run_error_decoder_maps_every_tag_and_refuses_the_rest

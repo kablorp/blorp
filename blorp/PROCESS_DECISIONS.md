@@ -6,9 +6,15 @@ folder (`8d9ebdca9`), and P7 and the landing records below keep
 the `io/` paths they were written with. The `Path`
 landing replaced `ProcessError` and
 `ProcessErrorKind` with one exact union per operation, none holding the
-program or the directory, and made `Command.directory` an `Option[Path]` and
-`find_program` return a `Path`; `Command.timeout` later replaced `timeout_ms`
-with `Option[Duration]`, and the other types below are as they are now.
+program or the directory, and made `Command.directory` an `Option[Path]` and `find_program` return a `Path`.
+Landing 5f (cancellable natives) later removed `Command.timeout` (which had
+replaced `timeout_ms` with `Option[Duration]`), replaced `Exit.TimedOut` with
+`Exit.Cancelled` (`"cancelled"`), added `RunExit.Cancelled` (killing only the
+child's PID on cancellation) and `TerminalError.ChildRunning` (refusing
+terminal scopes while a `terminal.run` child runs), and restored the starting
+soft `RLIMIT_NOFILE` in launched children; deadlines now use `first:` with
+`timeout(...)`. The API and behaviour sections below reflect that current
+state; historical P1–P11 rationale notes remain intact.
 
 Status: approved by Keith on 2026-11-06 (revision 3, after ergonomics,
 data-model and feasibility reviews), with P1 to P4 decided as recommended.
@@ -52,26 +58,26 @@ Five types and six functions:
 ```blorp
 import:
     process:
-        Command, Exit(Exited, Signaled, TimedOut), Captured, SystemCallError(...),
+        Command, Exit(Exited, Signaled, Cancelled), Captured, SystemCallError(...),
         FindProgramError(...), CaptureError(...), OutputError(...),
         command, capture, output, find_program
     path: Path
 
 -- What to run. Build one with `command`, then change fields by record update.
+-- Deadlines use a `first:` block with `timeout(...)`.
 record Command {
     program: Path,                               -- find_program searches PATH
     arguments: List[String],                     -- without argv[0]; each passed literally
     directory: Option[Path],                     -- None runs in the parent's directory
     environment: Dict[String, Option[String]],   -- Some sets, None removes, the rest is inherited
-    stdin: Option[String],                       -- None is /dev/null; Some is written, then closed
-    timeout_ms: Option[Int],                     -- None waits; Some(n) with n <= 0 times out at once
+    stdin: Option[String]                        -- None is /dev/null; Some is written, then closed
 }
 
 -- How the child ended. Each is an outcome, not an error.
 fixed union Exit:
     Exited(Int)        -- its status, 0 to 255
     Signaled(Int)      -- the signal number
-    TimedOut           -- the deadline passed, and the child's process group was killed
+    Cancelled          -- the task was cancelled, and the child's process group was killed
 
 record Captured { exit: Exit, stdout: String, stderr: String }
 
@@ -100,7 +106,7 @@ union OutputError:
     Unsuccessful(Captured)         -- anything but Exited(0), with everything the child printed
 
 pure func command(program: Path, arguments: List[String]) -> Command
--- { program, arguments, directory = None, environment = {}, stdin = None, timeout_ms = None }
+-- { program, arguments, directory = None, environment = {}, stdin = None }
 
 func capture(invocation: Command) -> Result[Captured, CaptureError]    -- every Exit is Ok
 func output(invocation: Command) -> Result[String, OutputError]        -- stdout, or Unsuccessful
@@ -138,9 +144,12 @@ func rebuild(make: Path, project: Path) -> Result[Void, OutputError]:
     _ ?= output({ base | arguments = ["all"] })
     Ok(void)
 
--- Input text and a timeout.
-func sorted(sort: Path, text: String) -> Result[String, OutputError]:
-    output({ command(sort, []) | stdin = Some(text), timeout_ms = Some(5000) })
+-- Input text and a deadline using `first:` with `timeout(...)`
+-- (importing `first: First` and `time: seconds`).
+func sorted(sort: Path, text: String) -> First[Result[String, OutputError]]:
+    first:
+        timeout(seconds(5))
+        output({ command(sort, []) | stdin = Some(text) })
 
 -- Every outcome is a value.
 func report(result: Result[Captured, CaptureError]) -> Void:
@@ -151,50 +160,51 @@ func report(result: Result[Captured, CaptureError]) -> Void:
                 Exited(0): print(captured.stdout)
                 Exited(status): print_error("exited ${status.to_string()}: ${captured.stderr}")
                 Signaled(signal): print_error("killed by signal ${signal.to_string()}")
-                TimedOut: print_error("timed out")
+                Cancelled: print_error("cancelled")
 ```
 
 `Exited(0)` uses the Int literal patterns that landed in `c3b304e60`.
 
 The e2e harness needs no `/usr/bin/env` and no capture files. Each child is
 a command like this one (the harness's own `isolated` first turns the text
-path its suites build into a `Path`):
+path its suites build into a `Path`, and `capture_within` bounds it with
+`first:` + `timeout(...)`):
 
 ```blorp
-pure func isolated(binary: Path, arguments: List[String], timeout_ms: Int) -> Command:
+pure func isolated(binary: Path, arguments: List[String]) -> Command:
     { command(binary, arguments) |
-        environment = { "BLORP_LEAK_CHECK" => None, "BLORP_MEMORY_STATS" => None },
-        timeout_ms = Some(timeout_ms) }
+        environment = { "BLORP_LEAK_CHECK" => None, "BLORP_MEMORY_STATS" => None } }
 ```
 
 ## Behaviour
 
 - No shell and no implicit PATH search; arguments are literal.
-- A child never outlives the call. When it exits, or the deadline passes, its
-  process group is killed and only what is already buffered is read (at most
-  16 MiB per stream, which only a process that left the group can reach), so a
-  grandchild that keeps a pipe open cannot hang the call. Python, Rust, and Go
-  before 1.20's `WaitDelay` hang there.
+- A child never outlives the call. When it exits, or the calling task is
+  cancelled, its process group is killed and only what is already buffered is
+  read (at most 16 MiB per stream, which only a process that left the group can
+  reach), so a grandchild that keeps a pipe open cannot hang the call. Python,
+  Rust, and Go before 1.20's `WaitDelay` hang there.
 - Writing `stdin` while capturing both streams runs one poll loop over the
-  three pipes and the deadline. A child that exits without reading its input
-  is not an error. SIGPIPE is blocked in the calling thread only, consumed if
-  our write raised it, and the mask restored. No signal disposition changes.
+  three pipes and the cancel descriptor. A child that exits without reading its
+  input is not an error. SIGPIPE is blocked in the calling thread only, consumed
+  if our write raised it, and the mask restored. No signal disposition changes.
   (Amended 2026-12-08: the first guarded write now also installs a no-op
   SIGPIPE handler over the default, because macOS delivers the signal to any
   thread that leaves it unblocked; see `sigpipe.brp`.)
 - Output is validated as UTF-8 once, after the child is reaped. After
-  `Signaled` or `TimedOut`, up to three trailing bytes of a cut-off character
-  are dropped first, so a timeout is not reported as bad text.
+  `Signaled` or `Cancelled`, up to three trailing bytes of a cut-off character
+  are dropped first, so cancellation is not reported as bad text.
 - The parent's SIGCHLD disposition must be the default, and it is never
   changed. If foreign code has changed it, `capture` is
-  `LaunchFailed(OtherOs(ECHILD))`, decided before anything starts, since the
-  system would reap the child itself and the wait would report ECHILD.
-- A timeout of 0 or less is `Ok` with `TimedOut` and empty output as soon as
-  the command is validated, without starting the program.
-- A timeout counts only time the host is awake, since no child runs while it
-  sleeps. Linux's `CLOCK_MONOTONIC` stops during suspend; Darwin's keeps
-  counting, so Darwin uses `CLOCK_UPTIME_RAW`. A laptop that slept through a
-  gate had failed every compile with a ten-minute timeout.
+  `LaunchFailed(OtherOs(ECHILD))` before anything starts, since the system
+  would reap the child itself and the wait would report ECHILD.
+- In a task that is already cancelled, `capture` starts no child and returns
+  `Ok({ exit = Cancelled, stdout = "", stderr = "" })` at once (and
+  `output` returns `Err(Unsuccessful(...))`). Deadlines use `first:` with
+  `timeout(...)` rather than `Command.timeout` (removed in landing 5f).
+- Children launched by a program with fiber blocks have their soft
+  `RLIMIT_NOFILE` restored to the program's starting soft limit (since the
+  blocking helper pool raises the parent's soft limit on startup).
 - The program and a `directory` are `Path`s, which cannot hold NUL, so
   `ContainsNul` is about the arguments and the environment, and
   `DirectoryFailed` has no NUL case. The native still checks every input.
@@ -338,18 +348,18 @@ Ctrl-C reaches it, and nothing times out.
 ```blorp
 import:
     terminal:
-        INTERRUPT_SIGNAL, TerminalCommand, RunExit(Exited, Signaled), RunError(...),
+        INTERRUPT_SIGNAL, TerminalCommand, RunExit(Exited, Signaled, Cancelled), RunError(...),
         terminal_command, run, exit_interrupted
     process: SystemCallError(...), FindProgramError, find_program
     path: Path
 
 -- What to run on this terminal. Build one with `terminal_command`, then change
--- fields by record update. There is no stdin text and no timeout.
+-- fields by record update. There is no stdin text.
 record TerminalCommand {
     program: Path,                               -- find_program searches PATH
     arguments: List[String],                     -- without argv[0]; each passed literally
     directory: Option[Path],                     -- None runs in the parent's directory
-    environment: Dict[String, Option[String]],   -- Some sets, None removes, the rest is inherited
+    environment: Dict[String, Option[String]]    -- Some sets, None removes, the rest is inherited
 }
 
 -- SIGINT, the signal Ctrl-C sends: 2 under XSI, which every supported platform follows.
@@ -359,6 +369,7 @@ INTERRUPT_SIGNAL: Int = 2
 fixed union RunExit:
     Exited(Int)        -- its status, 0 to 255
     Signaled(Int)      -- the signal number: Ctrl-C is Signaled(INTERRUPT_SIGNAL)
+    Cancelled          -- the task was cancelled, and the child was killed
 
 -- Why the program did not start.
 union RunError:
@@ -367,6 +378,7 @@ union RunError:
     LaunchFailed(SystemCallError)     -- exec, fork or the exec report's pipe failed
     NotExecutable                     -- ENOEXEC: a script without #!, for example
     DirectoryFailed(SystemCallError)  -- the child could not enter `directory`
+    TerminalHeld                      -- a terminal scope already holds the terminal
 
 pure func terminal_command(program: Path, arguments: List[String]) -> TerminalCommand
 -- { program, arguments, directory = None, environment = {} }
@@ -376,10 +388,11 @@ func exit_interrupted() -> Void                  -- P11: ends this process by SI
 ```
 
 `RunError` is `CaptureError` without the two UTF-8 variants, which need
-captured output, and `run` can produce each of its variants: the environment
-and arguments are checked as `capture` checks them, and the fork, the
-directory and the exec are the same steps. Each variant's `Stringable` text is
-`CaptureError`'s. Nothing about the terminal can fail: the child keeps the
+captured output, plus `TerminalHeld`, and `run` can produce each of its
+variants: the environment and arguments are checked as `capture` checks them,
+and the fork, the directory and the exec are the same steps. Each shared
+variant's `Stringable` text is `CaptureError`'s. `run` refuses with
+`TerminalHeld` while a terminal scope is active; otherwise the child keeps the
 caller's descriptors and group (P8), so no terminal call is made.
 
 ### Examples
@@ -395,6 +408,8 @@ func exit_status(ended: RunExit) -> Int:
             if signal == INTERRUPT_SIGNAL:
                 exit_interrupted()
             128 + signal
+        Cancelled:
+            128 + 9
 
 -- blorp test: the suite gets the terminal and the strict leak check.
 func run_suite(suite: Path) -> Result[RunExit, RunError]:
@@ -430,6 +445,15 @@ reads and writes files does: `Exit.Exited(status)` beside
   starts; a reply the library cannot decode faults (P5). The native replies
   `Ok(exit)` with the exit as its Int code, which needs no text since nothing
   travels beside it, or `Err(code)`.
+- **Cancellation and terminal scopes (added in 5f).** When a task waiting in
+  `terminal.run` is cancelled, `run` sends `SIGKILL` to the child's own PID
+  only (leaving grandchildren and the shared process group untouched) and
+  returns `Ok(RunExit.Cancelled)`. In an already-cancelled task, `run` starts
+  no child and returns `Ok(RunExit.Cancelled)` immediately. Inside a terminal
+  scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`), `run`
+  fails with `RunError.TerminalHeld`; conversely, entering any terminal scope
+  while another task's `terminal.run` child is active fails with
+  `TerminalError.ChildRunning`.
 - **The terminal** (P8). The child inherits stdin, stdout and stderr and stays
   in the caller's process group, as `system(3)` runs a command. It is in the
   terminal's foreground group exactly when the caller is, so its reads work
@@ -477,9 +501,11 @@ reads and writes files does: `Exit.Exited(status)` beside
   shell does, and once it has cleaned up end with `exit_interrupted` (P11,
   in `terminal`); otherwise its loop goes on, which is what P11 fixes for
   `blorp run`. `run`'s documentation says so.
-- **No group kill.** `run` returns when the child ends, and nothing is killed
-  afterwards: a process the child started and left running goes on, as it
-  does after `system(3)`. `capture` keeps its guarantee.
+- **No group kill.** On normal exit, `run` returns when the child ends, and
+  nothing is killed afterwards: a process the child started and left running
+  goes on, as it does after `system(3)` (on cancellation, only the child's own
+  PID is killed, leaving grandchildren and the shared group untouched).
+  `capture` keeps its process-group kill guarantee.
 
 ### The C core
 

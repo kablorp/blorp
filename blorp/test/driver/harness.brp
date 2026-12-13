@@ -1,17 +1,18 @@
 import:
     console/output: flush
     files/entry: EntryKind(Directory)
+    first: First(Finished, Timeout)
     list: repeat
     path: Path
     process:
         Captured,
         CaptureError,
         Command,
-        Exit(Exited, Signaled, TimedOut),
+        Exit(Exited, Signaled, Cancelled),
         capture,
         command,
         find_program
-    time: Duration, milliseconds, to_nanoseconds
+    time: milliseconds
     ../../src/common/cli/usage: EXIT_REJECTED
     ../../src/common/codegen/runtime/audio: AUDIO_LINK_HEADER
     ./binary_cache: binary_cache_root, cached_binary, claim_program_name, prepare_binary_cache
@@ -25,8 +26,7 @@ PACKAGES_ROOT: String = "blorp/packages"
 FIXTURES: String = "blorp/test/test_compile/fixtures/"
 -- Compilation includes C sanitizer linking; native fixtures should finish quickly.
 COMPILATION_TIMEOUT_MS: Int = 600000
-private NATIVE_TIMEOUT_MS: Int = 10000
-private NANOSECONDS_PER_MILLISECOND: Int = 1000000
+NATIVE_TIMEOUT_MS: Int = 10000
 private PRESERVED_OUTPUT: String = "preserve this rejected output"
 
 
@@ -81,57 +81,67 @@ pure func strict_leak_check() -> Dict[String, Option[String]]:
 
 
 -- `program`, a path the suites build or are given as text, with `arguments`,
--- without the settings of without_diagnostics, and stopped after `timeout_ms`.
-pure func isolated(
-    program: String,
-    arguments: List[String],
-    timeout_ms: Int
-) -> Result[Command, String]:
+-- without the settings of without_diagnostics.
+pure func isolated(program: String, arguments: List[String]) -> Result[Command, String]:
     binary ?= path_of(program)
-
-    Ok(
-        { command(binary, arguments) |
-            environment = without_diagnostics(),
-            timeout = Some(milliseconds(timeout_ms))
-        }
-    )
+    Ok({ command(binary, arguments) | environment = without_diagnostics() })
 
 
 -- How a child ended, for a failure: "exited 2", "killed by signal 9" or
--- "timed out after 10000 ms".
-pure func ending(exit: Exit, timeout: Option[Duration]) -> String:
-    match (exit, timeout):
-        (Exited(status), _):
-            "exited ${status}"
-        (Signaled(signal), _):
-            "killed by signal ${signal}"
-        (TimedOut, Some(limit)):
-            total_ns = limit.to_nanoseconds()
-
-            limit_ms = if total_ns <= 0:
-                0
-            else:
-                (total_ns - 1) / NANOSECONDS_PER_MILLISECOND + 1
-
-            "timed out after ${limit_ms} ms"
-        (TimedOut, None):
-            "timed out"
+-- "cancelled".
+pure func ending(exit: Exit) -> String:
+    match exit:
+        Exited(status): "exited ${status}"
+        Signaled(signal): "killed by signal ${signal}"
+        Cancelled: "cancelled"
 
 
--- Runs `invocation` and returns what it printed when it exits with `status`.
--- Anything else is an error that starts with `name` and ends with the child's
--- stderr, so a crash or a timeout keeps the output that explains it.
-func run_expecting(name: String, invocation: Command, status: Int) -> Result[Captured, String]:
-    captured ?= capture(invocation).map_err(
-        pure func(error: CaptureError) -> String: "${name}: ${error}"
-    )
+private func capture_for_timeout(
+    name: String,
+    invocation: Command
+) -> Result[Captured, CaptureError]:
+    result = capture(invocation)
+
+    match result:
+        Ok(captured):
+            if (captured.exit == Cancelled).and(captured.stderr.length() > 0):
+                flush()
+                print_error("${name} stderr before timeout:\n${captured.stderr}")
+        Err(_):
+            void
+
+    result
+
+
+-- Runs `invocation`, cancelling and killing its process group if it does not
+-- finish within `timeout_ms`. Prints any child stderr captured before a
+-- timeout so a hung run keeps the output that explains it.
+func capture_within(name: String, invocation: Command, timeout_ms: Int) -> Result[Captured, String]:
+    outcome = first:
+        timeout(milliseconds(timeout_ms))
+        capture_for_timeout(name, invocation)
+
+    match outcome:
+        Finished(Ok(captured)): Ok(captured)
+        Finished(Err(error)): Err("${name}: ${error}")
+        Timeout: Err("${name}: timed out after ${timeout_ms} ms")
+
+
+-- Runs `invocation` within `timeout_ms` and returns what it printed when it
+-- exits with `status`. Anything else is an error that starts with `name` and
+-- ends with the child's stderr, so a crash keeps the output that explains it.
+func run_expecting(
+    name: String,
+    invocation: Command,
+    timeout_ms: Int,
+    status: Int
+) -> Result[Captured, String]:
+    captured ?= capture_within(name, invocation, timeout_ms)
 
     if captured.exit == Exited(status):
         Ok(captured)
     else:
-        Err(
-            "${name}: expected exit ${status}; ${captured.exit.ending(invocation.timeout)}: ${captured.stderr}"
-        )
+        Err("${name}: expected exit ${status}; ${captured.exit.ending()}: ${captured.stderr}")
 
 
 private func package_root_arguments(library_root: String) -> Result[List[String], String]:
@@ -160,11 +170,12 @@ func compile_allocations(
         .concat(package_args)
         .concat(["-o", prefix + ".c"])
 
-    compile ?= isolated(compiler, arguments, COMPILATION_TIMEOUT_MS)
+    compile ?= isolated(compiler, arguments)
 
     compiled ?= run_expecting(
         prefix + ".compile",
         { compile | environment = strict_leak_check() },
+        COMPILATION_TIMEOUT_MS,
         0
     )
 
@@ -210,8 +221,8 @@ private pure func mode_definition(mode: NativeMode) -> String:
 
 func platform_audio_link_flags() -> Result[List[String], String]:
     uname ?= find_program("uname").map_err(pure func(error) -> String: "uname: ${error}")
-    invocation ?= isolated("${uname}", ["-s"], COMPILATION_TIMEOUT_MS)
-    ran ?= run_expecting("uname -s", invocation, 0)
+    invocation ?= isolated("${uname}", ["-s"])
+    ran ?= run_expecting("uname -s", invocation, COMPILATION_TIMEOUT_MS, 0)
 
     if ran.stdout.starts_with("Darwin"):
         Ok(["-framework", "AudioToolbox"])
@@ -242,11 +253,10 @@ private func link_fixture(
             .append(mode_definition(mode))
             .concat([source, "-o", output])
             .concat(LIBRARY_FLAGS)
-            .concat(extra_links),
-        COMPILATION_TIMEOUT_MS
+            .concat(extra_links)
     )
 
-    linked ?= run_expecting(output + ".link", link, 0)
+    linked ?= run_expecting(output + ".link", link, COMPILATION_TIMEOUT_MS, 0)
     _ ?= expect(linked.stdout, "", "C compiler stdout")
     expect(linked.stderr, "", "C compiler stderr")
 
@@ -290,11 +300,10 @@ private func optimized_build(
         c_compiler.path,
         STRICT_C_FLAGS
             .concat([level, mode_definition(NormalNative), "-c"])
-            .concat([prefix + ".c", "-o", prefix + ".o"]),
-        COMPILATION_TIMEOUT_MS
+            .concat([prefix + ".c", "-o", prefix + ".o"])
     )
 
-    _ ?= run_expecting("${prefix}.c at ${level}", build, 0)
+    _ ?= run_expecting("${prefix}.c at ${level}", build, COMPILATION_TIMEOUT_MS, 0)
     Ok(void)
 
 
@@ -302,8 +311,8 @@ private func optimized_build(
 -- and its version, and both modes' flags. An SDK change that leaves the
 -- version as it was goes unseen, and `make clean` is the remedy.
 private func toolchain_stamp(c_compiler: CCompiler) -> Result[String, String]:
-    invocation ?= isolated(c_compiler.path, ["--version"], COMPILATION_TIMEOUT_MS)
-    version ?= run_expecting(c_compiler.path + " --version", invocation, 0)
+    invocation ?= isolated(c_compiler.path, ["--version"])
+    version ?= run_expecting(c_compiler.path + " --version", invocation, COMPILATION_TIMEOUT_MS, 0)
 
     Ok(
         [c_compiler.path, version.stdout, c_compiler.stack_probe]
@@ -372,12 +381,11 @@ private pure func launch(
 ) -> Result[Command, String]:
     started ?= match run.descriptor_limit:
         None:
-            isolated(binary, run.arguments, NATIVE_TIMEOUT_MS)
+            isolated(binary, run.arguments)
         Some(limit):
             isolated(
                 SHELL,
-                ["-c", LIMIT_DESCRIPTORS, "sh", limit.to_string(), binary].concat(run.arguments),
-                NATIVE_TIMEOUT_MS
+                ["-c", LIMIT_DESCRIPTORS, "sh", limit.to_string(), binary].concat(run.arguments)
             )
 
     directory: Option[Path] ?= match run.directory:
@@ -400,7 +408,14 @@ private pure func label_suffix(run: NativeRun) -> String:
 
 private func run_normal(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
     launched ?= launch(binaries.normal, run, without_diagnostics())
-    ran ?= run_expecting(binaries.normal + label_suffix(run) + ".run", launched, run.status)
+
+    ran ?= run_expecting(
+        binaries.normal + label_suffix(run) + ".run",
+        launched,
+        NATIVE_TIMEOUT_MS,
+        run.status
+    )
+
     _ ?= expect(ran.stdout, run.stdout, "native stdout" + label_suffix(run))
     expect(ran.stderr, run.stderr, "native stderr" + label_suffix(run))
 
@@ -423,7 +438,14 @@ private pure func balanced_after(stderr: String, written: String) -> Result[Void
 
 private func run_strict(binaries: ProgramBinaries, run: NativeRun) -> Result[Void, String]:
     launched ?= launch(binaries.strict, run, strict_leak_check())
-    ran ?= run_expecting(binaries.strict + label_suffix(run) + ".run", launched, run.status)
+
+    ran ?= run_expecting(
+        binaries.strict + label_suffix(run) + ".run",
+        launched,
+        NATIVE_TIMEOUT_MS,
+        run.status
+    )
+
     _ ?= expect(ran.stdout, run.stdout, "strict native stdout" + label_suffix(run))
 
     match run.report:
@@ -790,8 +812,8 @@ func expect_status(
     status: Int,
     expected_stderr: String
 ) -> Result[Void, String]:
-    invocation ?= isolated(compiler, arguments, COMPILATION_TIMEOUT_MS)
-    compiled ?= run_expecting(prefix + ".compile", invocation, status)
+    invocation ?= isolated(compiler, arguments)
+    compiled ?= run_expecting(prefix + ".compile", invocation, COMPILATION_TIMEOUT_MS, status)
     _ ?= expect(compiled.stdout, "", "failed compiler stdout")
     expect(compiled.stderr, expected_stderr, "failed compiler diagnostic")
 
@@ -841,13 +863,13 @@ func reported(result: Result[Void, String]) -> Bool:
 
 -- A prepare script, which builds on `directory` a tree no fs operation can.
 pure func preparation(script: String, directory: String) -> Result[Command, String]:
-    isolated(SHELL, [script, directory], NATIVE_TIMEOUT_MS)
+    isolated(SHELL, [script, directory])
 
 
 -- Rebuilds the directory a program that changes it is given, from nothing.
 private func rebuilt_tree(script: String, directory: String) -> Result[Void, String]:
     invocation ?= preparation(script, directory)
-    _ ?= run_expecting(script, invocation, 0)
+    _ ?= run_expecting(script, invocation, NATIVE_TIMEOUT_MS, 0)
     Ok(void)
 
 

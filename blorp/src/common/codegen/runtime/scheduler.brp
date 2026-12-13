@@ -20,25 +20,25 @@ SCHEDULER_RUNTIME: String =
         |#include <stdlib.h>
         |#include <string.h>
         |#include <sys/random.h>
-        |/* Lock order. The blocking pool's lock and a run call's kill lock are never held together. No canceller holds a lock
-        |   against the task it cancels: the cancel walk runs on that task's carrier, which resumes it only after the walk, so
-        |   the task cannot leave its wait, and free its job, while the walk holds the job (choice 1). No kernel lock is taken
-        |   under the fork lock: run and exit_interrupted take only the terminal's claim under its write side, and nothing takes
-        |   the fork lock under the claim. The stdio locks come first: exit_interrupted holds stdout's and stderr's from before
-        |   its flush until the fork lock is released, so nothing may take a stdio lock under the fork lock or the claim, and a
-        |   defect found under either is reported after its release. Besides exit_interrupted's stdio locks, only the fs
-        |   readers' ended-pipe mutex and the terminal's set-up mutex may be held when the fork lock is taken, so a helper's
-        |   cancel pipe, made under it, is made after the pool's lock is released. The inbox lock, the console line lock and the
-        |   fiber cache lock are leaves. No fiber switches away holding a kernel lock, which FIBER_RUNTIME refuses. */
+        |/* Lock order. No canceller holds a lock against the task it cancels: the cancel walk runs on that task's carrier, which
+        |   resumes it only after the walk, so the task cannot leave its wait, and free its job, while the walk holds the job
+        |   (choice 1). No kernel lock is taken under the fork lock: run and exit_interrupted take only the terminal's claim under
+        |   its write side, and nothing takes the fork lock under the claim. The stdio locks come first: exit_interrupted holds
+        |   stdout's and stderr's from before its flush until the fork lock is released, so nothing may take a stdio lock under
+        |   the fork lock or the claim, and a defect found under either is reported after its release. Besides exit_interrupted's
+        |   stdio locks, only the fs readers' ended-pipe mutex and the terminal's set-up mutex may be held when the fork lock is
+        |   taken, so a helper's cancel pipe, made under it, is made after the pool's lock is released. The inbox lock, the
+        |   console line lock and the fiber cache lock are leaves. No fiber switches away holding a kernel lock, which
+        |   FIBER_RUNTIME refuses. */
         |struct blorp_scope;
         |struct blorp_scheduler;
         |struct blorp_race;
         |/* What a task waits on, recorded before it parks. A console read's wait for admission and a terminal run's are kinds of
-        |   their own, set by the entry emit chose from the operation's ConsoleUse (system.brp): a cancel ends a read's, and
-        |   leaves a run's, whose job cannot see a cancel until 5f. */
+        |   their own, set by the entry emit chose from the operation's ConsoleUse (system.brp): a cancel ends both, while a
+        |   cancelled read that won admission still runs (decision 6) and a cancelled launch passes admission on without running. */
         |enum blorp_task_wait {
-        |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_READ_ADMISSION,
-        |    BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER
+        |    BLORP_TASK_NOT_WAITING,BLORP_TASK_WAIT_JOIN,BLORP_TASK_WAIT_JOB,BLORP_TASK_WAIT_INPUT_JOB,
+        |    BLORP_TASK_WAIT_INPUT_FINISH,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_TIMER
         |};
         |/* A place on a scheduler's clock. It is in its scheduler's heap from its arming until the carrier fires it, or a cancel
         |   takes it out, before the wait it ends returns. */
@@ -69,8 +69,8 @@ SCHEDULER_RUNTIME: String =
         |    struct blorp_scope *innermost; /* the newest scope it opened whose wait has not returned, the rest through `outer` */
         |    enum blorp_task_wait wait;     /* its wait's kind, set before it parks; cleared as a wait that holds `job` ends */
         |    uint64_t generation;           /* while it waits for admission or on its timer: that wait's, which its ender claims */
-        |    /* Its job from its submit until the wait for the job returns, exactly while `wait` is BLORP_TASK_WAIT_JOB, so the
-        |       cancel walk signals a job only once it is submitted. */
+        |    /* Its job from its submit until the wait for the job returns, while `wait` is BLORP_TASK_WAIT_JOB or
+        |       BLORP_TASK_WAIT_INPUT_JOB, so the cancel walk cancels a job only once it is submitted. */
         |    struct blorp_blocking_job *job;
         |    int cancelled;                 /* set by a cancel of its scope, or at its start in a cancelled one; never a stop */
         |};
@@ -138,6 +138,7 @@ SCHEDULER_RUNTIME: String =
         |    size_t jobs;                    /* its tasks' blocking jobs submitted whose waits have not returned */
         |    size_t live;                    /* its tasks started and not yet finished */
         |    struct blorp_task *carrier;     /* the task whose fiber runs its loop, which called simulate; NULL on a thread's own context */
+        |    struct blorp_task *deferred_holder; /* its console holder that gave way while this scheduler is suspended under simulate */
         |    enum blorp_clock clock;
         |    int64_t now;                    /* the virtual clock: nanoseconds since simulate began */
         |    uint64_t random;                /* splitmix64's state, which draws its batches' orders */
@@ -390,6 +391,7 @@ SCHEDULER_RUNTIME: String =
         |static void blorp_task_finish(struct blorp_task *task){
         |struct blorp_scheduler *const scheduler=task->scope->scheduler;
         |if(task->innermost!=NULL)blorp_scheduler_broken("a task finished without waiting for a scope it opened");
+        |if(blorp_admission.holder==task)blorp_scheduler_broken("a task finished while holding console admission");
         |blorp_fiber_destroy(task->fiber);
         |task->fiber=NULL;
         |/* Its carrier is the thread's own context, or the fiber of the task that called simulate. */
@@ -423,9 +425,21 @@ SCHEDULER_RUNTIME: String =
         |if(blorp_wait_end(next->fiber,next->generation,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("an admission wait was ended by another party");
         |blorp_turn_queue_push(&running->ready,&next->turn);
         |}
-        |/* Whether `task` holds admission and the wait for its job has ended. */
-        |static int blorp_admission_ended(const struct blorp_task *task){
-        |return task==blorp_admission.holder&&task->wait==BLORP_TASK_WAIT_JOB;
+        |/* Handles a helper-completed console holder: passes admission on for plain jobs, or transitions read_input to
+        |   BLORP_TASK_WAIT_INPUT_FINISH so admission stays held until its discard check runs on resume (giving way to a
+        |   running nested scheduler if the holder belongs to a suspended outer scheduler). */
+        |static void blorp_admission_job_done(struct blorp_task *task,struct blorp_scheduler *running){
+        |if(task!=blorp_admission.holder)return;
+        |if(task->wait==BLORP_TASK_WAIT_JOB){
+        |blorp_admission_pass(running);
+        |}else if(task->wait==BLORP_TASK_WAIT_INPUT_JOB){
+        |task->wait=BLORP_TASK_WAIT_INPUT_FINISH;
+        |if(task->scope->scheduler!=running){
+        |if(task->scope->scheduler->deferred_holder!=NULL)blorp_scheduler_broken("a scheduler held two deferred console admissions");
+        |task->scope->scheduler->deferred_holder=task;
+        |blorp_admission_pass(running);
+        |}
+        |}
         |}
         |/* Whether a console user of `scheduler` waits for admission, read from the queue, which alone records it. */
         |static int blorp_admission_awaited(const struct blorp_scheduler *scheduler){
@@ -434,10 +448,12 @@ SCHEDULER_RUNTIME: String =
         |}
         |/* Whether a wake of one of its tasks is on its way from outside its loop: a job of its own in flight, or a console user
         |   of its own waiting for admission while the holder's job is in flight, whose end passes it on. A holder admitted but
-        |   not yet resumed is ready on this scheduler, or gave way to it (blorp_root_wait). */
+        |   not yet resumed (or awaiting its read_input discard check) is ready on this scheduler, or gave way to it
+        |   (blorp_root_wait). */
         |static int blorp_scheduler_in_flight(const struct blorp_scheduler *scheduler){
         |const struct blorp_task *const holder=blorp_admission.holder;
-        |return scheduler->jobs!=0||(holder!=NULL&&holder->wait==BLORP_TASK_WAIT_JOB&&blorp_admission_awaited(scheduler));
+        |const int holder_in_flight=holder!=NULL&&(holder->wait==BLORP_TASK_WAIT_JOB||holder->wait==BLORP_TASK_WAIT_INPUT_JOB);
+        |return scheduler->jobs!=0||(holder_in_flight&&blorp_admission_awaited(scheduler));
         |}
         |/* ---- cancellation ---- */
         |/* Ends `task`'s wait with `outcome` for a cancel, if nothing ended it first: a timer that fired, or admission passed on.
@@ -448,12 +464,11 @@ SCHEDULER_RUNTIME: String =
         |return claim==BLORP_WAIT_QUEUE;
         |}
         |/* Ends the wait of `task`, which a cancel reached, where a cancel ends it, and queues it in the batch, as a wake. A
-        |   sleep's timer leaves the heap, so the sleep returns early. A console read's wait for admission leaves the queue, so
-        |   the read never runs: it never held admission, so nothing passes on; a terminal run's job cannot see a cancel, so it
-        |   waits on, and runs to its end (5f). A job's wait only signals the job: a cancellable one ends early, at once if it
-        |   runs, or from its start if it still waits for its helper, and its helper ends the wait; no job is withdrawn, since
-        |   only tcp's `_call` defines a withdrawn job's result (5f). A join is never claimed (Spike K's design change 5): the
-        |   walk cancels the task's scopes, and the join ends when they finish. */
+        |   sleep's timer leaves the heap, so the sleep returns early. A console read's or launch's wait for admission leaves
+        |   the queue, so its job never runs: it never held admission, so nothing passes on. For a job wait, blorp_blocking_cancel
+        |   withdraws a queued or handed cancellable or file-read job (ending its wait here and passing admission on if it held it)
+        |   or signals a running one so its helper ends the wait; bounded and unbounded jobs run to their end. A join is never
+        |   claimed (Spike K's design change 5): the walk cancels the task's scopes, and the join ends when they finish. */
         |static void blorp_task_cancel_wait(struct blorp_task *task){
         |struct blorp_scheduler *const scheduler=task->scope->scheduler;
         |switch(task->wait){
@@ -461,19 +476,23 @@ SCHEDULER_RUNTIME: String =
         |if(!blorp_task_cancel_claim(task,0))return;
         |blorp_timers_remove(&scheduler->timers,&task->turn);
         |break;
-        |case BLORP_TASK_WAIT_READ_ADMISSION:{
+        |case BLORP_TASK_WAIT_READ_ADMISSION:
+        |case BLORP_TASK_WAIT_LAUNCH_ADMISSION:{
         |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))return;
         |struct blorp_task *before=NULL;
         |struct blorp_task *user=blorp_admission.waiting.head;
         |for(;user!=NULL&&user!=task;user=user->next)before=user;
-        |if(user==NULL)blorp_scheduler_broken("a cancelled console read was not waiting for admission");
+        |if(user==NULL)blorp_scheduler_broken("a cancelled console user was not waiting for admission");
         |blorp_admission_unlink(before,task);
         |break;
         |}
         |case BLORP_TASK_WAIT_JOB:
-        |(void)blorp_blocking_signal(task->job);
-        |return;
-        |case BLORP_TASK_WAIT_LAUNCH_ADMISSION:
+        |case BLORP_TASK_WAIT_INPUT_JOB:
+        |if(blorp_blocking_cancel(task->job)!=BLORP_CANCEL_WITHDRAWN)return;
+        |if(!blorp_task_cancel_claim(task,BLORP_BLOCKING_CANCELLED))blorp_scheduler_broken("a withdrawn job's wait was ended by another party");
+        |if(task==blorp_admission.holder)blorp_admission_pass(scheduler);
+        |break;
+        |case BLORP_TASK_WAIT_INPUT_FINISH:
         |case BLORP_TASK_WAIT_JOIN:
         |case BLORP_TASK_NOT_WAITING:
         |return;
@@ -558,16 +577,16 @@ SCHEDULER_RUNTIME: String =
         |blorp_task_running=task;
         |const enum blorp_fiber_stop stop=blorp_fiber_run(context,task->fiber);
         |blorp_task_running=scheduler->carrier;
-        |/* A console user's park that found its job's wait already ended yields, and admission passes on here. */
-        |if(stop==BLORP_FIBER_STOP_YIELDED&&blorp_admission_ended(task))blorp_admission_pass(scheduler);
+        |/* A console user's park that found its job's wait already ended yields, and its admission transitions here. */
+        |if(stop==BLORP_FIBER_STOP_YIELDED)blorp_admission_job_done(task,scheduler);
         |if(stop==BLORP_FIBER_STOP_YIELDED)blorp_turn_queue_push(&scheduler->ready,turn);
         |else if(stop==BLORP_FIBER_STOP_FINISHED)blorp_task_finish(task);
         |turn=next;
         |}
         |}
         |/* Moves the inbox's wakes to their own schedulers' batches: a scheduler suspended under this loop runs its own once it
-        |   resumes. A routed holder's job has ended, so admission passes on, to a user of `running`, before the holder is
-        |   queued to resume. */
+        |   resumes. A routed holder's job has ended, so plain admission passes on before the holder resumes, while a read_input
+        |   holder enters BLORP_TASK_WAIT_INPUT_FINISH until its discard check finishes on resume. */
         |static void blorp_inbox_route(struct blorp_scheduler *running){
         |blorp_kernel_lock(&blorp_inbox.lock);
         |const struct blorp_task_queue routed=blorp_inbox.queued;
@@ -575,7 +594,7 @@ SCHEDULER_RUNTIME: String =
         |blorp_kernel_unlock(&blorp_inbox.lock);
         |for(struct blorp_task *task=routed.head;task!=NULL;){
         |struct blorp_task *const next=task->next;
-        |if(blorp_admission_ended(task))blorp_admission_pass(running);
+        |blorp_admission_job_done(task,running);
         |blorp_turn_array_push(&task->scope->scheduler->batch,&task->turn);
         |task=next;
         |}
@@ -705,28 +724,35 @@ SCHEDULER_RUNTIME: String =
         |   idles rather than stop while a helper holds it. A cancelled task's job is submitted signalled (decision 6): one
         |   that can see a cancel starts with its cancel readable, so a stream ends at the cut and a regular file reads as
         |   usual. */
-        |int64_t blorp_task_run_job(struct blorp_task *self,struct blorp_blocking_job *job){
+        |static int64_t blorp_task_run_job_as(struct blorp_task *self,struct blorp_blocking_job *job,enum blorp_task_wait wait_kind){
         |struct blorp_scheduler *const scheduler=self->scope->scheduler;
         |job->waiter=self->fiber;
         |job->generation=blorp_wait_arm(self->fiber);
         |scheduler->jobs++;
         |blorp_blocking_submit(job,self->cancelled);
-        |/* Published to a cancel only once submitted, which blorp_blocking_signal checks. */
-        |self->wait=BLORP_TASK_WAIT_JOB;
+        |/* Published to a cancel only once submitted, which blorp_blocking_cancel checks. */
+        |self->wait=wait_kind;
+        |self->generation=job->generation;
         |self->job=job;
         |blorp_fiber_park(self->fiber);
         |const int64_t outcome=blorp_wait_outcome(self->fiber,job->generation);
+        |if(wait_kind==BLORP_TASK_WAIT_INPUT_JOB&&outcome==BLORP_BLOCKING_COMPLETED){
+        |if(self->wait!=BLORP_TASK_WAIT_INPUT_FINISH)blorp_scheduler_broken("a completed console input resumed without holding admission");
+        |}else{
         |self->wait=BLORP_TASK_NOT_WAITING;
+        |}
         |self->job=NULL;
         |scheduler->jobs--;
         |return outcome;
         |}
+        |int64_t blorp_task_run_job(struct blorp_task *self,struct blorp_blocking_job *job){
+        |return blorp_task_run_job_as(self,job,BLORP_TASK_WAIT_JOB);
+        |}
         |/* On `self`'s fiber, for a console user's job (choice 4): waits for admission while another user holds it, as
-        |   `admission`'s kind of wait, then runs `job`, returning its wait's outcome. Admission passes on once the job's wait
-        |   ends: when the carrier routes its completion, or when its park finds the wait already ended and yields
-        |   (blorp_carrier_pass). A cancel that ends a read's wait for admission returns BLORP_BLOCKING_CANCELLED, and the job
-        |   never runs. */
-        |static int64_t blorp_task_run_console_job(struct blorp_task *self,struct blorp_blocking_job *job,enum blorp_task_wait admission){
+        |   `admission`'s kind of wait, then runs `job` under `wait_kind`, returning its wait's outcome. Plain jobs pass
+        |   admission on once their wait ends; read_input (BLORP_TASK_WAIT_INPUT_JOB) keeps admission through
+        |   BLORP_TASK_WAIT_INPUT_FINISH until blorp_task_release_console_admission runs after its discard check. */
+        |static int64_t blorp_task_run_console_job(struct blorp_task *self,struct blorp_blocking_job *job,enum blorp_task_wait admission,enum blorp_task_wait wait_kind){
         |if(blorp_admission.holder==NULL){
         |blorp_admission.holder=self;
         |}else{
@@ -739,21 +765,51 @@ SCHEDULER_RUNTIME: String =
         |return BLORP_BLOCKING_CANCELLED;
         |}
         |if(blorp_admission.holder!=self)blorp_scheduler_broken("a console user resumed without admission");
+        |if(admission==BLORP_TASK_WAIT_LAUNCH_ADMISSION&&self->cancelled){
+        |blorp_admission_pass(self->scope->scheduler);
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |return BLORP_BLOCKING_CANCELLED;
         |}
-        |return blorp_task_run_job(self,job);
         |}
-        |/* A console read's job: read_line's, read_exact's or read_input's. In a cancelled task it never waits for admission
-        |   another task holds, and returns BLORP_BLOCKING_CANCELLED, leaving the console's buffer, after a yield, as a cancelled
-        |   sleep does, so a loop of such reads still lets the holder's end be routed. With admission free it runs, signalled,
-        |   so a line already buffered is delivered (decision 6). */
-        |int64_t blorp_task_run_console_read(struct blorp_task *self,struct blorp_blocking_job *job){
-        |if(!self->cancelled||blorp_admission.holder==NULL)return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_READ_ADMISSION);
+        |return blorp_task_run_job_as(self,job,wait_kind);
+        |}
+        |/* A launch job (process.capture / process.capture_command): starts nothing once cancelled, yielding once. */
+        |int64_t blorp_task_run_launch(struct blorp_task *self,struct blorp_blocking_job *job){
+        |if(self->cancelled){
         |blorp_task_yield(self);
         |return BLORP_BLOCKING_CANCELLED;
         |}
-        |/* A terminal run's job, which waits for admission whatever a cancel does, and runs to its end (5f). */
+        |return blorp_task_run_job(self,job);
+        |}
+        |/* A console read's job (read_line or read_exact). In a cancelled task it never waits for admission another task holds,
+        |   returning BLORP_BLOCKING_CANCELLED after a yield; with admission free it runs, signalled, so a buffered line is
+        |   delivered (decision 6). */
+        |int64_t blorp_task_run_console_read(struct blorp_task *self,struct blorp_blocking_job *job){
+        |if(!self->cancelled||blorp_admission.holder==NULL)return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_JOB);
+        |blorp_task_yield(self);
+        |return BLORP_BLOCKING_CANCELLED;
+        |}
+        |/* A terminal.read_input job: same admission rule as read_line, except admission stays held across completion until
+        |   blorp_task_release_console_admission runs right after the discard check so no queued reader sees an incomplete buffer. */
+        |int64_t blorp_task_run_console_input(struct blorp_task *self,struct blorp_blocking_job *job){
+        |if(!self->cancelled||blorp_admission.holder==NULL)return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_READ_ADMISSION,BLORP_TASK_WAIT_INPUT_JOB);
+        |blorp_task_yield(self);
+        |return BLORP_BLOCKING_CANCELLED;
+        |}
+        |/* On a completed read_input fiber, right after its discard check: releases the held console admission. */
+        |void blorp_task_release_console_admission(struct blorp_task *self){
+        |if(blorp_admission.holder!=self||self->wait!=BLORP_TASK_WAIT_INPUT_FINISH)blorp_scheduler_broken("a console input released admission it did not hold");
+        |self->wait=BLORP_TASK_NOT_WAITING;
+        |blorp_admission_pass(self->scope->scheduler);
+        |}
+        |/* A terminal run's job: starts nothing once cancelled, never waits for admission once cancelled, and if granted
+        |   admission in the same pass as a cancel passes admission on without starting a child. */
         |int64_t blorp_task_run_console_launch(struct blorp_task *self,struct blorp_blocking_job *job){
-        |return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_LAUNCH_ADMISSION);
+        |if(self->cancelled){
+        |blorp_task_yield(self);
+        |return BLORP_BLOCKING_CANCELLED;
+        |}
+        |return blorp_task_run_console_job(self,job,BLORP_TASK_WAIT_LAUNCH_ADMISSION,BLORP_TASK_WAIT_JOB);
         |}
         |/* On `self`'s fiber: parks on its scheduler's clock for `nanoseconds`, so a sleep holds no thread. Its timer leaves the
         |   heap when the carrier fires it, or a cancel ends the sleep, before this returns. A sleep of 0 or less, or one in a
@@ -804,16 +860,24 @@ SCHEDULER_RUNTIME: String =
         |   user of its own that kept its place gets admission if it is free. */
         |void blorp_root_wait(struct blorp_scope *root){
         |struct blorp_task *const caller=root->scheduler->carrier;
+        |struct blorp_scheduler *const outer=caller==NULL?&blorp_scheduler:caller->scope->scheduler;
         |struct blorp_task *const holder=blorp_admission.holder;
-        |struct blorp_task *const gave_way=holder!=NULL&&(holder->wait==BLORP_TASK_WAIT_READ_ADMISSION||holder->wait==BLORP_TASK_WAIT_LAUNCH_ADMISSION)?holder:NULL;
-        |if(gave_way!=NULL)blorp_admission.holder=NULL;
+        |if(holder!=NULL&&(holder->wait==BLORP_TASK_WAIT_READ_ADMISSION||holder->wait==BLORP_TASK_WAIT_LAUNCH_ADMISSION||holder->wait==BLORP_TASK_WAIT_INPUT_FINISH)){
+        |if(holder->scope->scheduler->deferred_holder!=NULL)blorp_scheduler_broken("a scheduler held two deferred console admissions");
+        |holder->scope->scheduler->deferred_holder=holder;
+        |blorp_admission.holder=NULL;
+        |}
         |blorp_thread_simulation_depth++;
         |blorp_carrier_run(root);
         |blorp_thread_simulation_depth--;
         |if(caller!=NULL)blorp_scope_pop(caller,root);
-        |if(gave_way!=NULL&&blorp_admission.holder!=NULL)blorp_scheduler_broken("a simulated console user held admission after its loop");
-        |if(gave_way!=NULL)blorp_admission.holder=gave_way;
-        |else if(blorp_admission.holder==NULL)blorp_admission_pass(caller==NULL?&blorp_scheduler:caller->scope->scheduler);
+        |if(outer->deferred_holder!=NULL){
+        |if(blorp_admission.holder!=NULL)blorp_scheduler_broken("a simulated console user held admission after its loop");
+        |blorp_admission.holder=outer->deferred_holder;
+        |outer->deferred_holder=NULL;
+        |}else if(blorp_admission.holder==NULL){
+        |blorp_admission_pass(outer);
+        |}
         |}
         |/* simulate's runtime half: runs body(argument) as the first task of a scheduler of its own, with a virtual clock and
         |   every choice drawn from `seed`, and returns once it, and every task under it, has finished. */

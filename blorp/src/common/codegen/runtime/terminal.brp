@@ -68,6 +68,7 @@ TERMINAL_STATE_RUNTIME: String =
         |    atomic_int resized_pending; /* set before ringing `wake` on SIGWINCH; cleared by read_input */
         |    int suspended_at;           /* SUSPENDED's stop: stops_ended at its give-back or takeover; under way while equal */
         |    int stopping;               /* stops in flight, past their give-back's release and not yet at their post-stop claim */
+        |    int running_children;       /* active process.run children: scopes refuse with ChildRunning while > 0 */
         |    int modes;                  /* active scope bitmask from blorp_terminal_modes */
         |    char enter_escapes[BLORP_TERMINAL_ESCAPE_CAPACITY];
         |    size_t enter_length;
@@ -78,7 +79,7 @@ TERMINAL_STATE_RUNTIME: String =
         |    struct termios saved;       /* the settings the scope found */
         |    struct termios raw;
         |};
-        |struct blorp_terminal blorp_terminal={.phase=BLORP_TERMINAL_IDLE,.owner=0,.stops_ended=0,.resumed_pending=0,.resized_pending=0,.suspended_at=0,.stopping=0,.modes=0,.enter_length=0,.leave_length=0,.wake={-1,-1}};
+        |struct blorp_terminal blorp_terminal={.phase=BLORP_TERMINAL_IDLE,.owner=0,.stops_ended=0,.resumed_pending=0,.resized_pending=0,.suspended_at=0,.stopping=0,.running_children=0,.modes=0,.enter_length=0,.leave_length=0,.wake={-1,-1}};
         |/* Waits until no party is changing the terminal, takes the claim, and returns the phase it replaced. */
         |enum blorp_terminal_phase blorp_terminal_claim(void){
         |for(;;){
@@ -190,6 +191,7 @@ TERMINAL_STATE_RUNTIME: String =
         |/* Rings the wake pipe doorbell; a full pipe already holds a byte. Callers reporting Resumed or Resized set their
         |   flag before calling this; an idle post-stop wake rings it alone for a waiting entry. */
         |void blorp_terminal_wake(void){
+        |if(blorp_terminal.wake[1]<0)return;
         |const ssize_t written=write(blorp_terminal.wake[1],"",1);
         |(void)written;
         |}
@@ -211,13 +213,32 @@ TERMINAL_STATE_RUNTIME: String =
         |else if(received==0||errno!=EINTR)return woken;
         |}
         |}
-        |/* The phase now, from a claim released unchanged, with every signal blocked meanwhile. process.run refuses to
-        |   start for any phase but idle. */
+        |/* The phase now, from a claim released unchanged, with every signal blocked meanwhile. */
         |enum blorp_terminal_phase blorp_terminal_observe(void){
         |sigset_t caller;
         |const enum blorp_terminal_phase was=blorp_terminal_claim_blocked(&caller);
         |blorp_terminal_release_blocked(was,&caller);
         |return was;
+        |}
+        |/* process.run calls this under the fork lock: returns 1 and counts the child when IDLE, or 0 for TerminalHeld. */
+        |int blorp_terminal_begin_run(void){
+        |sigset_t caller;
+        |const enum blorp_terminal_phase was=blorp_terminal_claim_blocked(&caller);
+        |const int allowed=was==BLORP_TERMINAL_IDLE;
+        |if(allowed)blorp_terminal.running_children++;
+        |blorp_terminal_release_blocked(was,&caller);
+        |return allowed;
+        |}
+        |void blorp_terminal_end_run(void){
+        |sigset_t caller;
+        |const enum blorp_terminal_phase was=blorp_terminal_claim_blocked(&caller);
+        |const int underflow=blorp_terminal.running_children<=0;
+        |if(!underflow)blorp_terminal.running_children--;
+        |blorp_terminal_release_blocked(was,&caller);
+        |if(underflow){
+        |fprintf(stderr,"blorp: terminal runtime defect: a run ended a child that no run had started\n");
+        |abort();
+        |}
         |}
         |/* The end of a scope, and the exit handler's work: gives the terminal back if held, and releases idle. */
         |void blorp_terminal_end_scope(void){
@@ -258,7 +279,13 @@ TERMINAL_ENTRY_RUNTIME: String =
         |#include <fcntl.h>
         |#include <pthread.h>
         |#include <string.h>
-        |enum {BLORP_TERMINAL_INPUT_NOT_A_TERMINAL=1,BLORP_TERMINAL_IN_USE=2,BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL=3};
+        |enum {
+        |    BLORP_TERMINAL_INPUT_NOT_A_TERMINAL=1,
+        |    BLORP_TERMINAL_IN_USE=2,
+        |    BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL=3,
+        |    BLORP_TERMINAL_CHILD_RUNNING=4,
+        |    BLORP_TERMINAL_STOP_RECHECK_MS=10
+        |};
         |static const int blorp_terminal_endings[]={SIGINT,SIGQUIT,SIGTERM,SIGHUP,SIGABRT};
         |static int blorp_terminal_disposition_is(int number,void (*disposition)(int)){
         |struct sigaction current;
@@ -443,13 +470,12 @@ TERMINAL_ENTRY_RUNTIME: String =
         |(void)pthread_sigmask(SIG_SETMASK,&caller,NULL);
         |return result==0||number==EINTR?0:-(int64_t)number;
         |}
-        |/* After a leave during a stop in flight, until the last such stop's post-stop check writes the wake byte: taking
-        |   the terminal before it would let that stop's raise stop the program raw. The caller drained the pipe under the
-        |   claim, so a byte is that check's. With the caller's mask, so a pending SIGTERM still acts. Returns 0 to look
-        |   again, or the error code. */
+        |/* After a leave during a stop in flight, until the last such stop's post-stop check writes the wake byte, rechecking
+        |   every BLORP_TERMINAL_STOP_RECHECK_MS so a second waiting entry still wakes and observes InUse if the first drains
+        |   the wake pipe. With the caller's mask, so a pending SIGTERM still acts. Returns 0 to look again, or the error code. */
         |static int64_t blorp_terminal_wait_for_stop(void){
         |struct pollfd wake={.fd=blorp_terminal.wake[0],.events=POLLIN,.revents=0};
-        |return poll(&wake,1,-1)>=0||errno==EINTR?0:-(int64_t)errno;
+        |return poll(&wake,1,BLORP_TERMINAL_STOP_RECHECK_MS)>=0||errno==EINTR?0:-(int64_t)errno;
         |}
         |/* `modes` is from blorp_terminal_modes: when SCREEN is set, standard output must be a terminal too and the take
         |   writes the built enter escapes. */
@@ -464,6 +490,7 @@ TERMINAL_ENTRY_RUNTIME: String =
         |struct termios found;
         |int64_t (*wait_for)(void)=NULL;
         |if(was!=BLORP_TERMINAL_IDLE)code=BLORP_TERMINAL_IN_USE;
+        |else if(blorp_terminal.running_children>0)code=BLORP_TERMINAL_CHILD_RUNNING;
         |else if(blorp_terminal.stopping>0){(void)blorp_terminal_drain_wake();wait_for=blorp_terminal_wait_for_stop;}
         |else if(tcgetattr(STDIN_FILENO,&found)!=0)code=errno==ENOTTY?BLORP_TERMINAL_INPUT_NOT_A_TERMINAL:-(int64_t)errno;
         |else if((modes&BLORP_TERMINAL_MODE_SCREEN)!=0&&!isatty(STDOUT_FILENO))code=BLORP_TERMINAL_OUTPUT_NOT_A_TERMINAL;

@@ -1,11 +1,14 @@
 import:
     console/output: flush
     files/entry: EntryKind(File)
-    process: CaptureError, Command, Exit(Exited), capture
+    first: First(Finished, Timeout)
+    process: Captured, CaptureError, Command, Exit(Exited, Cancelled), capture
     test: TestSuite
+    time: milliseconds
     ./file_access: make_directories, kind_of, path_of
     ./harness: COMPILATION_TIMEOUT_MS, ending, isolated, reported, run_expecting
     ./selection:
+        COMPONENT_TIMEOUT_MS,
         ComponentGroup,
         Tools,
         program_directory,
@@ -38,15 +41,7 @@ private func require_sources(sources: List[String]) -> Result[Void, String]:
     outcome
 
 
--- Not run_expecting: it prints what the program wrote, however it ended, so a
--- crash or a timeout keeps the output that explains it, and its error does not
--- quote that output again. Stdout is flushed before the program's stderr is
--- written, so a log that merges the two shows them in that order.
-private func run_program(program: String, invocation: Command) -> Result[Void, String]:
-    captured ?= capture(invocation).map_err(
-        pure func(error: CaptureError) -> String: "${program}: ${error}"
-    )
-
+private func print_captured(captured: Captured) -> Void:
     if captured.stdout.length() > 0:
         print(without_final_newline(captured.stdout))
 
@@ -54,10 +49,41 @@ private func run_program(program: String, invocation: Command) -> Result[Void, S
         flush()
         print_error(without_final_newline(captured.stderr))
 
-    if captured.exit == Exited(0):
-        Ok(void)
-    else:
-        Err("${program}: ${captured.exit.ending(invocation.timeout)}")
+
+private func capture_component(invocation: Command) -> Result[Captured, CaptureError]:
+    result = capture(invocation)
+
+    match result:
+        Ok(captured):
+            if captured.exit == Cancelled:
+                print_captured(captured)
+        Err(_):
+            void
+
+    result
+
+
+-- Not run_expecting: it prints what the program wrote, however it ended, so a
+-- crash or a timeout keeps the output that explains it, and its error does not
+-- quote that output again. Stdout is flushed before the program's stderr is
+-- written, so a log that merges the two shows them in that order.
+private func run_program(program: String, invocation: Command) -> Result[Void, String]:
+    outcome = first:
+        timeout(milliseconds(COMPONENT_TIMEOUT_MS))
+        capture_component(invocation)
+
+    match outcome:
+        Finished(Ok(captured)):
+            print_captured(captured)
+
+            if captured.exit == Exited(0):
+                Ok(void)
+            else:
+                Err("${program}: ${captured.exit.ending()}")
+        Finished(Err(error)):
+            Err("${program}: ${error}")
+        Timeout:
+            Err("${program}: timed out after ${COMPONENT_TIMEOUT_MS} ms")
 
 
 -- The previous run's C and binary stay in the program directory until this run
@@ -67,10 +93,10 @@ private func run_component(tools: Tools, group: ComponentGroup) -> Result[Void, 
     _ ?= require_sources(group.sources)
     _ ?= make_directories(directory)
     program = directory + "/" + PROGRAM_NAME
-    compile ?= isolated(tools.compiler, compile_arguments(group, program), COMPILATION_TIMEOUT_MS)
-    _ ?= run_expecting(program + ".compile", compile, 0)
-    link ?= isolated(tools.c_compiler.path, link_arguments(tools, program), COMPILATION_TIMEOUT_MS)
-    _ ?= run_expecting(program + ".link", link, 0)
+    compile ?= isolated(tools.compiler, compile_arguments(group, program))
+    _ ?= run_expecting(program + ".compile", compile, COMPILATION_TIMEOUT_MS, 0)
+    link ?= isolated(tools.c_compiler.path, link_arguments(tools, program))
+    _ ?= run_expecting(program + ".link", link, COMPILATION_TIMEOUT_MS, 0)
     binary ?= path_of(program)
     run_program(program, run_command(binary))
 

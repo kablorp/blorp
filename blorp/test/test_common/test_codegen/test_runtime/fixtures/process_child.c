@@ -323,7 +323,7 @@ static int capture_reap(const char *program) {
     const char *const signal_arguments[] = {"signal"};
     int64_t exit = -1, error = 0;
     const uint8_t timed = run_capture(program, 1, pause_arguments, NULL, 0, INT64_C(200), &exit, &error);
-    const int timed_out = timed && exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN &&
+    const int timed_out = timed && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN &&
         no_child();
     const uint8_t ended = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(10000), &exit, &error);
     const int exited = ended && exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN && no_child();
@@ -333,14 +333,14 @@ static int capture_reap(const char *program) {
         no_child();
     const int forks = fork_count;
     const uint8_t at_once = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(0), &exit, &error);
-    const int unstarted = at_once && exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN &&
+    const int unstarted = at_once && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN &&
         fork_count == forks;
     exit = -1;
     error = 0;
     const uint8_t one_ms = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(1), &exit, &error);
     const int one_ms_launched = one_ms &&
         (exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN ||
-         exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN) &&
+         exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN) &&
         fork_count == forks + 1 && no_child();
     return timed_out && exited && signaled && unstarted && one_ms_launched ? 0 : 1;
 }
@@ -361,7 +361,7 @@ static int capture_startup(const char *program) {
     unsigned char byte = 0;
     const int acknowledged = read(ready[0], &byte, sizeof byte) == (ssize_t)sizeof byte && byte == 1;
     if (close(ready[0]) != 0 || close(ready[1]) != 0) return 1;
-    return succeeded && exit == BLORP_PROCESS_TIMED_OUT * BLORP_PROCESS_EXIT_SPAN && acknowledged &&
+    return succeeded && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN && acknowledged &&
         no_child() ? 0 : 1;
 }
 
@@ -1257,7 +1257,7 @@ static int child_case(int argc, char **argv) {
     }
     /* Each forces a reply the library cannot decode; the runtime aborts with the defect. */
     if (strcmp(argv[1], "bad-error-code") == 0) return (int)blorp_process_error(0, BLORP_PROCESS_NOT_ON_PATH + 2);
-    if (strcmp(argv[1], "bad-exit") == 0) return (int)blorp_process_exit(BLORP_PROCESS_TIMED_OUT + 1, 0);
+    if (strcmp(argv[1], "bad-exit") == 0) return (int)blorp_process_exit(BLORP_PROCESS_CANCELLED + 1, 0);
     if (strcmp(argv[1], "fault") == 0) {
         struct blorp_string *message = blorp_string_from_bytes("forced by the probe", 19);
         int64_t error = 0;

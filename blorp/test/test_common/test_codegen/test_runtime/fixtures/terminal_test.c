@@ -85,6 +85,7 @@ static atomic_int stall_milliseconds;
  * pipe, which an entry makes for a stop in flight. Also the longest sleep one asked for, in milliseconds rounded up.
  * The claim's poll, of no descriptor, is not one. */
 static atomic_int input_waits;
+static atomic_int wake_ready_waits;
 static _Atomic int64_t longest_sleep;
 /* The next waits fail with EINTR at once. */
 static atomic_int wait_interruptions;
@@ -235,7 +236,11 @@ static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout) {
             until_input_arrives();
         }
     }
-    return poll(descriptors, count, timeout);
+    const int result = poll(descriptors, count, timeout);
+    if (count == 1 && descriptors[0].fd == blorp_terminal.wake[0] && result > 0) {
+        atomic_fetch_add(&wake_ready_waits, 1);
+    }
+    return result;
 }
 
 static pid_t probe_getpid(void) {
@@ -291,7 +296,7 @@ typedef struct blorp_l_0_s *strings_list;
 
 /* The codes the library decodes, as literals, independently of the runtime's enums: an entry's error tags, the
  * reply's tag byte, and run's TerminalHeld, tag 8 with detail 0. */
-enum { INPUT_NOT_A_TERMINAL_CODE = 1, IN_USE_CODE = 2, OUTPUT_NOT_A_TERMINAL_CODE = 3 };
+enum { INPUT_NOT_A_TERMINAL_CODE = 1, IN_USE_CODE = 2, OUTPUT_NOT_A_TERMINAL_CODE = 3, CHILD_RUNNING_CODE = 4 };
 enum { TYPED = 0, NOTHING_YET = 1, RESUMED = 2, END_OF_INPUT = 3, RESIZED = 4 };
 enum { TERMINAL_HELD_CODE = 8 };
 enum {
@@ -1992,14 +1997,16 @@ static void two_stops_in_flight(void) {
 /* A leave, then an entry on another thread, while a stop is in flight: the entry waits for that stop's post-stop
  * check, so the stop's raise finds the terminal cooked, and the entry takes it after fg. The main thread's SIG_DFL
  * before its raise waits until the second thread's entry waits. A continue before the Ctrl-Z leaves a wake byte
- * unread, which the waiting entry must drain, not spin on: it waits once. */
+ * unread, which the waiting entry must drain, not spin on: the wake pipe becomes readable at most once (for the
+ * post-stop wake byte), not repeatedly on the stale byte. */
 static void *leave_and_enter_during_the_stop(void *unused) {
     (void)unused;
     REQUIRE(hear_within(second_thread_stall[0], EVENT_MILLISECONDS) == 's', "the stop's default action did not stall");
     leave();
     say(reader_report, 'l');
+    atomic_store(&wake_ready_waits, 0);
     enter();
-    REQUIRE(atomic_load(&input_waits) <= 1, "the entry waiting for the stop spun");
+    REQUIRE(atomic_load(&wake_ready_waits) <= 1, "the entry waiting for the stop spun");
     say(reader_report, 'e');
     for (;;) {
         pause();
@@ -2454,6 +2461,83 @@ static void mouse_exit_drains_in_flight_report(void) {
     REQUIRE(exited_with(status, 0), "normal exit with mouse or focus reporting on did not drain in-flight reports");
 }
 
+/* While a process.run child is counted by blorp_terminal_begin_run, all three terminal scopes refuse with
+ * ChildRunning without changing settings or writing escapes, and enter again once blorp_terminal_end_run runs. */
+static void child_running_refuses_all_three_scopes(void) {
+    const struct terminal terminal = terminal_on_input(1);
+    const struct termios original = settings_of(STDIN_FILENO);
+    REQUIRE(blorp_terminal_begin_run() == 1, "begin_run on IDLE failed");
+    REQUIRE(entry_code(0) == CHILD_RUNNING_CODE, "raw mode during run was not ChildRunning");
+    REQUIRE(entry_code(1) == CHILD_RUNNING_CODE, "alternate screen during run was not ChildRunning");
+    REQUIRE(enter_modes_code(MODE_MOUSE_CLICKS | MODE_PASTE) == CHILD_RUNNING_CODE,
+            "screen modes during run was not ChildRunning");
+    REQUIRE(is_as(STDIN_FILENO, &original), "refused entries changed terminal settings");
+    expect_shown(terminal.controller, terminal.device, "", "refused entries wrote to the terminal");
+    blorp_terminal_end_run();
+    REQUIRE(entry_code(0) == 0, "raw mode failed after end_run");
+    leave();
+    REQUIRE(entry_code(1) == 0, "alternate screen failed after end_run");
+    leave();
+    REQUIRE(enter_modes_code(MODE_MOUSE_CLICKS | MODE_PASTE) == 0, "screen modes failed after end_run");
+    leave();
+    REQUIRE(is_as(STDIN_FILENO, &original), "settings not restored after leaving");
+}
+
+/* Two entries waiting on one stop in flight: one enters and the other gets InUse without hanging, even when the
+ * first entry drains the wake pipe before the second observes it. */
+static void *enter_on_thread(void *result_out) {
+    *(int64_t *)result_out = entry_code(0);
+    return NULL;
+}
+
+static void two_entries_wait_for_one_stop(void) {
+    terminal_on_input(0);
+    const struct termios original = settings_of(STDIN_FILENO);
+    enter();
+    leave();
+    /* First: two threads both waiting on one stop in flight, woken by one wake byte. */
+    atomic_store(&input_waits, 0);
+    sigset_t caller;
+    REQUIRE(blorp_terminal_claim_blocked(&caller) == BLORP_TERMINAL_IDLE, "expected IDLE");
+    blorp_terminal.stopping = 1;
+    blorp_terminal_release_blocked(BLORP_TERMINAL_IDLE, &caller);
+    int64_t first_code = -1, second_code = -1;
+    pthread_t first_thread, second_thread;
+    REQUIRE(pthread_create(&first_thread, NULL, enter_on_thread, &first_code) == 0, "pthread_create first");
+    REQUIRE(pthread_create(&second_thread, NULL, enter_on_thread, &second_code) == 0, "pthread_create second");
+    while (atomic_load(&input_waits) < 2) {
+        (void)poll(NULL, 0, 1);
+    }
+    REQUIRE(blorp_terminal_claim_blocked(&caller) == BLORP_TERMINAL_IDLE, "expected IDLE before wake");
+    blorp_terminal.stopping = 0;
+    blorp_terminal_wake();
+    blorp_terminal_release_blocked(BLORP_TERMINAL_IDLE, &caller);
+    REQUIRE(pthread_join(first_thread, NULL) == 0 && pthread_join(second_thread, NULL) == 0, "pthread_join");
+    REQUIRE((first_code == 0 && second_code == IN_USE_CODE) || (first_code == IN_USE_CODE && second_code == 0),
+            "expected one entry to succeed and the other to receive InUse");
+    leave();
+    /* Second: lost-wake window where the wake pipe stays empty after another entry takes the terminal. */
+    atomic_store(&input_waits, 0);
+    REQUIRE(blorp_terminal_claim_blocked(&caller) == BLORP_TERMINAL_IDLE, "expected IDLE for lost-wake");
+    blorp_terminal.stopping = 1;
+    blorp_terminal_release_blocked(BLORP_TERMINAL_IDLE, &caller);
+    int64_t third_code = -1;
+    pthread_t third_thread;
+    REQUIRE(pthread_create(&third_thread, NULL, enter_on_thread, &third_code) == 0, "pthread_create third");
+    while (atomic_load(&input_waits) < 1) {
+        (void)poll(NULL, 0, 1);
+    }
+    REQUIRE(blorp_terminal_claim_blocked(&caller) == BLORP_TERMINAL_IDLE, "expected IDLE before takeover");
+    blorp_terminal.stopping = 0;
+    (void)blorp_terminal_drain_wake();
+    blorp_terminal_release_blocked(BLORP_TERMINAL_HELD, &caller);
+    REQUIRE(pthread_join(third_thread, NULL) == 0, "pthread_join third");
+    REQUIRE(third_code == IN_USE_CODE, "second waiter did not recheck and observe InUse on empty wake pipe");
+    REQUIRE(blorp_terminal_claim_blocked(&caller) == BLORP_TERMINAL_HELD, "expected HELD");
+    blorp_terminal_release_blocked(BLORP_TERMINAL_IDLE, &caller);
+    REQUIRE(is_as(STDIN_FILENO, &original), "terminal settings changed");
+}
+
 /* ---- the cases ---- */
 
 struct terminal_case {
@@ -2532,6 +2616,8 @@ static const struct terminal_case CASES[] = {
     {"bell_with_no_flag_keeps_waiting", bell_with_no_flag_keeps_waiting},
     {"mouse_exit_drains_in_flight_report", mouse_exit_drains_in_flight_report},
     {"print_before_screen_exit", print_before_screen_exit},
+    {"child_running_refuses_all_three_scopes", child_running_refuses_all_three_scopes},
+    {"two_entries_wait_for_one_stop", two_entries_wait_for_one_stop},
 };
 
 int main(int argc, char **argv) {

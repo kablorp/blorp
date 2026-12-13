@@ -1,0 +1,127 @@
+-- process.output cancelled in a FIFO-synchronized first: race kills its child
+-- and grandchild process group, and a first: deadline returns Timeout cleanly.
+import:
+    files/read: read_text
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    first: First(Finished, Timeout)
+    list: get
+    path: Path, to_path
+    process: Exit(Cancelled), OutputError(Unsuccessful), capture, command, output
+    time: milliseconds
+
+
+private func run_sh(sh: Path, dir: Path, script: String) -> String:
+    match capture(command(sh, ["-c", script, "sh", dir.to_string()])):
+        Ok(captured): captured.stdout
+        Err(error): "err:${error}"
+
+
+private func run_output_child(sh: Path, dir: Path) -> String:
+    script = "sleep 60 & g=$!; printf '%s %s\\n' \"$$\" \"$g\" > \"$1/pids\"; echo ready > \"$1/ready\"; wait"
+
+    match output(command(sh, ["-c", script, "sh", dir.to_string()])):
+        Err(Unsuccessful(captured)):
+            if captured.exit == Cancelled:
+                print("output cancelled")
+            else:
+                print("unexpected exit")
+
+            "cancelled"
+        Ok(_):
+            print("unexpected ok")
+            "ok"
+        Err(error):
+            print("unexpected error: ${error}")
+            "err"
+
+
+private func wait_ready(dir: Path) -> String:
+    match "${dir}/ready".to_path():
+        Err(error):
+            "path:${error}"
+        Ok(ready):
+            match read_text(ready):
+                Ok(text): text
+                Err(error): "read:${error}"
+
+
+private func run_sleep_output(sh: Path) -> String:
+    match output(command(sh, ["-c", "sleep 60"])):
+        Err(Unsuccessful(captured)):
+            if captured.exit == Cancelled:
+                "cancelled"
+            else:
+                "unexpected"
+        _:
+            "unexpected"
+
+
+private func verify_output(sh: Path, dir: Path) -> Result[Void, TemporaryDirectoryError]:
+    made = run_sh(sh, dir, "mkfifo \"$1/ready\"")
+
+    winner = first:
+        run_output_child(sh, dir)
+        wait_ready(dir)
+
+    match winner:
+        Finished(text):
+            if text == "ready\n":
+                print("winner ready")
+            else:
+                print("unexpected winner: ${text}")
+        Timeout:
+            print("unexpected timeout")
+
+    check_script =
+        |read c g < "$1/pids"
+        |i=0
+        |while [ "$i" -lt 100 ]; do
+        |    if ! kill -0 "$c" 2>/dev/null && ! kill -0 "$g" 2>/dev/null; then
+        |        printf 'group dead'
+        |        exit 0
+        |    fi
+        |    sleep 0.02
+        |    i=$((i + 1))
+        |done
+        |kill -9 "$c" "$g" 2>/dev/null || true
+        |printf 'still alive'
+
+    print(run_sh(sh, dir, check_script))
+
+    deadline_outcome = first:
+        timeout(milliseconds(20))
+        run_sleep_output(sh)
+
+    match deadline_outcome:
+        Timeout: print("timeout")
+        Finished(text): print("unexpected finished: ${text}")
+
+    Ok(void)
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, FileRead, FileWrite, Process:
+        match (get(arguments, 1), "/bin/sh".to_path()):
+            (Some(text), Ok(sh)):
+                match text.to_path():
+                    Err(error):
+                        print("${error}")
+                        2
+                    Ok(parent):
+                        match with_temporary_directory(
+                            parent,
+                            "output-cancelled",
+                            func(dir: Path) -> Result[Void, TemporaryDirectoryError]: verify_output(
+                                sh,
+                                dir
+                            ),
+                            pure func(error: TemporaryDirectoryError) -> TemporaryDirectoryError: error
+                        ):
+                            Ok(_):
+                                0
+                            Err(error):
+                                print("${error}")
+                                1
+            _:
+                print("missing directory")
+                2

@@ -46,6 +46,7 @@ PROCESS_HELPERS_RUNTIME: String =
         |#include <poll.h>
         |#include <pthread.h>
         |#include <signal.h>
+        |#include <sys/resource.h>
         |#include <sys/types.h>
         |#include <sys/stat.h>
         |#include <sys/wait.h>
@@ -63,7 +64,7 @@ PROCESS_HELPERS_RUNTIME: String =
         |    BLORP_PROCESS_EXIT_SPAN = 256,
         |    BLORP_PROCESS_EXITED = 0,
         |    BLORP_PROCESS_SIGNALED = 1,
-        |    BLORP_PROCESS_TIMED_OUT = 2
+        |    BLORP_PROCESS_CANCELLED = 2
         |};
         |enum {
         |    BLORP_PROCESS_TAG_SPAN = 16,
@@ -85,7 +86,7 @@ PROCESS_HELPERS_RUNTIME: String =
         |}
         |/* Every Exit code and error code is checked here, before any reply carries it. */
         |int64_t blorp_process_exit(int kind, int value) {
-        |    if (kind < BLORP_PROCESS_EXITED || kind > BLORP_PROCESS_TIMED_OUT || value < 0 ||
+        |    if (kind < BLORP_PROCESS_EXITED || kind > BLORP_PROCESS_CANCELLED || value < 0 ||
         |        value >= BLORP_PROCESS_EXIT_SPAN) {
         |        blorp_process_defect("an Exit outside the codes the library decodes");
         |    }
@@ -195,6 +196,14 @@ PROCESS_HELPERS_RUNTIME: String =
         |    struct blorp_process_dispositions saved;
         |};
         |struct blorp_process_interrupts blorp_process_interrupt_swap;
+        |/* The soft descriptor limit before blorp_blocking_start raised it: recorded once before
+        | * any fiber or helper exists, read-only afterwards, and restored in every forked child. */
+        |struct rlimit blorp_process_original_nofile;
+        |int blorp_process_restore_nofile = 0;
+        |void blorp_process_record_nofile(struct rlimit original) {
+        |    blorp_process_original_nofile = original;
+        |    blorp_process_restore_nofile = 1;
+        |}
         |/* A timeout counts only time the host is awake, since no child runs while it sleeps.
         | * Linux's CLOCK_MONOTONIC stops during suspend; Darwin's keeps counting, and its
         | * CLOCK_UPTIME_RAW stops. */
@@ -289,6 +298,18 @@ PROCESS_LAUNCH_RUNTIME: String =
         |        return errno;
         |    }
         |    return 0;
+        |}
+        |/* Whether `cancel` is readable, without reading it: the blocking pool drains it. */
+        |static int blorp_process_cancelled(int cancel) {
+        |    if (cancel < 0) {
+        |        return 0;
+        |    }
+        |    struct pollfd watched = {cancel, POLLIN, 0};
+        |    int found;
+        |    do {
+        |        found = poll(&watched, 1, 0);
+        |    } while (found < 0 && errno == EINTR);
+        |    return found > 0 && (watched.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
         |}
         |/* Whether an inherited "NAME=value" entry has a name the command sets or removes. */
         |static int blorp_process_overridden(const char *inherited, struct blorp_string *const changes[],
@@ -439,6 +460,9 @@ PROCESS_LAUNCH_RUNTIME: String =
         |static void blorp_process_child_tail(int failure, int report, const char *directory,
         |                                     char *const arguments[], char *const environment[]) {
         |    int stage = BLORP_PROCESS_STAGE_SETUP;
+        |    if (failure == 0 && blorp_process_restore_nofile) {
+        |        (void)setrlimit(RLIMIT_NOFILE, &blorp_process_original_nofile);
+        |    }
         |    if (failure == 0 && directory != NULL) {
         |        stage = BLORP_PROCESS_STAGE_DIRECTORY;
         |        failure = chdir(directory) == 0 ? 0 : errno;
@@ -613,7 +637,10 @@ private CAPTURE_BODY: String =
         |        return BLORP_PROCESS_ERROR;
         |    }
         |    if (timeout_ms == 0) {
-        |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_TIMED_OUT, 0), "", 0, "", 0);
+        |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_CANCELLED, 0), "", 0, "", 0);
+        |    }
+        |    if (blorp_process_cancelled(cancel)) {
+        |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_CANCELLED, 0), "", 0, "", 0);
         |    }
         |    failure = blorp_process_check_waitable();
         |    if (failure != 0) {
@@ -627,7 +654,7 @@ private CAPTURE_BODY: String =
         |    int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1}, stdin_pipe[2] = {-1, -1};
         |    int report[2] = {-1, -1};
         |    struct blorp_pipe_guard guard;
-        |    int guarded = 0, timed_out = 0, number = 0, status = 0;
+        |    int guarded = 0, timed_out = 0, cancelled = 0, number = 0, status = 0;
         |    int64_t now = 0, deadline = 0;
         |    pid_t child = -1;
         |    out.bytes = blorp_memory_allocate(BLORP_PROCESS_READ_CHUNK);
@@ -709,10 +736,10 @@ private CAPTURE_BODY: String =
         |    int reported[2] = {0, 0};
         |    size_t received = 0;
         |    while (number == 0) {
-        |        struct pollfd ready[4];
+        |        struct pollfd ready[5];
         |        nfds_t watched = 0;
-        |        const int watched_fds[] = {out.descriptor, err.descriptor, in.descriptor, report[0]};
-        |        for (size_t index = 0; index < 4; index++) {
+        |        const int watched_fds[] = {out.descriptor, err.descriptor, in.descriptor, report[0], cancel};
+        |        for (size_t index = 0; index < 5; index++) {
         |            if (watched_fds[index] >= 0) {
         |                ready[watched].fd = watched_fds[index];
         |                ready[watched].events = index == 2 ? POLLOUT : POLLIN;
@@ -726,6 +753,7 @@ private CAPTURE_BODY: String =
         |            number = errno;
         |            break;
         |        }
+        |        int cancel_fired = 0;
         |        for (nfds_t index = 0; number == 0 && index < watched; index++) {
         |            if (ready[index].revents == 0) {
         |                continue;
@@ -736,8 +764,11 @@ private CAPTURE_BODY: String =
         |                number = blorp_process_read_available(&err, 0);
         |            } else if (ready[index].fd == in.descriptor) {
         |                number = blorp_process_write_available(&in);
-        |            } else {
+        |            } else if (ready[index].fd == report[0]) {
         |                number = blorp_process_read_report(&report[0], reported, &received);
+        |            } else if (cancel >= 0 && ready[index].fd == cancel &&
+        |                       (ready[index].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        |                cancel_fired = 1;
         |            }
         |        }
         |        siginfo_t observed;
@@ -761,6 +792,10 @@ private CAPTURE_BODY: String =
         |        }
         |        if (received != 0 && (exited || report[0] < 0)) {
         |            blorp_process_defect("a partial exec report");
+        |        }
+        |        if (!exited && cancel_fired) {
+        |            cancelled = 1;
+        |            break;
         |        }
         |        number = blorp_process_now(&now);
         |        if (number == 0 && !exited && timed && now >= deadline) {
@@ -802,14 +837,16 @@ private CAPTURE_BODY: String =
         |    }
         |    blorp_process_release_launch(&launch);
         |    int64_t ended = 0;
-        |    if (timed_out) {
-        |        ended = blorp_process_exit(BLORP_PROCESS_TIMED_OUT, 0);
+        |    if (cancelled) {
+        |        ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |    } else if (timed_out) {
+        |        ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
         |    } else if (WIFSIGNALED(status)) {
         |        ended = blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status));
         |    } else {
         |        ended = blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
         |    }
-        |    if (failure == 0 && (timed_out || WIFSIGNALED(status))) {
+        |    if (failure == 0 && (timed_out || cancelled || WIFSIGNALED(status))) {
         |        out.used = blorp_process_complete_length(out.bytes, out.used);
         |        err.used = blorp_process_complete_length(err.bytes, err.used);
         |    }
@@ -831,13 +868,14 @@ private CAPTURE_BODY: String =
         |
 
 
--- The emitter supplies the String-list C type from its existing typed key.
--- The reply is the Exit code as decimal text, then stdout, then stderr.
-pure func process_capture_runtime(list_type: String) -> String:
+-- Shared by process.capture and process.capture_command (ProcessCaptureSupport):
+-- the output/input helpers, reply builder, and cancellable capture core.
+-- External linkage so native_jobs.brp and both wrappers can call them.
+pure func process_capture_support_runtime(list_type: String) -> String:
     "\n"
         .concat(CAPTURE_SUPPORT)
         .concat(
-            "static uint8_t blorp_process_reply(${list_type} *captured,int64_t ended,const char *out,size_t out_length,const char *err,size_t err_length){\n"
+            "uint8_t blorp_process_reply(${list_type} *captured,int64_t ended,const char *out,size_t out_length,const char *err,size_t err_length){\n"
         )
         .concat(
             "char text[BLORP_PROCESS_EXIT_TEXT];\nconst int length=snprintf(text,sizeof text,\"%lld\",(long long)ended);\nif(length<0||(size_t)length>=sizeof text){blorp_process_defect(\"an Exit code too long for its text\");}\n"
@@ -848,9 +886,33 @@ pure func process_capture_runtime(list_type: String) -> String:
         .concat(list_slot_store("result", "2", "blorp_string_from_bytes(err,(int64_t)err_length)"))
         .concat("\n*captured=result;\nreturn BLORP_PROCESS_OK;\n}\n")
         .concat(
-            "uint8_t blorp_process_capture(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,int64_t timeout_ms,${list_type} *captured,int64_t *error){\n"
+            "uint8_t blorp_process_capture_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,int64_t timeout_ms,${list_type} *captured,int64_t *error,int cancel){\n"
         )
         .concat(CAPTURE_BODY)
+
+
+pure func process_capture_wrapper_runtime(list_type: String) -> String:
+    "uint8_t blorp_process_capture(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,int64_t timeout_ms,${list_type} *captured,int64_t *error){\n".concat(
+        "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,timeout_ms,captured,error,-1);\n}\n"
+    )
+
+
+pure func process_capture_command_runtime(list_type: String) -> String:
+    "uint8_t blorp_process_capture_command_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error,int cancel){\n"
+        .concat(
+            "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,-1,captured,error,cancel);\n}\n"
+        )
+        .concat(
+            "uint8_t blorp_process_capture_command(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error){\n"
+        )
+        .concat(
+            "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,-1,captured,error,-1);\n}\n"
+        )
+
+
+-- Combined support + process.capture wrapper, for process_suite.brp.
+pure func process_capture_runtime(list_type: String) -> String:
+    process_capture_support_runtime(list_type).concat(process_capture_wrapper_runtime(list_type))
 
 
 -- What run needs beside the launch helpers: the counted swap of the caller's two
@@ -926,6 +988,10 @@ private RUN_BODY: String =
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
+        |    if (blorp_process_cancelled(cancel)) {
+        |        *ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |        return BLORP_PROCESS_OK;
+        |    }
         |    failure = blorp_process_check_waitable();
         |    if (failure != 0) {
         |        *error = failure;
@@ -935,7 +1001,7 @@ private RUN_BODY: String =
         |        blorp_process_prepare(program, argument_strings, environment_strings);
         |    struct blorp_process_dispositions caller;
         |    int report[2] = {-1, -1};
-        |    int entered = 0, held = 0, status = 0;
+        |    int entered = 0, held = 0, run_claimed = 0, cancelled = 0, status = 0;
         |    pid_t child = -1;
         |    int number = blorp_process_pipe(report);
         |    if (number == 0) {
@@ -949,8 +1015,9 @@ private RUN_BODY: String =
         |        (void)blorp_console_flush_stream(stdout);
         |        (void)fflush(stderr);
         |        blorp_process_fork_lock_write();
-        |        held = blorp_terminal_observe() != BLORP_TERMINAL_IDLE;
-        |        if (!held) {
+        |        run_claimed = blorp_terminal_begin_run();
+        |        held = !run_claimed;
+        |        if (run_claimed) {
         |            number = blorp_process_enter_interrupts(&caller);
         |            entered = number == 0;
         |        }
@@ -974,12 +1041,51 @@ private RUN_BODY: String =
         |                                 launch.argv, launch.envp);
         |    }
         |    (void)blorp_process_close(&report[1]);
-        |    if (number == 0) {
+        |    int reported[2] = {0, 0};
+        |    size_t received = 0;
+        |    if (number == 0 && cancel >= 0) {
+        |        for (;;) {
+        |            siginfo_t observed;
+        |            memset(&observed, 0, sizeof observed);
+        |            if (waitid(P_PID, (id_t)child, &observed, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        |                if (errno == EINTR) {
+        |                    continue;
+        |                }
+        |                number = errno;
+        |                break;
+        |            }
+        |            if (observed.si_pid == child) {
+        |                break;
+        |            }
+        |            struct pollfd ready[2] = {{cancel, POLLIN, 0}, {report[0], POLLIN, 0}};
+        |            const nfds_t watched = report[0] >= 0 ? 2 : 1;
+        |            const int found = poll(ready, watched, BLORP_PROCESS_POLL_MS);
+        |            if (found < 0 && errno != EINTR) {
+        |                number = errno;
+        |                break;
+        |            }
+        |            if (found > 0 && watched > 1 && ready[1].revents != 0) {
+        |                number = blorp_process_read_report(&report[0], reported, &received);
+        |                if (number != 0 || received == sizeof reported) {
+        |                    break;
+        |                }
+        |            }
+        |            if (found > 0 && (ready[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        |                /* WNOWAIT reserves child's PID until waitpid; kill only child, never its group. */
+        |                number = blorp_process_signal(child, 0);
+        |                cancelled = 1;
+        |                break;
+        |            }
+        |        }
+        |    }
+        |    if (child > 0) {
         |        pid_t waited;
         |        do {
         |            waited = waitpid(child, &status, 0);
         |        } while (waited < 0 && errno == EINTR);
-        |        number = waited == child ? 0 : errno;
+        |        if (waited != child && number == 0) {
+        |            number = errno;
+        |        }
         |    }
         |    if (entered) {
         |        int unbalanced = 0;
@@ -993,11 +1099,12 @@ private RUN_BODY: String =
         |        }
         |        number = number != 0 ? number : problem;
         |    }
+        |    if (run_claimed) {
+        |        blorp_terminal_end_run();
+        |    }
         |    /* The child is gone and the descriptor is nonblocking, so one read takes the report or
         |     * finds none, and a descriptor an unrelated fork inherited cannot hold the call. */
-        |    int reported[2] = {0, 0};
-        |    size_t received = 0;
-        |    if (number == 0) {
+        |    if (number == 0 && report[0] >= 0 && received < sizeof reported) {
         |        number = blorp_process_read_report(&report[0], reported, &received);
         |    }
         |    (void)blorp_process_close(&report[0]);
@@ -1013,8 +1120,12 @@ private RUN_BODY: String =
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
         |    }
-        |    *ended = WIFSIGNALED(status) ? blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status))
-        |                                 : blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
+        |    if (cancelled) {
+        |        *ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
+        |    } else {
+        |        *ended = WIFSIGNALED(status) ? blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status))
+        |                                     : blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
+        |    }
         |    return BLORP_PROCESS_OK;
         |}
         |
@@ -1026,9 +1137,15 @@ pure func process_run_runtime(list_type: String) -> String:
     "\n"
         .concat(RUN_SUPPORT)
         .concat(
-            "uint8_t blorp_process_run(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,int64_t *ended,int64_t *error){\n"
+            "uint8_t blorp_process_run_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,int64_t *ended,int64_t *error,int cancel){\n"
         )
         .concat(RUN_BODY)
+        .concat(
+            "uint8_t blorp_process_run(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,int64_t *ended,int64_t *error){\n"
+        )
+        .concat(
+            "return blorp_process_run_cancellable(program,arguments,directory,environment,ended,error,-1);\n}\n"
+        )
 
 
 -- The first absolute PATH entry, valid as UTF-8, that holds a regular file of

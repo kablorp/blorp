@@ -1468,7 +1468,7 @@ blocking helper thread: the fiber waits and the others run, so one fiber's
 its fiber without a helper. When several fibers' waits end together, they
 resume in an order drawn at random. A block's fibers each
 run to their first wait before its pure tasks start. The console's reads,
-`terminal.read_input` and `process.run` take the console one fiber at a time,
+`terminal.read_input` and `terminal.run` take the console one fiber at a time,
 in the order they asked, so two fibers never split each other's lines.
 `debug.log` writes in place, from pure code too, since pure tasks run off the
 fibers. While a block's fibers are live, no impure code runs outside them,
@@ -1662,9 +1662,29 @@ func poll(step: Duration) -> Int:
 
 `cancelled()` is impure, needs no permission, and returns `False` off a fiber.
 Cancellation also reaches tasks in nested blocks; a nested `first:` without
-a winner returns `Timeout`. A winner already chosen keeps its result. A
-branch that computes without waiting, or waits in a native that cannot yet
-be cancelled, can delay the whole block past its deadline.
+a winner returns `Timeout`. A winner already chosen keeps its result.
+
+`first:` with `timeout(...)` is how deadlines are written across Blorp (replacing
+per-command timeouts such as the removed `Command.timeout`). When a branch is
+cancelled, each blocking native has a defined outcome (and process launches
+start no child in a task that is already cancelled):
+
+| Native | When cancelled |
+| --- | --- |
+| `process.capture` | Kills the child's process group, drains already-buffered output (dropping up to three trailing bytes of a cut-off UTF-8 character), and returns `Ok({ exit = Cancelled, ... })`. In an already-cancelled task, starts no child and returns `Ok({ exit = Cancelled, stdout = "", stderr = "" })`. |
+| `process.output` | Same kill and cancellation rules as `capture`, returning `Err(Unsuccessful(captured))` with `captured.exit == Cancelled`. |
+| `terminal.run` | Kills only the child's own PID (leaving grandchildren and the shared process group untouched) and returns `Ok(RunExit.Cancelled)`. In an already-cancelled task, starts no child and returns `Ok(RunExit.Cancelled)`. |
+| `console/read_line.read_line`, `console/read_exact.read_exact` | Return `Ok(None)` (end of input) when cancelled while waiting or while another task holds console admission, keeping any partial input for the next reader. Input already buffered when admission is free is still delivered. |
+| `terminal.read_input` | Returns `NothingYet` without consuming pending bytes or wake events; if cancelled after bytes or a `Resumed`/`Resized` event arrived, restores them so nothing is lost. |
+| Non-regular file reads in `files/read` (`read_text`, `read_bytes`, `fold_lines`, `read_chunk` on pipes, FIFOs, terminals, character devices, sockets) | End at the cut without adding a cancellation error, dropping any cut-off trailing UTF-8 character at the cut: `read_text` returns `Ok` of the whole characters read so far, `read_bytes` returns `Ok` of the bytes read so far, `fold_lines` folds the completed lines plus any unfinished line and stops, and `read_chunk` returns `Ok(None)`. |
+| `time.sleep`, `time.sleep_until` | Wake immediately and return `Void`. |
+| `network/tcp.with_connection`, `network/tcp.receive` | `with_connection` fails with `ConnectError.Cancelled` (passed to `on_error`) if connecting must wait; `receive` returns `Ok(Received.Cancelled)` when nothing is buffered (`Chunk` and `EndOfInput` already buffered are delivered first). |
+| Other blocking natives (`print`, `print_error`, `console/output` writes and `flush`, regular-file reads, file writes and directory operations, `network/tcp.send`, `network/tcp.discard_input`, terminal scope entry/leave, `audio` waits) | Not cancellable: each runs to completion (or its own timeout, for `send` and `discard_input`). |
+
+A branch that computes without waiting, or waits in a non-cancellable native,
+can delay the whole block past its deadline. Children launched by a program with
+fiber blocks (`process.capture`, `process.output`, `terminal.run`) have their
+soft `RLIMIT_NOFILE` restored to the program's starting soft limit.
 
 `first: Int = 5` remains an ordinary binding; `if first:`, `while first:`,
 `for item in first:` and `match second < first:` read the ordinary name in
@@ -1748,8 +1768,10 @@ of 8 MiB, which sets each stack's size:
   each waiting job, a program with fiber blocks raises its soft limit on open
   files to its hard limit when it starts (on macOS, to `kern.maxfilesperproc` at
   most), and more fibers can wait on a `capture` at once than macOS's default
-  soft limit of 256 would hold. The processes it starts inherit the raised soft
-  limit. A helper that still cannot start stops the program with "error: cannot
+  soft limit of 256 would hold. Each child process it launches
+  (`process.capture`, `process.output`, `terminal.run`) has its soft
+  `RLIMIT_NOFILE` restored to the program's starting soft limit. A helper that
+  still cannot start stops the program with "error: cannot
   start a blocking helper: pipe failed: Too many open files" ("Landing 4c
   results", `FIBERS_PLAN.md`'s "5c1 results").
 
@@ -2352,7 +2374,8 @@ func main() -> Int:
   back, or `Err(on_error(error))` when they cannot take it: `InputNotATerminal`
   when standard input is a pipe or a file, `OutputNotATerminal` when a
   full-screen scope's standard output is not a terminal, `InUse` inside another
-  terminal scope, and `OtherOs(errno)` otherwise. Each `TerminalError` reads as
+  terminal scope, `ChildRunning` while another task's `terminal.run` child is
+  using the terminal, and `OtherOs(errno)` otherwise. Each `TerminalError` reads as
   text. Raw mode is the settings the scope found with line buffering, echo,
   IEXTEN, IXON and ICRNL off; signals and output processing stay, so `print`'s
   LF still starts a line. What the program printed before the scope stays on the
@@ -2393,8 +2416,10 @@ Terminal gotchas:
   with it, a fault's message included. Redirect standard error to keep it:
   `./game 2> errors.log`.
 - Leave the scope before `terminal.run`, which refuses inside it with
-  `TerminalHeld`, since the child would get the raw terminal.
-  `exit_interrupted` gives the terminal back itself.
+  `TerminalHeld`, since the child would get the raw terminal. Conversely,
+  entering any terminal scope while another task's `terminal.run` child is
+  running refuses with `ChildRunning`. `exit_interrupted` gives the terminal
+  back itself.
 - Leaving discards keys typed and not yet read, so they never reach the shell.
   On a normal exit from `with_screen_modes` with mouse or focus reporting on,
   leave writes the disable sequences while still in raw mode and drains input

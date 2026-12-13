@@ -1395,6 +1395,61 @@ static int job_cancel_reaches_read(void) {
     return 0;
 }
 
+/* read_input discard returns Typed bytes in FIFO order ahead of later pending bytes (ringing wake), restores Resumed
+ * and Resized flags, replaces the reply with NothingYet without leaking, and a pre-cancelled read_input leaves
+ * pending bytes and event flags untouched. */
+static int read_input_discard_returns_typed_and_events(void) {
+    assert(blorp_process_pipe(blorp_terminal.wake) == 0);
+    for (int end = 0; end < 2; end++) {
+        const int flags = fcntl(blorp_terminal.wake[end], F_GETFL);
+        assert(flags >= 0 && fcntl(blorp_terminal.wake[end], F_SETFL, flags | O_NONBLOCK) == 0);
+    }
+    /* Seed `pending` with later bytes "cd\n" by reading line 1 of "first\ncd\n". */
+    feed_text("first\ncd\n");
+    expect_line_text("first\n");
+    /* Discard Typed("ab"): must prepend "ab" ahead of "cd\n", ring wake, and return NothingYet. */
+    bytes_list reply = bytes_of("ab\0", 3);
+    reply->values[2] = BLORP_TERMINAL_TYPED;
+    blorp_terminal_read_input_discard(&reply);
+    assert(reply->length == 1 && reply->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    blorp_list_drop_0_b(reply);
+    assert(blorp_terminal_drain_wake() == 1);
+    /* Pre-cancelled read_input must leave pending bytes and flags untouched. */
+    int cancel[2];
+    assert(pipe(cancel) == 0 && write(cancel[1], "c", 1) == 1);
+    atomic_store(&blorp_terminal.resumed_pending, 1);
+    atomic_store(&blorp_terminal.resized_pending, 1);
+    bytes_list cancelled_reply = NULL;
+    int64_t error = 0;
+    assert(blorp_terminal_read_input_cancellable(1000000000, &cancelled_reply, &error, cancel[0]) == BLORP_FS_SUCCEEDED);
+    assert(cancelled_reply->length == 1 && cancelled_reply->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    assert(atomic_load(&blorp_terminal.resumed_pending) == 1 && atomic_load(&blorp_terminal.resized_pending) == 1);
+    blorp_list_drop_0_b(cancelled_reply);
+    assert(close(cancel[0]) == 0 && close(cancel[1]) == 0);
+    atomic_store(&blorp_terminal.resumed_pending, 0);
+    atomic_store(&blorp_terminal.resized_pending, 0);
+    /* Reading next line must receive "abcd\n" in exact FIFO order. */
+    expect_line_text("abcd\n");
+    /* Discard Resumed and Resized: each restores its pending flag and rings wake. */
+    const uint8_t resumed_byte = BLORP_TERMINAL_RESUMED;
+    bytes_list resumed = bytes_of(&resumed_byte, 1);
+    blorp_terminal_read_input_discard(&resumed);
+    assert(resumed->length == 1 && resumed->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    assert(atomic_load(&blorp_terminal.resumed_pending) == 1 && blorp_terminal_drain_wake() == 1);
+    blorp_list_drop_0_b(resumed);
+    atomic_store(&blorp_terminal.resumed_pending, 0);
+    const uint8_t resized_byte = BLORP_TERMINAL_RESIZED;
+    bytes_list resized = bytes_of(&resized_byte, 1);
+    blorp_terminal_read_input_discard(&resized);
+    assert(resized->length == 1 && resized->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    assert(atomic_load(&blorp_terminal.resized_pending) == 1 && blorp_terminal_drain_wake() == 1);
+    blorp_list_drop_0_b(resized);
+    atomic_store(&blorp_terminal.resized_pending, 0);
+    (void)blorp_process_close(&blorp_terminal.wake[0]);
+    (void)blorp_process_close(&blorp_terminal.wake[1]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     if (strcmp(argv[1], "sigpipe_disposition_default") == 0) {
@@ -1518,6 +1573,8 @@ int main(int argc, char **argv) {
         failed = high_cancel_descriptor();
     } else if (strcmp(name, "job_cancel_reaches_read") == 0) {
         failed = job_cancel_reaches_read();
+    } else if (strcmp(name, "read_input_discard_returns_typed_and_events") == 0) {
+        failed = read_input_discard_returns_typed_and_events();
     }
     return blorp_memory_finish(failed);
 }

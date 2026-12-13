@@ -3,6 +3,7 @@ import:
         SystemOperation(
             CurrentDirectory,
             ProcessCapture,
+            ProcessCaptureCommand,
             ProcessRun,
             ProcessFindProgram,
             ProcessFault,
@@ -95,7 +96,9 @@ import:
     ./process:
         PROCESS_HELPERS_RUNTIME,
         PROCESS_LAUNCH_RUNTIME,
-        process_capture_runtime,
+        process_capture_support_runtime,
+        process_capture_wrapper_runtime,
+        process_capture_command_runtime,
         process_run_runtime,
         PROCESS_FIND_PROGRAM_RUNTIME,
         PROCESS_FAULT_RUNTIME,
@@ -189,6 +192,7 @@ pure func system_symbol(operation: SystemOperation) -> String:
     match operation:
         CurrentDirectory: "blorp_system_current_directory"
         ProcessCapture: "blorp_process_capture"
+        ProcessCaptureCommand: "blorp_process_capture_command"
         ProcessRun: "blorp_process_run"
         ProcessFindProgram: "blorp_process_find_program"
         ProcessFault: "blorp_process_fault"
@@ -282,12 +286,22 @@ record SoftFailureCodes {
 }
 
 
+-- What a cancelled launch returns without starting a child: capture's
+-- three-element reply with empty output, or run's Exit code alone.
+fixed union LaunchCancelledReply:
+    CaptureCancelled
+    RunCancelled
+
+
 -- The kinds of blocking job that never count against the cap.
 union UncappedJob:
     Unbounded -- may wait without bound, and runs to its end
     -- Its body, which waits beside the cancel, is this C function, defined beside
     -- its native in the fragment every program that calls it emits.
     Cancellable(String)
+    -- capture, capture_command and run: cancellable while waiting, and start
+    -- nothing once cancelled, returning the reply LaunchCancelledReply names.
+    Launch(String, LaunchCancelledReply)
 
 
 -- A file read's job body. It calls the pool to leave the cap, so only a program
@@ -328,10 +342,17 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
         TerminalReadInput:
             Blocking(Uncapped(Cancellable("blorp_terminal_read_input_cancellable")))
-        -- They may wait without bound and nothing cancels them yet (landing 5
-        -- makes capture and run cancellable). Fault and exit_interrupted write
-        -- to standard error and output, which can block.
-        ProcessCapture | ProcessRun | ProcessFault | ProcessExitInterrupted:
+        -- Process launches: cancellable while waiting, and start nothing once cancelled.
+        ProcessCapture:
+            Blocking(Uncapped(Launch("blorp_process_capture_cancellable", CaptureCancelled)))
+        ProcessCaptureCommand:
+            Blocking(
+                Uncapped(Launch("blorp_process_capture_command_cancellable", CaptureCancelled))
+            )
+        ProcessRun:
+            Blocking(Uncapped(Launch("blorp_process_run_cancellable", RunCancelled)))
+        -- Fault and exit_interrupted write to standard error and output, which can block.
+        ProcessFault | ProcessExitInterrupted:
             Blocking(Uncapped(Unbounded))
         ConsoleWrite | ConsoleWriteError | ConsoleFlush:
             Blocking(Uncapped(Unbounded))
@@ -388,10 +409,9 @@ union ConsoleUse:
     -- reading: what the console buffered stays for the next reader
     -- (FIBERS_PLAN.md, "Natives in a cancelled task").
     ConsoleRead(CancelledReply)
-    -- A terminal run, whose job cannot see a cancel, and whose call waits
-    -- through blorp_task_run_console_launch: it waits for admission whatever a
-    -- cancel does, and runs to its end, until 5f makes run cancellable with a
-    -- result of its own.
+    -- A terminal run, whose job is Launch (system_job), and whose call waits
+    -- through blorp_task_run_console_launch: a cancel ends its wait for
+    -- admission, and in a cancelled task it starts no child.
     ConsoleLaunch
 
 
@@ -412,7 +432,7 @@ pure func console_use(operation: SystemOperation) -> ConsoleUse:
             ConsoleRead(NothingYetByte)
         ProcessRun:
             ConsoleLaunch
-        CurrentDirectory | ProcessCapture | ProcessFindProgram | ProcessFault | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
+        CurrentDirectory | ProcessCapture | ProcessCaptureCommand | ProcessFindProgram | ProcessFault | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
             NotConsoleUser
         FsReadText | FsReadBytes | FsWriteText | FsWriteBytes | FsEntryKind | FsListDirectory | FsCreateDirectory | FsCreateDirectories:
             NotConsoleUser
@@ -433,7 +453,7 @@ pure func call_returns(operation: SystemOperation) -> Bool:
     match operation:
         ProcessFault:
             False
-        CurrentDirectory | ProcessCapture | ProcessRun | ProcessFindProgram | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
+        CurrentDirectory | ProcessCapture | ProcessCaptureCommand | ProcessRun | ProcessFindProgram | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
             True
         FsReadText | FsReadBytes | FsWriteText | FsWriteBytes | FsEntryKind | FsListDirectory | FsCreateDirectory | FsCreateDirectories:
             True
@@ -461,6 +481,7 @@ fixed union SharedFragment:
     StdoutExit
     ProcessHelpers
     ProcessLaunch
+    ProcessCaptureSupport
     ClockHelpers
     WaitOutcomes
     Readiness
@@ -483,6 +504,7 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
     StdoutExit,
     ProcessHelpers,
     ProcessLaunch,
+    ProcessCaptureSupport,
     ClockHelpers,
     WaitOutcomes,
     Readiness,
@@ -500,13 +522,14 @@ SHARED_FRAGMENTS: List[SharedFragment] = [
 ]
 
 
-pure func shared_fragment_runtime(fragment: SharedFragment) -> String:
+pure func shared_fragment_runtime(fragment: SharedFragment, lists: NativeListTypes) -> String:
     match fragment:
         FsHelpers: FS_HELPERS_RUNTIME
         SigpipeGuard: SIGPIPE_GUARD_RUNTIME
         StdoutExit: STDOUT_EXIT_RUNTIME
         ProcessHelpers: PROCESS_HELPERS_RUNTIME
         ProcessLaunch: PROCESS_LAUNCH_RUNTIME
+        ProcessCaptureSupport: process_capture_support_runtime(lists.strings)
         WaitOutcomes: WAIT_OUTCOMES_RUNTIME
         Readiness: READINESS_RUNTIME
         SocketWait: SOCKET_WAIT_RUNTIME
@@ -565,14 +588,28 @@ private TCP_WAITING_SHARED: List[SharedFragment] = [
 ]
 
 
+private PROCESS_CAPTURE_SHARED: List[SharedFragment] = [
+    FsHelpers,
+    SigpipeGuard,
+    ProcessHelpers,
+    ProcessLaunch,
+    ProcessCaptureSupport
+]
+
+
 pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> SystemRuntime:
     match operation:
         CurrentDirectory:
             { fragment = SYSTEM_CURRENT_DIRECTORY_RUNTIME, shared = [FsHelpers] }
         ProcessCapture:
             {
-                fragment = process_capture_runtime(lists.strings),
-                shared = [FsHelpers, SigpipeGuard, ProcessHelpers, ProcessLaunch]
+                fragment = process_capture_wrapper_runtime(lists.strings),
+                shared = PROCESS_CAPTURE_SHARED
+            }
+        ProcessCaptureCommand:
+            {
+                fragment = process_capture_command_runtime(lists.strings),
+                shared = PROCESS_CAPTURE_SHARED
             }
         ProcessRun:
             {

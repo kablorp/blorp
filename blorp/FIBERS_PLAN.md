@@ -2001,6 +2001,104 @@ cleanly from it.
   cancelled read that runs its body while admission is held, which stops
   with the line lock's refusal.
 
+#### 5f results (2026-12-13, branch `codex/5f-cancellable-natives`)
+
+Implemented in two independently multi-reviewed code commits over 5e2
+(`dae1327fe772a43941b9749680006405f00da96d`):
+- `f3b90d9f761f6b92c7a66cb9170b3ece10240048`: blocking-pool withdrawal and
+  cancellation replies across `capture`/`capture_command`/`run`, non-regular
+  file reads (`read_text`, `read_bytes`, `next_lines`, `read_chunk`), and
+  console/terminal reads; child soft `RLIMIT_NOFILE` restoration; seed-compatible
+  5-parameter `process.capture_command` beside 6-parameter `process.capture`
+  (kept until 5s); `RunExit.Cancelled` and `run_command.brp:run_status` handling;
+  all three `TERMINAL_INPUT_PLAN.md` obligations (`TerminalError.ChildRunning`
+  across `with_raw_mode`/`with_alternate_screen`/`with_screen_modes`, 10 ms
+  stop-waiter recheck, and `read_input` discard holding console admission via
+  `BLORP_TASK_WAIT_INPUT_JOB` -> `BLORP_TASK_WAIT_INPUT_FINISH` + nested
+  `simulate` `deferred_holder`); 4 runtime/e2e bite checks verified and reverted;
+  `TERMINAL_INPUT_CEILING` adjusted `142,450 -> 143,260` (+810 compile allocs
+  from new `terminal.brp` variants/docs).
+- `f14a50942cd82283180d554a3ef85be14c830180`: removed `Command.timeout`,
+  `encode_timeout_ms`, `TIMED_OUT_KIND`, `BLORP_PROCESS_TIMED_OUT`, and
+  `Exit.TimedOut` in favor of `Exit.Cancelled` and `first:` + `timeout(...)`;
+  fixed `time.sleep_until` busy-spin/hang on cancellation (verified under
+  `simulate` by `first/sleep_until_cancelled`); migrated the test driver
+  (`Makefile` `$(STACK_PROBE_FLAG)`, `driver.brp` `Clock` permissions,
+  `harness.brp` `capture_within`, `components.brp`, `selection.brp`,
+  `test_bootstrap.sh`) and all test suites to `first:` deadlines while keeping
+  every direct-C probe's inner `alarm()`; updated `blorp/README.md` (cancelling-
+  natives table), `blorp/standard_library/README.md`, and
+  `blorp/PROCESS_DECISIONS.md`.
+
+**Official self-compile cost (`dae1327fe` -> `f14a50942`, `--rounds 3 --stage2`).**
+Measured on macOS arm64 (`Darwin 25.6.0`, Apple clang `21.0.0`, `-O2`, pinned seed
+`43e2a3e1f6f4`), serialized with no competing builds:
+
+| Metric | Base (`dae1327fe`) | Candidate (`f14a50942`) | Change | Ceiling |
+| --- | ---: | ---: | ---: | --- |
+| Fixed-input allocations | 16,787,738 | 16,787,739 | +0.0000% | <= +0.01% |
+| Fixed-input peak heap (B) | 237,570,934 | 237,580,219 | +0.0039% | <= +0.01% |
+| Fixed-input instructions (median of 3) | 16,790,636,368 | 16,799,269,438 | +0.0514% | ±0.15% |
+| Own-source allocations | 16,787,738 | 16,806,653 | +0.1127% | reported |
+| Own-source peak heap (B) | 237,570,933 | 237,901,422 | +0.1391% | reported |
+| Own-source instructions (median of 3) | 16,788,289,001 | 16,811,610,657 | +0.1389% | reported |
+| Stage-2 allocations | 16,787,738 | 16,787,738 | +0.0000% | reported |
+| Stage-2 peak heap (B) | 237,570,937 | 237,570,937 | +0.0000% | reported |
+| Stage-2 instructions (median of 3) | 16,842,981,513 | 16,846,098,305 | +0.0185% | reported |
+
+- **Output identity:** fixed-input C differs (`e5bc3cb63dba8cde` vs
+  `b5afdc4986c62564`) exclusively in the expected `process`, `terminal`, and
+  `console` runtime fragments emitted for the compiler's own `run_command.brp`
+  and `lsp_command.brp`; stage-2 fixed-input C is byte-identical
+  (`e5bc3cb63dba8cde`).
+- **Individual instruction samples:**
+  - fixed-input base: `16,817,768,481`, `16,789,705,214`, `16,790,636,368`;
+    candidate: `16,802,144,074`, `16,794,700,895`, `16,799,269,438`.
+  - own-source base: `16,781,728,423`, `16,798,088,026`, `16,788,289,001`;
+    candidate: `16,814,061,262`, `16,811,026,813`, `16,811,610,657`.
+  - stage-2 base: `16,855,825,486`, `16,832,765,481`, `16,842,981,513`;
+    candidate: `16,863,080,920`, `16,846,098,305`, `16,846,016,158`.
+
+```sh
+blorp/scripts/self-compile-cost \
+  dae1327fe772a43941b9749680006405f00da96d \
+  f14a50942cd82283180d554a3ef85be14c830180 \
+  --rounds 3 --stage2 --output build/5f-cancellable-natives/cost
+```
+
+Raw samples, emitted C, and `report.txt` remain under
+`build/5f-cancellable-natives/cost/`.
+
+**Final line counts over `dae1327fe` (at `f14a50942`, reported separately):**
+- **Production (`blorp/Makefile`, `blorp/grammar.ebnf`, `blorp/src/`, `blorp/standard_library/*.brp`):**
+  `+574 / -218` (**net `+356`**, 17 files — within the `+400` estimate and
+  `+440` ceiling).
+- **Tests (`blorp/test/`):** `+2,735 / -862` (**net `+1,873`**, 72 files, vs
+  the `+850` / `+870` sketch target in the table above; covers direct-C
+  withdrawal/admission/discard-ordering tests, 10 new `first/` E2E fixtures,
+  and full suite migration to `first:` deadlines; necessary correctness-test
+  growth, uncompressed).
+- **Docs (`README.md`, `standard_library/README.md`, `PROCESS_DECISIONS.md`):**
+  `+147 / -87` (**net `+60`**, 3 files) prior to recording these results.
+
+**Validation & Reviews:**
+- **macOS (`f14a50942`):** `make -C blorp format-check` PASS; `make -C blorp test`
+  **5,452 `[PASS]`**, 0 fail, 0 leaks (`build/5f-cancellable-natives/5f2-full-test-r2.log`);
+  `make -C blorp test-runtime-tsan` **94 `[PASS]`**, 0 fail, 0 races
+  (`build/5f-cancellable-natives/5f2-tsan-r2.log`);
+  `bash blorp/test/test_bootstrap/test_bootstrap.sh` **44 `[PASS]`**, 0 fail.
+- **Linux CI (`./scripts/ci f14a50942`, `build/ci/20261213-132319-f14a50942cd8-before-kEm9`):**
+  Ubuntu 26.04.1 arm64, seed `43e2a3e1f6f4`, all three before-landing jobs
+  passed on the first run:
+  - `linux-arm64-clang` (Ubuntu clang 21.1.8): **4,643 `[PASS]`**, 0 fail (`293 s`).
+  - `linux-arm64-gcc` (GCC 15.2.0): **4,643 `[PASS]`**, 0 fail (`313 s`).
+  - `tsan` (Ubuntu clang 21.1.8 ThreadSanitizer): **94 `[PASS]`**, 0 fail (`210 s`).
+- **Pre-commit reviews:** Both 5f-1 (`f3b90d9f7`) and 5f-2 (`f14a50942`) received
+  two independent reviews (code/soundness + ergonomics/spec/docs) with Round-2
+  blocker verification; all blockers and should-fixes resolved and approved.
+  **5f is complete and ready** on `codex/5f-cancellable-natives` (no main merge
+  or remote push yet); 5g (`concurrently`) follows.
+
 **5g. `concurrently`.**
 - **Contents:** `concurrent_list.brp`, which its fixtures import; the labels
   and their restriction; `FiberMap` and `FiberEach`; the C fan-out with one

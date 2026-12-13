@@ -1,0 +1,148 @@
+-- While one fiber runs terminal.run, another fiber attempting any terminal
+-- scope (with_raw_mode, with_alternate_screen, with_screen_modes) fails with
+-- TerminalError.ChildRunning, and is no longer refused once the child ends.
+import:
+    files/read: read_text
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    list: get
+    path: Path, to_path
+    process: capture, command
+    terminal:
+        PLAIN_SCREEN_MODES,
+        RunExit(Cancelled, Exited, Signaled),
+        Terminal,
+        TerminalError(ChildRunning, InUse, InputNotATerminal, OtherOs, OutputNotATerminal),
+        run,
+        terminal_command,
+        with_alternate_screen,
+        with_raw_mode,
+        with_screen_modes
+
+
+private func run_sh(sh: Path, dir: Path, script: String) -> String:
+    match capture(command(sh, ["-c", script, "sh", dir.to_string()])):
+        Ok(captured): captured.stdout
+        Err(error): "err:${error}"
+
+
+private pure func error_name(error: TerminalError) -> String:
+    match error:
+        InputNotATerminal: "InputNotATerminal"
+        OutputNotATerminal: "OutputNotATerminal"
+        InUse: "InUse"
+        ChildRunning: "ChildRunning"
+        OtherOs(number): "OtherOs(${number})"
+
+
+private pure func keep_error(error: TerminalError) -> TerminalError:
+    error
+
+
+private func noop_body(_: Terminal) -> Result[String, TerminalError]:
+    Ok("entered")
+
+
+private func check_all_three() -> String:
+    raw_result = match with_raw_mode(noop_body, keep_error):
+        Ok(text): text
+        Err(error): error_name(error)
+
+    alt_result = match with_alternate_screen(noop_body, keep_error):
+        Ok(text): text
+        Err(error): error_name(error)
+
+    modes_result = match with_screen_modes(PLAIN_SCREEN_MODES, noop_body, keep_error):
+        Ok(text): text
+        Err(error): error_name(error)
+
+    "${raw_result} ${alt_result} ${modes_result}"
+
+
+-- macOS tcgetattr on /dev/null returns ENODEV (19) instead of ENOTTY.
+private ENODEV: Int = 19
+
+
+private pure func after_status(result: Result[String, TerminalError]) -> String:
+    match result:
+        Ok(_):
+            "allowed"
+        Err(InputNotATerminal):
+            "allowed"
+        Err(OutputNotATerminal):
+            "allowed"
+        Err(ChildRunning):
+            "ChildRunning"
+        Err(InUse):
+            "InUse"
+        Err(OtherOs(number)):
+            if number == ENODEV:
+                "allowed"
+            else:
+                "OtherOs(${number})"
+
+
+private func check_after_three() -> String:
+    raw_result = after_status(with_raw_mode(noop_body, keep_error))
+    alt_result = after_status(with_alternate_screen(noop_body, keep_error))
+    modes_result = after_status(with_screen_modes(PLAIN_SCREEN_MODES, noop_body, keep_error))
+    "${raw_result} ${alt_result} ${modes_result}"
+
+
+private func probe_while_running(sh: Path, started: Path, release: Path) -> String:
+    seen = read_text(started)
+    during = check_all_three()
+    released = capture(command(sh, ["-c", "printf go > \"$1\"", "sh", release.to_string()]))
+    during
+
+
+private func verify_child_running(sh: Path, dir: Path) -> Result[Void, TemporaryDirectoryError]:
+    made = run_sh(sh, dir, "mkfifo \"$1/started\" \"$1/release\"")
+
+    match ("${dir}/started".to_path(), "${dir}/release".to_path()):
+        (Ok(started), Ok(release)):
+            child_script = "echo started > \"$1/started\"; cat \"$1/release\" >/dev/null"
+
+            concurrent:
+                ran = run(terminal_command(sh, ["-c", child_script, "sh", dir.to_string()]))
+                during = probe_while_running(sh, started, release)
+
+            print("during: ${during}")
+            print("after: ${check_after_three()}")
+
+            match ran:
+                Ok(Exited(code)): print("run: Exited(${code})")
+                Ok(Signaled(sig)): print("run: Signaled(${sig})")
+                Ok(Cancelled): print("run: Cancelled")
+                Err(error): print("run: Err(${error})")
+        _:
+            print("bad paths")
+
+    Ok(void)
+
+
+func main(arguments: List[String]) -> Int:
+    allow Console, FileRead, FileWrite, Process, Terminal:
+        match (get(arguments, 1), "/bin/sh".to_path()):
+            (Some(text), Ok(sh)):
+                match text.to_path():
+                    Err(error):
+                        print("${error}")
+                        2
+                    Ok(parent):
+                        match with_temporary_directory(
+                            parent,
+                            "child-running",
+                            func(dir: Path) -> Result[Void, TemporaryDirectoryError]: verify_child_running(
+                                sh,
+                                dir
+                            ),
+                            pure func(error: TemporaryDirectoryError) -> TemporaryDirectoryError: error
+                        ):
+                            Ok(_):
+                                0
+                            Err(error):
+                                print("${error}")
+                                1
+            _:
+                print("missing directory")
+                2

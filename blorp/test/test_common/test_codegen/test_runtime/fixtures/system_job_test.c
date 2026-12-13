@@ -184,6 +184,51 @@ CASE(process_find_program) {
     }
     blorp_string_release(name);
 }
+static probe_strings empty_strings(void) {
+    probe_strings result = blorp_memory_allocate(sizeof *result);
+    assert(result != NULL);
+    atomic_init(&result->references, 1);
+    result->length = 0;
+    result->capacity = 0;
+    return result;
+}
+static probe_strings one_string(const char *text) {
+    probe_strings result = blorp_memory_allocate(sizeof *result + sizeof *result->values);
+    assert(result != NULL);
+    atomic_init(&result->references, 1);
+    result->length = 1;
+    result->capacity = 1;
+    result->values[0] = text_of(text);
+    return result;
+}
+CASE(process_capture_command) {
+    (void)directory;
+    struct blorp_string *sh = text_of("sh"), *program = NULL;
+    int64_t error = 0;
+    assert(blorp_process_find_program(sh, &program, &error));
+    probe_strings arguments = blorp_memory_allocate(sizeof *arguments + 2 * sizeof *arguments->values);
+    assert(arguments != NULL);
+    atomic_init(&arguments->references, 1);
+    arguments->length = 2;
+    arguments->capacity = 2;
+    arguments->values[0] = text_of("-c");
+    arguments->values[1] = text_of("cat");
+    probe_strings empty = empty_strings();
+    probe_strings input = one_string("hello-capture-command");
+    probe_strings captured = NULL;
+    const uint8_t ok = blorp_process_capture_command_call(program, arguments, empty, empty, input, &captured, &error);
+    note_status(ok, error);
+    if (ok) {
+        note(" ");
+        note_strings(captured);
+        blorp_list_drop_0_s(captured);
+    }
+    blorp_list_drop_0_s(input);
+    blorp_list_drop_0_s(empty);
+    blorp_list_drop_0_s(arguments);
+    blorp_string_release(program);
+    blorp_string_release(sh);
+}
 CASE(fs_read_text) {
     struct blorp_string *path = path_in(directory, "r.txt"), *missing = path_in(directory, "none.txt"), *value = NULL;
     int64_t error = 0;
@@ -461,10 +506,10 @@ struct case_entry {
 };
 #define ENTRY(name) {#name, case_##name}
 static const struct case_entry cases[] = {
-    ENTRY(current_directory), ENTRY(process_find_program), ENTRY(fs_read_text), ENTRY(fs_read_bytes), ENTRY(fs_write),
-    ENTRY(fs_entry_kind), ENTRY(fs_list_directory), ENTRY(fs_change_tree), ENTRY(fs_create_temporary_directory),
-    ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write), ENTRY(console_read_line), ENTRY(console_read_exact),
-    ENTRY(tcp)};
+    ENTRY(current_directory), ENTRY(process_find_program), ENTRY(process_capture_command), ENTRY(fs_read_text),
+    ENTRY(fs_read_bytes), ENTRY(fs_write), ENTRY(fs_entry_kind), ENTRY(fs_list_directory), ENTRY(fs_change_tree),
+    ENTRY(fs_create_temporary_directory), ENTRY(fs_reader), ENTRY(fs_writer), ENTRY(console_write),
+    ENTRY(console_read_line), ENTRY(console_read_exact), ENTRY(tcp)};
 
 /* ---- on a fiber ------------------------------------------------------------------------------------------------- */
 
@@ -580,6 +625,117 @@ static void withdrawn_receive(void *argument) {
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
 }
+static void withdrawn_read_text(void *argument) {
+    (void)argument;
+    struct blorp_string *path = text_of("/dev/null");
+    struct blorp_string *text = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_fs_read_text_call(path, &text, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(text->length == 0);
+    blorp_string_release(text);
+    blorp_string_release(path);
+}
+static void withdrawn_read_bytes(void *argument) {
+    (void)argument;
+    struct blorp_string *path = text_of("/dev/null");
+    probe_bytes bytes = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_fs_read_bytes_call(path, &bytes, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    blorp_string_release(path);
+}
+static void withdrawn_read_chunk(void *argument) {
+    (void)argument;
+    int pipe_fds[2];
+    assert(pipe(pipe_fds) == 0);
+    probe_bytes bytes = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_fs_read_chunk_call(pipe_fds[0], &bytes, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+    assert(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0);
+}
+static void withdrawn_next_lines_with(const char *carried_text) {
+    int pipe_fds[2];
+    assert(pipe(pipe_fds) == 0);
+    struct blorp_string *carried = text_of(carried_text);
+    probe_strings lines = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_fs_next_lines_call(pipe_fds[0], carried, &lines, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    if (carried_text[0] != '\0') {
+        assert(lines->length == 1 && lines->values[0]->length == (int64_t)strlen(carried_text) &&
+               memcmp(lines->values[0]->bytes, carried_text, strlen(carried_text)) == 0);
+    } else {
+        assert(lines->length == 0);
+    }
+    blorp_list_drop_0_s(lines);
+    blorp_string_release(carried);
+    assert(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0);
+}
+static void withdrawn_next_lines_carried(void *argument) {
+    (void)argument;
+    withdrawn_next_lines_with("partial-line");
+}
+static void withdrawn_next_lines_empty(void *argument) {
+    (void)argument;
+    withdrawn_next_lines_with("");
+}
+static void withdrawn_capture_command(void *argument) {
+    (void)argument;
+    struct blorp_string *program = text_of("/bin/sh");
+    probe_strings empty = empty_strings();
+    probe_strings captured = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_process_capture_command_call(program, empty, empty, empty, empty, &captured, &error) == BLORP_PROCESS_OK);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(captured->length == 3 && strcmp(captured->values[0]->bytes, "512") == 0 &&
+           captured->values[1]->length == 0 && captured->values[2]->length == 0);
+    blorp_list_drop_0_s(captured);
+    blorp_list_drop_0_s(empty);
+    blorp_string_release(program);
+}
+static void withdrawn_run(void *argument) {
+    (void)argument;
+    struct blorp_string *program = text_of("/bin/sh");
+    probe_strings empty = empty_strings();
+    int64_t ended = -1, error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_process_run_call(program, empty, empty, empty, &ended, &error) == BLORP_PROCESS_OK);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(ended == blorp_process_exit(BLORP_PROCESS_CANCELLED, 0));
+    blorp_list_drop_0_s(empty);
+    blorp_string_release(program);
+}
+
+static void launch_when_cancelled_starts_no_helper(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    assert(self != NULL);
+    self->cancelled = 1;
+    struct blorp_string *program = text_of("/bin/sh");
+    probe_strings empty = empty_strings();
+    probe_strings captured = NULL;
+    int64_t ended = -1, error = 0;
+    assert(blorp_process_capture_command_call(program, empty, empty, empty, empty, &captured, &error) == BLORP_PROCESS_OK);
+    assert(captured->length == 3 && strcmp(captured->values[0]->bytes, "512") == 0 &&
+           captured->values[1]->length == 0 && captured->values[2]->length == 0);
+    assert(blorp_process_run_call(program, empty, empty, empty, &ended, &error) == BLORP_PROCESS_OK);
+    assert(ended == blorp_process_exit(BLORP_PROCESS_CANCELLED, 0));
+    assert(atomic_load(&helpers_started) == 0);
+    blorp_list_drop_0_s(captured);
+    blorp_list_drop_0_s(empty);
+    blorp_string_release(program);
+}
 
 /* A send runs to its end (FIBERS_PLAN.md, "Cancellation"): a cancel does not reach it, and the peer hears it. */
 static void cancelled_send(void *argument) {
@@ -677,6 +833,137 @@ static int admission_wait_cancelled(void) {
     return blorp_memory_finish(0);
 }
 
+struct discard_branch {
+    struct blorp_task task;
+    int reader;
+    uint8_t ok;
+    probe_bytes reply;
+};
+static int discard_writer;
+static void discard_branch_run(void *argument) {
+    struct discard_branch *const self = argument;
+    if (self->reader) {
+        int64_t error = 0;
+        self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
+        assert(!blorp_race_claim(&self->task));
+        return;
+    }
+    assert(write(discard_writer, "hello", 5) == 5);
+    for (;;) {
+        blorp_kernel_lock(&blorp_inbox.lock);
+        const int completed = blorp_inbox.queued.head != NULL;
+        blorp_kernel_unlock(&blorp_inbox.lock);
+        if (completed) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        nanosleep(&pause, NULL);
+    }
+    assert(blorp_race_claim(&self->task));
+}
+static int read_input_completed_then_cancelled(void) {
+    alarm(CONSOLE_ALARM_SECONDS);
+    int input[2];
+    assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
+    discard_writer = input[1];
+    struct discard_branch branches[2] = {{.reader = 1}, {.reader = 0}};
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &branches[0].task, discard_branch_run, &branches[0]);
+    blorp_scope_start(&race.scope, &branches[1].task, discard_branch_run, &branches[1]);
+    assert(blorp_race_wait(&race) == 1);
+    assert(branches[0].ok == BLORP_FS_SUCCEEDED && branches[0].reply->length == 1);
+    assert(branches[0].reply->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    blorp_list_drop_0_b(branches[0].reply);
+    probe_bytes recovered = NULL;
+    int64_t error = 0;
+    assert(blorp_terminal_read_input(0, &recovered, &error) == BLORP_FS_SUCCEEDED);
+    assert(recovered->length == 6 && memcmp(recovered->values, "hello", 5) == 0);
+    assert(recovered->values[5] == BLORP_TERMINAL_TYPED);
+    blorp_list_drop_0_b(recovered);
+    assert(close(discard_writer) == 0);
+    return blorp_memory_finish(0);
+}
+
+struct discard_order_waiter {
+    struct blorp_task task;
+    uint8_t ok;
+    probe_bytes line;
+};
+static void discard_order_read_line(void *argument) {
+    struct discard_order_waiter *const self = argument;
+    /* Wait until the raced read_input holds console admission so read_line queues behind it. */
+    while (blorp_admission.holder == NULL) blorp_task_sleep(&self->task, 0);
+    int64_t error = 0;
+    self->ok = blorp_console_read_line_call(&self->line, &error);
+}
+struct discard_order_race {
+    struct discard_branch branches[2];
+    struct discard_order_waiter *waiter;
+};
+static void discard_order_reader(void *argument) {
+    struct discard_branch *const self = argument;
+    int64_t error = 0;
+    self->ok = blorp_terminal_read_input_call(SECOND, &self->reply, &error);
+    assert(!blorp_race_claim(&self->task));
+}
+static void discard_order_canceller(void *argument) {
+    struct discard_order_race *const state = argument;
+    /* Wait until the sibling read_line task has queued for admission behind our read_input. */
+    while (blorp_admission.waiting.head == NULL) blorp_task_sleep(&state->branches[1].task, 0);
+    assert(blorp_admission.holder == &state->branches[0].task);
+    assert(state->branches[0].task.wait == BLORP_TASK_WAIT_INPUT_JOB);
+    assert(blorp_admission.waiting.head == &state->waiter->task);
+    /* Feed "ab\n", wait until read_input's helper completes with Typed("ab\n") and enters the inbox,
+     * then feed "cd\n" and win the race (cancelling read_input before it resumes). Admission must stay
+     * held until read_input discards "ab\n" back to pending so the waiting read_line gets "ab\n" first. */
+    assert(write(discard_writer, "ab\n", 3) == 3);
+    for (;;) {
+        blorp_kernel_lock(&blorp_inbox.lock);
+        const int completed = blorp_inbox.queued.head == &state->branches[0].task;
+        blorp_kernel_unlock(&blorp_inbox.lock);
+        if (completed) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        nanosleep(&pause, NULL);
+    }
+    assert(blorp_admission.holder == &state->branches[0].task);
+    assert(blorp_admission.waiting.head == &state->waiter->task);
+    assert(write(discard_writer, "cd\n", 3) == 3);
+    assert(blorp_race_claim(&state->branches[1].task));
+}
+static void discard_order_run_race(void *argument) {
+    struct discard_order_race *const state = argument;
+    struct blorp_race race;
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &state->branches[0].task, discard_order_reader, &state->branches[0]);
+    blorp_scope_start(&race.scope, &state->branches[1].task, discard_order_canceller, state);
+    assert(blorp_race_wait(&race) == 1);
+}
+static int read_input_discard_preserves_order_for_waiting_read_line(void) {
+    alarm(CONSOLE_ALARM_SECONDS);
+    int input[2];
+    assert(pipe(input) == 0 && dup2(input[0], STDIN_FILENO) == STDIN_FILENO && close(input[0]) == 0);
+    discard_writer = input[1];
+    struct discard_order_waiter waiter = {0};
+    struct discard_order_race racing = {.branches = {{.reader = 1}, {.reader = 0}}, .waiter = &waiter};
+    struct blorp_task race_task;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &race_task, discard_order_run_race, &racing);
+    blorp_scope_start(&scope, &waiter.task, discard_order_read_line, &waiter);
+    blorp_scope_wait(&scope);
+    assert(racing.branches[0].ok == BLORP_FS_SUCCEEDED && racing.branches[0].reply->length == 1);
+    assert(racing.branches[0].reply->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    assert(waiter.ok == BLORP_FS_SUCCEEDED && waiter.line->length == 3 && memcmp(waiter.line->values, "ab\n", 3) == 0);
+    probe_bytes second_line = NULL;
+    int64_t error = 0;
+    assert(blorp_console_read_line(&second_line, &error) == BLORP_FS_SUCCEEDED);
+    assert(second_line->length == 3 && memcmp(second_line->values, "cd\n", 3) == 0);
+    blorp_list_drop_0_b(racing.branches[0].reply);
+    blorp_list_drop_0_b(waiter.line);
+    blorp_list_drop_0_b(second_line);
+    assert(close(discard_writer) == 0);
+    return blorp_memory_finish(0);
+}
+
 /* Runs `body` as a task, and then the strict leak check. */
 static int on_a_fiber(void (*body)(void *argument)) {
     struct blorp_task task;
@@ -694,8 +981,21 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
     if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
     if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_text") == 0) return on_a_fiber(withdrawn_read_text);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_bytes") == 0) return on_a_fiber(withdrawn_read_bytes);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_chunk") == 0) return on_a_fiber(withdrawn_read_chunk);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_next_lines_carried") == 0) return on_a_fiber(withdrawn_next_lines_carried);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_next_lines_empty") == 0) return on_a_fiber(withdrawn_next_lines_empty);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_capture_command") == 0) return on_a_fiber(withdrawn_capture_command);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_run") == 0) return on_a_fiber(withdrawn_run);
+    if (argc == 2 && strcmp(argv[1], "launch_when_cancelled_starts_no_helper") == 0)
+        return on_a_fiber(launch_when_cancelled_starts_no_helper);
     if (argc == 2 && strcmp(argv[1], "cancelled_send") == 0) return on_a_fiber(cancelled_send);
     if (argc == 2 && strcmp(argv[1], "admission_wait_cancelled") == 0) return admission_wait_cancelled();
+    if (argc == 2 && strcmp(argv[1], "read_input_completed_then_cancelled") == 0)
+        return read_input_completed_then_cancelled();
+    if (argc == 2 && strcmp(argv[1], "read_input_discard_preserves_order_for_waiting_read_line") == 0)
+        return read_input_discard_preserves_order_for_waiting_read_line();
     if (argc == 2 && strcmp(argv[1], "cases") == 0) {
         for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) printf("%s\n", cases[index].name);
         return 0;

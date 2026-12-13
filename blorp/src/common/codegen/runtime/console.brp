@@ -99,6 +99,7 @@ CONSOLE_FLUSH_RUNTIME: String =
 CONSOLE_INPUT_RUNTIME: String =
     raw
         |
+        |#include <poll.h>
         |#include <pthread.h>
         |#include <stdlib.h>
         |#include <string.h>
@@ -119,6 +120,14 @@ CONSOLE_INPUT_RUNTIME: String =
         |void blorp_console_broken(const char *rule){
         |fprintf(stderr,"error: console invariant broken: %s\n",rule);
         |abort();
+        |}
+        |/* Whether `cancel` is readable, without reading it. */
+        |int blorp_console_cancelled(int cancel){
+        |if(cancel<0)return 0;
+        |struct pollfd watched={cancel,POLLIN,0};
+        |int found;
+        |do found=poll(&watched,1,0); while(found<0&&errno==EINTR);
+        |return found>0&&(watched.revents&(POLLIN|POLLHUP|POLLERR))!=0;
         |}
         |/* Held for a whole read. An in-place read, with no fiber live, may wait for it. A cancellable read never may:
         |   console admission (choice 4) runs one console user's job at a time, through a wait a cancel will end, and a read
@@ -149,12 +158,29 @@ CONSOLE_INPUT_RUNTIME: String =
         |blorp_console_input.start+=count;
         |blorp_console_input.length-=count;
         |}
-        |/* A cancelled read's bytes, back into `pending`. It is empty, since a read waits only once it has taken all of it. */
+        |/* Prepends a cancelled read's bytes in front of `pending` (empty normally, or holding trailing bytes after simulate). */
         |void blorp_console_give_back(const uint8_t *bytes,size_t count){
-        |blorp_console_reserve(count);
-        |if(count>0)memcpy(blorp_console_input.pending,bytes,count);
+        |if(count==0)return;
+        |if(count>SIZE_MAX-blorp_console_input.length)abort();
+        |const size_t total=count+blorp_console_input.length;
+        |if(total>blorp_console_input.capacity){
+        |const size_t capacity=total<BLORP_CONSOLE_INPUT_STEP?BLORP_CONSOLE_INPUT_STEP:total;
+        |uint8_t *const grown=malloc(capacity);
+        |if(grown==NULL){
+        |fprintf(stderr,"error: cannot buffer standard input: malloc failed: %s\n",strerror(ENOMEM));
+        |abort();
+        |}
+        |memcpy(grown,bytes,count);
+        |if(blorp_console_input.length>0)memcpy(grown+count,blorp_console_input.pending+blorp_console_input.start,blorp_console_input.length);
+        |free(blorp_console_input.pending);
+        |blorp_console_input.pending=grown;
+        |blorp_console_input.capacity=capacity;
+        |}else{
+        |if(blorp_console_input.length>0)memmove(blorp_console_input.pending+count,blorp_console_input.pending+blorp_console_input.start,blorp_console_input.length);
+        |memcpy(blorp_console_input.pending,bytes,count);
+        |}
         |blorp_console_input.start=0;
-        |blorp_console_input.length=count;
+        |blorp_console_input.length=total;
         |}
         |enum blorp_console_fill_result {
         |    BLORP_CONSOLE_FILLED,      /* `pending` holds what one read(2) gave */
@@ -350,6 +376,7 @@ pure func terminal_read_input_runtime(byte_list_type: String) -> String:
     |/* Ready waits in a row whose read gave 0: a flushed key gives one, a hangup two. */
     |int empty_reads=0;
     |for(;;){
+    |if(blorp_console_cancelled(cancel))break;
     |(void)blorp_terminal_drain_wake();
     |if(atomic_exchange(&blorp_terminal.resumed_pending,0)){
     |atomic_store(&blorp_terminal.resized_pending,0);
@@ -378,5 +405,28 @@ pure func terminal_read_input_runtime(byte_list_type: String) -> String:
     |}
     |uint8_t blorp_terminal_read_input(int64_t nanoseconds,${byte_list_type} *reply,int64_t *error){
     |return blorp_terminal_read_input_cancellable(nanoseconds,reply,error,-1);
+    |}
+    |/* If a cancelled task's read_input completed before cancellation arrived, restores its bytes or event flag and
+    |   replaces *reply with NothingYet so no input is lost (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
+    |   Called while the task still holds console admission (BLORP_TASK_WAIT_INPUT_FINISH), so the line lock is free. */
+    |void blorp_terminal_read_input_discard(${byte_list_type} *reply){
+    |if((*reply)->length<=0)return;
+    |const uint8_t tag=(*reply)->values[(*reply)->length-1];
+    |if(tag==BLORP_TERMINAL_NOTHING_YET)return;
+    |if(tag==BLORP_TERMINAL_TYPED&&(*reply)->length>1){
+    |blorp_console_lock_line(0);
+    |blorp_console_give_back((*reply)->values,(size_t)(*reply)->length-1);
+    |blorp_console_unlock_line();
+    |blorp_terminal_wake();
+    |}else if(tag==BLORP_TERMINAL_RESUMED){
+    |blorp_terminal_mark_resumed();
+    |}else if(tag==BLORP_TERMINAL_RESIZED){
+    |blorp_terminal_mark_resized();
+    |}
+    |blorp_memory_release(*reply);
+    |${list_root_allocation(byte_list_type, "discarded", "1")}
+    |discarded->values[0]=BLORP_TERMINAL_NOTHING_YET;
+    |discarded->length=1;
+    |*reply=discarded;
     |}
     |

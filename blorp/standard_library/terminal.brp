@@ -24,6 +24,7 @@ import:
         Hashable,
         Stringable
     _launch:
+        CANCELLED_KIND,
         CONTAINS_NUL_TAG,
         DIRECTORY_FAILED_TAG,
         EXITED_KIND,
@@ -50,8 +51,8 @@ import:
 A child process specification for `run` on this terminal.
 
 Build one with `terminal_command`, then customize fields by record update.
-There is no `stdin` text and no timeout: the child shares the real stdin and
-runs until it exits or receives a signal.
+There is no `stdin` text: the child shares the real stdin. To bound how long
+`run` may wait, run it inside a `first:` block with `timeout(...)`.
 ---
 record TerminalCommand {
     -- The program's path; find_program searches PATH.
@@ -79,6 +80,8 @@ fixed union RunExit:
     Exited(Int)
     -- The signal number: Ctrl-C is Signaled(INTERRUPT_SIGNAL).
     Signaled(Int)
+    -- The task was cancelled, and the child was killed.
+    Cancelled
 
 
 ---
@@ -127,8 +130,7 @@ pure func terminal_command(program: Path, arguments: List[String]) -> TerminalCo
 -- The decoders below are public so that process_suite binds them to literal
 -- native codes; they are not part of the terminal API.
 --
--- What run's native sends; None is anything else, which the caller faults. The
--- native never sends the kind that means a timeout.
+-- What run's native sends; None is anything else, which the caller faults.
 pure func decode_run_exit(code: Int) -> Option[RunExit]:
     match code.split_exit_code():
         Some((kind, value)):
@@ -136,6 +138,8 @@ pure func decode_run_exit(code: Int) -> Option[RunExit]:
                 Some(Exited(value))
             else if kind == SIGNALED_KIND:
                 Some(Signaled(value))
+            else if (kind == CANCELLED_KIND).and(value == 0):
+                Some(Cancelled)
             else:
                 None
         None:
@@ -169,7 +173,11 @@ child runs, and a closed stdout pipe does not kill this process. `SIGINT` and
 the child (`Ok(Signaled(INTERRUPT_SIGNAL))`); callers running commands in a
 loop should stop and call `exit_interrupted`.
 
-Grandchildren left running by the child are not killed. Fails with
+Grandchildren left running by the child are not killed. If the task is cancelled
+while waiting, kills only the child's own PID (leaving grandchildren and the
+shared process group untouched) and returns `Ok(Cancelled)`; in a task already
+cancelled, starts no child and returns `Ok(Cancelled)` immediately. Deadlines
+use a `first:` block with `timeout(...)`. Fails with
 `TerminalHeld` inside a terminal scope, or `LaunchFailed(OtherOs(ECHILD))` if
 foreign code altered `SIGCHLD`.
 ---
@@ -250,6 +258,8 @@ fixed union TerminalError:
     OutputNotATerminal
     -- A scope already holds the terminal: one cannot start inside another.
     InUse
+    -- Another task's terminal.run child is using the terminal.
+    ChildRunning
     -- Any other errno, such as EIO in a process group whose shell has gone.
     OtherOs(Int)
 
@@ -306,7 +316,7 @@ union TerminalInput:
     -- may be split across two results, so keep an unfinished one and put it
     -- before the next result's bytes. Pasted text arrives as one large result.
     Typed(Bytes)
-    -- The timeout passed with nothing typed.
+    -- The timeout passed with nothing typed, or the calling task was cancelled.
     NothingYet
     -- The program was stopped and continued, and the screen may be blank:
     -- redraw everything. It carries no bytes; keys come with the next call.
@@ -364,6 +374,7 @@ private func native_terminal_size() -> Result[Int, Int]:
 private INPUT_NOT_A_TERMINAL_TAG: Int = 1
 private IN_USE_TAG: Int = 2
 private OUTPUT_NOT_A_TERMINAL_TAG: Int = 3
+private CHILD_RUNNING_TAG: Int = 4
 private MOUSE_CLICKS_BIT: Int = 2
 private MOUSE_DRAGS_BIT: Int = 4
 private MOUSE_MOTION_BIT: Int = 8
@@ -408,6 +419,8 @@ pure func decode_terminal_error(code: Int) -> TerminalError:
         InUse
     else if code == OUTPUT_NOT_A_TERMINAL_TAG:
         OutputNotATerminal
+    else if code == CHILD_RUNNING_TAG:
+        ChildRunning
     else:
         OtherOs(other_os_number(code))
 
@@ -458,6 +471,8 @@ implements Stringable for TerminalError:
                 "standard output is not a terminal; run the program without redirecting its output"
             InUse:
                 "a terminal scope already holds the terminal; use one terminal scope, since one cannot start inside another"
+            ChildRunning:
+                "a child started with terminal.run is using the terminal; wait for it to finish before entering a terminal scope"
             OtherOs(number):
                 "operating system error ${number} while taking the terminal"
 
@@ -469,8 +484,9 @@ while Ctrl-C, Ctrl-\ and Ctrl-Z still work.
 The terminal is restored when `body` returns and on every exit except `SIGKILL`
 and `SIGSTOP` (after which `reset` restores it). Leaving discards unread input.
 Started in the background (`./game &`) or continued with `bg`, the process
-stops until `fg`. Cannot nest inside another terminal scope, and `terminal.run`
-fails with `TerminalHeld` while active.
+stops until `fg`. Cannot nest inside another terminal scope (`InUse`), fails
+with `ChildRunning` while another task's `terminal.run` child is running, and
+`terminal.run` fails with `TerminalHeld` while active.
 ---
 func with_raw_mode(
     body: scoped (Terminal) -> Result[t, e],
@@ -484,7 +500,8 @@ Enters raw mode on the alternate screen with the cursor hidden and auto-wrap
 disabled for `body`.
 
 Restores the main screen, auto-wrap, cursor, and terminal modes on every exit
-and across Ctrl-Z/`fg`. Fails with `OutputNotATerminal` if stdout is redirected.
+and across Ctrl-Z/`fg`. Fails with `OutputNotATerminal` if stdout is redirected,
+and follows the same scope and `TerminalError` rules as `with_raw_mode`.
 ---
 func with_alternate_screen(
     body: scoped (Terminal) -> Result[t, e],
@@ -532,6 +549,8 @@ Waits up to `timeout` for raw terminal input.
 A zero `Duration` polls without blocking. Flushes stdout before waiting so
 drawn frames appear first, and shares the stdin buffer with `read_line` and
 `read_exact`. Enter arrives as byte 13; `Resumed` arrives first after Ctrl-Z/`fg`.
+If the calling task is cancelled, returns `NothingYet` without losing pending
+bytes or `Resumed`/`Resized` events.
 ---
 func read_input(terminal: Terminal, timeout: Duration) -> TerminalInput:
     match native_read_input(timeout.to_nanoseconds()):

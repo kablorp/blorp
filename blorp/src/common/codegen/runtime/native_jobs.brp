@@ -36,15 +36,16 @@ import:
         UncappedKind(UnboundedKind, CancellableKind),
         soft_failing_kind_fields,
         uncapped_kind_name
-    ./list: list_root_allocation
+    ./list: list_root_allocation, list_slot_store
     ./system:
         BlockingJob(Bounded, Uncapped, FileRead, FallibleUnbounded, FallibleCancellable),
         ConsoleUse(NotConsoleUser, ConsoleRead, ConsoleLaunch),
         CancelledReply(NoBytes, NothingYetByte),
-        FileReadBody,
+        FileReadBody(FileReadTextBody, FileReadBytesBody, FileNextLinesBody, FileReadChunkBody),
+        LaunchCancelledReply(CaptureCancelled, RunCancelled),
         NativeListTypes,
         SystemJob(InPlace, Blocking, Timer, ClockReading, TcpReceiveOnFiber),
-        UncappedJob(Unbounded, Cancellable),
+        UncappedJob(Unbounded, Cancellable, Launch),
         call_returns,
         console_use,
         file_read_body_symbol,
@@ -215,10 +216,14 @@ pure func native_job(native: CalledNative) -> Option[NativeJob]:
 
 private pure func job_kind(job: BlockingJob) -> String:
     match job:
-        Bounded: "BLORP_JOB_BOUNDED"
-        Uncapped(Unbounded) | FallibleUnbounded(_): uncapped_kind_name(UnboundedKind)
-        Uncapped(Cancellable(_)) | FallibleCancellable(_, _): uncapped_kind_name(CancellableKind)
-        FileRead(_): "BLORP_JOB_FILE_READ"
+        Bounded:
+            "BLORP_JOB_BOUNDED"
+        Uncapped(Unbounded) | FallibleUnbounded(_):
+            uncapped_kind_name(UnboundedKind)
+        Uncapped(Cancellable(_)) | Uncapped(Launch(_, _)) | FallibleCancellable(_, _):
+            uncapped_kind_name(CancellableKind)
+        FileRead(_):
+            "BLORP_JOB_FILE_READ"
 
 
 -- The line of a fallible job's `_call` that fails its native with `code`,
@@ -236,6 +241,27 @@ private pure func cancelled_reply_runtime(reply: CancelledReply, byte_list_type:
         NothingYetByte: ("1", "unread->values[0]=BLORP_TERMINAL_NOTHING_YET;unread->length=1;")
 
     "${list_root_allocation(byte_list_type, "unread", count)}${tag}*result_0=unread;return BLORP_FS_SUCCEEDED;"
+
+
+private pure func launch_cancelled_reply_runtime(reply: LaunchCancelledReply) -> String:
+    match reply:
+        CaptureCancelled:
+            "return blorp_process_reply(result_0,blorp_process_exit(BLORP_PROCESS_CANCELLED,0),\"\",0,\"\",0);"
+        RunCancelled:
+            "*result_0=blorp_process_exit(BLORP_PROCESS_CANCELLED,0);return BLORP_PROCESS_OK;"
+
+
+private pure func file_read_cancelled_reply_runtime(
+    body: FileReadBody,
+    lists: NativeListTypes
+) -> String:
+    match body:
+        FileReadTextBody:
+            "*result_0=blorp_string_from_bytes(\"\",0);return BLORP_FS_SUCCEEDED;"
+        FileReadBytesBody | FileReadChunkBody:
+            "${list_root_allocation(lists.bytes, "unread", "0")}*result_0=unread;return BLORP_FS_SUCCEEDED;"
+        FileNextLinesBody:
+            "if(argument_1->length>0){${list_root_allocation(lists.strings, "unread", "1")}${list_slot_store("unread", "0", "blorp_string_from_bytes(argument_1->bytes,argument_1->length)")}*result_0=unread;return BLORP_FS_SUCCEEDED;}${list_root_allocation(lists.strings, "unread", "0")}*result_0=unread;return BLORP_FS_SUCCEEDED;"
 
 
 -- The job's C: its struct, its run on a helper, and its `_call`. The run calls
@@ -274,7 +300,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     (body, cancel_unused) = match job.kind:
         Bounded | Uncapped(Unbounded) | FallibleUnbounded(_):
             ("${symbol}(${held.join(",")})", "(void)cancel;")
-        Uncapped(Cancellable(called)) | FallibleCancellable(called, _):
+        Uncapped(Cancellable(called)) | Uncapped(Launch(called, _)) | FallibleCancellable(called, _):
             ("${called}(${held.append("cancel").join(",")})", "")
         FileRead(called):
             (
@@ -282,19 +308,17 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
                 ""
             )
 
-    run = match job.console:
-        NotConsoleUser: "blorp_task_run_job(task,&self.job)"
-        ConsoleRead(_): "blorp_task_run_console_read(task,&self.job)"
-        ConsoleLaunch: "blorp_task_run_console_launch(task,&self.job)"
+    run = match (job.kind, job.console):
+        (Uncapped(Launch(_, _)), NotConsoleUser): "blorp_task_run_launch(task,&self.job)"
+        (_, ConsoleRead(NoBytes)): "blorp_task_run_console_read(task,&self.job)"
+        (_, ConsoleRead(NothingYetByte)): "blorp_task_run_console_input(task,&self.job)"
+        (_, ConsoleLaunch): "blorp_task_run_console_launch(task,&self.job)"
+        (_, NotConsoleUser): "blorp_task_run_job(task,&self.job)"
 
     -- A job answers each outcome of its wait in turn (FIBERS_PLAN.md,
-    -- "Cancellation"): for a console read, a cancel's that ended its wait for
-    -- admission, so its job never ran (system.brp's ConsoleRead), which it
-    -- answers with its cancelled reply; its run's; for one that fails softly, the
-    -- pool's finding no helper (BLOCKING_RUNTIME); and for a FallibleCancellable
-    -- one, a canceller's that withdrew it before a helper took it. A soft failure
-    -- goes to its native's error, the last out-parameter. A helper that cannot
-    -- start any other job stops the program.
+    -- "Cancellation"): a cancelled or withdrawn wait returns the native's
+    -- cancelled reply; a soft failure goes to its native's error, the last
+    -- out-parameter; and any unexpected outcome stops the program.
     error = "result_${pointees.length() - 1}"
     not_started = "outcome==BLORP_BLOCKING_NOT_STARTED"
     plain_kind = ".kind=${job.kind.job_kind()}"
@@ -302,12 +326,7 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
     -- The pool never withdraws a bounded or an unbounded job, so a wait of one
     -- that ends without its run breaks the pool's rule.
     runs_to_its_end = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a job that runs to its end ended its wait without its run\");"
-
-    -- A cancel may withdraw a cancellable job or a file read, but the scheduler's
-    -- cancel only signals one, which still ends its wait with its run. Landing 5f
-    -- withdraws, and maps the withdrawal to the native's own result
-    -- (FIBERS_PLAN.md, "Cancellation"). Until then a withdrawal is a broken rule.
-    withdrawable = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a cancel withdrew a job, which its call cannot answer before landing 5f\");"
+    must_complete = "if(outcome!=BLORP_BLOCKING_COMPLETED)blorp_blocking_broken(\"a withdrawable job ended its wait with an unexpected outcome\");"
 
     cancelled = match job.console:
         ConsoleRead(reply):
@@ -315,11 +334,36 @@ pure func native_job_runtime(job: NativeJob, lists: NativeListTypes) -> String:
         NotConsoleUser | ConsoleLaunch:
             []
 
+    read_input_discard = match job.console:
+        ConsoleRead(NothingYetByte):
+            [
+                "if(self.ok==BLORP_FS_SUCCEEDED&&task->cancelled)blorp_terminal_read_input_discard(result_0);",
+                "blorp_task_release_console_admission(task);"
+            ]
+        ConsoleRead(NoBytes) | NotConsoleUser | ConsoleLaunch:
+            []
+
     (kind_fields, outcomes) = match job.kind:
         Bounded | Uncapped(Unbounded):
             (plain_kind, [runs_to_its_end])
-        Uncapped(Cancellable(_)) | FileRead(_):
-            (plain_kind, [withdrawable])
+        Uncapped(Cancellable(_)):
+            (plain_kind, [must_complete].concat(read_input_discard))
+        Uncapped(Launch(_, reply)):
+            (
+                plain_kind,
+                [
+                    "if(outcome==BLORP_BLOCKING_CANCELLED){${reply.launch_cancelled_reply_runtime()}}",
+                    must_complete
+                ]
+            )
+        FileRead(called):
+            (
+                plain_kind,
+                [
+                    "if(outcome==BLORP_BLOCKING_CANCELLED){${called.file_read_cancelled_reply_runtime(lists)}}",
+                    must_complete
+                ]
+            )
         FallibleUnbounded(code):
             (
                 soft_failing_kind_fields(UnboundedKind),
