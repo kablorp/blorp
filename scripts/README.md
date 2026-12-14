@@ -55,21 +55,15 @@ release `blorp-seed-<commit12>` in `~/blorp-releases/` there and tags the
 commit in mac-studio's clone. `scripts/land status` lists mac-studio's
 runs, and `scripts/land rerun` starts an after-landing run again.
 
-The two GitHub workflows below are what `scripts/ci` and `scripts/land`
-replace ([`CI_PLAN.md`](../blorp/CI_PLAN.md)); neither can run while the
-project's GitHub account is suspended. The Blorp workflow
-(`.github/workflows/blorp.yml`) runs when `blorp/` or its bootstrap and
-fixpoint scripts change. It runs Linux x64 with Clang and
-GCC, Linux ARM64 with Clang, and macOS ARM64 with Clang. Each checks out
-source, runs `make -C blorp test` with the pinned seed and selected C
-compiler, then runs the bootstrap shell test. On a push to main that passes,
-`.github/workflows/blorp-seed.yml` runs `blorp-seed-qualify` on all three
-native targets, checks that the three emitted identical C, and publishes
-that commit's seed as the immutable release `blorp-seed-<12hex>`, whose
-assets are `blorp-<target>`.
-A manual run on a branch (`gh workflow run blorp.yml --ref <branch>`) runs
-the same Seed job with publishing off, which is how a change proves its
-fixpoint before landing.
+The two GitHub CI workflows (`.github/workflows/blorp.yml` and
+`.github/workflows/blorp-seed.yml`) are what `scripts/ci` and `scripts/land`
+replace ([`CI_PLAN.md`](../blorp/CI_PLAN.md)). Automatic `push`,
+`pull_request`, and `schedule` triggers are disabled across `blorp.yml` and
+`.github/workflows/benchmarks.yml` so hosted runs start only on manual
+`workflow_dispatch`. A manual run of `blorp.yml` runs the four test lanes,
+ThreadSanitizer, and `blorp-seed.yml` (via `workflow_call`) with publishing
+off; a manual run of `blorp-seed.yml` builds and publishes a seed release when
+`publish` is true.
 
 The Makefile's explicit component selection (`COMPONENT_SOURCES` in
 `blorp/test/driver/driver.brp`; `TARGET_COMPONENT_SOURCES=<paths>` overrides
