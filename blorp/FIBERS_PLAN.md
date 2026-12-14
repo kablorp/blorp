@@ -2248,6 +2248,82 @@ with the migration, README and grammar.
 - **After it:** the driver may run its cases through `concurrently`
   (`NEXT.md`, T4).
 
+#### 5i results (2026-12-13)
+
+Implemented on `codex/5i-prelude-row` (`f05802848`, based on `land/concurrency-5h-final`
+`23dcba756` pinning `blorp-seed-5f21337a4db2`):
+
+- **What landed in `f05802848`:**
+  - Added `concurrent_list: concurrently, ConcurrentList` to
+    `blorp/standard_library/prelude.brp` (alphabetical right after `bool:`) and
+    updated `concurrent_list.brp` / `parallel_list.brp` doc comments.
+  - Removed all redundant explicit `concurrent_list:` imports across the 8
+    `concurrent_list/` e2e fixtures, `test_concurrent_list.brp`,
+    `test_first_resources.brp`, `test_constant_evaluation.brp`, and
+    `test_fiber_lists.brp`; added zero-import prelude surface coverage
+    (`test_prelude_provides_concurrently_and_concurrent_list` + `.length()`
+    note) and preserved Choice 9's missing-type-import help test via
+    `non_empty_list`.
+  - Added local and parameter prelude-reservation tests for `concurrently` in
+    `test_binding_diagnostics.brp` (TDD red→green verified before/after editing
+    `prelude.brp`).
+  - Updated `blorp/README.md` and `blorp/standard_library/README.md`
+    (`grammar.ebnf` already described the prelude generically and listed
+    `concurrency.fiber_map` / `concurrency.fiber_each`).
+  - Reset 6 tight e2e compile-allocation ceilings exceeded by the ~906–919
+    prelude allocations (all 6 byte-identical emitted C): `terminal/input`
+    `142,905 -> 143,811` (ceiling `143,260 -> 143,820`), `filter_block_strings`
+    `75,591 -> 76,497` (`76,312 -> 87,972`), `filter_in_task` `62,161 -> 63,067`
+    (`62,531 -> 72,528`), `constant/decoder` `82,182 -> 83,092` (`82,626 -> 95,556`),
+    `float32/bits` `62,730 -> 63,640` (`63,399 -> 73,186`), and
+    `variants/validate_use` `68,975 -> 69,894` (`69,510 -> 80,379`).
+- **Line counts (separate, vs `23dcba756`):**
+  - **Production (`blorp/standard_library/*.brp`):** `+7 / -3` (**net `+4`**,
+    ceiling `<= +20`).
+  - **Tests (`blorp/test/`):** `+113 / -45` (**net `+68`**, ceiling `<= +200`).
+  - **Docs (`blorp/README.md`, `blorp/standard_library/README.md`):** `+8 / -11`
+    (**net `-3`**).
+- **Hello-world & minimal compile cost (`23dcba756` stdlib vs `f05802848` stdlib, `blorp-test` strict + 5-round alternating `/usr/bin/time -l`):**
+  - `effects/hello.brp`: allocs `55,338 -> 56,252` (**`+1.65%`**, ceiling `<= +4%`),
+    peak `2,237,613 -> 2,275,003` B (`+1.67%`), instructions median of 5
+    `97,397,226 -> 98,435,242` (**`+1.07%`**, ceiling `<= +4%`), byte-identical C
+    (`ea45f3dde32d9019...`).
+  - `return/zero.brp`: allocs `55,011 -> 55,925` (**`+1.66%`**), peak
+    `2,234,040 -> 2,271,430` B (`+1.67%`), instructions `96,918,936 -> 97,947,580`
+    (`+1.06%`), byte-identical C (`301d3d0f7dd30fcf...`).
+- **Official self-compile cost (`blorp/scripts/self-compile-cost 23dcba756 f05802848 --rounds 3 --stage2 --output build/5i-prelude-row/cost`):**
+  - Host: Apple Silicon `arm64`, macOS `26.7.1`, Apple clang `21.0.0 (clang-2100.3.34.2)`.
+  - **Fixed input (`23dcba756` compiler source):** allocs `17,004,712 -> 17,004,712`
+    (**`+0.0000%`**), peak `239,908,502 -> 239,908,502` B (**`+0.0000%`**),
+    instructions median of 3 `17,010,639,415 -> 17,009,846,830` (**`-0.0047%`**;
+    base `17,018,552,859`, `17,010,639,415`, `17,007,847,639`; candidate
+    `17,012,848,705`, `17,009,846,830`, `17,008,525,245`), byte-identical C
+    (`541d5555177d80ef`).
+  - **Own source (5i ceilings `<= +0.1%` allocs, `<= +0.05%` peak, `<= +0.3%` insns):**
+    - Allocations: `17,004,712 -> 17,011,151` (**`+0.0379%`**), 0 leaked.
+    - Peak heap: `239,908,501 -> 239,926,507` B (**`+0.0075%`**).
+    - Instructions (median of 3): `17,001,471,386 -> 17,012,532,651` (**`+0.0651%`**;
+      base `16,996,742,432`, `17,003,539,704`, `17,001,471,386`; candidate
+      `17,008,831,514`, `17,014,706,740`, `17,012,532,651`).
+  - **Stage 2 (fixed input):** allocs `17,004,712 -> 17,004,712` (**`+0.0000%`**),
+    peak `239,908,505 -> 239,908,505` B (**`+0.0000%`**), instructions median of 3
+    `17,002,581,575 -> 17,006,387,004` (**`+0.0224%`**; base `17,014,930,359`,
+    `16,999,435,988`, `17,002,581,575`; candidate `17,011,804,737`,
+    `17,006,387,004`, `17,001,781,711`), byte-identical C (`541d5555177d80ef`).
+- **Validation & Reviews:**
+  - **macOS (`f05802848`):** `make -C blorp format-check` PASS; `git diff --check`
+    PASS; `make -C blorp test` **5,492 `[PASS]`**, 0 fail, 0 leaks
+    (`build/5i-prelude-row/macos-test-final.log`); `make -C blorp test-runtime-tsan`
+    **97 `[PASS]`**, 0 fail, 0 races (`build/5i-prelude-row/macos-tsan-final.log`).
+  - **Linux CI (`./scripts/ci f05802848`, seed `blorp-seed-5f21337a4db2`):**
+    - `linux-arm64-clang` (`build/ci/20261214-054522-f05802848724-before-3DXV`): **4,683 `[PASS]`**, 0 fail (`444 s`).
+    - `linux-arm64-gcc` (`build/ci/20261214-055335-f05802848724-before-s5MF`): **4,683 `[PASS]`**, 0 fail (`233 s`). *(Initial parallel 3-container run in `3DXV` hit the same pre-existing `simulate_nested_console_admission` timing race noted in 5h; clean re-run passed 4,683/4,683.)*
+    - `tsan` (`build/ci/20261214-054522-f05802848724-before-3DXV`): **97 `[PASS]`**, 0 fail (`278 s`).
+  - **Reviews:** Two independent pre-commit reviews (code/ceilings + ergonomics/docs)
+    both Approved with 0 blockers and 0 should-fixes. **5i is complete and ready
+    to land** on `codex/5i-prelude-row` / `land/concurrency-5i-final` (on top of
+    `land/concurrency-5h-final`).
+
 **5s. The capture switch** (2026-12-07): step 3 of 5f's "The seed".
 - **Tests:** `process.capture` in a library module gets the unknown-label
   error; every `capture` and `output` case passes on the new label.

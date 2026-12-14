@@ -1603,14 +1603,9 @@ Blorp has three ways to run work concurrently:
 - **`parallel`** runs a pure `map`/`filter` pipeline over a `List` on the thread pool for CPU-bound work.
 - **`concurrently`** runs impure work over a `List` on cooperative fibers with an explicit concurrency bound (a plain `for` loop is always sequential).
 
-Import `concurrently` and `ConcurrentList` from `concurrent_list` (importing `ConcurrentList` brings its `map` and `each` methods into scope; it stays an explicit import until a later seed rotation moves it into the prelude):
+The prelude provides `concurrently` and `ConcurrentList` (with its `map` and `each` methods), so a program imports nothing, and a `List`'s own `map` is not hidden because each resolves by its receiver. Because the prelude provides it, `concurrently` cannot be the name of a program's function, binding or parameter ("`concurrently` is provided by the prelude, so a binding cannot use it"):
 
 ```blorp
-import:
-    concurrent_list: ConcurrentList, concurrently
-    console/output: print
-
-
 func load(item: String) -> String:
     "loaded:${item}"
 
@@ -2127,7 +2122,8 @@ The [prelude](standard_library/prelude.brp) is the implicit import of user
 modules; library modules have their own, below. User modules receive its
 selections: the base types (`MathError` by type name alone), `Bool`, `Option`
 and `Result` with their constructors, the operator traits, `Bitwise`,
-`Equatable`, `Hashable`, `Stringable`, `Dict`, the module alias `debug`
+`Equatable`, `Hashable`, `Stringable`, `Dict`, `parallel` and `ParallelList`,
+`concurrently` and `ConcurrentList`, the module alias `debug`
 (`debug.log` and `debug.to_string`), the console functions `print`,
 `print_error`, `print_inline` and `print_error_inline`, the generic `max` and
 `min` of any `Orderable`, and the methods of Bool, Int (including `to_uint8`,
@@ -2140,7 +2136,7 @@ calls need named imports: console text output is in the prelude, while byte
 console I/O, files, processes, the environment, random seeds and the clock are
 explicit imports. A user
 module cannot declare `debug`, `print`, `print_error`, `print_inline`,
-`print_error_inline`, `max` or `min` ("max is provided
+`print_error_inline`, `max`, `min`, `parallel` or `concurrently` ("max is provided
 by the prelude", with the help "give this function another name"). Selecting
 what the prelude supplies, such as `print` from `console/output` or
 `list: List methods`, is redundant but accepted: an import of a name already

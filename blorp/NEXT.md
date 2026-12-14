@@ -107,9 +107,14 @@ done.
       `land/concurrency-5h-final` (darwin `scripts/blorp-seed-qualify` +
       fixpoint 892/892 identical `541d5555177d80ef...`, bootstrap 44/44, macOS
       5,489/5,489, Linux Clang/GCC 4,680/4,680, TSan 97/97, `x86_64` seed
-      verified in CI image). Remaining in landing 5: 5i (prelude row for
-      `concurrently`), 5s (`process.capture` switch), and Spike S1 / 5j (fibers
-      park during pool work).
+      verified in CI image). 5i (`concurrent_list: concurrently, ConcurrentList`
+      prelude row, "5i results") is complete on `codex/5i-prelude-row` /
+      `land/concurrency-5i-final` (production `+4`, tests `+68`, hello-world
+      `+1.65%` allocs / `+1.07%` insns vs `+4%`, own-source `+0.0379%` allocs /
+      `+0.0075%` peak / `+0.0651%` insns, byte-identical fixed-input & stage-2
+      C; macOS 5,492/5,492, Linux Clang/GCC 4,683/4,683, TSan 97/97). Remaining
+      in landing 5: 5s (`process.capture` switch) and Spike S1 / 5j (fibers park
+      during pool work).
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and
