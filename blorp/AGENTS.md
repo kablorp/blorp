@@ -271,17 +271,20 @@ other documents point here.
   C5). Before it lands a commit, it runs the before-landing jobs: natively
   here, the format check, the components and the platform e2e; and
   `scripts/ci --host mac-studio`, the two arm64 lanes without the language
-  fixtures, and the ThreadSanitizer suites. After landing, it starts every
-  job on mac-studio, with all of e2e and the two seed jobs, and a passing
-  run publishes the commit's release. A failed after-landing run stops the
-  next landing until its fix lands with `--fixes`. The records are the
-  evidence: `build/land/` and `build/ci/` in the landing's worktree, and
-  `scripts/land status` for mac-studio's. `scripts/ci` runs any of the jobs
-  by hand, here or with `--host mac-studio`.
+  fixtures, and the ThreadSanitizer suites. After landing, it starts
+  `scripts/ci --after` on mac-studio, which runs only what before-landing
+  skipped: `test-e2e-language` on both arm64 lanes, full `make test` on
+  `linux-amd64-gcc`, and `bootstrap` (without re-running `tsan` or the seed
+  jobs). A failed after-landing run stops the next landing until its fix
+  lands with `--fixes`. The records are the evidence: `build/land/` and
+  `build/ci/` in the landing's worktree, and `scripts/land status` for
+  mac-studio's. `scripts/ci` runs any of the jobs by hand, here or with
+  `--host mac-studio`.
 - The fixpoint proof and the suites under compiler B are the Seed job's
-  steps, `scripts/blorp-seed-qualify`, which the after-landing run's seed
-  jobs run on both Linux targets: B and C emit identical C, A and B agree
-  on every fixture, and the components and native e2e pass under B.
+  steps, `scripts/blorp-seed-qualify`, run on demand by
+  `scripts/land release [COMMIT]` (`scripts/ci --release`) on both Linux
+  targets: B and C emit identical C, A and B agree on every fixture, and the
+  components and native e2e pass under B, then publish the commit's release.
 - `scripts/blorp-fixpoint --prove` runs for a change to
   `.github/workflows/blorp-seed.yml`, and to debug a failed seed job. A seed
   rotation changes `bootstrap.env`, so it runs all of these gates, and it

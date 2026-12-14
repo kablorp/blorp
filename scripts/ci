@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run Blorp's Linux CI jobs in Docker, on this machine or another.
 #
-#   scripts/ci [--host NAME] [--after] [--job NAME]... [COMMIT]
+#   scripts/ci [--host NAME] [--after | --release] [--job NAME]... [COMMIT]
 #   scripts/ci status
 #
 # Every job tests one commit, by default HEAD, in its own container made from
@@ -15,24 +15,30 @@
 # the same C (scripts/cached-link), from a cache beside the seed store. Jobs run
 # with no network.
 #
-# A run is the before-landing run, or with --after the after-landing run
-# (blorp/CI_PLAN.md, C3). Before landing, the jobs marked "before" below run
-# at once, and a test lane leaves out the language fixtures: it runs the
-# format check, the components and `make -C blorp test-e2e-platform`. After
-# landing, every job runs at once, and a test lane runs all of make test.
-# --job NAME runs only the named jobs, in the run's form: without --after, a
-# test lane leaves out the language fixtures even when it is not marked.
+# A run has one of three modes (blorp/CI_PLAN.md, C3):
+#   default    Before landing: the jobs marked "before" below run at once, and
+#              each test lane leaves out the language fixtures (format check,
+#              components and `make -C blorp test-e2e-platform`).
+#   --after    After landing: only what before-landing skipped. The two arm64
+#              test lanes run `make -C blorp test-e2e-language` (reusing the
+#              cached test compiler and driver), `linux-amd64-gcc` runs all of
+#              `make test`, and `bootstrap` runs the shell suite.
+#   --release  Seed qualification: `seed-arm64` and `seed-amd64` run
+#              `scripts/blorp-seed-qualify`.
+# --job NAME runs only the named jobs, in the selected mode's form: in default
+# mode any test lane skips the language fixtures; in --after mode the arm64
+# test lanes run only the language fixtures.
 #
 # The jobs:
-#   linux-arm64-clang  make test, arm64, Clang; before
-#   linux-arm64-gcc    make test, arm64, GCC; before
-#   linux-amd64-gcc    make test, amd64, GCC; emulated on Apple Silicon
+#   linux-arm64-clang  arm64, Clang; before (platform) and after (language)
+#   linux-arm64-gcc    arm64, GCC; before (platform) and after (language)
+#   linux-amd64-gcc    make test, amd64, GCC; after (emulated on Apple Silicon)
 #   tsan               the threaded runtime suites under ThreadSanitizer; before
-#   bootstrap          the bootstrap resolver and recipe tests
-#   seed-arm64         scripts/blorp-seed-qualify, the Seed job, on arm64
-#   seed-amd64         the same on amd64, emulated: about an hour
+#   bootstrap          the bootstrap resolver and recipe tests; after
+#   seed-arm64         scripts/blorp-seed-qualify, the Seed job, on arm64; release
+#   seed-amd64         the same on amd64, emulated: about an hour; release
 #
-# A run's record is build/ci/<start time>-<commit12>-<before|after>-<4 random>/,
+# A run's record is build/ci/<start time>-<commit12>-<before|after|release>-<4 random>/,
 # the suffix keeping two runs started in one second apart: one log per job, which
 # begins with the commit and the compiler's version; summary.txt, a line per
 # job with its result and time; and status, which is running, passed or
@@ -62,9 +68,10 @@ jobs_table=(
     "seed-arm64 linux/arm64 clang seed"
     "seed-amd64 linux/amd64 clang seed"
 )
-# The jobs a before-landing run starts, which the help above marks "before";
-# an after-landing run starts them all.
+# The jobs each mode starts by default, matching the help above.
 before_landing_jobs="linux-arm64-clang linux-arm64-gcc tsan"
+after_landing_jobs="linux-arm64-clang linux-arm64-gcc linux-amd64-gcc bootstrap"
+release_jobs="seed-arm64 seed-amd64"
 records_dir=$root/build/ci
 seed_store_name=blorp-seeds
 # The test compilers and drivers that scripts/cached-link keeps, on the same
@@ -108,7 +115,12 @@ host="" commit="" selected=() landing=before
 while [ $# -gt 0 ]; do
     case $1 in
         --host) [ $# -ge 2 ] || die "--host needs a name"; host=$2; shift 2 ;;
-        --after) landing=after; shift ;;
+        --after)
+            [ "$landing" != release ] || die "choose at most one of --after and --release"
+            landing=after; shift ;;
+        --release)
+            [ "$landing" != after ] || die "choose at most one of --after and --release"
+            landing=release; shift ;;
         --job) [ $# -ge 2 ] || die "--job needs a name"; selected+=("$2"); shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) die "unknown option: $1" ;;
@@ -125,10 +137,14 @@ commit_date=$(git show -s --format=%cI "$commit")
 
 run_jobs=()
 if [ ${#selected[@]} -eq 0 ]; then
+    case $landing in
+        before) default_jobs=$before_landing_jobs ;;
+        after) default_jobs=$after_landing_jobs ;;
+        release) default_jobs=$release_jobs ;;
+    esac
     for row in "${jobs_table[@]}"; do
-        case " $before_landing_jobs " in
+        case " $default_jobs " in
             *" ${row%% *} "*) run_jobs+=("$row") ;;
-            *) [ "$landing" = before ] || run_jobs+=("$row") ;;
         esac
     done
 else
@@ -236,6 +252,10 @@ case $1 in
     test-before-landing)
         make -C blorp test-compiler
         make -C blorp format-check test-target-components test-e2e-platform ;;
+    # Only the language fixtures: format, components and platform e2e ran before landing.
+    test-after-landing)
+        make -C blorp test-compiler
+        make -C blorp test-e2e-language ;;
     tsan) make -C blorp test-compiler && make -C blorp test-runtime-tsan ;;
     bootstrap) bash blorp/test/test_bootstrap/test_bootstrap.sh ;;
     seed) scripts/blorp-seed-qualify "$BLORP_CI_COMMIT" "$BLORP_CI_COMMIT_DATE" ;;
@@ -252,7 +272,7 @@ run_job() {
         # The image's ID names the toolchain in the cache's keys, since the
         # image fixes the compilers, their headers and their libraries.
         case $kind in
-            test | test-before-landing | tsan)
+            test | test-before-landing | test-after-landing | tsan)
                 cache_arguments=(--volume "$link_cache:/link-cache" --env BLORP_LINK_CACHE=/link-cache
                     --env BLORP_LINK_TOOLCHAIN="$(docker image inspect --format '{{.Id}}' "$image")") ;;
         esac
@@ -277,12 +297,20 @@ run_job() {
     echo "$status $(( $(date +%s) - start ))" > "$record/$name.result"
 }
 
-echo "CI $landing landing for $short_commit${host:+ on $host}: $record"
+echo "CI $landing run for $short_commit${host:+ on $host}: $record"
 pids=()
 for row in "${run_jobs[@]}"; do
     set -- $row
     kind=$4
-    if [ "$landing" = before ] && [ "$kind" = test ]; then kind=test-before-landing; fi
+    if [ "$kind" = test ]; then
+        case $landing in
+            before) kind=test-before-landing ;;
+            after)
+                case " $before_landing_jobs " in
+                    *" $1 "*) kind=test-after-landing ;;
+                esac ;;
+        esac
+    fi
     container=blorp-ci-$short_commit-$1-$$
     containers+=("$container")
     run_job "$1" "$2" "$3" "$kind" "$container" &

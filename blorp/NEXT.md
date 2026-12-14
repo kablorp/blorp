@@ -626,10 +626,12 @@ done.
 - **CI in Docker, without GitHub:** [`CI_PLAN.md`](CI_PLAN.md).
   - **Status:** approved by Keith on 2026-12-09, every decision as
     recommended. GitHub suspended the account that day; landings merge to
-    `main` here and push to mac-studio and GitLab (`origin`). One Ubuntu
+    `main` here and push to mac-studio and `origin`. One Ubuntu
     26.04 image runs every Linux job, here or on mac-studio; `scripts/land`
-    runs the short jobs before landing and starts the rest, with the Seed
-    qualification and releases, on mac-studio after it.
+    runs the short jobs before landing and starts the trimmed after-landing
+    suite (`scripts/ci --after`) on mac-studio after it, while Seed
+    qualification and releases run on demand via `scripts/land release`
+    (`scripts/ci --release`).
   - **Landed:** the TOML stack fix the containers found (`7b2ca33b2`).
   - **Landed:** L1, the image (`scripts/ci-image/Dockerfile`) and the two
     Linux seeds linked in it, re-pinned in `bootstrap.env`.

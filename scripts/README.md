@@ -6,7 +6,7 @@ This directory holds the shell entrypoints for building and proving Blorp:
 | --- | --- |
 | `blorp-compiler-bootstrap` | Resolves, verifies and runs the pinned Blorp seed. |
 | `ci` | Runs the Linux CI jobs in Docker, here or on another machine. |
-| `land` | Lands a reviewed commit: the before-landing jobs, the pushes, and the after-landing jobs and release on mac-studio. |
+| `land` | Lands a reviewed commit: before-landing jobs, pushes, after-landing CI, and on-demand seed releases on mac-studio. |
 | `ci-image/Dockerfile` | The Ubuntu 26.04 image every Linux CI job runs in; the pinned Linux seeds were linked in it. |
 | `blorp-fixpoint` | Proves the compiler reproduces its own C. |
 | `blorp-seed-qualify` | Qualifies the compiler at one commit as a seed for this machine's target: the Seed job's steps. |
@@ -27,9 +27,11 @@ suites, and the bootstrap shell test. The seed jobs, `seed-arm64` and
 `seed-amd64`, run `blorp-seed-qualify` and keep its seed and provenance in
 the run's record. By default it runs the before-landing jobs: the two
 arm64 lanes, without the language fixtures (`make -C blorp
-test-e2e-language`), and the ThreadSanitizer suites. `--after` runs every
-job, with all of `make test`: the amd64 lane, the bootstrap test and the
-seed jobs run only then. A job gets the commit through
+test-e2e-language`), and the ThreadSanitizer suites. `--after` runs only
+what before-landing skipped: `test-e2e-language` on both arm64 lanes
+(reusing the cached test compiler and driver), full `make test` on
+`linux-amd64-gcc`, and `bootstrap` (without re-running `tsan` or the seed
+jobs). `--release` runs `seed-arm64` and `seed-amd64`. A job gets the commit through
 `git archive` and builds the compiler from the pinned seed, which it reads,
 with no network, from the seed store of the machine that runs Docker.
 The test lanes and the ThreadSanitizer job also mount that machine's
@@ -50,10 +52,12 @@ a worktree with changes, and on a commit that does not contain mac-studio's
 `main`. It runs the before-landing jobs, natively here and with
 `scripts/ci` on mac-studio, pushes the commit to `main` on mac-studio and
 on `origin`, fast-forwards `main` here, and starts `scripts/land after` on
-mac-studio, detached. That runs every job and, when all pass, publishes the
-release `blorp-seed-<commit12>` in `~/blorp-releases/` there and tags the
-commit in mac-studio's clone. `scripts/land status` lists mac-studio's
-runs, and `scripts/land rerun` starts an after-landing run again.
+mac-studio, detached, to run `scripts/ci --after`. `scripts/land release`
+starts an on-demand seed qualification run (`scripts/ci --release`) on
+mac-studio and, when both seed jobs pass, publishes the release
+`blorp-seed-<commit12>` in `~/blorp-releases/` there and tags the commit
+in mac-studio's clone. `scripts/land status` lists mac-studio's runs, and
+`scripts/land rerun` starts an after-landing run again.
 
 The two GitHub CI workflows (`.github/workflows/blorp.yml` and
 `.github/workflows/blorp-seed.yml`) are what `scripts/ci` and `scripts/land`
@@ -95,8 +99,8 @@ for its GCC jobs, also comes from the environment. Recipes run one at a time, be
 both link the test compiler and the test targets run compiled programs.
 
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
-last changed. Since GitHub's releases became unreachable, the two Linux
-digests come from `mac-studio`'s after-landing release (`~/blorp-releases/blorp-seed-<commit12>/`,
+last changed. The two Linux digests come from `mac-studio`'s seed release
+(`scripts/land release`, published in `~/blorp-releases/blorp-seed-<commit12>/`,
 linked in `ci-image` per [`CI_PLAN.md`](../blorp/CI_PLAN.md), C4) and the
 macOS digest is qualified natively with `scripts/blorp-seed-qualify`; all three
 emit identical compiler C. The seed store, `~/blorp-seeds` on this project's
@@ -160,7 +164,7 @@ when the library or the generator changes; `blorp-seed-qualify` runs the
 target before reference A.
 `blorp/bootstrap.env` names the seed release and its three SHA-256 values.
 Rotate the tag, source commit and all three digests together, and only after
-`scripts/land after` has published the two Linux seeds in
+`scripts/land release` has published the two Linux seeds in
 `mac-studio:~/blorp-releases/blorp-seed-<commit12>/` (or `blorp-seed.yml` when
 GitHub is active), `aarch64-apple-darwin` has been qualified natively with
 `scripts/blorp-seed-qualify`, all three emitted identical compiler C, and all

@@ -5,7 +5,9 @@
 #   scripts/land [--fixes blorp-seed-COMMIT12]
 #   scripts/land status
 #   scripts/land rerun [COMMIT]
+#   scripts/land release [COMMIT]
 #   scripts/land after COMMIT
+#   scripts/land release-host COMMIT
 #
 # Run it from the task's worktree, on the squashed and reviewed commit. The
 # CI host is the machine behind the git remote mac-studio, whose URL,
@@ -25,13 +27,15 @@
 #  6. Fast-forwards main in the checkout that has it checked out.
 #  7. Starts `scripts/land after COMMIT` on the CI host, detached, so that
 #     this machine sleeping does not stop it, and does not wait.
-# `after`, in the CI clone, runs every job (scripts/ci --after) and, when all
-# pass, the release as the run's last job: blorp-seed-<commit12>/ in
-# blorp-releases/ beside the clone, with each Linux target's seed and
-# provenance, the compiler C they all emitted, and SHA256SUMS; and the tag
-# blorp-seed-<commit12> in the clone. A release is never replaced. `status`
-# prints the CI host's runs, and `rerun` starts `after` again there, by
-# default for its main.
+# `after`, in the CI clone, runs the remaining CI jobs (`scripts/ci --after`:
+# language e2e on arm64, full `make test` on amd64, and `bootstrap`).
+# `release` starts `release-host` detached on the CI host (by default for its
+# main), which runs `scripts/ci --release` (`seed-arm64` and `seed-amd64`) and,
+# when both pass, publishes blorp-seed-<commit12>/ in blorp-releases/ beside
+# the clone with each Linux target's seed and provenance, the compiler C they
+# both emitted, and SHA256SUMS, and tags blorp-seed-<commit12> in the clone.
+# A release is never replaced. `status` prints the CI host's runs, and `rerun`
+# starts `after` again there, by default for its main.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -74,6 +78,31 @@ start_after() {
         || die "${commit:0:12} landed, but its after-landing run did not start on" \
             "$ci_host; scripts/land rerun ${commit:0:12} starts it"
     echo "The after-landing run of ${commit:0:12} is running on $ci_host: $ci_clone/$log."
+    echo "scripts/land status lists its record."
+}
+
+start_release() {
+    local commit=$1 tag=blorp-seed-${1:0:12} check log
+    check=$(on_host "
+        if ! git rev-parse --quiet --verify '$commit^{commit}' > /dev/null; then echo missing
+        elif [ -e '../$releases_name/$tag' ]; then echo released
+        elif git rev-parse --quiet --verify 'refs/tags/$tag' > /dev/null; then echo tagged
+        elif scripts/ci status | grep -q -- '^[^ ]*-${commit:0:12}-release-[^ ]* running\$'; then echo running
+        else echo ok
+        fi") || die "cannot check $tag on $ci_host"
+    case $check in
+        ok) ;;
+        missing) die "not a commit on $ci_host: ${commit:0:12}" ;;
+        released) die "$tag is already released on $ci_host" ;;
+        tagged) die "$tag is already tagged on $ci_host" ;;
+        running) die "$tag already has a running release on $ci_host" ;;
+        *) die "unexpected response checking $tag on $ci_host: $check" ;;
+    esac
+    log=build/land/release-${commit:0:12}-$(date -u +%Y%m%d-%H%M%S).log
+    on_host "mkdir -p build/land &&
+        { nohup scripts/land release-host $commit > $log 2>&1 < /dev/null & }" \
+        || die "the seed release run of ${commit:0:12} did not start on $ci_host"
+    echo "The seed release run of ${commit:0:12} is running on $ci_host: $ci_clone/$log."
     echo "scripts/land status lists its record."
 }
 
@@ -206,6 +235,8 @@ publish_release() {
     mv "$work/$tag/blorp-compiler-$first.c.gz" "$work/$tag/blorp-compiler.c.gz"
     rm "$work/$tag"/blorp-compiler-*-*.c.gz
     (cd "$work/$tag" && shasum -a 256 blorp-* > SHA256SUMS)
+    [ ! -e "$(release_of "$tag")" ] || die "$tag is already released"
+    ! git rev-parse --quiet --verify "refs/tags/$tag" > /dev/null || die "$tag is already tagged"
     mkdir -p "$(dirname "$(release_of "$tag")")"
     mv "$work/$tag" "$(release_of "$tag")"
     rm -r "$work"
@@ -213,31 +244,40 @@ publish_release() {
     echo "Released $(release_of "$tag") and tagged $tag."
 }
 
-# Every job, then the release when they all pass. Runs in a CI clone (D2).
+# The after-landing CI run (no seed qualification or release). Runs in a CI clone (D2).
 after() {
-    local commit tag ci_pid status=0 record result state
+    local commit
     [ "$(git config --get receive.denyCurrentBranch || true)" = updateInstead ] \
         || die "after runs in a CI clone, whose receive.denyCurrentBranch is updateInstead"
     commit=$(git rev-parse --verify --quiet "$1^{commit}") || die "not a commit here: $1"
+    scripts/ci --after "$commit"
+}
+
+# Seed qualification, then the release when both seed jobs pass. Runs in a CI clone (D2).
+release_host() {
+    local commit tag ci_pid status=0 record result state
+    [ "$(git config --get receive.denyCurrentBranch || true)" = updateInstead ] \
+        || die "release-host runs in a CI clone, whose receive.denyCurrentBranch is updateInstead"
+    commit=$(git rev-parse --verify --quiet "$1^{commit}") || die "not a commit here: $1"
     tag=blorp-seed-${commit:0:12}
-    # A release is never replaced, so a released commit's rerun stops now,
-    # not after its hour of jobs.
+    # A release is never replaced, so a released commit stops now, not after
+    # its hour of seed jobs.
     [ ! -e "$(release_of "$tag")" ] || die "$tag is already released"
     ! git rev-parse --quiet --verify "refs/tags/$tag" > /dev/null || die "$tag is already tagged"
     mkdir -p build/land
-    scripts/ci --after "$commit" &
+    scripts/ci --release "$commit" &
     ci_pid=$!
     wait "$ci_pid" || status=$?
     [ "$status" = 0 ] || exit "$status"
     # scripts/ci writes its process id into its record, which is how this
     # finds the run it started among others of the same commit.
-    record=$(grep -lx "$ci_pid" build/ci/*-"${commit:0:12}"-after-*/pid | tail -n 1) \
+    record=$(grep -lx "$ci_pid" build/ci/*-"${commit:0:12}"-release-*/pid | tail -n 1) \
         || die "no record of the run with process $ci_pid"
     record=$(dirname "$record")
-    # The release is the run's last job, so this process takes the record
+    # The release is the run's last step, so this process takes the record
     # over: until it ends the run is running, a death reads as died, and a
-    # failure fails the run, which stops the next landing. It runs in the
-    # background because set -e does not hold in a subshell that || tests.
+    # failure marks the run failed. It runs in the background because set -e
+    # does not hold in a subshell that || tests.
     echo $$ > "$record/pid"
     echo running > "$record/status"
     (publish_release "$commit" "$record") > "$record/release.log" 2>&1 &
@@ -260,8 +300,18 @@ case ${1:-} in
         [ $# -le 2 ] || die "rerun takes at most one commit"
         read_ci_remote
         git fetch --quiet "$ci_remote" || die "cannot fetch $ci_remote"
-        start_after "$(git rev-parse --verify "${2:-$ci_remote/$landing_branch}^{commit}")" ;;
+        commit=$(git rev-parse --verify --quiet "${2:-$ci_remote/$landing_branch}^{commit}") \
+            || die "not a commit: ${2:-$ci_remote/$landing_branch}"
+        start_after "$commit" ;;
+    release)
+        [ $# -le 2 ] || die "release takes at most one commit"
+        read_ci_remote
+        git fetch --quiet "$ci_remote" || die "cannot fetch $ci_remote"
+        commit=$(git rev-parse --verify --quiet "${2:-$ci_remote/$landing_branch}^{commit}") \
+            || die "not a commit: ${2:-$ci_remote/$landing_branch}"
+        start_release "$commit" ;;
     after) [ $# -eq 2 ] || die "after takes one commit"; after "$2" ;;
+    release-host) [ $# -eq 2 ] || die "release-host takes one commit"; release_host "$2" ;;
     --fixes) [ $# -eq 2 ] || die "--fixes takes one release name"; land "$2" ;;
     "") land "" ;;
     *) die "unknown argument: $1 (see scripts/land --help)" ;;

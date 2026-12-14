@@ -5,7 +5,10 @@ recommended; he settled D2 himself the same day. The plan answers a
 soundness review's 6 major and 6 minor findings. L1 to L5 have landed
 (see [L1 results](#l1-results), [L2 results](#l2-results),
 [L3 results](#l3-results), [L4 results](#l4-results) and
-[L5 results](#l5-results)). L6, hosted CI, waits until it is wanted.
+[L5 results](#l5-results)). On 2026-12-14 Keith approved trimming `--after`
+to skip `tsan` and already-run arm64 before-landing suites and moving seed
+qualification and release publishing to on-demand `scripts/land release`
+(`scripts/ci --release`). L6, hosted CI, waits until it is wanted.
 
 ## Problem
 

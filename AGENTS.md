@@ -312,8 +312,9 @@ logs on disk and share the relevant excerpt and the path.
 
 A reviewed change lands with `scripts/land`, run from its worktree on the squashed
 commit. It runs the before-landing jobs, pushes the commit to `main` on mac-studio
-and then on GitLab (`origin`), fast-forwards `main` in the main checkout, and starts
-the after-landing jobs on mac-studio. A failed after-landing run stops every later
+and then on `origin`, fast-forwards `main` in the main checkout, and starts
+the after-landing jobs on mac-studio. Seed qualification and releases run on
+demand via `scripts/land release`. A failed after-landing run stops every later
 landing until its fix lands with `--fixes` ([`blorp/CI_PLAN.md`](blorp/CI_PLAN.md),
 C5; `scripts/land --help`).
 
