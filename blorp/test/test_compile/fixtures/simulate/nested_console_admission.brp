@@ -1,16 +1,23 @@
 -- Console admission across a nested simulate (FIBERS_PLAN.md, "Console
--- admission"). A pass runs the tasks ready when it began before the carrier
--- routes any completion, so the block's three tasks run in one: reader A's
--- read starts as its job, reader B waits behind it, and the third task's
--- simulate starts reader C, which waits too. The nested loop, which runs
--- then, routes A's completion, so admission passes to C, since B's scheduler
--- is suspended under simulate, and to B once simulate returns: A, C and B
+-- admission"). Standard input is an empty FIFO held open until simulate's
+-- signal task writes to $dir/ready: in the outer block's first pass, reader A
+-- takes admission and blocks on empty stdin, reader B waits behind it on
+-- admission, and the third task enters simulate. Inside simulate, reader C
+-- queues on admission behind B while the signal task yields once via
+-- sleep(milliseconds(0)) so C is parked on admission first, then signals
+-- $dir/ready to release "A\nC\nB\n" onto stdin. The nested loop routes A's
+-- completion and passes admission to C, since B's scheduler is suspended under
+-- simulate, and admission passes to B once simulate returns: A, C and B
 -- read the first, second and third lines, and nothing stops.
 import:
     bytes: to_text
     console/output: print
     console/read_line: read_line
     first: simulate
+    list: get
+    path: Path, to_path
+    process: capture, command, succeeded
+    time: milliseconds, sleep
 
 
 func read_one() -> String:
@@ -25,12 +32,45 @@ func read_one() -> String:
             "error: ${error}"
 
 
-func main() -> Int:
-    allow Console:
-        concurrent:
-            a = read_one()
-            b = read_one()
-            c = simulate(5, read_one)
+private func signal_ready(sh: Path, ready: Path) -> Result[Void, String]:
+    sleep(milliseconds(0))
 
-        print("A read ${a}, B read ${b}, C read ${c}")
-        0
+    match capture(command(sh, ["-c", "printf 'go\\n' > \"$1\"", "sh", ready.to_string()])):
+        Ok(captured):
+            if captured.exit.succeeded():
+                Ok(void)
+            else:
+                Err("signal failed")
+        Err(error):
+            Err("signal error: ${error}")
+
+
+private func simulated_read(sh: Path, ready: Path) -> String:
+    concurrent:
+        line = read_one()
+        signal = signal_ready(sh, ready)
+
+    match signal:
+        Ok(_): line
+        Err(error): error
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, Process:
+        match (get(arguments, 1), "/bin/sh".to_path()):
+            (Some(directory), Ok(sh)):
+                match "${directory}/ready".to_path():
+                    Err(error):
+                        print("${error}")
+                        2
+                    Ok(ready):
+                        concurrent:
+                            a = read_one()
+                            b = read_one()
+                            c = simulate(5, func() -> String: simulated_read(sh, ready))
+
+                        print("A read ${a}, B read ${b}, C read ${c}")
+                        0
+            _:
+                print("missing directory")
+                2
