@@ -1155,7 +1155,7 @@ Each sub-landing runs `make -C blorp test`, a dispatched Seed job and
 | 5h | Pin the seed built from 5g | 0, 0 | none | yes |
 | 5i | The prelude row | +10, +180 (+20, +200) | none | after 5h |
 | 5s | `capture` switched to 5f's label, the old one deleted (2026-12-07) | −50, 0 (at most −20, +50) | the compiler's own, and `capture` programs' native call | after 5h |
-| 5j | Fibers park during pool work (S1) | +180, +350 (+200, +400) | pool programs | no |
+| 5j | Fibers park during pool work (S1) | +180, +350 (+240, +470; production corrected from +200 for 5k's post-`read_input` serial precondition and zero-cost `JOIN_NO_ROOTS`/`SCHEDULER_POOL_RUNTIME` isolation, tests corrected from +400 for review-requested deterministic edge-case coverage, see "5j results") | programs with fibers (by `SCHEDULER_RUNTIME` updates and `blorp_scope_run_started` removal), non-fiber pool programs (by zero-cost `JOIN_NO_ROOTS` stubs), and fiber+pool / mixed-block programs including `OnePureCall` (root queue, `SCHEDULER_POOL_RUNTIME`, and `blorp_scope_start_pool`); fixed-input compiler C stays byte-identical | no |
 | 5k | A `first:` branch on a lent resource (LD4 (a)) | +120, +250 (+150, +300) | none | no |
 
 - **Order.** 5r lands between record-reuse landings. 5j needs 5b and 5d.
@@ -2404,6 +2404,145 @@ Implemented on `codex/5s-capture-switch` (`c06016ad2`, based on
 counts as pending, and choice 5 ends. It interacts with 5d's serial check.
 - **Test:** a fiber's map overlaps another fiber's timer.
 - **Bite:** the carrier running the work itself.
+
+#### S1 results (2026-12-13)
+
+- **Verdict:** **Continue to 5j.** A fiber can submit top-level pool roots to a
+  mutex-protected FIFO root queue in `JOIN_RUNTIME` (`blorp_join_roots_*`),
+  park while pool workers pop roots only at top level (empty stack and empty
+  deque, preserving Chase-Lev + Wagner-Calder leapfrogging's serial stack
+  bound), and wake through `group->finish(group)` on the last piece's
+  `memory_order_acq_rel` decrement of `group->remaining`.
+- **Prototype & evidence (`build/s1-pool-park/{run_s1.py,s1_probe.c}`, `python3 build/s1-pool-park/run_s1.py`):**
+  - Host & provenance: `Darwin 25.6.0 arm64` (macOS 26.7.1), `Apple clang version 21.0.0 (clang-2100.3.34.2)` (macOS-only spike ahead of 5j's Linux CI), extracting the real `memory`, `thread`, `join`, `fiber`, `process`, `clock`, `blocking`, and `scheduler` runtime fragments from `land/concurrency-5s-final` (`bae2b82d1`).
+  - Built with `-std=c11 -Wall -Wextra -Werror -pedantic` across ASan/UBSan+strict (`-DBLORP_IDLE_SPINS=0`, `detect_stack_use_after_return=1`), TSan (`-O1 -fsanitize=thread`), and `-O2` (**0 warnings**).
+  - All 7 scenarios passed across `BLORP_THREADS = 1, 2, 4, 8` with **0 ASan /
+    UBSan errors**, **0 TSan data races**, and **100% identical strict
+    allocation counts** (`134 allocs, 134 releases, 0 leaked, 0 bytes`, peak
+    `32,768` B at `T = 1, 2, 4, 8`, `build/s1-pool-park/strict-{1,2,4,8}.err`):
+    `simulate_serial` (`threads_created = 0`), `timer_overlap` (10 ms timer
+    fired in 11–13 ms during 232–1,197 ms `blorp_join_range` at `T = 2, 4, 8`;
+    in place at `T = 1`), `concurrent_fiber_joins` (6 fibers running recursive
+    `fib(20) = 6765`), `alloc_parity` (`map` + filter-flag pass),
+    `mixed_block_pool` (`blorp_scope_start_pool`, ending Choice 5),
+    `race_cancel_pool` (`first:` timeout while parked in `BLORP_TASK_WAIT_POOL`,
+    safe wait until pool finishes), and `5k_precondition` (`in_place_pool = 1`
+    runs pool work synchronously without yielding after uncancelled
+    `read_input`).
+  - Throughput (`-O2`, 8,192 items × 25,000 steps; off-fiber / on-fiber mean of
+    5 rounds after 1 warmup, with on/off wall-time ratio): `T=1`
+    `325.61 / 325.80 ms` (`1.00×`), `T=2` `163.17 / 325.87 ms` (`2.00×`), `T=4`
+    `92.08 / 122.66 ms` (`1.33×`), `T=8` `54.62 / 60.94 ms` (`1.12×`) —
+    `~T/(T-1)` scaling (`8/7 = 1.14×`) while the carrier stays free for fibers;
+    off-fiber calls still use all `T` threads, and non-fiber pool programs emit
+    zero fiber-root runtime.
+
+#### 5j results (2026-12-14)
+
+Branch `codex/5j-pool-park` (commit `577464bbe`, on top of
+`land/concurrency-5s-final` `bae2b82d1`, pinned seed `blorp-seed-5f21337a4db2`).
+
+- **What landed in `577464bbe`:**
+  - `blorp/src/common/codegen/runtime/join.brp`: added top-level root hooks
+    (`blorp_join_has_roots` / `blorp_join_run_root`, checked under
+    `blorp_join_mutex` in `blorp_join_sleep` and at top level of
+    `blorp_join_worker`), `JOIN_NO_ROOTS` zero-cost stubs for non-fiber pool
+    programs, `JOIN_FIBER_ROOTS` (`blorp_join_group`, `blorp_join_root`,
+    `blorp_join_can_offload`, `blorp_join_submit_roots`), `FIBER_JOIN_ENTRY`,
+    `JOIN_RANGE_FIBER_HELPER`, `FIBER_RANGE_ENTRY` (1 root for `count < 2`,
+    2 half-range roots otherwise), and `join_runtime` / `join_range_runtime`
+    composition functions.
+  - `blorp/src/common/codegen/runtime/scheduler.brp`: added
+    `BLORP_TASK_WAIT_POOL` (ignored by `blorp_task_cancel_wait` so pure pool
+    work runs safely to completion), `BLORP_TURN_POOL` (inline behind started
+    fibers at `BLORP_THREADS=1` / `simulate` clearing `blorp_task_running`, or
+    offloaded completion routed through `blorp_inbox` decrementing
+    `scheduler->jobs`), `in_place_pool` set in
+    `blorp_task_release_console_admission` when `self->scope->race != NULL &&
+    !self->cancelled` (enforcing 5k's yield-free post-`read_input` precondition),
+    shared `blorp_inbox_push`, and gated `SCHEDULER_POOL_RUNTIME`
+    (`blorp_task_pool_mode`, `blorp_task_park_pool`, `blorp_scope_start_pool`);
+    deleted Choice 5's `blorp_scope_run_started`.
+  - `blorp/src/common/codegen/emit/emit.brp`: set `requirements.thread_pool`
+    for `BlockFiberJob` whenever `block.beside.is_some()` (both `OnePureCall`
+    and `JoinedPureCall`), added `struct blorp_pool_task pool_beside;` to
+    mixed-block frames, replaced `blorp_scope_run_started` + direct beside calls
+    with `blorp_scope_start_pool`, and gated `join_runtime`/`join_range_runtime`
+    and `SCHEDULER_POOL_RUNTIME` on `requirements.fibers` and
+    `requirements.thread_pool`.
+  - `blorp/README.md`: updated fiber/pool/mixed-block/`first:`/Limits sections
+    for 5j behavior and pool startup conditions.
+  - Tests: updated `pool_suite.brp`, `exit_test.c`, `scheduler_suite.brp`, and
+    `scheduler_test.c` (`started_first` at `BLORP_THREADS=1`,
+    `inbox_before_beside` via `blorp_scope_start_pool`, `pool_fiber_overlap`
+    covering `count=8`/`count=1` range, `blorp_join`, `OnePureCall` &
+    `JoinedPureCall` mixed blocks, 2 concurrent fibers = 128 strict allocs, and
+    outer `pool_beside` completing during nested `simulate`; `pool_fiber_simulate`
+    and `pool_fiber_one_thread` verifying `blorp_join_threads == 1`, `OnePureCall`,
+    ordered `JoinedPureCall`, and 64 strict allocs; deterministic
+    `pool_fiber_cancel_and_5k` verifying cancel while parked in
+    `BLORP_TASK_WAIT_POOL` and 5k `in_place_pool` on carrier for both
+    `blorp_join_range` and `blorp_join`); added runtime-bridge selection test in
+    `test_runtime_requirements.brp`; added self-calibrating e2e fixture
+    `jobs/pool_map_overlaps_timer.brp` (`jobs.brp`, ceiling `123,550` from
+    `107,434` measured allocs, testing `BLORP_THREADS=4` `True True True True`
+    and `BLORP_THREADS=1` `False False True True`, 3/3 strict allocs each).
+- **Line counts & routine coordinator ceiling corrections (`577464bbe` vs `bae2b82d1`):**
+  - **Production:** `+230` net (`+314/-84`: `join.brp` `+163`, `scheduler.brp`
+    `+73`, `emit.brp` `-6`). Routine coordinator ceiling correction from `+200`
+    sketch estimate to **`+240`** (growth audit endorsed by both reviews:
+    `+22` lines for 5k's post-`read_input` `BLORP_POOL_SERIAL` precondition
+    added after the 5j sketch, zero-cost `JOIN_NO_ROOTS`/`SCHEDULER_POOL_RUNTIME`
+    isolation, and review "Why" comments).
+  - **Tests:** `+459` net (`+524/-65`: `+446/-65` across 6 edited test files +
+    `78` lines in new `jobs/pool_map_overlaps_timer.brp`). Routine coordinator
+    ceiling correction from `+400` to **`+470`** for review-requested
+    deterministic handshakes and direct-C edge cases (`count == 1`, 2 concurrent
+    fibers, nested `simulate` routing, ordered `OnePureCall`/`JoinedPureCall`
+    serial checks, 5k `blorp_join` + `blorp_join_range` carrier check, and
+    fibers-only emit bridge test).
+  - **Docs:** `+10` net (`+24/-14` in `blorp/README.md`, excluding
+    `FIBERS_PLAN.md` and `NEXT.md`).
+- **Official self-compile cost (`blorp/scripts/self-compile-cost land/concurrency-5s-final 577464bbe --rounds 3 --stage2 --output build/5j-pool-park/cost`):**
+  - Host: `Darwin 25.6.0 arm64` (macOS 26.7.1), `Apple clang version 21.0.0 (clang-2100.3.34.2)`.
+  - **Fixed input (`bae2b82d1` compiler source):**
+    - Allocations: `17,003,290 -> 17,003,290` (**`+0.0000%`**, 0 leaked, ceiling `<= +0.01%`).
+    - Peak heap: `239,808,028 -> 239,808,028` B (**`+0.0000%`**, ceiling `<= +0.01%`).
+    - Instructions (median of 3): `17,042,977,017 -> 17,046,533,804` (**`+0.0209%`**, ceiling `±0.15%`; base `17,057,611,928`, `17,040,685,766`, `17,042,977,017`; candidate `17,046,533,804`, `17,048,220,606`, `17,044,608,298`).
+    - Fixed-input C: **byte-identical** (`fb7da751cda8a533`).
+  - **Own source:** allocs `17,003,290 -> 17,006,658` (`+0.0198%`), peak
+    `239,808,027 -> 239,923,196` B (`+0.0480%`), instructions median of 3
+    `17,033,962,397 -> 17,036,535,914` (`+0.0151%`; base `17,029,462,716`,
+    `17,038,872,103`, `17,033,962,397`; candidate `17,032,641,672`,
+    `17,036,535,914`, `17,044,320,426`).
+  - **Stage 2 (fixed input):** allocs `17,003,290 -> 17,003,290` (**`+0.0000%`**),
+    peak `239,808,031 -> 239,808,031` B (**`+0.0000%`**), instructions median
+    of 3 `17,042,598,974 -> 17,037,710,385` (**`-0.0287%`**; base
+    `17,058,610,850`, `17,037,490,347`, `17,042,598,974`; candidate
+    `17,048,650,160`, `17,037,710,385`, `17,037,228,502`), **byte-identical C**
+    (`fb7da751cda8a533`).
+- **Validation, bite & reviews:**
+  - **macOS (`577464bbe`):** `make -C blorp format-check` PASS; `git diff --check`
+    PASS; `make -C blorp test` **5,496 `[PASS]`**, 0 fail, 0 leaks
+    (`build/5j-pool-park/macos-test-final.log`); `make -C blorp test-runtime-tsan`
+    **101 `[PASS]`**, 0 fail, 0 races (`build/5j-pool-park/macos-tsan-final.log`).
+  - **Linux CI (`./scripts/ci 577464bbe`, `build/ci/20261214-083639-577464bbee51-before-dwlp`, seed `blorp-seed-5f21337a4db2`):**
+    all three before-landing jobs passed on the first run:
+    - `linux-arm64-clang`: **4,687 `[PASS]`**, 0 fail (`297 s`).
+    - `linux-arm64-gcc`: **4,687 `[PASS]`**, 0 fail (`311 s`).
+    - `tsan`: **101 `[PASS]`**, 0 fail (`207 s`).
+  - **Bite check:** both pre-implementation TDD
+    (`build/5j-pool-park/tdd_before.c`) and disabling pool parking + offload on
+    `build/5j-pool-park/pool_map_v2.c` (`build/5j-pool-park/bite_v2.c`: forcing
+    `blorp_task_pool_mode()` to return `BLORP_POOL_SERIAL` and forcing
+    `blorp_scope_start_pool` onto its inline path via `if(0&&...)`, simulating
+    the carrier running the work itself) flipped `jobs/pool_map_overlaps_timer`
+    at `BLORP_THREADS=4` from `True True True True` to `False False True True`.
+  - **Reviews:** Two independent pre-commit reviews (concurrency soundness/codegen
+    + ergonomics/tests/docs: 0 blockers; all should-fixes & nits applied and
+    re-verified across macOS and Linux CI). **5j is complete and ready to land**
+    on `codex/5j-pool-park` / `land/concurrency-5j-final` (on top of
+    `land/concurrency-5s-final`), completing all planned sub-landings of landing 5.
 
 **5k. A `first:` branch on a lent resource,** from LD4 (a) of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md), which Keith accepted

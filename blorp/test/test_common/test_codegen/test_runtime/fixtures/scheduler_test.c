@@ -1,9 +1,10 @@
-/* Native probe of SCHEDULER_RUNTIME, built with the unmodified production fragments: scopes, spawn and join, the
- * carrier, wakes from helpers through the inbox, console admission, choice 5's entry, simulate's nested scheduler, timers,
- * choice 6's seeded batches, races and the cancel walk, and the refusals. The suite writes memory_runtime.c,
- * thread_runtime.c, fiber_runtime.c, process_helpers_runtime.c, clock_helpers_runtime.c, blocking_runtime.c and
- * scheduler_runtime.c. Each case is the only argument. A case that passes returns the strict leak check's status and
- * prints only its report; a refusal stops the program. */
+/* Native probe of SCHEDULER_RUNTIME and SCHEDULER_POOL_RUNTIME, built with the unmodified production fragments: scopes,
+ * spawn and join, the carrier, wakes from helpers and pool work through the inbox, console admission, mixed-block pool
+ * offloading, simulate's nested scheduler, timers, choice 6's seeded batches, races and the cancel walk, and the
+ * refusals. The suite writes memory_runtime.c, thread_runtime.c, join_runtime.c, fiber_runtime.c,
+ * process_helpers_runtime.c, clock_helpers_runtime.c, blocking_runtime.c and scheduler_runtime.c. Each case is the only
+ * argument. A case that passes returns the strict leak check's status and prints only its report; a refusal stops the
+ * program. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
@@ -49,6 +50,7 @@ static int probe_mprotect(void *address, size_t length, int protection) {
 
 #include "memory_runtime.c"
 #include "thread_runtime.c"
+#include "join_runtime.c"
 static int inbox_condition_starts;
 static int probe_cond_init(pthread_cond_t *condition, const pthread_condattr_t *attributes);
 #define pthread_cond_init probe_cond_init
@@ -458,7 +460,7 @@ static int admission_yielded(void) {
     return blorp_memory_finish(0);
 }
 
-/* ---- choice 5's entry -------------------------------------------------------------------------- */
+/* ---- inline beside at one thread --------------------------------------------------------------- */
 
 /* A block of STARTED tasks and beside, off a fiber and on one: each task but the last marks that it ran and waits on
  * a job that beside releases, and the last finishes without waiting, so beside finds every job submitted and the last
@@ -491,9 +493,20 @@ static void starter_entry(void *argument) {
     self->job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_UNBOUNDED};
     blorp_task_run_job(&self->task, &self->job);
 }
+struct started_beside_arg {
+    struct blorp_scope *scope;
+    struct starter *starters;
+};
+static void started_beside(void *argument) {
+    const struct started_beside_arg *const arg = argument;
+    assert(reached == STARTED && arg->scope->children == STARTED);
+    assert(arg->starters[STARTED - 1].task.fiber == NULL);
+    set_released(1);
+}
 static void block_with_beside(void *argument) {
     (void)argument;
     struct starter starters[STARTED];
+    struct blorp_pool_task beside;
     reached = 0;
     set_released(0);
     struct blorp_scope scope;
@@ -502,14 +515,12 @@ static void block_with_beside(void *argument) {
         starters[index].index = index;
         blorp_scope_start(&scope, &starters[index].task, starter_entry, &starters[index]);
     }
-    blorp_scope_run_started(&scope);
-    /* Beside. */
-    assert(reached == STARTED && scope.children == STARTED - 1);
-    assert(starters[STARTED - 1].task.fiber == NULL);
-    set_released(1);
+    struct started_beside_arg arg = {.scope = &scope, .starters = starters};
+    blorp_scope_start_pool(&scope, &beside, started_beside, NULL, &arg);
     blorp_scope_wait(&scope);
 }
 static int started_first(void) {
+    setenv("BLORP_THREADS", "1", 1);
     blorp_blocking_start();
     alarm(ALARM_SECONDS);
     block_with_beside(NULL);
@@ -1784,40 +1795,21 @@ static void wait_outer_first(void *argument) {
     blorp_scope_wait(&outer_scope);
 }
 
-/* A first concurrent block may run its fibers before beside and before entering the carrier's wait loop. Hold its
- * helper until that first pass returned, then require its completion to notify the inbox before scope_wait begins. */
-struct early_inbox {
-    struct blorp_blocking_job job;
-    struct blorp_task task;
-    atomic_int released;
-    int entered;
-};
-static void early_inbox_job(struct blorp_blocking_job *job, int cancel) {
-    (void)cancel;
-    const struct early_inbox *const self = (const struct early_inbox *)job;
-    while (!atomic_load(&self->released)) sched_yield();
-}
-static void early_inbox_entry(void *argument) {
-    struct early_inbox *const self = argument;
-    assert(inbox_condition_starts == 1);
-    self->entered = 1;
-    self->job = (struct blorp_blocking_job){.run = early_inbox_job, .kind = BLORP_JOB_UNBOUNDED};
-    blorp_task_run_job(&self->task, &self->job);
-}
+/* A first mixed block offloads beside before scope_wait begins; its completion notifies the inbox before the wait. */
+static void early_pool_run(void *argument) { atomic_store((atomic_int *)argument, 1); }
 static int inbox_before_beside(void) {
+    setenv("BLORP_THREADS", "4", 1);
     alarm(ALARM_SECONDS);
-    blorp_blocking_start();
-    struct early_inbox self = {0};
     struct blorp_scope scope;
+    struct blorp_pool_task work;
+    atomic_int ran = 0;
     blorp_scope_open(&scope);
-    blorp_scope_start(&scope, &self.task, early_inbox_entry, &self);
-    blorp_scope_run_started(&scope);
-    assert(self.entered && inbox_condition_starts == 1);
+    assert(inbox_condition_starts == 1);
     const uint64_t observed = blorp_idle_epoch(&blorp_inbox.idle);
-    atomic_store(&self.released, 1);
+    blorp_scope_start_pool(&scope, &work, early_pool_run, NULL, &ran);
     while (blorp_idle_epoch(&blorp_inbox.idle) == observed) sched_yield();
     blorp_scope_wait(&scope);
-    assert(self.task.fiber == NULL && inbox_condition_starts == 1 && all_idle());
+    assert(atomic_load(&ran) == 1 && inbox_condition_starts == 1 && all_idle());
     return blorp_memory_finish(0);
 }
 static int inbox_without_branches(void) {
@@ -1841,6 +1833,293 @@ static int inbox_initialization(int simulated_first) {
     run_in_scope(&task, inbox_entry, NULL);
     blorp_simulate(7, inbox_entry, NULL);
     assert(inbox_condition_starts == 1);
+    return blorp_memory_finish(0);
+}
+
+/* ---- 5j: fibers park during pool work ------------------------------------------------------ */
+
+static void sleep_ms(int ms) {
+    struct timespec duration = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
+    nanosleep(&duration, NULL);
+}
+static int wait_flag_ms(const atomic_int *flag, int limit_ms) {
+    for (int step = 0; step < limit_ms; step++) {
+        if (atomic_load(flag)) return 1;
+        sleep_ms(1);
+    }
+    return atomic_load(flag);
+}
+struct pool_overlap_state {
+    atomic_int timer_fired;
+    atomic_int saw_timer;
+    atomic_int right_ran;
+    struct blorp_task timer_task;
+};
+static void pool_timer_entry(void *argument) {
+    struct pool_overlap_state *const state = argument;
+    blorp_task_sleep(&state->timer_task, 10 * MILLISECOND);
+    atomic_store(&state->timer_fired, 1);
+}
+static void pool_wait_left(void *argument) {
+    struct pool_overlap_state *const state = argument;
+    atomic_store(&state->saw_timer, wait_flag_ms(&state->timer_fired, 500));
+}
+static void pool_wait_right(void *argument) {
+    struct pool_overlap_state *const state = argument;
+    atomic_store(&state->right_ran, 1);
+}
+static void pool_wait_piece(void *argument, int64_t low, int64_t high) {
+    struct pool_overlap_state *const state = argument;
+    if (low == 0 && high > 0) atomic_store(&state->saw_timer, wait_flag_ms(&state->timer_fired, 500));
+}
+static void pool_range_fiber(void *argument) { blorp_join_range(pool_wait_piece, argument, 8); }
+static void pool_join_fiber(void *argument) { blorp_join(pool_wait_left, pool_wait_right, argument); }
+struct pool_fib_job {
+    int n;
+    int left;
+    int right;
+};
+static int pool_fib(int n);
+static void pool_fib_left(void *argument) {
+    struct pool_fib_job *const job = argument;
+    job->left = pool_fib(job->n - 1);
+}
+static void pool_fib_right(void *argument) {
+    struct pool_fib_job *const job = argument;
+    job->right = pool_fib(job->n - 2);
+}
+static int pool_fib(int n) {
+    if (n <= 1) return n;
+    struct pool_fib_job job = {.n = n};
+    blorp_join(pool_fib_left, pool_fib_right, &job);
+    return job.left + job.right;
+}
+static void pool_alloc_piece(void *argument, int64_t low, int64_t high) {
+    int **const slots = argument;
+    for (int64_t index = low; index < high; index++) {
+        slots[index] = blorp_memory_allocate(sizeof(int));
+        *slots[index] = (int)(index * 3 + 1);
+    }
+}
+static void pool_parity_work(void *argument) {
+    (void)argument;
+    assert(pool_fib(12) == 144);
+    int *slots[64] = {0};
+    blorp_join_range(pool_alloc_piece, slots, 64);
+    for (int index = 0; index < 64; index++) {
+        assert(slots[index] != NULL && *slots[index] == index * 3 + 1);
+        blorp_memory_release(slots[index]);
+    }
+}
+static void pool_range_one_fiber(void *argument) { blorp_join_range(pool_wait_piece, argument, 1); }
+struct outer_pool_sim {
+    atomic_int release;
+    atomic_int ran;
+};
+static void outer_pool_beside(void *argument) {
+    struct outer_pool_sim *const state = argument;
+    assert(wait_flag_ms(&state->release, 2000) == 1);
+    atomic_store(&state->ran, 1);
+}
+static void sim_release_outer_pool(void *argument) {
+    struct outer_pool_sim *const state = argument;
+    const uint64_t observed = blorp_idle_epoch(&blorp_inbox.idle);
+    atomic_store(&state->release, 1);
+    while (blorp_idle_epoch(&blorp_inbox.idle) == observed) sched_yield();
+    /* Force a simulated pass so blorp_inbox_route routes the outer BLORP_TURN_POOL while simulate runs. */
+    blorp_task_sleep(blorp_task_running, MILLISECOND);
+}
+static void run_sim_release(void *argument) { blorp_simulate(7, sim_release_outer_pool, argument); }
+static int pool_fiber_overlap(void) {
+    setenv("BLORP_THREADS", "4", 1);
+    alarm(ALARM_SECONDS);
+    struct pool_overlap_state state;
+    struct blorp_scope scope;
+    struct blorp_task worker, second;
+    /* 1. Fiber parallel range (count=8 and count=1) overlaps another fiber's timer. */
+    for (int single = 0; single < 2; single++) {
+        state = (struct pool_overlap_state){0};
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &worker, single ? pool_range_one_fiber : pool_range_fiber, &state);
+        blorp_scope_start(&scope, &state.timer_task, pool_timer_entry, &state);
+        blorp_scope_wait(&scope);
+        assert(atomic_load(&state.saw_timer) == 1);
+    }
+    /* 2. Fiber blorp_join overlaps another fiber's timer. */
+    state = (struct pool_overlap_state){0};
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &worker, pool_join_fiber, &state);
+    blorp_scope_start(&scope, &state.timer_task, pool_timer_entry, &state);
+    blorp_scope_wait(&scope);
+    assert(atomic_load(&state.saw_timer) == 1 && atomic_load(&state.right_ran) == 1);
+    /* 3. Mixed block (OnePureCall and JoinedPureCall) overlaps a fiber's timer. */
+    for (int pair = 0; pair < 2; pair++) {
+        struct blorp_pool_task beside;
+        state = (struct pool_overlap_state){0};
+        blorp_scope_open(&scope);
+        blorp_scope_start(&scope, &state.timer_task, pool_timer_entry, &state);
+        blorp_scope_start_pool(&scope, &beside, pool_wait_left, pair ? pool_wait_right : NULL, &state);
+        blorp_scope_wait(&scope);
+        assert(atomic_load(&state.saw_timer) == 1 && (!pair || atomic_load(&state.right_ran) == 1));
+    }
+    /* 4. Two concurrent fibers joining + allocating range stress root chaining and match strict counts (128). */
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &worker, pool_parity_work, NULL);
+    blorp_scope_start(&scope, &second, pool_parity_work, NULL);
+    blorp_scope_wait(&scope);
+    /* 5. Outer offloaded pool_beside completing during nested simulate routes to outer scheduler and finishes cleanly. */
+    struct outer_pool_sim outer = {0};
+    struct blorp_pool_task beside;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &worker, run_sim_release, &outer);
+    blorp_scope_start_pool(&scope, &beside, outer_pool_beside, NULL, &outer);
+    blorp_scope_wait(&scope);
+    assert(atomic_load(&outer.ran) == 1 && all_idle());
+    return blorp_memory_finish(0);
+}
+struct serial_order {
+    int step;
+    int first_at;
+    int second_at;
+};
+static void serial_mark_first(void *argument) {
+    struct serial_order *const order = argument;
+    order->first_at = ++order->step;
+}
+static void serial_mark_second(void *argument) {
+    struct serial_order *const order = argument;
+    order->second_at = ++order->step;
+}
+static void pool_serial_body(void *argument) {
+    (void)argument;
+    pool_parity_work(NULL);
+    struct blorp_scope scope;
+    struct blorp_task fiber;
+    struct blorp_pool_task beside;
+    /* OnePureCall (second == NULL) and JoinedPureCall in strict first-then-second order without starting pool threads. */
+    struct serial_order single = {0};
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &fiber, nothing, NULL);
+    blorp_scope_start_pool(&scope, &beside, serial_mark_first, NULL, &single);
+    blorp_scope_wait(&scope);
+    assert(single.first_at == 1 && single.second_at == 0 && blorp_join_threads == 1);
+    struct serial_order pair = {0};
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &fiber, nothing, NULL);
+    blorp_scope_start_pool(&scope, &beside, serial_mark_first, serial_mark_second, &pair);
+    blorp_scope_wait(&scope);
+    assert(pair.first_at == 1 && pair.second_at == 2 && blorp_join_threads == 1);
+}
+static int pool_fiber_serial(int under_simulate) {
+    setenv("BLORP_THREADS", under_simulate ? "4" : "1", 1);
+    alarm(ALARM_SECONDS);
+    if (under_simulate) {
+        blorp_simulate(7, pool_serial_body, NULL);
+    } else {
+        struct blorp_task task;
+        run_in_scope(&task, pool_serial_body, NULL);
+    }
+    assert(blorp_join_threads == 1 && all_idle());
+    return blorp_memory_finish(0);
+}
+struct pool_cancel_state {
+    struct blorp_task parked;
+    struct blorp_task winner;
+    atomic_int entered;
+    atomic_int decided;
+    int saw_cancelled;
+    int parked_claimed;
+    int winner_claimed;
+};
+static void pool_cancel_piece(void *argument, int64_t low, int64_t high) {
+    struct pool_cancel_state *const state = argument;
+    if (low == 0 && high > 0) {
+        atomic_store(&state->entered, 1);
+        assert(wait_flag_ms(&state->decided, 2000) == 1);
+    }
+}
+static void pool_cancel_parked(void *argument) {
+    struct pool_cancel_state *const state = argument;
+    blorp_join_range(pool_cancel_piece, state, 4);
+    state->saw_cancelled = blorp_task_cancelled();
+    state->parked_claimed = blorp_race_claim(&state->parked);
+}
+static void pool_cancel_winner(void *argument) {
+    struct pool_cancel_state *const state = argument;
+    while (!atomic_load(&state->entered)) blorp_task_sleep(&state->winner, MILLISECOND);
+    state->winner_claimed = blorp_race_claim(&state->winner);
+    atomic_store(&state->decided, 1);
+}
+struct pool_5k_state {
+    struct blorp_task reader;
+    struct blorp_task sibling;
+    struct blorp_blocking_job input_job;
+    struct blorp_blocking_job sibling_job;
+    pthread_t carrier;
+    atomic_int release_sibling;
+    int range_ran;
+    int left_ran;
+    int right_ran;
+    int reader_claimed;
+    int sibling_claimed;
+};
+static void pool_5k_sibling_work(struct blorp_blocking_job *job, int cancel) {
+    (void)cancel;
+    struct pool_5k_state *const state = (struct pool_5k_state *)((char *)job - offsetof(struct pool_5k_state, sibling_job));
+    assert(wait_flag_ms(&state->release_sibling, 2000) == 1);
+}
+static void pool_5k_sibling_entry(void *argument) {
+    struct pool_5k_state *const state = argument;
+    state->sibling_job = (struct blorp_blocking_job){.run = pool_5k_sibling_work, .kind = BLORP_JOB_UNBOUNDED};
+    (void)blorp_task_run_job(&state->sibling, &state->sibling_job);
+    state->sibling_claimed = blorp_race_claim(&state->sibling);
+}
+static void pool_5k_piece(void *argument, int64_t low, int64_t high) {
+    struct pool_5k_state *const state = argument;
+    assert(pthread_equal(pthread_self(), state->carrier));
+    if (low == 0 && high == 4) state->range_ran = 1;
+}
+static void pool_5k_left(void *argument) {
+    struct pool_5k_state *const state = argument;
+    assert(pthread_equal(pthread_self(), state->carrier));
+    const uint64_t observed = blorp_idle_epoch(&blorp_inbox.idle);
+    atomic_store(&state->release_sibling, 1);
+    while (blorp_idle_epoch(&blorp_inbox.idle) == observed) sched_yield();
+    state->left_ran = 1;
+}
+static void pool_5k_right(void *argument) {
+    struct pool_5k_state *const state = argument;
+    assert(pthread_equal(pthread_self(), state->carrier));
+    state->right_ran = 1;
+}
+static void pool_5k_reader(void *argument) {
+    struct pool_5k_state *const state = argument;
+    state->input_job = (struct blorp_blocking_job){.run = ended_at_submit, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_input(&state->reader, &state->input_job) == BLORP_BLOCKING_COMPLETED);
+    blorp_task_release_console_admission(&state->reader);
+    blorp_join_range(pool_5k_piece, state, 4);
+    blorp_join(pool_5k_left, pool_5k_right, state);
+    state->reader_claimed = blorp_race_claim(&state->reader);
+}
+static int pool_fiber_cancel_and_5k(void) {
+    setenv("BLORP_THREADS", "4", 1);
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    /* 1. Cancelling a fiber parked in BLORP_TASK_WAIT_POOL waits safely until its pool work completes. */
+    struct blorp_race race;
+    struct pool_cancel_state cancel = {0};
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &cancel.parked, pool_cancel_parked, &cancel);
+    blorp_scope_start(&race.scope, &cancel.winner, pool_cancel_winner, &cancel);
+    assert(blorp_race_wait(&race) == 1 && cancel.winner_claimed == 1);
+    assert(cancel.saw_cancelled == 1 && cancel.parked_claimed == 0 && all_idle());
+    /* 2. 5k precondition: blorp_join_range and blorp_join after uncancelled read_input run on carrier without yielding. */
+    struct pool_5k_state state = {.carrier = pthread_self()};
+    blorp_race_open(&race, NULL);
+    blorp_scope_start(&race.scope, &state.reader, pool_5k_reader, &state);
+    blorp_scope_start(&race.scope, &state.sibling, pool_5k_sibling_entry, &state);
+    assert(blorp_race_wait(&race) == 0 && state.reader_claimed == 1 && state.sibling_claimed == 0);
+    assert(state.range_ran == 1 && state.left_ran == 1 && state.right_ran == 1 && all_idle());
     return blorp_memory_finish(0);
 }
 
@@ -1903,6 +2182,10 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "late_console_read") == 0) return late_loser(1);
     if (strcmp(mode, "cancelled_read_held") == 0) return cancelled_read_held(0);
     if (strcmp(mode, "cancelled_reads_yield") == 0) return cancelled_read_held(1);
+    if (strcmp(mode, "pool_fiber_overlap") == 0) return pool_fiber_overlap();
+    if (strcmp(mode, "pool_fiber_simulate") == 0) return pool_fiber_serial(1);
+    if (strcmp(mode, "pool_fiber_one_thread") == 0) return pool_fiber_serial(0);
+    if (strcmp(mode, "pool_fiber_cancel_and_5k") == 0) return pool_fiber_cancel_and_5k();
     /* The rest must stop the program with a message. */
     alarm(ALARM_SECONDS);
     struct blorp_task task;

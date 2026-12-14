@@ -1464,10 +1464,14 @@ fiber runs on one thread, the one that waits for the outermost block, so
 fibers take turns rather than run at once. A call that can wait, such as
 `print`, a file read or `process.capture`, runs as its fiber's job on a
 blocking helper thread: the fiber waits and the others run, so one fiber's
-`capture` can wait on a pipe that another fiber's opens. `time.sleep` parks
-its fiber without a helper. When several fibers' waits end together, they
-resume in an order drawn at random. A block's fibers each
-run to their first wait before its pure tasks start. The console's reads,
+`capture` can wait on a pipe that another fiber's opens. `time.sleep` parks its fiber without a helper, and pure pool work called from
+a fiber (`parallel` pipelines and pure `concurrent:` blocks) also parks the
+fiber and runs on the thread pool when the pool has more than one thread
+outside `simulate`, so other fibers and timers continue meanwhile. When
+several fibers' waits end together, they resume in an order drawn at random.
+A mixed block's pure tasks run on the thread pool beside its fibers (and at
+`BLORP_THREADS=1` or under `simulate`, the fibers run to their first wait
+before the pure tasks run on the carrier). The console's reads,
 `terminal.read_input` and `terminal.run` take the console one fiber at a time,
 in the order they asked, so two fibers never split each other's lines.
 `debug.log` writes in place, from pure code too, since pure tasks run off the
@@ -1493,9 +1497,9 @@ A loop inside a task keeps its own `break` and `continue`. Check makes each
 task a lambda. A block with one task calls it in place; a block with more
 pure tasks runs them through the runtime's join, two at a time, a task and a
 lambda that runs the rest; and a block with impure tasks starts each as a
-fiber, runs its pure tasks, and waits for the fibers. No library function
-stands behind a block, so a block needs no module, and no declaration can name
-the join.
+fiber, starts its pure tasks on the pool, and waits for them all. No library
+function stands behind a block, so a block needs no module, and no declaration
+can name the join.
 
 An impure task's lines are lines of its block for permissions. What a task
 calls is held to the scope where the block is, so an `allow` around the block
@@ -1580,8 +1584,9 @@ are the same at every thread count. Only a library module may declare the
 natives `concurrency.parallel_map` and `concurrency.parallel_filter`
 ("concurrency.parallel_map is private to the standard library").
 
-The pool starts at a program's first block of two or more tasks, or its first
-non-empty parallel map or filter, and `BLORP_THREADS` sets how many threads it
+The pool starts at a program's first pure block of two or more tasks, its first
+mixed block with a pure task, or its first non-empty parallel map or filter
+(outside `simulate`), and `BLORP_THREADS` sets how many threads it
 runs, the calling thread included: one per online processor when it is unset
 or empty, none beside the caller for `1`, and at most 64. Any other value
 stops the program before it runs any of its code, with
@@ -1740,8 +1745,11 @@ start no child in a task that is already cancelled):
 | `network/tcp.with_connection`, `network/tcp.receive` | `with_connection` fails with `ConnectError.Cancelled` (passed to `on_error`) if connecting must wait; `receive` returns `Ok(Received.Cancelled)` when nothing is buffered (`Chunk` and `EndOfInput` already buffered are delivered first). |
 | Other blocking natives (`print`, `print_error`, `console/output` writes and `flush`, regular-file reads, file writes and directory operations, `network/tcp.send`, `network/tcp.discard_input`, terminal scope entry/leave, `audio` waits) | Not cancellable: each runs to completion (or its own timeout, for `send` and `discard_input`). |
 
-A branch that computes without waiting, or waits in a non-cancellable native,
-can delay the whole block past its deadline. Children launched by a program with
+A branch that computes directly on its fiber without waiting, or waits in a
+non-cancellable native, can delay the whole block past its deadline (pure pool
+work — `parallel` and pure `concurrent:` blocks — lets the deadline fire and
+other branches run, while still running to completion before `first:` returns).
+Children launched by a program with
 fiber blocks (`process.capture`, `process.output`, `terminal.run`) have their
 soft `RLIMIT_NOFILE` restored to the program's starting soft limit.
 
@@ -1804,9 +1812,11 @@ practical limits, measured in
 `CONCURRENCY_PLAN.md` at the default stack limit, `RLIMIT_STACK` (`ulimit -s`)
 of 8 MiB, which sets each stack's size:
 
-- **One carrier.** Fibers run on one carrier thread, so a fiber that computes
-  without waiting delays every other fiber and timer; heavy work belongs in a
-  pure task, which runs on the pool ("The concurrency MVP").
+- **One carrier.** Fibers run on one carrier thread, so sequential computation
+  directly on a fiber delays other fibers and timers until the fiber waits;
+  heavy pure work belongs in a pure task, `parallel` pipeline, or pure
+  `concurrent:` block, which runs on the pool while fibers park ("The
+  concurrency MVP").
 - **Stack reservation.** A pool thread's or fiber's stack follows the process
   stack limit, bounded by the platform's minimum and an 8 MiB ceiling and
   rounded to whole pages. It sits behind a 64 KiB guard; only touched pages are

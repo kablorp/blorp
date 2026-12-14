@@ -120,8 +120,17 @@ done.
       `+0.0000%` allocs / `-0.0004%` peak / `+0.0065%` insns, own-source
       `-0.0462%` allocs / `-0.0667%` insns, byte-identical stage-2 C
       `fb7da751cda8a533`; bite verified; macOS 5,490/5,490, Linux Clang/GCC
-      4,681/4,681, TSan 97/97). Remaining in landing 5: Spike S1 / 5j (fibers
-      park during pool work).
+      4,681/4,681, TSan 97/97). Spike S1 ("S1 results", verdict: continue, 7
+      scenarios across `BLORP_THREADS = 1, 2, 4, 8`, 0 ASan/TSan issues, exact
+      134/134 alloc parity) and 5j (fibers park during pool work and
+      mixed-block pure tasks offload via `blorp_scope_start_pool`, ending choice
+      5, "5j results") are complete on `codex/5j-pool-park` /
+      `land/concurrency-5j-final` (production `+230`, tests `+459`, docs `+10`;
+      fixed-input `+0.0000%` allocs / `+0.0000%` peak / `+0.0209%` insns,
+      stage-2 `-0.0287%` insns, byte-identical C `fb7da751cda8a533`; bite
+      verified; macOS 5,496/5,496, Linux Clang/GCC 4,687/4,687, TSan 101/101).
+      All landing 5 sub-landings are complete (5h, 5i, 5s, and 5j queued to
+      land).
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

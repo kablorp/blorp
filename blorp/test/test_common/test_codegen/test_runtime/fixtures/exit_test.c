@@ -223,7 +223,7 @@ static int probe_poll(struct pollfd *descriptors, nfds_t count, int timeout) {
 
 /* ---- the child ---------------------------------------------------------------------------------------------------- */
 
-/* On a fiber: lets the carrier run the others, as a fiber's yield in blorp_scope_run_started does. */
+/* On a fiber: lets the carrier run the others once before continuing. */
 static void yield(void) {
     struct blorp_task *const self = blorp_task_running;
     self->wait = BLORP_TASK_NOT_WAITING;

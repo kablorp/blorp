@@ -172,13 +172,7 @@ import:
         FLOAT32_TO_INT_RUNTIME,
         float_binary_c_function,
         float_unary_c_function
-    ../runtime/join:
-        JOIN_FORK_RUNTIME,
-        JOIN_RANGE_FORK_RUNTIME,
-        JOIN_RANGE_RUNTIME,
-        JOIN_RUNTIME,
-        SERIAL_JOIN_ENTRY,
-        SERIAL_RANGE_ENTRY
+    ../runtime/join: join_range_runtime, join_runtime
     ../runtime/list:
         ListElementKey,
         ListUpdate(AppendUpdate, SetUpdate, ConcatUpdate, SuffixUpdate),
@@ -210,7 +204,7 @@ import:
         native_symbol,
         scheduler_call_runtime
     ../runtime/process: PROCESS_POSIX_PRELUDE
-    ../runtime/scheduler: SCHEDULER_RUNTIME
+    ../runtime/scheduler: SCHEDULER_POOL_RUNTIME, SCHEDULER_RUNTIME
     ../runtime/string:
         STRING_EQUALS_RUNTIME,
         STRING_SLICE_RUNTIME,
@@ -2365,8 +2359,8 @@ private pure func fiber_job_name(block: FiberTasks) -> String:
 -- The job a fiber block's call fills: each environment its tasks take,
 -- numbered in the call's argument order, each task's result but Void, and the
 -- record of each fiber. Each task has a trampoline, as a join's does: a
--- fiber's runs as the fiber, and beside's run on the opener, the job standing
--- in for a join's when beside is one.
+-- fiber's runs as the fiber, and beside's run on the pool through
+-- blorp_scope_start_pool (or behind the started fibers at one thread/simulate).
 private pure func append_fiber_job(
     output: String,
     block: FiberTasks,
@@ -2383,7 +2377,14 @@ private pure func append_fiber_job(
                 .to_result(render(compiler_span(), MissingJoinedTask(task.function_number())))
     )
 
-    framed ?= output.append_task_frame(job, tasks, block.fiber_count(), unions)
+    framed ?= output.append_task_frame(
+        job,
+        tasks,
+        block.fiber_count(),
+        block.beside.is_some(),
+        unions
+    )
+
     var code = framed
     var position = 0
     var lent = 0
@@ -2403,6 +2404,7 @@ private pure func append_task_frame(
     job: String,
     tasks: List[OwnedFunction],
     fibers: Int,
+    has_pool_beside: Bool,
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     var parameters: List[own.OwnedParameter] = []
@@ -2433,6 +2435,9 @@ private pure func append_task_frame(
     for index in 0..fibers:
         members = members.append("struct blorp_task task_${index};")
 
+    if has_pool_beside:
+        members = members.append("struct blorp_pool_task pool_beside;")
+
     Ok("${output}struct ${job}{${members.join("")}};")
 
 
@@ -2456,7 +2461,7 @@ private pure func append_race_job(
                 .to_result(render(compiler_span(), MissingJoinedTask(task.function_number())))
     )
 
-    framed ?= output.append_task_frame(job, tasks, instances.length(), unions)
+    framed ?= output.append_task_frame(job, tasks, instances.length(), False, unions)
     var code: Result[String, Diagnostic] = Ok(framed)
     var position = 0
     var environment = 0
@@ -2596,10 +2601,9 @@ private pure func append_race_start(
 
 
 -- A fiber block's call (FIBERS_PLAN.md, "Impure tasks"): it opens a scope,
--- starts each fiber, runs beside on the opener, then waits, and the tuple
--- takes the results the trampolines stored, moved. With a beside, the started
--- fibers first run to their first wait (choice 5), so beside overlaps the
--- blocking jobs they wait on.
+-- starts each fiber, starts beside on the pool (or behind the started fibers
+-- at one thread and under simulate), then waits, and the tuple takes the
+-- results the trampolines stored, moved.
 private pure func append_fiber_start(
     output: String,
     id: ValueId,
@@ -2629,10 +2633,6 @@ private pure func append_fiber_start(
             "blorp_scope_start(&${scope},&${slots}.task_${index},${job}_${index},&${slots});"
         )
 
-    -- Choice 5: the started fibers run to their first wait before beside does.
-    if block.beside.is_some():
-        started = started.concat("blorp_scope_run_started(&${scope});")
-
     -- Beside's value, which the tuple's last field takes: its one task's
     -- result, or the pair of its join's.
     beside: Result[(String, String), Diagnostic] = match (
@@ -2644,14 +2644,19 @@ private pure func append_fiber_start(
         (None, _):
             Ok(("", ""))
         (Some(OnePureCall(_)), _):
-            Ok(("${job}_${fibers}(&${slots});", "${slots}.result_${fibers}"))
+            Ok(
+                (
+                    "blorp_scope_start_pool(&${scope},&${slots}.pool_beside,${job}_${fibers},NULL,&${slots});",
+                    "${slots}.result_${fibers}"
+                )
+            )
         (Some(JoinedPureCall(_)), Some(RecordType(pair))):
             records
                 .get(pair.record_number())
                 .to_result(render(span, MissingRecordLayout(pair)))
                 .map(
                     pure func(joined) -> (String, String): (
-                        "blorp_join(${job}_${fibers},${job}_${fibers + 1},&${slots});",
+                        "blorp_scope_start_pool(&${scope},&${slots}.pool_beside,${job}_${fibers},${job}_${fibers + 1},&${slots});",
                         pair.made_record(
                             joined,
                             pure func(position: Int) -> String: "${slots}.result_${fibers + position}"
@@ -4945,19 +4950,15 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         float32_copy_sign = False,
         float32_to_int = False,
         float_parsing = False,
-        -- A fiber block joins its pure tasks beside its fibers through the pool.
+        -- A fiber block runs its pure tasks beside its fibers through the pool.
         thread_pool = inventory.pool_jobs
             .is_empty()
             .not()
             .or(
                 inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
                     match job:
-                        BlockFiberJob(block):
-                            match block.beside:
-                                Some(JoinedPureCall(_)): True
-                                Some(OnePureCall(_)) | None: False
-                        FiberMapJob(_) | FiberEachJob(_):
-                            False
+                        BlockFiberJob(block): block.beside.is_some()
+                        FiberMapJob(_) | FiberEachJob(_): False
                 )
             ),
         -- simulate runs its body on a scheduler of its own.
@@ -6490,22 +6491,15 @@ pure func emit_program(
     if requirements.fibers:
         fragments = fragments.append(THREAD_SIMULATION_RUNTIME)
 
-    -- Only a program that calls simulate tests the depth at its joins' entries.
+    -- Only a program that calls simulate tests the depth at its joins' entries,
+    -- and only a program with fibers emits the root queue and fiber-parking path.
     if requirements.thread_pool:
-        fragments = fragments.append(JOIN_RUNTIME)
-
-        if requirements.simulates:
-            fragments = fragments.append(SERIAL_JOIN_ENTRY)
-
-        fragments = fragments.append(JOIN_FORK_RUNTIME)
+        fragments = fragments.append(join_runtime(requirements.fibers, requirements.simulates))
 
     if requirements.range_splitter:
-        fragments = fragments.append(JOIN_RANGE_RUNTIME)
-
-        if requirements.simulates:
-            fragments = fragments.append(SERIAL_RANGE_ENTRY)
-
-        fragments = fragments.append(JOIN_RANGE_FORK_RUNTIME)
+        fragments = fragments.append(
+            join_range_runtime(requirements.fibers, requirements.simulates)
+        )
 
     if requirements.float_types:
         fragments = fragments.append(FLOAT_RUNTIME)
@@ -6620,6 +6614,9 @@ pure func emit_program(
             .append(FIBER_RUNTIME)
             .append(BLOCKING_RUNTIME)
             .append(SCHEDULER_RUNTIME)
+
+        if requirements.thread_pool:
+            fragments = fragments.append(SCHEDULER_POOL_RUNTIME)
 
     -- print and print_error call SIGPIPE_GUARD_RUNTIME (and print calls
     -- STDOUT_EXIT_RUNTIME), so both follow the shared fragments.

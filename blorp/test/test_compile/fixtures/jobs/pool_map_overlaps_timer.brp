@@ -1,0 +1,78 @@
+-- A fiber's parallel map and a mixed block's pure task run on the pool when
+-- BLORP_THREADS > 1 so another fiber's timer fires before the pure work ends,
+-- while at BLORP_THREADS = 1 both run in place on the carrier.
+import:
+    console/output: print
+    time: Duration, elapsed, milliseconds, sleep
+
+
+pure func spin_work(seed: Int, steps: Int) -> Int:
+    var value = seed + 1
+    var remaining = steps
+
+    while remaining > 0:
+        value = (value * 1103515245 + 12345).bit_and(2147483647)
+        remaining = remaining - 1
+
+    value
+
+
+-- Picks a step count where two consecutive calls each take at least 25 ms on
+-- this host (resisting a single preemption spike and scaling down on slow CI
+-- hosts), so an 8-item map on 3 pool workers (BLORP_THREADS=4, carrier
+-- excluded) takes >= 75 ms, leaving a wide margin over a 10 ms timer.
+func calibrate() -> Int:
+    var steps = 4000
+    var consecutive = 0
+
+    while steps < 200000000:
+        start = elapsed()
+        sample = spin_work(1, steps)
+
+        if (sample >= 0).and(elapsed() - start >= milliseconds(25)):
+            consecutive = consecutive + 1
+
+            if consecutive >= 2:
+                break
+        else:
+            consecutive = 0
+            steps = steps * 2
+
+    steps
+
+
+func run_map(items: List[Int], steps: Int) -> (Int, Duration):
+    mapped: List[Int] = items.parallel(
+        pure func(values): values.map(pure func(item: Int) -> Int: spin_work(item, steps))
+    )
+
+    finished = elapsed()
+    total = mapped.fold(0, pure func(acc: Int, value: Int) -> Int: acc + value.bit_and(255))
+    (total, finished)
+
+
+func run_timer(delay: Duration) -> Duration:
+    sleep(delay)
+    elapsed()
+
+
+func main() -> Int:
+    allow Clock, Console:
+        steps = calibrate()
+        items = [0, 1, 2, 3, 4, 5, 6, 7]
+
+        concurrent:
+            (map_sum, map_done) = run_map(items, steps)
+            map_timer = run_timer(milliseconds(10))
+
+        beside_start = elapsed()
+
+        concurrent:
+            beside_timer = run_timer(milliseconds(10))
+            beside_value = spin_work(9, steps * 4)
+
+        beside_done = elapsed()
+        map_overlapped = map_timer < map_done
+        beside_overlapped = (beside_done - beside_timer) > (beside_timer - beside_start)
+        print("${map_overlapped} ${beside_overlapped} ${map_sum > 0} ${beside_value >= 0}")
+        0
