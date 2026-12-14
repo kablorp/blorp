@@ -3747,16 +3747,64 @@ private pure func is_debug_log_declaration(
             False
 
 
--- The sole value operand of a direct `debug.log(arg)` call, or None.
+private pure func is_mocked_target(
+    mocked_targets: List[model.CheckedMockTarget],
+    body: model.BodyOwner,
+    arguments: List[model.TypeRef]
+) -> Bool:
+    if mocked_targets.is_empty():
+        False
+    else:
+        mocked_targets.any(
+            pure func(target: model.CheckedMockTarget) -> Bool: (target.body == body).and(
+                target.arguments == arguments
+            )
+        )
+
+
+private pure func is_elided_debug_log_call(
+    declaration: FunctionId,
+    arguments: List[model.TypeRef],
+    substitution: declarations.Substitution,
+    functions: List[model.CheckedFunction],
+    mocked_targets: List[model.CheckedMockTarget],
+    span: Span
+) -> Bool:
+    if (
+        declaration
+            .is_debug_log_declaration(functions)
+            .not()
+    ):
+        False
+    else if mocked_targets.is_empty():
+        True
+    else:
+        match arguments.semantic_arguments(substitution, span):
+            Ok(concrete):
+                is_mocked_target(mocked_targets, model.DeclaredBody(declaration), concrete).not()
+            Err(_):
+                True
+
+
+-- The sole value operand of an elided direct `debug.log(arg)` call, or None.
 private pure func debug_log_operand(
     value: model.CheckedExpr,
-    functions: List[model.CheckedFunction]
+    substitution: declarations.Substitution,
+    functions: List[model.CheckedFunction],
+    mocked_targets: List[model.CheckedMockTarget]
 ) -> Option[model.CheckedExpr]:
     match value.form:
         model.InvokeFunction(call):
             match call.target:
-                model.UserFunction(id, _):
-                    if id.is_debug_log_declaration(functions):
+                model.UserFunction(id, arguments):
+                    if is_elided_debug_log_call(
+                        id,
+                        arguments,
+                        substitution,
+                        functions,
+                        mocked_targets,
+                        call.span
+                    ):
                         match call.operands:
                             [model.ValueOperand(operand)]: Some(operand)
                             _: None
@@ -4630,7 +4678,7 @@ private pure func prepare_function(
             function.statements,
             function.body,
             pure func(expr): expr
-                .debug_log_operand(checked.functions)
+                .debug_log_operand(semantic, checked.functions, checked.mocked_targets)
                 .is_some()
         )
     else:
@@ -4650,7 +4698,7 @@ private pure func prepare_function(
             function.statements,
             function.body,
             pure func(expr): expr
-                .debug_log_operand(checked.functions)
+                .debug_log_operand(semantic, checked.functions, checked.mocked_targets)
                 .is_some()
         )
     else:
@@ -4730,7 +4778,16 @@ private pure func prepare_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    match checked.functions.builtin_method(selected):
+                    method_builtin: Option[BuiltinMethod] = if is_mocked_target(
+                        checked.mocked_targets,
+                        selected.body,
+                        selected.arguments
+                    ):
+                        None
+                    else:
+                        checked.functions.builtin_method(selected)
+
+                    match method_builtin:
                         -- The call's result is a type of this body, prepared with
                         -- the others, and the operation needs no instance.
                         Some(_):
@@ -4802,7 +4859,16 @@ private pure func prepare_call(
         model.CallableParameter(parameter):
             prepared.prepare_parameter_call(parameter, request, checked, call.span)
         model.UserFunction(declaration, arguments):
-            if release.and(declaration.is_debug_log_declaration(checked.functions)):
+            if release.and(
+                is_elided_debug_log_call(
+                    declaration,
+                    arguments,
+                    semantic,
+                    checked.functions,
+                    checked.mocked_targets,
+                    call.span
+                )
+            ):
                 Ok(prepared)
             else:
                 prepared.prepare_user_call(
@@ -4926,9 +4992,14 @@ private pure func prepare_user_call(
 
     var choices: List[CallableMode] = []
     var operand_requests: List[CallRequest] = []
-    -- Concrete mocked HOFs always use runtime callable parameters so every call
-    -- site shares the single canonical mocked instance and matches mock handler ABI.
-    is_mocked_callee = checked.mocked_declarations.any(pure func(id): id == declaration)
+
+    -- Mocked HOF instantiations always use runtime callable parameters so every
+    -- call site shares the single canonical mocked instance matching handler ABI.
+    is_mocked_callee = is_mocked_target(
+        checked.mocked_targets,
+        model.DeclaredBody(declaration),
+        concrete
+    )
 
     if (
         failure
@@ -5275,7 +5346,7 @@ private record TranslationContext {
     callables: TranslationBindings,
     -- Check's rows, which say which selected trait-method bodies are builtins.
     functions: List[model.CheckedFunction],
-    mocked_declarations: List[declared.FunctionId],
+    mocked_targets: List[model.CheckedMockTarget],
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
@@ -5435,7 +5506,16 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(selected):
-                    match context.functions.builtin_method(selected):
+                    resolved_builtin: Option[BuiltinMethod] = if is_mocked_target(
+                        context.mocked_targets,
+                        selected.body,
+                        selected.arguments
+                    ):
+                        None
+                    else:
+                        context.functions.builtin_method(selected)
+
+                    match resolved_builtin:
                         Some(method_builtin):
                             method_builtin.operation
                                 .concrete_operation(
@@ -5538,8 +5618,10 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(concrete):
-                    is_mocked_callee = context.mocked_declarations.any(
-                        pure func(id): id == declaration
+                    is_mocked_callee = is_mocked_target(
+                        context.mocked_targets,
+                        model.DeclaredBody(declaration),
+                        concrete
                     )
 
                     var choices: List[CallableMode] = []
@@ -6232,8 +6314,15 @@ private pure func elide_release_invocation(
 ) -> Option[Result[ConcreteExpr, Diagnostic]]:
     if context.release:
         match call.target:
-            model.UserFunction(declaration, _):
-                if declaration.is_debug_log_declaration(context.functions):
+            model.UserFunction(declaration, arguments):
+                if is_elided_debug_log_call(
+                    declaration,
+                    arguments,
+                    context.substitution,
+                    context.functions,
+                    context.mocked_targets,
+                    call.span
+                ):
                     match first:
                         Some(below):
                             Some(Ok(below))
@@ -6640,8 +6729,8 @@ private pure func translate_mock_bindings(
                 break
             Ok(handler):
                 match context.keys.find_runtime_instance(
-                    model.DeclaredBody(binding.target),
-                    [],
+                    binding.target.body,
+                    binding.target.arguments,
                     binding.span
                 ):
                     Err(error):
@@ -6665,6 +6754,7 @@ private pure func translate_mock_bindings(
 private pure func mocked_callable_parameter_type(
     context: TranslationContext,
     declaration: declared.FunctionId,
+    concrete_args: List[model.TypeRef],
     parameter: model.CallableParameterId,
     span: Span
 ) -> Result[TypeRef, Diagnostic]:
@@ -6678,7 +6768,7 @@ private pure func mocked_callable_parameter_type(
 
     concrete_type(
         written.value_type,
-        { owner = model.FunctionDeclaration(declaration), values = [] },
+        { owner = model.FunctionDeclaration(declaration), values = concrete_args },
         context.unions,
         span,
         context.records
@@ -6715,12 +6805,23 @@ private pure func translate_call_operands(
         None:
             void
 
-    mocked_callee: Option[declared.FunctionId] = match call.target:
-        model.UserFunction(declaration, _):
-            if context.mocked_declarations.any(pure func(id): id == declaration):
-                Some(declaration)
-            else:
+    mocked_callee: Option[(declared.FunctionId, List[model.TypeRef])] = match call.target:
+        model.UserFunction(declaration, arguments):
+            if context.mocked_targets.is_empty():
                 None
+            else:
+                match arguments.semantic_arguments(context.substitution, call.span):
+                    Ok(concrete):
+                        if is_mocked_target(
+                            context.mocked_targets,
+                            model.DeclaredBody(declaration),
+                            concrete
+                        ):
+                            Some((declaration, concrete))
+                        else:
+                            None
+                    Err(_):
+                        None
         _:
             None
 
@@ -6732,10 +6833,11 @@ private pure func translate_call_operands(
                     Ok(value): values = values.append(value)
             model.CallableOperand(written_parameter, choice, span):
                 match mocked_callee:
-                    Some(declaration):
+                    Some((declaration, concrete_args)):
                         match mocked_callable_parameter_type(
                             context,
                             declaration,
+                            concrete_args,
                             written_parameter,
                             span
                         ):
@@ -6906,7 +7008,11 @@ private pure func translate_statements(
             match statement:
                 model.DiscardExpression(value):
                     value
-                        .debug_log_operand(context.functions)
+                        .debug_log_operand(
+                            context.substitution,
+                            context.functions,
+                            context.mocked_targets
+                        )
                         .is_none()
                 _:
                     True
@@ -7812,7 +7918,7 @@ private pure func translate_function(
     prepared: SealedInstances,
     traits: AcceptedTraits,
     functions: List[model.CheckedFunction],
-    mocked_declarations: List[declared.FunctionId],
+    mocked_targets: List[model.CheckedMockTarget],
     release: Bool
 ) -> Result[ConcreteFunction, Diagnostic]:
     span = function.return_type.span
@@ -7828,7 +7934,7 @@ private pure func translate_function(
         substitution = substitution,
         callables = runtime.translation,
         functions = functions,
-        mocked_declarations = mocked_declarations,
+        mocked_targets = mocked_targets,
         keys = prepared.functions,
         unions = unions,
         records = records,
@@ -8406,12 +8512,12 @@ pure func specialize_program(
                         prepared,
                         checked.traits,
                         checked.functions,
-                        checked.mocked_declarations,
+                        checked.mocked_targets,
                         release
                     )
     )
 
-    mocked_functions: List[FunctionInstanceId] = if checked.mocked_declarations.is_empty():
+    mocked_functions: List[FunctionInstanceId] = if checked.mocked_targets.is_empty():
         []
     else:
         functions.collect_mocked_functions()

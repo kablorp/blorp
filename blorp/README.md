@@ -2768,7 +2768,7 @@ only once, and a `private TESTS` constant is accepted only in the first file.
 ### Mocking functions in tests (`mock`)
 
 Test suites compiled with `blorp compile --test-suite` can temporarily replace
-concrete functions inside a scoped `mock` block:
+functions and trait methods inside a scoped `mock` block:
 
 ```blorp
 mock files.read_text = fake_read, http.send = fake_send:
@@ -2776,33 +2776,60 @@ mock files.read_text = fake_read, http.send = fake_send:
     result.is_ok()
 
 mock (
-    http.send = pure func(req):
-        Ok(fake_response_200(req))
+    store.load_typed[Config] = fake_load_config,
+    fetch[FileStore] = pure func(store, key):
+        Ok("cached:" + key)
     ,
-    billing.charge = fake_charge,
+    to_string[Point] = pure func(p):
+        "P(${p.x},${p.y})"
+    ,
 ):
-    checkout(order)
+    run_report(file_store, config_key)
 ```
 
-Each binding replaces a concrete function (`target = replacement`) with a `pure`
-callable of the exact same parameter and return types for the dynamic extent of
-the `mock` block, including transitive callees, callbacks, `concurrent:`/`first:`
-fibers, `simulate(...)`, and pure `concurrent:`/`parallel` worker tasks, and
-restores prior behavior on every exit (`?=`, `if`/`match`, `break`/`continue`).
-Nested `mock` blocks shadow outer bindings (innermost wins). Inline `pure func`
-replacements infer their parameter and return types from the mocked target.
+Each binding replaces a concrete function (`target = replacement`), a concrete
+instantiation of a generic function (`target[T1, T2] = replacement`), or a
+trait method for a concrete receiver type (`method[ReceiverType] = replacement`)
+with a `pure` callable of the exact same parameter and return types for the
+dynamic extent of the `mock` block. The replacement intercepts direct calls,
+transitive callees, generic callers, trait-bounded callers, operators (`==`,
+`!=`, `+`, etc.), string interpolation (`"${value}"`), function-value calls,
+`concurrent:`/`first:` fibers, `simulate(...)`, and pure `concurrent:`/`parallel`
+worker tasks, and restores prior behavior on every exit (`?=`, `if`/`match`,
+`break`/`continue`). Nested `mock` blocks shadow outer bindings (innermost
+wins). Inline `pure func` replacements infer their parameter and return types
+from the mocked target (including the receiver `Self` as the first parameter
+for trait methods).
 
-If mocking a function removes every dynamic call that needed a permission
-(directly or inside a callee's `allow`), that permission is no longer required
-inside the `mock` block; any remaining unmocked I/O still requires its
-permissions. `mock` is a compile-time error in non-test builds, library and
-package modules, `pure` functions/lambdas/tasks, and constant initializers, and
-emits zero code in application builds. v1 rejects generic functions, trait
-methods, runtime update builtins (such as `string.append_int`), functions with
-`resource`/`scoped` parameters, and functions whose return type contains an
-impure callable. Do not call a mocked function indirectly from inside its own
+For generic functions, type arguments must be concrete ground types (no caller
+type parameters) and are ordered with explicit bracketed type parameters
+(`[k: Hashable, v]`) first, followed by implicit unbounded type parameters in
+first-appearance order from left to right. For trait methods, supply the
+concrete receiver type (`Self`) in brackets (`mock fetch[FileStore] = ...`, not
+`Store.fetch` or `FileStore.fetch`). Mocking works uniformly for authored
+concrete and generic trait implementations, inherited trait defaults, builtin
+trait implementations (such as `add[Int]`, `to_string[Int]`, `equals[String]`),
+and automatically derived `Equatable` implementations (including records,
+unions, and tuples). Mocking one instantiation (`mock load_typed[Int]` or
+`mock fetch[FileStore]`) leaves other instantiations (`load_typed[String]`,
+`fetch[OtherStore]`) untouched.
+
+If mocking a target removes every dynamic call that needed a permission
+(directly, transitively, through generic or trait-bounded callers, or inside a
+callee's `allow`), that permission is no longer required inside the `mock`
+block; any remaining unmocked I/O (including unmocked instantiations of the
+same generic function or trait method) still requires its permissions. `mock`
+is a compile-time error in non-test builds, library and package modules, `pure`
+functions/lambdas/tasks, and constant initializers, and emits zero code in
+application builds. Polymorphic uninstantiated mocks (omitting `[...]` on a
+generic function or trait method, or passing an in-scope type parameter),
+runtime update builtins (such as `string.append_int`, `list.append`, or
+`Addable.add[String]`), functions with `resource`/`scoped` parameters, and
+functions whose return type contains an impure callable are rejected. Do not
+call a mocked function or trait method indirectly from inside its own
 replacement: `mock` intercepts every dynamic call to the target, so calling it
-again inside its replacement recurses without bound. Direct `mock f = f:` is
+again inside its replacement recurses without bound. Direct self-replacement
+(`mock f = f:`, `mock id[Int] = id:`, `mock to_string[Point] = to_string:`) is
 rejected at compile time.
 
 The component gate compiles each phase directory's suites into one program,

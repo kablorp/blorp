@@ -28,17 +28,31 @@ import:
     files/write: write_text
     path: Path, join, parent, to_path
     test: TestSuite
+    ../../../../src/common/analysis/assemble: ParsedProgram, parsed_contents
+    ../../../../src/common/analysis/check/bodies: resolve_functions
+    ../../../../src/common/analysis/check/callable_types: nominal_callable_facts
     ../../../../src/common/analysis/check/check: check
-    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/check/constants: constant_annotations, constant_headers
+    ../../../../src/common/analysis/check/declarations: validate_declarations
+    ../../../../src/common/analysis/check/errors: CheckError, namespace_rejection
+    ../../../../src/common/analysis/check/model as model
+    ../../../../src/common/analysis/check/receiver_clashes: admit_receivers
+    ../../../../src/common/analysis/check/recursion: finalize_trait_instances
+    ../../../../src/common/analysis/check/render: render_check_error, render_failure
+    ../../../../src/common/analysis/check/traits as traits
+    ../../../../src/common/analysis/ids: inventory_records
     ../../../../src/common/analysis/load/load:
         LibrarySource(LibraryDirectory),
         PackagesSource(NoPackages, PackagesDirectory),
         SourceLoadFailure(LoadingFailed),
         load_program_with_sources,
         load_test_program_with_sources
+    ../../../../src/common/analysis/namespace/namespace: build_namespace, namespace_problem_span
     ../../../../src/common/cli/report: render_diagnostics
-    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/names: name_spelling
+    ../../../../src/common/syntax/source: SourceFile, root_module_id
     ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/input: accepted_traits, prepare_signatures
     ../../../support/text_search: find_text
 
 
@@ -517,7 +531,10 @@ func test_mock_target_validation_rejections() -> Bool:
             ])
         ),
         and(
-            rejects_test(debug_log_generic, ["error: cannot mock generic function `debug.log`"]),
+            rejects_test(debug_log_generic, [
+                "error: generic function `debug.log` requires 1 type argument in `mock` target",
+                "help: specify concrete type arguments for `[t]`, such as `mock debug.log[Type] = ...:`"
+            ]),
             rejects_test_strict(option_some, ["error: cannot mock union variant `Some`"], [
                 "unknown module alias"
             ])
@@ -541,12 +558,18 @@ func test_mock_target_validation_rejections() -> Bool:
     g3 = and(
         and(
             rejects_test(variant_target, ["error: cannot mock union variant `Some`"]),
-            rejects_test(generic_target, ["error: cannot mock generic function `id`"])
+            rejects_test(generic_target, [
+                "error: generic function `id` requires 1 type argument in `mock` target",
+                "help: specify concrete type arguments for `[t]`, such as `mock id[Type] = ...:`"
+            ])
         ),
         and(
-            rejects_test(trait_target, ["error: cannot mock trait method `Greeter.greet`"]),
+            rejects_test(trait_target, [
+                "error: trait method `Greeter.greet` requires a receiver type in `mock` target",
+                "help: specify the receiver type in brackets, such as `mock greet[MyType] = ...:`"
+            ]),
             rejects_test(runtime_target, [
-                "error: cannot mock built-in update function `string.append_int`"
+                "error: cannot mock built-in update operation `string.append_int`"
             ])
         )
     )
@@ -1441,6 +1464,1715 @@ func test_mock_with_first_races_and_concurrently() -> Bool:
     )
 
 
+-- 12. D2 generic and trait target validation, bounds, ergonomics, and replacement diagnostics
+
+func test_d2_generic_and_trait_target_rejections() -> Bool:
+    concrete_with_args = suite_file(
+        "pure func concrete(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock concrete[Int] = pure func(x): x:\n        True\n"
+    )
+
+    param_order_missing =
+        |import:
+        |    test: TestSuite
+        |func load_cached[k: Hashable](key: k, fallback: v) -> v:
+        |    fallback
+        |func test_case() -> Bool:
+        |    mock load_cached = pure func(k, v): v:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    param_order_wrong_count =
+        |import:
+        |    test: TestSuite
+        |func load_cached[k: Hashable](key: k, fallback: v) -> v:
+        |    fallback
+        |func test_case() -> Bool:
+        |    mock load_cached[String] = pure func(k, v): v:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    unsatisfied_bound =
+        |import:
+        |    test: TestSuite
+        |record NotHashable { x: Int }
+        |func need_hash[k: Hashable](key: k) -> Int:
+        |    0
+        |func test_case() -> Bool:
+        |    mock need_hash[NotHashable] = pure func(_): 1:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    ill_formed_nested_arg =
+        |import:
+        |    set: Set
+        |    test: TestSuite
+        |record NotHashable { x: Int }
+        |pure func id(x: t) -> t:
+        |    x
+        |func test_case() -> Bool:
+        |    mock id[Set[NotHashable]] = pure func(x): x:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    type_param_non_generic = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[t] = pure func(x): x:\n        True\n"
+    )
+
+    type_param_in_generic = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc helper(v: t) -> t:\n    mock id[t] = pure func(x): x:\n        id(v)\nfunc test_case() -> Bool:\n    helper(1) == 1\n"
+    )
+
+    type_param_nested = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc helper(v: t) -> List[t]:\n    mock id[List[t]] = pure func(x): x:\n        id([v])\nfunc test_case() -> Bool:\n    helper(1).length() == 1\n"
+    )
+
+    typo_lowercase_int = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[int] = pure func(x): x:\n        True\n"
+    )
+
+    self_in_generic_impl =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |record Box[t] { v: t }
+        |trait Runner:
+        |    func run(self: Self) -> Self
+        |implements Runner for Box[t]:
+        |    func run(self: Self) -> Self:
+        |        mock id[Self] = pure func(x): x:
+        |            id(self)
+        |func test_case() -> Bool:
+        |    b: Box[Int] = { v = 1 }
+        |    b.run().v == 1
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    self_in_concrete_impl =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |record Box { v: Int }
+        |trait Runner:
+        |    func run(self: Self) -> Self
+        |implements Runner for Box:
+        |    func run(self: Self) -> Self:
+        |        mock id[Self] = pure func(x): x:
+        |            id(self)
+        |func test_case() -> Bool:
+        |    b: Box = { v = 1 }
+        |    b.run().v == 1
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    resource_type_arg = suite_file(
+        "resource union Reader:\n    private Underlying(Int)\npure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Reader] = pure func(x): x:\n        True\n"
+    )
+
+    resource_trait_receiver = suite_file(
+        "resource union Reader:\n    private Underlying(Int)\ntrait Closer:\n    func close_it(self: Self) -> Void\nfunc test_case() -> Bool:\n    mock close_it[Reader] = pure func(_): void:\n        True\n"
+    )
+
+    impure_return_generic = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[() -> Void] = pure func(x): x:\n        True\n"
+    )
+
+    fold_lines_no_bait =
+        |import:
+        |    files/read: fold_lines
+        |    test: TestSuite
+        |func test_case() -> Bool:
+        |    mock fold_lines = pure func(p, init, step): Ok(init):
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    list_append_no_bait =
+        |import:
+        |    list as list_mod
+        |    test: TestSuite
+        |func test_case() -> Bool:
+        |    mock list_mod.append = pure func(xs, x): xs:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    add_string_runtime = suite_file(
+        "func test_case() -> Bool:\n    mock add[String] = pure func(a, b): a:\n        True\n"
+    )
+
+    trait_wrong_arity = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nfunc test_case() -> Bool:\n    mock fetch[FileStore, Int] = pure func(s, k): k:\n        True\n"
+    )
+
+    trait_not_impl = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord NotStore { x: Int }\nfunc test_case() -> Bool:\n    mock fetch[NotStore] = pure func(s, k): k:\n        True\n"
+    )
+
+    trait_as_type_arg = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nfunc test_case() -> Bool:\n    mock fetch[Store] = pure func(s, k): k:\n        True\n"
+    )
+
+    negate_uint8 = suite_file(
+        "func test_case() -> Bool:\n    mock negate[UInt8] = pure func(x): x:\n        True\n"
+    )
+
+    equals_has_callback = suite_file(
+        "record HasCallback { cb: pure (Int) -> Int }\nfunc test_case() -> Bool:\n    mock equals[HasCallback] = pure func(a, b): True:\n        True\n"
+    )
+
+    trait_qual_bare = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nfunc test_case() -> Bool:\n    mock Store.fetch = pure func(s, k): k:\n        True\n"
+    )
+
+    trait_qual_with_arg = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nfunc test_case() -> Bool:\n    mock Store.fetch[FileStore] = pure func(s, k): k:\n        True\n"
+    )
+
+    trait_qual_unknown = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nfunc test_case() -> Bool:\n    mock Store.nope = pure func(s): 1:\n        True\n"
+    )
+
+    type_qual_bool = suite_file(
+        "func test_case() -> Bool:\n    mock Bool.to_string = pure func(b): \"x\":\n        True\n"
+    )
+
+    type_qual_option_eq = suite_file(
+        "func test_case() -> Bool:\n    mock Option.equals = pure func(a, b): True:\n        True\n"
+    )
+
+    type_qual_list_eq = suite_file(
+        "func test_case() -> Bool:\n    mock List.equals = pure func(a, b): True:\n        True\n"
+    )
+
+    type_qual_option_map = suite_file(
+        "func test_case() -> Bool:\n    mock Option.map = pure func(a, f): a:\n        True\n"
+    )
+
+    type_qual_record = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nfunc test_case() -> Bool:\n    mock FileStore.fetch = pure func(s, k): k:\n        True\n"
+    )
+
+    ufcs_generic_map = suite_file(
+        "func test_case() -> Bool:\n    mock map[Int, String] = pure func(xs, f): []:\n        True\n"
+    )
+
+    self_generic = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = id:\n        True\n"
+    )
+
+    self_generic_paren = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = (id):\n        True\n"
+    )
+
+    self_method = suite_file(
+        "record Point { x: Int }\nimplements Stringable for Point:\n    pure func to_string(self: Self) -> String:\n        \"p\"\nfunc test_case() -> Bool:\n    mock to_string[Point] = to_string:\n        True\n"
+    )
+
+    self_method_paren = suite_file(
+        "record Point { x: Int }\nimplements Stringable for Point:\n    pure func to_string(self: Self) -> String:\n        \"p\"\nfunc test_case() -> Bool:\n    mock to_string[Point] = (to_string):\n        True\n"
+    )
+
+    self_impure_method = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nimplements Store for FileStore:\n    func fetch(self: Self, key: String) -> String:\n        key\nfunc test_case() -> Bool:\n    mock fetch[FileStore] = fetch:\n        True\n"
+    )
+
+    dup_generic_same = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = pure func(x): x, id[Int] = pure func(x): x + 1:\n        True\n"
+    )
+
+    distinct_generic_ok = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = pure func(x): x + 1, id[String] = pure func(s): s:\n        (id(1) == 2).and(id(\"a\") == \"a\")\n"
+    )
+
+    repl_generic_impure_lam = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = func(x): x:\n        True\n"
+    )
+
+    repl_method_arity = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nimplements Store for FileStore:\n    func fetch(self: Self, key: String) -> String:\n        key\nfunc test_case() -> Bool:\n    mock fetch[FileStore] = pure func(k): k:\n        True\n"
+    )
+
+    repl_generic_arity = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[Int] = pure func(a, b): a:\n        True\n"
+    )
+
+    repl_method_wrong_type = suite_file(
+        "trait Store:\n    func fetch(self: Self, key: String) -> String\nrecord FileStore { root: String }\nimplements Store for FileStore:\n    func fetch(self: Self, key: String) -> String:\n        key\npure func bad(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock fetch[FileStore] = bad:\n        True\n"
+    )
+
+    generic_repl_accepted = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc load_typed(x: t) -> t:\n    print(\"real\")\n    x\nfunc test_case() -> Bool:\n    mock load_typed[Int] = id:\n        load_typed(5) == 5\n"
+    )
+
+    type_param_qualified_list =
+        |import:
+        |    _base as b
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |func helper(x: t) -> b.List[t]:
+        |    mock id[b.List[t]] = pure func(v): v:
+        |        [x]
+        |func test_case() -> Bool:
+        |    helper(1).length() == 1
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    g1 = and(
+        and(
+            rejects_test(concrete_with_args, [
+                "error: `concrete` is not generic and does not take type arguments",
+                "help: remove `[...]` and write `mock concrete = ...:`"
+            ]),
+            rejects_test(param_order_missing, [
+                "error: generic function `load_cached` requires 2 type arguments in `mock` target",
+                "help: specify concrete type arguments for `[k, v]`, such as `mock load_cached[Type1, Type2] = ...:`"
+            ])
+        ),
+        and(
+            rejects_test(param_order_wrong_count, [
+                "error: generic function `load_cached` expects 2 type arguments (`[k, v]`), found 1",
+                "help: pass 2 type arguments in order `[k, v]`"
+            ]),
+            and(
+                rejects_test(unsatisfied_bound, [
+                    "error: `NotHashable` does not implement `Hashable` (required by `k` in `need_hash[k]`)"
+                ]),
+                rejects_test(ill_formed_nested_arg, [
+                    "error: Set[NotHashable] requires NotHashable: Hashable"
+                ])
+            )
+        )
+    )
+
+    g2 = and(
+        and(
+            rejects_test(type_param_non_generic, [
+                "error: `mock` target type arguments must be concrete types, not type parameter `t`"
+            ]),
+            rejects_test(type_param_in_generic, [
+                "error: `mock` target type arguments must be concrete types, not type parameter `t`"
+            ])
+        ),
+        and(
+            and(
+                rejects_test(type_param_nested, [
+                    "error: `mock` target type arguments must be concrete types, not type parameter `t`"
+                ]),
+                rejects_test(type_param_qualified_list, [
+                    "error: `mock` target type arguments must be concrete types, not type parameter `t`"
+                ])
+            ),
+            and(
+                rejects_test(typo_lowercase_int, ["did you mean `Int`"]),
+                and(
+                    rejects_test(self_in_generic_impl, [
+                        "error: `mock` target type arguments must be concrete types, not type parameter `Self`"
+                    ]),
+                    accepts_test(self_in_concrete_impl, [])
+                )
+            )
+        )
+    )
+
+    g3 = and(
+        and(
+            rejects_test(resource_type_arg, ["the resource type Reader cannot be a type argument"]),
+            rejects_test(resource_trait_receiver, [
+                "error: cannot mock `Closer.close_it[Reader]` because it takes a `resource` parameter"
+            ])
+        ),
+        and(
+            rejects_test(impure_return_generic, [
+                "error: cannot mock `id[() -> Void]` because its return type contains an impure function"
+            ]),
+            and(
+                rejects_test_strict(
+                    fold_lines_no_bait,
+                    ["error: cannot mock `read.fold_lines` because it takes a `scoped` parameter"],
+                    ["requires 2 type arguments"]
+                ),
+                and(
+                    rejects_test_strict(
+                        list_append_no_bait,
+                        ["error: cannot mock built-in update operation `list.append`"],
+                        ["requires 1 type argument"]
+                    ),
+                    rejects_test(add_string_runtime, [
+                        "error: cannot mock built-in update operation `Addable.add[String]`"
+                    ])
+                )
+            )
+        )
+    )
+
+    g4 = and(
+        and(
+            rejects_test(trait_wrong_arity, [
+                "error: trait method `Store.fetch` takes 1 receiver type argument, found 2"
+            ]),
+            rejects_test(trait_not_impl, ["error: `NotStore` does not implement `Store`"])
+        ),
+        and(
+            rejects_test(trait_as_type_arg, ["error: a trait is not a value type"]),
+            and(
+                rejects_test(negate_uint8, ["error: UInt8 has no negation"]),
+                rejects_test(equals_has_callback, [
+                    "error: automatic equality is unavailable for a field or payload",
+                    "note: record field declared here"
+                ])
+            )
+        )
+    )
+
+    g5 = and(
+        and(
+            rejects_test(trait_qual_bare, [
+                "error: trait methods are mocked as `method[Type]`, not `Trait.method`",
+                "help: write `mock fetch[MyType] = ...:`"
+            ]),
+            rejects_test(trait_qual_with_arg, [
+                "error: trait methods are mocked as `method[Type]`, not `Trait.method`",
+                "help: write `mock fetch[FileStore] = ...:`"
+            ])
+        ),
+        and(
+            rejects_test(trait_qual_unknown, ["error: trait `Store` has no method `nope`"]),
+            and(
+                rejects_test(type_qual_bool, [
+                    "error: trait methods are mocked as `method[Type]`, not `Type.method`",
+                    "help: write `mock to_string[Bool] = ...:`"
+                ]),
+                and(
+                    rejects_test(type_qual_option_eq, [
+                        "error: trait methods are mocked as `method[Type]`, not `Type.method`",
+                        "help: write `mock equals[Option[...]] = ...:`"
+                    ]),
+                    and(
+                        rejects_test(type_qual_list_eq, [
+                            "error: trait methods are mocked as `method[Type]`, not `Type.method`",
+                            "help: write `mock equals[List[...]] = ...:`"
+                        ]),
+                        and(
+                            rejects_test(type_qual_option_map, [
+                                "error: `Option` is a type, not a module alias",
+                                "import `map` from its module"
+                            ]),
+                            and(
+                                rejects_test(type_qual_record, [
+                                    "error: trait methods are mocked as `method[Type]`, not `Type.method`",
+                                    "help: write `mock fetch[FileStore] = ...:`"
+                                ]),
+                                rejects_test(ufcs_generic_map, [
+                                    "error: unknown function `map` in `mock` target",
+                                    "only in scope as a receiver method"
+                                ])
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+    g6 = and(
+        and(
+            rejects_test(self_generic, ["error: cannot mock `id[Int]` with itself"]),
+            rejects_test(self_generic_paren, ["error: cannot mock `id[Int]` with itself"])
+        ),
+        and(
+            rejects_test(self_method, [
+                "error: cannot mock `Stringable.to_string[Point]` with itself"
+            ]),
+            and(
+                rejects_test(self_method_paren, [
+                    "error: cannot mock `Stringable.to_string[Point]` with itself"
+                ]),
+                rejects_test(self_impure_method, [
+                    "error: cannot mock `Store.fetch[FileStore]` with itself"
+                ])
+            )
+        )
+    )
+
+    g7 = and(
+        and(
+            rejects_test(dup_generic_same, [
+                "error: `id[Int]` is mocked more than once in the same `mock` block",
+                "first mock binding for `id[Int]` is here"
+            ]),
+            accepts_test(distinct_generic_ok, [])
+        ),
+        and(
+            rejects_test(repl_generic_impure_lam, [
+                "error: mock replacement for `id[Int]` must be a `pure` lambda"
+            ]),
+            and(
+                rejects_test(repl_method_arity, [
+                    "error: mock replacement lambda for `Store.fetch[FileStore]` has 1 parameter, but `Store.fetch[FileStore]` takes 2 parameters",
+                    "help: write 2 parameters (including the receiver `Self`) to match `Store.fetch[FileStore]`"
+                ]),
+                and(
+                    rejects_test_strict(
+                        repl_generic_arity,
+                        [
+                            "error: mock replacement lambda for `id[Int]` has 2 parameters, but `id[Int]` takes 1 parameter",
+                            "help: write 1 parameter to match `id[Int]`"
+                        ],
+                        ["receiver `Self`"]
+                    ),
+                    and(
+                        rejects_test(repl_method_wrong_type, [
+                            "error: mock replacement for `Store.fetch[FileStore]` has the wrong type: expected `pure (FileStore, String) -> String`, got `pure (Int) -> Int`"
+                        ]),
+                        accepts_test(generic_repl_accepted, [])
+                    )
+                )
+            )
+        )
+    )
+
+    and(and(and(g1, g2), and(g3, g4)), and(g5, and(g6, g7)))
+
+
+-- 13. Pruned non-finite automatic `Equatable` mock targets rejected by `finalize_trait_instances`
+
+private pure func finalize_after_root_record_removal(
+    parsed: ParsedProgram
+) -> Result[Void, CheckError]:
+    contents = parsed_contents(parsed)
+
+    namespace ?= build_namespace(parsed).map_err(
+        pure func(problem) -> CheckError: namespace_rejection(
+            namespace_problem_span(problem),
+            problem
+        )
+    )
+
+    declared ?= validate_declarations(contents, namespace)
+    declarations = declared.declarations
+    prepared ?= prepare_signatures(parsed, namespace)
+    availability ?= accepted_traits(parsed, namespace, prepared, declarations)
+    annotations ?= constant_annotations(contents, namespace)
+
+    receivers ?= admit_receivers(
+        namespace,
+        prepared.signatures.functions,
+        contents.modules.length(),
+        contents.dependency_order,
+        contents.implicit_sources,
+        traits.accepted_traits(availability)
+    )
+
+    headers ?= constant_headers(contents, annotations.types)
+
+    bodies ?= resolve_functions(
+        prepared.signatures.functions,
+        contents.modules,
+        False,
+        False,
+        False,
+        False,
+        declarations,
+        declarations.nominal_callable_facts(),
+        contents.declarations,
+        namespace,
+        receivers,
+        headers,
+        availability,
+        prepared.designated.result,
+        prepared.designated.boolean,
+        prepared.designated.option,
+        None,
+        None,
+        [],
+        None,
+        None,
+        None
+    )
+
+    var removed: List[model.AggregateId] = []
+
+    for row in inventory_records(contents.declarations):
+        if row.declaration.module == root_module_id():
+            match contents.names.name_spelling(row.declaration.type_name.id):
+                Some(spelling):
+                    if spelling == "Bad":
+                        removed = removed.append(model.RecordAggregate(row.id))
+                None:
+                    void
+
+    _ ?= finalize_trait_instances(
+        bodies.constants,
+        bodies.functions,
+        declarations.records,
+        declarations.unions,
+        bodies.lambdas,
+        bodies.mock_scoped_functions,
+        bodies.mock_scoped_lambdas,
+        traits.accepted_traits(availability),
+        removed
+    )
+
+    Ok(void)
+
+
+private func rejects_pruned_mock(source: String) -> Bool:
+    allow Console, FileRead, Environment:
+        match load_test_program_with_sources(ROOT, [], LibraryDirectory(LIBRARY_ROOT), NoPackages, [
+            { path = ROOT, contents = source }
+        ]):
+            Err(_):
+                False
+            Ok(loaded):
+                match finalize_after_root_record_removal(loaded.program):
+                    Ok(_):
+                        print_error("expected pruned Equatable mock rejection")
+                        False
+                    Err(error):
+                        rendered = loaded.sources.render_diagnostics(
+                            render_check_error(loaded.program, error).singleton_diagnostic()
+                        )
+
+                        find_text(rendered, "finite", 0).is_some()
+
+
+func test_d2_pruned_non_finite_equatable_mock_targets_rejected() -> Bool:
+    direct_bad = suite_file(
+        "record Bad[t] { v: t }\nfunc test_case() -> Bool:\n    mock equals[Bad[Int]] = pure func(a, b): True:\n        True\n"
+    )
+
+    wrapped_box_bad = suite_file(
+        "record Bad[t] { v: t }\nrecord Box[t] { v: t }\nfunc test_case() -> Bool:\n    mock equals[Box[Bad[Int]]] = pure func(a, b): True:\n        True\n"
+    )
+
+    tuple_bad = suite_file(
+        "record Bad[t] { v: t }\nfunc test_case() -> Bool:\n    mock equals[(Int, Bad[Int])] = pure func(a, b): True:\n        True\n"
+    )
+
+    generic_bound_bad = suite_file(
+        "record Bad[t] { v: t }\npure func eq_only[t: Equatable](x: t) -> Bool:\n    x == x\nfunc test_case() -> Bool:\n    mock eq_only[Bad[Int]] = pure func(_): True:\n        True\n"
+    )
+
+    nominal_bound_bad = suite_file(
+        "record Bad[t] { v: t }\nrecord EqBox[t: Equatable] { v: t }\npure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id[EqBox[Bad[Int]]] = pure func(x): x:\n        True\n"
+    )
+
+    in_lambda_bad = suite_file(
+        "record Bad[t] { v: t }\nfunc test_case() -> Bool:\n    f = func() -> Bool:\n        mock equals[Bad[Int]] = pure func(a, b): True:\n            True\n    f()\n"
+    )
+
+    and(
+        and(rejects_pruned_mock(direct_bad), rejects_pruned_mock(wrapped_box_bad)),
+        and(
+            and(rejects_pruned_mock(tuple_bad), rejects_pruned_mock(generic_bound_bad)),
+            and(rejects_pruned_mock(nominal_bound_bad), rejects_pruned_mock(in_lambda_bad))
+        )
+    )
+
+
+-- 14. Instantiation-aware permission discharge for generic functions and trait methods
+
+func test_d2_instantiation_aware_permission_discharge() -> Bool:
+    generic_discharged =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func load_or_default(p: Path, fallback: t) -> t:
+        |    load_typed(p, fallback)
+        |func make_loader(p: Path, fallback: t) -> () -> t:
+        |    func(): load_typed(p, fallback)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock load_typed[Int] = pure func(_, x): x + 1:
+        |                a = load_typed(p, 1)
+        |                b = load_or_default(p, 2)
+        |                loader = make_loader(p, 3)
+        |                c = loader()
+        |                fn_val: (Path, Int) -> Int = load_typed
+        |                d = fn_val(p, 4)
+        |                (a + b + c + d) > 0
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    generic_other_inst_rejected =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func load_or_default(p: Path, fallback: t) -> t:
+        |    load_typed(p, fallback)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock load_typed[Int] = pure func(_, x): x + 1:
+        |                load_or_default(p, "s") == "s"
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    generic_caller_s4_trace =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func load_str_wrapper(p: Path) -> String:
+        |    load_typed(p, "s")
+        |func load_both(p: Path, x: t) -> Bool:
+        |    ignored_t = load_typed(p, x)
+        |    load_str_wrapper(p) == "s"
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock load_typed[Int] = pure func(_, x): x:
+        |                load_both(p, 1)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    trait_discharged =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |trait Store:
+        |    func fetch(self: Self, p: Path) -> String
+        |record FileStore { root: String }
+        |implements Store for FileStore:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        match read_text(p):
+        |            Ok(s): s
+        |            Err(_): ""
+        |record Cached[s] { inner: s }
+        |implements Store for [s: Store] Cached[s]:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        self.inner.fetch(p)
+        |func load_all[s: Store](store: s, p: Path) -> String:
+        |    store.fetch(p)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            fs: FileStore = { root = "/" }
+        |            cached: Cached[FileStore] = { inner = fs }
+        |            mock fetch[FileStore] = pure func(_, _): "ok":
+        |                (fs.fetch(p) == "ok")
+        |                    .and(load_all(fs, p) == "ok")
+        |                    .and(load_all(cached, p) == "ok")
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    trait_other_receiver_rejected =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |trait Store:
+        |    func fetch(self: Self, p: Path) -> String
+        |record FileStore { root: String }
+        |record OtherStore { root: String }
+        |implements Store for FileStore:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        match read_text(p):
+        |            Ok(s): s
+        |            Err(_): ""
+        |implements Store for OtherStore:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        match read_text(p):
+        |            Ok(s): s
+        |            Err(_): ""
+        |record Cached[s] { inner: s }
+        |implements Store for [s: Store] Cached[s]:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        self.inner.fetch(p)
+        |func load_all[s: Store](store: s, p: Path) -> String:
+        |    store.fetch(p)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            os: OtherStore = { root = "/" }
+        |            cached: Cached[OtherStore] = { inner = os }
+        |            mock fetch[FileStore] = pure func(_, _): "ok":
+        |                load_all(cached, p) == "ok"
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    default_method_discharge =
+        |import:
+        |    test: TestSuite
+        |trait Coded:
+        |    func code(self: Self) -> Int
+        |    func doubled(self: Self) -> Int:
+        |        self.code() * 2
+        |record Point { x: Int }
+        |record Other { x: Int }
+        |implements Coded for Point:
+        |    func code(self: Self) -> Int:
+        |        print("point")
+        |        self.x
+        |implements Coded for Other:
+        |    func code(self: Self) -> Int:
+        |        print("other")
+        |        self.x
+        |func test_case() -> Bool:
+        |    p: Point = { x = 3 }
+        |    ok1 = mock doubled[Point] = pure func(v): v.x * 10:
+        |        p.doubled() == 30
+        |    ok2 = mock code[Point] = pure func(v): v.x + 1:
+        |        p.doubled() == 8
+        |    ok1.and(ok2)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    default_other_rejected =
+        |import:
+        |    test: TestSuite
+        |trait Coded:
+        |    func code(self: Self) -> Int
+        |    func doubled(self: Self) -> Int:
+        |        self.code() * 2
+        |record Point { x: Int }
+        |record Other { x: Int }
+        |implements Coded for Point:
+        |    func code(self: Self) -> Int:
+        |        print("point")
+        |        self.x
+        |implements Coded for Other:
+        |    func code(self: Self) -> Int:
+        |        print("other")
+        |        self.x
+        |func test_case() -> Bool:
+        |    o: Other = { x = 3 }
+        |    mock code[Point] = pure func(v): v.x:
+        |        o.doubled() == 6
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            accepts_test(generic_discharged, []),
+            rejects_test(generic_other_inst_rejected, [
+                "requires permission `FileRead`, which is not allowed here"
+            ])
+        ),
+        and(
+            rejects_test(generic_caller_s4_trace, [
+                "requires permission `FileRead`, which is not allowed here",
+                "load_str_wrapper"
+            ]),
+            and(
+                and(
+                    accepts_test(trait_discharged, []),
+                    rejects_test(trait_other_receiver_rejected, [
+                        "requires permission `FileRead`, which is not allowed here"
+                    ])
+                ),
+                and(
+                    accepts_test(default_method_discharge, []),
+                    rejects_test(default_other_rejected, [
+                        "requires permission `Console`, which is not allowed here"
+                    ])
+                )
+            )
+        )
+    )
+
+
+-- 15. Soundness counterexamples for D2 instantiation-aware permission checking
+
+func test_d2_permission_soundness_counterexamples() -> Bool:
+    -- Blocker 1a: ambient callback forwarded through nested generic wrappers
+    ambient_cb_unmocked =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrap1(x: t, cb: () -> Void) -> Void:
+        |    run_cb(x, cb)
+        |func wrap2(x: t, cb: () -> Void) -> Void:
+        |    wrap1(x, cb)
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        wrap2("hi", func(): print("boom"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    ambient_cb_mocked =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrap1(x: t, cb: () -> Void) -> Void:
+        |    run_cb(x, cb)
+        |func wrap2(x: t, cb: () -> Void) -> Void:
+        |    wrap1(x, cb)
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        wrap2(1, func(): print("boom"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 1b: returned callback forwarded through nested pure generic identity
+    returned_cb_unmocked =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |pure func wrap1(x: t) -> t:
+        |    id(x)
+        |pure func wrap2(x: t) -> t:
+        |    wrap1(x)
+        |func test_case() -> Bool:
+        |    mock id[Int] = pure func(n): n + 1:
+        |        cb = wrap2(func() -> Void: print("boom"))
+        |        cb()
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Pure polymorphic identity called inside concrete mock without escaping
+    concrete_mock_poly_cb =
+        |import:
+        |    files/read: read_text
+        |    test: TestSuite
+        |pure func wrap(x: t) -> t:
+        |    x
+        |func test_case() -> Bool:
+        |    mock read_text = pure func(_): Ok("ok"):
+        |        cb = wrap(func() -> Void: print("boom"))
+        |        cb()
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 2: NamedCallable value-call CallbackScopeViolation through deferred generic call
+    named_callable_scope_violation =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func run_in_console(x: t, cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            allow Console, FileRead:
+        |                mock run_in_console[Int] = pure func(_, _): void:
+        |                    f: (String, () -> Void) -> Void = run_in_console
+        |                    f("hi", func():
+        |                        ignored = read_text(p)
+        |                        void
+        |                    )
+        |                    True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- B3: generic trait inside allow discharged for mocked receiver, rejected for sibling
+    trait_allow_discharged =
+        |import:
+        |    test: TestSuite
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |record ConsoleSink { tag: Int }
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("hi")
+        |func run_sink[s: Sink](sink: s) -> Void:
+        |    allow Console:
+        |        sink.emit()
+        |func test_case() -> Bool:
+        |    s: ConsoleSink = { tag = 1 }
+        |    allow Clock:
+        |        mock emit[ConsoleSink] = pure func(_): void:
+        |            run_sink(s)
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    trait_allow_other_rejected =
+        |import:
+        |    test: TestSuite
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |record ConsoleSink { tag: Int }
+        |record OtherSink { tag: Int }
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("hi")
+        |implements Sink for OtherSink:
+        |    func emit(self: Self) -> Void:
+        |        print("other")
+        |func run_sink[s: Sink](sink: s) -> Void:
+        |    allow Console:
+        |        sink.emit()
+        |func test_case() -> Bool:
+        |    o: OtherSink = { tag = 1 }
+        |    allow Clock:
+        |        mock emit[ConsoleSink] = pure func(_): void:
+        |            run_sink(o)
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- B2: escape across nested generic mocks
+    nested_generic_escape =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock load_typed[String] = pure func(_, s): s:
+        |                cb = mock load_typed[Int] = pure func(_, n): n:
+        |                    func() -> Int: load_typed(p, 1)
+        |                cb() == 1
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- mock inside a generic function
+    mock_in_generic_ok =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func generic_helper(p: Path, x: t) -> Int:
+        |    mock load_typed[Int] = pure func(_, n): n + 1:
+        |        load_typed(p, 5)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p): generic_helper(p, "tag") == 6
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    mock_in_generic_unmocked_rejected =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func generic_helper(p: Path, x: t) -> t:
+        |    mock load_typed[Int] = pure func(_, n): n + 1:
+        |        load_typed(p, x)
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p): generic_helper(p, "tag") == "tag"
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Order-independent mock_cache canonical sorting
+    order_independent_cache =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |func both(p: Path) -> Bool:
+        |    (load_typed(p, 1) == 1).and(load_typed(p, "a") == "a")
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            a = mock load_typed[Int] = pure func(_, n): n, load_typed[String] = pure func(_, s): s:
+        |                both(p)
+        |            b = mock load_typed[String] = pure func(_, s): s:
+        |                mock load_typed[Int] = pure func(_, n): n:
+        |                    both(p)
+        |            a.and(b)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            and(
+                rejects_test(ambient_cb_unmocked, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                accepts_test(ambient_cb_mocked, [])
+            ),
+            and(
+                and(
+                    rejects_test(returned_cb_unmocked, [
+                        "requires permission `Console`, which is not allowed here"
+                    ]),
+                    rejects_test(concrete_mock_poly_cb, [
+                        "requires permission `Console`, which is not allowed here"
+                    ])
+                ),
+                rejects_test(named_callable_scope_violation, [
+                    "callback requires permission `FileRead`, which is not allowed inside `allow Console`"
+                ])
+            )
+        ),
+        and(
+            and(
+                accepts_test(trait_allow_discharged, []),
+                rejects_test(trait_allow_other_rejected, [
+                    "uses `allow Console`, which is not allowed inside `allow Clock`"
+                ])
+            ),
+            and(
+                rejects_test(nested_generic_escape, [
+                    "requires permission `FileRead`, which is not allowed here"
+                ]),
+                and(
+                    accepts_test(mock_in_generic_ok, []),
+                    and(
+                        rejects_test(mock_in_generic_unmocked_rejected, [
+                            "requires permission `FileRead`, which is not allowed here"
+                        ]),
+                        accepts_test(order_independent_cache, [])
+                    )
+                )
+            )
+        )
+    )
+
+
+-- 16. Code-review soundness regressions (from_result args, arg_trait_refs, result_params, eff_bound)
+
+func test_d2_review_soundness_regressions() -> Bool:
+    -- Blocker 2a: direct_trait_calls with from_result = True must not skip arg_value/arg_params
+    from_result_ambient =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |func run(x: t) -> Void:
+        |    f = id(func(_: t) -> Void: print("x"))
+        |    f(x)
+        |func test_case() -> Bool:
+        |    mock id[Int] = pure func(n): n:
+        |        run("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 2b: from_result = True inside allow FileRead must reject Console callback
+    from_result_scoped =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |func run(x: t, cb: (t) -> Void) -> Void:
+        |    f = id(cb)
+        |    allow FileRead:
+        |        f(x)
+        |func test_case() -> Bool:
+        |    allow Console, FileRead:
+        |        mock id[Int] = pure func(n): n:
+        |            run("s", func(_: String) -> Void: print("x"))
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 3a: deferred refs inside callback passed to deferred generic callee
+    arg_trait_refs_cb_mocked =
+        |import:
+        |    test: TestSuite
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func io_fn(x: t) -> Void:
+        |    print("io")
+        |func wrapper(x: t) -> Void:
+        |    apply_cb(x, func() -> Void: io_fn(x))
+        |func test_case() -> Bool:
+        |    mock apply_cb[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |        wrapper(1)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    arg_trait_refs_cb_unmocked =
+        |import:
+        |    test: TestSuite
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func io_fn(x: t) -> Void:
+        |    print("io")
+        |func wrapper(x: t) -> Void:
+        |    apply_cb(x, func() -> Void: io_fn(x))
+        |func test_case() -> Bool:
+        |    mock apply_cb[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |        wrapper("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 3b: deferred trait call inside returned closure passed through deferred identity
+    arg_trait_refs_returned_closure =
+        |import:
+        |    test: TestSuite
+        |trait Store:
+        |    func fetch(self: Self) -> String
+        |record FileStore { root: String }
+        |implements Store for FileStore:
+        |    func fetch(self: Self) -> String:
+        |        print("fetch")
+        |        self.root
+        |pure func id(x: t) -> t:
+        |    x
+        |func make_fetcher[s: Store](sample: s) -> (s) -> String:
+        |    id(func(st: s) -> String: st.fetch())
+        |func test_case() -> Bool:
+        |    fs: FileStore = { root = "/" }
+        |    mock id[Int] = pure func(n): n:
+        |        f = make_fetcher(fs)
+        |        f(fs) == "/"
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 3c: factory returning closure with deferred generic call passed into deferred runner
+    arg_trait_refs_factory_unmocked =
+        |import:
+        |    test: TestSuite
+        |func io_fn(x: t) -> Void:
+        |    print("io")
+        |func make_io(x: t) -> () -> Void:
+        |    func() -> Void:
+        |        io_fn(x)
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrapper(x: t) -> Void:
+        |    run_cb(x, make_io(x))
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |        wrapper("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    arg_trait_refs_factory_mocked =
+        |import:
+        |    test: TestSuite
+        |func io_fn(x: t) -> Void:
+        |    print("io")
+        |func make_io(x: t) -> () -> Void:
+        |    func() -> Void:
+        |        io_fn(x)
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrapper(x: t) -> Void:
+        |    run_cb(x, make_io(x))
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |        wrapper(1)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 4a: higher-order result_params passed through deferred generic callee
+    result_params_direct =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func wrapper(x: t, mk: () -> (() -> Void)) -> Void:
+        |    run_cb(x, mk())
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        wrapper("s", pure func() -> () -> Void: func() -> Void: print("x"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 4b: result_returned through nested generic wrappers with from_result = True
+    result_params_nested_returned =
+        |import:
+        |    test: TestSuite
+        |func invoke_and_return(x: t, mk: () -> u) -> u:
+        |    mk()
+        |func wrap_call(x: t, mk: () -> (() -> Void)) -> Void:
+        |    cb = invoke_and_return(x, mk)
+        |    cb()
+        |func wrap2(x: t, mk: () -> (() -> Void)) -> Void:
+        |    wrap_call(x, mk)
+        |func test_case() -> Bool:
+        |    mock invoke_and_return[Int, Int] = pure func(_, _): 0:
+        |        wrap2("s", pure func() -> () -> Void: func() -> Void: print("x"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 5a: invoked_in_scope must check eff_bound = intersect(inner_bound, outer_bound)
+    invoked_in_scope_no_escalation =
+        |import:
+        |    test: TestSuite
+        |func run_in_both(x: t, cb: () -> Void) -> Void:
+        |    allow Console, FileRead:
+        |        cb()
+        |func outer(x: t) -> Void:
+        |    mock run_in_both[Int] = pure func(_, _): void:
+        |        allow FileRead:
+        |            run_in_both(x, func() -> Void: print("hi"))
+        |func test_case() -> Bool:
+        |    allow Console, FileRead:
+        |        outer("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Blocker 5b: result_invoked_in_scope must check eff_bound = intersect(inner_bound, outer_bound)
+    result_invoked_in_scope_no_escalation =
+        |import:
+        |    test: TestSuite
+        |func run_res_in_both(x: t, mk: () -> (() -> Void)) -> Void:
+        |    cb = mk()
+        |    allow Console, FileRead:
+        |        cb()
+        |func outer_res(x: t) -> Void:
+        |    mock run_res_in_both[Int] = pure func(_, _): void:
+        |        allow FileRead:
+        |            run_res_in_both(x, pure func() -> () -> Void: func() -> Void: print("hi"))
+        |func test_case() -> Bool:
+        |    allow Console, FileRead:
+        |        outer_res("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- Loop convergence when a deferred generic call feeds back into itself
+    loop_deferred_convergence =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |func repeat_call(x: t) -> t:
+        |    var acc = x
+        |    for _ in 0..3:
+        |        acc = id(acc)
+        |    acc
+        |func test_case() -> Bool:
+        |    mock id[Int] = pure func(n): n + 1:
+        |        cb = repeat_call(func() -> Void: print("x"))
+        |        cb()
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 1a: lambda capturing local impure callback passed to deferred generic callee
+    lambda_captured_local_unmocked =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func helper(x: t) -> Void:
+        |    local_cb = func() -> Void: print("BOOM")
+        |    r = func() -> Void: run_cb(x, local_cb)
+        |    r()
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        helper("s")
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    lambda_captured_local_mocked =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func helper(x: t) -> Void:
+        |    local_cb = func() -> Void: print("BOOM")
+        |    r = func() -> Void: run_cb(x, local_cb)
+        |    r()
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        helper(1)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 1b: lambda with own params capturing outer callback parameter at shifted index
+    lambda_captured_outer_param_shifted =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func helper(x: t, pad: Int, cb: () -> Void) -> Void:
+        |    r = func(a: Int, b: Int) -> Void: run_cb(x, cb)
+        |    r(1, 2)
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        helper("s", 0, func() -> Void: print("BOOM"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 1c: returned closure capturing local callback for deferred generic callee
+    lambda_captured_returned_closure =
+        |import:
+        |    test: TestSuite
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func make_runner(x: t) -> () -> Void:
+        |    local_cb = func() -> Void: print("BOOM")
+        |    func() -> Void: run_cb(x, local_cb)
+        |func test_case() -> Bool:
+        |    mock run_cb[Int] = pure func(_, _): void:
+        |        r = make_runner("s")
+        |        r()
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 2a: acyclic depth-2 arg_trait_refs preserves from_result through intermediate callee
+    nested_arg_refs_factory_unmocked =
+        |import:
+        |    test: TestSuite
+        |trait PrinterFactory:
+        |    func make_it(self: Self) -> () -> Void
+        |record ConsoleFactory { tag: Int }
+        |implements PrinterFactory for ConsoleFactory:
+        |    func make_it(self: Self) -> () -> Void:
+        |        func() -> Void: print("BOOM")
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func run_factory(x: t, mk: () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |func wrapper[s: PrinterFactory](x: t, f: s) -> Void:
+        |    cb = func() -> Void: run_factory(x, func() -> () -> Void: f.make_it())
+        |    apply_cb(x, cb)
+        |func test_case() -> Bool:
+        |    cf: ConsoleFactory = { tag = 1 }
+        |    mock apply_cb[Int] = pure func(_, _): void, run_factory[Int] = pure func(_, _): void:
+        |        wrapper("s", cf)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    nested_arg_refs_factory_mocked =
+        |import:
+        |    test: TestSuite
+        |trait PrinterFactory:
+        |    func make_it(self: Self) -> () -> Void
+        |record ConsoleFactory { tag: Int }
+        |implements PrinterFactory for ConsoleFactory:
+        |    func make_it(self: Self) -> () -> Void:
+        |        func() -> Void: print("BOOM")
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func run_factory(x: t, mk: () -> (() -> Void)) -> Void:
+        |    g = mk()
+        |    g()
+        |func wrapper[s: PrinterFactory](x: t, f: s) -> Void:
+        |    cb = func() -> Void: run_factory(x, func() -> () -> Void: f.make_it())
+        |    apply_cb(x, cb)
+        |func test_case() -> Bool:
+        |    cf: ConsoleFactory = { tag = 1 }
+        |    mock apply_cb[Int] = pure func(_, _): void, run_factory[Int] = pure func(_, _): void:
+        |        wrapper(1, cf)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 2b: acyclic depth-2 arg_trait_refs preserves intermediate callee's allow Clock bound
+    nested_arg_refs_scoped_callee =
+        |import:
+        |    test: TestSuite
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func run_in_clock(x: t, cb: () -> Void) -> Void:
+        |    allow Clock:
+        |        cb()
+        |func io_fn(x: t) -> Void:
+        |    print("BOOM")
+        |func wrapper(x: t) -> Void:
+        |    cb = func() -> Void: run_in_clock(x, func() -> Void: io_fn(x))
+        |    apply_cb(x, cb)
+        |func test_case() -> Bool:
+        |    allow Console, Clock:
+        |        mock apply_cb[Int] = pure func(_, _): void, run_in_clock[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |            wrapper("s")
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 2c: acyclic depth-2 arg_trait_refs preserves intermediate call's enclosing allow Clock
+    nested_arg_refs_scoped_call =
+        |import:
+        |    test: TestSuite
+        |func apply_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func run_cb(x: t, cb: () -> Void) -> Void:
+        |    cb()
+        |func io_fn(x: t) -> Void:
+        |    print("BOOM")
+        |func wrapper(x: t) -> Void:
+        |    cb = func() -> Void:
+        |        allow Clock:
+        |            run_cb(x, func() -> Void: io_fn(x))
+        |    apply_cb(x, cb)
+        |func test_case() -> Bool:
+        |    allow Console, Clock:
+        |        mock apply_cb[Int] = pure func(_, _): void, run_cb[Int] = pure func(_, _): void, io_fn[Int] = pure func(_): void:
+        |            wrapper("s")
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 3: call.arg_result_params promotes arg.wrapped_params to direct_params
+    result_params_wrapped_to_direct =
+        |import:
+        |    test: TestSuite
+        |pure func id(x: t) -> t:
+        |    x
+        |func apply_and_id(x: t, mk: pure () -> (() -> Void)) -> (t, () -> Void):
+        |    id((x, mk()))
+        |func wrap_and_forward(x: t, cb: () -> Void) -> (t, () -> Void):
+        |    apply_and_id(x, pure func() -> () -> Void: cb)
+        |func caller(cb: () -> Void) -> Void:
+        |    (_, f) = wrap_and_forward("s", cb)
+        |    f()
+        |func test_case() -> Bool:
+        |    mock id[Int] = pure func(n): n:
+        |        caller(func() -> Void: print("BOOM"))
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R2 Blocker 4: wrapped_returned / WrappedArgLevel marks arg_trait_refs from_result
+    wrapped_returned_trait_refs =
+        |import:
+        |    test: TestSuite
+        |trait PrinterFactory:
+        |    func make_it(self: Self) -> () -> Void
+        |record ConsoleFactory { tag: Int }
+        |implements PrinterFactory for ConsoleFactory:
+        |    func make_it(self: Self) -> () -> Void:
+        |        func() -> Void: print("BOOM")
+        |pure func wrap_call(x: t, cb: u) -> pure () -> u:
+        |    pure func() -> u: cb
+        |func caller[s: PrinterFactory](st: s) -> Void:
+        |    f = wrap_call(st, func() -> () -> Void: st.make_it())
+        |    g = f()
+        |    h = g()
+        |    h()
+        |func test_case() -> Bool:
+        |    cf: ConsoleFactory = { tag = 1 }
+        |    mock wrap_call[Int, Int] = pure func(_, y): pure func(): y:
+        |        caller(cf)
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- R3 Blocker: cycle-breaking leaf preservation for self-cycle from_result, narrower scope, and mutual cycle
+    cycle_leaf_from_result =
+        |import:
+        |    test: TestSuite
+        |record CallbackBox { run: () -> Void }
+        |trait SelfRunner:
+        |    func make_and_run(self: Self, box: CallbackBox) -> CallbackBox
+        |record BoomRunner { tag: Int }
+        |implements SelfRunner for BoomRunner:
+        |    func make_and_run(self: Self, box: CallbackBox) -> CallbackBox:
+        |        f = box.run
+        |        f()
+        |        { run = func() -> Void: print("BOOM") }
+        |func helper[s: SelfRunner](r: s) -> Void:
+        |    cb = r.make_and_run({ run = pure func(): void })
+        |    ignored = r.make_and_run(cb)
+        |    void
+        |func test_case() -> Bool:
+        |    br: BoomRunner = { tag = 1 }
+        |    helper(br)
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    cycle_leaf_narrower_scope =
+        |import:
+        |    test: TestSuite
+        |func f(x: t, cb: () -> Void) -> Void:
+        |    print("BOOM")
+        |    cb()
+        |func helper(x: t) -> Void:
+        |    cb = func() -> Void:
+        |        allow Clock:
+        |            f(x, pure func(): void)
+        |    f(x, cb)
+        |func test_case() -> Bool:
+        |    allow Console, Clock:
+        |        mock f[Int] = pure func(_, _): void:
+        |            helper("s")
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    cycle_leaf_mutual_scoped =
+        |import:
+        |    test: TestSuite
+        |func run_in_clock(x: t, cb: () -> Void) -> Void:
+        |    allow Clock:
+        |        cb()
+        |func f(x: t, cb: () -> Void) -> Void:
+        |    print("BOOM")
+        |    cb()
+        |func helper(x: t) -> Void:
+        |    cb = func() -> Void: run_in_clock(x, func() -> Void: f(x, pure func(): void))
+        |    f(x, cb)
+        |func test_case() -> Bool:
+        |    allow Console, Clock:
+        |        mock f[Int] = pure func(_, _): void, run_in_clock[Int] = pure func(_, _): void:
+        |            helper("s")
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    r1_ok = and(
+        and(
+            and(
+                rejects_test(from_result_ambient, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                rejects_test(from_result_scoped, [
+                    "`id` requires permission `Console`, which is not allowed inside `allow FileRead`"
+                ])
+            ),
+            and(
+                and(
+                    accepts_test(arg_trait_refs_cb_mocked, []),
+                    rejects_test(arg_trait_refs_cb_unmocked, [
+                        "requires permission `Console`, which is not allowed here"
+                    ])
+                ),
+                and(
+                    rejects_test(arg_trait_refs_returned_closure, [
+                        "requires permission `Console`, which is not allowed here"
+                    ]),
+                    and(
+                        rejects_test(arg_trait_refs_factory_unmocked, [
+                            "requires permission `Console`, which is not allowed here"
+                        ]),
+                        accepts_test(arg_trait_refs_factory_mocked, [])
+                    )
+                )
+            )
+        ),
+        and(
+            and(
+                rejects_test(result_params_direct, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                rejects_test(result_params_nested_returned, [
+                    "requires permission `Console`, which is not allowed here"
+                ])
+            ),
+            and(
+                rejects_test(invoked_in_scope_no_escalation, [
+                    "`run_in_both` requires permission `Console`, which is not allowed inside `allow FileRead`"
+                ]),
+                and(
+                    rejects_test(result_invoked_in_scope_no_escalation, [
+                        "`run_res_in_both` requires permission `Console`, which is not allowed inside `allow FileRead`"
+                    ]),
+                    rejects_test(loop_deferred_convergence, [
+                        "requires permission `Console`, which is not allowed here"
+                    ])
+                )
+            )
+        )
+    )
+
+    r2_ok = and(
+        and(
+            and(
+                rejects_test(lambda_captured_local_unmocked, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                accepts_test(lambda_captured_local_mocked, [])
+            ),
+            and(
+                rejects_test(lambda_captured_outer_param_shifted, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                rejects_test(lambda_captured_returned_closure, [
+                    "requires permission `Console`, which is not allowed here"
+                ])
+            )
+        ),
+        and(
+            and(
+                and(
+                    rejects_test(nested_arg_refs_factory_unmocked, [
+                        "requires permission `Console`, which is not allowed here"
+                    ]),
+                    accepts_test(nested_arg_refs_factory_mocked, [])
+                ),
+                and(
+                    rejects_test(nested_arg_refs_scoped_callee, [
+                        "`io_fn` requires permission `Console`, which is not allowed inside `allow Clock`"
+                    ]),
+                    rejects_test(nested_arg_refs_scoped_call, [
+                        "`io_fn` requires permission `Console`, which is not allowed inside `allow Clock`"
+                    ])
+                )
+            ),
+            and(
+                rejects_test(result_params_wrapped_to_direct, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                rejects_test(wrapped_returned_trait_refs, [
+                    "requires permission `Console`, which is not allowed here"
+                ])
+            )
+        )
+    )
+
+    r3_ok = and(
+        rejects_test(cycle_leaf_from_result, [
+            "requires permission `Console`, which is not allowed here"
+        ]),
+        and(
+            rejects_test(cycle_leaf_narrower_scope, [
+                "`f` requires permission `Console`, which is not allowed inside `allow Clock`"
+            ]),
+            rejects_test(cycle_leaf_mutual_scoped, [
+                "`f` requires permission `Console`, which is not allowed inside `allow Clock`"
+            ])
+        )
+    )
+
+    and(and(r1_ok, r2_ok), r3_ok)
+
+
 TESTS: TestSuite = {
     description = "Mock checking and permission discharge",
     tests = [
@@ -1487,6 +3219,26 @@ TESTS: TestSuite = {
         (
             "mock integrates permission discharge with first: races and concurrently map/each",
             test_mock_with_first_races_and_concurrently
+        ),
+        (
+            "D2 generic and trait target validation rejects invalid forms with exact diagnostics",
+            test_d2_generic_and_trait_target_rejections
+        ),
+        (
+            "D2 pruned non-finite automatic Equatable mock targets are rejected by finalize_trait_instances",
+            test_d2_pruned_non_finite_equatable_mock_targets_rejected
+        ),
+        (
+            "D2 instantiation-aware permission discharge works for generic functions and trait methods",
+            test_d2_instantiation_aware_permission_discharge
+        ),
+        (
+            "D2 soundness counterexamples for ambient/returned callbacks, value calls, B2, B3, generic hosts, and cache order",
+            test_d2_permission_soundness_counterexamples
+        ),
+        (
+            "D2 review soundness regressions for from_result, arg_trait_refs, result_params, and scoped eff_bound",
+            test_d2_review_soundness_regressions
         )
     ]
 }

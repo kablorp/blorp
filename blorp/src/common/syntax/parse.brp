@@ -139,12 +139,14 @@ import:
         ParsedPermissionBlock,
         ParsedMockBinding,
         ParsedMockBlock,
-        ParsedMockTarget(
-            UnqualifiedMockTarget,
-            QualifiedMockTarget,
+        ParsedMockTarget,
+        ParsedMockTargetName(
+            UnqualifiedMockTargetName,
+            QualifiedMockTargetName,
             MockTargetNameHole,
             MockTargetMemberHole
         ),
+        mock_target_name_span,
         mock_target_span,
         PermissionScopeKind(AllowScope, DisallowScope),
         WrittenPermission,
@@ -3293,6 +3295,74 @@ private record ParsedMockTargetResult {
 }
 
 
+private pure func consume_mock_target_args(
+    name: ParsedMockTargetName,
+    after_name: ParserState
+) -> Result[ParsedMockTargetResult, Diagnostic]:
+    name_span = name.mock_target_name_span()
+
+    bracket_start: Option[Int] = if after_name.at_left_bracket():
+        Some(after_name.parser_span().start)
+    else:
+        None
+
+    parsed_args ?= after_name.consume_optional_type_arguments(name_span.end)
+
+    type_arguments_span: Option[Span] = match bracket_start:
+        Some(start): Some({ name_span | start = start, end = parsed_args.end })
+        None: None
+
+    Ok({
+        target = {
+            name = name,
+            type_arguments = parsed_args.types,
+            type_arguments_span = type_arguments_span,
+            span = { name_span | end = parsed_args.end }
+        },
+        is_hole = False,
+        next = parsed_args.next
+    })
+
+
+private pure func span_contains_newline(text: String, span: Span) -> Bool:
+    var offset = span.start
+    var found: Bool = False
+
+    while (offset < span.end).and(found.not()):
+        match text.byte_at(offset):
+            Some(byte):
+                if byte == 10:
+                    found = True
+            None:
+                break
+
+        offset = offset + 1
+
+    found
+
+
+private pure func consume_hole_mock_target(
+    name: ParsedMockTargetName,
+    after_name: ParserState
+) -> ParsedMockTargetResult:
+    match consume_mock_target_args(name, after_name):
+        Ok(parsed):
+            { parsed | is_hole = True }
+        Err(_):
+            name_span = name.mock_target_name_span()
+
+            {
+                target = {
+                    name = name,
+                    type_arguments = [],
+                    type_arguments_span = None,
+                    span = name_span
+                },
+                is_hole = True,
+                next = after_name
+            }
+
+
 private pure func consume_mock_target(
     state: ParserState
 ) -> Result[ParsedMockTargetResult, Diagnostic]:
@@ -3300,11 +3370,7 @@ private pure func consume_mock_target(
         Some(token):
             match token.kind:
                 CompletionHoleToken:
-                    Ok({
-                        target = MockTargetNameHole(token.span),
-                        is_hole = True,
-                        next = state.shifted(1)
-                    })
+                    Ok(consume_hole_mock_target(MockTargetNameHole(token.span), state.shifted(1)))
                 _:
                     match state.consume_used_name("expected a function name to mock"):
                         Err(error):
@@ -3317,14 +3383,15 @@ private pure func consume_mock_target(
                                     Some(member_token):
                                         match member_token.kind:
                                             CompletionHoleToken:
-                                                Ok({
-                                                    target = MockTargetMemberHole(
-                                                        first.name,
-                                                        member_token.span
-                                                    ),
-                                                    is_hole = True,
-                                                    next = after_dot.shifted(1)
-                                                })
+                                                Ok(
+                                                    consume_hole_mock_target(
+                                                        MockTargetMemberHole(
+                                                            first.name,
+                                                            member_token.span
+                                                        ),
+                                                        after_dot.shifted(1)
+                                                    )
+                                                )
                                             _:
                                                 match after_dot.consume_used_name(
                                                     "expected a function name after `.`"
@@ -3332,14 +3399,13 @@ private pure func consume_mock_target(
                                                     Err(error):
                                                         Err(error)
                                                     Ok(member):
-                                                        Ok({
-                                                            target = QualifiedMockTarget({
+                                                        consume_mock_target_args(
+                                                            QualifiedMockTargetName({
                                                                 module = first.name,
                                                                 name = member.name
                                                             }),
-                                                            is_hole = False,
-                                                            next = member.next
-                                                        })
+                                                            member.next
+                                                        )
                                     None:
                                         Err(
                                             expected_syntax(
@@ -3349,11 +3415,10 @@ private pure func consume_mock_target(
                                             )
                                         )
                             else:
-                                Ok({
-                                    target = UnqualifiedMockTarget(first.name),
-                                    is_hole = False,
-                                    next = first.next
-                                })
+                                consume_mock_target_args(
+                                    UnqualifiedMockTargetName(first.name),
+                                    first.next
+                                )
         None:
             Err(expected_syntax(state, "expected a function name to mock", IDENTIFIER_HELP))
 
@@ -3368,6 +3433,21 @@ private pure func finish_mock_binding_item(
     allow_multiline: Bool,
     outer_context: StatementContext
 ) -> Result[ParsedItem[ParsedMockBinding], Diagnostic]:
+    _: Void ?= match (allow_multiline, parsed_target.target.type_arguments_span):
+        (False, Some(args_span)):
+            if span_contains_newline(parsed_target.next.input.lexed.source_text, args_span):
+                Err(
+                    diagnostic(
+                        args_span,
+                        "multi-line mock bindings must be wrapped in parentheses",
+                        "wrap the mock bindings in parentheses: `mock (...):`"
+                    )
+                )
+            else:
+                Ok(void)
+        _:
+            Ok(void)
+
     after_equals ?= parsed_target.next.expect(
         parsed_target.next.at_equals(),
         "expected `=` after mock target",
@@ -3462,9 +3542,9 @@ private pure func consume_inline_mock_bindings(
 
 
 private pure func binding_has_target_hole(binding: ParsedMockBinding) -> Bool:
-    match binding.target:
+    match binding.target.name:
         MockTargetNameHole(_) | MockTargetMemberHole(_, _): True
-        UnqualifiedMockTarget(_) | QualifiedMockTarget(_): False
+        UnqualifiedMockTargetName(_) | QualifiedMockTargetName(_): False
 
 
 private record ParsedMockHeader {

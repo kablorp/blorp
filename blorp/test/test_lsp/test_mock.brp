@@ -15,7 +15,9 @@ import:
         declaration_span,
         function_hover,
         name_uses
-    ../../src/common/analysis/check/name_uses: NameUse, Referent(FunctionReferent, ModuleReferent)
+    ../../src/common/analysis/check/name_uses:
+        NameUse,
+        Referent(FunctionReferent, ModuleReferent, TraitMethodReferent, TypeReferent)
     ../../src/common/analysis/check/render: render_failure
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary),
@@ -23,6 +25,7 @@ import:
     ../../src/common/cli/report: render_diagnostics
     ../../src/common/syntax/source: SourceFile, root_module_id
     ../../src/lsp/completion:
+        CompletionKind(FunctionItem, MethodItem),
         CompletionPlan(Answered, Probing),
         Offered,
         completion_plan,
@@ -60,18 +63,18 @@ private func analyze_sources(source: String, extra: List[SourceFile]) -> Result[
                 Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
 
 
-private func complete_labels_with(
+private func complete_items_with(
     marked: String,
     extra: List[SourceFile],
     cached: Option[Analysis]
-) -> List[String]:
+) -> List[Offered]:
     text = marked.replace_first(CURSOR, "")
     offset = find_text(marked, CURSOR, 0).get_or(0)
     overrides = [{ path = ROOT, contents = text }].concat(extra)
 
     match completion_plan(text, offset, cached):
         Answered(Some(done)):
-            done.items.map(pure func(item: Offered) -> String: item.label)
+            done.items
         Answered(None):
             []
         Probing(site):
@@ -84,9 +87,15 @@ private func complete_labels_with(
                 Some(site.probe_hole())
             )
 
-            probed_completion(site, probe_outcome(loaded), cached).items.map(
-                pure func(item: Offered) -> String: item.label
-            )
+            probed_completion(site, probe_outcome(loaded), cached).items
+
+
+private func complete_labels_with(
+    marked: String,
+    extra: List[SourceFile],
+    cached: Option[Analysis]
+) -> List[String]:
+    complete_items_with(marked, extra, cached).map(pure func(item: Offered) -> String: item.label)
 
 
 private func complete_labels(marked: String, extra: List[SourceFile]) -> List[String]:
@@ -367,12 +376,12 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
 
     target_ok = and(
         and(at_target.contains("hmod"), at_target.contains("ok_local")),
-        and(not(at_target.contains("generic_local")), not(at_target.contains("local_val")))
+        and(at_target.contains("generic_local"), not(at_target.contains("local_val")))
     )
 
     member_ok = and(
         at_member.contains("ok_remote"),
-        and(not(at_member.contains("generic_remote")), not(at_member.contains("CONST_VAL")))
+        and(at_member.contains("generic_remote"), not(at_member.contains("CONST_VAL")))
     )
 
     repl_arg_ok = and(
@@ -383,7 +392,7 @@ func test_lsp_gates_mock_keyword_and_completes_mockable_targets() -> Bool:
     multiline_target_ok = and(
         at_multiline_target.contains("ok_remote"),
         and(
-            not(at_multiline_target.contains("generic_remote")),
+            at_multiline_target.contains("generic_remote"),
             not(at_multiline_target.contains("CONST_VAL"))
         )
     )
@@ -437,6 +446,296 @@ func test_lsp_highlights_first_and_timeout_inside_mock() -> Bool:
             and(first_ok, timeout_ok)
 
 
+func test_lsp_d2_generic_and_trait_name_uses_and_completion() -> Bool:
+    store_src =
+        |record Config { name: String }
+        |resource union Handle:
+        |    private Underlying(Int)
+        |trait Store:
+        |    func fetch(self: Self, key: String) -> String
+        |    func close_handle(self: Self, h: Handle) -> Void
+        |func load_typed(cfg: t) -> t:
+        |    cfg
+        |func scoped_fn(cb: scoped () -> Int) -> Int:
+        |    cb()
+        |
+
+    extra: List[SourceFile] = [{ path = HELPER, contents = store_src }]
+
+    uses_src =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |record Point { x: Int }
+        |implements Stringable for Point:
+        |    pure func to_string(self: Self) -> String:
+        |        "p"
+        |func test_one() -> Bool:
+        |    p: Point = { x = 1 }
+        |    c: store.Config = { name = "a" }
+        |    mock store.load_typed[store.Config] = pure func(x): x, to_string[Point] = pure func(_): "q":
+        |        (store.load_typed(c).name == "a").and(p.to_string() == "q")
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    uses_ok: Bool = match analyze_sources(uses_src, extra):
+        Err(_):
+            False
+        Ok(analysis):
+            uses = analysis.name_uses()
+            fn_offset = find_text(uses_src, "load_typed[", 0).get_or(0)
+            arg_mod_offset = find_text(uses_src, "store.Config] = ", 0).get_or(0)
+            arg_type_offset = find_text(uses_src, "Config] = ", 0).get_or(0)
+            method_offset = find_text(uses_src, "to_string[Point]", 0).get_or(0)
+            rec_offset = find_text(uses_src, "Point] = ", 0).get_or(0)
+
+            has_generic_fn: Bool = uses.any(pure func(use: NameUse) -> Bool:
+                match use.referent:
+                    FunctionReferent(fn_id):
+                        and(
+                            use.span.start == fn_offset,
+                            and(
+                                analysis
+                                    .declaration_span(use.referent)
+                                    .is_some(),
+                                analysis
+                                    .function_hover(fn_id)
+                                    .is_some()
+                            )
+                        )
+                    _:
+                        False
+            )
+
+            has_arg_mod: Bool = uses.any(pure func(use: NameUse) -> Bool:
+                match use.referent:
+                    ModuleReferent(_):
+                        and(
+                            use.span.start == arg_mod_offset,
+                            analysis
+                                .declaration_span(use.referent)
+                                .is_some()
+                        )
+                    _:
+                        False
+            )
+
+            has_arg_type: Bool = uses.any(pure func(use: NameUse) -> Bool:
+                match use.referent:
+                    TypeReferent(_):
+                        and(
+                            use.span.start == arg_type_offset,
+                            analysis
+                                .declaration_span(use.referent)
+                                .is_some()
+                        )
+                    _:
+                        False
+            )
+
+            has_trait_method: Bool = uses.any(pure func(use: NameUse) -> Bool:
+                match use.referent:
+                    TraitMethodReferent(_):
+                        and(
+                            use.span.start == method_offset,
+                            analysis
+                                .declaration_span(use.referent)
+                                .is_some()
+                        )
+                    _:
+                        False
+            )
+
+            has_receiver_type: Bool = uses.any(pure func(use: NameUse) -> Bool:
+                match use.referent:
+                    TypeReferent(_):
+                        and(
+                            use.span.start == rec_offset,
+                            analysis
+                                .declaration_span(use.referent)
+                                .is_some()
+                        )
+                    _:
+                        False
+            )
+
+            and(
+                and(has_generic_fn, has_arg_mod),
+                and(has_arg_type, and(has_trait_method, has_receiver_type))
+            )
+
+    cached_baseline =
+        |import:
+        |    list as list_mod
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |trait LocalTrait:
+        |    func ping(self: Self) -> Int
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |func test_one() -> Bool:
+        |    c: store.Config = { name = "a" }
+        |    store.load_typed(c).name == "a"
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    cached_analysis: Option[Analysis] = match analyze_sources(cached_baseline, extra):
+        Ok(found): Some(found)
+        Err(_): None
+
+    hole_bare =
+        |import:
+        |    files/read: fold_lines
+        |    list: append
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |resource union LocalHandle:
+        |    private Underlying(Int)
+        |trait LocalTrait:
+        |    func ping(self: Self) -> Int
+        |    func drop_handle(self: Self, h: LocalHandle) -> Void
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |func test_one() -> Bool:
+        |    mock ¦
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    hole_store_member =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |func test_one() -> Bool:
+        |    mock store.¦
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    hole_after_generic_binding =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |func test_one() -> Bool:
+        |    mock pair_fn[Int, String] = pure func(a, _): a, store.¦
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    hole_inside_type_args =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |func test_one() -> Bool:
+        |    mock pair_fn[Int, store.¦] = pure func(a, _): a:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    hole_rename_generic_target =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |func pair_fn(a: t, b: u) -> t:
+        |    a
+        |func test_one() -> Bool:
+        |    mock p¦air_fn[Int, String] = pure func(a, _): a:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    hole_rename_qualified_target =
+        |import:
+        |    test: TestSuite
+        |    ./helper_mod as store
+        |func test_one() -> Bool:
+        |    mock store.l¦oad_typed[Int] = pure func(x): x:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("one", test_one)] }
+        |
+
+    bare_items = complete_items_with(hole_bare, extra, cached_analysis)
+    store_items = complete_items_with(hole_store_member, extra, cached_analysis)
+    after_binding_labels = complete_labels_with(hole_after_generic_binding, extra, cached_analysis)
+    inside_args_labels = complete_labels_with(hole_inside_type_args, extra, cached_analysis)
+    rename_labels = complete_labels_with(hole_rename_generic_target, extra, cached_analysis)
+    rename_qual_labels = complete_labels_with(hole_rename_qualified_target, extra, cached_analysis)
+
+    bare_has_method = bare_items.any(
+        pure func(item: Offered) -> Bool: and(item.label == "ping", item.kind == MethodItem)
+    )
+
+    bare_has_prelude_method = bare_items.any(
+        pure func(item: Offered) -> Bool: and(item.label == "to_string", item.kind == MethodItem)
+    )
+
+    bare_has_generic_fn = bare_items.any(
+        pure func(item: Offered) -> Bool: and(item.label == "pair_fn", item.kind == FunctionItem)
+    )
+
+    bare_excludes_unmockable = bare_items
+        .any(
+            pure func(item: Offered) -> Bool: item.label
+                .equals("fold_lines")
+                .or(item.label == "append")
+                .or(item.label == "drop_handle")
+        )
+        .not()
+
+    store_has_method = store_items.any(
+        pure func(item: Offered) -> Bool: and(item.label == "fetch", item.kind == MethodItem)
+    )
+
+    store_has_fn = store_items.any(
+        pure func(item: Offered) -> Bool: and(
+            item.label == "load_typed",
+            item.kind == FunctionItem
+        )
+    )
+
+    store_excludes_scoped = store_items
+        .any(
+            pure func(item: Offered) -> Bool: item.label
+                .equals("scoped_fn")
+                .or(item.label == "close_handle")
+        )
+        .not()
+
+    after_binding_ok = and(
+        after_binding_labels.contains("load_typed"),
+        and(after_binding_labels.contains("fetch"), not(after_binding_labels.contains("Config")))
+    )
+
+    inside_args_ok = inside_args_labels.contains("Config")
+    rename_ok = and(rename_labels.contains("pair_fn"), rename_qual_labels.contains("load_typed"))
+
+    all_ok = and(
+        and(uses_ok, cached_analysis.is_some()),
+        and(
+            and(
+                and(bare_has_method, bare_has_prelude_method),
+                and(bare_has_generic_fn, bare_excludes_unmockable)
+            ),
+            and(
+                and(store_has_method, and(store_has_fn, store_excludes_scoped)),
+                and(after_binding_ok, and(inside_args_ok, rename_ok))
+            )
+        )
+    )
+
+    if all_ok.not():
+        allow Console:
+            print_error(
+                "d2 lsp: uses=${uses_ok} cached=${cached_analysis.is_some()} bare_m=${bare_has_method} bare_pm=${bare_has_prelude_method} bare_fn=${bare_has_generic_fn} bare_ex=${bare_excludes_unmockable} store_m=${store_has_method} store_fn=${store_has_fn} store_ex=${store_excludes_scoped} after=${after_binding_ok} inside=${inside_args_ok} rename=${rename_ok}"
+            )
+
+    all_ok
+
+
 TESTS: TestSuite = {
     description = "LSP mock support",
     tests = [
@@ -455,6 +754,10 @@ TESTS: TestSuite = {
         (
             "LSP highlights contextual first and timeout keywords inside mock blocks",
             test_lsp_highlights_first_and_timeout_inside_mock
+        ),
+        (
+            "LSP handles D2 generic and trait mock targets for uses, hover, and completions",
+            test_lsp_d2_generic_and_trait_name_uses_and_completion
         )
     ]
 }

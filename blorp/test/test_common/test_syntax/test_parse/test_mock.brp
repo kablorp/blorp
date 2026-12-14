@@ -11,7 +11,7 @@ import:
         ExpressionBase(MockExpression),
         ParsedBody(ParsedValueBody),
         ParsedFunctionGroup(FreeFunction),
-        ParsedMockTarget(QualifiedMockTarget, UnqualifiedMockTarget),
+        ParsedMockTargetName(QualifiedMockTargetName, UnqualifiedMockTargetName),
         ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding)
     ./parse_rejection: parse_rejects, parsed
 
@@ -59,12 +59,12 @@ pure func test_mock_blocks_parse_in_all_legal_positions() -> Bool:
                                 MockExpression(block):
                                     match block.bindings:
                                         [b1, b2]:
-                                            b1_ok: Bool = match b1.target:
-                                                UnqualifiedMockTarget(_): True
+                                            b1_ok: Bool = match b1.target.name:
+                                                UnqualifiedMockTargetName(_): True
                                                 _: False
 
-                                            b2_ok: Bool = match b2.target:
-                                                QualifiedMockTarget(_): True
+                                            b2_ok: Bool = match b2.target.name:
+                                                QualifiedMockTargetName(_): True
                                                 _: False
 
                                             and(b1_ok, b2_ok).and(block.close_paren.is_none())
@@ -297,6 +297,131 @@ func test_mock_header_treats_first_and_select_as_names_and_clears_header_in_body
         .and(parsed(first_block_inside_mock_body).is_ok())
 
 
+func test_mock_target_type_arguments_parse_and_reject_invalid_forms() -> Bool:
+    valid_src: String =
+        |func test_case() -> Int:
+        |    mock f[Int] = g, mod.h[List[String], (Int, Bool)] = k:
+        |        1
+        |    mock p[pure (Int) -> Bool] = q:
+        |        2
+        |    mock f[Int,] = g:
+        |        3
+        |    mock f [Int] = g:
+        |        4
+        |    mock (
+        |        mod.load[
+        |            List[String],
+        |            Result[Int, String],
+        |        ] = pure func(x):
+        |            x
+        |        ,
+        |        to_string[Point] = fake_str,
+        |    ):
+        |        5
+        |
+
+    inline_bound =
+        |func test_case() -> Int:
+        |    mock f[t[[:]] Equatable] = g:
+        |        1
+        |
+
+    missing_close =
+        |func test_case() -> Int:
+        |    mock f[Int [[=]] g:
+        |        1
+        |
+
+    unparen_multiline_args =
+        |func test_case() -> Int:
+        |    mock f[
+        |        Int,
+        |        String,
+        |    ] = g:
+        |        1
+        |
+
+    unparen_multiline_ok: Bool = match parsed(unparen_multiline_args):
+        Ok(_):
+            False
+        Err(error):
+            and(
+                error.message == "multi-line mock bindings must be wrapped in parentheses",
+                error.help == "wrap the mock bindings in parentheses: `mock (...):`"
+            )
+                .and(error.span.start == 35)
+                .and(error.span.end == 71)
+                .and(error.note.is_none())
+
+    valid_ok: Bool = match parsed(valid_src):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(tc)]:
+                    first_ok: Bool = match tc.statements.get(0):
+                        Some(ExpressionStatement(value)):
+                            match value.base:
+                                MockExpression(block):
+                                    match block.bindings:
+                                        [b1, b2]:
+                                            and(
+                                                b1.target.type_arguments.length() == 1,
+                                                b2.target.type_arguments.length() == 2
+                                            )
+                                                .and(b1.target.type_arguments_span.is_some())
+                                                .and(b2.target.type_arguments_span.is_some())
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+
+                    paren_ok: Bool = match tc.body:
+                        ParsedValueBody(value):
+                            match value.base:
+                                MockExpression(block):
+                                    match block.bindings:
+                                        [b1, b2]:
+                                            and(
+                                                b1.target.type_arguments.length() == 2,
+                                                b2.target.type_arguments.length() == 1
+                                            )
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+
+                    and(first_ok, paren_ok)
+                _:
+                    False
+
+    empty_ok = match parsed("func test_case() -> Int:\n    mock f[] = g:\n        1\n"):
+        Err(error): error.message == "expected a type argument"
+        Ok(_): False
+
+    valid_ok
+        .and(empty_ok)
+        .and(
+            parse_rejects(
+                inline_bound,
+                "type parameter bounds do not belong inside type arguments",
+                "declare the bound on the function header, such as func name[t: Bound](values: List[t])"
+            )
+        )
+        .and(
+            parse_rejects(
+                missing_close,
+                "expected ']' after the type arguments",
+                "write comma-separated type arguments, such as Result[Box[Int], Int]"
+            )
+        )
+        .and(unparen_multiline_ok)
+
+
 TESTS: TestSuite = {
     description = "Mock block parsing",
     tests = [
@@ -312,6 +437,10 @@ TESTS: TestSuite = {
         (
             "mock headers treat first/select as names and clear header mode in body",
             test_mock_header_treats_first_and_select_as_names_and_clears_header_in_body
+        ),
+        (
+            "mock target type arguments parse and reject invalid forms",
+            test_mock_target_type_arguments_parse_and_reject_invalid_forms
         )
     ]
 }

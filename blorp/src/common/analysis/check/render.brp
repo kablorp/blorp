@@ -1414,6 +1414,24 @@ private pure func render_type_term_error(
                             "declare `${spelling}` on the enclosing type, introduce it in the function signature, or write a CapitalizedCamelCase concrete type"
 
                     rendered(span, "unknown type parameter `${spelling}`", help)
+        errors.MockTargetTypeParameterTerm(name):
+            match name.parsed_spelling(context.parsed.names, span):
+                Err(error):
+                    error
+                Ok(spelling):
+                    match spelling.visible_concrete_type_hint(context, span):
+                        Some(concrete):
+                            rendered(
+                                span,
+                                "unknown type parameter `${spelling}`",
+                                "did you mean `${concrete}`? concrete types are CapitalizedCamelCase; lowercase names are type parameters"
+                            )
+                        None:
+                            rendered(
+                                span,
+                                "`mock` target type arguments must be concrete types, not type parameter `${spelling}`",
+                                "specify a concrete type such as `Int` (polymorphic mocks are not supported)"
+                            )
         errors.NonApplicableType(_):
             rendered(
                 span,
@@ -2635,8 +2653,8 @@ private pure func render_value_error(
                                 "expression does not match the expected type",
                                 "the first arm's value decides this match's type, ${expected}; give every arm a value of type ${expected}"
                             )
-                errors.MockReplacement(target):
-                    match render_mock_type_mismatch(span, target, mismatch, context):
+                errors.MockReplacement:
+                    match render_mock_type_mismatch(span, None, mismatch, context):
                         Ok(diagnostic): diagnostic
                         Err(fault): fault
                 errors.SourceAnnotation(_) | errors.InferredBindingDeclaration(_):
@@ -2646,6 +2664,10 @@ private pure func render_value_error(
                         mismatch.expected,
                         context
                     )
+        errors.MockReplacementTypeMismatch(target, mismatch):
+            match render_mock_type_mismatch(span, Some(target), mismatch, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.InterpolationRequiresStringable(actual):
             match actual.type_spelling(context, span):
                 Err(error):
@@ -2972,6 +2994,130 @@ private pure func mock_target_spelling(
             .map(pure func(module) -> String: "${module.stem.stem_text()}.${name}")
 
 
+private pure func mock_function_param_names(
+    target: FunctionId,
+    context: RenderContext,
+    span: Span
+) -> Result[List[String], Diagnostic]:
+    accepted ?= context.functions
+        .get(target.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(target))
+
+    var names: List[String] = []
+    var failure: Option[Diagnostic] = None
+
+    for param in accepted.body_types.parameters:
+        match param.name.id.parsed_spelling(context.parsed.names, span):
+            Ok(spelled):
+                names = names.append(spelled)
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(names)
+
+
+private pure func type_list_spelling(
+    types: List[check.TypeRef],
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    var spelled: List[String] = []
+    var failure: Option[Diagnostic] = None
+
+    for value_type in types:
+        match value_type.type_spelling(context, span):
+            Ok(text):
+                spelled = spelled.append(text)
+            Err(error):
+                failure = Some(error)
+                break
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(spelled.join(", "))
+
+
+private pure func render_function_label_spelling(
+    target: FunctionId,
+    type_arguments: List[check.TypeRef],
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    base ?= mock_target_spelling(target, context, span)
+
+    if type_arguments.is_empty():
+        Ok(base)
+    else:
+        type_list_spelling(type_arguments, context, span).map(
+            pure func(args: String) -> String: "${base}[${args}]"
+        )
+
+
+private pure func render_method_label_spelling(
+    method_id: TraitMethodId,
+    receiver: Option[check.TypeRef],
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    spelled ?= method_id.method_spelling(context, span)
+
+    match receiver:
+        Some(rec):
+            rec
+                .type_spelling(context, span)
+                .map(pure func(rec_text: String) -> String:
+                    "${spelled.trait_name}.${spelled.method_name}[${rec_text}]"
+                )
+        None:
+            Ok("${spelled.trait_name}.${spelled.method_name}")
+
+
+private pure func mock_label_spelling(
+    label: errors.MockTargetLabel,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match label.kind:
+        errors.FunctionTargetLabel(target):
+            render_function_label_spelling(target, label.type_arguments, context, span)
+        errors.MethodTargetLabel(method_id):
+            render_method_label_spelling(method_id, label.receiver, context, span)
+
+
+private pure func mock_optional_label_spelling(
+    maybe_label: Option[errors.MockTargetLabel],
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    match maybe_label:
+        Some(label): mock_label_spelling(label, context, span)
+        None: Ok("mock target")
+
+
+private pure func type_argument_count_words(count: Int) -> String:
+    if count == 1:
+        "1 type argument"
+    else:
+        "${count} type arguments"
+
+
+private pure func placeholder_type_args(count: Int) -> String:
+    if count <= 1:
+        "Type"
+    else:
+        var items: List[String] = []
+        var i = 1
+
+        while i <= count:
+            items = items.append("Type${i}")
+            i = i + 1
+
+        items.join(", ")
+
+
 private pure func mock_callee_help(
     callee_id: FunctionId,
     context: RenderContext,
@@ -2998,10 +3144,10 @@ private pure func mock_callee_help(
 
 private pure func render_mock_lambda(
     span: Span,
-    target: FunctionId,
+    target: Option[errors.MockTargetLabel],
     context: RenderContext
 ) -> Result[Diagnostic, Diagnostic]:
-    target_name ?= mock_target_spelling(target, context, span)
+    target_name ?= mock_optional_label_spelling(target, context, span)
 
     Ok(
         rendered(
@@ -3014,11 +3160,11 @@ private pure func render_mock_lambda(
 
 private pure func render_mock_replacement(
     span: Span,
-    target: FunctionId,
+    target: Option[errors.MockTargetLabel],
     maybe_callee: Option[errors.ImpureCallee],
     context: RenderContext
 ) -> Result[Diagnostic, Diagnostic]:
-    target_name ?= mock_target_spelling(target, context, span)
+    target_name ?= mock_optional_label_spelling(target, context, span)
 
     help: String ?= match maybe_callee:
         Some(errors.CalledFunction(callee_id)): mock_callee_help(callee_id, context, span)
@@ -3030,31 +3176,44 @@ private pure func render_mock_replacement(
 
 private pure func render_mock_lambda_arity(
     span: Span,
-    target: FunctionId,
+    target: Option[errors.MockTargetLabel],
     expected: Int,
     actual: Int,
     context: RenderContext
 ) -> Result[Diagnostic, Diagnostic]:
-    target_name ?= mock_target_spelling(target, context, span)
+    target_name ?= mock_optional_label_spelling(target, context, span)
     expected_words = parameter_count_words(expected)
     actual_words = parameter_count_words(actual)
+
+    is_method: Bool = match target:
+        Some(label):
+            match label.kind:
+                errors.MethodTargetLabel(_): True
+                errors.FunctionTargetLabel(_): False
+        None:
+            False
+
+    help = if is_method:
+        "write ${expected_words} (including the receiver `Self`) to match `${target_name}`"
+    else:
+        "write ${expected_words} to match `${target_name}`"
 
     Ok(
         rendered(
             span,
             "mock replacement lambda for `${target_name}` has ${actual_words}, but `${target_name}` takes ${expected_words}",
-            "write ${expected_words} to match `${target_name}`"
+            help
         )
     )
 
 
 private pure func render_mock_type_mismatch(
     span: Span,
-    target: FunctionId,
+    target: Option[errors.MockTargetLabel],
     mismatch: errors.ExpressionMismatch,
     context: RenderContext
 ) -> Result[Diagnostic, Diagnostic]:
-    target_name ?= mock_target_spelling(target, context, span)
+    target_name ?= mock_optional_label_spelling(target, context, span)
     expected_text ?= mismatch.expected.type_spelling(context, span)
     actual_text ?= mismatch.actual.value_type.type_spelling(context, span)
 
@@ -3075,6 +3234,215 @@ private pure func render_mock_error(
     match render_mock_rejection(span, rejection, context):
         Ok(diagnostic): diagnostic
         Err(fault): fault
+
+
+private pure func render_mock_unexpected_type_args(
+    span: Span,
+    target: FunctionId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+
+    Ok(
+        rendered(
+            span,
+            "`${target_name}` is not generic and does not take type arguments",
+            "remove `[...]` and write `mock ${target_name} = ...:`"
+        )
+    )
+
+
+private pure func render_mock_missing_type_args(
+    span: Span,
+    target: FunctionId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+    params ?= mock_function_param_names(target, context, span)
+    count = params.length()
+    param_list = params.join(", ")
+    example = placeholder_type_args(count)
+
+    Ok(
+        rendered(
+            span,
+            "generic function `${target_name}` requires ${type_argument_count_words(count)} in `mock` target",
+            "specify concrete type arguments for `[${param_list}]`, such as `mock ${target_name}[${example}] = ...:`"
+        )
+    )
+
+
+private pure func render_mock_type_arg_count(
+    span: Span,
+    target: FunctionId,
+    expected: Int,
+    actual: Int,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+    params ?= mock_function_param_names(target, context, span)
+    param_list = params.join(", ")
+
+    Ok(
+        rendered(
+            span,
+            "generic function `${target_name}` expects ${type_argument_count_words(expected)} (`[${param_list}]`), found ${actual}",
+            "pass ${type_argument_count_words(expected)} in order `[${param_list}]`"
+        )
+    )
+
+
+private pure func render_mock_unsatisfied_bound(
+    span: Span,
+    failure: errors.MockBoundFailure,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(failure.target, context, span)
+    params ?= mock_function_param_names(failure.target, context, span)
+    param_name ?= failure.parameter_name.parsed_spelling(context.parsed.names, span)
+    trait_name ?= failure.required_trait.trait_spelling(context, span)
+    arg_text ?= failure.argument.type_spelling(context, span)
+    param_list = params.join(", ")
+
+    Ok(
+        rendered(
+            span,
+            "`${arg_text}` does not implement `${trait_name}` (required by `${param_name}` in `${target_name}[${param_list}]`)",
+            "implement `${trait_name}` for `${arg_text}`, or pass a type that implements `${trait_name}`"
+        )
+    )
+
+
+private pure func render_mock_trait_missing_receiver(
+    span: Span,
+    method_id: TraitMethodId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    spelled ?= method_id.method_spelling(context, span)
+
+    Ok(
+        rendered(
+            span,
+            "trait method `${spelled.trait_name}.${spelled.method_name}` requires a receiver type in `mock` target",
+            "specify the receiver type in brackets, such as `mock ${spelled.method_name}[MyType] = ...:`"
+        )
+    )
+
+
+private pure func render_mock_trait_receiver_count(
+    span: Span,
+    method_id: TraitMethodId,
+    actual: Int,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    spelled ?= method_id.method_spelling(context, span)
+
+    Ok(
+        rendered(
+            span,
+            "trait method `${spelled.trait_name}.${spelled.method_name}` takes 1 receiver type argument, found ${actual}",
+            "pass one concrete receiver type, such as `mock ${spelled.method_name}[MyType] = ...:`"
+        )
+    )
+
+
+private pure func render_mock_trait_not_implemented(
+    span: Span,
+    method_id: TraitMethodId,
+    receiver: check.TypeRef,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    spelled ?= method_id.method_spelling(context, span)
+    rec_text ?= receiver.type_spelling(context, span)
+
+    Ok(
+        rendered(
+            span,
+            "`${rec_text}` does not implement `${spelled.trait_name}`",
+            "implement `${spelled.trait_name}` for `${rec_text}`, or specify a receiver type that implements `${spelled.trait_name}`"
+        )
+    )
+
+
+private pure func render_mock_trait_qualified_syntax(
+    span: Span,
+    method_id: TraitMethodId,
+    written_receiver: Option[check.TypeRef],
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    spelled ?= method_id.method_spelling(context, span)
+
+    receiver_hint: String ?= match written_receiver:
+        Some(rec): rec.type_spelling(context, span)
+        None: Ok("MyType")
+
+    Ok(
+        rendered(
+            span,
+            "trait methods are mocked as `method[Type]`, not `Trait.method`",
+            "write `mock ${spelled.method_name}[${receiver_hint}] = ...:` (or `mock alias.${spelled.method_name}[${receiver_hint}] = ...:` through a module alias)"
+        )
+    )
+
+
+private pure func render_mock_trait_unknown_method(
+    span: Span,
+    trait_id: TraitId,
+    method_name: NameId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    trait_name ?= trait_id.trait_spelling(context, span)
+    member_name ?= method_name.parsed_spelling(context.parsed.names, span)
+
+    Ok(
+        rendered(
+            span,
+            "trait `${trait_name}` has no method `${member_name}`",
+            "check the methods declared on `${trait_name}`"
+        )
+    )
+
+
+private pure func render_mock_type_qualified_method(
+    span: Span,
+    type_name: NameId,
+    is_generic: Bool,
+    method_name: NameId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    t_name ?= type_name.parsed_spelling(context.parsed.names, span)
+    m_name ?= method_name.parsed_spelling(context.parsed.names, span)
+
+    receiver_example = if is_generic:
+        "${t_name}[...]"
+    else:
+        t_name
+
+    Ok(
+        rendered(
+            span,
+            "trait methods are mocked as `method[Type]`, not `Type.method`",
+            "write `mock ${m_name}[${receiver_example}] = ...:`"
+        )
+    )
+
+
+private pure func render_mock_type_qualified_function(
+    span: Span,
+    type_name: NameId,
+    fn_name: NameId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    t_name ?= type_name.parsed_spelling(context.parsed.names, span)
+    f_name ?= fn_name.parsed_spelling(context.parsed.names, span)
+
+    Ok(
+        rendered(
+            span,
+            "`${t_name}` is a type, not a module alias",
+            "import `${f_name}` from its module or target it through a module alias, such as `mock module.${f_name} = ...:`"
+        )
+    )
 
 
 private pure func render_mock_rejection(
@@ -3103,7 +3471,7 @@ private pure func render_mock_rejection(
                             rendered(
                                 span,
                                 "cannot mock local binding `${spelling}`",
-                                "`mock` targets concrete declared functions; bind a different local or pass a value directly"
+                                "`mock` targets declared functions and trait methods; bind a different local or pass a value directly"
                             )
                         errors.MockTargetCallableParam:
                             rendered(
@@ -3115,79 +3483,93 @@ private pure func render_mock_rejection(
                             rendered(
                                 span,
                                 "cannot mock constant `${spelling}`",
-                                "`mock` only targets concrete declared functions, not constants"
+                                "`mock` only targets declared functions and trait methods, not constants"
                             )
                         errors.MockTargetVariant:
                             rendered(
                                 span,
                                 "cannot mock union variant `${spelling}`",
-                                "`mock` only targets concrete declared functions, not union constructors"
+                                "`mock` only targets declared functions and trait methods, not union constructors"
                             )
                         errors.MockTargetBareAlias:
                             rendered(
                                 span,
                                 "`${spelling}` is a module alias, not a function",
-                                "name a function in that module, such as `mock ${spelling}.func_name = ...:`"
+                                "name a function or trait method in that module, such as `mock ${spelling}.func_name = ...:`"
                             )
                         errors.MockTargetType:
                             rendered(
                                 span,
                                 "cannot mock type `${spelling}`",
-                                "`mock` only targets concrete declared functions, not types"
+                                "`mock` only targets declared functions and trait methods, not types"
                             )
                 )
-        errors.MockTraitMethod(method_id):
-            method_id
-                .method_spelling(context, span)
+        errors.MockTargetUnexpectedTypeArguments(target):
+            render_mock_unexpected_type_args(span, target, context)
+        errors.MockTargetMissingTypeArguments(target):
+            render_mock_missing_type_args(span, target, context)
+        errors.MockTargetTypeArgumentCount(target, expected, actual):
+            render_mock_type_arg_count(span, target, expected, actual, context)
+        errors.MockTargetTypeParameter(name):
+            name
+                .parsed_spelling(context.parsed.names, span)
                 .map(
-                    pure func(spelled: MethodSpelling) -> Diagnostic: rendered(
+                    pure func(spelling: String) -> Diagnostic: rendered(
                         span,
-                        "cannot mock trait method `${spelled.trait_name}.${spelled.method_name}`",
-                        "mocking trait methods is not supported yet; mock a concrete function that calls it, or pass a concrete test double"
+                        "`mock` target type arguments must be concrete types, not type parameter `${spelling}`",
+                        "specify a concrete type such as `Int` (polymorphic mocks are not supported)"
                     )
                 )
-        errors.MockGenericTarget(target):
-            mock_target_spelling(target, context, span).map(
+        errors.MockTargetUnsatisfiedBound(failure):
+            render_mock_unsatisfied_bound(span, failure, context)
+        errors.MockTraitMethodMissingReceiver(method_id):
+            render_mock_trait_missing_receiver(span, method_id, context)
+        errors.MockTraitMethodReceiverCount(method_id, actual):
+            render_mock_trait_receiver_count(span, method_id, actual, context)
+        errors.MockTraitNotImplemented(method_id, receiver):
+            render_mock_trait_not_implemented(span, method_id, receiver, context)
+        errors.MockTraitQualifiedSyntax(method_id, written_receiver):
+            render_mock_trait_qualified_syntax(span, method_id, written_receiver, context)
+        errors.MockTraitUnknownMethod(trait_id, method_name):
+            render_mock_trait_unknown_method(span, trait_id, method_name, context)
+        errors.MockTypeQualifiedMethod(type_name, is_generic, method_name):
+            render_mock_type_qualified_method(span, type_name, is_generic, method_name, context)
+        errors.MockTypeQualifiedFunction(type_name, fn_name):
+            render_mock_type_qualified_function(span, type_name, fn_name, context)
+        errors.MockRuntimeTarget(label):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: rendered(
                     span,
-                    "cannot mock generic function `${target_name}`",
-                    "mocking generic functions is not supported yet; mock a concrete wrapper function instead"
+                    "cannot mock built-in update operation `${target_name}`",
+                    "`${target_name}` compiles directly to a built-in runtime operation; mock a higher-level function instead"
                 )
             )
-        errors.MockRuntimeTarget(target):
-            mock_target_spelling(target, context, span).map(
-                pure func(target_name: String) -> Diagnostic: rendered(
-                    span,
-                    "cannot mock built-in update function `${target_name}`",
-                    "`${target_name}` compiles directly to a runtime operation; mock a higher-level function instead"
-                )
-            )
-        errors.MockScopedTarget(target):
-            mock_target_spelling(target, context, span).map(
+        errors.MockScopedTarget(label):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: rendered(
                     span,
                     "cannot mock `${target_name}` because it takes a `scoped` parameter",
                     "mock a function that does not take a `scoped` callable parameter, or mock an inner call it makes"
                 )
             )
-        errors.MockResourceTarget(target):
-            mock_target_spelling(target, context, span).map(
+        errors.MockResourceTarget(label):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: rendered(
                     span,
                     "cannot mock `${target_name}` because it takes a `resource` parameter",
                     "mock a function that does not take a `resource` parameter, or mock an inner call it makes"
                 )
             )
-        errors.MockImpureCallableReturnTarget(target):
-            mock_target_spelling(target, context, span).map(
+        errors.MockImpureCallableReturnTarget(label):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: rendered(
                     span,
                     "cannot mock `${target_name}` because its return type contains an impure function",
                     "mock a function whose return type does not contain an impure callable, or inject the callback as a parameter"
                 )
             )
-        errors.DuplicateMockTarget(target, first_span):
-            mock_target_spelling(target, context, span).map(
+        errors.DuplicateMockTarget(label, first_span):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: {
                     span = span,
                     message = "`${target_name}` is mocked more than once in the same `mock` block",
@@ -3203,8 +3585,8 @@ private pure func render_mock_rejection(
                     )
                 }
             )
-        errors.MockSelfReplacement(target):
-            mock_target_spelling(target, context, span).map(
+        errors.MockSelfReplacement(label):
+            mock_label_spelling(label, context, span).map(
                 pure func(target_name: String) -> Diagnostic: rendered(
                     span,
                     "cannot mock `${target_name}` with itself",

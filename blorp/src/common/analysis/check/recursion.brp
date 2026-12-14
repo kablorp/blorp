@@ -9,7 +9,14 @@ import:
         Span,
         Purity,
         compiler_span
-    ../ids: FunctionId, TraitId, TraitMethodId, VariantId, union_number
+    ../ids:
+        FunctionId,
+        TraitId,
+        TraitMethodId,
+        VariantId,
+        function_number,
+        record_number,
+        union_number
     ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, RecordHead, UnionHead)
     ./declarations: Substitution, substitute_type
     ./errors:
@@ -78,19 +85,38 @@ import:
         ),
         CheckedExit(RecurWith, ReturnExpression),
         CheckedExpr,
-        CheckedForm(MakeCallable, InvokeFunction, Match),
+        CheckedForm(MakeCallable, InvokeFunction, Match, MockScope, PermissionScope),
         CheckedFunction,
+        CheckedMockBinding,
+        CheckedRecord,
         CheckedUnion,
         CheckedLambda,
         CheckedConstant,
-        CheckedStatement,
+        CheckedIteration(AscendingIntRange, ListIteration),
+        CheckedStatement(
+            BreakSourceLoop,
+            ContinueSourceLoop,
+            DiscardExpression,
+            InitializeBinding,
+            MockStatements,
+            ReassignBinding,
+            RunFor,
+            RunWhile,
+            ScopedStatements
+        ),
+        FunctionElaboration(BodyNotReached, ElaboratedBody, ElaboratedBuiltin),
+        LambdaId,
+        lambda_number,
+        canonical_owner,
         TypeParameterId,
         TypeParameterOwner(FunctionDeclaration, TupleDeclaration),
         TraitRequirement,
         accepted_method,
         TypeRef(TupleType, CallableType, NominalType, ListType, ParameterType),
+        child_expressions,
         statement_expressions,
         body_instance_requests,
+        type_children,
         type_parameter_id
     ./traits: checked_implementation_table
 
@@ -1337,14 +1363,215 @@ private pure func blocked_by_unavailable_equality(
     )
 
 
+private pure func unavailable_type_bounds(
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    value_type: TypeRef,
+    span: Span
+) -> Result[Bool, CheckError]:
+    var blocked: Result[Bool, CheckError] = match value_type:
+        NominalType(RecordAggregate(id), arguments):
+            match records.get(id.record_number()):
+                Some(record_decl):
+                    record_decl.requirements.unavailable_requirements(
+                        traits,
+                        unavailable,
+                        arguments,
+                        span
+                    )
+                None:
+                    Ok(False)
+        NominalType(UnionAggregate(id), arguments):
+            match unions.get(id.union_number()):
+                Some(union_decl):
+                    union_decl.requirements.unavailable_requirements(
+                        traits,
+                        unavailable,
+                        arguments,
+                        span
+                    )
+                None:
+                    Ok(False)
+        _:
+            Ok(False)
+
+    for child in value_type.type_children():
+        match blocked:
+            Ok(False):
+                blocked = unavailable_type_bounds(records, unions, traits, unavailable, child, span)
+            _:
+                break
+
+    blocked
+
+
+private pure func unavailable_mock_binding(
+    functions: List[CheckedFunction],
+    records: List[CheckedRecord],
+    unions: List[CheckedUnion],
+    traits: AcceptedTraits,
+    unavailable: List[AggregateId],
+    binding: CheckedMockBinding
+) -> Result[Bool, CheckError]:
+    var blocked: Result[Bool, CheckError] = match binding.target.body:
+        DerivedEqualityBody(aggregate):
+            match traits.canonical.equality:
+                Some(canonical):
+                    traits.unavailable_goal(
+                        unavailable,
+                        canonical.canonical_owner(),
+                        NominalType(aggregate, binding.target.arguments),
+                        binding.span
+                    )
+                None:
+                    Ok(unavailable.any(pure func(existing): existing == aggregate))
+        DerivedTupleEquality(_):
+            match traits.canonical.equality:
+                Some(canonical):
+                    traits.unavailable_goal(
+                        unavailable,
+                        canonical.canonical_owner(),
+                        TupleType(binding.target.arguments),
+                        binding.span
+                    )
+                None:
+                    Ok(False)
+        DeclaredBody(fn_id):
+            if binding.target.arguments.is_empty():
+                Ok(False)
+            else:
+                functions.unavailable_named(
+                    traits,
+                    unavailable,
+                    fn_id,
+                    binding.target.arguments,
+                    binding.span
+                )
+        _:
+            Ok(False)
+
+    for arg in binding.target.arguments:
+        match blocked:
+            Ok(False):
+                blocked = unavailable_type_bounds(
+                    records,
+                    unions,
+                    traits,
+                    unavailable,
+                    arg,
+                    binding.span
+                )
+            _:
+                break
+
+    blocked
+
+
+private pure func collect_expr_mock_bindings(
+    expr: CheckedExpr,
+    collected: List[CheckedMockBinding]
+) -> List[CheckedMockBinding]:
+    var out = collected
+
+    match expr.form:
+        MockScope(scope):
+            out = out.concat(scope.bindings)
+            out = collect_stmt_mock_bindings(scope.setup, out)
+            out = collect_stmt_mock_bindings(scope.statements, out)
+            out = collect_expr_mock_bindings(scope.value, out)
+        PermissionScope(scope):
+            out = collect_stmt_mock_bindings(scope.statements, out)
+            out = collect_expr_mock_bindings(scope.value, out)
+        Match(join):
+            out = collect_expr_mock_bindings(join.scrutinee, out)
+
+            for arm in join.arms:
+                out = collect_stmt_mock_bindings(arm.statements, out)
+                out = collect_expr_mock_bindings(arm.value, out)
+        _:
+            for child in expr.form.child_expressions():
+                out = collect_expr_mock_bindings(child, out)
+
+    out
+
+
+private pure func collect_stmt_mock_bindings(
+    statements: List[CheckedStatement],
+    collected: List[CheckedMockBinding]
+) -> List[CheckedMockBinding]:
+    var out = collected
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                out = collect_expr_mock_bindings(value, out)
+            ScopedStatements(scope):
+                out = collect_stmt_mock_bindings(scope.statements, out)
+            MockStatements(scope):
+                out = out.concat(scope.bindings)
+                out = collect_stmt_mock_bindings(scope.setup, out)
+                out = collect_stmt_mock_bindings(scope.statements, out)
+            RunWhile(loop):
+                out = collect_expr_mock_bindings(loop.condition, out)
+                out = collect_stmt_mock_bindings(loop.body, out)
+            RunFor(loop):
+                out = match loop.iteration:
+                    ListIteration(iterable, _, _):
+                        collect_expr_mock_bindings(iterable, out)
+                    AscendingIntRange(start, end, _):
+                        collect_expr_mock_bindings(end, collect_expr_mock_bindings(start, out))
+
+                out = collect_stmt_mock_bindings(loop.body, out)
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    out
+
+
+private pure func collect_body_mock_bindings(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    collected: List[CheckedMockBinding]
+) -> List[CheckedMockBinding]:
+    var out = collect_stmt_mock_bindings(statements, collected)
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            collect_expr_mock_bindings(value, out)
+        CheckedValueBody(RecurWith(args, _)):
+            for arg in args:
+                out = collect_expr_mock_bindings(arg, out)
+
+            out
+        CheckedMatchBody(matched):
+            out = collect_expr_mock_bindings(matched.scrutinee, out)
+
+            for arm in matched.arms:
+                out = collect_stmt_mock_bindings(arm.statements, out)
+
+                match arm.body:
+                    ReturnExpression(value):
+                        out = collect_expr_mock_bindings(value, out)
+                    RecurWith(args, _):
+                        for arg in args:
+                            out = collect_expr_mock_bindings(arg, out)
+
+            out
+
+
 -- Complete the new-auto availability once, then validate source uses before
 -- sealing. Generated templates propagate failure privately; authored/default
 -- bodies, constants and lambdas remain checked even without a reachable caller.
 pure func finalize_trait_instances(
     constants: List[CheckedConstant],
     functions: List[CheckedFunction],
+    records: List[CheckedRecord],
     unions: List[CheckedUnion],
     lambdas: List[CheckedLambda],
+    mock_scoped_functions: List[FunctionId],
+    mock_scoped_lambdas: List[LambdaId],
     traits: AcceptedTraits,
     initially_unavailable: List[AggregateId]
 ) -> Result[FinalTraits, CheckError]:
@@ -1430,6 +1657,63 @@ pure func finalize_trait_instances(
                 ):
                     Err(error): invalid = Some(error)
                     Ok(error): first = error
+
+        if (
+            first
+                .is_none()
+                .and(invalid.is_none())
+                .and(
+                    mock_scoped_functions
+                        .is_empty()
+                        .not()
+                        .or(
+                            mock_scoped_lambdas
+                                .is_empty()
+                                .not()
+                        )
+                )
+        ):
+            var mock_bindings: List[CheckedMockBinding] = []
+
+            for fn_id in mock_scoped_functions:
+                match functions.get(fn_id.function_number()):
+                    Some(function):
+                        match function.elaboration:
+                            ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                                mock_bindings = collect_body_mock_bindings(
+                                    elaborated.statements,
+                                    elaborated.body,
+                                    mock_bindings
+                                )
+                            BodyNotReached:
+                                void
+                    None:
+                        void
+
+            for lam_id in mock_scoped_lambdas:
+                match lambdas.get(lam_id.lambda_number()):
+                    Some(lambda):
+                        mock_bindings = collect_body_mock_bindings(
+                            lambda.statements,
+                            lambda.body,
+                            mock_bindings
+                        )
+                    None:
+                        void
+
+            for binding in mock_bindings:
+                if invalid.is_none():
+                    match unavailable_mock_binding(
+                        functions,
+                        records,
+                        unions,
+                        traits,
+                        unavailable,
+                        binding
+                    ):
+                        Err(error): invalid = Some(error)
+                        Ok(True): first = first.earlier_unproven(binding.span)
+                        Ok(False): void
 
     _: Void ?= match invalid:
         Some(error):

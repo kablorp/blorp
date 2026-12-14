@@ -388,6 +388,18 @@ private CONCURRENCY_MOCK_SUITE: String =
     |    x + 1
     |
     |
+    |private pure func compute_gen(x: t) -> t:
+    |    x
+    |
+    |
+    |private func impure_gen(x: t) -> t:
+    |    compute_gen(x)
+    |
+    |
+    |private func format_display[t: Stringable](x: t) -> String:
+    |    x.to_string()
+    |
+    |
     |private func impure_compute(x: Int) -> Int:
     |    compute(x)
     |
@@ -530,6 +542,31 @@ private CONCURRENCY_MOCK_SUITE: String =
     |    race_ok.and(fanout_ok).and(compute(2) == 3)
     |
     |
+    |private func test_generic_and_trait_mocks_in_concurrency() -> Bool:
+    |    tag = "conc-" + "mock"
+    |    p: Int = 5
+    |
+    |    gen_ok = mock compute_gen[Int] = pure func(x: Int) -> Int: x * 100 + tag.length():
+    |        concurrent:
+    |            a = impure_gen(2)
+    |            b = mock compute_gen[Int] = pure func(x: Int) -> Int: x + 7:
+    |                impure_gen(2)
+    |            c = impure_gen("hi")
+    |
+    |        (a == 209).and(b == 9).and(c == "hi")
+    |
+    |    trait_ok = mock to_string[Int] = pure func(_: Int) -> String: "mocked-int":
+    |        concurrent:
+    |            s1 = format_display(p)
+    |            s2 = mock to_string[Int] = pure func(_: Int) -> String: "inner-int":
+    |                format_display(p)
+    |            s3 = format_display("plain")
+    |
+    |        (s1 == "mocked-int").and(s2 == "inner-int").and(s3 == "plain")
+    |
+    |    gen_ok.and(trait_ok).and(impure_gen(2) == 2).and(format_display(5) == "5")
+    |
+    |
     |TESTS: TestSuite = {
     |    description = "concurrent mock e2e",
     |    tests = [
@@ -544,8 +581,427 @@ private CONCURRENCY_MOCK_SUITE: String =
     |        (
     |            "first: races and concurrently map/each inherit mocks cleanly",
     |            test_first_races_and_concurrently_with_mocks
+    |        ),
+    |        (
+    |            "generic and trait mocks inherit across concurrent: and isolate siblings",
+    |            test_generic_and_trait_mocks_in_concurrency
     |        )
     |    ]
+    |}
+    |
+
+
+private D2_GENERIC_AND_TRAIT_SUITE: String =
+    raw
+        |import:
+        |    files/read: ReadError, read_text
+        |    int64 as i64
+        |    parallel_list as plist
+        |    path: Path, to_path
+        |    test: TestSuite
+        |
+        |
+        |private func load_typed(p: Path, fallback: t) -> t:
+        |    ignored = read_text(p)
+        |    fallback
+        |
+        |
+        |private pure func id_gen(x: t) -> t:
+        |    x
+        |
+        |
+        |private func fold_chunks(
+        |    items: List[String],
+        |    init: state,
+        |    step: pure (state, String) -> Result[state, err]
+        |) -> Result[state, err]:
+        |    var acc = init
+        |    var failed: Option[err] = None
+        |
+        |    for item in items:
+        |        match step(acc, item):
+        |            Ok(next): acc = next
+        |            Err(e):
+        |                failed = Some(e)
+        |                break
+        |
+        |    match failed:
+        |        Some(e): Err(e)
+        |        None: Ok(acc)
+        |
+        |
+        |private func forward_fold(
+        |    items: List[String],
+        |    init: state,
+        |    step: pure (state, String) -> Result[state, err]
+        |) -> Result[state, err]:
+        |    fold_chunks(items, init, step)
+        |
+        |
+        |private pure func add_len(acc: Int, s: String) -> Result[Int, String]:
+        |    Ok(acc + s.length())
+        |
+        |
+        |private func apply_unary(f: pure (a) -> b, x: a) -> b:
+        |    f(x)
+        |
+        |
+        |private func step_gen_ok(x: Int) -> Result[Int, String]:
+        |    Ok(id_gen(x))
+        |
+        |
+        |private func step_gen_err(x: Int) -> Result[Int, String]:
+        |    if id_gen(x) > 50:
+        |        Err("over")
+        |    else:
+        |        Ok(x)
+        |
+        |
+        |private func gen_prop_flow(fail: Bool) -> Result[Int, String]:
+        |    mock id_gen[Int] = pure func(n: Int) -> Int: n * 10:
+        |        first ?= step_gen_ok(6)
+        |        second ?= if fail:
+        |            step_gen_err(first)
+        |        else:
+        |            step_gen_ok(first)
+        |        Ok(second)
+        |
+        |
+        |private trait Store:
+        |    func fetch(self: Self, p: Path) -> String
+        |
+        |
+        |private record FileStore { root: String }
+        |
+        |
+        |private record OtherStore { root: String }
+        |
+        |
+        |implements Store for FileStore:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        match read_text(p):
+        |            Ok(s): s
+        |            Err(_): "err"
+        |
+        |
+        |implements Store for OtherStore:
+        |    func fetch(self: Self, p: Path) -> String:
+        |        "other:" + self.root
+        |
+        |
+        |private func load_via_store[s: Store](store: s, p: Path) -> String:
+        |    store.fetch(p)
+        |
+        |
+        |private trait Labelled:
+        |    pure func label(self: Self) -> String
+        |
+        |
+        |private record Box[t] { value: t }
+        |
+        |
+        |implements Labelled for [t: Stringable] Box[t]:
+        |    pure func label(self: Self) -> String:
+        |        "box:" + self.value.to_string()
+        |
+        |
+        |private trait Coded:
+        |    func code(self: Self) -> Int
+        |    func doubled(self: Self) -> Int:
+        |        self.code() * 2
+        |
+        |
+        |private record Point { x: Int, y: Int }
+        |
+        |
+        |private record OtherPoint { x: Int }
+        |
+        |
+        |implements Coded for Point:
+        |    func code(self: Self) -> Int:
+        |        print("point-code")
+        |        self.x
+        |
+        |
+        |implements Coded for OtherPoint:
+        |    func code(self: Self) -> Int:
+        |        self.x + 1
+        |
+        |
+        |implements Stringable for Point:
+        |    pure func to_string(self: Self) -> String:
+        |        "(${self.x},${self.y})"
+        |
+        |
+        |private union Maybe[t]:
+        |    Just(t)
+        |    Nothing
+        |
+        |
+        |private record Inner { id: Int, note: String }
+        |
+        |
+        |private record Outer { inner: Inner, label: String }
+        |
+        |
+        |private trait TagFormatter:
+        |    pure func tag_all(self: Self, tags: List[String]) -> List[String]
+        |
+        |
+        |private record PrefixTag { prefix: String }
+        |
+        |
+        |implements TagFormatter for PrefixTag:
+        |    pure func tag_all(self: Self, tags: List[String]) -> List[String]:
+        |        tags.map(pure func(t: String) -> String: self.prefix + t)
+        |
+        |
+        |private func test_generic_functions_and_hofs() -> Bool:
+        |    bias = 3
+        |    stored_step: pure (Int, String) -> Result[Int, String] = pure func(acc: Int, s: String) -> Result[Int, String]:
+        |        Ok(acc + s.length() + bias)
+        |
+        |    chunks = ["ab", "cde"]
+        |
+        |    -- Unmocked baseline
+        |    unmocked_ok = (fold_chunks(chunks, 0, add_len) == Ok(5))
+        |        .and(fold_chunks(chunks, 0, pure func(a, s) -> Result[Int, String]: Ok(a + s.length())) == Ok(5))
+        |        .and(fold_chunks(chunks, 0, pure func(a, s) -> Result[Int, String]: Ok(a + s.length() + bias)) == Ok(11))
+        |        .and(forward_fold(chunks, 0, pure func(a, s) -> Result[Int, String]: Ok(a + s.length() + bias)) == Ok(11))
+        |        .and(forward_fold(chunks, 0, stored_step) == Ok(11))
+        |        .and(fold_chunks(chunks, 0, stored_step) == Ok(11))
+        |        .and(apply_unary(Some, 7) == Some(7))
+        |        .and(apply_unary(i64.to_string, 7) == "7")
+        |
+        |    -- Mock generic HOFs for one instantiation, keeping sibling instantiations real.
+        |    tag = "heap-" + "gen"
+        |
+        |    mocked_ok = mock (
+        |        fold_chunks[Int, String] = pure func(
+        |            items: List[String],
+        |            init: Int,
+        |            step: pure (Int, String) -> Result[Int, String]
+        |        ) -> Result[Int, String]:
+        |            match step(init, tag):
+        |                Ok(v): Ok(v + items.length() * 100)
+        |                Err(e): Err(e)
+        |        ,
+        |        apply_unary[Int, Option[Int]] = pure func(
+        |            f: pure (Int) -> Option[Int],
+        |            x: Int
+        |        ) -> Option[Int]:
+        |            f(x + 10)
+        |        ,
+        |        apply_unary[Int, String] = pure func(f: pure (Int) -> String, x: Int) -> String:
+        |            "m:" + f(x)
+        |        ,
+        |        plist.map[Int, Int] = pure func(
+        |            items: plist.ParallelList[Int],
+        |            _: pure (Int) -> Int
+        |        ) -> plist.ParallelList[Int]:
+        |            items
+        |        ,
+        |        plist.parallel[Int, String] = pure func(
+        |            vals: List[Int],
+        |            _: pure (plist.ParallelList[Int]) -> plist.ParallelList[String]
+        |        ) -> List[String]:
+        |            vals.map(pure func(n: Int) -> String: "p#" + n.to_string())
+        |    ):
+        |        -- NamedCallable, non-capturing Lambda, capturing Lambda, ForwardedCallable, StoredCallable
+        |        c1 = fold_chunks(chunks, 1, add_len) == Ok(209)
+        |        c2 = fold_chunks(chunks, 1, pure func(a, s) -> Result[Int, String]: Ok(a + s.length())) == Ok(209)
+        |        c3 = fold_chunks(chunks, 1, pure func(a, s) -> Result[Int, String]: Ok(a + s.length() + bias)) == Ok(212)
+        |        c4 = forward_fold(chunks, 1, pure func(a, s) -> Result[Int, String]: Ok(a + s.length() + bias)) == Ok(212)
+        |        c5 = forward_fold(chunks, 1, stored_step) == Ok(212)
+        |        c6 = fold_chunks(chunks, 1, stored_step) == Ok(212)
+        |        -- VariantCallable & MethodCallable on generic HOF
+        |        c7 = apply_unary(Some, 7) == Some(17)
+        |        c8 = apply_unary(i64.to_string, 7) == "m:7"
+        |        -- Sibling unmocked instantiation stays real!
+        |        c9_res = fold_chunks(chunks, "x", pure func(a: String, s: String) -> Result[String, Int]: Ok(a + ":" + s))
+        |        c9 = c9_res == Ok("x:ab:cde")
+        |        -- Mocked stdlib parallel_list.map[Int, Int] and parallel_list.parallel[Int, String]
+        |        mapped_id: List[Int] = [1, 2].parallel(pure func(xs): xs.map(pure func(n): n * 99))
+        |        mapped: List[String] = [1, 2].parallel(pure func(xs): xs.map(i64.to_string))
+        |        c10 = (mapped_id == [1, 2]).and(mapped == ["p#1", "p#2"])
+        |        c1.and(c2).and(c3).and(c4).and(c5).and(c6).and(c7).and(c8).and(c9).and(c10)
+        |
+        |    -- Permission discharge on generic free function + nested shadowing + ?= + loop break/continue
+        |    io_ok: Bool = match to_path("/nonexistent/d2/file.txt"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock load_typed[Int] = pure func(_, x): x + 50:
+        |                load_typed(p, 5) == 55
+        |
+        |    prop_ok = (gen_prop_flow(False) == Ok(600)).and(gen_prop_flow(True) == Err("over"))
+        |
+        |    var loop_acc = 0
+        |    var i = 0
+        |
+        |    while i < 4:
+        |        i = i + 1
+        |        mock id_gen[Int] = pure func(n: Int) -> Int: n * 10:
+        |            if i == 2:
+        |                continue
+        |            if i == 4:
+        |                break
+        |            inner = mock id_gen[Int] = pure func(n: Int) -> Int: n + 100:
+        |                id_gen(i)
+        |            loop_acc = loop_acc + inner + id_gen(i)
+        |
+        |    restored_ok = (id_gen(3) == 3).and(id_gen("ok") == "ok").and(fold_chunks(chunks, 0, add_len) == Ok(5))
+        |    unmocked_ok.and(mocked_ok).and(io_ok).and(prop_ok).and(loop_acc == 244).and(restored_ok)
+        |
+        |
+        |private func test_trait_methods_all_kinds_and_operators() -> Bool:
+        |    p1: Point = { x = 1, y = 2 }
+        |    p2: Point = { x = 1, y = 99 }
+        |    other: OtherPoint = { x = 4 }
+        |    fs: FileStore = { root = "/a" }
+        |    os: OtherStore = { root = "/b" }
+        |    box_i: Box[Int] = { value = 7 }
+        |    box_s: Box[String] = { value = "hi" }
+        |
+        |    -- 1. Authored concrete impl with permission discharge + generic [s: Store] caller + sibling unmocked
+        |    store_ok: Bool = match to_path("/nonexistent/d2/store.txt"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock fetch[FileStore] = pure func(s, _): "fake:" + s.root:
+        |                (fs.fetch(p) == "fake:/a")
+        |                    .and(load_via_store(fs, p) == "fake:/a")
+        |                    .and(load_via_store(os, p) == "other:/b")
+        |
+        |    -- 2. Authored generic impl (Box[Int] mocked, Box[String] untouched)
+        |    generic_impl_ok = mock label[Box[Int]] = pure func(b): "mock-box:" + b.value.to_string():
+        |        (box_i.label() == "mock-box:7").and(box_s.label() == "box:hi")
+        |
+        |    -- 3. Inherited trait default: mock doubled[Point] directly, and mock code[Point] inside doubled[Point]
+        |    default_direct_ok = mock doubled[Point] = pure func(pt): pt.x * 100:
+        |        (p1.doubled() == 100).and(other.doubled() == 10)
+        |
+        |    default_inner_ok = mock code[Point] = pure func(pt): pt.x + 20:
+        |        (p1.doubled() == 42).and(other.doubled() == 10)
+        |
+        |    -- 4. Builtin trait impls: add[Int], to_string[Int] (+ interpolation), equals[String] (+ !=)
+        |    add_builtin_ok = mock add[Int] = pure func(a, b): a * b:
+        |        ((3 + 4) == 12).and((3.0 + 4.0) == 7.0).and(("a" + "b") == "ab")
+        |
+        |    str_builtin_ok = mock (
+        |        to_string[Int] = pure func(n): "int#" + debug.to_string(n),
+        |        equals[String] = pure func(a, b): a.length() == b.length()
+        |    ):
+        |        interp_ok = "v=${5}" == "v=int#5"
+        |        eq_ok = ("ab" == "xy").and("ab" != "xyz").and(("ab" != "xy").not())
+        |        interp_ok.and(eq_ok)
+        |
+        |    builtin_ok = add_builtin_ok.and(str_builtin_ok)
+        |
+        |    -- 5. Derived Equatable: record, generic union, tuple, transitive Outer->Inner, plus unused capturing target
+        |    cap = "cap-" + "unused"
+        |    m1: Maybe[Int] = Just(1)
+        |    m2: Maybe[Int] = Just(2)
+        |    ms1: Maybe[String] = Just("a")
+        |    ms2: Maybe[String] = Just("b")
+        |    o1: Outer = { inner = { id = 5, note = "x" }, label = "same" }
+        |    o2: Outer = { inner = { id = 5, note = "y" }, label = "same" }
+        |
+        |    derived_ok = mock (
+        |        equals[Point] = pure func(a, b): a.x == b.x,
+        |        equals[Maybe[Int]] = pure func(_, _): True,
+        |        equals[(String, Int)] = pure func(a, b): a[1] == b[1],
+        |        equals[Inner] = pure func(a, b): a.id == b.id,
+        |        equals[(Int, String)] = pure func(_, _): cap.length() > 0
+        |    ):
+        |        (p1 == p2)
+        |            .and((p1 != p2).not())
+        |            .and(m1 == m2)
+        |            .and((ms1 == ms2).not())
+        |            .and(("left", 9) == ("right", 9))
+        |            .and(o1 == o2)
+        |
+        |    -- 6. Managed List/String trait method, MakeCallable on trait method, interpolation, debug.to_string
+        |    ptag: PrefixTag = { prefix = "real:" }
+        |
+        |    extra_ok = mock (
+        |        tag_all[PrefixTag] = pure func(v, tags): tags.map(pure func(t) -> String: "mock:" + v.prefix + t),
+        |        to_string[Point] = pure func(pt): "P:${pt.x}",
+        |        debug.to_string[Int] = pure func(_): "dbg-int"
+        |    ):
+        |        list_trait = ptag.tag_all(["a", "b"]) == ["mock:real:a", "mock:real:b"]
+        |        mapped_pts = [p1, p2].map(to_string) == ["P:1", "P:1"]
+        |        interp_pt = "${p1}" == "P:1"
+        |        dbg_ok = debug.to_string(42) == "dbg-int"
+        |        list_trait.and(mapped_pts).and(interp_pt).and(dbg_ok)
+        |
+        |    restored_ok = ((3 + 4) == 7)
+        |        .and((p1 == p2).not())
+        |        .and(p1.to_string() == "(1,2)")
+        |        .and(box_i.label() == "box:7")
+        |
+        |    store_ok
+        |        .and(generic_impl_ok)
+        |        .and(default_direct_ok)
+        |        .and(default_inner_ok)
+        |        .and(builtin_ok)
+        |        .and(derived_ok)
+        |        .and(extra_ok)
+        |        .and(restored_ok)
+        |
+        |
+        |TESTS: TestSuite = {
+        |    description = "D2 generic and trait mock e2e",
+        |    tests = [
+        |        ("generic functions, generic HOFs, shadowing, and permission discharge", test_generic_functions_and_hofs),
+        |        ("authored, generic, default, builtin, and derived trait methods", test_trait_methods_all_kinds_and_operators)
+        |    ]
+        |}
+        |
+
+
+private D2_RELEASE_DEBUG_LOG_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |
+    |private pure func forward_log(x: t) -> t:
+    |    debug.log(x)
+    |
+    |
+    |private func test_release_debug_log_mocked_and_elided() -> Bool:
+    |    direct_and_fwd = mock debug.log[Int] = pure func(x: Int) -> Int: x + 100:
+    |        a = debug.log(42)
+    |        b = forward_log(7)
+    |        c = debug.log("unmocked")
+    |        (a == 142).and(b == 107).and(c == "unmocked")
+    |
+    |    restored = (debug.log(42) == 42).and(forward_log(7) == 7)
+    |    direct_and_fwd.and(restored)
+    |
+    |
+    |TESTS: TestSuite = {
+    |    description = "D2 release debug.log mock",
+    |    tests = [("debug.log[Int] intercepted under --release while unmocked stays elided", test_release_debug_log_mocked_and_elided)]
+    |}
+    |
+
+
+private D2_SIBLING_C_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |
+    |private pure func poly_id(x: t) -> t:
+    |    x
+    |
+    |
+    |private func test_sibling() -> Bool:
+    |    mock poly_id[Int] = pure func(n: Int) -> Int: n + 1:
+    |        (poly_id(5) == 6).and(poly_id("keep") == "keep")
+    |
+    |
+    |TESTS: TestSuite = {
+    |    description = "D2 sibling C",
+    |    tests = [("sibling instantiation uninstrumented", test_sibling)]
     |}
     |
 
@@ -578,12 +1034,13 @@ private pure func count_occurrences(text: String, needle: String) -> Int:
     count
 
 
-private func compile_link_and_run_suite(
+private func compile_link_and_run_suite_with_flags(
     compiler: String,
     c_compiler: CCompiler,
     work_directory: String,
     name: String,
     source: String,
+    compile_flags: List[String],
     opt_flags: List[String],
     threads: Option[String]
 ) -> Result[SuiteRunOutput, String]:
@@ -594,7 +1051,12 @@ private func compile_link_and_run_suite(
     binary_path = "${directory}/suite"
     _ ?= write_file(source_path, source)
 
-    compile_cmd ?= isolated(compiler, ["compile", "--test-suite", source_path, "-o", c_path])
+    compile_cmd ?= isolated(
+        compiler,
+        ["compile", "--test-suite"]
+            .concat(compile_flags)
+            .concat([source_path, "-o", c_path])
+    )
 
     compiled ?= run_expecting("${name} compile", compile_cmd, COMPILATION_TIMEOUT_MS, 0)
     _ ?= expect_empty(compiled.stderr, "${name} compile stderr")
@@ -618,6 +1080,27 @@ private func compile_link_and_run_suite(
     ran ?= run_expecting("${name} run", { run_cmd | environment = env }, RUN_TIMEOUT_MS, 0)
     _ ?= verify_accounting(ran.stderr, False)
     Ok({ c_source = c_source, stdout = ran.stdout })
+
+
+private func compile_link_and_run_suite(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    source: String,
+    opt_flags: List[String],
+    threads: Option[String]
+) -> Result[SuiteRunOutput, String]:
+    compile_link_and_run_suite_with_flags(
+        compiler,
+        c_compiler,
+        work_directory,
+        name,
+        source,
+        [],
+        opt_flags,
+        threads
+    )
 
 
 private ASAN_DIAGNOSTIC: List[String] = [
@@ -782,6 +1265,62 @@ private func verify_concurrency_mock_e2e(
     Ok(void)
 
 
+private func verify_d2_generic_and_trait_e2e(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    _ ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_d2_asan",
+        D2_GENERIC_AND_TRAIT_SUITE,
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    _ ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_d2_opt",
+        D2_GENERIC_AND_TRAIT_SUITE,
+        OPT_DIAGNOSTIC,
+        None
+    )
+
+    _ ?= compile_link_and_run_suite_with_flags(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_d2_release_debug_log",
+        D2_RELEASE_DEBUG_LOG_SUITE,
+        ["--release"],
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    sibling_out ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_d2_sibling_c",
+        D2_SIBLING_C_SUITE,
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    -- Exactly one specialization (poly_id[Int]) must emit =blorp_mock_find(;
+    -- sibling poly_id[String] must remain uninstrumented.
+    find_count = count_occurrences(sibling_out.c_source, "=blorp_mock_find(")
+
+    if find_count == 1:
+        Ok(void)
+    else:
+        Err("expected exactly 1 =blorp_mock_find( in sibling C suite, saw ${find_count}")
+
+
 pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
     {
         description = "Mock end-to-end",
@@ -802,6 +1341,12 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 "concurrent:, simulate, and parallel.map inherit mocks and isolate siblings with 0 leaks",
                 func() -> Bool: reported(
                     verify_concurrency_mock_e2e(compiler, c_compiler, work_directory)
+                )
+            ),
+            (
+                "D2 generic functions, HOFs, all trait-method kinds, --release debug.log, and sibling C isolation",
+                func() -> Bool: reported(
+                    verify_d2_generic_and_trait_e2e(compiler, c_compiler, work_directory)
                 )
             )
         ]
