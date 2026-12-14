@@ -95,11 +95,13 @@ for its GCC jobs, also comes from the environment. Recipes run one at a time, be
 both link the test compiler and the test targets run compiled programs.
 
 The resolver uses the real `blorp/bootstrap.env` pin, recorded when the pin
-last changed. Since GitHub's releases became unreachable, its two Linux
-digests name seeds linked in `ci-image` from the macOS seed's C. The seed
-store, `~/blorp-seeds` on this project's machines, holds all three seeds and
-their provenance in the resolver's cache layout,
-`<repo>/<tag>/<target>/<digest>/blorp`; point
+last changed. Since GitHub's releases became unreachable, the two Linux
+digests come from `mac-studio`'s after-landing release (`~/blorp-releases/blorp-seed-<commit12>/`,
+linked in `ci-image` per [`CI_PLAN.md`](../blorp/CI_PLAN.md), C4) and the
+macOS digest is qualified natively with `scripts/blorp-seed-qualify`; all three
+emit identical compiler C. The seed store, `~/blorp-seeds` on this project's
+machines, holds all three seeds and their provenance in the resolver's cache
+layout, `<repo>/<tag>/<target>/<digest>/blorp`; point
 `BLORP_COMPILER_BOOTSTRAP_CACHE_DIR` at it. The resolver validates the full
 source commit, matching immutable `<family>-seed-<12hex>` tag and all three
 SHA-256 values. When its cache lacks the seed it downloads
@@ -158,7 +160,11 @@ when the library or the generator changes; `blorp-seed-qualify` runs the
 target before reference A.
 `blorp/bootstrap.env` names the seed release and its three SHA-256 values.
 Rotate the tag, source commit and all three digests together, and only after
-`blorp-seed.yml` has published and qualified the release for every target.
+`scripts/land after` has published the two Linux seeds in
+`mac-studio:~/blorp-releases/blorp-seed-<commit12>/` (or `blorp-seed.yml` when
+GitHub is active), `aarch64-apple-darwin` has been qualified natively with
+`scripts/blorp-seed-qualify`, all three emitted identical compiler C, and all
+three are installed in `~/blorp-seeds`.
 
 The seed is driven as `compile INPUT --library-root DIR -o OUTPUT` by
 `generate-compiler` and the generator target in `blorp/Makefile`, the seed step of

@@ -2217,6 +2217,29 @@ Raw samples, emitted C, and `report.txt` remain under
 **5h. Rotation:** the three gates in `blorp/AGENTS.md`, as 3b's step 2 ran
 them.
 
+#### 5h results (2026-12-13)
+
+Rotated `blorp/bootstrap.env` from `blorp-seed-43e2a3e1f6f4` to
+**`blorp-seed-5f21337a4db2`** (`5f21337a4db235255819f66ec8a825ad6670b6a1`,
+which includes 5f's `process.capture_command`, 5g's `concurrency.fiber_map` /
+`concurrency.fiber_each`, and 5k):
+
+- **Seed digests & cross-platform compiler C identity:**
+  - Compiler C (all three targets byte-identical): `541d5555177d80ef1312d6c661b06597918c2695e08623c3a5dfa010db019013`.
+  - `aarch64-apple-darwin`: `392c55089ec6d7144dfca66d485912b85ebf513657a0cb68ddd66beb8b5199c3` (qualified natively via `scripts/blorp-seed-qualify` on archived `5f21337a4db2`, provenance kept in `~/blorp-seeds/kablorp/blorp/blorp-seed-5f21337a4db2/`: 892/892 identical fixtures, sanitized B strict accounting `17,004,712` allocs / `17,004,712` releases, 0 leaked, `239,901,748` B peak heap).
+  - `aarch64-unknown-linux-gnu`: `5cf7379887af3baecc6db2657d224ca9475d394eb32e7e61bb3b5b29f4933305` (from `mac-studio:~/blorp-releases/blorp-seed-5f21337a4db2/`).
+  - `x86_64-unknown-linux-gnu`: `4746495eaacb6a5c53a4cca7ef6741f3634f1540191e477643c62181c457efd4` (from `mac-studio:~/blorp-releases/blorp-seed-5f21337a4db2/`, verified resolving and executing inside `blorp-ci:b6543360bec1-amd64`).
+- **All 5h rotation gates (`blorp/AGENTS.md`):**
+  - `bash blorp/test/test_bootstrap/test_bootstrap.sh`: **44/44 PASS**.
+  - `scripts/blorp-fixpoint --prove` (run with the rotated `bootstrap.env` active against identical `5f21337a4db2` source prior to committing `c823adfe4ee5`): **PASS** (`seed_c == a_c == b_c == c_c == 541d5555177d80ef...`, **892/892** identical fixtures; `build/5h-seed-rotation/fixpoint.log`).
+  - `make -C blorp test`: **5,489 `[PASS]`**, 0 fail, 0 leaks (`build/5h-seed-rotation/macos-test.log`).
+  - Linux CI (`./scripts/ci c823adfe4ee5`, seed `blorp-seed-5f21337a4db2 (cached)`):
+    - `linux-arm64-clang` (`build/ci/20261214-045120-c823adfe4ee5-before-SoBK`): **4,680 `[PASS]`**, 0 fail (`396 s`).
+    - `linux-arm64-gcc` (`build/ci/20261214-045856-c823adfe4ee5-before-3nN4`): **4,680 `[PASS]`**, 0 fail (`196 s`). *(Note, Rule 17: the initial parallel 4-container run in `20261214-045120-c823adfe4ee5-before-SoBK` failed solely on a pre-existing timing race in `simulate/nested_console_admission.brp` where reader A's helper finished `"A\n"` before A published its park (`fiber.brp:605`), returning `BLORP_FIBER_STOP_YIELDED` at `scheduler.brp:575` and releasing console admission at `:578` before B ran so B read `"C\n"` ahead of `simulate`'s C; clean re-run passed 4,680/4,680.)*
+    - `tsan` (`build/ci/20261214-045120-c823adfe4ee5-before-SoBK`): **97 `[PASS]`**, 0 fail (`248 s`).
+    - `bootstrap` (`build/ci/20261214-045120-c823adfe4ee5-before-SoBK`): **44/44 PASS** (`4 s`).
+- **Status:** Ready to land on `codex/5h-seed-rotation` / `land/concurrency-5h-final`; unblocks **5i** and **5s**.
+
 **5i. The prelude row,** `concurrent_list: concurrently, ConcurrentList`,
 with the migration, README and grammar.
 - **Ceilings:** own-source allocations +0.1%, peak heap +0.05% and

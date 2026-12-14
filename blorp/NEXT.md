@@ -90,28 +90,24 @@ done.
       `simulate`, "5d3 results"), 5e1 (the runtime's races, cancel walk and
       cancelled tasks, split from 5e, "5e1 results"), 5e2 (`first:` through
       every phase, `83a8a38e8`), 5f (cancellable natives, `Command.timeout`
-      removal, and `first:` deadlines, `cda2fc96a`), and 5g (`concurrently`
-      bounded fan-out over `ConcurrentList` outside the prelude, `ac9cef185`)
-      have landed. The 2026-12-07 refresh added decisions 11 to 14 (`First`'s
-      home, the scheduler natives' authority, whether 5f still deletes
-      `Command.timeout`, and a task's permission scope), and Keith accepted them
-      as recommended. Fiber safety's stack probing (`3da12c99c`) and
-      ThreadSanitizer gate (`7ff659573`) landed before 5b, and spikes S2, S3
-      and S4 ran on 2026-12-08 ("S2 results", "S3 results", "S4 results"). S3
-      found macOS's SIGPIPE killing pool programs that print to a closed pipe,
-      fixed by `8f0299333`. S4 found that a nested `simulate` can run on its
-      calling fiber with no refusal loosened, which 5d1 took. 5k (`first:`
-      branch on a lent `Terminal` via `terminal.read_input` or
-      `keys.read_events`, LD4(a), "5k results") is complete and ready to land
-      on `codex/5k-lent-resource-first` / `land/concurrency-5k-final` (based on
-      `main` `ac9cef185`; production `+621`, tests `+1,627`, docs `+33`; all 3
-      bites verified; macOS `make -C blorp test` 5,489/5,489 and TSan 97/97,
-      Linux CI `linux-arm64-clang` 4,680/4,680, `linux-arm64-gcc` 4,680/4,680,
-      `tsan` 97/97; official `self-compile-cost --rounds 3 --stage2`
-      fixed-input `+0.0039%` allocs, `+0.0000%` peak, `-0.0200%` instructions,
-      stage-2 `+0.0000%` allocs/peak and `-0.0185%` instructions,
-      byte-identical C in both stages). Remaining in landing 5: 5h (seed
-      rotation once 5g's seed is published), 5i (prelude row for
+      removal, and `first:` deadlines, `cda2fc96a`), 5g (`concurrently`
+      bounded fan-out over `ConcurrentList` outside the prelude, `ac9cef185`),
+      and 5k (`first:` branch on a lent `Terminal` via `terminal.read_input`
+      or `keys.read_events`, `5f21337a4`) have landed. The 2026-12-07 refresh
+      added decisions 11 to 14 (`First`'s home, the scheduler natives'
+      authority, whether 5f still deletes `Command.timeout`, and a task's
+      permission scope), and Keith accepted them as recommended. Fiber safety's
+      stack probing (`3da12c99c`) and ThreadSanitizer gate (`7ff659573`) landed
+      before 5b, and spikes S2, S3 and S4 ran on 2026-12-08 ("S2 results",
+      "S3 results", "S4 results"). S3 found macOS's SIGPIPE killing pool
+      programs that print to a closed pipe, fixed by `8f0299333`. S4 found that
+      a nested `simulate` can run on its calling fiber with no refusal
+      loosened, which 5d1 took. 5h (seed rotation to `blorp-seed-5f21337a4db2`,
+      "5h results") is complete on `codex/5h-seed-rotation` /
+      `land/concurrency-5h-final` (darwin `scripts/blorp-seed-qualify` +
+      fixpoint 892/892 identical `541d5555177d80ef...`, bootstrap 44/44, macOS
+      5,489/5,489, Linux Clang/GCC 4,680/4,680, TSan 97/97, `x86_64` seed
+      verified in CI image). Remaining in landing 5: 5i (prelude row for
       `concurrently`), 5s (`process.capture` switch), and Spike S1 / 5j (fibers
       park during pool work).
     - Before landing 6's channels: a decision on the buffered round trip's
