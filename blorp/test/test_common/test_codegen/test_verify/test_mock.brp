@@ -1,0 +1,573 @@
+---
+Ownership verification tests for mock frame IR (`PushMocks` / `PopMocks`):
+- baseline valid mock program verifies cleanly
+- unbalanced PushMocks / PopMocks (missing pop, orphan pop, frame mismatch,
+  handler mismatch)
+- empty PushMocks bindings and empty PopMocks handlers
+- duplicate mock frame ID within a function
+- early drop of handler owner before PopMocks
+- PushMocks inside a selection edge
+- mismatched mock stack on loop exit / TransferLoop and yielding join arm
+- unpinned (owned) parameter on a function listed in mocked_functions
+- PushMocks targeting a function absent from mocked_functions
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        load_test_program_with_sources
+    ../../../../src/common/codegen/lower/lower: lower
+    ../../../../src/common/codegen/own/own as own
+    ../../../../src/common/codegen/specialize/specialize: specialize
+    ../../../../src/common/codegen/verify/verify: verify
+    ../../../../src/common/syntax/source: label_text
+    ../../../../src/common/syntax/syntax: compiler_span
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/mock_verify_tests/test_suite.brp"
+
+
+private func owned_test_program(source: String) -> Result[own.OwnershipProgram, String]:
+    allow FileRead, Environment:
+        match load_test_program_with_sources(ROOT, [], LibraryDirectory(LIBRARY_ROOT), NoPackages, [
+            { path = ROOT, contents = source }
+        ]):
+            Err(_):
+                Err("load failed")
+            Ok(loaded):
+                match check(loaded.program):
+                    Err(_):
+                        Err("check failed")
+                    Ok(checked):
+                        match specialize(checked):
+                            Err(_):
+                                Err("specialize failed")
+                            Ok(specialized_program):
+                                match lower(specialized_program):
+                                    Err(_):
+                                        Err("lower failed")
+                                    Ok(lowered_program):
+                                        match own.own(lowered_program):
+                                            Err(_): Err("own failed")
+                                            Ok(owned): Ok(owned)
+
+
+private pure func find_function_index(program: own.OwnershipProgram, needle: String) -> Option[Int]:
+    var found: Option[Int] = None
+    var index = 0
+
+    for function in program.functions:
+        if find_text(label_text(function.label), needle, 0).is_some():
+            found = Some(index)
+            break
+
+        index = index + 1
+
+    found
+
+
+private pure func replace_function(
+    program: own.OwnershipProgram,
+    index: Int,
+    function: own.OwnedFunction
+) -> own.OwnershipProgram:
+    { program | functions = program.functions.set(index, function) }
+
+
+private pure func rejects_with(program: own.OwnershipProgram, expected_fragment: String) -> Bool:
+    match verify(program):
+        Ok(_): False
+        Err(error): find_text(error.message, expected_fragment, 0).is_some()
+
+
+private BASE_SOURCE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |func target(s: String) -> String:
+    |    s + "-real"
+    |
+    |func test_basic() -> Bool:
+    |    prefix = "cap-" + "val"
+    |    res = mock target = pure func(s: String) -> String: prefix + s:
+    |        target("x")
+    |    res == "cap-valx"
+    |
+    |TESTS: TestSuite = { description = "v", tests = [("basic", test_basic)] }
+    |
+
+
+private LOOP_AND_JOIN_SOURCE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |func target(x: Int) -> Int:
+    |    x + 1
+    |
+    |func test_loop_join() -> Bool:
+    |    var acc = 0
+    |    var i = 0
+    |    while i < 3:
+    |        i = i + 1
+    |        mock target = pure func(x: Int) -> Int: x * 10:
+    |            if i == 2:
+    |                break
+    |            acc = acc + target(i)
+    |    y = if acc > 0:
+    |        mock target = pure func(x: Int) -> Int: x + 100:
+    |            target(acc)
+    |    else:
+    |        0
+    |    y == 110
+    |
+    |TESTS: TestSuite = { description = "v", tests = [("lj", test_loop_join)] }
+    |
+
+
+private pure func find_first_push(
+    operations: List[own.OwnershipOperation]
+) -> Option[own.OwnedMockPush]:
+    var found: Option[own.OwnedMockPush] = None
+
+    for operation in operations:
+        match operation:
+            own.PushMocks(push):
+                found = Some(push)
+                break
+            _:
+                void
+
+    found
+
+
+private pure func find_first_pop(
+    operations: List[own.OwnershipOperation]
+) -> Option[own.OwnedMockPop]:
+    var found: Option[own.OwnedMockPop] = None
+
+    for operation in operations:
+        match operation:
+            own.PopMocks(pop):
+                found = Some(pop)
+                break
+            _:
+                void
+
+    found
+
+
+func test_verifier_rejects_unbalanced_empty_and_mismatched_mock_frames() -> Bool:
+    match owned_test_program(BASE_SOURCE):
+        Err(_):
+            False
+        Ok(program):
+            baseline_ok = verify(program).is_ok()
+
+            match find_function_index(program, "test_basic"):
+                None:
+                    False
+                Some(fn_idx):
+                    match program.functions.get(fn_idx):
+                        None:
+                            False
+                        Some(fn):
+                            -- 1. Missing PopMocks -> active frame at return
+                            no_pop_ops = fn.operations.filter(
+                                pure func(op: own.OwnershipOperation) -> Bool:
+                                    match op:
+                                        own.PopMocks(_): False
+                                        _: True
+                            )
+
+                            no_pop_ok = rejects_with(
+                                program.replace_function(fn_idx, { fn | operations = no_pop_ops }),
+                                "function returns with active mock frames"
+                            )
+
+                            -- 2. Missing PushMocks -> orphan PopMocks
+                            no_push_ops = fn.operations.filter(
+                                pure func(op: own.OwnershipOperation) -> Bool:
+                                    match op:
+                                        own.PushMocks(_): False
+                                        _: True
+                            )
+
+                            no_push_ok = rejects_with(
+                                program.replace_function(fn_idx, { fn | operations = no_push_ops }),
+                                "PopMocks without matching PushMocks"
+                            )
+
+                            -- 3. Frame ID mismatch on PopMocks
+                            wrong_frame_ops = fn.operations.map(
+                                pure func(op: own.OwnershipOperation) -> own.OwnershipOperation:
+                                    match op:
+                                        own.PopMocks(pop): own.PopMocks({ pop | frame = 99 })
+                                        _: op
+                            )
+
+                            wrong_frame_ok = rejects_with(
+                                program.replace_function(
+                                    fn_idx,
+                                    { fn | operations = wrong_frame_ops }
+                                ),
+                                "PopMocks frame does not match top PushMocks frame"
+                            )
+
+                            -- 4. Empty PushMocks bindings
+                            empty_push_ops = fn.operations.map(
+                                pure func(op: own.OwnershipOperation) -> own.OwnershipOperation:
+                                    match op:
+                                        own.PushMocks(push): own.PushMocks({ push | bindings = [] })
+                                        _: op
+                            )
+
+                            empty_push_ok = rejects_with(
+                                program.replace_function(
+                                    fn_idx,
+                                    { fn | operations = empty_push_ops }
+                                ),
+                                "PushMocks must have at least one binding"
+                            )
+
+                            -- 5. Empty PopMocks handlers
+                            empty_pop_ops = fn.operations.map(
+                                pure func(op: own.OwnershipOperation) -> own.OwnershipOperation:
+                                    match op:
+                                        own.PopMocks(pop): own.PopMocks({ pop | handlers = [] })
+                                        _: op
+                            )
+
+                            empty_pop_ok = rejects_with(
+                                program.replace_function(
+                                    fn_idx,
+                                    { fn | operations = empty_pop_ops }
+                                ),
+                                "PopMocks must list at least one handler"
+                            )
+
+                            -- 6. Duplicate frame ID (second PushMocks + PopMocks with same frame)
+                            dup_frame_ok: Bool = match (
+                                find_first_push(fn.operations),
+                                find_first_pop(fn.operations)
+                            ):
+                                (Some(push), Some(pop)):
+                                    var dup_ops: List[own.OwnershipOperation] = []
+
+                                    for op in fn.operations:
+                                        dup_ops = dup_ops.append(op)
+
+                                        match op:
+                                            own.PopMocks(_):
+                                                dup_ops = dup_ops
+                                                    .append(own.PushMocks(push))
+                                                    .append(own.PopMocks(pop))
+                                            _:
+                                                void
+
+                                    rejects_with(
+                                        program.replace_function(
+                                            fn_idx,
+                                            { fn | operations = dup_ops }
+                                        ),
+                                        "duplicate mock frame id"
+                                    )
+                                _:
+                                    False
+
+                            -- 7. Target missing from mocked_functions
+                            missing_target_ok = rejects_with(
+                                { program | mocked_functions = [] },
+                                "mock target is not declared in mocked_functions"
+                            )
+
+                            and(
+                                baseline_ok,
+                                and(
+                                    no_pop_ok,
+                                    and(
+                                        no_push_ok,
+                                        and(
+                                            wrong_frame_ok,
+                                            and(
+                                                empty_push_ok,
+                                                and(
+                                                    empty_pop_ok,
+                                                    and(dup_frame_ok, missing_target_ok)
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+
+
+func test_verifier_rejects_early_handler_drop_and_unpinned_mocked_parameter() -> Bool:
+    match owned_test_program(BASE_SOURCE):
+        Err(_):
+            False
+        Ok(program):
+            -- 1. Move DropOwner of the handler BEFORE PopMocks
+            early_drop_ok: Bool = match find_function_index(program, "test_basic"):
+                None:
+                    False
+                Some(fn_idx):
+                    match program.functions.get(fn_idx):
+                        None:
+                            False
+                        Some(fn):
+                            match find_first_pop(fn.operations):
+                                None:
+                                    False
+                                Some(pop):
+                                    handler_owner: Option[own.OwnerId] = match pop.handlers.get(0):
+                                        Some(own.BorrowedArgument(borrow)):
+                                            match borrow.source:
+                                                own.OwnerBorrow(owner): Some(owner)
+                                                _: None
+                                        _:
+                                            None
+
+                                    match handler_owner:
+                                        None:
+                                            False
+                                        Some(owner):
+                                            var reordered: List[own.OwnershipOperation] = []
+
+                                            for op in fn.operations:
+                                                match op:
+                                                    own.PopMocks(_):
+                                                        reordered = reordered
+                                                            .append(
+                                                                own.DropOwner(
+                                                                    owner,
+                                                                    compiler_span()
+                                                                )
+                                                            )
+                                                            .append(op)
+                                                    own.DropOwner(dropped, _):
+                                                        if dropped != owner:
+                                                            reordered = reordered.append(op)
+                                                    _:
+                                                        reordered = reordered.append(op)
+
+                                            verify(
+                                                program.replace_function(
+                                                    fn_idx,
+                                                    { fn | operations = reordered }
+                                                )
+                                            ).is_err()
+
+            -- 2. Mark mocked target's String parameter as owned = True (unpinned)
+            unpinned_ok: Bool = match find_function_index(program, "target"):
+                None:
+                    False
+                Some(target_idx):
+                    match program.functions.get(target_idx):
+                        None:
+                            False
+                        Some(target_fn):
+                            owned_params = target_fn.parameters.map(
+                                pure func(param: own.OwnedParameter) -> own.OwnedParameter:
+                                    match param:
+                                        own.ManagedParameter(passing):
+                                            own.ManagedParameter({ passing | owned = True })
+                                        own.UnmanagedParameter(_):
+                                            param
+                            )
+
+                            rejects_with(
+                                program.replace_function(
+                                    target_idx,
+                                    { target_fn | parameters = owned_params }
+                                ),
+                                "pinned instance has an owned parameter"
+                            )
+
+            and(early_drop_ok, unpinned_ok)
+
+
+private pure func strip_pops_in_arms(
+    operations: List[own.OwnershipOperation]
+) -> List[own.OwnershipOperation]:
+    operations.map(pure func(op: own.OwnershipOperation) -> own.OwnershipOperation:
+        match op:
+            own.ExecuteJoin(join):
+                arms = join.arms.map(pure func(arm: own.OwnedJoinArm) -> own.OwnedJoinArm:
+                    filtered = arm.operations.filter(
+                        pure func(inner: own.OwnershipOperation) -> Bool:
+                            match inner:
+                                own.PopMocks(_): False
+                                _: True
+                    )
+
+                    { arm | operations = filtered }
+                )
+
+                own.ExecuteJoin({ join | arms = arms })
+            _:
+                op
+    )
+
+
+private pure func strip_pops_in_loop_tail(tail: own.OwnedLoopTail) -> own.OwnedLoopTail:
+    match tail:
+        own.ExitLoop(_):
+            tail
+        own.MatchLoop(matched):
+            arms = matched.arms.map(pure func(arm: own.OwnedLoopArm) -> own.OwnedLoopArm:
+                { arm |
+                    body = {
+                        operations = arm.body.operations.strip_pops_in_arms(),
+                        tail = arm.body.tail.strip_pops_in_loop_tail()
+                    }
+                }
+            )
+
+            own.MatchLoop({ matched | arms = arms })
+
+
+private pure func inject_push_in_first_edge(
+    selection: own.OwnedSelection,
+    push: own.OwnedMockPush
+) -> own.OwnedSelection:
+    var injected: Bool = False
+    var nodes: List[own.OwnedDecisionNode] = []
+
+    for node in selection.nodes:
+        match node:
+            own.EnterArm(edge):
+                if injected:
+                    nodes = nodes.append(node)
+                else:
+                    injected = True
+
+                    nodes = nodes.append(
+                        own.EnterArm(
+                            { edge | operations = [own.PushMocks(push)].concat(edge.operations) }
+                        )
+                    )
+            _:
+                nodes = nodes.append(node)
+
+    { selection | nodes = nodes }
+
+
+func test_verifier_rejects_selection_edge_and_loop_and_join_stack_mismatch() -> Bool:
+    match owned_test_program(LOOP_AND_JOIN_SOURCE):
+        Err(_):
+            False
+        Ok(program):
+            baseline_ok = verify(program).is_ok()
+
+            match find_function_index(program, "test_loop_join"):
+                None:
+                    False
+                Some(fn_idx):
+                    match program.functions.get(fn_idx):
+                        None:
+                            False
+                        Some(fn):
+                            -- 1. Strip PopMocks inside the TransferLoop arm of the loop's inner if
+                            bad_loop_ops = fn.operations.map(
+                                pure func(op: own.OwnershipOperation) -> own.OwnershipOperation:
+                                    match op:
+                                        own.ExecuteLoop(loop):
+                                            own.ExecuteLoop(
+                                                { loop |
+                                                    body = {
+                                                        operations = loop.body.operations.strip_pops_in_arms(),
+                                                        tail = loop.body.tail.strip_pops_in_loop_tail()
+                                                    }
+                                                }
+                                            )
+                                        _:
+                                            op
+                            )
+
+                            bad_loop_ok = rejects_with(
+                                program.replace_function(
+                                    fn_idx,
+                                    { fn | operations = bad_loop_ops }
+                                ),
+                                "loop exit leaves mock stack unbalanced"
+                            )
+
+                            -- 2. Strip PopMocks inside the yielding join arm (if acc > 0)
+                            bad_join_ops = fn.operations.strip_pops_in_arms()
+
+                            bad_join_ok = rejects_with(
+                                program.replace_function(
+                                    fn_idx,
+                                    { fn | operations = bad_join_ops }
+                                ),
+                                "join arm leaves mock stack unbalanced"
+                            )
+
+                            -- 3. Inject PushMocks into the join's selection edge
+                            var sample_push: Option[own.OwnedMockPush] = None
+
+                            for op in fn.operations:
+                                match op:
+                                    own.ExecuteJoin(join):
+                                        for arm in join.arms:
+                                            match find_first_push(arm.operations):
+                                                Some(p): sample_push = Some(p)
+                                                None: void
+                                    _:
+                                        void
+
+                            edge_ok: Bool = match sample_push:
+                                None:
+                                    False
+                                Some(push):
+                                    bad_edge_ops = fn.operations.map(
+                                        pure func(
+                                            op: own.OwnershipOperation
+                                        ) -> own.OwnershipOperation:
+                                            match op:
+                                                own.ExecuteJoin(join):
+                                                    own.ExecuteJoin(
+                                                        { join |
+                                                            selection = join.selection.inject_push_in_first_edge(
+                                                                push
+                                                            )
+                                                        }
+                                                    )
+                                                _:
+                                                    op
+                                    )
+
+                                    rejects_with(
+                                        program.replace_function(
+                                            fn_idx,
+                                            { fn | operations = bad_edge_ops }
+                                        ),
+                                        "selection edge contains an operation outside its local projections"
+                                    )
+
+                            and(baseline_ok, and(bad_loop_ok, and(bad_join_ok, edge_ok)))
+
+
+TESTS: TestSuite = {
+    description = "Mock IR verification",
+    tests = [
+        (
+            "verifier rejects unbalanced, empty, duplicate, and undeclared mock frames",
+            test_verifier_rejects_unbalanced_empty_and_mismatched_mock_frames
+        ),
+        (
+            "verifier rejects early handler drop before PopMocks and unpinned mocked parameters",
+            test_verifier_rejects_early_handler_drop_and_unpinned_mocked_parameter
+        ),
+        (
+            "verifier rejects PushMocks in selection edges and unbalanced loop/join stacks",
+            test_verifier_rejects_selection_edge_and_loop_and_join_stack_mismatch
+        )
+    ]
+}

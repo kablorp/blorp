@@ -17,7 +17,7 @@ import:
         analyze_completion,
         variant_names
     ../common/analysis/check/completion_facts:
-        CompletionFacts(NameFacts, MemberFacts),
+        CompletionFacts(NameFacts, MemberFacts, MockTargetFacts),
         CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope)
     ../common/analysis/check/render: render_failure
     ../common/analysis/load/load: LoadedProgram, SourceLoadFailure(LoadingFailed)
@@ -56,6 +56,7 @@ import:
             ForKeyword,
             FunctionKeyword,
             ImportKeyword,
+            MockKeyword,
             RecordKeyword,
             TraitKeyword,
             TypeKeyword,
@@ -65,7 +66,20 @@ import:
         LexedProgram,
         Span,
         Spacing(Adjacent),
-        Symbol(Colon, Comma, Dedent, Dot, Indent, LeftParen, Newline),
+        Symbol(
+            Colon,
+            Comma,
+            Dedent,
+            Dot,
+            Indent,
+            LeftBrace,
+            LeftBracket,
+            LeftParen,
+            Newline,
+            RightBrace,
+            RightBracket,
+            RightParen
+        ),
         Token,
         TokenKind(
             IdentifierToken,
@@ -232,6 +246,7 @@ private OFFERED_KEYWORDS: List[String] = [
     "import",
     "in",
     "match",
+    "mock",
     "private",
     "pure",
     "record",
@@ -385,13 +400,16 @@ private pure func permission_items(site: PermissionAt) -> List[Offered]:
 
 private pure func keyword_allowed_in_scope(
     word: String,
-    scope: Option[CompletionPermissionScope]
+    scope: Option[CompletionPermissionScope],
+    in_test_suite: Bool
 ) -> Bool:
     match (word, scope):
         ("allow", Some(UnscopedCompletionScope(_))): True
         ("allow", Some(_)): False
         ("disallow", Some(AllowCompletionScope(active))): active != EMPTY_PERMISSIONS
         ("disallow", Some(_)): False
+        ("mock", Some(UnscopedCompletionScope(_) | AllowCompletionScope(_))): in_test_suite
+        ("mock", _): False
         _: True
 
 
@@ -413,39 +431,62 @@ pure func probed_completion(
 
     match site:
         ProbedName(prefix):
-            -- A probe at its hole has the module's names as the text has them;
-            -- else they come from the last analysis that checked.
-            named: (List[Offered], List[Offered], Option[CompletionPermissionScope]) = match facts:
-                Some(NameFacts(found)):
-                    (
-                        found.locals.named_items(spellings, VariableItem, LocalRank, False),
-                        found.namespace
-                            .module_names(root_module_id())
-                            .scope_items(spellings),
-                        Some(found.permission_scope)
-                    )
-                _:
-                    ([], analysis.checked_module_items(), None)
-
-            (locals, module_items, scope) = named
-
-            keywords = OFFERED_KEYWORDS
-                .filter(pure func(word: String) -> Bool: keyword_allowed_in_scope(word, scope))
-                .map(
-                    pure func(word: String) -> Offered: {
-                        label = word,
-                        kind = KeywordItem,
-                        rank = KeywordRank,
-                        inserts_call = False
+            match facts:
+                Some(MockTargetFacts(targets)):
+                    {
+                        prefix = prefix.span,
+                        items = targets.aliases
+                            .named_items(spellings, ModuleItem, ImportedRank, False)
+                            .concat(
+                                targets.functions.named_items(
+                                    spellings,
+                                    FunctionItem,
+                                    DeclaredRank,
+                                    False
+                                )
+                            )
                     }
-                )
+                _:
+                    -- A probe at its hole has the module's names as the text has them;
+                    -- else they come from the last analysis that checked.
+                    named: (List[Offered], List[Offered], Option[CompletionPermissionScope], Bool) = match facts:
+                        Some(NameFacts(found)):
+                            (
+                                found.locals.named_items(spellings, VariableItem, LocalRank, False),
+                                found.namespace
+                                    .module_names(root_module_id())
+                                    .scope_items(spellings),
+                                Some(found.permission_scope),
+                                found.in_test_suite
+                            )
+                        _:
+                            ([], analysis.checked_module_items(), None, False)
 
-            {
-                prefix = prefix.span,
-                items = locals
-                    .concat(module_items)
-                    .concat(keywords)
-            }
+                    (locals, module_items, scope, in_test_suite) = named
+
+                    keywords = OFFERED_KEYWORDS
+                        .filter(
+                            pure func(word: String) -> Bool: keyword_allowed_in_scope(
+                                word,
+                                scope,
+                                in_test_suite
+                            )
+                        )
+                        .map(
+                            pure func(word: String) -> Offered: {
+                                label = word,
+                                kind = KeywordItem,
+                                rank = KeywordRank,
+                                inserts_call = False
+                            }
+                        )
+
+                    {
+                        prefix = prefix.span,
+                        items = locals
+                            .concat(module_items)
+                            .concat(keywords)
+                    }
         ProbedMember(member):
             -- A call inserts its parentheses unless they are written already.
             items: List[Offered] = match facts:
@@ -460,6 +501,8 @@ pure func probed_completion(
                                 member.called.not()
                             )
                         )
+                Some(MockTargetFacts(targets)):
+                    targets.functions.named_items(spellings, FunctionItem, DeclaredRank, False)
                 _:
                     []
 
@@ -604,21 +647,108 @@ private pure func site_after(
                 Some(written):
                     match written.kind:
                         SymbolToken(Dot):
-                            qualifier: Option[WrittenName] = match tokens.get(index - 1):
-                                Some(left):
-                                    match (left.kind, written.spacing):
-                                        (IdentifierToken(id, _), Adjacent):
-                                            Some({ id = id, span = left.span })
-                                        _:
-                                            None
-                                None:
-                                    None
+                            in_mock_target = tokens.in_mock_target_before(index - 1)
+
+                            qualifier: Option[WrittenName] = if in_mock_target:
+                                None
+                            else:
+                                match tokens.get(index - 1):
+                                    Some(left):
+                                        match (left.kind, written.spacing):
+                                            (IdentifierToken(id, _), Adjacent):
+                                                Some({ id = id, span = left.span })
+                                            _:
+                                                None
+                                    None:
+                                        None
 
                             MemberSite({ qualifier = qualifier, prefix = prefix, called = called })
                         KeywordToken(FunctionKeyword | VarKeyword | ForKeyword | RecordKeyword | UnionKeyword | TraitKeyword | TypeKeyword | AsKeyword):
                             NoCompletion
                         _:
                             NameSite(prefix)
+
+
+private pure func is_mock_keyword_at(tokens: List[Token], index: Int) -> Bool:
+    match tokens.get(index):
+        Some(token):
+            match token.kind:
+                KeywordToken(MockKeyword): True
+                _: False
+        None:
+            False
+
+
+-- Whether `tokens[qualifier_index]` sits in a `mock` target slot (`mock alias.¦`,
+-- `mock (alias.¦`, `mock f = h, alias.¦`, or multiline parenthesized bindings),
+-- so completion probes the checker's mockable-function filter instead of
+-- short-circuiting with every exported entry.
+private pure func in_mock_target_before(tokens: List[Token], qualifier_index: Int) -> Bool:
+    var before = qualifier_index - 1
+
+    while before >= 0:
+        match tokens.get(before):
+            Some(token):
+                match token.kind:
+                    SymbolToken(Newline | Indent | Dedent): before = before - 1
+                    _: break
+            None:
+                break
+
+    match tokens.get(before):
+        Some(prev):
+            match prev.kind:
+                KeywordToken(MockKeyword):
+                    before == qualifier_index - 1
+                SymbolToken(LeftParen):
+                    is_mock_keyword_at(tokens, before - 1)
+                SymbolToken(Comma):
+                    var cursor = before - 1
+                    var depth = 0
+                    var saw_line_break: Bool = False
+                    var found: Bool = False
+
+                    while cursor >= 0:
+                        match tokens.get(cursor):
+                            Some(token):
+                                match token.kind:
+                                    SymbolToken(RightParen | RightBracket | RightBrace):
+                                        depth = depth + 1
+                                        cursor = cursor - 1
+                                    SymbolToken(LeftParen):
+                                        if depth > 0:
+                                            depth = depth - 1
+                                            cursor = cursor - 1
+                                        else:
+                                            found = is_mock_keyword_at(tokens, cursor - 1)
+                                            break
+                                    SymbolToken(LeftBracket | LeftBrace):
+                                        if depth > 0:
+                                            depth = depth - 1
+                                            cursor = cursor - 1
+                                        else:
+                                            break
+                                    KeywordToken(MockKeyword):
+                                        if depth == 0:
+                                            found = saw_line_break.not()
+                                            break
+                                        else:
+                                            cursor = cursor - 1
+                                    SymbolToken(Newline | Indent | Dedent):
+                                        if depth == 0:
+                                            saw_line_break = True
+
+                                        cursor = cursor - 1
+                                    _:
+                                        cursor = cursor - 1
+                            None:
+                                break
+
+                    found
+                _:
+                    False
+        None:
+            False
 
 
 private pure func token_permission_set(

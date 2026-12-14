@@ -2729,6 +2729,46 @@ own `allow` blocks. Callbacks may be pure or impure. They run in registration or
 and continue after a failure, and an empty suite passes. A path may appear
 only once, and a `private TESTS` constant is accepted only in the first file.
 
+### Mocking functions in tests (`mock`)
+
+Test suites compiled with `blorp compile --test-suite` can temporarily replace
+concrete functions inside a scoped `mock` block:
+
+```blorp
+mock files.read_text = fake_read, http.send = fake_send:
+    result = fetch_charge("https://api.example.com/charges/1")
+    result.is_ok()
+
+mock (
+    http.send = pure func(req):
+        Ok(fake_response_200(req))
+    ,
+    billing.charge = fake_charge,
+):
+    checkout(order)
+```
+
+Each binding replaces a concrete function (`target = replacement`) with a `pure`
+callable of the exact same parameter and return types for the dynamic extent of
+the `mock` block, including transitive callees, callbacks, `concurrent:`/`first:`
+fibers, `simulate(...)`, and pure `concurrent:`/`parallel` worker tasks, and
+restores prior behavior on every exit (`?=`, `if`/`match`, `break`/`continue`).
+Nested `mock` blocks shadow outer bindings (innermost wins). Inline `pure func`
+replacements infer their parameter and return types from the mocked target.
+
+If mocking a function removes every dynamic call that needed a permission
+(directly or inside a callee's `allow`), that permission is no longer required
+inside the `mock` block; any remaining unmocked I/O still requires its
+permissions. `mock` is a compile-time error in non-test builds, library and
+package modules, `pure` functions/lambdas/tasks, and constant initializers, and
+emits zero code in application builds. v1 rejects generic functions, trait
+methods, runtime update builtins (such as `string.append_int`), functions with
+`resource`/`scoped` parameters, and functions whose return type contains an
+impure callable. Do not call a mocked function indirectly from inside its own
+replacement: `mock` intercepts every dynamic call to the target, so calling it
+again inside its replacement recurses without bound. Direct `mock f = f:` is
+rejected at compile time.
+
 The component gate compiles each phase directory's suites into one program,
 `all_suites`, under `blorp/build/self-hosted-tests/`, and runs it with strict
 leak checking. The full run first fails on any `test_*.brp` under `blorp/test/`
@@ -2924,7 +2964,11 @@ shows what the others last reported. An error inside the standard library or a
 first-party package is shown at the start of the open file, led by the file's
 path below its root.
 Modules that import the open file are not part of its program, so their errors
-show only when they are opened themselves.
+show only when they are opened themselves. For `mock` blocks, LSP treats an open
+file as a test build when it declares a public or `private TESTS: TestSuite`
+constant; a standalone shared test-helper module without its own `TESTS`
+constant is analyzed as an application root when opened on its own, though it
+checks cleanly when imported by a test suite file.
 The server ends with status 0 after `shutdown` then `exit`, and 1 for an
 `exit` without `shutdown` or input that ends without `exit`.
 

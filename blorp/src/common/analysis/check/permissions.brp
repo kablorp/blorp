@@ -35,7 +35,7 @@ import:
         Span,
         compiler_span
     ../../utils/stack: push_at
-    ../assemble: ParsedContents
+    ../assemble: CompilationMode(ApplicationBuild, TestSuiteBuild), ParsedContents
     ../ids:
         ConstantId,
         FunctionId,
@@ -123,7 +123,11 @@ import:
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./errors as errors:
         CheckError,
-        CheckerInvariant(InvalidBlockTask, UnreachedBodyInPermissionCheck),
+        CheckerInvariant(
+            InvalidBlockTask,
+            InvalidInferenceWorklist,
+            UnreachedBodyInPermissionCheck
+        ),
         PermissionCallee(
             BuiltinPermissionCallee,
             CallbackPermissionCallee,
@@ -143,7 +147,11 @@ import:
             PermissionDisallowed,
             PermissionInLibraryModule,
             PermissionInPackageModule,
-            PermissionInPureBody
+            PermissionInPureBody,
+            MockInApplicationBuild,
+            MockInPureBody,
+            MockInLibraryModule,
+            MockInPackageModule
         ),
         PermissionNote(
             BuiltinCallStepNote,
@@ -157,6 +165,7 @@ import:
         checker_invariant,
         permission_error
     ./model:
+        AcceptedMethodCall,
         AcceptedTraits,
         AggregateId(RecordAggregate, UnionAggregate),
         BindingDefinition,
@@ -203,6 +212,7 @@ import:
             MakeCallable,
             Match,
             PermissionScope,
+            MockScope,
             ReadBinding,
             ReadCapture,
             ReadConstant,
@@ -216,6 +226,9 @@ import:
         CheckedJoin,
         CheckedJoinArm,
         CheckedLambda,
+        CheckedMockBinding,
+        CheckedMockScope,
+        CheckedMockStatements,
         CheckedRecordField,
         CheckedStatement(
             BreakSourceLoop,
@@ -225,9 +238,11 @@ import:
             ReassignBinding,
             RunFor,
             RunWhile,
-            ScopedStatements
+            ScopedStatements,
+            MockStatements
         ),
         FunctionElaboration(BodyNotReached, ElaboratedBody, ElaboratedBuiltin),
+        ImplementedBody(AuthoredMethod, TraitDefault),
         LambdaId,
         LambdaOrigin(BlockRest, BlockTask, WrittenLambda),
         PermissionScopeInfo,
@@ -251,6 +266,7 @@ import:
         child_expressions,
         contains_parameter,
         fiber_block_tasks,
+        implementation_rows,
         lambda_number,
         method_body,
         method_identity,
@@ -347,8 +363,17 @@ private record ExprSummary {
 }
 
 
+private record CachedMockSummary {
+    mocks: List[FunctionId],
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions]
+}
+
+
 private record ProgramEnv {
     parsed: ParsedContents,
+    compilation_mode: CompilationMode,
     traits: AcceptedTraits,
     callable_facts: NominalCallableFacts,
     functions: List[CheckedFunction],
@@ -358,7 +383,11 @@ private record ProgramEnv {
     lambda_perms: List[FunctionPermissions],
     const_perms: List[ValuePermissions],
     fn_active: List[Bool],
-    lambda_active: List[Bool]
+    lambda_active: List[Bool],
+    -- Sorted unique `FunctionId`s active in this env (empty outside `mock`).
+    active_mocks: List[FunctionId],
+    -- Precomputed static mock-set summaries shared across Pass 1 and Pass 2.
+    mock_cache: List[CachedMockSummary]
 }
 
 
@@ -387,6 +416,7 @@ private record BodyContext {
     module_role: ModuleKind,
     pure_context: Option[PureScopeContext],
     mode: WalkMode,
+    ignore_mocks: Bool,
     definitions: List[BindingDefinition]
 }
 
@@ -394,6 +424,7 @@ private record BodyContext {
 private record BodyState {
     direct: PermissionSet,
     internal_allows: PermissionSet,
+    scoped_used: PermissionSet,
     returned: ValuePermissions,
     param_flows: List[ParamPermissionFlow],
     direct_trait_calls: List[GenericTraitCall],
@@ -522,6 +553,7 @@ private EMPTY_EXPR: ExprSummary = {
 private EMPTY_BODY_STATE: BodyState = {
     direct = EMPTY_PERMISSIONS,
     internal_allows = EMPTY_PERMISSIONS,
+    scoped_used = EMPTY_PERMISSIONS,
     returned = EMPTY_VALUE,
     param_flows = [],
     direct_trait_calls = [],
@@ -1164,6 +1196,26 @@ private pure func instantiate_trait_calls(
                                                         { param = p, bound = inner_bound }
                                                     )
 
+                                                if (
+                                                    env.active_mocks
+                                                        .is_empty()
+                                                        .not()
+                                                ):
+                                                    arg_used = intersect_permissions(
+                                                        inner_bound,
+                                                        pair_total(
+                                                            union_pair(
+                                                                arg_val.invoked,
+                                                                arg_val.nested
+                                                            )
+                                                        )
+                                                    )
+
+                                                    internal_allows = union_permissions(
+                                                        internal_allows,
+                                                        arg_used
+                                                    )
+
                                                 if verify.and(scoped_failure.is_none()):
                                                     passed_total = pair_total(
                                                         union_pair(arg_val.invoked, arg_val.nested)
@@ -1206,6 +1258,21 @@ private pure func instantiate_trait_calls(
                                                 impl_allows
                                             )
                                         ScopedTo(bound):
+                                            if (
+                                                env.active_mocks
+                                                    .is_empty()
+                                                    .not()
+                                            ):
+                                                used = intersect_permissions(
+                                                    bound,
+                                                    union_permissions(impl_direct, impl_allows)
+                                                )
+
+                                                internal_allows = union_permissions(
+                                                    internal_allows,
+                                                    used
+                                                )
+
                                             if verify.and(scoped_failure.is_none()):
                                                 missing = subtract_permissions(
                                                     union_permissions(impl_direct, impl_allows),
@@ -1331,7 +1398,7 @@ private pure func instantiate_trait_calls(
 
 private union TraceHit:
     AllowHit(Span, PermissionSet)
-    CallHit(Span, FunctionId)
+    CallHit(Span, FunctionId, ProgramEnv)
 
 
 private pure func trace_callee_hit(
@@ -1349,7 +1416,7 @@ private pure func trace_callee_hit(
         summary.direct
 
     if set.has_permission(target):
-        Some(CallHit(call_span, callee_id))
+        Some(CallHit(call_span, callee_id, env))
     else:
         None
 
@@ -1414,6 +1481,28 @@ private pure func push_trace_exit(stack: TraceStack, exit: CheckedExit) -> Trace
         RecurWith(args, _): stack.push_trace_exprs(args)
 
 
+private pure func allow_block_requires_target(
+    env: ProgramEnv,
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr],
+    target: Permission
+) -> Bool:
+    if env.active_mocks.is_empty():
+        True
+    else:
+        var inner: TraceStack = { items = [], depth = 0 }
+
+        match value:
+            Some(expr): inner = inner.push_trace_expr(expr)
+            None: void
+
+        inner = inner.push_trace_statements(statements)
+
+        match find_trace_in_stack(env, inner, target, False):
+            Some(_): True
+            None: find_trace_in_stack(env, inner, target, True).is_some()
+
+
 private pure func find_trace_in_stack(
     env: ProgramEnv,
     initial: TraceStack,
@@ -1437,6 +1526,14 @@ private pure func find_trace_in_stack(
                             want_allow
                                 .and(block.info.kind == AllowScope)
                                 .and(block.info.permission_set.has_permission(target))
+                                .and(
+                                    allow_block_requires_target(
+                                        env,
+                                        block.statements,
+                                        Some(block.value),
+                                        target
+                                    )
+                                )
                         ):
                             found = Some(
                                 AllowHit(block.info.header_span, block.info.permission_set)
@@ -1449,6 +1546,21 @@ private pure func find_trace_in_stack(
                             stack = stack
                                 .push_trace_expr(block.value)
                                 .push_trace_statements(block.statements)
+                    MockScope(block):
+                        inner_mocks = merge_mock_targets(env.active_mocks, block.bindings)
+                        inner_env = lookup_cached_mock_env(env, inner_mocks)
+                        var inner_stack: TraceStack = { items = [], depth = 0 }
+
+                        inner_stack = inner_stack
+                            .push_trace_expr(block.value)
+                            .push_trace_statements(block.statements)
+
+                        match find_trace_in_stack(inner_env, inner_stack, target, want_allow):
+                            Some(hit):
+                                found = Some(hit)
+                                break
+                            None:
+                                stack = stack.push_trace_statements(block.setup)
                     InvokeFunction(call):
                         direct_hit: Option[TraceHit] = match call.target:
                             UserFunction(callee_id, _):
@@ -1502,6 +1614,14 @@ private pure func find_trace_in_stack(
                             want_allow
                                 .and(block.info.kind == AllowScope)
                                 .and(block.info.permission_set.has_permission(target))
+                                .and(
+                                    allow_block_requires_target(
+                                        env,
+                                        block.statements,
+                                        None,
+                                        target
+                                    )
+                                )
                         ):
                             found = Some(
                                 AllowHit(block.info.header_span, block.info.permission_set)
@@ -1512,6 +1632,18 @@ private pure func find_trace_in_stack(
                             void
                         else:
                             stack = stack.push_trace_statements(block.statements)
+                    MockStatements(block):
+                        inner_mocks = merge_mock_targets(env.active_mocks, block.bindings)
+                        inner_env = lookup_cached_mock_env(env, inner_mocks)
+                        var inner_stack: TraceStack = { items = [], depth = 0 }
+                        inner_stack = inner_stack.push_trace_statements(block.statements)
+
+                        match find_trace_in_stack(inner_env, inner_stack, target, want_allow):
+                            Some(hit):
+                                found = Some(hit)
+                                break
+                            None:
+                                stack = stack.push_trace_statements(block.setup)
                     RunWhile(loop):
                         stack = stack
                             .push_trace_statements(loop.body)
@@ -1584,6 +1716,7 @@ private pure func trace_function_notes(
             var notes: List[PermissionNote] = []
             var visited: List[FunctionId] = []
             var current = start_id
+            var current_env = env
             var steps = 0
 
             while steps < MAX_TRACE_NOTES:
@@ -1593,19 +1726,19 @@ private pure func trace_function_notes(
                 visited = visited.append(current)
                 steps = steps + 1
 
-                match env.functions.get(current.function_number()):
+                match current_env.functions.get(current.function_number()):
                     Some(function):
                         match function.elaboration:
                             ElaboratedBody(body):
-                                match find_trace_in_body(env, body, target, want_allow):
+                                match find_trace_in_body(current_env, body, target, want_allow):
                                     Some(AllowHit(allow_span, allowed)):
                                         notes = notes.append(
                                             InternalAllowStepNote(allow_span, current, allowed)
                                         )
 
                                         break
-                                    Some(CallHit(hop_span, next_id)):
-                                        match env.functions.get(next_id.function_number()):
+                                    Some(CallHit(hop_span, next_id, next_env)):
+                                        match next_env.functions.get(next_id.function_number()):
                                             Some(next_fn):
                                                 match next_fn.elaboration:
                                                     ElaboratedBuiltin(op, _):
@@ -1633,6 +1766,7 @@ private pure func trace_function_notes(
                                                         )
 
                                                         current = next_id
+                                                        current_env = next_env
                                             None:
                                                 break
                                     None:
@@ -1893,6 +2027,7 @@ private pure func record_ambient_effects(
     state: BodyState,
     mode: WalkMode,
     scope: ActiveScope,
+    track_scoped: Bool,
     direct: PermissionSet,
     internal_allows: PermissionSet
 ) -> BodyState:
@@ -1912,7 +2047,24 @@ private pure func record_ambient_effects(
                     else:
                         { state | direct = new_direct, internal_allows = new_allows }
             InAllowScope(_):
-                state
+                if track_scoped:
+                    used = union_permissions(direct, internal_allows)
+
+                    if used == EMPTY_PERMISSIONS:
+                        state
+                    else:
+                        new_used = union_permissions(state.scoped_used, used)
+
+                        if new_used == state.scoped_used:
+                            state
+                        else:
+                            { state | scoped_used = new_used }
+                else:
+                    state
+
+
+private pure func is_mocked_number(active_mocks: List[FunctionId], fn_num: Int) -> Bool:
+    active_mocks.any(pure func(id: FunctionId) -> Bool: id.function_number() == fn_num)
 
 
 private pure func activate_function(
@@ -1921,6 +2073,8 @@ private pure func activate_function(
     fn_num: Int
 ) -> BodyState:
     if (context.mode != InferSummaries).or(context.env.fn_active.get_or(fn_num, True)):
+        state
+    else if is_mocked_number(context.env.active_mocks, fn_num):
         state
     else if state.activated_functions.contains(fn_num):
         state
@@ -2085,6 +2239,38 @@ private pure func record_entered_scope(
                 state
 
 
+private pure func begin_allow_scope(
+    state: BodyState,
+    context: BodyContext,
+    info: PermissionScopeInfo
+) -> (BodyState, PermissionSet):
+    if (context.mode != InferSummaries).or(info.kind != AllowScope):
+        (state, EMPTY_PERMISSIONS)
+    else if context.env.active_mocks.is_empty():
+        (state.record_entered_scope(context.mode, info), EMPTY_PERMISSIONS)
+    else:
+        ({ state | scoped_used = EMPTY_PERMISSIONS }, state.scoped_used)
+
+
+private pure func finish_allow_scope(
+    state: BodyState,
+    outer_scoped_used: PermissionSet,
+    context: BodyContext,
+    info: PermissionScopeInfo
+) -> BodyState:
+    if (
+        (context.mode != InferSummaries)
+            .or(info.kind != AllowScope)
+            .or(context.env.active_mocks.is_empty())
+    ):
+        state
+    else:
+        used_inside = intersect_permissions(info.permission_set, state.scoped_used)
+        new_allows = union_permissions(state.internal_allows, used_inside)
+        restored = union_permissions(outer_scoped_used, state.scoped_used)
+        { state | internal_allows = new_allows, scoped_used = restored }
+
+
 private pure func check_callback_scope(
     context: BodyContext,
     span: Span,
@@ -2142,6 +2328,9 @@ private pure func apply_immediate_ambient_param(
     var current = state.record_ambient_effects(
         context.mode,
         scope,
+        context.env.active_mocks
+            .is_empty()
+            .not(),
         pair.direct,
         pair.internal_allows
     )
@@ -2168,11 +2357,33 @@ private pure func apply_scoped_param(
     pair: PermissionPair,
     inner_bound: PermissionSet,
     as_result: Bool,
+    immediate: Bool,
     call_span: Span,
     context: BodyContext,
+    scope: ActiveScope,
     state: BodyState
 ) -> Result[BodyState, CheckError]:
     var current = state
+
+    if (
+        immediate
+            .and(context.mode == InferSummaries)
+            .and(
+                context.env.active_mocks
+                    .is_empty()
+                    .not()
+            )
+    ):
+        used = intersect_permissions(inner_bound, pair_total(pair))
+
+        if used != EMPTY_PERMISSIONS:
+            current = current.record_ambient_effects(
+                context.mode,
+                scope,
+                True,
+                EMPTY_PERMISSIONS,
+                used
+            )
 
     if context.track_params:
         current = current.mark_params_invoked(arg.direct_params, ScopedTo(inner_bound), as_result)
@@ -2266,13 +2477,40 @@ private pure func apply_param_flows(
 
                         match flow.invoked_in_scope:
                             ScopedTo(inner_bound):
+                                if (
+                                    immediate
+                                        .not()
+                                        .and(context.mode == InferSummaries)
+                                        .and(
+                                            context.env.active_mocks
+                                                .is_empty()
+                                                .not()
+                                        )
+                                ):
+                                    used = intersect_permissions(
+                                        inner_bound,
+                                        pair_total(arg.value.invoked)
+                                    )
+
+                                    if used != EMPTY_PERMISSIONS:
+                                        res_val = { res_val |
+                                            invoked = { res_val.invoked |
+                                                internal_allows = union_permissions(
+                                                    res_val.invoked.internal_allows,
+                                                    used
+                                                )
+                                            }
+                                        }
+
                                 match apply_scoped_param(
                                     arg,
                                     arg.value.invoked,
                                     inner_bound,
                                     False,
+                                    immediate,
                                     call_span,
                                     context,
+                                    scope,
                                     current
                                 ):
                                     Err(error):
@@ -2320,13 +2558,40 @@ private pure func apply_param_flows(
 
                         match flow.result_invoked_in_scope:
                             ScopedTo(inner_bound):
+                                if (
+                                    immediate
+                                        .not()
+                                        .and(context.mode == InferSummaries)
+                                        .and(
+                                            context.env.active_mocks
+                                                .is_empty()
+                                                .not()
+                                        )
+                                ):
+                                    used = intersect_permissions(
+                                        inner_bound,
+                                        pair_total(arg.value.nested)
+                                    )
+
+                                    if used != EMPTY_PERMISSIONS:
+                                        res_val = { res_val |
+                                            invoked = { res_val.invoked |
+                                                internal_allows = union_permissions(
+                                                    res_val.invoked.internal_allows,
+                                                    used
+                                                )
+                                            }
+                                        }
+
                                 match apply_scoped_param(
                                     arg,
                                     arg.value.nested,
                                     inner_bound,
                                     True,
+                                    immediate,
                                     call_span,
                                     context,
+                                    scope,
                                     current
                                 ):
                                     Err(error):
@@ -2522,6 +2787,9 @@ private pure func check_indirect_args(
         current = current.record_ambient_effects(
             context.mode,
             scope,
+            context.env.active_mocks
+                .is_empty()
+                .not(),
             arg_total.direct,
             arg_total.internal_allows
         )
@@ -2901,6 +3169,9 @@ private pure func eval_direct_function_call(
                                             current = current.record_ambient_effects(
                                                 context.mode,
                                                 scope,
+                                                context.env.active_mocks
+                                                    .is_empty()
+                                                    .not(),
                                                 eff_direct,
                                                 eff_allows
                                             )
@@ -3536,6 +3807,9 @@ private pure func eval_call_target(
                         state.record_ambient_effects(
                             context.mode,
                             scope,
+                            context.env.active_mocks
+                                .is_empty()
+                                .not(),
                             required,
                             EMPTY_PERMISSIONS
                         )
@@ -3621,6 +3895,9 @@ private pure func invoked_at(
     var current = state.record_ambient_effects(
         context.mode,
         scope,
+        context.env.active_mocks
+            .is_empty()
+            .not(),
         callee.value.invoked.direct,
         callee.value.invoked.internal_allows
     )
@@ -3712,6 +3989,9 @@ private pure func eval_runtime_call(
                         state.record_ambient_effects(
                             context.mode,
                             scope,
+                            context.env.active_mocks
+                                .is_empty()
+                                .not(),
                             permissions,
                             EMPTY_PERMISSIONS
                         )
@@ -3823,11 +4103,36 @@ private pure func eval_expr(
                 Err(error):
                     ErrorOutcome(error)
                 Ok(inner_scope):
-                    entered = state.record_entered_scope(context.mode, block.info)
+                    (entered, outer_scoped_used) = begin_allow_scope(state, context, block.info)
 
                     match eval_statements(block.statements, context, inner_scope, entered):
-                        Err(error): ErrorOutcome(error)
-                        Ok(after_stmts): eval_expr(block.value, context, inner_scope, after_stmts)
+                        Err(error):
+                            ErrorOutcome(error)
+                        Ok(after_stmts):
+                            match eval_expr(block.value, context, inner_scope, after_stmts):
+                                ErrorOutcome(error):
+                                    ErrorOutcome(error)
+                                EmptyOutcome(done):
+                                    EmptyOutcome(
+                                        finish_allow_scope(
+                                            done,
+                                            outer_scoped_used,
+                                            context,
+                                            block.info
+                                        )
+                                    )
+                                SummaryOutcome(step):
+                                    SummaryOutcome({
+                                        summary = step.summary,
+                                        state = finish_allow_scope(
+                                            step.state,
+                                            outer_scoped_used,
+                                            context,
+                                            block.info
+                                        )
+                                    })
+        MockScope(block):
+            eval_mock_scope(block, expr.value_type, context, scope, state)
         ConstructVariant(_, args) | ConstructList(args) | ConstructTuple(args):
             keep = (context.mode != CheckScopeStructure).and(
                 type_may_carry_callable(context.env.callable_facts, expr.value_type)
@@ -4203,12 +4508,15 @@ private pure func eval_statement(
                 Err(error):
                     Err(error)
                 Ok(inner_scope):
-                    eval_statements(
-                        block.statements,
-                        context,
-                        inner_scope,
-                        current.record_entered_scope(context.mode, block.info)
-                    )
+                    (entered, outer_scoped_used) = begin_allow_scope(current, context, block.info)
+
+                    match eval_statements(block.statements, context, inner_scope, entered):
+                        Err(error):
+                            Err(error)
+                        Ok(done):
+                            Ok(finish_allow_scope(done, outer_scoped_used, context, block.info))
+        MockStatements(block):
+            eval_mock_statements(block, context, scope, current)
         RunWhile(loop):
             match eval_expr_state(loop.condition, context, scope, current):
                 Err(error):
@@ -4441,6 +4749,7 @@ private pure func run_body(
         module_role = module_role,
         pure_context = pure_context,
         mode = mode,
+        ignore_mocks = False,
         definitions = definitions
     }
 
@@ -4784,28 +5093,339 @@ private pure func has_scoped_flows(summaries: List[FunctionPermissions]) -> Bool
 
 private pure func make_env(
     parsed: ParsedContents,
+    compilation_mode: CompilationMode,
     traits: AcceptedTraits,
     callable_facts: NominalCallableFacts,
-    bodies: CheckedBodies,
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    constants: List[CheckedConstant],
     fn_perms: List[FunctionPermissions],
     lambda_perms: List[FunctionPermissions],
     const_perms: List[ValuePermissions],
     fn_active: List[Bool],
-    lambda_active: List[Bool]
+    lambda_active: List[Bool],
+    active_mocks: List[FunctionId],
+    mock_cache: List[CachedMockSummary]
 ) -> ProgramEnv:
     {
         parsed = parsed,
+        compilation_mode = compilation_mode,
         traits = traits,
         callable_facts = callable_facts,
-        functions = bodies.functions,
-        lambdas = bodies.lambdas,
-        constants = bodies.constants,
+        functions = functions,
+        lambdas = lambdas,
+        constants = constants,
         fn_perms = fn_perms,
         lambda_perms = lambda_perms,
         const_perms = const_perms,
         fn_active = fn_active,
-        lambda_active = lambda_active
+        lambda_active = lambda_active,
+        active_mocks = active_mocks,
+        mock_cache = mock_cache
     }
+
+
+private pure func insert_sorted_mock_id(
+    sorted: List[FunctionId],
+    id: FunctionId
+) -> List[FunctionId]:
+    num = id.function_number()
+    var result: List[FunctionId] = []
+    var inserted: Bool = False
+
+    for existing in sorted:
+        existing_num = existing.function_number()
+
+        if inserted.not():
+            if existing_num == num:
+                inserted = True
+            else if num < existing_num:
+                result = result.append(id)
+                inserted = True
+
+        result = result.append(existing)
+
+    if inserted:
+        result
+    else:
+        result.append(id)
+
+
+private pure func merge_mock_targets(
+    outer: List[FunctionId],
+    bindings: List[CheckedMockBinding]
+) -> List[FunctionId]:
+    var merged = outer
+
+    for binding in bindings:
+        merged = insert_sorted_mock_id(merged, binding.target)
+
+    merged
+
+
+private pure func lookup_cached_mock_env(env: ProgramEnv, mocks: List[FunctionId]) -> ProgramEnv:
+    match env.mock_cache.find(pure func(entry: CachedMockSummary) -> Bool: entry.mocks == mocks):
+        Some(entry):
+            { env |
+                fn_perms = entry.fn_perms,
+                lambda_perms = entry.lambda_perms,
+                const_perms = entry.const_perms,
+                active_mocks = mocks
+            }
+        None:
+            { env | active_mocks = mocks }
+
+
+private pure func mock_env_for(
+    env: ProgramEnv,
+    inner_mocks: List[FunctionId]
+) -> Result[ProgramEnv, CheckError]:
+    if inner_mocks == env.active_mocks:
+        Ok(env)
+    else:
+        match (env.mock_cache.find(
+            pure func(entry: CachedMockSummary) -> Bool: entry.mocks == inner_mocks
+        )):
+            Some(entry):
+                Ok(
+                    { env |
+                        fn_perms = entry.fn_perms,
+                        lambda_perms = entry.lambda_perms,
+                        const_perms = entry.const_perms,
+                        active_mocks = inner_mocks
+                    }
+                )
+            None:
+                Err(checker_invariant(compiler_span(), InvalidInferenceWorklist))
+
+
+private pure func check_mock_scope_structure(
+    span: Span,
+    context: BodyContext
+) -> Result[Void, CheckError]:
+    if context.mode != CheckScopeStructure:
+        Ok(void)
+    else if context.module_role.is_readonly_module():
+        if context.module_role.is_package_module():
+            Err(permission_error(span, MockInPackageModule))
+        else:
+            Err(permission_error(span, MockInLibraryModule))
+    else if context.env.compilation_mode == ApplicationBuild:
+        Err(permission_error(span, MockInApplicationBuild))
+    else:
+        match context.pure_context:
+            Some(pure_ctx): Err(permission_error(span, MockInPureBody(pure_ctx)))
+            None: Ok(void)
+
+
+private pure func merge_binding_summaries(
+    left: List[ExprSummary],
+    right: List[ExprSummary]
+) -> List[ExprSummary]:
+    if right.is_empty():
+        left
+    else if left.is_empty():
+        right
+    else:
+        var merged = left
+        var index = 0
+
+        for item in right:
+            if is_empty_expr(item).not():
+                existing = merged.get_or(index, EMPTY_EXPR)
+                merged = merged.set(index, union_expr(existing, item))
+
+            index = index + 1
+
+        merged
+
+
+private pure func merge_escape_state(mocked: BodyState, escaped: BodyState) -> BodyState:
+    var merged_fns = mocked.activated_functions
+
+    for fn_num in escaped.activated_functions:
+        if (
+            merged_fns
+                .contains(fn_num)
+                .not()
+        ):
+            merged_fns = merged_fns.append(fn_num)
+
+    var merged_lams = mocked.activated_lambdas
+
+    for lam_num in escaped.activated_lambdas:
+        if (
+            merged_lams
+                .contains(lam_num)
+                .not()
+        ):
+            merged_lams = merged_lams.append(lam_num)
+
+    { mocked |
+        bindings = merge_binding_summaries(mocked.bindings, escaped.bindings),
+        activated_functions = merged_fns,
+        activated_lambdas = merged_lams
+    }
+
+
+private pure func eval_mock_scope(
+    block: CheckedMockScope,
+    result_type: TypeRef,
+    context: BodyContext,
+    scope: ActiveScope,
+    state: BodyState
+) -> EvalOutcome:
+    match check_mock_scope_structure(block.span, context):
+        Err(error):
+            ErrorOutcome(error)
+        Ok(_):
+            match eval_statements(block.setup, context, scope, state):
+                Err(error):
+                    ErrorOutcome(error)
+                Ok(after_setup):
+                    if or(context.mode == CheckScopeStructure, context.ignore_mocks):
+                        match eval_statements(block.statements, context, scope, after_setup):
+                            Err(error): ErrorOutcome(error)
+                            Ok(after_stmts): eval_expr(block.value, context, scope, after_stmts)
+                    else:
+                        inner_mocks = merge_mock_targets(context.env.active_mocks, block.bindings)
+
+                        match mock_env_for(context.env, inner_mocks):
+                            Err(error):
+                                ErrorOutcome(error)
+                            Ok(inner_env):
+                                inner_ctx = { context | env = inner_env }
+
+                                match eval_statements(
+                                    block.statements,
+                                    inner_ctx,
+                                    scope,
+                                    after_setup
+                                ):
+                                    Err(error):
+                                        ErrorOutcome(error)
+                                    Ok(after_stmts):
+                                        inner_outcome = eval_expr(
+                                            block.value,
+                                            inner_ctx,
+                                            scope,
+                                            after_stmts
+                                        )
+
+                                        match inner_outcome:
+                                            ErrorOutcome(error):
+                                                ErrorOutcome(error)
+                                            EmptyOutcome(mocked_state):
+                                                finish_mock_scope_escape(
+                                                    block,
+                                                    result_type,
+                                                    EMPTY_EXPR,
+                                                    mocked_state,
+                                                    after_setup,
+                                                    context,
+                                                    scope
+                                                )
+                                            SummaryOutcome(step):
+                                                finish_mock_scope_escape(
+                                                    block,
+                                                    result_type,
+                                                    step.summary,
+                                                    step.state,
+                                                    after_setup,
+                                                    context,
+                                                    scope
+                                                )
+
+
+-- B2 escape soundness: any callable returned from a `mock` block, assigned to
+-- an outer `var`, or propagated via `?=` may be invoked after `mock` exits, so
+-- re-summarize its value/bindings under the outer unmocked env (discarding
+-- direct/internal_allows effects) and merge its activations.
+private pure func finish_mock_scope_escape(
+    block: CheckedMockScope,
+    result_type: TypeRef,
+    mocked_summary: ExprSummary,
+    mocked_state: BodyState,
+    after_setup: BodyState,
+    context: BodyContext,
+    scope: ActiveScope
+) -> EvalOutcome:
+    needs_escape = type_may_carry_callable(context.env.callable_facts, result_type).or(
+        after_setup.bindings
+            .is_empty()
+            .not()
+    )
+
+    if needs_escape.not():
+        finish_eval(mocked_summary, mocked_state)
+    else:
+        escape_ctx = { context | mode = InferSummaries, ignore_mocks = True }
+
+        match eval_statements(block.statements, escape_ctx, scope, after_setup):
+            Err(error):
+                ErrorOutcome(error)
+            Ok(esc_stmts):
+                match eval_expr(block.value, escape_ctx, scope, esc_stmts):
+                    ErrorOutcome(error):
+                        ErrorOutcome(error)
+                    EmptyOutcome(esc_state):
+                        finish_eval(mocked_summary, merge_escape_state(mocked_state, esc_state))
+                    SummaryOutcome(esc_step):
+                        finish_eval(
+                            union_expr(mocked_summary, esc_step.summary),
+                            merge_escape_state(mocked_state, esc_step.state)
+                        )
+
+
+private pure func eval_mock_statements_body(
+    block: CheckedMockStatements,
+    context: BodyContext,
+    scope: ActiveScope,
+    after_setup: BodyState
+) -> Result[BodyState, CheckError]:
+    if context.ignore_mocks:
+        eval_statements(block.statements, context, scope, after_setup)
+    else:
+        eval_mock_statements_active(block, context, scope, after_setup)
+
+
+private pure func eval_mock_statements_active(
+    block: CheckedMockStatements,
+    context: BodyContext,
+    scope: ActiveScope,
+    after_setup: BodyState
+) -> Result[BodyState, CheckError]:
+    inner_mocks = merge_mock_targets(context.env.active_mocks, block.bindings)
+    inner_env ?= mock_env_for(context.env, inner_mocks)
+    inner_ctx = { context | env = inner_env }
+    mocked_state ?= eval_statements(block.statements, inner_ctx, scope, after_setup)
+
+    if after_setup.bindings.is_empty():
+        Ok(mocked_state)
+    else:
+        escape_ctx = { context | mode = InferSummaries, ignore_mocks = True }
+
+        eval_statements(block.statements, escape_ctx, scope, after_setup).map(
+            pure func(esc_state: BodyState) -> BodyState: merge_escape_state(
+                mocked_state,
+                esc_state
+            )
+        )
+
+
+private pure func eval_mock_statements(
+    block: CheckedMockStatements,
+    context: BodyContext,
+    scope: ActiveScope,
+    current: BodyState
+) -> Result[BodyState, CheckError]:
+    _ ?= check_mock_scope_structure(block.span, context)
+    after_setup ?= eval_statements(block.setup, context, scope, current)
+
+    if context.mode == CheckScopeStructure:
+        eval_statements(block.statements, context, scope, after_setup)
+    else:
+        eval_mock_statements_body(block, context, scope, after_setup)
 
 
 private pure func run_function(
@@ -4972,6 +5592,50 @@ private pure func collect_impure_lambda_owners(
         owners
 
 
+private pure func append_unique_fn_ids(
+    first: List[FunctionId],
+    second: List[FunctionId]
+) -> List[FunctionId]:
+    if second.is_empty():
+        first
+    else if first.is_empty():
+        second
+    else:
+        var merged = first
+
+        for id in second:
+            if (
+                merged
+                    .contains(id)
+                    .not()
+            ):
+                merged = merged.append(id)
+
+        merged
+
+
+private pure func append_unique_lambda_ids(
+    first: List[LambdaId],
+    second: List[LambdaId]
+) -> List[LambdaId]:
+    if second.is_empty():
+        first
+    else if first.is_empty():
+        second
+    else:
+        var merged = first
+
+        for id in second:
+            if (
+                merged
+                    .contains(id)
+                    .not()
+            ):
+                merged = merged.append(id)
+
+        merged
+
+
 private pure func verify_scoped_bodies(
     bodies: CheckedBodies,
     entrypoint: Option[FunctionId],
@@ -4981,7 +5645,12 @@ private pure func verify_scoped_bodies(
 ) -> Result[Void, CheckError]:
     var failure: Option[CheckError] = None
 
-    for fn_id in bodies.permission_scoped_functions:
+    scoped_fns = append_unique_fn_ids(
+        bodies.permission_scoped_functions,
+        bodies.mock_scoped_functions
+    )
+
+    for fn_id in scoped_fns:
         match bodies.functions.get(fn_id.function_number()):
             Some(function):
                 is_entry = (mode == VerifyPermissions).and(entrypoint == Some(fn_id))
@@ -4996,7 +5665,12 @@ private pure func verify_scoped_bodies(
                 void
 
     if failure.is_none():
-        for lambda_id in bodies.permission_scoped_lambdas:
+        scoped_lams = append_unique_lambda_ids(
+            bodies.permission_scoped_lambdas,
+            bodies.mock_scoped_lambdas
+        )
+
+        for lambda_id in scoped_lams:
             match bodies.lambdas.get(lambda_id.lambda_number()):
                 Some(lambda):
                     match run_lambda(lambda, EMPTY_FUNCTION_PERMISSIONS, mode, env):
@@ -5060,164 +5734,849 @@ private pure func merge_activations(
     { functions = next_fns, lambdas = next_lams, added = or(fn_added, lam_added) }
 
 
-pure func check_permissions(
-    parsed: ParsedContents,
+-- Per-mock-set reachability plan so precomputing summaries under `mocks` only
+-- evaluates functions, lambdas, and constants reachable from the mock blocks
+-- that use `mocks` (preventing factorial blowup across independent test suites).
+private record MockPlan {
+    mocks: List[FunctionId],
+    active_fns: List[Bool],
+    active_lams: List[Bool],
+    active_consts: List[Bool],
+    pending_fns: List[Int],
+    pending_lams: List[Int],
+    pending_consts: List[Int]
+}
+
+
+private record MockScanContext {
     traits: AcceptedTraits,
     callable_facts: NominalCallableFacts,
-    bodies: CheckedBodies,
-    entrypoint: Option[FunctionId],
-    synthesized_entry: Option[FunctionId],
-    collect_summaries: Bool
-) -> Result[List[FunctionPermissionSummary], CheckError]:
-    -- Seed builtin summaries and demand-driven initial active set: impure bodies,
-    -- bodies with nested impure lambdas, concrete impure-callable return types,
-    -- and generic functions bounded by traits whose methods may return callables.
-    trait_callable_returns = compute_trait_callable_returns(traits, callable_facts)
-    impure_lambda_owners = collect_impure_lambda_owners(bodies.lambdas, bodies.functions.length())
+    bodies: CheckedBodies
+}
 
-    var fn_perms: List[FunctionPermissions] = bodies.functions.map(
+
+private pure func empty_mock_plan(mocks: List[FunctionId]) -> MockPlan:
+    {
+        mocks = mocks,
+        active_fns = [],
+        active_lams = [],
+        active_consts = [],
+        pending_fns = [],
+        pending_lams = [],
+        pending_consts = []
+    }
+
+
+private pure func add_plan_fn(plan: MockPlan, id: FunctionId, fn_count: Int) -> MockPlan:
+    num = id.function_number()
+
+    if is_mocked_number(plan.mocks, num).or(plan.active_fns.get_or(num, False)):
+        plan
+    else:
+        flags = if plan.active_fns.is_empty():
+            repeat(False, fn_count)
+        else:
+            plan.active_fns
+
+        { plan | active_fns = flags.set(num, True), pending_fns = plan.pending_fns.append(num) }
+
+
+private pure func add_plan_lam(plan: MockPlan, id: LambdaId, lam_count: Int) -> MockPlan:
+    num = id.lambda_number()
+
+    if plan.active_lams.get_or(num, False):
+        plan
+    else:
+        flags = if plan.active_lams.is_empty():
+            repeat(False, lam_count)
+        else:
+            plan.active_lams
+
+        { plan | active_lams = flags.set(num, True), pending_lams = plan.pending_lams.append(num) }
+
+
+private pure func add_plan_const(plan: MockPlan, id: ConstantId, const_count: Int) -> MockPlan:
+    num = id.constant_number()
+
+    if plan.active_consts.get_or(num, False):
+        plan
+    else:
+        flags = if plan.active_consts.is_empty():
+            repeat(False, const_count)
+        else:
+            plan.active_consts
+
+        { plan |
+            active_consts = flags.set(num, True),
+            pending_consts = plan.pending_consts.append(num)
+        }
+
+
+private pure func add_plan_method(
+    plan: MockPlan,
+    call: AcceptedMethodCall,
+    scan: MockScanContext
+) -> MockPlan:
+    fn_count = scan.bodies.functions.length()
+
+    match scan.traits.method_body(call):
+        Some(selected):
+            match selected.body:
+                DeclaredBody(impl_id): add_plan_fn(plan, impl_id, fn_count)
+                _: plan
+        None:
+            var next = plan
+            target_method = call.method_identity()
+
+            for implementation in scan.traits.implementations.implementation_rows():
+                for member in implementation.methods:
+                    if member.method == target_method:
+                        match member.body:
+                            AuthoredMethod(impl_id) | TraitDefault(impl_id):
+                                next = add_plan_fn(next, impl_id, fn_count)
+                            _:
+                                void
+
+            for declared_trait in scan.traits.declarations:
+                for method in declared_trait.methods:
+                    if method.id == target_method:
+                        match method.default_body:
+                            Some(def_id): next = add_plan_fn(next, def_id, fn_count)
+                            None: void
+
+            next
+
+
+private pure func add_plan_choice(
+    plan: MockPlan,
+    choice: CallableChoice,
+    scan: MockScanContext
+) -> MockPlan:
+    match choice:
+        NamedCallable(fn_id, _): add_plan_fn(plan, fn_id, scan.bodies.functions.length())
+        LambdaCallable(lam_id, _): add_plan_lam(plan, lam_id, scan.bodies.lambdas.length())
+        MethodCallable(method_call): add_plan_method(plan, method_call, scan)
+        VariantCallable(_, _) | ForwardedCallable(_) | StoredCallable(_): plan
+
+
+private pure func scan_expr_refs(
+    expr: CheckedExpr,
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    fn_count = scan.bodies.functions.length()
+    lam_count = scan.bodies.lambdas.length()
+    const_count = scan.bodies.constants.length()
+    var next = plan
+
+    match expr.form:
+        ReadConstant(const_id):
+            if (
+                only_callable
+                    .not()
+                    .or(type_may_carry_callable(scan.callable_facts, expr.value_type))
+            ):
+                next = add_plan_const(next, const_id, const_count)
+        MakeCallable(choice):
+            next = add_plan_choice(next, choice, scan)
+        InvokeFunction(call):
+            if (
+                only_callable
+                    .not()
+                    .or(type_may_carry_callable(scan.callable_facts, expr.value_type))
+            ):
+                next = match call.target:
+                    UserFunction(fn_id, _):
+                        add_plan_fn(next, fn_id, fn_count)
+                    TraitMethod(method_call):
+                        add_plan_method(next, method_call, scan)
+                    RunTask(task):
+                        add_plan_lam(next, task.lambda, lam_count)
+                    JoinTasks(left, right):
+                        add_plan_lam(
+                            add_plan_lam(next, left.lambda, lam_count),
+                            right.lambda,
+                            lam_count
+                        )
+                    StartFibers(block):
+                        var fiber_plan = next
+
+                        for task in block.fiber_block_tasks():
+                            fiber_plan = add_plan_lam(fiber_plan, task.lambda, lam_count)
+
+                        fiber_plan
+                    RaceTasks(race):
+                        var race_plan = add_plan_lam(next, race.first.lambda, lam_count)
+
+                        for branch in race.more:
+                            race_plan = add_plan_lam(race_plan, branch.lambda, lam_count)
+
+                        race_plan
+                    CallableParameter(_) | ValueCall(_) | RuntimeFunction(_):
+                        next
+
+                for operand in call.operands:
+                    match operand:
+                        CallableOperand(_, choice, _): next = add_plan_choice(next, choice, scan)
+                        ValueOperand(_): void
+        _:
+            void
+
+    for child in child_expressions(expr.form):
+        next = scan_expr_refs(child, next, scan, only_callable)
+
+    next
+
+
+private pure func scan_stmts_refs(
+    statements: List[CheckedStatement],
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    var next = plan
+
+    for expr in statement_expressions(statements):
+        next = scan_expr_refs(expr, next, scan, only_callable)
+
+    next
+
+
+private pure func scan_body_refs(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    plan: MockPlan,
+    scan: MockScanContext,
+    only_callable: Bool
+) -> MockPlan:
+    var next = scan_stmts_refs(statements, plan, scan, only_callable)
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            scan_expr_refs(value, next, scan, only_callable)
+        CheckedValueBody(RecurWith(args, _)):
+            for arg in args:
+                next = scan_expr_refs(arg, next, scan, only_callable)
+
+            next
+        CheckedMatchBody(matched):
+            next = scan_expr_refs(matched.scrutinee, next, scan, only_callable)
+
+            for arm in matched.arms:
+                next = scan_stmts_refs(arm.statements, next, scan, only_callable)
+
+                match arm.body:
+                    ReturnExpression(value):
+                        next = scan_expr_refs(value, next, scan, only_callable)
+                    RecurWith(args, _):
+                        for arg in args:
+                            next = scan_expr_refs(arg, next, scan, only_callable)
+
+            next
+
+
+private union MockSiteOwner:
+    FunctionSiteOwner(FunctionId)
+    LambdaSiteOwner(Int)
+
+
+private pure func seed_owner_callables(
+    owner: MockSiteOwner,
+    plan: MockPlan,
+    scan: MockScanContext
+) -> MockPlan:
+    match owner:
+        FunctionSiteOwner(fn_id):
+            match scan.bodies.functions.get(fn_id.function_number()):
+                Some(function):
+                    match function.elaboration:
+                        ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                            scan_body_refs(elaborated.statements, elaborated.body, plan, scan, True)
+                        BodyNotReached:
+                            plan
+                None:
+                    plan
+        LambdaSiteOwner(lam_num):
+            match scan.bodies.lambdas.get(lam_num):
+                Some(lambda):
+                    with_self = scan_body_refs(lambda.statements, lambda.body, plan, scan, True)
+
+                    if lambda.captures.is_empty():
+                        with_self
+                    else:
+                        match lambda.root:
+                            FunctionRoot(root_fn):
+                                seed_owner_callables(FunctionSiteOwner(root_fn), with_self, scan)
+                            InitializerRoot(root_const):
+                                match scan.bodies.constants.get(root_const.constant_number()):
+                                    Some(constant):
+                                        scan_expr_refs(constant.value, with_self, scan, True)
+                                    None:
+                                        with_self
+                None:
+                    plan
+
+
+private pure func upsert_mock_site(
+    plans: List[MockPlan],
+    mocks: List[FunctionId],
+    statements: List[CheckedStatement],
+    value: Option[CheckedExpr],
+    owner: MockSiteOwner,
+    scan: MockScanContext
+) -> List[MockPlan]:
+    if mocks.is_empty():
+        plans
+    else:
+        var found_index: Option[Int] = None
+        var index = 0
+
+        for existing in plans:
+            if existing.mocks == mocks:
+                found_index = Some(index)
+                break
+
+            index = index + 1
+
+        base_plan = match found_index:
+            Some(pos): plans.get_or(pos, empty_mock_plan(mocks))
+            None: empty_mock_plan(mocks)
+
+        with_stmts = scan_stmts_refs(statements, base_plan, scan, False)
+
+        with_body = match value:
+            Some(expr): scan_expr_refs(expr, with_stmts, scan, False)
+            None: with_stmts
+
+        updated = seed_owner_callables(owner, with_body, scan)
+
+        match found_index:
+            Some(pos): plans.set(pos, updated)
+            None: plans.append(updated)
+
+
+private pure func collect_expr_mock_plans(
+    expr: CheckedExpr,
+    active: List[FunctionId],
+    owner: MockSiteOwner,
+    plans: List[MockPlan],
+    scan: MockScanContext
+) -> List[MockPlan]:
+    var next = plans
+
+    match expr.form:
+        MockScope(block):
+            next = collect_stmt_mock_plans(block.setup, active, owner, next, scan)
+            inner = merge_mock_targets(active, block.bindings)
+            next = upsert_mock_site(next, inner, block.statements, Some(block.value), owner, scan)
+            next = collect_stmt_mock_plans(block.statements, inner, owner, next, scan)
+            next = collect_expr_mock_plans(block.value, inner, owner, next, scan)
+        PermissionScope(block):
+            next = collect_stmt_mock_plans(block.statements, active, owner, next, scan)
+            next = collect_expr_mock_plans(block.value, active, owner, next, scan)
+        Match(join):
+            next = collect_expr_mock_plans(join.scrutinee, active, owner, next, scan)
+
+            for arm in join.arms:
+                next = collect_stmt_mock_plans(arm.statements, active, owner, next, scan)
+                next = collect_expr_mock_plans(arm.value, active, owner, next, scan)
+        _:
+            void
+
+    next
+
+
+private pure func collect_stmt_mock_plans(
+    statements: List[CheckedStatement],
+    active: List[FunctionId],
+    owner: MockSiteOwner,
+    plans: List[MockPlan],
+    scan: MockScanContext
+) -> List[MockPlan]:
+    var next = plans
+
+    for statement in statements:
+        match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                next = collect_expr_mock_plans(value, active, owner, next, scan)
+            ScopedStatements(block):
+                next = collect_stmt_mock_plans(block.statements, active, owner, next, scan)
+            MockStatements(block):
+                next = collect_stmt_mock_plans(block.setup, active, owner, next, scan)
+                inner = merge_mock_targets(active, block.bindings)
+                next = upsert_mock_site(next, inner, block.statements, None, owner, scan)
+                next = collect_stmt_mock_plans(block.statements, inner, owner, next, scan)
+            RunWhile(loop):
+                next = collect_expr_mock_plans(loop.condition, active, owner, next, scan)
+                next = collect_stmt_mock_plans(loop.body, active, owner, next, scan)
+            RunFor(loop):
+                next = match loop.iteration:
+                    ListIteration(iterable, _, _):
+                        collect_expr_mock_plans(iterable, active, owner, next, scan)
+                    AscendingIntRange(start, end, _):
+                        collect_expr_mock_plans(
+                            end,
+                            active,
+                            owner,
+                            collect_expr_mock_plans(start, active, owner, next, scan),
+                            scan
+                        )
+
+                next = collect_stmt_mock_plans(loop.body, active, owner, next, scan)
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                void
+
+    next
+
+
+private pure func collect_body_mock_plans(
+    statements: List[CheckedStatement],
+    body: CheckedBody,
+    active: List[FunctionId],
+    owner: MockSiteOwner,
+    plans: List[MockPlan],
+    scan: MockScanContext
+) -> List[MockPlan]:
+    var next = collect_stmt_mock_plans(statements, active, owner, plans, scan)
+
+    match body:
+        CheckedValueBody(ReturnExpression(value)):
+            collect_expr_mock_plans(value, active, owner, next, scan)
+        CheckedValueBody(RecurWith(args, _)):
+            for arg in args:
+                next = collect_expr_mock_plans(arg, active, owner, next, scan)
+
+            next
+        CheckedMatchBody(matched):
+            next = collect_expr_mock_plans(matched.scrutinee, active, owner, next, scan)
+
+            for arm in matched.arms:
+                next = collect_stmt_mock_plans(arm.statements, active, owner, next, scan)
+
+                match arm.body:
+                    ReturnExpression(value):
+                        next = collect_expr_mock_plans(value, active, owner, next, scan)
+                    RecurWith(args, _):
+                        for arg in args:
+                            next = collect_expr_mock_plans(arg, active, owner, next, scan)
+
+            next
+
+
+-- Sort descending by mock-set size so innermost (larger) mock sets are cached
+-- before outer (smaller) sets are inferred.
+private pure func sort_mock_plans_descending(plans: List[MockPlan]) -> List[MockPlan]:
+    var ordered: List[MockPlan] = []
+
+    for candidate in plans:
+        var next: List[MockPlan] = []
+        var inserted: Bool = False
+
+        for existing in ordered:
+            if (
+                inserted
+                    .not()
+                    .and(candidate.mocks.length() > existing.mocks.length())
+            ):
+                next = next.append(candidate)
+                inserted = True
+
+            next = next.append(existing)
+
+        if inserted.not():
+            next = next.append(candidate)
+
+        ordered = next
+
+    ordered
+
+
+private pure func build_mock_plans(
+    bodies: CheckedBodies,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts
+) -> List[MockPlan]:
+    scan: MockScanContext = { traits = traits, callable_facts = callable_facts, bodies = bodies }
+
+    var plans: List[MockPlan] = []
+    var is_mock_fn: List[Bool] = repeat(False, bodies.functions.length())
+    var is_mock_lam: List[Bool] = repeat(False, bodies.lambdas.length())
+
+    for fn_id in bodies.mock_scoped_functions:
+        is_mock_fn = is_mock_fn.set(fn_id.function_number(), True)
+
+        match bodies.functions.get(fn_id.function_number()):
+            Some(function):
+                match function.elaboration:
+                    ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                        plans = collect_body_mock_plans(
+                            elaborated.statements,
+                            elaborated.body,
+                            [],
+                            FunctionSiteOwner(fn_id),
+                            plans,
+                            scan
+                        )
+                    BodyNotReached:
+                        void
+            None:
+                void
+
+    for lam_id in bodies.mock_scoped_lambdas:
+        lam_num = lam_id.lambda_number()
+        is_mock_lam = is_mock_lam.set(lam_num, True)
+
+        match bodies.lambdas.get(lam_num):
+            Some(lambda):
+                plans = collect_body_mock_plans(
+                    lambda.statements,
+                    lambda.body,
+                    [],
+                    LambdaSiteOwner(lam_num),
+                    plans,
+                    scan
+                )
+            None:
+                void
+
+    -- Close each plan's reachability graph and discover dynamic cross-function
+    -- nested mock sets strictly inside reachable callees.
+    var progress: Bool = True
+
+    while progress:
+        progress = False
+        var plan_index = 0
+
+        while plan_index < plans.length():
+            current = plans.get_or(plan_index, empty_mock_plan([]))
+
+            has_pending = or(
+                or(
+                    current.pending_fns
+                        .is_empty()
+                        .not(),
+                    current.pending_lams
+                        .is_empty()
+                        .not()
+                ),
+                current.pending_consts
+                    .is_empty()
+                    .not()
+            )
+
+            if has_pending:
+                progress = True
+                work_fns = current.pending_fns
+                work_lams = current.pending_lams
+                work_consts = current.pending_consts
+
+                var closed: MockPlan = { current |
+                    pending_fns = [],
+                    pending_lams = [],
+                    pending_consts = []
+                }
+
+                var discovered_fns: List[Int] = []
+                var discovered_lams: List[Int] = []
+
+                for fn_num in work_fns:
+                    match bodies.functions.get(fn_num):
+                        Some(function):
+                            match function.elaboration:
+                                ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                                    closed = scan_body_refs(
+                                        elaborated.statements,
+                                        elaborated.body,
+                                        closed,
+                                        scan,
+                                        False
+                                    )
+
+                                    if is_mock_fn.get_or(fn_num, False):
+                                        discovered_fns = discovered_fns.append(fn_num)
+                                BodyNotReached:
+                                    void
+                        None:
+                            void
+
+                for lam_num in work_lams:
+                    match bodies.lambdas.get(lam_num):
+                        Some(lambda):
+                            closed = scan_body_refs(
+                                lambda.statements,
+                                lambda.body,
+                                closed,
+                                scan,
+                                False
+                            )
+
+                            if is_mock_lam.get_or(lam_num, False):
+                                discovered_lams = discovered_lams.append(lam_num)
+                        None:
+                            void
+
+                for const_num in work_consts:
+                    match bodies.constants.get(const_num):
+                        Some(constant): closed = scan_expr_refs(constant.value, closed, scan, False)
+                        None: void
+
+                plans = plans.set(plan_index, closed)
+
+                for fn_num in discovered_fns:
+                    match bodies.functions.get(fn_num):
+                        Some(function):
+                            match function.elaboration:
+                                ElaboratedBody(elaborated) | ElaboratedBuiltin(_, elaborated):
+                                    plans = collect_body_mock_plans(
+                                        elaborated.statements,
+                                        elaborated.body,
+                                        closed.mocks,
+                                        FunctionSiteOwner(function.id),
+                                        plans,
+                                        scan
+                                    )
+                                BodyNotReached:
+                                    void
+                        None:
+                            void
+
+                for lam_num in discovered_lams:
+                    match bodies.lambdas.get(lam_num):
+                        Some(lambda):
+                            plans = collect_body_mock_plans(
+                                lambda.statements,
+                                lambda.body,
+                                closed.mocks,
+                                LambdaSiteOwner(lam_num),
+                                plans,
+                                scan
+                            )
+                        None:
+                            void
+
+            plan_index = plan_index + 1
+
+    sort_mock_plans_descending(plans)
+
+
+private record InferredSummaries {
+    fn_perms: List[FunctionPermissions],
+    lambda_perms: List[FunctionPermissions],
+    const_perms: List[ValuePermissions],
+    final_env: ProgramEnv
+}
+
+
+-- Fixed-point summary inference under `active_mocks`. Local `var` lists keep
+-- refcount 1 (dropping `env_opt` before any `.set(...)`) for in-place COW.
+private pure func infer_summaries(
+    parsed: ParsedContents,
+    compilation_mode: CompilationMode,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    functions: List[CheckedFunction],
+    lambdas: List[CheckedLambda],
+    constants: List[CheckedConstant],
+    active_mocks: List[FunctionId],
+    plan_filter: Option[MockPlan],
+    mock_cache: List[CachedMockSummary]
+) -> Result[InferredSummaries, CheckError]:
+    trait_callable_returns = compute_trait_callable_returns(traits, callable_facts)
+    impure_lambda_owners = collect_impure_lambda_owners(lambdas, functions.length())
+
+    has_mocks = active_mocks
+        .is_empty()
+        .not()
+
+    var fn_perms: List[FunctionPermissions] = functions.map(
         pure func(function: CheckedFunction) -> FunctionPermissions:
-            match function.elaboration:
-                ElaboratedBuiltin(operation, _): seed_builtin_permissions(operation)
-                BodyNotReached | ElaboratedBody(_): EMPTY_FUNCTION_PERMISSIONS
+            if has_mocks.and(is_mocked_number(active_mocks, function.id.function_number())):
+                EMPTY_FUNCTION_PERMISSIONS
+            else:
+                match function.elaboration:
+                    ElaboratedBuiltin(operation, _): seed_builtin_permissions(operation)
+                    BodyNotReached | ElaboratedBody(_): EMPTY_FUNCTION_PERMISSIONS
     )
 
-    var fn_active: List[Bool] = bodies.functions.map(pure func(function: CheckedFunction) -> Bool:
-        match function.elaboration:
-            BodyNotReached | ElaboratedBuiltin(_, _):
-                True
-            ElaboratedBody(_):
-                if function.signature.purity == Impure:
+    var fn_active: List[Bool] = functions.map(pure func(function: CheckedFunction) -> Bool:
+        fn_num = function.id.function_number()
+
+        allowed = match plan_filter:
+            Some(plan): plan.active_fns.get_or(fn_num, False)
+            None: True
+
+        if (
+            allowed
+                .not()
+                .or(has_mocks.and(is_mocked_number(active_mocks, fn_num)))
+        ):
+            False
+        else:
+            match function.elaboration:
+                BodyNotReached | ElaboratedBuiltin(_, _):
                     True
-                else if impure_lambda_owners.get_or(function.id.function_number(), False):
-                    True
-                else if type_contains_impure_callable(
-                    callable_facts,
-                    function.signature.return_type.value_type
-                ):
-                    True
-                else if function.signature.parameters.any(
-                    pure func(param) -> Bool: type_contains_impure_callable(
+                ElaboratedBody(_):
+                    if function.signature.purity == Impure:
+                        True
+                    else if impure_lambda_owners.get_or(fn_num, False):
+                        True
+                    else if type_contains_impure_callable(
                         callable_facts,
-                        param.value_type
-                    )
-                ):
-                    True
-                else:
-                    function.signature.requirements.any(
-                        pure func(req) -> Bool: trait_callable_returns.get_or(
-                            req.required_trait.trait_number(),
-                            False
+                        function.signature.return_type.value_type
+                    ):
+                        True
+                    else if function.signature.parameters.any(
+                        pure func(param) -> Bool: type_contains_impure_callable(
+                            callable_facts,
+                            param.value_type
+                        )
+                    ):
+                        True
+                    else:
+                        function.signature.requirements.any(
+                            pure func(req) -> Bool: trait_callable_returns.get_or(
+                                req.required_trait.trait_number(),
+                                False
+                            )
+                        )
+    )
+
+    has_initial_lambda = match plan_filter:
+        Some(plan):
+            plan.active_lams
+                .is_empty()
+                .not()
+        None:
+            lambdas.any(
+                pure func(lambda: CheckedLambda) -> Bool: or(
+                    or(
+                        lambda.purity == Impure,
+                        type_contains_impure_callable(
+                            callable_facts,
+                            lambda.return_type.value_type
+                        )
+                    ),
+                    lambda.parameters.any(
+                        pure func(param) -> Bool: type_contains_impure_callable(
+                            callable_facts,
+                            param.value_type
                         )
                     )
-    )
-
-    has_initial_lambda = bodies.lambdas.any(
-        pure func(lambda: CheckedLambda) -> Bool: or(
-            or(
-                lambda.purity == Impure,
-                type_contains_impure_callable(callable_facts, lambda.return_type.value_type)
-            ),
-            lambda.parameters.any(
-                pure func(param) -> Bool: type_contains_impure_callable(
-                    callable_facts,
-                    param.value_type
                 )
             )
-        )
-    )
 
     var lambda_perms: List[FunctionPermissions] = if has_initial_lambda:
-        repeat(EMPTY_FUNCTION_PERMISSIONS, bodies.lambdas.length())
+        repeat(EMPTY_FUNCTION_PERMISSIONS, lambdas.length())
     else:
         []
 
     var lambda_active: List[Bool] = if has_initial_lambda:
-        bodies.lambdas.map(
-            pure func(lambda: CheckedLambda) -> Bool: or(
-                or(
-                    lambda.purity == Impure,
-                    type_contains_impure_callable(callable_facts, lambda.return_type.value_type)
-                ),
-                lambda.parameters.any(
-                    pure func(param) -> Bool: type_contains_impure_callable(
-                        callable_facts,
-                        param.value_type
+        match plan_filter:
+            Some(plan):
+                var flags: List[Bool] = []
+                var idx = 0
+
+                for lambda in lambdas:
+                    flag = if plan.active_lams.get_or(idx, False):
+                        or(
+                            or(
+                                lambda.purity == Impure,
+                                type_contains_impure_callable(
+                                    callable_facts,
+                                    lambda.return_type.value_type
+                                )
+                            ),
+                            lambda.parameters.any(
+                                pure func(param) -> Bool: type_contains_impure_callable(
+                                    callable_facts,
+                                    param.value_type
+                                )
+                            )
+                        )
+                    else:
+                        False
+
+                    flags = flags.append(flag)
+                    idx = idx + 1
+
+                flags
+            None:
+                lambdas.map(
+                    pure func(lambda: CheckedLambda) -> Bool: or(
+                        or(
+                            lambda.purity == Impure,
+                            type_contains_impure_callable(
+                                callable_facts,
+                                lambda.return_type.value_type
+                            )
+                        ),
+                        lambda.parameters.any(
+                            pure func(param) -> Bool: type_contains_impure_callable(
+                                callable_facts,
+                                param.value_type
+                            )
+                        )
                     )
                 )
-            )
-        )
     else:
         []
 
-    has_callable_const = bodies.constants.any(
-        pure func(constant: CheckedConstant) -> Bool: type_contains_impure_callable(
-            callable_facts,
-            constant.value.value_type
-        )
-    )
+    has_callable_const = match plan_filter:
+        Some(plan):
+            plan.active_consts
+                .is_empty()
+                .not()
+        None:
+            constants.any(
+                pure func(constant: CheckedConstant) -> Bool: type_contains_impure_callable(
+                    callable_facts,
+                    constant.value.value_type
+                )
+            )
 
     const_active: List[Bool] = if has_callable_const:
-        bodies.constants.map(
-            pure func(constant: CheckedConstant) -> Bool: type_contains_impure_callable(
-                callable_facts,
-                constant.value.value_type
-            )
-        )
+        match plan_filter:
+            Some(plan):
+                var flags: List[Bool] = []
+                var idx = 0
+
+                for constant in constants:
+                    flag = if plan.active_consts.get_or(idx, False):
+                        type_contains_impure_callable(callable_facts, constant.value.value_type)
+                    else:
+                        False
+
+                    flags = flags.append(flag)
+                    idx = idx + 1
+
+                flags
+            None:
+                constants.map(
+                    pure func(constant: CheckedConstant) -> Bool: type_contains_impure_callable(
+                        callable_facts,
+                        constant.value.value_type
+                    )
+                )
     else:
         []
 
     var const_perms: List[ValuePermissions] = if has_callable_const:
-        repeat(EMPTY_VALUE, bodies.constants.length())
+        repeat(EMPTY_VALUE, constants.length())
     else:
         []
 
-    -- Pass 0: structural checks on every body containing `allow` or `disallow`.
-    -- Reuses the initial `ProgramEnv` with Pass 1 so Pass 0 allocates no extra env.
     var env_opt: Option[ProgramEnv] = None
-
-    has_scoped = bodies.permission_scoped_functions
-        .is_empty()
-        .not()
-        .or(
-            bodies.permission_scoped_lambdas
-                .is_empty()
-                .not()
-        )
-
-    if has_scoped:
-        env_opt = Some(
-            make_env(
-                parsed,
-                traits,
-                callable_facts,
-                bodies,
-                fn_perms,
-                lambda_perms,
-                const_perms,
-                fn_active,
-                lambda_active
-            )
-        )
-
-    _: Void ?= match env_opt:
-        Some(scoped_env): verify_scoped_bodies(bodies, None, None, CheckScopeStructure, scoped_env)
-        None: Ok(void)
-
-    -- Pass 1: iterate active functions, lambdas, and constants to fixed point,
-    -- activating pure polymorphic helpers on demand when passed non-empty callables.
-    -- Drop `env_opt` before any `.set(...)` so summary and active lists keep
-    -- refcount 1 and update in place without copy-on-write clones.
     var failure: Option[CheckError] = None
     var changed: Bool = True
-    fn_count = bodies.functions.length()
-    lambda_count = bodies.lambdas.length()
+    fn_count = functions.length()
+    lambda_count = lambdas.length()
 
     while changed.and(failure.is_none()):
         changed = False
         var fn_index = 0
 
-        for function in bodies.functions:
+        for function in functions:
             match function.elaboration:
                 ElaboratedBody(_):
                     if fn_active.get_or(fn_index, False):
@@ -5225,14 +6584,19 @@ pure func check_permissions(
                             env_opt = Some(
                                 make_env(
                                     parsed,
+                                    compilation_mode,
                                     traits,
                                     callable_facts,
-                                    bodies,
+                                    functions,
+                                    lambdas,
+                                    constants,
                                     fn_perms,
                                     lambda_perms,
                                     const_perms,
                                     fn_active,
-                                    lambda_active
+                                    lambda_active,
+                                    active_mocks,
+                                    mock_cache
                                 )
                             )
 
@@ -5291,20 +6655,25 @@ pure func check_permissions(
         ):
             var lambda_index = 0
 
-            for lambda in bodies.lambdas:
+            for lambda in lambdas:
                 if lambda_active.get_or(lambda_index, False):
                     if env_opt.is_none():
                         env_opt = Some(
                             make_env(
                                 parsed,
+                                compilation_mode,
                                 traits,
                                 callable_facts,
-                                bodies,
+                                functions,
+                                lambdas,
+                                constants,
                                 fn_perms,
                                 lambda_perms,
                                 const_perms,
                                 fn_active,
-                                lambda_active
+                                lambda_active,
+                                active_mocks,
+                                mock_cache
                             )
                         )
 
@@ -5376,20 +6745,25 @@ pure func check_permissions(
         ):
             var const_index = 0
 
-            for constant in bodies.constants:
+            for constant in constants:
                 if const_active.get_or(const_index, False):
                     if env_opt.is_none():
                         env_opt = Some(
                             make_env(
                                 parsed,
+                                compilation_mode,
                                 traits,
                                 callable_facts,
-                                bodies,
+                                functions,
+                                lambdas,
+                                constants,
                                 fn_perms,
                                 lambda_perms,
                                 const_perms,
                                 fn_active,
-                                lambda_active
+                                lambda_active,
+                                active_mocks,
+                                mock_cache
                             )
                         )
 
@@ -5404,6 +6778,7 @@ pure func check_permissions(
                                 module_role = UserModule,
                                 pure_context = None,
                                 mode = InferSummaries,
+                                ignore_mocks = False,
                                 definitions = constant.bindings
                             }
 
@@ -5466,28 +6841,143 @@ pure func check_permissions(
 
                 const_index = const_index + 1
 
-    _: Void ?= match failure:
+    match failure:
+        Some(error):
+            Err(error)
+        None:
+            final_env = match env_opt:
+                Some(existing):
+                    existing
+                None:
+                    make_env(
+                        parsed,
+                        compilation_mode,
+                        traits,
+                        callable_facts,
+                        functions,
+                        lambdas,
+                        constants,
+                        fn_perms,
+                        lambda_perms,
+                        const_perms,
+                        fn_active,
+                        lambda_active,
+                        active_mocks,
+                        mock_cache
+                    )
+
+            Ok({
+                fn_perms = fn_perms,
+                lambda_perms = lambda_perms,
+                const_perms = const_perms,
+                final_env = final_env
+            })
+
+
+pure func check_permissions(
+    parsed: ParsedContents,
+    compilation_mode: CompilationMode,
+    traits: AcceptedTraits,
+    callable_facts: NominalCallableFacts,
+    bodies: CheckedBodies,
+    entrypoint: Option[FunctionId],
+    synthesized_entry: Option[FunctionId],
+    collect_summaries: Bool
+) -> Result[List[FunctionPermissionSummary], CheckError]:
+    -- Pass 0: structural checks on every body containing `allow`, `disallow`, or `mock`.
+    has_mocks = bodies.mock_scoped_functions
+        .is_empty()
+        .not()
+        .or(
+            bodies.mock_scoped_lambdas
+                .is_empty()
+                .not()
+        )
+
+    has_scoped = bodies.permission_scoped_functions
+        .is_empty()
+        .not()
+        .or(
+            bodies.permission_scoped_lambdas
+                .is_empty()
+                .not()
+        )
+        .or(has_mocks)
+
+    _: Void ?= if has_scoped:
+        scoped_env = make_env(
+            parsed,
+            compilation_mode,
+            traits,
+            callable_facts,
+            bodies.functions,
+            bodies.lambdas,
+            bodies.constants,
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
+            []
+        )
+
+        verify_scoped_bodies(bodies, None, None, CheckScopeStructure, scoped_env)
+    else:
+        Ok(void)
+
+    -- Precompute reachable mock-set summaries once after Pass 0, shared across
+    -- Pass 1 and Pass 2. Skipped completely when no `mock` block exists.
+    var mock_cache: List[CachedMockSummary] = []
+    var cache_failure: Option[CheckError] = None
+
+    if has_mocks:
+        for plan in build_mock_plans(bodies, traits, callable_facts):
+            match infer_summaries(
+                parsed,
+                compilation_mode,
+                traits,
+                callable_facts,
+                bodies.functions,
+                bodies.lambdas,
+                bodies.constants,
+                plan.mocks,
+                Some(plan),
+                mock_cache
+            ):
+                Err(error):
+                    cache_failure = Some(error)
+                    break
+                Ok(inferred):
+                    mock_cache = mock_cache.append({
+                        mocks = plan.mocks,
+                        fn_perms = inferred.fn_perms,
+                        lambda_perms = inferred.lambda_perms,
+                        const_perms = inferred.const_perms
+                    })
+
+    _: Void ?= match cache_failure:
         Some(error): Err(error)
         None: Ok(void)
 
-    -- Pass 2: verify entrypoint, scoped bodies, and (when scoped flows exist) all bodies & constants.
-    final_env = match env_opt:
-        Some(existing):
-            existing
-        None:
-            make_env(
-                parsed,
-                traits,
-                callable_facts,
-                bodies,
-                fn_perms,
-                lambda_perms,
-                const_perms,
-                fn_active,
-                lambda_active
-            )
+    -- Pass 1: iterate active functions, lambdas, and constants to fixed point.
+    outer ?= infer_summaries(
+        parsed,
+        compilation_mode,
+        traits,
+        callable_facts,
+        bodies.functions,
+        bodies.lambdas,
+        bodies.constants,
+        [],
+        None,
+        mock_cache
+    )
 
-    check_all_bodies = or(has_scoped_flows(fn_perms), has_scoped_flows(lambda_perms))
+    -- Pass 2: verify entrypoint, scoped bodies, and (when scoped flows exist) all bodies & constants.
+    final_env = outer.final_env
+    var failure: Option[CheckError] = None
+    check_all_bodies = or(has_scoped_flows(outer.fn_perms), has_scoped_flows(outer.lambda_perms))
 
     if check_all_bodies:
         for function in bodies.functions:
@@ -5520,6 +7010,7 @@ pure func check_permissions(
                     module_role = UserModule,
                     pure_context = None,
                     mode = VerifyPermissions,
+                    ignore_mocks = False,
                     definitions = constant.bindings
                 }
 
@@ -5551,11 +7042,11 @@ pure func check_permissions(
         if failure.is_none():
             match entrypoint:
                 Some(entry_id):
-                    if (
-                        bodies.permission_scoped_functions
-                            .contains(entry_id)
-                            .not()
-                    ):
+                    already_verified = bodies.permission_scoped_functions
+                        .contains(entry_id)
+                        .or(bodies.mock_scoped_functions.contains(entry_id))
+
+                    if already_verified.not():
                         match bodies.functions.get(entry_id.function_number()):
                             Some(function):
                                 match run_function(
@@ -5578,7 +7069,7 @@ pure func check_permissions(
         None:
             if collect_summaries:
                 Ok(
-                    fn_perms.map(
+                    outer.fn_perms.map(
                         pure func(s: FunctionPermissions) -> FunctionPermissionSummary: {
                             direct = s.direct,
                             internal_allows = s.internal_allows

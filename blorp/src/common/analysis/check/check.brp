@@ -8,7 +8,13 @@ the first error.
 import:
     bool: and, or, not
     ../../syntax/names: NameTable, name_id, name_spelling
-    ../../syntax/source: ModuleId, ModuleKind(UserModule), module_number, source_module
+    ../../syntax/source:
+        ModuleId,
+        ModuleKind(LibraryModule, UserModule),
+        module_number,
+        root_module_id,
+        source_module,
+        stem_text
     ../../syntax/syntax:
         Diagnostic,
         Entrypoint,
@@ -26,7 +32,12 @@ import:
         entry_function,
         internal_error,
         or_internal_error
-    ../assemble: ParsedBuiltinDeclaration, ParsedContents, ParsedProgram, parsed_contents
+    ../assemble:
+        CompilationMode(ApplicationBuild, TestSuiteBuild),
+        ParsedBuiltinDeclaration,
+        ParsedContents,
+        ParsedProgram,
+        parsed_contents
     ../ids:
         ConstantId,
         FunctionId,
@@ -40,7 +51,9 @@ import:
         function_number,
         inventory_constants,
         inventory_functions,
+        inventory_records,
         inventory_unions,
+        record_number,
         union_number,
         variant_number,
         variant_owner
@@ -75,9 +88,10 @@ import:
         namespace_rejection,
         signature_error
     ./model:
-        TypeRef(ParameterType, IntegerType),
+        TypeRef(ParameterType, IntegerType, NominalType),
         TypeUse,
         AcceptedTraits,
+        AggregateId(RecordAggregate),
         BindingDefinition,
         CheckedConstant,
         CheckedFunction,
@@ -89,6 +103,7 @@ import:
         CheckedVariant,
         FunctionElaboration(BodyNotReached),
         ImplementationHeader,
+        ConstantHeader,
         BodyOwner(
             DeclaredBody,
             InitializerBody,
@@ -338,7 +353,9 @@ private record AnalysisContents {
     -- names, and lexes an editor's text to the same ids.
     names: NameTable,
     -- Per-function permission summaries for whole-library audit and LSP hover.
-    permissions: List[FunctionPermissionSummary]
+    permissions: List[FunctionPermissionSummary],
+    -- Deduplicated concrete declarations targeted by `mock` in this build.
+    mocked_declarations: List[FunctionId]
 }
 
 
@@ -349,7 +366,11 @@ union Analysis:
 private fixed record AnalysisOptions {
     whole_library: Bool,
     collect_uses: Bool,
-    for_completion: Bool
+    for_completion: Bool,
+    -- True for editor `analyze` / `analyze_completion`, which treat a root
+    -- declaring `TESTS: TestSuite` (public or private) as `TestSuiteBuild`.
+    -- False for `check`, which strictly enforces `parsed.compilation_mode`.
+    allow_root_test_suite: Bool
 }
 
 
@@ -491,6 +512,58 @@ private pure func race_safe_resource_functions(parsed: ParsedContents) -> List[F
         functions
 
 
+-- Semantic LSP test-file detection: checks the root module's constant headers
+-- for a `TESTS` declaration (public or private, matching `assemble.brp`) whose
+-- resolved nominal record is stdlib `test.TestSuite` (never a filename rule).
+private pure func root_declares_test_suite(
+    parsed: ParsedContents,
+    headers: List[ConstantHeader]
+) -> Bool:
+    var found: Bool = False
+
+    for row in parsed.declarations.inventory_constants():
+        if row.declaration.module == root_module_id():
+            if parsed.names.name_spelling(row.declaration.name.id) == Some("TESTS"):
+                match headers.get(row.id.constant_number()):
+                    Some(header):
+                        match header.annotation.value_type:
+                            NominalType(RecordAggregate(record_id), []):
+                                match (
+                                    parsed.declarations
+                                        .inventory_records()
+                                        .get(record_id.record_number())
+                                ):
+                                    Some(rec_row):
+                                        is_suite_name = (
+                                            parsed.names.name_spelling(
+                                                rec_row.declaration.type_name.id
+                                            )
+                                            == Some("TestSuite")
+                                        )
+
+                                        is_test_lib: Bool = match (parsed.modules.get(
+                                            rec_row.declaration.module.module_number()
+                                        )):
+                                            Some(mod_row):
+                                                (mod_row.role == LibraryModule).and(
+                                                    mod_row.stem.stem_text() == "test"
+                                                )
+                                            None:
+                                                False
+
+                                        if is_suite_name.and(is_test_lib):
+                                            found = True
+                                            break
+                                    None:
+                                        void
+                            _:
+                                void
+                    None:
+                        void
+
+    found
+
+
 -- Setting `collect_uses = False` leaves `Analysis.uses` and per-function
 -- `type_parameter_spans` empty and must only be used by callers that discard
 -- `Analysis` (`check`, `analyze_completion`).
@@ -612,12 +685,22 @@ private pure func analyze_program(
     else:
         None
 
+    effective_mode: CompilationMode = match parsed.compilation_mode:
+        TestSuiteBuild:
+            TestSuiteBuild
+        ApplicationBuild:
+            if options.allow_root_test_suite.and(root_declares_test_suite(parsed, headers)):
+                TestSuiteBuild
+            else:
+                ApplicationBuild
+
     functions ?= signatures.functions
         .resolve_functions(
             parsed.modules,
             options.whole_library,
             options.collect_uses,
             options.for_completion,
+            effective_mode == TestSuiteBuild,
             type_declarations,
             callable_facts,
             parsed.declarations,
@@ -662,6 +745,7 @@ private pure func analyze_program(
 
     permission_summaries ?= parsed
         .check_permissions(
+            effective_mode,
             final.final_traits(),
             callable_facts,
             functions,
@@ -706,7 +790,8 @@ private pure func analyze_program(
             builtin_types = parsed.builtin_types,
             namespace = namespace,
             names = parsed.names,
-            permissions = permission_summaries
+            permissions = permission_summaries,
+            mocked_declarations = erased.mocked_declarations
         })
     )
 
@@ -728,7 +813,12 @@ private pure func failed(
 
 
 pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({ whole_library = False, collect_uses = True, for_completion = False })
+    program.analyze_program({
+        whole_library = False,
+        collect_uses = True,
+        for_completion = False,
+        allow_root_test_suite = True
+    })
 
 
 -- What checking knew at the completion hole of a probe's root. Every
@@ -738,7 +828,8 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
     match program.analyze_program({
         whole_library = False,
         collect_uses = False,
-        for_completion = True
+        for_completion = True,
+        allow_root_test_suite = True
     }):
         Err(failure):
             contents = match failure:
@@ -756,7 +847,12 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
 -- library error appears without a program that uses it. `make -C blorp test`
 -- runs it over the whole standard library.
 pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
-    program.analyze_program({ whole_library = True, collect_uses = True, for_completion = False })
+    program.analyze_program({
+        whole_library = True,
+        collect_uses = True,
+        for_completion = False,
+        allow_root_test_suite = False
+    })
 
 
 -- Every name used in the analysed program's source, in no promised order. A
@@ -937,7 +1033,8 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
     analysis ?= program.analyze_program({
         whole_library = False,
         collect_uses = False,
-        for_completion = False
+        for_completion = False,
+        allow_root_test_suite = False
     })
 
     match analysis:
@@ -954,7 +1051,8 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
                                 lambdas = contents.lambdas,
                                 constants = contents.constants,
                                 designated = contents.designated,
-                                entrypoint = entrypoint
+                                entrypoint = entrypoint,
+                                mocked_declarations = contents.mocked_declarations
                             },
                             parsed = program
                         })

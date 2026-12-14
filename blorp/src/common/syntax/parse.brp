@@ -59,6 +59,7 @@ import:
             NegationExpression,
             LambdaExpression,
             PermissionExpression,
+            MockExpression,
             IfExpression,
             MatchExpression,
             FirstExpression,
@@ -115,6 +116,7 @@ import:
             AsKeyword,
             AllowKeyword,
             DisallowKeyword,
+            MockKeyword,
             ForeignKeyword,
             ResourceKeyword,
             ScopedKeyword,
@@ -135,6 +137,15 @@ import:
             DeclaredRuntimeScheduler
         ),
         ParsedPermissionBlock,
+        ParsedMockBinding,
+        ParsedMockBlock,
+        ParsedMockTarget(
+            UnqualifiedMockTarget,
+            QualifiedMockTarget,
+            MockTargetNameHole,
+            MockTargetMemberHole
+        ),
+        mock_target_span,
         PermissionScopeKind(AllowScope, DisallowScope),
         WrittenPermission,
         ParsedBuiltinTypeDeclaration,
@@ -2864,6 +2875,11 @@ private pure func consume_operand(start: ParserState) -> Result[ParsedValue, Dia
                         .as_nested_value()
                         .consume_permission_block()
                         .resume_context(start.context, start.enclosure)
+                KeywordToken(MockKeyword):
+                    start
+                        .as_nested_value()
+                        .consume_mock_block()
+                        .resume_context(start.context, start.enclosure)
                 KeywordToken(DetachKeyword):
                     Err(
                         expected_syntax(
@@ -2945,6 +2961,12 @@ private pure func as_nested_value(state: ParserState) -> ParserState:
 private pure func at_permission_block(state: ParserState) -> Bool:
     match state.current_keyword():
         Some(AllowKeyword) | Some(DisallowKeyword): True
+        _: False
+
+
+private pure func at_mock_block(state: ParserState) -> Bool:
+    match state.current_keyword():
+        Some(MockKeyword): True
         _: False
 
 
@@ -3262,6 +3284,359 @@ private pure func consume_permission_block(start: ParserState) -> Result[ParsedV
         ending = BlockEnding,
         owed = 0
     })
+
+
+private record ParsedMockTargetResult {
+    target: ParsedMockTarget,
+    is_hole: Bool,
+    next: ParserState
+}
+
+
+private pure func consume_mock_target(
+    state: ParserState
+) -> Result[ParsedMockTargetResult, Diagnostic]:
+    match state.current_token():
+        Some(token):
+            match token.kind:
+                CompletionHoleToken:
+                    Ok({
+                        target = MockTargetNameHole(token.span),
+                        is_hole = True,
+                        next = state.shifted(1)
+                    })
+                _:
+                    match state.consume_used_name("expected a function name to mock"):
+                        Err(error):
+                            Err(error)
+                        Ok(first):
+                            if first.next.at_dot():
+                                after_dot = first.next.shifted(1)
+
+                                match after_dot.current_token():
+                                    Some(member_token):
+                                        match member_token.kind:
+                                            CompletionHoleToken:
+                                                Ok({
+                                                    target = MockTargetMemberHole(
+                                                        first.name,
+                                                        member_token.span
+                                                    ),
+                                                    is_hole = True,
+                                                    next = after_dot.shifted(1)
+                                                })
+                                            _:
+                                                match after_dot.consume_used_name(
+                                                    "expected a function name after `.`"
+                                                ):
+                                                    Err(error):
+                                                        Err(error)
+                                                    Ok(member):
+                                                        Ok({
+                                                            target = QualifiedMockTarget({
+                                                                module = first.name,
+                                                                name = member.name
+                                                            }),
+                                                            is_hole = False,
+                                                            next = member.next
+                                                        })
+                                    None:
+                                        Err(
+                                            expected_syntax(
+                                                after_dot,
+                                                "expected a function name after `.`",
+                                                IDENTIFIER_HELP
+                                            )
+                                        )
+                            else:
+                                Ok({
+                                    target = UnqualifiedMockTarget(first.name),
+                                    is_hole = False,
+                                    next = first.next
+                                })
+        None:
+            Err(expected_syntax(state, "expected a function name to mock", IDENTIFIER_HELP))
+
+
+private pure func synthetic_hole_replacement(span: Span) -> ValueExpression:
+    { base = VoidExpression, base_span = span, applications = [], parentheses = [], span = span }
+
+
+private pure func finish_mock_binding_item(
+    parsed_target: ParsedMockTargetResult,
+    target_span: Span,
+    allow_multiline: Bool,
+    outer_context: StatementContext
+) -> Result[ParsedItem[ParsedMockBinding], Diagnostic]:
+    after_equals ?= parsed_target.next.expect(
+        parsed_target.next.at_equals(),
+        "expected `=` after mock target",
+        "write `mock target = replacement:`"
+    )
+
+    replacement ?= after_equals
+        .as_nested_value()
+        .with_header(allow_multiline.not())
+        .consume_value()
+        .resume_context(outer_context, after_equals.enclosure)
+
+    if (
+        allow_multiline
+            .not()
+            .and(
+                replacement
+                    .inline()
+                    .not()
+                    .or(replacement.owed > 0)
+            )
+    ):
+        Err(
+            diagnostic(
+                replacement.body.span,
+                "multi-line mock bindings must be wrapped in parentheses",
+                "wrap the mock bindings in parentheses: `mock (...):`"
+            )
+        )
+    else:
+        Ok({
+            item = {
+                target = parsed_target.target,
+                replacement = replacement.body,
+                span = { target_span | end = replacement.body.span.end }
+            },
+            next = replacement.next
+        })
+
+
+private pure func consume_mock_binding_item(
+    allow_multiline: Bool,
+    state: ParserState
+) -> Result[ParsedItem[ParsedMockBinding], Diagnostic]:
+    parsed_target ?= state.consume_mock_target()
+    target_span = parsed_target.target.mock_target_span()
+
+    if parsed_target.is_hole.and(
+        parsed_target.next
+            .at_equals()
+            .not()
+    ):
+        Ok({
+            item = {
+                target = parsed_target.target,
+                replacement = synthetic_hole_replacement(target_span),
+                span = target_span
+            },
+            next = parsed_target.next
+        })
+    else:
+        finish_mock_binding_item(parsed_target, target_span, allow_multiline, state.context)
+
+
+private pure func consume_inline_mock_bindings(
+    state: ParserState,
+    bindings: List[ParsedMockBinding]
+) -> Result[ParsedList[ParsedMockBinding], Diagnostic]:
+    parsed ?= consume_mock_binding_item(False, state)
+    gathered = bindings.append(parsed.item)
+
+    if parsed.next.at_comma():
+        comma_span = parsed.next.parser_span()
+        after_comma = parsed.next.shifted(1)
+
+        if (
+            after_comma
+                .at_colon()
+                .or(after_comma.at_newline())
+        ):
+            Err(
+                diagnostic(
+                    comma_span,
+                    "unparenthesized `mock` does not allow a trailing comma",
+                    "remove the trailing `,`, or wrap the bindings in parentheses: `mock (...):`"
+                )
+            )
+        else:
+            after_comma.consume_inline_mock_bindings(gathered)
+    else:
+        Ok({ items = gathered, next = parsed.next })
+
+
+private pure func binding_has_target_hole(binding: ParsedMockBinding) -> Bool:
+    match binding.target:
+        MockTargetNameHole(_) | MockTargetMemberHole(_, _): True
+        UnqualifiedMockTarget(_) | QualifiedMockTarget(_): False
+
+
+private record ParsedMockHeader {
+    bindings: List[ParsedMockBinding],
+    close_paren: Option[Int],
+    next: ParserState
+}
+
+
+private pure func finish_mock_block(
+    keyword: Span,
+    header: ParsedMockHeader
+) -> Result[ParsedValue, Diagnostic]:
+    header_end = header.next.parser_span().end
+
+    after_colon ?= header.next.expect(
+        header.next.at_colon(),
+        "expected `:` after mock bindings",
+        "end the `mock` header with `:`, or wrap inline lambdas in parentheses: `mock (...):`"
+    )
+
+    after_newline ?= after_colon.expect(
+        after_colon.at_newline(),
+        "`mock` blocks must be indented on the next line",
+        "put the body on an indented line under `mock ...:`"
+    )
+
+    opened ?= after_newline.expect(
+        after_newline.at_indent(),
+        INDENTED_BLOCK_MESSAGE,
+        INDENTED_BLOCK_HELP
+    )
+
+    body ?= opened
+        .with_header(False)
+        .consume_block()
+
+    span = { keyword | end = body.block.span.end }
+
+    form: ParsedMockBlock = {
+        bindings = header.bindings,
+        close_paren = header.close_paren,
+        body = body.block,
+        header_end = header_end,
+        span = span
+    }
+
+    Ok({
+        body = {
+            base = MockExpression(form),
+            base_span = span,
+            applications = [],
+            parentheses = [],
+            span = span
+        },
+        next = body.next,
+        ending = BlockEnding,
+        owed = 0
+    })
+
+
+-- Preserves `FunctionBody` (so top-level `mock` admits `?=`); callers in
+-- nested value positions enter via `as_nested_value` or `as_value_position`.
+private pure func consume_mock_block(start: ParserState) -> Result[ParsedValue, Diagnostic]:
+    keyword = start.parser_span()
+    after_keyword = start.shifted(1)
+
+    header: ParsedMockHeader ?= if after_keyword.at_left_paren():
+        inside = after_keyword
+            .shifted(1)
+            .with_enclosure(Bracketed)
+
+        if inside.at_right_paren():
+            Err(
+                diagnostic(
+                    keyword,
+                    "`mock` requires at least one binding",
+                    "list one or more `target = replacement` bindings, such as `mock send = fake_send:`"
+                )
+            )
+        else:
+            match inside.consume_parenthesized_items(
+                [],
+                pure func(
+                    _: Int,
+                    item_state: ParserState
+                ) -> Result[ParsedItem[ParsedMockBinding], Diagnostic]:
+                    consume_mock_binding_item(True, item_state)
+            ):
+                Err(error):
+                    Err(error)
+                Ok(listed):
+                    if (
+                        listed.items
+                            .any(binding_has_target_hole)
+                            .and(
+                                listed.next
+                                    .at_right_paren()
+                                    .not()
+                            )
+                    ):
+                        Ok({
+                            bindings = listed.items,
+                            close_paren = Some(listed.next.parser_span().start),
+                            next = listed.next.with_enclosure(start.enclosure)
+                        })
+                    else:
+                        close_span = listed.next.parser_span()
+
+                        match listed.next.expect(
+                            listed.next.at_right_paren(),
+                            "expected `)` after mock bindings",
+                            "separate mock bindings with `,` and close with `):`"
+                        ):
+                            Err(error):
+                                Err(error)
+                            Ok(closed):
+                                Ok({
+                                    bindings = listed.items,
+                                    close_paren = Some(close_span.start),
+                                    next = closed.with_enclosure(start.enclosure)
+                                })
+    else if (
+        after_keyword
+            .at_colon()
+            .or(after_keyword.at_newline())
+    ):
+        Err(
+            diagnostic(
+                keyword,
+                "`mock` requires at least one binding",
+                "list one or more `target = replacement` bindings, such as `mock send = fake_send:`"
+            )
+        )
+    else:
+        match after_keyword.consume_inline_mock_bindings([]):
+            Err(error): Err(error)
+            Ok(listed): Ok({ bindings = listed.items, close_paren = None, next = listed.next })
+
+    if (
+        header.bindings
+            .any(binding_has_target_hole)
+            .and(
+                header.next
+                    .at_colon()
+                    .not()
+            )
+    ):
+        hole_span = { keyword | end = header.next.parser_span().end }
+
+        hole_form: ParsedMockBlock = {
+            bindings = header.bindings,
+            close_paren = header.close_paren,
+            body = { statements = [], value = None, span = hole_span },
+            header_end = hole_span.end,
+            span = hole_span
+        }
+
+        Ok({
+            body = {
+                base = MockExpression(hole_form),
+                base_span = hole_span,
+                applications = [],
+                parentheses = [],
+                span = hole_span
+            },
+            next = header.next,
+            ending = InlineEnding,
+            owed = 0
+        })
+    else:
+        finish_mock_block(keyword, header)
 
 
 -- The operand's caller's context returns once its value is read.
@@ -4836,6 +5211,11 @@ private pure func consume_initializer_value(state: ParserState) -> Result[Parsed
             .as_value_position()
             .consume_permission_block()
             .resume_context(state.context, state.enclosure)
+    else if state.at_mock_block():
+        state
+            .as_value_position()
+            .consume_mock_block()
+            .resume_context(state.context, state.enclosure)
     else:
         state.consume_value()
 
@@ -5328,6 +5708,8 @@ private pure func consume_loop_control_or_value_line(
                 state.consume_match_value()
             else if state.at_permission_block():
                 state.consume_permission_block()
+            else if state.at_mock_block():
+                state.consume_mock_block()
             else:
                 state.consume_value()
 
@@ -5717,8 +6099,8 @@ private pure func consume_loop_control(
             Err(
                 expected_syntax(
                     state,
-                    "`${word}` cannot be used inside an `if`, `match`, `allow`, or `disallow` used as a value",
-                    "write the `if`, `match`, `allow`, or `disallow` as a statement on its own line, or move `${word}` out of it"
+                    "`${word}` cannot be used inside an `if`, `match`, `allow`, `disallow`, or `mock` used as a value",
+                    "write the `if`, `match`, `allow`, `disallow`, or `mock` as a statement on its own line, or move `${word}` out of it"
                 )
             )
         ConcurrentTask:

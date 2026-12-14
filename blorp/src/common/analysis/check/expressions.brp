@@ -67,6 +67,7 @@ import:
             FirstExpression,
             LambdaExpression,
             PermissionExpression,
+            MockExpression,
             CompletionNameHole
         ),
         Purity(Pure, Impure),
@@ -99,7 +100,7 @@ import:
         OfferedValue(OfferedMethod, OfferedFunction, OfferedConstant, OfferedConstructor),
         Namespace
     ./callables:
-        CallbackOwner(DeclaredCallee, UndeclaredCallee, VariantFieldCallee),
+        CallbackOwner(DeclaredCallee, UndeclaredCallee, VariantFieldCallee, MockTargetCallee),
         FunctionContract,
         method_id_contract,
         declared_id_contract,
@@ -173,13 +174,16 @@ import:
         CheckError,
         RecursionError(AnnotatedSelfCallback, GenericTailRecursionUnsupported),
         recursion_error,
-        ExpectedTypeSite(SourceAnnotation),
+        ExpectedTypeSite(SourceAnnotation, MockReplacement),
         CheckErrorKind(ConstructorRejection, RecordRejection),
         CallError(
             ImpureLambda,
             ImpureVariantLambda,
+            ImpureMockLambda,
+            ImpureMockReplacement,
             ImpureVariantCallback,
             LambdaArityMismatch,
+            MockLambdaArityMismatch,
             LambdaInputNeedsType,
             LambdaCallbackNeedsResult,
             LambdaResultNeedsType,
@@ -234,7 +238,8 @@ import:
             IfValue,
             MatchInExpression,
             PermissionInExpression,
-            FirstInExpression
+            FirstInExpression,
+            MockInExpression
         ),
         QualifiedError(BareModuleAlias, QualifiedNotOffered),
         qualified_error,
@@ -371,6 +376,8 @@ import:
         FunctionSignature,
         CheckedLambda,
         CheckedCapture,
+        BodyScopes,
+        NO_SCOPES,
         LambdaRow(CollectingLambda, CheckedLambdaRow),
         LambdaId,
         lambda_id,
@@ -466,7 +473,7 @@ record ResolvedBody {
     body: CheckedBody,
     lambdas: List[LambdaRow],
     uses: List[NameUse],
-    has_permission_scope: Bool
+    scopes: BodyScopes
 }
 
 
@@ -1249,13 +1256,25 @@ private pure func impure_callback(callee: ImpureCallee, owner: CallbackOwner) ->
         DeclaredCallee(function): ImpureDeclaredCallback(function, callee)
         UndeclaredCallee: ImpureCallback(callee)
         VariantFieldCallee(field): ImpureVariantCallback(field, callee)
+        MockTargetCallee(target): ImpureMockReplacement(target, Some(callee))
 
 
 -- A lambda with side effects given to a callable parameter owned by `owner`.
 private pure func impure_lambda(owner: CallbackOwner) -> CallError:
     match owner:
         VariantFieldCallee(field): ImpureVariantLambda(field)
+        MockTargetCallee(target): ImpureMockLambda(target)
         _: ImpureLambda
+
+
+private pure func lambda_arity_mismatch(
+    owner: CallbackOwner,
+    expected: Int,
+    actual: Int
+) -> CallError:
+    match owner:
+        MockTargetCallee(target): MockLambdaArityMismatch(target, expected, actual)
+        _: LambdaArityMismatch(expected, actual)
 
 
 -- Context can weaken outer purity; parameter/result equality stays exact.
@@ -1644,7 +1663,8 @@ private pure func name_hole_reached(
         NameFacts({
             locals = locals,
             namespace = context.namespace,
-            permission_scope = context.completion_scope
+            permission_scope = context.completion_scope,
+            in_test_suite = context.in_test_suite
         })
     )
 
@@ -1884,6 +1904,8 @@ private pure func plan_body_base(
             Err(unsupported_form(body.base_span, FirstInExpression))
         PermissionExpression(_):
             Err(unsupported_form(body.base_span, PermissionInExpression))
+        MockExpression(_):
+            Err(unsupported_form(body.base_span, MockInExpression))
         LambdaExpression(_):
             Ok(PlannedCallable(body, expectation))
         CompletionNameHole(hole):
@@ -2515,15 +2537,19 @@ private pure func elaborate_value(
     -- Whether any call in this expression targets `builtin("debug.log")`.
     var has_debug_log: Bool = False
 
-    var work: List[Option[ExpressionWork]] = [
-        Some(FinishRoot),
-        Some(
-            EnterExpression(
-                body,
-                constructor_type.map(pure func(value): value.inference_type([], 0))
-            )
-        )
-    ]
+    root_hint: Option[InferenceType] = constructor_type.map(
+        pure func(value): value.inference_type([], 0)
+    )
+
+    root_work: ExpressionWork = match result_context:
+        Some(expected_context):
+            match expected_context.expected.site:
+                MockReplacement(target): EnterCallable(body, root_hint, MockTargetCallee(target))
+                _: EnterExpression(body, root_hint)
+        None:
+            EnterExpression(body, root_hint)
+
+    var work: List[Option[ExpressionWork]] = [Some(FinishRoot), Some(root_work)]
 
     var work_count = 2
     var operands: List[Option[PendingValue]] = []
@@ -4539,7 +4565,7 @@ private pure func elaborate_value(
                                                                                                     admission.id.lambda_number(),
                                                                                                     CheckedLambdaRow(
                                                                                                         row,
-                                                                                                        resolved.has_permission_scope
+                                                                                                        resolved.scopes
                                                                                                     )
                                                                                                 )
 
@@ -5772,16 +5798,32 @@ pure func check_value(
     if value.value.value_type == expected:
         Ok(value)
     else:
-        Err(
-            value_error(
-                body.span,
-                ExpressionTypeMismatch({
-                    expected = expected,
-                    actual = { value_type = value.value.value_type, span = body.span },
-                    expected_site = site
-                })
-            )
-        )
+        match (site, expected, value.value.value_type):
+            (MockReplacement(target), CallableType(Pure, exp_params, exp_ret), CallableType(Impure, act_params, act_ret)):
+                if (exp_params == act_params).and(exp_ret == act_ret):
+                    Err(call_error(body.span, ImpureMockReplacement(target, None)))
+                else:
+                    Err(
+                        value_error(
+                            body.span,
+                            ExpressionTypeMismatch({
+                                expected = expected,
+                                actual = { value_type = value.value.value_type, span = body.span },
+                                expected_site = site
+                            })
+                        )
+                    )
+            _:
+                Err(
+                    value_error(
+                        body.span,
+                        ExpressionTypeMismatch({
+                            expected = expected,
+                            actual = { value_type = value.value.value_type, span = body.span },
+                            expected_site = site
+                        })
+                    )
+                )
 
 
 -- Stored calls read the same scoped binding as an ordinary data expression.
@@ -6483,7 +6525,7 @@ private pure func admit_contextual_lambda(
         Err(
             call_error(
                 written.span,
-                LambdaArityMismatch(shape.parameters.length(), written.parameters.length())
+                owner.lambda_arity_mismatch(shape.parameters.length(), written.parameters.length())
             )
         )
 
@@ -6840,7 +6882,7 @@ private pure func freeze_lambdas(
 
                                         complete = complete.set(
                                             admission.id.lambda_number(),
-                                            CheckedLambdaRow(published, False)
+                                            CheckedLambdaRow(published, NO_SCOPES)
                                         )
 
         if failure.is_some():

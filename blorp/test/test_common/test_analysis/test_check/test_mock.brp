@@ -1,0 +1,1492 @@
+---
+Comprehensive checker and permission-discharge tests for test-only stateless
+function mocking (`mock`):
+- placement rejections (ApplicationBuild incl. concurrent:, LibraryModule,
+  PackageModule, pure func / pure lambda / pure concurrent: task, constant,
+  expression / if condition / for header, value block without final value,
+  @tail_recursive self-call inside mock)
+- target rejections (unknown + UFCS receiver hint, debug.log, Option.Some,
+  bare module alias, local, callable parameter, constant, bare variant, type,
+  generic, trait method, string.append_int RuntimeTarget, resource/scoped
+  parameter, impure-callable return, duplicate target + PreviousMockTarget
+  note, direct self-replacement)
+- replacement diagnostics (impure lambda, impure user/readonly/local
+  replacement, wrong lambda arity, type mismatch — asserting dedicated mock
+  wording with no callback/for-loop leakage)
+- positive features (inferred inline pure lambdas, Void-tail, generic/Ok
+  replacements, interleaved allow/mock + ?=, setup evaluated in outer scope)
+- transitive permission discharge & soundness counterexamples (direct/
+  transitive/sibling + trace, S4 discharged allow not blamed, HOF callbacks,
+  mutual recursion, full & partial internal_allows, B3 ScopedTo / deferred
+  closure / generic trait inside allow, B2 returned callable / ?= Err escape /
+  polymorphic wrapper activation, nested mock escape)
+---
+import:
+    bool: and, not
+    files/create_directory: create_directories
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: write_text
+    path: Path, join, parent, to_path
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages, PackagesDirectory),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources,
+        load_test_program_with_sources
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/source: SourceFile
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/text_search: find_text
+
+
+private LIBRARY_ROOT: String = "blorp/standard_library"
+
+private ROOT: String = "blorp/build/mock_check_tests/test_suite.brp"
+
+private APP_ROOT: String = "blorp/build/mock_check_tests/app.brp"
+
+
+private func check_app(source: String, extra: List[SourceFile]) -> Result[Void, String]:
+    allow FileRead, Environment:
+        overrides = [{ path = APP_ROOT, contents = source }].concat(extra)
+
+        match load_program_with_sources(
+            APP_ROOT,
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            overrides,
+            None
+        ):
+            Err(LoadingFailed(failure)):
+                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+            Err(_):
+                Err("source load rejected")
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): Ok(void)
+                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func check_test(source: String, extra: List[SourceFile]) -> Result[Void, String]:
+    allow FileRead, Environment:
+        overrides = [{ path = ROOT, contents = source }].concat(extra)
+
+        match load_test_program_with_sources(
+            ROOT,
+            [],
+            LibraryDirectory(LIBRARY_ROOT),
+            NoPackages,
+            overrides
+        ):
+            Err(LoadingFailed(failure)):
+                Err(failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic()))
+            Err(_):
+                Err("source load rejected")
+            Ok(loaded):
+                match check(loaded.program):
+                    Ok(_): Ok(void)
+                    Err(failure): Err(loaded.sources.render_diagnostics(failure.render_failure()))
+
+
+private func check_test_with_pkg(source: String, pkg_source: String) -> Result[Void, String]:
+    allow FileRead, FileWrite, Environment:
+        match "/tmp".to_path():
+            Err(_):
+                Err("invalid /tmp path")
+            Ok(tmp_root):
+                outcome: Result[Result[Void, String], String] = with_temporary_directory(
+                    tmp_root,
+                    "blorp-mock-pkg-",
+                    func(dir: Path) -> Result[Result[Void, String], String]:
+                        pkgs = match "pkgs".to_path():
+                            Ok(leaf): dir.join(leaf)
+                            Err(_): dir
+
+                        pkg_file = match "demo/src/demo.brp".to_path():
+                            Ok(leaf): pkgs.join(leaf)
+                            Err(_): pkgs
+
+                        match create_directories(pkg_file.parent()):
+                            Err(_):
+                                Err("create_directories failed")
+                            Ok(_):
+                                match write_text(pkg_file, pkg_source):
+                                    Err(_):
+                                        Err("write_text failed")
+                                    Ok(_):
+                                        root_file = match "test_suite.brp".to_path():
+                                            Ok(leaf):
+                                                dir
+                                                    .join(leaf)
+                                                    .to_string()
+                                            Err(_):
+                                                ROOT
+
+                                        overrides: List[SourceFile] = [
+                                            { path = root_file, contents = source },
+                                            { path = pkg_file.to_string(), contents = pkg_source }
+                                        ]
+
+                                        result: Result[Void, String] = match load_test_program_with_sources(
+                                            root_file,
+                                            [],
+                                            LibraryDirectory(LIBRARY_ROOT),
+                                            PackagesDirectory(pkgs.to_string()),
+                                            overrides
+                                        ):
+                                            Err(LoadingFailed(failure)):
+                                                Err(
+                                                    failure.sources.render_diagnostics(
+                                                        failure.diagnostic.singleton_diagnostic()
+                                                    )
+                                                )
+                                            Err(_):
+                                                Err("source load rejected")
+                                            Ok(loaded):
+                                                match check(loaded.program):
+                                                    Ok(_):
+                                                        Ok(void)
+                                                    Err(failure):
+                                                        Err(
+                                                            loaded.sources.render_diagnostics(
+                                                                failure.render_failure()
+                                                            )
+                                                        )
+
+                                        Ok(result)
+                    ,
+                    pure func(_: TemporaryDirectoryError) -> String: "temp dir failed"
+                )
+
+                match outcome:
+                    Ok(inner): inner
+                    Err(msg): Err(msg)
+
+
+private func accepts_test(source: String, extra: List[SourceFile]) -> Bool:
+    match check_test(source, extra):
+        Ok(_):
+            True
+        Err(rendered):
+            allow Console:
+                print_error("unexpectedly rejected:\n${rendered}")
+
+            False
+
+
+private func check_rejects(
+    outcome: Result[Void, String],
+    expected_parts: List[String],
+    forbidden_parts: List[String]
+) -> Bool:
+    match outcome:
+        Ok(_):
+            allow Console:
+                print_error("unexpectedly accepted")
+
+            False
+        Err(rendered):
+            var ok: Bool = True
+
+            for part in expected_parts:
+                if find_text(rendered, part, 0).is_none():
+                    allow Console:
+                        print_error("missing [${part}] in:\n${rendered}")
+
+                    ok = False
+
+            for part in forbidden_parts:
+                if find_text(rendered, part, 0).is_some():
+                    allow Console:
+                        print_error("unexpectedly found [${part}] in:\n${rendered}")
+
+                    ok = False
+
+            ok
+
+
+private func rejects_test(source: String, expected_parts: List[String]) -> Bool:
+    check_rejects(check_test(source, []), expected_parts, [])
+
+
+private func rejects_test_strict(
+    source: String,
+    expected_parts: List[String],
+    forbidden_parts: List[String]
+) -> Bool:
+    check_rejects(check_test(source, []), expected_parts, forbidden_parts)
+
+
+private pure func suite_file(body: String) -> String:
+    "import:\n    test: TestSuite\n${body}\nTESTS: TestSuite = {\n    description = \"mock\",\n    tests = [(\"t\", test_case)]\n}\n"
+
+
+-- 1. Placement rejections
+
+func test_mock_rejected_in_application_builds_and_readonly_modules() -> Bool:
+    app_direct =
+        |pure func f(x: Int) -> Int:
+        |    x + 1
+        |func main() -> Int:
+        |    mock f = pure func(x): x:
+        |        f(1)
+        |
+
+    app_concurrent =
+        |pure func f(x: Int) -> Int:
+        |    x + 1
+        |func main() -> Int:
+        |    concurrent:
+        |        a = mock f = pure func(x): x:
+        |            f(1)
+        |        b = f(2)
+        |    a + b
+        |
+
+    lib_src =
+        |import:
+        |    _base: Int
+        |pure func f(x: Int) -> Int:
+        |    x
+        |func bad() -> Int:
+        |    mock f = pure func(x): x + 1:
+        |        f(1)
+        |
+
+    lib_root =
+        |import:
+        |    test: TestSuite
+        |    test_mock_lib: bad
+        |func test_case() -> Bool:
+        |    bad() == 2
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    pkg_src =
+        |pure func f(x: Int) -> Int:
+        |    x
+        |func bad() -> Int:
+        |    mock f = pure func(x): x + 1:
+        |        f(1)
+        |
+
+    pkg_root =
+        |import:
+        |    test: TestSuite
+        |    demo: bad
+        |func test_case() -> Bool:
+        |    bad() == 2
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            check_rejects(
+                check_app(app_direct, []),
+                [
+                    "4:5: error: `mock` blocks are only allowed in test builds",
+                    "help: move this `mock` block into a test file compiled with `blorp compile --test-suite`, or pass a function parameter in production code"
+                ],
+                []
+            ),
+            check_rejects(
+                check_app(app_concurrent, []),
+                [
+                    "5:13: error: `mock` blocks are only allowed in test builds",
+                    "blorp compile --test-suite"
+                ],
+                []
+            )
+        ),
+        and(
+            check_rejects(
+                check_test(lib_root, [
+                    { path = "${LIBRARY_ROOT}/test_mock_lib.brp", contents = lib_src }
+                ]),
+                [
+                    "6:5: error: library modules cannot use `mock`",
+                    "help: remove `mock`; only test suites may mock functions"
+                ],
+                []
+            ),
+            check_rejects(
+                check_test_with_pkg(pkg_root, pkg_src),
+                [
+                    "4:5: error: package modules cannot use `mock`",
+                    "help: move `mock` into a test file compiled with `blorp compile --test-suite`"
+                ],
+                []
+            )
+        )
+    )
+
+
+func test_mock_rejected_in_pure_bodies_constants_expressions_and_tail_recursive() -> Bool:
+    pure_fn = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\npure func bad() -> Int:\n    mock f = pure func(x): x:\n        f(1)\nfunc test_case() -> Bool:\n    bad() == 1\n"
+    )
+
+    pure_lam = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    g: pure () -> Int = pure func() -> Int:\n        mock f = pure func(x): x:\n            f(1)\n    g() == 1\n"
+    )
+
+    pure_task = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\npure func bad() -> Int:\n    concurrent:\n        a = mock f = pure func(x): x:\n            f(1)\n        b = f(2)\n    a + b\nfunc test_case() -> Bool:\n    bad() == 3\n"
+    )
+
+    in_const = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\nX: Int = mock f = pure func(x): x:\n    f(1)\nfunc test_case() -> Bool:\n    X == 1\n"
+    )
+
+    in_expr = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    x = 1 + (\n        mock f = pure func(x): x:\n            f(1)\n    )\n    x == 2\n"
+    )
+
+    in_if_cond = suite_file(
+        "pure func f(x: Int) -> Bool:\n    x == 0\nfunc test_case() -> Bool:\n    if mock f = pure func(x): True:\n        f(1)\n    :\n        True\n    else:\n        False\n"
+    )
+
+    in_for_header = suite_file(
+        "pure func f() -> List[Int]:\n    [1]\nfunc test_case() -> Bool:\n    for x in mock f = pure func(): [2]:\n        f()\n    :\n        void\n    True\n"
+    )
+
+    no_value = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    x = mock f = pure func(x): x:\n        y = f(1)\n    x == 1\n"
+    )
+
+    tail_rec = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\n@tail_recursive\nfunc countdown(n: Int) -> Int:\n    if n <= 0:\n        0\n    else:\n        mock f = pure func(x): x:\n            countdown(n - 1)\nfunc test_case() -> Bool:\n    countdown(2) == 0\n"
+    )
+
+    and(
+        and(
+            and(
+                rejects_test(pure_fn, [
+                    "error: `mock` cannot be used in a pure function",
+                    "help: remove `pure`, or remove `mock`"
+                ]),
+                rejects_test(pure_lam, [
+                    "error: `mock` cannot be used in a pure lambda",
+                    "help: remove `pure`, or remove `mock`"
+                ])
+            ),
+            and(
+                rejects_test(pure_task, [
+                    "error: `mock` cannot be used in a `pure` `concurrent:` task",
+                    "help: move `mock` outside the `concurrent:` block, or call it from an impure function"
+                ]),
+                rejects_test(in_const, [
+                    "error: `mock` cannot be used in a constant initializer",
+                    "help: move the `mock` block into a test function body"
+                ])
+            )
+        ),
+        and(
+            and(
+                rejects_test(in_expr, [
+                    "error: a `mock` block cannot appear inside another expression"
+                ]),
+                rejects_test(in_if_cond, [
+                    "error: a `mock` block cannot appear inside another expression"
+                ])
+            ),
+            and(
+                and(
+                    rejects_test(in_for_header, [
+                        "error: a `mock` block cannot appear inside another expression"
+                    ]),
+                    rejects_test(no_value, [
+                        "error: this `mock` block has no final expression",
+                        "help: end the block with a value expression, or use it as a statement on its own line"
+                    ])
+                ),
+                rejects_test(tail_rec, ["error: recursive call is not in tail position"])
+            )
+        )
+    )
+
+
+-- 2. Target rejections
+
+func test_mock_target_validation_rejections() -> Bool:
+    unknown_plain = suite_file(
+        "func test_case() -> Bool:\n    mock nonexistent = pure func(): 1:\n        True\n"
+    )
+
+    unknown_ufcs =
+        |import:
+        |    test: TestSuite
+        |    list: List methods
+        |func test_case() -> Bool:
+        |    mock is_empty = pure func(xs: List[Int]): True:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    debug_log_generic = suite_file(
+        "func test_case() -> Bool:\n    mock debug.log = pure func(x: Int): x:\n        True\n"
+    )
+
+    option_some = suite_file(
+        "func test_case() -> Bool:\n    mock Option.Some = pure func(x: Int): Some(x):\n        True\n"
+    )
+
+    bare_alias =
+        |import:
+        |    test: TestSuite
+        |    files/read as fread
+        |func test_case() -> Bool:
+        |    mock fread = pure func(): 1:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    local_target = suite_file(
+        "func test_case() -> Bool:\n    f = pure func(x: Int) -> Int: x\n    mock f = pure func(x: Int): x + 1:\n        True\n"
+    )
+
+    param_target = suite_file(
+        "func helper(cb: (Int) -> Int) -> Bool:\n    mock cb = pure func(x): x:\n        True\nfunc test_case() -> Bool:\n    helper(pure func(x): x)\n"
+    )
+
+    const_target = suite_file(
+        "C: Int = 5\nfunc test_case() -> Bool:\n    mock C = pure func(): 1:\n        True\n"
+    )
+
+    variant_target = suite_file(
+        "func test_case() -> Bool:\n    mock Some = pure func(x: Int): Some(x):\n        True\n"
+    )
+
+    generic_target = suite_file(
+        "pure func id(x: t) -> t:\n    x\nfunc test_case() -> Bool:\n    mock id = pure func(x: Int): x:\n        True\n"
+    )
+
+    trait_target = suite_file(
+        "trait Greeter:\n    pure func greet(self: Self) -> String\nfunc test_case() -> Bool:\n    mock greet = pure func(x: Int): \"hi\":\n        True\n"
+    )
+
+    runtime_target =
+        |import:
+        |    test: TestSuite
+        |    string: append_int
+        |func test_case() -> Bool:
+        |    mock append_int = pure func(s: String, n: Int): s:
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    scoped_target = suite_file(
+        "func with_cb(cb: scoped () -> Int) -> Int:\n    cb()\nfunc test_case() -> Bool:\n    mock with_cb = pure func(cb): 1:\n        True\n"
+    )
+
+    resource_target = suite_file(
+        "resource union Token:\n    private Underlying(Int)\nfunc use_tok(t: Token) -> Int:\n    0\nfunc test_case() -> Bool:\n    mock use_tok = pure func(t): 1:\n        True\n"
+    )
+
+    impure_ret_target = suite_file(
+        "func make_cb() -> () -> Void:\n    func(): void\nfunc test_case() -> Bool:\n    mock make_cb = pure func(): pure func(): void:\n        True\n"
+    )
+
+    dup_target =
+        |import:
+        |    test: TestSuite
+        |    files/read as fread: read_text
+        |func test_case() -> Bool:
+        |    mock read_text = pure func(p): Ok("a"), fread.read_text = pure func(p): Ok("b"):
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    self_pure = suite_file(
+        "pure func f(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock f = f:\n        True\n"
+    )
+
+    self_impure = suite_file(
+        "func f(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock f = f:\n        True\n"
+    )
+
+    g1 = and(
+        and(
+            rejects_test(unknown_plain, ["error: unknown function `nonexistent` in `mock` target"]),
+            rejects_test(unknown_ufcs, [
+                "error: unknown function `is_empty` in `mock` target",
+                "only in scope as a receiver method"
+            ])
+        ),
+        and(
+            rejects_test(debug_log_generic, ["error: cannot mock generic function `debug.log`"]),
+            rejects_test_strict(option_some, ["error: cannot mock union variant `Some`"], [
+                "unknown module alias"
+            ])
+        )
+    )
+
+    g2 = and(
+        and(
+            rejects_test(bare_alias, [
+                "error: `fread` is a module alias, not a function",
+                "mock fread.func_name"
+            ]),
+            rejects_test(local_target, ["error: cannot mock local binding `f`"])
+        ),
+        and(
+            rejects_test(param_target, ["error: cannot mock callable parameter `cb`"]),
+            rejects_test(const_target, ["error: cannot mock constant `C`"])
+        )
+    )
+
+    g3 = and(
+        and(
+            rejects_test(variant_target, ["error: cannot mock union variant `Some`"]),
+            rejects_test(generic_target, ["error: cannot mock generic function `id`"])
+        ),
+        and(
+            rejects_test(trait_target, ["error: cannot mock trait method `Greeter.greet`"]),
+            rejects_test(runtime_target, [
+                "error: cannot mock built-in update function `string.append_int`"
+            ])
+        )
+    )
+
+    g4 = and(
+        and(
+            rejects_test(scoped_target, [
+                "error: cannot mock `with_cb` because it takes a `scoped` parameter"
+            ]),
+            rejects_test(resource_target, [
+                "error: cannot mock `use_tok` because it takes a `resource` parameter"
+            ])
+        ),
+        and(
+            rejects_test(impure_ret_target, [
+                "error: cannot mock `make_cb` because its return type contains an impure function"
+            ]),
+            rejects_test(dup_target, [
+                "error: `read.read_text` is mocked more than once in the same `mock` block",
+                "first mock binding for `read.read_text` is here"
+            ])
+        )
+    )
+
+    g5 = and(
+        rejects_test(self_pure, ["error: cannot mock `f` with itself"]),
+        rejects_test(self_impure, ["error: cannot mock `f` with itself"])
+    )
+
+    and(and(g1, g2), and(g3, and(g4, g5)))
+
+
+-- 3. Replacement diagnostics (no callback/for-loop leakage)
+
+func test_mock_replacement_diagnostics_are_mock_specific() -> Bool:
+    impure_lambda = suite_file(
+        "func work(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock work = func(x): x + 1:\n        work(1) == 2\n"
+    )
+
+    impure_user_fn = suite_file(
+        "func work(x: Int) -> Int:\n    x\nfunc bad_fake(x: Int) -> Int:\n    x + 1\nfunc test_case() -> Bool:\n    mock work = bad_fake:\n        work(1) == 2\n"
+    )
+
+    impure_lib_fn = suite_file(
+        "func test_case() -> Bool:\n    mock print = print_error:\n        True\n"
+    )
+
+    impure_local = suite_file(
+        "func work(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    h: (Int) -> Int = func(x): x + 1\n    mock work = h:\n        work(1) == 2\n"
+    )
+
+    wrong_arity = suite_file(
+        "func work(x: Int) -> Int:\n    x\nfunc test_case() -> Bool:\n    mock work = pure func(a, b): a:\n        work(1) == 1\n"
+    )
+
+    wrong_type = suite_file(
+        "func work(x: Int) -> Int:\n    x\npure func bad(s: String) -> String:\n    s\nfunc test_case() -> Bool:\n    mock work = bad:\n        work(1) == 1\n"
+    )
+
+    no_leak = [
+        "pure callback",
+        "for loop",
+        "for this callback",
+        "make the expected callable type impure"
+    ]
+
+    and(
+        and(
+            rejects_test_strict(
+                impure_lambda,
+                [
+                    "error: mock replacement for `work` must be a `pure` lambda",
+                    "help: write `pure func` (lambda purity is never inferred)"
+                ],
+                no_leak
+            ),
+            rejects_test_strict(
+                impure_user_fn,
+                [
+                    "error: mock replacement for `work` must be a `pure` function",
+                    "help: mark `bad_fake` `pure func`, or pass a `pure` function"
+                ],
+                no_leak
+            )
+        ),
+        and(
+            and(
+                rejects_test_strict(
+                    impure_lib_fn,
+                    [
+                        "error: mock replacement for `",
+                        "must be a `pure` function",
+                        "help: pass a `pure` function or `pure func(...)` lambda"
+                    ],
+                    no_leak
+                ),
+                rejects_test_strict(
+                    impure_local,
+                    [
+                        "error: mock replacement for `work` must be a `pure` function",
+                        "help: bind a `pure` function or `pure func(...)` lambda"
+                    ],
+                    no_leak
+                )
+            ),
+            and(
+                rejects_test_strict(
+                    wrong_arity,
+                    [
+                        "error: mock replacement lambda for `work` has 2 parameters, but `work` takes 1 parameter",
+                        "help: write 1 parameter to match `work`"
+                    ],
+                    no_leak
+                ),
+                rejects_test_strict(
+                    wrong_type,
+                    [
+                        "error: mock replacement for `work` has the wrong type: expected `pure (Int) -> Int`, got `pure (String) -> String`",
+                        "help: match the parameter and return types of `work`"
+                    ],
+                    no_leak
+                )
+            )
+        )
+    )
+
+
+-- 4. Positive forms: inferred inline lambdas, Void-tail, generic & constructor replacements, ?= & setup
+
+func test_mock_positive_replacements_and_propagation() -> Bool:
+    source =
+        |import:
+        |    test: TestSuite
+        |    files/read: ReadError, read_text
+        |    path: Path, to_path
+        |pure func id(x: t) -> t:
+        |    x
+        |func get_val(x: Int) -> Int:
+        |    x
+        |func get_res(x: Int) -> Result[Int, String]:
+        |    Err("real")
+        |func log_it(s: String) -> Void:
+        |    print(s)
+        |func make_fake() -> pure (Path) -> Result[String, ReadError]:
+        |    print("building")
+        |    pure func(p): Ok("from:" + p.to_string())
+        |func prop_helper(p: Path) -> Result[String, ReadError]:
+        |    allow Console:
+        |        mock read_text = make_fake():
+        |            a ?= read_text(p)
+        |            b ?= read_text(p)
+        |            Ok(a + b)
+        |func test_case() -> Bool:
+        |    v = mock get_val = id, get_res = Ok, log_it = pure func(s): void:
+        |        log_it("hi")
+        |        r = get_res(get_val(42))
+        |        r.is_ok()
+        |    p_ok: Bool = match to_path("a"):
+        |        Ok(p): prop_helper(p).is_ok()
+        |        Err(_): False
+        |    v.and(p_ok)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    setup_needs_outer_perm =
+        |import:
+        |    test: TestSuite
+        |    files/read: ReadError, read_text
+        |    path: Path, to_path
+        |func make_fake() -> pure (Path) -> Result[String, ReadError]:
+        |    print("needs console")
+        |    pure func(p): Ok(p.to_string())
+        |func test_case() -> Bool:
+        |    mock read_text = make_fake():
+        |        match to_path("a"):
+        |            Ok(p): read_text(p).is_ok()
+        |            Err(_): False
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        accepts_test(source, []),
+        rejects_test(setup_needs_outer_perm, [
+            "requires permission `Console`, which is not allowed here"
+        ])
+    )
+
+
+-- 5. Transitive permission discharge, sibling I/O, HOFs, mutual recursion, and S4 traces
+
+func test_transitive_permission_discharge_and_sibling_enforcement() -> Bool:
+    discharged =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func read_cfg(p: Path) -> Result[String, String]:
+        |    match read_text(p):
+        |        Ok(s): Ok(s)
+        |        Err(_): Err("fail")
+        |func boot(p: Path) -> Bool:
+        |    read_cfg(p).is_ok()
+        |func rec_a(n: Int, p: Path) -> Bool:
+        |    if n <= 0:
+        |        boot(p)
+        |    else:
+        |        rec_b(n - 1, p)
+        |func rec_b(n: Int, p: Path) -> Bool:
+        |    rec_a(n, p)
+        |func run_cb(cb: () -> Bool) -> Bool:
+        |    cb()
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock read_text = pure func(_): Ok("ok"):
+        |                rec_a(2, p).and(run_cb(func(): boot(p)))
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    sibling_still_required =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func read_and_print(p: Path) -> Bool:
+        |    r = read_text(p)
+        |    print("done")
+        |    r.is_ok()
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock read_text = pure func(_): Ok("ok"):
+        |                read_and_print(p)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    sibling_allowed_passes =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func read_and_print(p: Path) -> Bool:
+        |    r = read_text(p)
+        |    print("done")
+        |    r.is_ok()
+        |func test_case() -> Bool:
+        |    match to_path("cfg"):
+        |        Err(_): False
+        |        Ok(p):
+        |            allow Console:
+        |                mock read_text = pure func(_): Ok("ok"):
+        |                    read_and_print(p)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        accepts_test(discharged, []),
+        and(
+            rejects_test(sibling_still_required, [
+                "`test_case` requires permission `Console`, which is not allowed here"
+            ]),
+            accepts_test(sibling_allowed_passes, [])
+        )
+    )
+
+
+-- 6. Full and partial internal_allows discharge + S4 trace accuracy
+
+func test_internal_allows_full_and_partial_discharge() -> Bool:
+    full_discharge =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func helper(p: Path) -> Bool:
+        |    allow FileRead:
+        |        read_text(p).is_ok()
+        |func test_case() -> Bool:
+        |    match to_path("x"):
+        |        Err(_): False
+        |        Ok(p):
+        |            allow Console:
+        |                mock read_text = pure func(_): Ok("ok"):
+        |                    helper(p)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    partial_discharge_rejects_remaining =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func helper(p: Path) -> Bool:
+        |    allow FileRead, Console:
+        |        print("hi")
+        |        read_text(p).is_ok()
+        |func test_case() -> Bool:
+        |    match to_path("x"):
+        |        Err(_): False
+        |        Ok(p):
+        |            allow Clock:
+        |                mock read_text = pure func(_): Ok("ok"):
+        |                    helper(p)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    s4_discharged_allow_not_blamed =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |    path: Path, to_path
+        |func first_allow(p: Path) -> Bool:
+        |    allow FileRead:
+        |        read_text(p).is_ok()
+        |func second_allow() -> Bool:
+        |    allow Console:
+        |        print("hi")
+        |        True
+        |func both(p: Path) -> Bool:
+        |    first_allow(p).and(second_allow())
+        |func test_case() -> Bool:
+        |    match to_path("x"):
+        |        Err(_): False
+        |        Ok(p):
+        |            allow Clock:
+        |                mock read_text = pure func(_): Ok("ok"):
+        |                    both(p)
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        accepts_test(full_discharge, []),
+        and(
+            rejects_test_strict(
+                partial_discharge_rejects_remaining,
+                [
+                    "`helper` uses `allow Console`, which is not allowed inside `allow Clock`",
+                    "add `Console` to the enclosing `allow`"
+                ],
+                ["add `Console, FileRead`", "add `FileRead`"]
+            ),
+            rejects_test_strict(
+                s4_discharged_allow_not_blamed,
+                [
+                    "`both` uses `allow Console`, which is not allowed inside `allow Clock`",
+                    "second_allow"
+                ],
+                ["first_allow"]
+            )
+        )
+    )
+
+
+-- 7. B3 counterexamples: ScopedTo callbacks, deferred closures, and generic traits inside allow
+
+func test_b3_scoped_callbacks_deferred_closures_and_generic_traits_in_allow() -> Bool:
+    scoped_cb_unmocked =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |func run_in_allow(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |func do_print() -> Void:
+        |    print("hi")
+        |func caller() -> Void:
+        |    run_in_allow(do_print)
+        |func test_case() -> Bool:
+        |    allow Clock:
+        |        mock read_text = pure func(_): Ok("ok"):
+        |            caller()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    scoped_cb_mocked =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |func run_in_allow(cb: () -> Void) -> Void:
+        |    allow Console:
+        |        cb()
+        |func do_print() -> Void:
+        |    print("hi")
+        |func caller() -> Void:
+        |    run_in_allow(do_print)
+        |func test_case() -> Bool:
+        |    allow Clock:
+        |        mock do_print = pure func(): void:
+        |            caller()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    deferred_closure_unmocked =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |func make_runner(cb: () -> Void) -> () -> Void:
+        |    func():
+        |        allow Console:
+        |            cb()
+        |func do_print() -> Void:
+        |    print("hi")
+        |func caller() -> Void:
+        |    r = make_runner(do_print)
+        |    r()
+        |func test_case() -> Bool:
+        |    allow Clock:
+        |        mock read_text = pure func(_): Ok("ok"):
+        |            caller()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    generic_trait_in_allow_unmocked =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |trait Sink:
+        |    func emit(self: Self) -> Void
+        |record ConsoleSink { tag: Int }
+        |implements Sink for ConsoleSink:
+        |    func emit(self: Self) -> Void:
+        |        print("hi")
+        |func run_sink[s: Sink](sink: s) -> Void:
+        |    allow Console:
+        |        sink.emit()
+        |func caller() -> Void:
+        |    s: ConsoleSink = { tag = 1 }
+        |    run_sink(s)
+        |func test_case() -> Bool:
+        |    allow Clock:
+        |        mock read_text = pure func(_): Ok("ok"):
+        |            caller()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            rejects_test(scoped_cb_unmocked, [
+                "uses `allow Console`, which is not allowed inside `allow Clock`"
+            ]),
+            accepts_test(scoped_cb_mocked, [])
+        ),
+        and(
+            rejects_test(deferred_closure_unmocked, [
+                "uses `allow Console`, which is not allowed inside `allow Clock`"
+            ]),
+            rejects_test(generic_trait_in_allow_unmocked, [
+                "uses `allow Console`, which is not allowed inside `allow Clock`"
+            ])
+        )
+    )
+
+
+-- 8. B2 escape counterexamples: returned callable, ?= Err escape, polymorphic wrapper, nested mock escape
+
+func test_b2_escaped_callables_retain_outer_permissions() -> Bool:
+    returned_callable_escapes =
+        |import:
+        |    test: TestSuite
+        |func noisy() -> Void:
+        |    print("loud")
+        |func test_case() -> Bool:
+        |    cb = mock noisy = pure func(): void:
+        |        noisy
+        |    cb()
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    polymorphic_wrap_escapes =
+        |import:
+        |    test: TestSuite
+        |pure func wrap(x: t) -> t:
+        |    x
+        |func noisy() -> Void:
+        |    print("loud")
+        |func test_case() -> Bool:
+        |    cb = mock noisy = pure func(): void:
+        |        wrap(noisy)
+        |    cb()
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    prop_err_escapes =
+        |import:
+        |    test: TestSuite
+        |func noisy() -> Void:
+        |    print("loud")
+        |func leak_via_prop() -> Result[Int, () -> Void]:
+        |    mock noisy = pure func(): void:
+        |        x: Int ?= Err(noisy)
+        |        Ok(x)
+        |func test_case() -> Bool:
+        |    match leak_via_prop():
+        |        Ok(_): True
+        |        Err(cb):
+        |            cb()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    nested_mock_escape =
+        |import:
+        |    test: TestSuite
+        |    files/read: read_text
+        |func noisy() -> Void:
+        |    print("loud")
+        |func test_case() -> Bool:
+        |    mock read_text = pure func(_): Ok("ok"):
+        |        cb = mock noisy = pure func(): void:
+        |            noisy
+        |        cb()
+        |        True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            rejects_test(returned_callable_escapes, [
+                "requires permission `Console`, which is not allowed here"
+            ]),
+            rejects_test(polymorphic_wrap_escapes, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        ),
+        and(
+            rejects_test(prop_err_escapes, [
+                "requires permission `Console`, which is not allowed here"
+            ]),
+            rejects_test(nested_mock_escape, [
+                "requires permission `Console`, which is not allowed here"
+            ])
+        )
+    )
+
+
+func test_many_independent_mock_sets_and_cross_function_nesting() -> Bool:
+    -- 12 independent test functions mocking 12 distinct targets must check in
+    -- linear time without cross-combining mock sets, while cross-function
+    -- nested mocks and concurrent task mocks still combine cleanly.
+    many_independent: String =
+        |import:
+        |    test: TestSuite
+        |func f1() -> Int:
+        |    1
+        |func f2() -> Int:
+        |    2
+        |func f3() -> Int:
+        |    3
+        |func f4() -> Int:
+        |    4
+        |func f5() -> Int:
+        |    5
+        |func f6() -> Int:
+        |    6
+        |func f7() -> Int:
+        |    7
+        |func f8() -> Int:
+        |    8
+        |func f9() -> Int:
+        |    9
+        |func f10() -> Int:
+        |    10
+        |func f11() -> Int:
+        |    11
+        |func f12() -> Int:
+        |    12
+        |func t1() -> Bool:
+        |    mock f1 = pure func(): 0:
+        |        f1() == 0
+        |func t2() -> Bool:
+        |    mock f2 = pure func(): 0:
+        |        f2() == 0
+        |func t3() -> Bool:
+        |    mock f3 = pure func(): 0:
+        |        f3() == 0
+        |func t4() -> Bool:
+        |    mock f4 = pure func(): 0:
+        |        f4() == 0
+        |func t5() -> Bool:
+        |    mock f5 = pure func(): 0:
+        |        f5() == 0
+        |func t6() -> Bool:
+        |    mock f6 = pure func(): 0:
+        |        f6() == 0
+        |func t7() -> Bool:
+        |    mock f7 = pure func(): 0:
+        |        f7() == 0
+        |func t8() -> Bool:
+        |    mock f8 = pure func(): 0:
+        |        f8() == 0
+        |func t9() -> Bool:
+        |    mock f9 = pure func(): 0:
+        |        f9() == 0
+        |func t10() -> Bool:
+        |    mock f10 = pure func(): 0:
+        |        f10() == 0
+        |func t11() -> Bool:
+        |    mock f11 = pure func(): 0:
+        |        f11() == 0
+        |func t12() -> Bool:
+        |    mock f12 = pure func(): 0:
+        |        f12() == 0
+        |TESTS: TestSuite = {
+        |    description = "many",
+        |    tests = [
+        |        ("1", t1), ("2", t2), ("3", t3), ("4", t4),
+        |        ("5", t5), ("6", t6), ("7", t7), ("8", t8),
+        |        ("9", t9), ("10", t10), ("11", t11), ("12", t12)
+        |    ]
+        |}
+        |
+
+    cross_fn_discharged: String =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func do_both(p: Path) -> Void:
+        |    print("hi")
+        |    ignored = read_text(p)
+        |    void
+        |func helper_inner(p: Path) -> Void:
+        |    mock read_text = pure func(_): Ok("x"):
+        |        do_both(p)
+        |func test_case() -> Bool:
+        |    match to_path("/tmp/a"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock print = pure func(_): void:
+        |                helper_inner(p)
+        |                True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    cross_fn_keeps_unmocked: String =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func do_all(p: Path) -> Void:
+        |    print("hi")
+        |    ignored = read_text(p)
+        |    print_error("err")
+        |func helper_inner(p: Path) -> Void:
+        |    mock read_text = pure func(_): Ok("x"):
+        |        do_all(p)
+        |func test_case() -> Bool:
+        |    match to_path("/tmp/a"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock print = pure func(_): void:
+        |                helper_inner(p)
+        |                True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    concurrent_nested_mock: String =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func do_both(p: Path) -> Void:
+        |    print("hi")
+        |    ignored = read_text(p)
+        |    void
+        |func test_case() -> Bool:
+        |    match to_path("/tmp/a"):
+        |        Err(_): False
+        |        Ok(p):
+        |            mock print = pure func(_): void:
+        |                concurrent:
+        |                    mock read_text = pure func(_): Ok("x"):
+        |                        do_both(p)
+        |                True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    double_nested_escape: String =
+        |import:
+        |    files/read: read_text
+        |    path: Path, to_path
+        |    test: TestSuite
+        |func noisy_read(p: Path) -> Void:
+        |    print("hi")
+        |    ignored = read_text(p)
+        |    void
+        |func test_case() -> Bool:
+        |    match to_path("/tmp/a"):
+        |        Err(_): False
+        |        Ok(p):
+        |            cb = mock print = pure func(_): void:
+        |                mock read_text = pure func(_): Ok("x"):
+        |                    func() -> Void: noisy_read(p)
+        |            cb()
+        |            True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- `mock` inside `for` iterable / range-bound `if` expressions must be
+    -- discovered by both `collect_stmt_mock_plans` and `collect_stmt_mock_targets`.
+    for_iterable_and_range_mock =
+        |import:
+        |    test: TestSuite
+        |func noisy_items() -> List[Int]:
+        |    print("items")
+        |    [1, 2]
+        |func noisy_bound() -> Int:
+        |    print("bound")
+        |    3
+        |func test_case() -> Bool:
+        |    var total = 0
+        |    for x in (
+        |        if True:
+        |            mock noisy_items = pure func(): [10, 20]:
+        |                noisy_items()
+        |        else:
+        |            []
+        |    ):
+        |        total = total + x
+        |    for i in 0..(
+        |        if True:
+        |            mock noisy_bound = pure func(): 4:
+        |                noisy_bound()
+        |        else:
+        |            0
+        |    ):
+        |        total = total + i
+        |    total == 36
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    -- S4 trace stepping from an outer caller through a function containing
+    -- `mock mocked_io = ...: helper()` must thread the mocked env into `helper`
+    -- and blame unmocked `real_io`, never mocked `mocked_io`.
+    trace_threads_mocked_env =
+        |import:
+        |    test: TestSuite
+        |func mocked_io() -> Void:
+        |    print("mocked")
+        |func real_io() -> Void:
+        |    print("real")
+        |func helper() -> Void:
+        |    mocked_io()
+        |    real_io()
+        |func mid() -> Void:
+        |    mock mocked_io = pure func(): void:
+        |        helper()
+        |func test_case() -> Bool:
+        |    mid()
+        |    True
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(accepts_test(many_independent, []), accepts_test(cross_fn_discharged, [])),
+        and(
+            and(
+                rejects_test(cross_fn_keeps_unmocked, [
+                    "requires permission `Console`, which is not allowed here"
+                ]),
+                accepts_test(concurrent_nested_mock, [])
+            ),
+            and(
+                rejects_test(double_nested_escape, [
+                    "requires permissions `Console`, `FileRead`, which is not allowed here"
+                ]),
+                and(
+                    accepts_test(for_iterable_and_range_mock, []),
+                    rejects_test_strict(
+                        trace_threads_mocked_env,
+                        ["requires permission `Console`", "`real_io`"],
+                        ["`mocked_io`"]
+                    )
+                )
+            )
+        )
+    )
+
+
+func test_mock_with_first_races_and_concurrently() -> Bool:
+    mock_around_first_discharges =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    test: TestSuite
+        |func noisy(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func test_case() -> Bool:
+        |    mock print = pure func(_): void:
+        |        r = first:
+        |            noisy(1)
+        |            noisy(2)
+        |        match r:
+        |            Finished(_): True
+        |            Timeout: False
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    mock_around_first_timeout_requires_clock =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    test: TestSuite
+        |    time: milliseconds
+        |func noisy(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func test_case() -> Bool:
+        |    mock print = pure func(_): void:
+        |        r = first:
+        |            timeout(milliseconds(10))
+        |            noisy(1)
+        |        match r:
+        |            Finished(_): True
+        |            Timeout: False
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    mock_inside_first_branch_discharges =
+        |import:
+        |    first: First(Finished, Timeout)
+        |    test: TestSuite
+        |func noisy(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func plain(x: Int) -> Int:
+        |    x
+        |func test_case() -> Bool:
+        |    r = first:
+        |        mock print = pure func(_): void:
+        |            noisy(1)
+        |        plain(2)
+        |    match r:
+        |        Finished(_): True
+        |        Timeout: False
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    mock_around_concurrently_discharges =
+        |import:
+        |    test: TestSuite
+        |func noisy(x: Int) -> Int:
+        |    print("hi")
+        |    x
+        |func log_only(x: Int) -> Void:
+        |    print("item")
+        |func test_case() -> Bool:
+        |    mock print = pure func(_): void:
+        |        mapped = [1, 2, 3].concurrently(2).map(noisy)
+        |        [1, 2, 3].concurrently(2).each(log_only)
+        |        mapped.length() == 3
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    mock_around_concurrently_keeps_unmocked =
+        |import:
+        |    test: TestSuite
+        |func noisy(x: Int) -> Int:
+        |    print("hi")
+        |    print_error("err")
+        |    x
+        |func test_case() -> Bool:
+        |    mock print = pure func(_): void:
+        |        mapped = [1, 2].concurrently(2).map(noisy)
+        |        mapped.length() == 2
+        |TESTS: TestSuite = { description = "m", tests = [("t", test_case)] }
+        |
+
+    and(
+        and(
+            accepts_test(mock_around_first_discharges, []),
+            rejects_test(mock_around_first_timeout_requires_clock, [
+                "requires permission `Clock`, which is not allowed here"
+            ])
+        ),
+        and(
+            accepts_test(mock_inside_first_branch_discharges, []),
+            and(
+                accepts_test(mock_around_concurrently_discharges, []),
+                rejects_test(mock_around_concurrently_keeps_unmocked, [
+                    "requires permission `Console`, which is not allowed here"
+                ])
+            )
+        )
+    )
+
+
+TESTS: TestSuite = {
+    description = "Mock checking and permission discharge",
+    tests = [
+        (
+            "mock is rejected in application builds, library modules, and package modules",
+            test_mock_rejected_in_application_builds_and_readonly_modules
+        ),
+        (
+            "mock is rejected in pure bodies, constants, expressions, value-empty blocks, and tail recursion",
+            test_mock_rejected_in_pure_bodies_constants_expressions_and_tail_recursive
+        ),
+        (
+            "mock target validation rejects all disallowed target kinds with exact diagnostics",
+            test_mock_target_validation_rejections
+        ),
+        (
+            "mock replacement diagnostics are mock-specific without callback or loop wording",
+            test_mock_replacement_diagnostics_are_mock_specific
+        ),
+        (
+            "mock accepts inferred lambdas, generic/constructor replacements, ?= propagation, and checks setup outside mock",
+            test_mock_positive_replacements_and_propagation
+        ),
+        (
+            "transitive permission discharge omits mocked I/O while keeping unmocked sibling I/O",
+            test_transitive_permission_discharge_and_sibling_enforcement
+        ),
+        (
+            "internal_allows discharge supports full and partial discharge and accurate S4 traces",
+            test_internal_allows_full_and_partial_discharge
+        ),
+        (
+            "B3 ScopedTo callbacks, deferred closures, and generic traits inside allow preserve non-escalation",
+            test_b3_scoped_callbacks_deferred_closures_and_generic_traits_in_allow
+        ),
+        (
+            "B2 escaped callables across return, polymorphic wrap, ?= Err, and nested mock retain outer permissions",
+            test_b2_escaped_callables_retain_outer_permissions
+        ),
+        (
+            "many independent mock sets, cross-function nesting, concurrent task mocks, and double-nested escapes",
+            test_many_independent_mock_sets_and_cross_function_nesting
+        ),
+        (
+            "mock integrates permission discharge with first: races and concurrently map/each",
+            test_mock_with_first_races_and_concurrently
+        )
+    ]
+}

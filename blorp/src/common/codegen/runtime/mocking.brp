@@ -1,0 +1,143 @@
+---
+The test-only stateless function mocking runtime (`MOCKING_PLAN.md`, Section 4).
+
+- Emitted ONLY when a `--test-suite` build reaches at least one active mock
+  target (`M != empty`); application builds and non-mocking test suites emit
+  zero mock code.
+- `mock_header_runtime` precedes `JOIN_RUNTIME` and `SCHEDULER_RUNTIME`, defines
+  `BLORP_MOCK_RUNTIME`, `BLORP_NOINLINE`, `struct blorp_mock_frame`, and forward-
+  declares only the hooks (`blorp_mock_head`, `blorp_mock_swap`) that the
+  emitted runtime fragments call.
+- `mock_body_runtime` follows `SCHEDULER_RUNTIME`, defining the active mock
+  stack slot (per-fiber `blorp_task_running->mocks` when fibers are present,
+  falling back to `_Thread_local` `blorp_mock_root` when the thread pool is
+  present or a plain `static` root otherwise) and `BLORP_NOINLINE` push, pop
+  (with a strict LIFO check), and lookup helpers so `_Thread_local` addresses
+  are never hoisted across fiber context switches.
+---
+
+
+private MOCK_HEADER_BASE: String =
+    raw
+        |
+        |#include <stddef.h>
+        |#include <stdio.h>
+        |#include <stdlib.h>
+        |#define BLORP_MOCK_RUNTIME 1
+        |#ifndef BLORP_NOINLINE
+        |#if defined(__GNUC__) || defined(__clang__)
+        |#define BLORP_NOINLINE __attribute__((noinline))
+        |#elif defined(_MSC_VER)
+        |#define BLORP_NOINLINE __declspec(noinline)
+        |#else
+        |#define BLORP_NOINLINE
+        |#endif
+        |#endif
+        |struct blorp_mock_frame {
+        |    unsigned int target_id;
+        |    const void *ops;
+        |    void *environment;
+        |    const struct blorp_mock_frame *prev;
+        |};
+        |
+
+
+private MOCK_HEAD_DECL: String = "static BLORP_NOINLINE const struct blorp_mock_frame *blorp_mock_head(void);\n"
+
+
+private MOCK_SWAP_DECL: String = "static BLORP_NOINLINE const struct blorp_mock_frame *blorp_mock_swap(const struct blorp_mock_frame *next);\n"
+
+
+pure func mock_header_runtime(has_head: Bool, has_swap: Bool) -> String:
+    var parts: List[String] = [MOCK_HEADER_BASE]
+
+    if has_head:
+        parts = parts.append(MOCK_HEAD_DECL)
+
+    if has_swap:
+        parts = parts.append(MOCK_SWAP_DECL)
+
+    parts.join("")
+
+
+private MOCK_SLOT_FIBERS: String =
+    raw
+        |static const struct blorp_mock_frame **blorp_mock_slot(void){
+        |struct blorp_task *const task=blorp_task_running;
+        |return task!=NULL?&task->mocks:&blorp_mock_root;
+        |}
+        |
+
+
+private MOCK_SLOT_PLAIN: String =
+    raw
+        |static const struct blorp_mock_frame **blorp_mock_slot(void){
+        |return &blorp_mock_root;
+        |}
+        |
+
+
+private MOCK_HEAD_BODY: String =
+    raw
+        |static BLORP_NOINLINE const struct blorp_mock_frame *blorp_mock_head(void){
+        |return *blorp_mock_slot();
+        |}
+        |
+
+
+private MOCK_SWAP_BODY: String =
+    raw
+        |static BLORP_NOINLINE const struct blorp_mock_frame *blorp_mock_swap(const struct blorp_mock_frame *next){
+        |const struct blorp_mock_frame **const slot=blorp_mock_slot();
+        |const struct blorp_mock_frame *const prev=*slot;
+        |*slot=next;
+        |return prev;
+        |}
+        |
+
+
+private MOCK_CORE_BODY: String =
+    raw
+        |static BLORP_NOINLINE void blorp_mock_push(struct blorp_mock_frame *frame){
+        |const struct blorp_mock_frame **const slot=blorp_mock_slot();
+        |frame->prev=*slot;
+        |*slot=frame;
+        |}
+        |static BLORP_NOINLINE void blorp_mock_pop(const struct blorp_mock_frame *frame){
+        |const struct blorp_mock_frame **const slot=blorp_mock_slot();
+        |if(*slot!=frame){
+        |fprintf(stderr,"error: mock frame stack corrupted (non-LIFO pop)\n");
+        |abort();
+        |}
+        |*slot=frame->prev;
+        |}
+        |static BLORP_NOINLINE const struct blorp_mock_frame *blorp_mock_find(unsigned int target_id){
+        |for(const struct blorp_mock_frame *cur=*blorp_mock_slot();cur!=NULL;cur=cur->prev){
+        |if(cur->target_id==target_id)return cur;
+        |}
+        |return NULL;
+        |}
+        |
+
+
+pure func mock_body_runtime(fibers: Bool, thread_pool: Bool) -> String:
+    root = if thread_pool:
+        "\nstatic _Thread_local const struct blorp_mock_frame *blorp_mock_root=NULL;\n"
+    else:
+        "\nstatic const struct blorp_mock_frame *blorp_mock_root=NULL;\n"
+
+    slot = if fibers:
+        MOCK_SLOT_FIBERS
+    else:
+        MOCK_SLOT_PLAIN
+
+    var parts: List[String] = [root, slot]
+
+    if thread_pool.or(fibers):
+        parts = parts.append(MOCK_HEAD_BODY)
+
+    if thread_pool:
+        parts = parts.append(MOCK_SWAP_BODY)
+
+    parts = parts.append(MOCK_CORE_BODY)
+    parts.join("")

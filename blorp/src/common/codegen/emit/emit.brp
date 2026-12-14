@@ -144,7 +144,9 @@ import:
             ExecuteLoop,
             AcquireOwner,
             DropOwner,
-            ReleaseForReuse
+            ReleaseForReuse,
+            PushMocks,
+            PopMocks
         ),
         OwnershipProgram,
         ReturnTransfer(UnmanagedReturn, OwnedReturn),
@@ -195,6 +197,7 @@ import:
         release_kind,
         RELEASE_RUNTIME,
         top_level_drop
+    ../runtime/mocking: mock_body_runtime, mock_header_runtime
     ../runtime/native_jobs:
         CalledNative(SystemCallNative, AudioCallNative, PrintNative, PrintErrorNative),
         NativeJob,
@@ -3871,6 +3874,31 @@ private pure func append_ownership_operation(
             match owners.get(owner.owner_number()):
                 Some(held): output.append_release_for_reuse(held, cell, unions, records, span)
                 None: Err(render(span, MissingOwner(owner)))
+        PushMocks(push):
+            count = push.bindings.length()
+            var code = "${output}struct blorp_mock_frame blorp_mf_${push.frame}[${count}];"
+            var slot = 0
+
+            for binding in push.bindings:
+                handler = "".append_local_name(binding.handler.argument_value())
+                target = binding.target.function_number()
+
+                code = code.concat(
+                    "blorp_mf_${push.frame}[${slot}]=(struct blorp_mock_frame){${target}u,${handler}.ops,${handler}.environment,NULL};blorp_mock_push(&blorp_mf_${push.frame}[${slot}]);"
+                )
+
+                slot = slot + 1
+
+            Ok(code)
+        PopMocks(pop):
+            var code = output
+            var slot = pop.handlers.length() - 1
+
+            while slot >= 0:
+                code = code.concat("blorp_mock_pop(&blorp_mf_${pop.frame}[${slot}]);")
+                slot = slot - 1
+
+            Ok(code)
 
 
 private pure func append_ownership_operations(
@@ -4752,12 +4780,30 @@ private pure func append_return(output: String, result: ReturnTransfer) -> Strin
         .concat(";")
 
 
+private pure func append_mock_trampoline(function: OwnedFunction, index: Int) -> String:
+    param_types = function.parameters.map(parameter_type)
+    suffix = param_types.callable_suffix(function.return_type)
+
+    var invocation = "((const struct blorp_co_${suffix}*)blorp_mf->ops)->invoke(blorp_mf->environment"
+    var ordinal = 0
+
+    for _ in param_types:
+        invocation = invocation
+            .concat(",")
+            .append_parameter_name(ordinal)
+
+        ordinal = ordinal + 1
+
+    "/* Phase 3 (MANIFEST_PERMISSIONS_PLAN.md) hook: run check_permission before blorp_mock_find on permission gateways. */{const struct blorp_mock_frame*blorp_mf=blorp_mock_find(${index}u);if(blorp_mf!=NULL){return ${invocation});}}"
+
+
 private pure func append_function(
     function: OwnedFunction,
     index: Int,
     unions: List[ConcreteUnion],
     records: List[ConcreteRecord],
-    fiber_blocks: Bool
+    fiber_blocks: Bool,
+    is_mocked: Bool
 ) -> Result[String, Diagnostic]:
     header ?= "".append_signature(function, index, unions)
 
@@ -4770,6 +4816,11 @@ private pure func append_function(
         fiber_blocks
     )
 
+    trampoline = if is_mocked:
+        function.append_mock_trampoline(index)
+    else:
+        ""
+
     -- The comment names the source function in profiles of the generated program.
     Ok(
         [
@@ -4778,6 +4829,7 @@ private pure func append_function(
             " */ ",
             header,
             "{",
+            trampoline,
             body,
             "".append_return(function.result),
             "}"
@@ -5437,8 +5489,17 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                         void
                             None:
                                 void
-                    AcquireOwner(_, _, _) | DropOwner(_, _):
+                    AcquireOwner(_, _, _) | DropOwner(_, _) | PushMocks(_) | PopMocks(_):
                         void
+
+    for target in program.mocked_functions:
+        match program.functions.get(target.function_number()):
+            Some(mocked):
+                types = types.append(
+                    CallableType(mocked.parameters.map(parameter_type), mocked.return_type)
+                )
+            None:
+                void
 
     callables = types.callable_types()
 
@@ -6491,6 +6552,18 @@ pure func emit_program(
     if requirements.fibers:
         fragments = fragments.append(THREAD_SIMULATION_RUNTIME)
 
+    has_mocks = checked.mocked_functions
+        .is_empty()
+        .not()
+
+    if has_mocks:
+        fragments = fragments.append(
+            mock_header_runtime(
+                requirements.thread_pool.or(requirements.fibers),
+                requirements.thread_pool
+            )
+        )
+
     -- Only a program that calls simulate tests the depth at its joins' entries,
     -- and only a program with fibers emits the root queue and fiber-parking path.
     if requirements.thread_pool:
@@ -6617,6 +6690,11 @@ pure func emit_program(
 
         if requirements.thread_pool:
             fragments = fragments.append(SCHEDULER_POOL_RUNTIME)
+
+    if has_mocks:
+        fragments = fragments.append(
+            mock_body_runtime(requirements.fibers, requirements.thread_pool)
+        )
 
     -- print and print_error call SIGPIPE_GUARD_RUNTIME (and print calls
     -- STDOUT_EXIT_RUNTIME), so both follow the shared fragments.
@@ -6760,7 +6838,22 @@ pure func emit_program(
 
         for function in checked.functions:
             if inventory.initializers.get(index) != Some(True):
-                match function.append_function(index, checked.unions, records, fiber_blocks):
+                current_index = index
+
+                is_mocked = if has_mocks:
+                    checked.mocked_functions.any(
+                        pure func(target): target.function_number() == current_index
+                    )
+                else:
+                    False
+
+                match function.append_function(
+                    index,
+                    checked.unions,
+                    records,
+                    fiber_blocks,
+                    is_mocked
+                ):
                     Err(error):
                         failure = Some(error)
                         break

@@ -1,0 +1,317 @@
+---
+Parsing of `mock` blocks (single-line, multi-binding, qualified targets,
+parenthesized multiline with block-bodied lambdas and trailing commas, `?=`
+and loop-control context rules, and exact rejection messages/help/spans).
+---
+import:
+    bool: and
+    test: TestSuite
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ExpressionBase(MockExpression),
+        ParsedBody(ParsedValueBody),
+        ParsedFunctionGroup(FreeFunction),
+        ParsedMockTarget(QualifiedMockTarget, UnqualifiedMockTarget),
+        ParsedStatement(BindingStatement, ExpressionStatement, PropagatingBinding, TupleBinding)
+    ./parse_rejection: parse_rejects, parsed
+
+
+pure func test_mock_blocks_parse_in_all_legal_positions() -> Bool:
+    source: String =
+        |func work() -> Int:
+        |    mock send = fake_send, http.get = fake_get:
+        |        a = 1
+        |    b = mock files.read_text = pure func(p): Ok("x"):
+        |        2
+        |    c =
+        |        mock (
+        |            http.send = pure func(req):
+        |                Ok(req)
+        |            ,
+        |            billing.charge = fake_charge,
+        |        ):
+        |            3
+        |    (d, e) = mock f = g:
+        |        (b, c)
+        |    if True:
+        |        mock f = g:
+        |            d
+        |    else:
+        |        match e:
+        |            _:
+        |                mock f = g:
+        |                    e
+        |
+        |func tail_mock() -> Int:
+        |    mock f = g:
+        |        42
+        |
+
+    match parsed(source):
+        Err(_):
+            False
+        Ok(module):
+            match module_contents(module).functions:
+                [FreeFunction(work), FreeFunction(tail_mock)]:
+                    first_ok: Bool = match work.statements.get(0):
+                        Some(ExpressionStatement(value)):
+                            match value.base:
+                                MockExpression(block):
+                                    match block.bindings:
+                                        [b1, b2]:
+                                            b1_ok: Bool = match b1.target:
+                                                UnqualifiedMockTarget(_): True
+                                                _: False
+
+                                            b2_ok: Bool = match b2.target:
+                                                QualifiedMockTarget(_): True
+                                                _: False
+
+                                            and(b1_ok, b2_ok).and(block.close_paren.is_none())
+                                        _:
+                                            False
+                                _:
+                                    False
+                        _:
+                            False
+
+                    paren_ok: Bool = match work.statements.get(2):
+                        Some(BindingStatement(binding)):
+                            match binding.initializer.base:
+                                MockExpression(block):
+                                    and(block.bindings.length() == 2, block.close_paren.is_some())
+                                _:
+                                    False
+                        _:
+                            False
+
+                    tail_ok: Bool = match tail_mock.body:
+                        ParsedValueBody(value):
+                            match value.base:
+                                MockExpression(block): block.bindings.length() == 1
+                                _: False
+                        _:
+                            False
+
+                    and(first_ok, and(paren_ok, tail_ok))
+                _:
+                    False
+
+
+pure func test_mock_preserves_propagation_and_loop_control_contexts() -> Bool:
+    prop_src: String =
+        |func top_prop() -> Result[Int, String]:
+        |    mock f = g:
+        |        x ?= step()
+        |        Ok(x)
+        |
+
+    loop_stmt_src: String =
+        |func in_loop() -> Void:
+        |    for i in 0..3:
+        |        mock f = g:
+        |            if i == 1:
+        |                break
+        |            continue
+        |    void
+        |
+
+    prop_in_val: String =
+        |func nested_prop() -> Result[Int, String]:
+        |    x = mock f = g:
+        |        a ?= step()
+        |        a
+        |    Ok(x)
+        |
+
+    prop_in_if_rejected: String =
+        |func nested_if_prop() -> Result[Int, String]:
+        |    mock f = g:
+        |        if True:
+        |            a [[?=]] step()
+        |            Ok(a)
+        |        else:
+        |            Ok(0)
+        |
+
+    loop_in_val_rejected: String =
+        |func loop_val() -> Void:
+        |    for i in 0..3:
+        |        x = mock f = g:
+        |            [[break]]
+        |    void
+        |
+
+    and(parsed(prop_src).is_ok(), parsed(loop_stmt_src).is_ok())
+        .and(parsed(prop_in_val).is_ok())
+        .and(
+            parse_rejects(
+                prop_in_if_rejected,
+                "`?=` cannot be used inside an `if` or `match` block",
+                "match on the Result or Option in place, or move the block into its own function and use `?=` at its top"
+            )
+        )
+        .and(
+            parse_rejects(
+                loop_in_val_rejected,
+                "`break` cannot be used inside an `if`, `match`, `allow`, `disallow`, or `mock` used as a value",
+                "write the `if`, `match`, `allow`, `disallow`, or `mock` as a statement on its own line, or move `break` out of it"
+            )
+        )
+
+
+pure func test_mock_syntax_rejections_have_exact_spans_messages_and_help() -> Bool:
+    empty_inline =
+        |func main() -> Int:
+        |    [[mock]]:
+        |        1
+        |
+
+    empty_paren =
+        |func main() -> Int:
+        |    [[mock]] ():
+        |        1
+        |
+
+    missing_eq =
+        |func main() -> Int:
+        |    mock f [[:]]
+        |        1
+        |
+
+    missing_colon = "func main() -> Int:\n    mock f = pure func(x): x + 1[[\n]]        1\n"
+
+    trailing_comma_inline =
+        |func main() -> Int:
+        |    mock f = g[[,]]:
+        |        1
+        |
+
+    block_lambda_unparen =
+        |func main() -> Int:
+        |    mock f = [[pure func(x):
+        |        x + 1]]
+        |    1
+        |
+
+    unindented =
+        |func main() -> Int:
+        |    mock f = g:
+        |    [[1]]
+        |
+
+    reserved_name =
+        |func main() -> Int:
+        |    [[mock]] = 1
+        |    1
+        |
+
+    parse_rejects(
+        empty_inline,
+        "`mock` requires at least one binding",
+        "list one or more `target = replacement` bindings, such as `mock send = fake_send:`"
+    )
+        .and(
+            parse_rejects(
+                empty_paren,
+                "`mock` requires at least one binding",
+                "list one or more `target = replacement` bindings, such as `mock send = fake_send:`"
+            )
+        )
+        .and(
+            parse_rejects(
+                missing_eq,
+                "expected `=` after mock target",
+                "write `mock target = replacement:`"
+            )
+        )
+        .and(
+            parse_rejects(
+                missing_colon,
+                "expected `:` after mock bindings",
+                "end the `mock` header with `:`, or wrap inline lambdas in parentheses: `mock (...):`"
+            )
+        )
+        .and(
+            parse_rejects(
+                trailing_comma_inline,
+                "unparenthesized `mock` does not allow a trailing comma",
+                "remove the trailing `,`, or wrap the bindings in parentheses: `mock (...):`"
+            )
+        )
+        .and(
+            parse_rejects(
+                block_lambda_unparen,
+                "multi-line mock bindings must be wrapped in parentheses",
+                "wrap the mock bindings in parentheses: `mock (...):`"
+            )
+        )
+        .and(
+            parse_rejects(
+                unindented,
+                "expected an indented block",
+                "indent the lines of the block under its header"
+            )
+        )
+        .and(
+            parse_rejects(
+                reserved_name,
+                "`mock` is a reserved keyword and cannot be used as a name",
+                "choose another identifier such as `mock_name`"
+            )
+        )
+
+
+func test_mock_header_treats_first_and_select_as_names_and_clears_header_in_body() -> Bool:
+    unparen_first_name =
+        |func test_case() -> Int:
+        |    mock work = first:
+        |        work(1)
+        |
+
+    unparen_select_name =
+        |func test_case() -> Int:
+        |    mock work = select:
+        |        work(1)
+        |
+
+    inline_lambda_first_name =
+        |func test_case() -> Int:
+        |    mock work = pure func(x): first:
+        |        work(1)
+        |
+
+    first_block_inside_mock_body =
+        |func test_case() -> Int:
+        |    mock work = fake:
+        |        r = first:
+        |            work(1)
+        |            work(2)
+        |        1
+        |
+
+    parsed(unparen_first_name)
+        .is_ok()
+        .and(parsed(unparen_select_name).is_ok())
+        .and(parsed(inline_lambda_first_name).is_ok())
+        .and(parsed(first_block_inside_mock_body).is_ok())
+
+
+TESTS: TestSuite = {
+    description = "Mock block parsing",
+    tests = [
+        ("mock blocks parse in all legal positions", test_mock_blocks_parse_in_all_legal_positions),
+        (
+            "mock preserves ?= propagation and loop control contexts",
+            test_mock_preserves_propagation_and_loop_control_contexts
+        ),
+        (
+            "mock syntax rejections carry exact spans, messages, and help",
+            test_mock_syntax_rejections_have_exact_spans_messages_and_help
+        ),
+        (
+            "mock headers treat first/select as names and clear header mode in body",
+            test_mock_header_treats_first_and_select_as_names_and_clears_header_in_body
+        )
+    ]
+}

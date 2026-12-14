@@ -1,0 +1,808 @@
+---
+Native end-to-end compile-and-run tests for test-only stateless function
+mocking (`mock`). Sources are written into the test work directory so the
+pinned bootstrap seed never parses `mock` syntax during fixpoint checks.
+Covers:
+- user functions and stdlib I/O (`files/read.read_text`, `print`) with
+  permission discharge
+- 0-parameter functions, `Void`-returning functions, first-class function
+  values, and concrete HOFs called with all 6 `CallableChoice` kinds
+- nested shadowing and restoration across `?=`, `if`/`match`, loops
+  (`if: break`, `if: continue`, all-abrupt `if: break else: continue`,
+  nested loops, unconditional `break` tail)
+- single-evaluation replacement across `?=`, shared handlers
+  (`mock f = h, g = h:`), capturing pure closures + heap `String`/`List`
+  under `BLORP_LEAK_CHECK=strict` (0 leaks)
+- all-unused mock targets (elided `PushMocks`/`PopMocks`, zero `blorp_mock`
+  symbols) and minimal `Int`-only mocked program (standalone C headers)
+- zero `blorp_mock` symbols in `ApplicationBuild` and in unmocked functions
+- concurrency (`concurrent:`, `simulate`, `parallel.map` inside impure fiber,
+  and pure `concurrent:`/`parallel.map`) under ASan/UBSan + strict leak check
+  and `-O2`
+---
+import:
+    test: TestSuite
+    ../driver/file_access: make_directories, read_file, write_file
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        isolated,
+        reported,
+        run_expecting,
+        strict_leak_check
+    ../driver/reports: verify_accounting
+    ../support/text_search: find_text
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private CORE_MOCK_SUITE: String =
+    |import:
+    |    files/read: ReadError, read_text
+    |    int64: to_string
+    |    path: Path, to_path
+    |    test: TestSuite
+    |
+    |
+    |private pure func zero_arg() -> Int:
+    |    10
+    |
+    |
+    |private func void_target(x: Int) -> Void:
+    |    print("real-void:" + x.to_string())
+    |
+    |
+    |private func base_io(p: Path) -> Result[String, ReadError]:
+    |    read_text(p)
+    |
+    |
+    |private func helper_a(x: Int) -> Int:
+    |    x + 1
+    |
+    |
+    |private func helper_b(x: Int) -> Int:
+    |    x + 2
+    |
+    |
+    |private func apply_hof(cb: pure (Int) -> Int, x: Int) -> Int:
+    |    cb(x)
+    |
+    |
+    |private func apply_for_iter_hof(cb: pure (Int) -> Int, x: Int) -> Int:
+    |    cb(x)
+    |
+    |
+    |private func wrap_hof(cb: pure (Int) -> Option[Int], x: Int) -> Option[Int]:
+    |    cb(x)
+    |
+    |
+    |private func format_hof(cb: pure (Int) -> String, x: Int) -> String:
+    |    cb(x)
+    |
+    |
+    |private func forward_to_hof(cb: pure (Int) -> Int, x: Int) -> Int:
+    |    apply_hof(cb, x)
+    |
+    |
+    |private pure func double_int(x: Int) -> Int:
+    |    x * 2
+    |
+    |
+    |private func unused_target(x: Int) -> Int:
+    |    x + 999
+    |
+    |
+    |private func step_ok(x: Int) -> Result[Int, String]:
+    |    Ok(helper_a(x))
+    |
+    |
+    |private func step_err(x: Int) -> Result[Int, String]:
+    |    if helper_a(x) > 0:
+    |        Err("boom")
+    |    else:
+    |        Ok(x)
+    |
+    |
+    |private func test_stdlib_io_and_void_and_zero_arg() -> Bool:
+    |    -- Neither FileRead nor Console is allowed here; mocking discharges both.
+    |    path_result = to_path("/nonexistent/blorp/mock/path.txt")
+    |
+    |    read_ok = match path_result:
+    |        Err(_):
+    |            False
+    |        Ok(p):
+    |            mock (
+    |                read_text = pure func(_: Path) -> Result[String, ReadError]: Ok("mocked-body"),
+    |                print = pure func(_: String) -> Void: void
+    |            ):
+    |                void_target(1)
+    |                match base_io(p):
+    |                    Ok(text): text == "mocked-body"
+    |                    Err(_): False
+    |
+    |    before_zero = zero_arg()
+    |
+    |    during_zero = mock zero_arg = pure func() -> Int: 42:
+    |        zero_arg()
+    |
+    |    after_zero = zero_arg()
+    |    void_ok = mock void_target = pure func(_: Int) -> Void: void:
+    |        void_target(99)
+    |        True
+    |
+    |    -- First-class function value also hits the mock trampoline.
+    |    as_value: () -> Int = zero_arg
+    |
+    |    via_value = mock zero_arg = pure func() -> Int: 77:
+    |        as_value()
+    |
+    |    read_ok
+    |        .and(before_zero == 10)
+    |        .and(during_zero == 42)
+    |        .and(after_zero == 10)
+    |        .and(void_ok)
+    |        .and(via_value == 77)
+    |
+    |
+    |private func test_concrete_hofs_all_six_callable_choices() -> Bool:
+    |    bias = 5
+    |    stored_cb: pure (Int) -> Int = pure func(n: Int) -> Int: n * 3
+    |
+    |    -- Exercise unmocked calls first across all 6 CallableChoice kinds:
+    |    -- 1. NamedCallable, 2. VariantCallable, 3. MethodCallable,
+    |    -- 4. LambdaCallable (non-capturing & capturing),
+    |    -- 5. ForwardedCallable (static capturing & stored runtime),
+    |    -- 6. StoredCallable.
+    |    unmocked_ok = (apply_hof(double_int, 4) == 8)
+    |        .and(wrap_hof(Some, 4) == Some(4))
+    |        .and(format_hof(to_string, 4) == "4")
+    |        .and(apply_hof(pure func(n: Int) -> Int: n + 1, 4) == 5)
+    |        .and(apply_hof(pure func(n: Int) -> Int: n + bias, 4) == 9)
+    |        .and(forward_to_hof(pure func(n: Int) -> Int: n + bias, 4) == 9)
+    |        .and(forward_to_hof(stored_cb, 4) == 12)
+    |        .and(apply_hof(stored_cb, 4) == 12)
+    |
+    |    -- Now mock all three concrete HOFs and verify interception across all 6 call forms.
+    |    mocked_ok = mock (
+    |        apply_hof = pure func(cb: pure (Int) -> Int, x: Int) -> Int: cb(x) + 100,
+    |        wrap_hof = pure func(_: pure (Int) -> Option[Int], x: Int) -> Option[Int]: Some(x + 200),
+    |        format_hof = pure func(cb: pure (Int) -> String, x: Int) -> String: "mock:" + cb(x)
+    |    ):
+    |        (apply_hof(double_int, 4) == 108)
+    |            .and(wrap_hof(Some, 4) == Some(204))
+    |            .and(format_hof(to_string, 4) == "mock:4")
+    |            .and(apply_hof(pure func(n: Int) -> Int: n + 1, 4) == 105)
+    |            .and(apply_hof(pure func(n: Int) -> Int: n + bias, 4) == 109)
+    |            .and(forward_to_hof(pure func(n: Int) -> Int: n + bias, 4) == 109)
+    |            .and(forward_to_hof(stored_cb, 4) == 112)
+    |            .and(apply_hof(stored_cb, 4) == 112)
+    |
+    |    restored_ok = (apply_hof(double_int, 4) == 8).and(format_hof(to_string, 4) == "4")
+    |    unmocked_ok.and(mocked_ok).and(restored_ok)
+    |
+    |
+    |private func pick_handler_once() -> pure (Int) -> Int:
+    |    print("pick-once")
+    |    pure func(x: Int) -> Int: x * 10
+    |
+    |
+    |private func prop_flow(should_fail: Bool) -> Result[Int, String]:
+    |    mock helper_a = pick_handler_once():
+    |        first ?= step_ok(2)
+    |        second ?= if should_fail:
+    |            step_err(first)
+    |        else:
+    |            step_ok(first)
+    |        Ok(second * 100)
+    |
+    |
+    |private func test_shadowing_propagation_loops_and_heap_closures() -> Bool:
+    |    -- Propagation ok & err paths + single evaluation of replacement expression.
+    |    prop_ok = allow Console:
+    |        match prop_flow(False):
+    |            Ok(v): v == 20000
+    |            Err(_): False
+    |
+    |    prop_err = allow Console:
+    |        match prop_flow(True):
+    |            Err(msg): msg == "boom"
+    |            Ok(_): False
+    |
+    |    restored_after_prop = helper_a(5) == 6
+    |
+    |    -- Nested shadowing + shared handler + capturing heap String/List closures.
+    |    tag = "heap-" + "tag"
+    |    items = ["a", "b", tag]
+    |
+    |    shared: pure (Int) -> Int = pure func(x: Int) -> Int:
+    |        x + items.length() + tag.length()
+    |
+    |    shadow_ok = mock helper_a = shared, helper_b = shared:
+    |        outer_sum = helper_a(1) + helper_b(2)
+    |        inner_val = mock helper_a = pure func(x: Int) -> Int: x + 1000:
+    |            helper_a(1) + helper_b(2)
+    |        after_inner = helper_a(1)
+    |        (outer_sum == 25).and(inner_val == 1014).and(after_inner == 12)
+    |
+    |    -- Loops: if: break, if: continue, all-abrupt if: break else: continue,
+    |    -- nested loops leaving outer mock active, unconditional break tail.
+    |    var loop_sum = 0
+    |    var i = 0
+    |
+    |    while i < 5:
+    |        i = i + 1
+    |        mock helper_a = pure func(x: Int) -> Int: x * 10:
+    |            if i == 2:
+    |                continue
+    |            if i == 4:
+    |                break
+    |            loop_sum = loop_sum + helper_a(i)
+    |
+    |    restored_after_loop = helper_a(1) == 2
+    |
+    |    var abrupt_count = 0
+    |    var j = 0
+    |
+    |    while j < 3:
+    |        j = j + 1
+    |        mock helper_a = pure func(x: Int) -> Int: x + 50:
+    |            abrupt_count = abrupt_count + helper_a(0)
+    |            if j == 2:
+    |                break
+    |            else:
+    |                continue
+    |
+    |    restored_after_abrupt = helper_a(1) == 2
+    |
+    |    var nested_outer_after_inner = 0
+    |
+    |    for k in 0..2:
+    |        mock helper_a = pure func(x: Int) -> Int: x + 100:
+    |            for m in 0..3:
+    |                mock helper_b = pure func(x: Int) -> Int: x + 200:
+    |                    if m == 1:
+    |                        break
+    |            -- Inner break popped only helper_b; outer helper_a must remain active,
+    |            -- while helper_b is restored!
+    |            nested_outer_after_inner = nested_outer_after_inner + helper_a(k) + helper_b(0)
+    |
+    |    var tail_break_val = 0
+    |
+    |    while True:
+    |        mock helper_a = pure func(x: Int) -> Int: x + 77:
+    |            tail_break_val = helper_a(0)
+    |            break
+    |
+    |    -- `mock` inside `for` iterable and range-bound `if` expressions (incl. HOF target).
+    |    var for_iter_sum = 0
+    |
+    |    for item in (
+    |        if True:
+    |            mock apply_for_iter_hof = pure func(f: pure (Int) -> Int, x: Int) -> Int: f(x) + 10:
+    |                [apply_for_iter_hof(pure func(n: Int) -> Int: n * 2, 3), 5]
+    |        else:
+    |            []
+    |    ):
+    |        for_iter_sum = for_iter_sum + item
+    |
+    |    for idx in 0..(
+    |        if True:
+    |            mock helper_a = pure func(x: Int) -> Int: x + 3:
+    |                helper_a(1)
+    |        else:
+    |            0
+    |    ):
+    |        for_iter_sum = for_iter_sum + idx
+    |
+    |    -- Unused target inside same suite (elided PushMocks/PopMocks).
+    |    unused_ok = mock unused_target = pure func(x: Int) -> Int: x:
+    |        helper_a(1) == 2
+    |
+    |    prop_ok
+    |        .and(prop_err)
+    |        .and(restored_after_prop)
+    |        .and(shadow_ok)
+    |        .and(loop_sum == 40)
+    |        .and(restored_after_loop)
+    |        .and(abrupt_count == 100)
+    |        .and(restored_after_abrupt)
+    |        .and(nested_outer_after_inner == 205)
+    |        .and(tail_break_val == 77)
+    |        .and(helper_a(1) == 2)
+    |        .and(for_iter_sum == 27)
+    |        .and(unused_ok)
+    |
+    |
+    |TESTS: TestSuite = {
+    |    description = "core mock e2e",
+    |    tests = [
+    |        ("stdlib io, void, zero arg, and first-class value", test_stdlib_io_and_void_and_zero_arg),
+    |        ("concrete HOFs across all 6 CallableChoice kinds", test_concrete_hofs_all_six_callable_choices),
+    |        ("shadowing, propagation, loops, and heap closures", test_shadowing_propagation_loops_and_heap_closures)
+    |    ]
+    |}
+    |
+
+
+private MINIMAL_INT_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |private pure func mocked_add(x: Int) -> Int:
+    |    x + 1
+    |
+    |private pure func unmocked_mul(x: Int) -> Int:
+    |    x * 2
+    |
+    |private func test_int_only() -> Bool:
+    |    during = mock mocked_add = pure func(x: Int) -> Int: x + 100:
+    |        mocked_add(5) + unmocked_mul(3)
+    |    (during == 111).and(mocked_add(5) == 6)
+    |
+    |TESTS: TestSuite = {
+    |    description = "minimal int mock",
+    |    tests = [("minimal int only", test_int_only)]
+    |}
+    |
+
+
+private ALL_UNUSED_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |private pure func never_called(x: Int) -> Int:
+    |    x + 1
+    |
+    |private func test_unused() -> Bool:
+    |    mock never_called = pure func(x: Int) -> Int: x + 2:
+    |        True
+    |
+    |TESTS: TestSuite = {
+    |    description = "unused mock",
+    |    tests = [("all unused targets", test_unused)]
+    |}
+    |
+
+
+private PLAIN_APP: String =
+    |func helper(x: Int) -> Int:
+    |    x + 1
+    |
+    |func main() -> Int:
+    |    if helper(1) == 2:
+    |        0
+    |    else:
+    |        1
+    |
+
+
+private CONCURRENCY_MOCK_SUITE: String =
+    |import:
+    |    first: First(Finished, Timeout), simulate
+    |    test: TestSuite
+    |    time: milliseconds, sleep
+    |
+    |
+    |private pure func compute(x: Int) -> Int:
+    |    x + 1
+    |
+    |
+    |private func impure_compute(x: Int) -> Int:
+    |    compute(x)
+    |
+    |
+    |private func logged_compute(x: Int) -> Void:
+    |    ignored = compute(x)
+    |    print("real")
+    |
+    |
+    |private func delayed_compute(ms: Int, x: Int) -> Int:
+    |    sleep(milliseconds(ms))
+    |    impure_compute(x)
+    |
+    |
+    |private func sum_list(values: List[Int]) -> Int:
+    |    var total = 0
+    |
+    |    for v in values:
+    |        total = total + v
+    |
+    |    total
+    |
+    |
+    |private func test_impure_concurrent_inheritance_and_sibling_isolation() -> Bool:
+    |    mock compute = pure func(x: Int) -> Int: x * 10:
+    |        concurrent:
+    |            inherited = impure_compute(3)
+    |            isolated_a = mock compute = pure func(x: Int) -> Int: x + 1000:
+    |                impure_compute(3)
+    |            sibling_b = impure_compute(4)
+    |
+    |        parent_after = impure_compute(5)
+    |        (inherited == 30)
+    |            .and(isolated_a == 1003)
+    |            .and(sibling_b == 40)
+    |            .and(parent_after == 50)
+    |
+    |
+    |private func test_simulate_and_parallel_map_in_fiber_and_pure_pool() -> Bool:
+    |    inputs = [1, 2, 3, 4, 5, 6, 7, 8]
+    |
+    |    -- 1. Pure parallel.map and pure concurrent: inherit outer mock across worker threads.
+    |    pure_pool_ok = mock compute = pure func(x: Int) -> Int: x * 10:
+    |        concurrent:
+    |            mapped: List[Int] = inputs.parallel(pure func(xs): xs.map(compute))
+    |            single: Int = compute(9)
+    |
+    |        (sum_list(mapped) == 360).and(single == 90)
+    |
+    |    -- 2. Mixed concurrent: (5j pool offload + inline fallback) and parallel.map inside an
+    |    --    impure fiber with its own inner mock (blorp_task_park_pool).
+    |    fiber_pool_ok = mock compute = pure func(x: Int) -> Int: x * 100:
+    |        concurrent:
+    |            mapped_beside: List[Int] = inputs.parallel(pure func(xs): xs.map(compute))
+    |            mapped_inner_fiber: List[Int] = mock compute = pure func(x: Int) -> Int: x * 3:
+    |                ignored = impure_compute(1)
+    |                inputs.parallel(pure func(xs): xs.map(compute))
+    |            sibling_mocked = mock compute = pure func(x: Int) -> Int: x + 1:
+    |                impure_compute(5)
+    |            other_fiber = impure_compute(7)
+    |
+    |        (sum_list(mapped_beside) == 3600)
+    |            .and(sum_list(mapped_inner_fiber) == 108)
+    |            .and(sibling_mocked == 6)
+    |            .and(other_fiber == 700)
+    |            .and(compute(2) == 200)
+    |
+    |    -- 3. simulate(seed, ...) inherits outer mock, isolates inner mock, and runs mixed
+    |    --    concurrent: inline fallback inside a fiber with an inner mock.
+    |    sim_ok = mock compute = pure func(x: Int) -> Int: x + 50:
+    |        sim_res = simulate(7, func() -> Int:
+    |            outer_seen = impure_compute(1)
+    |            mixed_inline = mock compute = pure func(x: Int) -> Int: x + 400:
+    |                concurrent:
+    |                    pure_beside: Int = compute(2)
+    |                    child_a = mock compute = pure func(x: Int) -> Int: x + 500:
+    |                        impure_compute(1)
+    |                    child_b = impure_compute(2)
+    |
+    |                pure_beside + child_a + child_b
+    |
+    |            outer_seen + mixed_inline
+    |        )
+    |
+    |        (sim_res == 51 + 402 + 501 + 402).and(compute(1) == 51)
+    |
+    |    restored = compute(1) == 2
+    |    pure_pool_ok.and(fiber_pool_ok).and(sim_ok).and(restored)
+    |
+    |
+    |private func test_first_races_and_concurrently_with_mocks() -> Bool:
+    |    inputs = [1, 2, 3, 4, 5, 6]
+    |
+    |    -- 1. mock around first: and mock inside a first: branch under simulate (0 leaks on loser cancel).
+    |    race_ok = allow Clock:
+    |        mock compute = pure func(x: Int) -> Int: x * 10:
+    |            simulate(11, func() -> Bool:
+    |                winner = first:
+    |                    timeout(milliseconds(50))
+    |                    mock compute = pure func(x: Int) -> Int: x + 900:
+    |                        sleep(milliseconds(20))
+    |                        impure_compute(3)
+    |                    mock compute = pure func(x: Int) -> Int: x + 100:
+    |                        sleep(milliseconds(5))
+    |                        impure_compute(4)
+    |
+    |                outer_inherited = first:
+    |                    timeout(milliseconds(50))
+    |                    delayed_compute(20, 3)
+    |                    delayed_compute(5, 4)
+    |
+    |                timed_out = first:
+    |                    timeout(milliseconds(2))
+    |                    delayed_compute(20, 9)
+    |
+    |                won_ok = match winner:
+    |                    Finished(v): v == 104
+    |                    Timeout: False
+    |
+    |                outer_ok = match outer_inherited:
+    |                    Finished(v): v == 40
+    |                    Timeout: False
+    |
+    |                timeout_ok = match timed_out:
+    |                    Timeout: True
+    |                    Finished(_): False
+    |
+    |                won_ok.and(outer_ok).and(timeout_ok).and(impure_compute(6) == 60)
+    |            )
+    |
+    |    -- 2. concurrently.map and concurrently.each inherit outer mock and discharge Console.
+    |    fanout_ok = mock (
+    |        compute = pure func(x: Int) -> Int: x * 5,
+    |        print = pure func(_: String) -> Void: void
+    |    ):
+    |        mapped: List[Int] = inputs.concurrently(2).map(impure_compute)
+    |        inputs.concurrently(2).each(logged_compute)
+    |        sum_list(mapped) == 105
+    |
+    |    race_ok.and(fanout_ok).and(compute(2) == 3)
+    |
+    |
+    |TESTS: TestSuite = {
+    |    description = "concurrent mock e2e",
+    |    tests = [
+    |        (
+    |            "impure concurrent inherits mocks and isolates siblings",
+    |            test_impure_concurrent_inheritance_and_sibling_isolation
+    |        ),
+    |        (
+    |            "simulate, parallel.map in fiber, and pure pool inherit mocks",
+    |            test_simulate_and_parallel_map_in_fiber_and_pure_pool
+    |        ),
+    |        (
+    |            "first: races and concurrently map/each inherit mocks cleanly",
+    |            test_first_races_and_concurrently_with_mocks
+    |        )
+    |    ]
+    |}
+    |
+
+
+private pure func expect_empty(actual: String, label: String) -> Result[Void, String]:
+    if actual == "":
+        Ok(void)
+    else:
+        Err("${label}: ${actual}")
+
+
+private record SuiteRunOutput {
+    c_source: String,
+    stdout: String
+}
+
+
+private pure func count_occurrences(text: String, needle: String) -> Int:
+    var count = 0
+    var offset = 0
+
+    while True:
+        match find_text(text, needle, offset):
+            Some(pos):
+                count = count + 1
+                offset = pos + 1
+            None:
+                break
+
+    count
+
+
+private func compile_link_and_run_suite(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    source: String,
+    opt_flags: List[String],
+    threads: Option[String]
+) -> Result[SuiteRunOutput, String]:
+    directory = "${work_directory}/${name}"
+    _ ?= make_directories(directory)
+    source_path = "${directory}/suite.brp"
+    c_path = "${directory}/suite.c"
+    binary_path = "${directory}/suite"
+    _ ?= write_file(source_path, source)
+
+    compile_cmd ?= isolated(compiler, ["compile", "--test-suite", source_path, "-o", c_path])
+
+    compiled ?= run_expecting("${name} compile", compile_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_empty(compiled.stderr, "${name} compile stderr")
+    c_source ?= read_file(c_path)
+
+    link_args = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", c_compiler.stack_probe]
+        .concat(opt_flags)
+        .concat([c_path, "-o", binary_path, "-lm", "-lpthread"])
+
+    link_cmd ?= isolated(c_compiler.path, link_args)
+    linked ?= run_expecting("${name} link", link_cmd, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_empty(linked.stderr, "${name} link stderr")
+
+    run_cmd ?= isolated(binary_path, [])
+    base_env = strict_leak_check()
+
+    env = match threads:
+        Some(count): base_env.set("BLORP_THREADS", Some(count))
+        None: base_env
+
+    ran ?= run_expecting("${name} run", { run_cmd | environment = env }, RUN_TIMEOUT_MS, 0)
+    _ ?= verify_accounting(ran.stderr, False)
+    Ok({ c_source = c_source, stdout = ran.stdout })
+
+
+private ASAN_DIAGNOSTIC: List[String] = [
+    "-O0",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-DBLORP_MEMORY_DIAGNOSTICS=1"
+]
+
+
+private OPT_DIAGNOSTIC: List[String] = ["-O2", "-DBLORP_MEMORY_DIAGNOSTICS=1"]
+
+
+private pure func expect_pick_count(stdout: String, label: String) -> Result[Void, String]:
+    picks = count_occurrences(stdout, "pick-once")
+
+    if picks == 2:
+        Ok(void)
+    else:
+        Err("expected pick-once exactly 2 times under ${label}, saw ${picks}")
+
+
+private func verify_core_mock_e2e(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    asan_out ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_core_asan",
+        CORE_MOCK_SUITE,
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    _ ?= expect_pick_count(asan_out.stdout, "ASan")
+
+    opt_out ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_core_opt",
+        CORE_MOCK_SUITE,
+        OPT_DIAGNOSTIC,
+        None
+    )
+
+    expect_pick_count(opt_out.stdout, "-O2")
+
+
+private func verify_minimal_and_zero_overhead_c(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    -- 1. Minimal Int-only mocked suite compiles standalone and instruments ONLY mocked_add.
+    minimal_out ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_minimal_int",
+        MINIMAL_INT_SUITE,
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    minimal_c = minimal_out.c_source
+    has_find = find_text(minimal_c, "blorp_mock_find(", 0).is_some()
+
+    -- Find the unmocked_mul function definition and verify it has NO blorp_mock_find.
+    unmocked_clean = match find_text(minimal_c, "/* suite.unmocked_mul */", 0):
+        None:
+            False
+        Some(start):
+            match find_text(minimal_c, "\n", start):
+                None:
+                    False
+                Some(line_end):
+                    match find_text(minimal_c, "blorp_mock_find(", start):
+                        None: True
+                        Some(hit): hit > line_end
+
+    -- 2. All-unused mock targets emit zero mock runtime and no zero-length arrays.
+    unused_out ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_all_unused",
+        ALL_UNUSED_SUITE,
+        ASAN_DIAGNOSTIC,
+        None
+    )
+
+    unused_c = unused_out.c_source
+
+    unused_clean = find_text(unused_c, "blorp_mock", 0)
+        .is_none()
+        .and(find_text(unused_c, "blorp_mf_", 0).is_none())
+
+    -- 3. ApplicationBuild emits zero blorp_mock symbols.
+    app_dir = "${work_directory}/mock_app_zero_overhead"
+    _ ?= make_directories(app_dir)
+    app_src = "${app_dir}/main.brp"
+    app_c_path = "${app_dir}/main.c"
+    _ ?= write_file(app_src, PLAIN_APP)
+
+    app_cmd ?= isolated(compiler, ["compile", app_src, "-o", app_c_path])
+    _ ?= run_expecting("mock app compile", app_cmd, COMPILATION_TIMEOUT_MS, 0)
+    app_c ?= read_file(app_c_path)
+    app_clean = find_text(app_c, "blorp_mock", 0).is_none()
+
+    if (
+        has_find
+            .and(unmocked_clean)
+            .and(unused_clean)
+            .and(app_clean)
+    ):
+        Ok(void)
+    else:
+        Err(
+            "generated C check failed: has_find=${has_find} unmocked_clean=${unmocked_clean} unused_clean=${unused_clean} app_clean=${app_clean}"
+        )
+
+
+private func verify_concurrency_mock_e2e(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    _ ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_conc_asan_t1",
+        CONCURRENCY_MOCK_SUITE,
+        ASAN_DIAGNOSTIC,
+        Some("1")
+    )
+
+    _ ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_conc_asan_t4",
+        CONCURRENCY_MOCK_SUITE,
+        ASAN_DIAGNOSTIC,
+        Some("4")
+    )
+
+    _ ?= compile_link_and_run_suite(
+        compiler,
+        c_compiler,
+        work_directory,
+        "mock_conc_opt_t4",
+        CONCURRENCY_MOCK_SUITE,
+        OPT_DIAGNOSTIC,
+        Some("4")
+    )
+
+    Ok(void)
+
+
+pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
+    {
+        description = "Mock end-to-end",
+        tests = [
+            (
+                "mock intercepts stdlib I/O, HOFs, propagation, loops, and heap closures with 0 leaks",
+                func() -> Bool: reported(
+                    verify_core_mock_e2e(compiler, c_compiler, work_directory)
+                )
+            ),
+            (
+                "minimal Int-only mock builds standalone and unmocked/unused/app C has zero mock overhead",
+                func() -> Bool: reported(
+                    verify_minimal_and_zero_overhead_c(compiler, c_compiler, work_directory)
+                )
+            ),
+            (
+                "concurrent:, simulate, and parallel.map inherit mocks and isolate siblings with 0 leaks",
+                func() -> Bool: reported(
+                    verify_concurrency_mock_e2e(compiler, c_compiler, work_directory)
+                )
+            )
+        ]
+    }

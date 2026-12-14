@@ -1,6 +1,6 @@
 import:
     bool: or
-    list: repeat
+    list: repeat, take
     ../../analysis/check/model: MatchArmId, DecisionNodeId, ListLengthTest
     ../../analysis/namespace/builtins: reuses_first_operand
     ../../syntax/source: FunctionLabel
@@ -187,6 +187,27 @@ record OwnedDefinition {
 }
 
 
+record OwnedMockPushBinding {
+    target: FunctionInstanceId,
+    handler: OwnedArgument,
+    span: Span
+}
+
+
+record OwnedMockPush {
+    frame: Int,
+    bindings: List[OwnedMockPushBinding],
+    span: Span
+}
+
+
+record OwnedMockPop {
+    frame: Int,
+    handlers: List[OwnedArgument],
+    span: Span
+}
+
+
 union OwnershipOperation:
     DefineValue(OwnedDefinition)
     ExecuteJoin(OwnedJoin)
@@ -195,6 +216,8 @@ union OwnershipOperation:
     DropOwner(OwnerId, Span)
     -- Discharges the owner as DropOwner does, keeping a unique counted cell.
     ReleaseForReuse(OwnerId, ReuseCell, Span)
+    PushMocks(OwnedMockPush)
+    PopMocks(OwnedMockPop)
 
 
 -- A value leaving its block on a return or yield edge, with the owner a
@@ -379,6 +402,7 @@ record OwnershipProgram {
     constants: List[ConcreteConstant],
     evaluation_order: List[ConstantInstanceId],
     functions: List[OwnedFunction],
+    mocked_functions: List[FunctionInstanceId],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
 
@@ -469,6 +493,34 @@ private union BlockTerminal:
 -- Each definition's last use in this block, at the position of its last
 -- reader; the terminal operands are read at the synthetic position after
 -- the last definition.
+private pure func check_carried_ordinals(
+    first: ValueId,
+    carried: List[ValueParameter],
+    expected: Int,
+    span: Span
+) -> Option[Diagnostic]:
+    if first.value_number() != expected:
+        Some(internal_error(span, "nonconsecutive value identity in ownership use analysis"))
+    else:
+        var ordinal = expected + 1
+        var failure: Option[Diagnostic] = None
+
+        for parameter in carried:
+            if parameter.id.value_number() != ordinal:
+                failure = Some(
+                    internal_error(
+                        parameter.span,
+                        "nonconsecutive value identity in ownership use analysis"
+                    )
+                )
+
+                break
+
+            ordinal = ordinal + 1
+
+        failure
+
+
 private pure func block_uses(
     steps: List[LoweredStep],
     terminal: BlockTerminal,
@@ -486,35 +538,31 @@ private pure func block_uses(
     for step in steps:
         span = step.step_span()
 
-        first = match step:
-            Define(definition): definition.id
-            Join(join): join.result.id
-            Loop(loop): loop.result.id
-
-        if first.value_number() != first_value + introduced_count:
-            failure = Some(
-                internal_error(span, "nonconsecutive value identity in ownership use analysis")
-            )
-        else:
-            carried: List[ValueParameter] = match step:
-                Define(_): []
-                Join(join): join.carried
-                Loop(loop): loop.carried
-
-            var ordinal = first_value + introduced_count + 1
-
-            for parameter in carried:
-                if parameter.id.value_number() != ordinal:
+        match step:
+            lower.PushMocks(_) | lower.PopMocks(_):
+                void
+            Define(definition):
+                if definition.id.value_number() != first_value + introduced_count:
                     failure = Some(
                         internal_error(
-                            parameter.span,
+                            span,
                             "nonconsecutive value identity in ownership use analysis"
                         )
                     )
-
-                    break
-
-                ordinal = ordinal + 1
+            Join(join):
+                failure = check_carried_ordinals(
+                    join.result.id,
+                    join.carried,
+                    first_value + introduced_count,
+                    span
+                )
+            Loop(loop):
+                failure = check_carried_ordinals(
+                    loop.result.id,
+                    loop.carried,
+                    first_value + introduced_count,
+                    span
+                )
 
         if failure.is_some():
             break
@@ -1871,6 +1919,59 @@ private pure func projection_lasts(
                     Ok((last < retired).or(retired == drops.length()))
 
 
+private pure func insert_push_mocks(
+    bindings: List[lower.MockPushBinding],
+    sources: List[ResultOwnership],
+    enclosing: List[EnclosingBlock],
+    first_value: Int
+) -> Result[OwnershipOperation, Diagnostic]:
+    span = match bindings.get(0):
+        Some(first): first.span
+        None: compiler_span()
+
+    var owned_bindings: List[OwnedMockPushBinding] = []
+    var failure: Option[Diagnostic] = None
+
+    for binding in bindings:
+        match binding.handler.borrow_argument(sources, enclosing, first_value, binding.span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(handler):
+                owned_bindings = owned_bindings.append({
+                    target = binding.target,
+                    handler = handler,
+                    span = binding.span
+                })
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(PushMocks({ frame = 0, bindings = owned_bindings, span = span }))
+
+
+private pure func insert_pop_mocks(
+    handlers: List[ValueId],
+    sources: List[ResultOwnership],
+    enclosing: List[EnclosingBlock],
+    first_value: Int
+) -> Result[OwnershipOperation, Diagnostic]:
+    span = compiler_span()
+    var owned_handlers: List[OwnedArgument] = []
+    var failure: Option[Diagnostic] = None
+
+    for handler in handlers:
+        match handler.borrow_argument(sources, enclosing, first_value, span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(borrowed):
+                owned_handlers = owned_handlers.append(borrowed)
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(PopMocks({ frame = 0, handlers = owned_handlers, span = span }))
+
+
 private pure func insert_steps(
     steps: List[LoweredStep],
     schedule: DropSchedule,
@@ -1976,7 +2077,21 @@ private pure func insert_steps(
         -- add a new drop, so retirement must read the updated bucket afterward.
         pre_step_drops = drops.get(step_position)
 
-        available_result: Result[ResultOwnership, Diagnostic] = match step:
+        available_result: Result[Option[ResultOwnership], Diagnostic] = match step:
+            lower.PushMocks(bindings):
+                match insert_push_mocks(bindings, sources, enclosing, first_value):
+                    Err(error):
+                        Err(error)
+                    Ok(operation):
+                        entries = entries.append(Inserted(operation))
+                        Ok(None)
+            lower.PopMocks(handlers):
+                match insert_pop_mocks(handlers, sources, enclosing, first_value):
+                    Err(error):
+                        Err(error)
+                    Ok(operation):
+                        entries = entries.append(Inserted(operation))
+                        Ok(None)
             Join(join):
                 match join.result.build_outputs(join.carried, next_owner, unions, records):
                     Err(error):
@@ -2026,7 +2141,7 @@ private pure func insert_steps(
 
                                         next_owner = built.next_owner
                                         carried = built.carried
-                                        Ok(built.result.join_ownership())
+                                        Ok(Some(built.result.join_ownership()))
             Loop(loop):
                 match loop.result.build_outputs(loop.carried, next_owner, unions, records):
                     Err(error):
@@ -2070,7 +2185,7 @@ private pure func insert_steps(
 
                                 next_owner = built.next_owner
                                 carried = built.carried
-                                Ok(built.result.join_ownership())
+                                Ok(Some(built.result.join_ownership()))
             Define(definition):
                 match definition.build_definition(
                     sources,
@@ -2123,7 +2238,7 @@ private pure func insert_steps(
                                             Inserted(DefineValue(passed.definition))
                                         )
 
-                                        Ok(passed.definition.result)
+                                        Ok(Some(passed.definition.result))
                                     _:
                                         Err(
                                             internal_error(
@@ -2156,7 +2271,7 @@ private pure func insert_steps(
                                             Inserted(DefineValue(built.definition))
                                         )
 
-                                        Ok(built.definition.result)
+                                        Ok(Some(built.definition.result))
                                     Projection(borrow):
                                         entries = entries.append(
                                             Inserted(DefineValue(built.definition))
@@ -2188,7 +2303,7 @@ private pure func insert_steps(
                                             Err(error):
                                                 Err(error)
                                             Ok(True):
-                                                Ok(built.definition.result)
+                                                Ok(Some(built.definition.result))
                                             Ok(False):
                                                 owner = owner_id(next_owner)
                                                 next_owner = next_owner + 1
@@ -2197,13 +2312,15 @@ private pure func insert_steps(
                                                     Inserted(AcquireOwner(owner, borrow, span))
                                                 )
 
-                                                Ok(OwnedResult(owner))
+                                                Ok(Some(OwnedResult(owner)))
 
         match available_result:
             Err(error):
                 failure = Some(error)
                 break
-            Ok(available):
+            Ok(None):
+                void
+            Ok(Some(available)):
                 sources = sources.append(available)
 
                 -- A loop row this step took is consumed: no later step or edge
@@ -3702,7 +3819,7 @@ private pure func append_block(
 
                 collected = collected.append_block(acquisitions, [], [])
                 collected = collected.append_loop_blocks(loop.body, loop.headers, [])
-            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
+            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
                 void
 
     collected
@@ -3914,7 +4031,7 @@ private pure func cell_pairings(
                                     void
                         None:
                             void
-                ReleaseForReuse(_, _, _):
+                ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
                     void
 
             position = position + 1
@@ -4037,7 +4154,7 @@ private pure func reused_operations(
                 if body_applied > 0:
                     rebuilt = rebuilt.set(position, ExecuteLoop({ loop | body = body }))
                     applied = applied + body_applied
-            AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
+            AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
                 void
 
         position = position + 1
@@ -4182,7 +4299,9 @@ pure func insert_function(
         records
     )
 
-    inserted.function.publish_function(records, unions)
+    inserted.function
+        .publish_function(records, unions)
+        .map(assign_owned_mock_frames)
 
 
 -- The walk of one inserted function that finds which owned parameters reach
@@ -4462,6 +4581,8 @@ private pure func reached_parameters(
                                                     void
 
                                             acquired = acquired + 1
+                        Some(PushMocks(_) | PopMocks(_)):
+                            void
                         Some(ExecuteJoin(join)):
                             for output in [join.result].concat(join.carried):
                                 match output:
@@ -4935,6 +5056,8 @@ private pure func call_facts(
                                     failure = Some(error)
                                 (_, Err(error)):
                                     failure = Some(error)
+                        lower.PushMocks(_) | lower.PopMocks(_):
+                            void
                         Loop(loop):
                             match table.carried_by(
                                 loop.headers
@@ -5302,6 +5425,11 @@ private pure func inserted_instances(
         True
     )
 
+    -- Mocked functions dispatch to borrowed callable adapters at entry, so
+    -- their parameters must stay borrowed (matching CallableType ABI).
+    for target in contents.mocked_functions:
+        pinned = pinned.set(target.function_number(), True)
+
     var scanned: List[CallFacts] = []
     var borrowed: List[List[OwnedParameter]] = []
     var failure: Option[Diagnostic] = None
@@ -5394,6 +5522,128 @@ private pure func inserted_instances(
         None: Ok(functions)
 
 
+private record ActiveOwnedMockFrame {
+    frame: Int,
+    span: Span
+}
+
+
+private record NumberedOperations {
+    operations: List[OwnershipOperation],
+    next_frame: Int,
+    stack: List[ActiveOwnedMockFrame]
+}
+
+
+private record NumberedLoopBlock {
+    body: OwnedLoopBlock,
+    next_frame: Int
+}
+
+
+private record NumberedLoopTail {
+    tail: OwnedLoopTail,
+    next_frame: Int
+}
+
+
+-- Assigns function-wide unique frame IDs to PushMocks/PopMocks strictly in LIFO
+-- order and copies each frame's span onto its matching PopMocks. Runs only when
+-- the program mocks at least one function so ApplicationBuild pays zero cost.
+private pure func number_owned_mock_operations(
+    operations: List[OwnershipOperation],
+    initial_frame: Int,
+    initial_stack: List[ActiveOwnedMockFrame]
+) -> NumberedOperations:
+    var out: List[OwnershipOperation] = []
+    var next_frame = initial_frame
+    var stack = initial_stack
+
+    for operation in operations:
+        match operation:
+            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
+                out = out.append(operation)
+            PushMocks(push):
+                frame_id = next_frame
+                next_frame = next_frame + 1
+                stack = stack.append({ frame = frame_id, span = push.span })
+                out = out.append(PushMocks({ push | frame = frame_id }))
+            PopMocks(pop):
+                top_index = stack.length() - 1
+
+                numbered_pop = match stack.get(top_index):
+                    Some(active):
+                        stack = stack.take(top_index)
+                        { pop | frame = active.frame, span = active.span }
+                    None:
+                        pop
+
+                out = out.append(PopMocks(numbered_pop))
+            ExecuteJoin(join):
+                var arms: List[OwnedJoinArm] = []
+
+                for arm in join.arms:
+                    numbered = number_owned_mock_operations(arm.operations, next_frame, stack)
+                    next_frame = numbered.next_frame
+
+                    next_exit = match arm.exit:
+                        Yield(_):
+                            arm.exit
+                        TransferLoop(target, tail):
+                            tailed = number_owned_mock_tail(tail, next_frame, numbered.stack)
+                            next_frame = tailed.next_frame
+                            TransferLoop(target, tailed.tail)
+
+                    arms = arms.append({ arm | operations = numbered.operations, exit = next_exit })
+
+                out = out.append(ExecuteJoin({ join | arms = arms }))
+            ExecuteLoop(loop):
+                numbered = number_owned_mock_block(loop.body, next_frame, stack)
+                next_frame = numbered.next_frame
+                out = out.append(ExecuteLoop({ loop | body = numbered.body }))
+
+    { operations = out, next_frame = next_frame, stack = stack }
+
+
+private pure func number_owned_mock_tail(
+    tail: OwnedLoopTail,
+    initial_frame: Int,
+    stack: List[ActiveOwnedMockFrame]
+) -> NumberedLoopTail:
+    match tail:
+        ExitLoop(_):
+            { tail = tail, next_frame = initial_frame }
+        MatchLoop(matched):
+            var next_frame = initial_frame
+            var arms: List[OwnedLoopArm] = []
+
+            for arm in matched.arms:
+                numbered = number_owned_mock_block(arm.body, next_frame, stack)
+                next_frame = numbered.next_frame
+                arms = arms.append({ arm | body = numbered.body })
+
+            { tail = MatchLoop({ matched | arms = arms }), next_frame = next_frame }
+
+
+private pure func number_owned_mock_block(
+    body: OwnedLoopBlock,
+    initial_frame: Int,
+    stack: List[ActiveOwnedMockFrame]
+) -> NumberedLoopBlock:
+    numbered = number_owned_mock_operations(body.operations, initial_frame, stack)
+    tailed = number_owned_mock_tail(body.tail, numbered.next_frame, numbered.stack)
+
+    {
+        body = { operations = numbered.operations, tail = tailed.tail },
+        next_frame = tailed.next_frame
+    }
+
+
+private pure func assign_owned_mock_frames(function: OwnedFunction) -> OwnedFunction:
+    numbered = number_owned_mock_operations(function.operations, 0, [])
+    { function | operations = numbered.operations }
+
+
 pure func insert_ownership(
     program: LoweredProgram,
     labelling: Labelling
@@ -5401,9 +5651,14 @@ pure func insert_ownership(
     contents = program.lowered_functions()
     inserted ?= contents.inserted_instances(labelling)
 
-    functions: List[OwnedFunction] ?= inserted.translated_list(
+    published: List[OwnedFunction] ?= inserted.translated_list(
         pure func(function): function.function.publish_function(contents.records, contents.unions)
     )
+
+    functions = if contents.mocked_functions.is_empty():
+        published
+    else:
+        published.map(assign_owned_mock_frames)
 
     Ok({
         records = contents.records,
@@ -5411,6 +5666,7 @@ pure func insert_ownership(
         constants = contents.constants,
         evaluation_order = contents.evaluation_order,
         functions = functions,
+        mocked_functions = contents.mocked_functions,
         entrypoint = contents.entrypoint
     })
 

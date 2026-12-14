@@ -1,4 +1,5 @@
 import:
+    list: take
     ../../analysis/check/model:
         MatchArmId,
         decision_node_number,
@@ -64,6 +65,8 @@ import:
             ReadRecordFieldDefinition,
             ReadConstantDefinition
         ),
+        OwnedMockPop,
+        OwnedMockPush,
         OwnerId,
         OwnershipOperation(
             DefineValue,
@@ -71,7 +74,9 @@ import:
             ExecuteLoop,
             AcquireOwner,
             DropOwner,
-            ReleaseForReuse
+            ReleaseForReuse,
+            PushMocks,
+            PopMocks
         ),
         OwnershipProgram,
         ConstructionCell(ReusedCell),
@@ -245,6 +250,63 @@ private record EnclosingScope {
     first_owner: Int,
     owners: List[OwnerState]
 }
+
+
+private record ActiveMockFrame {
+    frame: Int,
+    handlers: List[ValueId]
+}
+
+
+private pure func mock_frame_equals(left: ActiveMockFrame, right: ActiveMockFrame) -> Bool:
+    if (left.frame != right.frame).or(left.handlers.length() != right.handlers.length()):
+        False
+    else:
+        var equal: Bool = True
+        var index = 0
+
+        for handler in left.handlers:
+            match right.handlers.get(index):
+                Some(other):
+                    if handler != other:
+                        equal = False
+                        break
+                None:
+                    equal = False
+                    break
+
+            index = index + 1
+
+        equal
+
+
+private pure func mock_stacks_equal(
+    left: List[ActiveMockFrame],
+    right: List[ActiveMockFrame]
+) -> Bool:
+    if left.length() != right.length():
+        False
+    else:
+        var equal: Bool = True
+        var index = 0
+
+        for frame in left:
+            match right.get(index):
+                Some(other):
+                    if (
+                        frame
+                            .mock_frame_equals(other)
+                            .not()
+                    ):
+                        equal = False
+                        break
+                None:
+                    equal = False
+                    break
+
+            index = index + 1
+
+        equal
 
 
 private record VerificationFacts {
@@ -2964,7 +3026,7 @@ private pure func transfer_loop_entry(
             Err(error)
         None:
             drops
-                .verify_operations(state, rows, functions, unions, projection, records)
+                .verify_operations(state, rows, functions, unions, projection, records, False)
                 .map(pure func(transferred): transferred.state)
 
 
@@ -2987,7 +3049,7 @@ private pure func transfer_join_entry(
     )
 
     drops
-        .verify_operations(state, rows, functions, unions, projection, records)
+        .verify_operations(state, rows, functions, unions, projection, records, False)
         .map(pure func(entered): entered.state)
 
 
@@ -3169,6 +3231,106 @@ private pure func introduce_outputs(
 -- Owner vectors belong to this traversal, not the per-definition facts carrier.
 -- Enclosing owners are shared views: a block records the ones it discharges,
 -- and its local owner vector stays uniquely held.
+private pure func verify_push_mocks_operands(
+    push: OwnedMockPush,
+    state: VerificationFacts,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    discharged: List[Bool],
+    owners: List[OwnerState],
+    has_mocks: Bool
+) -> Result[Void, Diagnostic]:
+    if push.bindings.is_empty():
+        Err(verification_error(push.span, "PushMocks must have at least one binding"))
+    else if push.frame < 0:
+        Err(verification_error(push.span, "mock frame id must be non-negative"))
+    else if has_mocks.not():
+        Err(verification_error(push.span, "mock target is not declared in mocked_functions"))
+    else:
+        var push_failure: Option[Diagnostic] = None
+
+        for binding in push.bindings:
+            match functions.get(binding.target.function_number()):
+                None:
+                    push_failure = Some(
+                        verification_error(binding.span, "unknown mock target function")
+                    )
+
+                    break
+                Some(target_fn):
+                    match target_fn.borrowed_contract(binding.span):
+                        Err(error):
+                            push_failure = Some(error)
+                            break
+                        Ok(_):
+                            expected: TypeRef = CallableType(
+                                target_fn.parameters.map(parameter_type),
+                                target_fn.return_type
+                            )
+
+                            match binding.handler.verify_argument(
+                                expected,
+                                state,
+                                unions,
+                                binding.span,
+                                records,
+                                discharged,
+                                owners
+                            ):
+                                Err(error):
+                                    push_failure = Some(error)
+                                    break
+                                Ok(_):
+                                    void
+
+        match push_failure:
+            Some(error): Err(error)
+            None: Ok(void)
+
+
+private pure func verify_pop_mocks_operands(
+    pop: OwnedMockPop,
+    state: VerificationFacts,
+    unions: List[ConcreteUnion],
+    records: List[ConcreteRecord],
+    discharged: List[Bool],
+    owners: List[OwnerState],
+    has_mocks: Bool
+) -> Result[Void, Diagnostic]:
+    if pop.handlers.is_empty():
+        Err(verification_error(pop.span, "PopMocks must list at least one handler"))
+    else if has_mocks.not():
+        Err(verification_error(pop.span, "PopMocks without matching PushMocks"))
+    else:
+        var pop_failure: Option[Diagnostic] = None
+
+        for handler in pop.handlers:
+            match state.known_value(handler.argument_value(), pop.span):
+                Err(error):
+                    pop_failure = Some(error)
+                    break
+                Ok(known):
+                    match handler.verify_argument(
+                        known.value_type,
+                        state,
+                        unions,
+                        pop.span,
+                        records,
+                        discharged,
+                        owners
+                    ):
+                        Err(error):
+                            pop_failure = Some(error)
+                            break
+                        Ok(_):
+                            void
+
+        match pop_failure:
+            Some(error): Err(error)
+            None: Ok(void)
+
+
 private pure func verify_operations(
     operations: List[OwnershipOperation],
     initial: VerificationState,
@@ -3176,7 +3338,8 @@ private pure func verify_operations(
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
     projection: ProjectionContext,
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[VerifiedBlock, Diagnostic]:
     var discharged = initial.discharged
     var owners = initial.owners
@@ -3416,6 +3579,27 @@ private pure func verify_operations(
                     Ok(LocalSlot(index)):
                         owners = owners.set(index, DischargedOwner)
                         Ok(void)
+            PushMocks(push):
+                verify_push_mocks_operands(
+                    push,
+                    state,
+                    functions,
+                    unions,
+                    records,
+                    discharged,
+                    owners,
+                    has_mocks
+                )
+            PopMocks(pop):
+                verify_pop_mocks_operands(
+                    pop,
+                    state,
+                    unions,
+                    records,
+                    discharged,
+                    owners,
+                    has_mocks
+                )
 
         match checked:
             Ok(_):
@@ -4629,7 +4813,7 @@ private pure func verify_selection_edge(
                 borrow.value.edge_value_allowed(root, initial.facts.first_value)
             DropOwner(owner, _):
                 owner.owner_number() >= initial.facts.first_owner
-            ExecuteJoin(_) | ExecuteLoop(_) | ReleaseForReuse(_, _, _):
+            ExecuteJoin(_) | ExecuteLoop(_) | ReleaseForReuse(_, _, _) | PushMocks(_) | PopMocks(_):
                 False
 
         match allowed:
@@ -4659,7 +4843,8 @@ private pure func verify_selection_edge(
         functions,
         unions,
         projection,
-        records
+        records,
+        False
     )
 
     arity: Void ?= if edge.transfers.length() == target.inputs.length():
@@ -4848,7 +5033,8 @@ private pure func verify_joins(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     var cursor = end
     var invalid: Option[Diagnostic] = None
@@ -4856,7 +5042,7 @@ private pure func verify_joins(
     for control in pending:
         checked: Result[BlockEnd, Diagnostic] = match control:
             VerifyLoop(loop, start):
-                loop.verify_loop(start, cursor, rows, functions, unions, records)
+                loop.verify_loop(start, cursor, rows, functions, unions, records, has_mocks)
             VerifyJoin(join):
                 var targets: List[SelectionTarget] = []
 
@@ -4890,7 +5076,8 @@ private pure func verify_joins(
                         rows,
                         functions,
                         unions,
-                        records
+                        records,
+                        has_mocks
                     ):
                         Err(error):
                             invalid = Some(error)
@@ -4922,7 +5109,8 @@ private pure func verify_join_arm(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     initial = join.start.enter(cursor.next_value, cursor.next_owner)
     start ?= arm.inputs.introduce_outputs(initial, unions, records)
@@ -4935,7 +5123,8 @@ private pure func verify_join_arm(
                 functions,
                 unions,
                 NoProjection,
-                records
+                records,
+                has_mocks
             ):
                 Err(error):
                     Err(error)
@@ -4956,7 +5145,8 @@ private pure func verify_join_arm(
                                 rows,
                                 functions,
                                 unions,
-                                records
+                                records,
+                                has_mocks
                             )
         TransferLoop(target, tail):
             target.verify_abrupt_exit(
@@ -4966,7 +5156,8 @@ private pure func verify_join_arm(
                 rows,
                 functions,
                 unions,
-                records
+                records,
+                has_mocks
             )
 
 
@@ -4978,7 +5169,8 @@ private pure func verify_abrupt_exit(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     span = body.tail.loop_tail_span()
     scope ?= active.or_verification_error(span, "loop transfer has no active loop")
@@ -4996,7 +5188,8 @@ private pure func verify_abrupt_exit(
         rows,
         functions,
         unions,
-        records
+        records,
+        has_mocks
     )
 
 
@@ -5178,7 +5371,16 @@ private pure func initialize_loop(
     for acquisition in loop.entry_acquisitions:
         operations = operations.append(AcquireOwner(acquisition.owner, acquisition.borrow, span))
 
-    acquired ?= operations.verify_operations(start, rows, functions, unions, NoProjection, records)
+    acquired ?= operations.verify_operations(
+        start,
+        rows,
+        functions,
+        unions,
+        NoProjection,
+        records,
+        False
+    )
+
     var current = acquired.state
     var failure: Option[Diagnostic] = None
 
@@ -5259,7 +5461,8 @@ private pure func verify_loop(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     initial ?= loop.initialize_loop(pre, cursor, rows, functions, unions, records)
 
@@ -5271,7 +5474,8 @@ private pure func verify_loop(
         rows,
         functions,
         unions,
-        records
+        records,
+        has_mocks
     )
 
 
@@ -5285,7 +5489,8 @@ private pure func verify_loop_match(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     var targets: List[SelectionTarget] = []
 
@@ -5320,7 +5525,8 @@ private pure func verify_loop_match(
                     rows,
                     functions,
                     unions,
-                    records
+                    records,
+                    has_mocks
                 ):
                     Err(error): invalid = Some(error)
                     Ok(after): cursor = after
@@ -5342,7 +5548,8 @@ private pure func verify_loop_block(
     rows: List[OwnedParameter],
     functions: List[OwnedFunction],
     unions: List[ConcreteUnion],
-    records: List[ConcreteRecord]
+    records: List[ConcreteRecord],
+    has_mocks: Bool
 ) -> Result[BlockEnd, Diagnostic]:
     active: Option[ActiveLoop] = Some({ loop = loop, pre = pre, first_owner = first_owner })
 
@@ -5352,7 +5559,8 @@ private pure func verify_loop_block(
         functions,
         unions,
         NoProjection,
-        records
+        records,
+        has_mocks
     )
 
     match body.tail:
@@ -5367,7 +5575,8 @@ private pure func verify_loop_block(
                         rows,
                         functions,
                         unions,
-                        records
+                        records,
+                        has_mocks
                     )
         MatchLoop(matched):
             match verified.pending.verify_joins(
@@ -5376,7 +5585,8 @@ private pure func verify_loop_block(
                 rows,
                 functions,
                 unions,
-                records
+                records,
+                has_mocks
             ):
                 Err(error):
                     Err(error)
@@ -5390,8 +5600,277 @@ private pure func verify_loop_block(
                         rows,
                         functions,
                         unions,
-                        records
+                        records,
+                        has_mocks
                     )
+
+
+private record VerifiedMockFrames {
+    seen: List[Int],
+    stack: List[ActiveMockFrame]
+}
+
+
+-- Structural verification of mock frame lifetimes, uniqueness, declared targets,
+-- LIFO push/pop matching, and balance across join arms, loop exits, and returns.
+-- Runs only when the program mocks at least one function so ApplicationBuild
+-- keeps VerificationState compact and pays zero traversal cost.
+private pure func verify_mock_frames_in_tail(
+    tail: OwnedLoopTail,
+    seen: List[Int],
+    stack: List[ActiveMockFrame],
+    loop_stack: Option[List[ActiveMockFrame]],
+    mocked_functions: List[FunctionInstanceId]
+) -> Result[List[Int], Diagnostic]:
+    match tail:
+        ExitLoop(exit):
+            match loop_stack:
+                None:
+                    Ok(seen)
+                Some(expected):
+                    if stack.mock_stacks_equal(expected):
+                        Ok(seen)
+                    else:
+                        Err(
+                            verification_error(
+                                exit.loop_exit_span(),
+                                "loop exit leaves mock stack unbalanced"
+                            )
+                        )
+        MatchLoop(matched):
+            var current = seen
+            var failure: Option[Diagnostic] = None
+
+            for arm in matched.arms:
+                match verify_mock_frames_in_ops(
+                    arm.body.operations,
+                    current,
+                    stack,
+                    loop_stack,
+                    mocked_functions
+                ):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(after_ops):
+                        match verify_mock_frames_in_tail(
+                            arm.body.tail,
+                            after_ops.seen,
+                            after_ops.stack,
+                            loop_stack,
+                            mocked_functions
+                        ):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(after_tail):
+                                current = after_tail
+
+            match failure:
+                Some(error): Err(error)
+                None: Ok(current)
+
+
+private pure func verify_mock_frames_in_ops(
+    operations: List[OwnershipOperation],
+    seen: List[Int],
+    initial_stack: List[ActiveMockFrame],
+    loop_stack: Option[List[ActiveMockFrame]],
+    mocked_functions: List[FunctionInstanceId]
+) -> Result[VerifiedMockFrames, Diagnostic]:
+    var current = seen
+    var stack = initial_stack
+    var failure: Option[Diagnostic] = None
+
+    for operation in operations:
+        match operation:
+            PushMocks(push):
+                if push.bindings.is_empty():
+                    failure = Some(
+                        verification_error(push.span, "PushMocks must have at least one binding")
+                    )
+
+                    break
+                else if push.frame < 0:
+                    failure = Some(
+                        verification_error(push.span, "mock frame id must be non-negative")
+                    )
+
+                    break
+                else if current.contains(push.frame):
+                    failure = Some(
+                        verification_error(push.span, "duplicate mock frame id ${push.frame}")
+                    )
+
+                    break
+                else:
+                    var handlers: List[ValueId] = []
+
+                    for binding in push.bindings:
+                        if (
+                            mocked_functions
+                                .any(pure func(id): id == binding.target)
+                                .not()
+                        ):
+                            failure = Some(
+                                verification_error(
+                                    binding.span,
+                                    "mock target is not declared in mocked_functions"
+                                )
+                            )
+
+                            break
+
+                        handlers = handlers.append(binding.handler.argument_value())
+
+                    if failure.is_some():
+                        break
+
+                    current = current.append(push.frame)
+                    stack = stack.append({ frame = push.frame, handlers = handlers })
+            PopMocks(pop):
+                if pop.handlers.is_empty():
+                    failure = Some(
+                        verification_error(pop.span, "PopMocks must list at least one handler")
+                    )
+
+                    break
+                else:
+                    top_index = stack.length() - 1
+
+                    match stack.get(top_index):
+                        None:
+                            failure = Some(
+                                verification_error(pop.span, "PopMocks without matching PushMocks")
+                            )
+
+                            break
+                        Some(top):
+                            if top.frame != pop.frame:
+                                failure = Some(
+                                    verification_error(
+                                        pop.span,
+                                        "PopMocks frame does not match top PushMocks frame"
+                                    )
+                                )
+
+                                break
+                            else if top.handlers.length() != pop.handlers.length():
+                                failure = Some(
+                                    verification_error(
+                                        pop.span,
+                                        "PopMocks handler count does not match top PushMocks frame"
+                                    )
+                                )
+
+                                break
+                            else:
+                                var position = 0
+
+                                for handler in pop.handlers:
+                                    match top.handlers.get(position):
+                                        Some(expected):
+                                            if handler.argument_value() != expected:
+                                                failure = Some(
+                                                    verification_error(
+                                                        pop.span,
+                                                        "PopMocks handler does not match top PushMocks frame"
+                                                    )
+                                                )
+
+                                                break
+                                        None:
+                                            failure = Some(
+                                                verification_error(
+                                                    pop.span,
+                                                    "PopMocks handler does not match top PushMocks frame"
+                                                )
+                                            )
+
+                                            break
+
+                                    position = position + 1
+
+                                if failure.is_some():
+                                    break
+
+                                stack = stack.take(top_index)
+            ExecuteJoin(join):
+                for arm in join.arms:
+                    match verify_mock_frames_in_ops(
+                        arm.operations,
+                        current,
+                        stack,
+                        loop_stack,
+                        mocked_functions
+                    ):
+                        Err(error):
+                            failure = Some(error)
+                            break
+                        Ok(after_ops):
+                            current = after_ops.seen
+
+                            match arm.exit:
+                                Yield(_):
+                                    if (
+                                        after_ops.stack
+                                            .mock_stacks_equal(stack)
+                                            .not()
+                                    ):
+                                        failure = Some(
+                                            verification_error(
+                                                join.result.join_parameter().span,
+                                                "join arm leaves mock stack unbalanced"
+                                            )
+                                        )
+
+                                        break
+                                TransferLoop(_, tail):
+                                    match verify_mock_frames_in_tail(
+                                        tail,
+                                        current,
+                                        after_ops.stack,
+                                        loop_stack,
+                                        mocked_functions
+                                    ):
+                                        Err(error):
+                                            failure = Some(error)
+                                            break
+                                        Ok(after_tail):
+                                            current = after_tail
+
+                if failure.is_some():
+                    break
+            ExecuteLoop(loop):
+                match verify_mock_frames_in_ops(
+                    loop.body.operations,
+                    current,
+                    stack,
+                    Some(stack),
+                    mocked_functions
+                ):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(after_ops):
+                        match verify_mock_frames_in_tail(
+                            loop.body.tail,
+                            after_ops.seen,
+                            after_ops.stack,
+                            Some(stack),
+                            mocked_functions
+                        ):
+                            Err(error):
+                                failure = Some(error)
+                                break
+                            Ok(after_tail):
+                                current = after_tail
+            DefineValue(_) | AcquireOwner(_, _, _) | DropOwner(_, _) | ReleaseForReuse(_, _, _):
+                void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok({ seen = current, stack = stack })
 
 
 private pure func verify_function(
@@ -5401,6 +5880,10 @@ private pure func verify_function(
     functions = program.functions
     unions = program.unions
     records = program.records
+
+    has_mocks = program.mocked_functions
+        .is_empty()
+        .not()
 
     initial: VerificationState = {
         facts = {
@@ -5422,7 +5905,8 @@ private pure func verify_function(
         functions,
         unions,
         NoProjection,
-        records
+        records,
+        has_mocks
     )
 
     state = verified.state
@@ -5440,8 +5924,32 @@ private pure func verify_function(
         function.parameters,
         functions,
         unions,
-        records
+        records,
+        has_mocks
     )
+
+    balanced_mocks: Void ?= if has_mocks:
+        match verify_mock_frames_in_ops(
+            function.operations,
+            [],
+            [],
+            None,
+            program.mocked_functions
+        ):
+            Err(error):
+                Err(error)
+            Ok(after):
+                if after.stack.is_empty():
+                    Ok(void)
+                else:
+                    Err(
+                        verification_error(
+                            compiler_span(),
+                            "function returns with active mock frames"
+                        )
+                    )
+    else:
+        Ok(void)
 
     if function.owners.length() == extent.next_owner:
         Ok(extent)
@@ -5511,6 +6019,8 @@ private pure func verify_entry(
                 ExecuteLoop(loop): loop.result.join_parameter().span
                 AcquireOwner(_, _, occurrence): occurrence
                 DropOwner(_, occurrence) | ReleaseForReuse(_, _, occurrence): occurrence
+                PushMocks(push): push.span
+                PopMocks(pop): pop.span
         None:
             compiler_span()
 
@@ -5587,6 +6097,23 @@ pure func verify(program: OwnershipProgram) -> Result[VerifiedProgram, Diagnosti
                     )
             None:
                 invalid = Some(verification_error(compiler_span(), "constant has no initializer"))
+
+    for target in program.mocked_functions:
+        if invalid.is_some():
+            break
+
+        match program.functions.get(target.function_number()):
+            None:
+                invalid = Some(
+                    verification_error(
+                        compiler_span(),
+                        "mocked_functions names an unknown function"
+                    )
+                )
+            Some(target_fn):
+                match target_fn.borrowed_contract(compiler_span()):
+                    Ok(_): void
+                    Err(error): invalid = Some(error)
 
     var extents: List[BlockEnd] = []
 

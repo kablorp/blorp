@@ -560,6 +560,30 @@ record ConcreteRecordUpdate {
 }
 
 
+record ConcreteMockBinding {
+    target: FunctionInstanceId,
+    handler: BindingId,
+    span: Span
+}
+
+
+record ConcreteMockScope {
+    bindings: List[ConcreteMockBinding],
+    setup: List[ConcreteStatement],
+    statements: List[ConcreteStatement],
+    value: ConcreteExpr,
+    span: Span
+}
+
+
+record ConcreteMockStatements {
+    bindings: List[ConcreteMockBinding],
+    setup: List[ConcreteStatement],
+    statements: List[ConcreteStatement],
+    span: Span
+}
+
+
 -- What an expression computes. A receiver is the first argument of its call, so
 -- evaluation order is list order; a payload-free variant has no arguments.
 union ConcreteForm:
@@ -572,6 +596,7 @@ union ConcreteForm:
     ConstructRecord(RecordInstanceId, List[ConcreteRecordField])
     ConstructList(List[ConcreteExpr])
     Match(ConcreteJoin)
+    MockScope(ConcreteMockScope)
     UpdateRecord(RecordInstanceId, ConcreteRecordUpdate)
     InvokeFunction(ConcreteCall, List[ConcreteExpr])
     InvokeCallable(ConcreteExpr, List[ConcreteExpr])
@@ -595,6 +620,7 @@ union ConcreteStatement:
     InitializeBinding(BindingId, ConcreteExpr)
     ReassignBinding(BindingId, ConcreteExpr)
     DiscardExpression(ConcreteExpr)
+    MockStatements(ConcreteMockStatements)
     RunWhile(ConcreteWhile)
     RunFor(ConcreteFor)
     BreakSourceLoop(Span)
@@ -734,6 +760,7 @@ record SpecializedContents {
     -- initializer reaches can read (CTFE_PLAN.md, K3).
     evaluation_order: List[ConstantInstanceId],
     functions: List[ConcreteFunction],
+    mocked_functions: List[FunctionInstanceId],
     entrypoint: Entrypoint[FunctionInstanceId]
 }
 
@@ -3608,6 +3635,11 @@ private pure func append_node_types(
             types = types.append_value_types(receiver)
         model.ReadRecordField(receiver, _):
             types = types.append_value_types(receiver)
+        model.MockScope(scope):
+            types = types
+                .concat(scope.setup.statement_types())
+                .concat(scope.statements.statement_types())
+                .append_value_types(scope.value)
         model.LiteralVoid | model.LiteralInteger(_) | model.LiteralFloat(_) | model.LiteralString(_) | model.ReadBinding(_) | model.ReadCapture(_) | model.ReadConstant(_) | model.PermissionScope(_):
             void
 
@@ -3629,6 +3661,10 @@ private pure func statement_types(statements: List[model.CheckedStatement]) -> L
                 types = types
                     .concat(loop.condition.value_types())
                     .concat(loop.body.statement_types())
+            model.MockStatements(scope):
+                types = types
+                    .concat(scope.setup.statement_types())
+                    .concat(scope.statements.statement_types())
             model.BreakSourceLoop(_) | model.ContinueSourceLoop(_) | model.ScopedStatements(_):
                 void
             model.RunFor(loop):
@@ -4097,12 +4133,12 @@ private pure func runtime_callable_modes(
     Ok(modes)
 
 
-private pure func runtime_instance(
+private pure func find_runtime_instance(
     keys: IndexedList[FunctionRequest],
     body: model.BodyOwner,
     arguments: List[model.TypeRef],
     span: Span
-) -> Result[FunctionInstanceId, Diagnostic]:
+) -> Result[Option[FunctionInstanceId], Diagnostic]:
     found ?= keys.indexed_position(
         body.body_digest(),
         span,
@@ -4120,11 +4156,21 @@ private pure func runtime_instance(
                 False
     )
 
-    found
-        .map(
+    Ok(
+        found.map(
             pure func(position: Int) -> FunctionInstanceId: FunctionInstanceId.Underlying(position)
         )
-        .or_internal_error(span, "missing runtime callable body instance")
+    )
+
+
+private pure func runtime_instance(
+    keys: IndexedList[FunctionRequest],
+    body: model.BodyOwner,
+    arguments: List[model.TypeRef],
+    span: Span
+) -> Result[FunctionInstanceId, Diagnostic]:
+    found ?= keys.find_runtime_instance(body, arguments, span)
+    found.or_internal_error(span, "missing runtime callable body instance")
 
 
 private pure func request_instance(
@@ -4873,6 +4919,9 @@ private pure func prepare_user_call(
 
     var choices: List[CallableMode] = []
     var operand_requests: List[CallRequest] = []
+    -- Concrete mocked HOFs always use runtime callable parameters so every call
+    -- site shares the single canonical mocked instance and matches mock handler ABI.
+    is_mocked_callee = checked.mocked_declarations.any(pure func(id): id == declaration)
 
     if (
         failure
@@ -5018,7 +5067,20 @@ private pure func prepare_user_call(
                             failure = Some(error)
                             break
                         Ok(choice):
-                            choices = choices.append(choice)
+                            if is_mocked_callee:
+                                match choice:
+                                    StaticCallable(known):
+                                        match known.storage:
+                                            EnvironmentCallable(owner):
+                                                prepared = prepared.mark_closure_environment(owner)
+                                            ErasedCallable:
+                                                void
+                                    RuntimeCallable(_):
+                                        void
+
+                                choices = choices.append(RuntimeCallable(written_parameter))
+                            else:
+                                choices = choices.append(choice)
 
                             match choice:
                                 RuntimeCallable(_):
@@ -5206,6 +5268,7 @@ private record TranslationContext {
     callables: TranslationBindings,
     -- Check's rows, which say which selected trait-method bodies are builtins.
     functions: List[model.CheckedFunction],
+    mocked_declarations: List[declared.FunctionId],
     keys: IndexedList[FunctionRequest],
     unions: SealedUnions,
     records: SealedRecords,
@@ -5464,6 +5527,10 @@ private pure func translate_call(
                 Err(error):
                     Err(error)
                 Ok(concrete):
+                    is_mocked_callee = context.mocked_declarations.any(
+                        pure func(id): id == declaration
+                    )
+
                     var choices: List[CallableMode] = []
                     var failure: Option[Diagnostic] = None
 
@@ -5472,58 +5539,61 @@ private pure func translate_call(
                             model.ValueOperand(_):
                                 void
                             model.CallableOperand(written_parameter, written_choice, written_span):
-                                choice_result: Result[CallableMode, Diagnostic] = match written_choice:
-                                    model.ForwardedCallable(parameter):
-                                        context.callables.forward_translation(
-                                            parameter,
-                                            written_parameter,
-                                            written_span
-                                        )
-                                    model.LambdaCallable(id, captures):
-                                        root_arguments = context.substitution.values
-
-                                        id
-                                            .lambda_storage(
-                                                captures.length(),
-                                                root_arguments,
-                                                context.substitution,
-                                                context.unions,
-                                                context.records,
+                                choice_result: Result[CallableMode, Diagnostic] = if is_mocked_callee:
+                                    Ok(RuntimeCallable(written_parameter))
+                                else:
+                                    match written_choice:
+                                        model.ForwardedCallable(parameter):
+                                            context.callables.forward_translation(
+                                                parameter,
+                                                written_parameter,
                                                 written_span
                                             )
-                                            .map(
-                                                pure func(storage): StaticCallable({
-                                                    parameter = written_parameter,
-                                                    body = model.LambdaBody(id),
-                                                    arguments = root_arguments,
-                                                    storage = storage
-                                                })
+                                        model.LambdaCallable(id, captures):
+                                            root_arguments = context.substitution.values
+
+                                            id
+                                                .lambda_storage(
+                                                    captures.length(),
+                                                    root_arguments,
+                                                    context.substitution,
+                                                    context.unions,
+                                                    context.records,
+                                                    written_span
+                                                )
+                                                .map(
+                                                    pure func(storage): StaticCallable({
+                                                        parameter = written_parameter,
+                                                        body = model.LambdaBody(id),
+                                                        arguments = root_arguments,
+                                                        storage = storage
+                                                    })
+                                                )
+                                        model.MethodCallable(method):
+                                            method.method_callable(
+                                                written_parameter,
+                                                context.substitution,
+                                                context.callables.traits,
+                                                written_span
                                             )
-                                    model.MethodCallable(method):
-                                        method.method_callable(
-                                            written_parameter,
-                                            context.substitution,
-                                            context.callables.traits,
-                                            written_span
-                                        )
-                                    model.NamedCallable(id, named_arguments):
-                                        static_erased_callable(
-                                            written_parameter,
-                                            model.DeclaredBody(id),
-                                            named_arguments,
-                                            context.substitution,
-                                            written_span
-                                        )
-                                    model.VariantCallable(variant, variant_arguments):
-                                        static_erased_callable(
-                                            written_parameter,
-                                            model.VariantConstructorBody(variant),
-                                            variant_arguments,
-                                            context.substitution,
-                                            written_span
-                                        )
-                                    model.StoredCallable(_):
-                                        Ok(RuntimeCallable(written_parameter))
+                                        model.NamedCallable(id, named_arguments):
+                                            static_erased_callable(
+                                                written_parameter,
+                                                model.DeclaredBody(id),
+                                                named_arguments,
+                                                context.substitution,
+                                                written_span
+                                            )
+                                        model.VariantCallable(variant, variant_arguments):
+                                            static_erased_callable(
+                                                written_parameter,
+                                                model.VariantConstructorBody(variant),
+                                                variant_arguments,
+                                                context.substitution,
+                                                written_span
+                                            )
+                                        model.StoredCallable(_):
+                                            Ok(RuntimeCallable(written_parameter))
 
                                 match choice_result:
                                     Ok(choice):
@@ -6507,6 +6577,93 @@ private pure func translate_expr(
                 _: Err(internal_error(value.span, "a constant read has no instance"))
         model.PermissionScope(_):
             Err(internal_error(value.span, "permission scope was not erased before specialization"))
+        model.MockScope(scope):
+            match translate_mock_bindings(context, scope.bindings):
+                Err(error):
+                    Err(error)
+                Ok(bindings):
+                    match translate_statements(context, scope.setup):
+                        Err(error):
+                            Err(error)
+                        Ok(setup):
+                            match translate_statements(context, scope.statements):
+                                Err(error):
+                                    Err(error)
+                                Ok(statements):
+                                    match translate_expr(context, scope.value):
+                                        Err(error):
+                                            Err(error)
+                                        Ok(body_value):
+                                            translate_leaf(
+                                                context,
+                                                MockScope({
+                                                    bindings = bindings,
+                                                    setup = setup,
+                                                    statements = statements,
+                                                    value = body_value,
+                                                    span = scope.span
+                                                }),
+                                                value
+                                            )
+
+
+private pure func translate_mock_bindings(
+    context: TranslationContext,
+    bindings: List[model.CheckedMockBinding]
+) -> Result[List[ConcreteMockBinding], Diagnostic]:
+    var translated: List[ConcreteMockBinding] = []
+    var failure: Option[Diagnostic] = None
+
+    for binding in bindings:
+        match context.callables.runtime_binding(binding.handler, binding.span):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(handler):
+                match context.keys.find_runtime_instance(
+                    model.DeclaredBody(binding.target),
+                    [],
+                    binding.span
+                ):
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(Some(target)):
+                        translated = translated.append({
+                            target = target,
+                            handler = handler,
+                            span = binding.span
+                        })
+                    -- An unreached mock target has no concrete instance; omit it.
+                    Ok(None):
+                        void
+
+    match failure:
+        Some(error): Err(error)
+        None: Ok(translated)
+
+
+private pure func mocked_callable_parameter_type(
+    context: TranslationContext,
+    declaration: declared.FunctionId,
+    parameter: model.CallableParameterId,
+    span: Span
+) -> Result[TypeRef, Diagnostic]:
+    checked_fn ?= context.functions
+        .get(declaration.function_number())
+        .or_internal_error(span, "unknown mocked function declaration")
+
+    written ?= checked_fn.signature.parameters
+        .get(model.callable_position(parameter))
+        .or_internal_error(span, "unknown callable parameter on mocked function")
+
+    concrete_type(
+        written.value_type,
+        { owner = model.FunctionDeclaration(declaration), values = [] },
+        context.unions,
+        span,
+        context.records
+    )
 
 
 -- A leaf keeps its checked form; only its type is made concrete.
@@ -6539,20 +6696,44 @@ private pure func translate_call_operands(
         None:
             void
 
+    mocked_callee: Option[declared.FunctionId] = match call.target:
+        model.UserFunction(declaration, _):
+            if context.mocked_declarations.any(pure func(id): id == declaration):
+                Some(declaration)
+            else:
+                None
+        _:
+            None
+
     for operand in operands:
         match operand:
             model.ValueOperand(argument):
                 match translate_expr(context, argument):
                     Err(error): failure = Some(error)
                     Ok(value): values = values.append(value)
-            model.CallableOperand(_, choice, span):
-                match translate_callable_operand(context, choice, span):
-                    Err(error):
-                        failure = Some(error)
-                    Ok(environment):
-                        match environment:
-                            None: void
-                            Some(value): values = values.append(value)
+            model.CallableOperand(written_parameter, choice, span):
+                match mocked_callee:
+                    Some(declaration):
+                        match mocked_callable_parameter_type(
+                            context,
+                            declaration,
+                            written_parameter,
+                            span
+                        ):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(param_type):
+                                match translate_callable_value(context, choice, param_type, span):
+                                    Err(error): failure = Some(error)
+                                    Ok(value): values = values.append(value)
+                    None:
+                        match translate_callable_operand(context, choice, span):
+                            Err(error):
+                                failure = Some(error)
+                            Ok(environment):
+                                match environment:
+                                    None: void
+                                    Some(value): values = values.append(value)
 
         if failure.is_some():
             break
@@ -6778,6 +6959,27 @@ private pure func translate_statements(
                             "permission scope was not erased before specialization"
                         )
                     )
+                model.MockStatements(scope):
+                    match translate_mock_bindings(context, scope.bindings):
+                        Err(error):
+                            Err(error)
+                        Ok(bindings):
+                            match translate_statements(context, scope.setup):
+                                Err(error):
+                                    Err(error)
+                                Ok(setup):
+                                    match translate_statements(context, scope.statements):
+                                        Err(error):
+                                            Err(error)
+                                        Ok(body_statements):
+                                            Ok(
+                                                MockStatements({
+                                                    bindings = bindings,
+                                                    setup = setup,
+                                                    statements = body_statements,
+                                                    span = scope.span
+                                                })
+                                            )
                 model.RunFor(loop):
                     match context.callables.runtime_bindings(loop.carried, loop.span):
                         Err(error):
@@ -7172,6 +7374,14 @@ private pure func admit_scalar_value(
             receiver.admit_scalar_value(bindings, unions, records)
         Match(join):
             join.scrutinee.admit_scalar_value(bindings, unions, records)
+        MockScope(scope):
+            match scope.setup.admit_scalar_statements(bindings, unions, records):
+                Err(error):
+                    Err(error)
+                Ok(_):
+                    match scope.statements.admit_scalar_statements(bindings, unions, records):
+                        Err(error): Err(error)
+                        Ok(_): scope.value.admit_scalar_value(bindings, unions, records)
         LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | ReadConstant(_):
             Ok(void)
 
@@ -7226,6 +7436,10 @@ private pure func admit_scalar_statements(
                 value.admit_scalar_value(bindings, unions, records)
             DiscardExpression(value):
                 value.admit_scalar_value(bindings, unions, records)
+            MockStatements(scope):
+                match scope.setup.admit_scalar_statements(bindings, unions, records):
+                    Err(error): Err(error)
+                    Ok(_): scope.statements.admit_scalar_statements(bindings, unions, records)
             RunWhile(loop):
                 match loop.condition.admit_scalar_value(bindings, unions, records):
                     Err(error): Err(error)
@@ -7579,6 +7793,7 @@ private pure func translate_function(
     prepared: SealedInstances,
     traits: AcceptedTraits,
     functions: List[model.CheckedFunction],
+    mocked_declarations: List[declared.FunctionId],
     release: Bool
 ) -> Result[ConcreteFunction, Diagnostic]:
     span = function.return_type.span
@@ -7594,6 +7809,7 @@ private pure func translate_function(
         substitution = substitution,
         callables = runtime.translation,
         functions = functions,
+        mocked_declarations = mocked_declarations,
         keys = prepared.functions,
         unions = unions,
         records = records,
@@ -7722,6 +7938,11 @@ private pure func expression_steps(
                     .expression_steps(arm.value)
 
             steps
+        MockScope(scope):
+            found
+                .statements_steps(scope.setup)
+                .statements_steps(scope.statements)
+                .expression_steps(scope.value)
         LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_):
             found
 
@@ -7736,6 +7957,10 @@ private pure func statements_steps(
         steps = match statement:
             InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
                 steps.expression_steps(value)
+            MockStatements(scope):
+                steps
+                    .statements_steps(scope.setup)
+                    .statements_steps(scope.statements)
             RunWhile(loop):
                 steps
                     .expression_steps(loop.condition)
@@ -8162,9 +8387,15 @@ pure func specialize_program(
                         prepared,
                         checked.traits,
                         checked.functions,
+                        checked.mocked_declarations,
                         release
                     )
     )
+
+    mocked_functions: List[FunctionInstanceId] = if checked.mocked_declarations.is_empty():
+        []
+    else:
+        functions.collect_mocked_functions()
 
     constants ?= prepared.constants.translated_list(
         pure func(id: ConstantId) -> Result[ConcreteConstant, Diagnostic]:
@@ -8189,9 +8420,143 @@ pure func specialize_program(
             constants = constants,
             evaluation_order = order,
             functions = functions,
+            mocked_functions = mocked_functions,
             entrypoint = accepted
         })
     )
+
+
+private pure func append_mock_targets(
+    found: List[FunctionInstanceId],
+    bindings: List[ConcreteMockBinding]
+) -> List[FunctionInstanceId]:
+    var collected = found
+
+    for binding in bindings:
+        if (
+            collected
+                .any(pure func(id): id == binding.target)
+                .not()
+        ):
+            collected = collected.append(binding.target)
+
+    collected
+
+
+private pure func expr_mock_targets(
+    found: List[FunctionInstanceId],
+    value: ConcreteExpr
+) -> List[FunctionInstanceId]:
+    match value.form:
+        MockScope(scope):
+            found
+                .append_mock_targets(scope.bindings)
+                .statements_mock_targets(scope.setup)
+                .statements_mock_targets(scope.statements)
+                .expr_mock_targets(scope.value)
+        Match(join):
+            var collected = found.expr_mock_targets(join.scrutinee)
+
+            for arm in join.arms:
+                collected = collected
+                    .statements_mock_targets(arm.statements)
+                    .expr_mock_targets(arm.value)
+
+            collected
+        ConstructVariant(_, values) | ConstructList(values) | InvokeFunction(_, values):
+            found.exprs_mock_targets(values)
+        InvokeCallable(callee, arguments):
+            found
+                .expr_mock_targets(callee)
+                .exprs_mock_targets(arguments)
+        ConstructRecord(_, fields):
+            found.exprs_mock_targets(fields.map(pure func(field): field.value))
+        UpdateRecord(_, update):
+            found
+                .expr_mock_targets(update.base)
+                .exprs_mock_targets(update.replacements.map(pure func(field): field.value))
+        CapturedCallable(_, environment):
+            found.expr_mock_targets(environment)
+        ReadRecordField(receiver, _):
+            found.expr_mock_targets(receiver)
+        LiteralVoid | LiteralInteger(_) | LiteralFloat(_) | LiteralString(_) | ReadBinding(_) | FreeCallable(_) | ReadConstant(_):
+            found
+
+
+private pure func exprs_mock_targets(
+    found: List[FunctionInstanceId],
+    values: List[ConcreteExpr]
+) -> List[FunctionInstanceId]:
+    var collected = found
+
+    for value in values:
+        collected = collected.expr_mock_targets(value)
+
+    collected
+
+
+private pure func statements_mock_targets(
+    found: List[FunctionInstanceId],
+    statements: List[ConcreteStatement]
+) -> List[FunctionInstanceId]:
+    var collected = found
+
+    for statement in statements:
+        collected = match statement:
+            InitializeBinding(_, value) | ReassignBinding(_, value) | DiscardExpression(value):
+                collected.expr_mock_targets(value)
+            MockStatements(scope):
+                collected
+                    .append_mock_targets(scope.bindings)
+                    .statements_mock_targets(scope.setup)
+                    .statements_mock_targets(scope.statements)
+            RunWhile(loop):
+                collected
+                    .expr_mock_targets(loop.condition)
+                    .statements_mock_targets(loop.body)
+            RunFor(loop):
+                iterated = match loop.iteration:
+                    ListIteration(iterable, _, _): collected.expr_mock_targets(iterable)
+                    AscendingIntRange(low, high, _): collected.exprs_mock_targets([low, high])
+
+                iterated.statements_mock_targets(loop.body)
+            BreakSourceLoop(_) | ContinueSourceLoop(_):
+                collected
+
+    collected
+
+
+private pure func exit_mock_targets(
+    found: List[FunctionInstanceId],
+    exit: ConcreteExit
+) -> List[FunctionInstanceId]:
+    match exit:
+        ReturnExpression(value): found.expr_mock_targets(value)
+        RecurWith(values, _): found.exprs_mock_targets(values)
+
+
+private pure func collect_mocked_functions(
+    functions: List[ConcreteFunction]
+) -> List[FunctionInstanceId]:
+    var collected: List[FunctionInstanceId] = []
+
+    for function in functions:
+        collected = collected.statements_mock_targets(function.statements)
+
+        collected = match function.body:
+            ConcreteValueBody(exit):
+                collected.exit_mock_targets(exit)
+            ConcreteMatchBody(matched):
+                var next = collected.expr_mock_targets(matched.scrutinee)
+
+                for arm in matched.arms:
+                    next = next
+                        .statements_mock_targets(arm.statements)
+                        .exit_mock_targets(arm.body)
+
+                next
+
+    collected
 
 
 -- `prepared` with constant `constant` reached when a user module declares it.

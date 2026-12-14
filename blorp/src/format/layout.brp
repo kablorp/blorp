@@ -25,6 +25,7 @@ import:
             FirstExpression,
             LambdaExpression,
             PermissionExpression,
+            MockExpression,
             RecordExpression,
             RecordUpdateExpression,
             DictExpression,
@@ -44,6 +45,8 @@ import:
         ParsedMatch,
         ParsedMatchArm,
         ParsedPermissionBlock,
+        ParsedMockBinding,
+        ParsedMockBlock,
         ParsedRecordField,
         PermissionScopeKind(AllowScope, DisallowScope),
         statement_end,
@@ -94,6 +97,8 @@ import:
         wraps_whole,
         lambda_header_text,
         lambda_parameter_text,
+        mock_binding_text,
+        mock_target_text,
         name_text,
         negation_prefix,
         pattern_text,
@@ -151,6 +156,7 @@ union ListItem:
     ValueItem(ValueExpression, Placement)
     FieldItem(ParsedRecordField)
     EntryItem(ParsedDictEntry)
+    MockBindingItem(ParsedMockBinding)
     -- An item with only a one-line form, such as a parameter or a type, and
     -- its source: a comment inside it has no line to go to.
     TextItem(String, Span)
@@ -175,6 +181,7 @@ private pure func item_end(item: ListItem) -> Int:
         ValueItem(value, _): value.span.end
         FieldItem(field): field.value.span.end
         EntryItem(entry): entry.value.span.end
+        MockBindingItem(binding): binding.span.end
         TextItem(_, span): span.end
 
 
@@ -183,6 +190,7 @@ private pure func item_start(item: ListItem) -> Int:
         ValueItem(value, _): value.span.start
         FieldItem(field): field.name.span.start
         EntryItem(entry): entry.key.span.start
+        MockBindingItem(binding): binding.span.start
         TextItem(_, span): span.start
 
 
@@ -196,6 +204,8 @@ private pure func item_text(source: SourceView, item: ListItem) -> Result[String
             [source.value_text(entry.key, PartValue), source.value_text(entry.value, WholeValue)].joined(
                 " => "
             )
+        MockBindingItem(binding):
+            source.mock_binding_text(binding)
         TextItem(written_text, _):
             Ok(written_text)
 
@@ -207,6 +217,7 @@ private pure func item_ends_line(source: SourceView, item: ListItem) -> Bool:
         ValueItem(value, placement): source.ends_line(value, placement)
         FieldItem(field): source.ends_line(field.value, WholeValue)
         EntryItem(entry): source.ends_line(entry.value, WholeValue)
+        MockBindingItem(binding): source.ends_line(binding.replacement, WholeValue)
         TextItem(_, _): False
 
 
@@ -306,6 +317,9 @@ private pure func emit_item(printer: Printer, item: ListItem, indent: Int, reser
                 .text(" =>")
 
             keyed.emit_bracketed_initializer(entry.value, indent, reserve)
+        MockBindingItem(binding):
+            named = printer.text("${printer.source.mock_target_text(binding.target)} =")
+            named.emit_bracketed_initializer(binding.replacement, indent, reserve)
         TextItem(written_text, span):
             printer
                 .refusing_comments(TypeConstruct, span.start, span.end)
@@ -1394,6 +1408,8 @@ private pure func emit_base(
             printer.emit_lambda(lambda, context, indent, reserve)
         PermissionExpression(block):
             printer.emit_permission_block(block, indent)
+        MockExpression(block):
+            printer.emit_mock_block(block, indent)
         StringExpression(_) | InterpolatedString(_):
             if source.is_pipe_string(span):
                 printer.emit_pipe_string(span, indent)
@@ -1636,6 +1652,61 @@ pure func emit_permission_block(
         .refusing_comments(HeaderConstruct, block.span.start, block.header_end)
         .text("${word} ${block.permissions.permission_list_text()}:")
         .emit_block(block.body, indent + 1)
+
+
+pure func emit_mock_block(printer: Printer, block: ParsedMockBlock, indent: Int) -> Printer:
+    source = printer.source
+    header_has_comment = source.has_comment(block.span.start, block.header_end)
+
+    flat_line: Option[String] = if header_has_comment:
+        None
+    else:
+        match (
+            block.bindings
+                .map(
+                    pure func(binding: ParsedMockBinding) -> Result[String, NoFlatForm]: source.mock_binding_text(
+                        binding
+                    )
+                )
+                .joined(", ")
+        ):
+            Ok(listed):
+                one_line = "mock ${listed}:"
+
+                if printer.fits(one_line, 0):
+                    Some(one_line)
+                else:
+                    None
+            Err(_):
+                None
+
+    headed = match flat_line:
+        Some(one_line):
+            printer.text(one_line)
+        None:
+            closer = block.close_paren.get_or(block.header_end - 1)
+
+            shape: ListShape = {
+                open = "(",
+                close = ")",
+                padded = False,
+                start = block.span.start,
+                closer = closer,
+                hug = False
+            }
+
+            printer
+                .text("mock ")
+                .emit_broken_list(
+                    shape,
+                    block.bindings.map(
+                        pure func(binding: ParsedMockBinding) -> ListItem: MockBindingItem(binding)
+                    ),
+                    indent
+                )
+                .text(":")
+
+    headed.emit_block(block.body, indent + 1)
 
 
 -- An `if` and its branches. Each `else:` block prints as written: the

@@ -3,6 +3,7 @@ The checked program model that checking publishes and specialization reads:
 resolved types, signatures, bindings, values and function bodies.
 ---
 import:
+    bool: or
     dict: combine_hash
     list: repeat
     ../../syntax/names: NameId
@@ -1542,6 +1543,55 @@ record CheckedPermissionScope {
 }
 
 
+-- Whether a checked body contains permission scopes and/or `mock` blocks.
+-- Stored inline so propagation stays a single field with zero heap allocation.
+fixed record BodyScopes {
+    has_permission: Bool,
+    has_mock: Bool
+}
+
+
+NO_SCOPES: BodyScopes = { has_permission = False, has_mock = False }
+
+PERMISSION_ONLY_SCOPE: BodyScopes = { has_permission = True, has_mock = False }
+
+MOCK_ONLY_SCOPE: BodyScopes = { has_permission = False, has_mock = True }
+
+
+pure func merge_scopes(left: BodyScopes, right: BodyScopes) -> BodyScopes:
+    {
+        has_permission = or(left.has_permission, right.has_permission),
+        has_mock = or(left.has_mock, right.has_mock)
+    }
+
+
+record CheckedMockBinding {
+    target: FunctionId,
+    handler: BindingId,
+    span: Span
+}
+
+
+-- Boxed payload for `CheckedForm.MockScope` so adding `mock` does not widen
+-- `CheckedForm`. `setup` holds handler initializations for non-`?=` scopes
+-- (`?=` splits emit initializations once before the first piece).
+record CheckedMockScope {
+    bindings: List[CheckedMockBinding],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement],
+    value: CheckedExpr,
+    span: Span
+}
+
+
+record CheckedMockStatements {
+    bindings: List[CheckedMockBinding],
+    setup: List[CheckedStatement],
+    statements: List[CheckedStatement],
+    span: Span
+}
+
+
 -- What an expression computes. A payload-free variant has no arguments.
 union CheckedForm:
     MakeCallable(CallableChoice)
@@ -1561,6 +1611,8 @@ union CheckedForm:
     Match(CheckedJoin)
     -- Value-position `allow`/`disallow` block; erased at the end of checking.
     PermissionScope(CheckedPermissionScope)
+    -- Value-position `mock` block; survives permission erasure into specialization.
+    MockScope(CheckedMockScope)
     UpdateRecord(RecordId, CheckedRecordUpdate)
     InvokeFunction(CheckedCall)
     ReadRecordField(CheckedExpr, FieldId)
@@ -1589,6 +1641,8 @@ union CheckedStatement:
     DiscardExpression(CheckedExpr)
     -- Statement-position `allow`/`disallow` block; erased at the end of checking.
     ScopedStatements(CheckedScopedStatements)
+    -- Statement-position `mock` block; survives permission erasure into specialization.
+    MockStatements(CheckedMockStatements)
     RunWhile(CheckedWhile)
     RunFor(CheckedFor)
     BreakSourceLoop(Span)
@@ -1810,9 +1864,9 @@ record PendingLambdaRow {
 
 union LambdaRow:
     CollectingLambda(PendingLambdaRow)
-    -- Carries whether the lambda body contains any `PermissionScope` or
-    -- `ScopedStatements`, so erasure touches only permission-scoped lambdas.
-    CheckedLambdaRow(CheckedLambda, Bool)
+    -- Carries whether the lambda body contains permission scopes and/or mock
+    -- blocks so erasure and permission passes touch only scoped lambdas.
+    CheckedLambdaRow(CheckedLambda, BodyScopes)
 
 
 -- What a constant's readers and its initializer need before any initializer
@@ -1846,7 +1900,10 @@ record CheckedFunctions {
     -- Every constant, dense by ConstantId.
     constants: List[CheckedConstant],
     designated: DesignatedUnions,
-    entrypoint: Entrypoint[FunctionId]
+    entrypoint: Entrypoint[FunctionId],
+    -- Deduplicated concrete declarations targeted by `mock` in this build.
+    -- Empty in `ApplicationBuild`.
+    mocked_declarations: List[FunctionId]
 }
 
 
@@ -1956,6 +2013,11 @@ pure func child_expressions(form: CheckedForm) -> List[CheckedExpr]:
             scope.statements
                 .statement_expressions()
                 .append(scope.value)
+        MockScope(scope):
+            scope.setup
+                .statement_expressions()
+                .concat(scope.statements.statement_expressions())
+                .append(scope.value)
         InvokeFunction(call):
             var children: List[CheckedExpr] = match call.target:
                 ValueCall(callee):
@@ -2006,6 +2068,10 @@ pure func statement_expressions(statements: List[CheckedStatement]) -> List[Chec
                 values = values.append(value)
             ScopedStatements(scope):
                 values = values.concat(scope.statements.statement_expressions())
+            MockStatements(scope):
+                values = values
+                    .concat(scope.setup.statement_expressions())
+                    .concat(scope.statements.statement_expressions())
             RunWhile(loop):
                 values = values
                     .append(loop.condition)
@@ -2097,6 +2163,11 @@ private pure func child_expressions_excluding(
             scope.statements
                 .statement_expressions_excluding(skip_discard)
                 .append(scope.value)
+        MockScope(scope):
+            scope.setup
+                .statement_expressions_excluding(skip_discard)
+                .concat(scope.statements.statement_expressions_excluding(skip_discard))
+                .append(scope.value)
         _:
             form.child_expressions()
 
@@ -2118,6 +2189,10 @@ private pure func statement_expressions_excluding(
                 values = values.concat(
                     scope.statements.statement_expressions_excluding(skip_discard)
                 )
+            MockStatements(scope):
+                values = values
+                    .concat(scope.setup.statement_expressions_excluding(skip_discard))
+                    .concat(scope.statements.statement_expressions_excluding(skip_discard))
             RunWhile(loop):
                 values = values
                     .append(loop.condition)

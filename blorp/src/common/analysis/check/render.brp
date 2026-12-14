@@ -6,7 +6,13 @@ import:
         ImportSelection(NamedSelection, ConstructorSelection, MethodsSelection),
         ModulePath
     ../../syntax/permissions: PermissionSet, permission_name, permission_set_names
-    ../../syntax/source: ModuleId, is_readonly_module, module_number, source_module, stem_text
+    ../../syntax/source:
+        ModuleId,
+        is_readonly_module,
+        module_number,
+        root_module_id,
+        source_module,
+        stem_text
     ../../syntax/syntax:
         IntegerFormat(Int64Format, UInt8Format, Int32Format),
         FloatFormat(Float64Format, Float32Format),
@@ -468,6 +474,8 @@ private pure func render_context_error(
             render_concurrency_error(error.span, rejection, context)
         errors.PermissionRejection(rejection):
             render_permission_error(context.parsed, error.span, rejection)
+        errors.MockRejection(rejection):
+            render_mock_error(error.span, rejection, context)
         errors.InternalInvariant(invariant):
             render_fault(error.span, invariant)
         errors.CompletionHoleReached(_):
@@ -534,6 +542,12 @@ private pure func render_unsupported_form(span: Span, form: errors.UnsupportedFo
             rendered(
                 span,
                 "an `allow` or `disallow` block cannot appear inside another expression",
+                "bind its result to a local first, or put the block on its own line"
+            )
+        errors.MockInExpression:
+            rendered(
+                span,
+                "a `mock` block cannot appear inside another expression",
                 "bind its result to a local first, or put the block on its own line"
             )
         errors.CharPattern:
@@ -1811,12 +1825,24 @@ private pure func render_call_error(
             match render_variant_lambda(span, field, context):
                 Ok(diagnostic): diagnostic
                 Err(fault): fault
+        errors.ImpureMockLambda(target):
+            match render_mock_lambda(span, target, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
+        errors.ImpureMockReplacement(target, maybe_callee):
+            match render_mock_replacement(span, target, maybe_callee, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.LambdaArityMismatch(expected, _):
             rendered(
                 span,
                 "lambda has the wrong number of parameters",
                 "write ${expected} parameters for this callback"
             )
+        errors.MockLambdaArityMismatch(target, expected, actual):
+            match render_mock_lambda_arity(span, target, expected, actual, context):
+                Ok(diagnostic): diagnostic
+                Err(fault): fault
         errors.LambdaInputNeedsType:
             rendered(
                 span,
@@ -2513,6 +2539,12 @@ private pure func render_value_error(
                 "this `${word}` block has no final expression",
                 "end the block with a value expression, or use it as a statement on its own line"
             )
+        errors.MockBlockWithoutValue:
+            rendered(
+                span,
+                "this `mock` block has no final expression",
+                "end the block with a value expression, or use it as a statement on its own line"
+            )
         errors.UnknownValue(name):
             rendered(
                 span,
@@ -2603,6 +2635,10 @@ private pure func render_value_error(
                                 "expression does not match the expected type",
                                 "the first arm's value decides this match's type, ${expected}; give every arm a value of type ${expected}"
                             )
+                errors.MockReplacement(target):
+                    match render_mock_type_mismatch(span, target, mismatch, context):
+                        Ok(diagnostic): diagnostic
+                        Err(fault): fault
                 errors.SourceAnnotation(_) | errors.InferredBindingDeclaration(_):
                     type_diagnostic(
                         span,
@@ -2897,6 +2933,283 @@ private pure func render_statement_error(
                 span,
                 "`${word}` cannot be used in a constant initializer",
                 "move the permission block into a function or lambda body"
+            )
+        errors.MockInConstant:
+            rendered(
+                span,
+                "`mock` cannot be used in a constant initializer",
+                "move the `mock` block into a test function body"
+            )
+
+
+private pure func parameter_count_words(count: Int) -> String:
+    if count == 1:
+        "1 parameter"
+    else:
+        "${count} parameters"
+
+
+-- Qualified declaration spelling (`module.name` or root `name`) used
+-- consistently across all `mock` diagnostics.
+private pure func mock_target_spelling(
+    target: FunctionId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(target.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(target))
+
+    name ?= row.declaration.function_name.id.parsed_spelling(context.parsed.names, span)
+
+    if row.declaration.module == root_module_id():
+        Ok(name)
+    else:
+        context.parsed.modules
+            .get(row.declaration.module.module_number())
+            .or_render_fault(span, errors.InvalidResolvedFunction(target))
+            .map(pure func(module) -> String: "${module.stem.stem_text()}.${name}")
+
+
+private pure func mock_callee_help(
+    callee_id: FunctionId,
+    context: RenderContext,
+    span: Span
+) -> Result[String, Diagnostic]:
+    row ?= context.parsed.declarations
+        .inventory_functions()
+        .get(callee_id.function_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(callee_id))
+
+    module ?= context.parsed.modules
+        .get(row.declaration.module.module_number())
+        .or_render_fault(span, errors.InvalidResolvedFunction(callee_id))
+
+    if module.role.is_readonly_module():
+        Ok("pass a `pure` function or `pure func(...)` lambda")
+    else:
+        row.declaration.function_name.id
+            .parsed_spelling(context.parsed.names, span)
+            .map(pure func(callee_name: String) -> String:
+                "mark `${callee_name}` `pure func`, or pass a `pure` function"
+            )
+
+
+private pure func render_mock_lambda(
+    span: Span,
+    target: FunctionId,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+
+    Ok(
+        rendered(
+            span,
+            "mock replacement for `${target_name}` must be a `pure` lambda",
+            "write `pure func` (lambda purity is never inferred)"
+        )
+    )
+
+
+private pure func render_mock_replacement(
+    span: Span,
+    target: FunctionId,
+    maybe_callee: Option[errors.ImpureCallee],
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+
+    help: String ?= match maybe_callee:
+        Some(errors.CalledFunction(callee_id)): mock_callee_help(callee_id, context, span)
+        Some(errors.CalledMethod(_)): Ok("pass a `pure` function or `pure func(...)` lambda")
+        None: Ok("bind a `pure` function or `pure func(...)` lambda")
+
+    Ok(rendered(span, "mock replacement for `${target_name}` must be a `pure` function", help))
+
+
+private pure func render_mock_lambda_arity(
+    span: Span,
+    target: FunctionId,
+    expected: Int,
+    actual: Int,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+    expected_words = parameter_count_words(expected)
+    actual_words = parameter_count_words(actual)
+
+    Ok(
+        rendered(
+            span,
+            "mock replacement lambda for `${target_name}` has ${actual_words}, but `${target_name}` takes ${expected_words}",
+            "write ${expected_words} to match `${target_name}`"
+        )
+    )
+
+
+private pure func render_mock_type_mismatch(
+    span: Span,
+    target: FunctionId,
+    mismatch: errors.ExpressionMismatch,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    target_name ?= mock_target_spelling(target, context, span)
+    expected_text ?= mismatch.expected.type_spelling(context, span)
+    actual_text ?= mismatch.actual.value_type.type_spelling(context, span)
+
+    Ok(
+        rendered(
+            span,
+            "mock replacement for `${target_name}` has the wrong type: expected `${expected_text}`, got `${actual_text}`",
+            "match the parameter and return types of `${target_name}`"
+        )
+    )
+
+
+private pure func render_mock_error(
+    span: Span,
+    rejection: errors.MockError,
+    context: RenderContext
+) -> Diagnostic:
+    match render_mock_rejection(span, rejection, context):
+        Ok(diagnostic): diagnostic
+        Err(fault): fault
+
+
+private pure func render_mock_rejection(
+    span: Span,
+    rejection: errors.MockError,
+    context: RenderContext
+) -> Result[Diagnostic, Diagnostic]:
+    match rejection:
+        errors.UnknownMockTarget(name, in_receiver_scope):
+            name
+                .parsed_spelling(context.parsed.names, span)
+                .map(pure func(spelling: String) -> Diagnostic:
+                    help = if in_receiver_scope:
+                        "`${spelling}` is only in scope as a receiver method; import it by name or target it through a module alias, such as `mock module.${spelling} = ...:`"
+                    else:
+                        "declare `${spelling}` locally, import it by name, or target it through a module alias"
+
+                    rendered(span, "unknown function `${spelling}` in `mock` target", help)
+                )
+        errors.MockTargetNotFunction(name, kind):
+            name
+                .parsed_spelling(context.parsed.names, span)
+                .map(pure func(spelling: String) -> Diagnostic:
+                    match kind:
+                        errors.MockTargetLocal:
+                            rendered(
+                                span,
+                                "cannot mock local binding `${spelling}`",
+                                "`mock` targets concrete declared functions; bind a different local or pass a value directly"
+                            )
+                        errors.MockTargetCallableParam:
+                            rendered(
+                                span,
+                                "cannot mock callable parameter `${spelling}`",
+                                "pass a replacement directly to the function instead of mocking its parameter"
+                            )
+                        errors.MockTargetConstant:
+                            rendered(
+                                span,
+                                "cannot mock constant `${spelling}`",
+                                "`mock` only targets concrete declared functions, not constants"
+                            )
+                        errors.MockTargetVariant:
+                            rendered(
+                                span,
+                                "cannot mock union variant `${spelling}`",
+                                "`mock` only targets concrete declared functions, not union constructors"
+                            )
+                        errors.MockTargetBareAlias:
+                            rendered(
+                                span,
+                                "`${spelling}` is a module alias, not a function",
+                                "name a function in that module, such as `mock ${spelling}.func_name = ...:`"
+                            )
+                        errors.MockTargetType:
+                            rendered(
+                                span,
+                                "cannot mock type `${spelling}`",
+                                "`mock` only targets concrete declared functions, not types"
+                            )
+                )
+        errors.MockTraitMethod(method_id):
+            method_id
+                .method_spelling(context, span)
+                .map(
+                    pure func(spelled: MethodSpelling) -> Diagnostic: rendered(
+                        span,
+                        "cannot mock trait method `${spelled.trait_name}.${spelled.method_name}`",
+                        "mocking trait methods is not supported yet; mock a concrete function that calls it, or pass a concrete test double"
+                    )
+                )
+        errors.MockGenericTarget(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock generic function `${target_name}`",
+                    "mocking generic functions is not supported yet; mock a concrete wrapper function instead"
+                )
+            )
+        errors.MockRuntimeTarget(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock built-in update function `${target_name}`",
+                    "`${target_name}` compiles directly to a runtime operation; mock a higher-level function instead"
+                )
+            )
+        errors.MockScopedTarget(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock `${target_name}` because it takes a `scoped` parameter",
+                    "mock a function that does not take a `scoped` callable parameter, or mock an inner call it makes"
+                )
+            )
+        errors.MockResourceTarget(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock `${target_name}` because it takes a `resource` parameter",
+                    "mock a function that does not take a `resource` parameter, or mock an inner call it makes"
+                )
+            )
+        errors.MockImpureCallableReturnTarget(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock `${target_name}` because its return type contains an impure function",
+                    "mock a function whose return type does not contain an impure callable, or inject the callback as a parameter"
+                )
+            )
+        errors.DuplicateMockTarget(target, first_span):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: {
+                    span = span,
+                    message = "`${target_name}` is mocked more than once in the same `mock` block",
+                    help = "remove the duplicate binding, or nest a second `mock` block to override it",
+                    kind = ProgramProblem,
+                    note = Some(
+                        NoteLines([
+                            {
+                                span = first_span,
+                                text = "first mock binding for `${target_name}` is here"
+                            }
+                        ])
+                    )
+                }
+            )
+        errors.MockSelfReplacement(target):
+            mock_target_spelling(target, context, span).map(
+                pure func(target_name: String) -> Diagnostic: rendered(
+                    span,
+                    "cannot mock `${target_name}` with itself",
+                    "provide a different `pure` function or `pure func(...)` lambda as the replacement"
+                )
             )
 
 
