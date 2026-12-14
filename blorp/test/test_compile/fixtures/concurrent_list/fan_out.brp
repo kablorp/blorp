@@ -1,0 +1,260 @@
+-- Consolidated `concurrently` fan-out tests under simulated clocks:
+-- input-order map results (direct, captured, stored closure, empty, Void),
+-- limit=1 sequential and limit=2 bounded workers, limits below 1 (0 and negative)
+-- for map and each, nested fan-out keeping independent limits, and pre/mid-flight
+-- cancelled fan-out running every element with cancelled() == True.
+import:
+    console/output: print
+    first: First(Finished, Timeout), cancelled, simulate
+    time: elapsed, milliseconds, sleep, to_nanoseconds
+
+
+record Runner {
+    run: (Int) -> Int
+}
+
+
+-- 1. Order: staggered delays, direct/captured/closure/empty/Void callbacks.
+func delayed(ms: Int) -> Int:
+    sleep(milliseconds(ms))
+    print("done ${ms}")
+    ms
+
+
+func bump(value: Int) -> Int:
+    sleep(milliseconds(value))
+    value + 1
+
+
+func run_order() -> String:
+    mapped = [40, 10, 30, 20]
+        .concurrently(4)
+        .map(delayed)
+
+    elapsed_first = elapsed().to_nanoseconds() / 1000000
+
+    first_line = mapped
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    prefix = "v:"
+
+    captured = [30, 10, 20]
+        .concurrently(3)
+        .map(func(ms: Int) -> String:
+            sleep(milliseconds(ms))
+            "${prefix}${ms}"
+        )
+
+    runner: Runner = { run = bump }
+
+    closed = [20, 10]
+        .concurrently(2)
+        .map(runner.run)
+
+    closed_line = closed
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    empty: List[Int] = []
+
+    empty_mapped = empty
+        .concurrently(4)
+        .map(delayed)
+
+    voids = [void, void, void]
+        .concurrently(2)
+        .map(func(_: Void) -> Void:
+            sleep(milliseconds(5))
+        )
+
+    "first:${elapsed_first}:${first_line}\ncaptured:${captured.join(" ")}\nclosed:${closed_line}\nempty:${empty_mapped.length()}\nvoids:${voids.length()}"
+
+
+-- 2. Limit 1 sequential and limit 2 bounded workers.
+func traced(ms: Int) -> Int:
+    print("start ${ms}")
+    sleep(milliseconds(ms))
+    print("done ${ms}")
+    ms
+
+
+func quiet(ms: Int) -> Int:
+    sleep(milliseconds(ms))
+    ms
+
+
+func run_limits() -> String:
+    one = [30, 10, 20]
+        .concurrently(1)
+        .map(traced)
+
+    after_one = elapsed().to_nanoseconds() / 1000000
+
+    two = [30, 10, 20, 20]
+        .concurrently(2)
+        .map(quiet)
+
+    after_two = elapsed().to_nanoseconds() / 1000000
+
+    one_text = one
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    two_text = two
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    "one:${after_one}:${one_text}\ntwo:${after_two - after_one}:${two_text}"
+
+
+-- 3. Limits below 1 act as 1 for both map and each.
+func step(ms: Int) -> Void:
+    sleep(milliseconds(ms))
+    print("each ${ms}")
+
+
+func run_limit_below_one() -> String:
+    zero = [20, 10]
+        .concurrently(0)
+        .map(traced)
+
+    t1 = elapsed().to_nanoseconds() / 1000000
+
+    neg = [15, 5]
+        .concurrently(-5)
+        .map(traced)
+
+    t2 = elapsed().to_nanoseconds() / 1000000
+
+    [10, 5]
+        .concurrently(0)
+        .each(step)
+
+    t3 = elapsed().to_nanoseconds() / 1000000
+
+    [10, 5]
+        .concurrently(-3)
+        .each(step)
+
+    t4 = elapsed().to_nanoseconds() / 1000000
+
+    z_text = zero
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    n_text = neg
+        .map(pure func(n: Int) -> String: "${n}")
+        .join(" ")
+
+    "zero:${t1}:${z_text}\nneg:${t2 - t1}:${n_text}\neach:${t3 - t2}:${t4 - t3}"
+
+
+-- 4. Nested fan-out preserves independent limits and nested order.
+func inner_group(group: Int) -> String:
+    parts = [30, 10, 20]
+        .concurrently(2)
+        .map(func(ms: Int) -> String:
+            sleep(milliseconds(ms))
+            "${group}:${ms}"
+        )
+
+    parts.join(" ")
+
+
+func run_nested_fan_out() -> String:
+    groups = [1, 2, 3]
+        .concurrently(2)
+        .map(inner_group)
+
+    total = elapsed().to_nanoseconds() / 1000000
+    "${total}|${groups.join(" | ")}"
+
+
+-- 5. Cancelled fan-out runs every element with cancelled() == True.
+func pre_cancelled_branch() -> Void:
+    sleep(milliseconds(10))
+
+    mapped = [1, 2, 3, 4]
+        .concurrently(4)
+        .map(func(n: Int) -> String: "${n}:${cancelled()}")
+
+    print("pre-map:${mapped.join(" ")}")
+
+    [1, 2]
+        .concurrently(2)
+        .each(func(_: Int) -> Void:
+            if cancelled():
+                print("pre-each:cancelled")
+            else:
+                print("pre-each:running")
+        )
+
+
+func pre_cancelled() -> Void:
+    outcome = first:
+        sleep(milliseconds(1))
+        pre_cancelled_branch()
+
+    match outcome:
+        Finished(_): void
+        Timeout: void
+
+
+func mid_flight_map_branch() -> String:
+    mapped = [10, 30, 20, 5]
+        .concurrently(2)
+        .map(func(ms: Int) -> String:
+            sleep(milliseconds(ms))
+            "${ms}:${cancelled()}"
+        )
+
+    print("mid-map:${mapped.join(" ")}")
+    "done"
+
+
+func mid_flight_map() -> Void:
+    outcome = first:
+        timeout(milliseconds(15))
+        mid_flight_map_branch()
+
+    match outcome:
+        Finished(_): print("mid-map:finished")
+        Timeout: print("mid-map:timeout")
+
+
+func mid_flight_each() -> Void:
+    outcome = first:
+        timeout(milliseconds(15))
+
+        [10, 30, 20]
+            .concurrently(2)
+            .each(func(ms: Int) -> Void:
+                sleep(milliseconds(ms))
+
+                if cancelled():
+                    print("mid-each:cancelled")
+                else:
+                    print("mid-each:ran")
+            )
+
+    match outcome:
+        Finished(_): print("mid-each:finished")
+        Timeout: print("mid-each:timeout")
+
+
+func run_cancelled_fan_out() -> Void:
+    pre_cancelled()
+    mid_flight_map()
+    mid_flight_each()
+
+
+func main() -> Int:
+    allow Clock, Console:
+        print(simulate(7, run_order))
+        print(simulate(11, run_limits))
+        print(simulate(3, run_limit_below_one))
+        print(simulate(13, run_nested_fan_out))
+        simulate(17, run_cancelled_fan_out)
+
+    0

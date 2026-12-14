@@ -1,0 +1,255 @@
+-- Consolidated `parallel` filter tests: 10,000-element filter+map, Int and
+-- String block boundaries up to 50,001 elements, managed Strings, named/lambda/
+-- stored callbacks, map+filter+map pipeline (including compile-time constant
+-- evaluation), nested pipelines with borrowed rows, and pipelines in tasks.
+import:
+    console/output: print
+
+
+-- `max_blocks` in emit's append_filter_job: a parallel filter splits an input
+-- of `count` elements into blocks of ceil(count / MAX_BLOCKS), and its pieces
+-- cover whole blocks.
+MAX_BLOCKS: Int = 1024
+
+
+record Keeper {
+    keep: pure (Int) -> Bool
+}
+
+
+pure func kept_large(value: Int) -> Bool:
+    value % 3 != 1
+
+
+pure func doubled(value: Int) -> Int:
+    value * 2
+
+
+pure func square(value: Int) -> Int:
+    value * value
+
+
+pure func is_even(value: Int) -> Bool:
+    value % 2 == 0
+
+
+pure func is_odd(value: Int) -> Bool:
+    value % 2 != 0
+
+
+pure func halved(value: Int) -> Int:
+    value / 2
+
+
+pure func by_block(count: Int) -> pure (Int) -> Bool:
+    block_size = (count - 1) / MAX_BLOCKS + 1
+
+    pure func(value: Int) -> Bool:
+        match (value / block_size) % 3:
+            0: value.is_even()
+            1: True
+            _: False
+
+
+pure func always(value: Int) -> Bool:
+    value >= 0
+
+
+pure func never(value: Int) -> Bool:
+    value < 0
+
+
+pure func compared(values: List[Int], keep: pure (Int) -> Bool) -> String:
+    kept: List[Int] = values.parallel(pure func(items): items.filter(keep))
+    "${kept.length()} ${kept == values.filter(keep)}"
+
+
+pure func word_at(position: Int, count: Int) -> String:
+    kept = match (position / ((count - 1) / MAX_BLOCKS + 1)) % 3:
+        0: position % 2 == 0
+        1: True
+        _: False
+
+    if kept:
+        "kept ${position}"
+    else:
+        "dropped ${position}"
+
+
+pure func is_kept(word: String) -> Bool:
+    word.starts_with("kept")
+
+
+pure func long_word(word: String) -> Bool:
+    word.length() > 5
+
+
+pure func spelled(values: List[Int]) -> String:
+    values
+        .map(pure func(value: Int) -> String: "${value}")
+        .join(" ")
+
+
+pure func chained(values: List[Int]) -> List[Int]:
+    values.parallel(
+        pure func(items): items
+            .map(square)
+            .filter(is_even)
+            .map(halved)
+    )
+
+
+-- The pipeline runs while compiling too, in order.
+CHAINED: List[Int] = chained([3, 1, 4, 1, 5, 9, 2, 6])
+
+
+pure func evens_row(row: List[Int]) -> List[Int]:
+    row.parallel(pure func(items): items.filter(is_even))
+
+
+-- Appending to a row copies it, since the filter only lends it.
+pure func padded_past_one(row: List[Int]) -> Bool:
+    (
+        row
+            .append(0)
+            .length()
+        > 1
+    )
+
+
+pure func task_filter_summary(values: List[Int]) -> String:
+    concurrent:
+        evens: List[Int] = values.parallel(pure func(items): items.filter(is_even))
+        odds: List[Int] = values.parallel(pure func(items): items.filter(is_odd))
+
+    "${evens.length()} ${odds.length()}"
+
+
+func run_large() -> Void:
+    var inputs: List[Int] = []
+
+    for index in 0..10000:
+        inputs = inputs.append(index)
+
+    outputs: List[Int] = inputs.parallel(
+        pure func(items): items
+            .filter(kept_large)
+            .map(doubled)
+    )
+
+    var sum = 0
+
+    for value in outputs:
+        sum = sum + value
+
+    var sample: List[String] = []
+
+    for position in [0, 1, 3332, 3333, 6665, 6666]:
+        match outputs.get(position):
+            Some(value): sample = sample.append("${value}")
+            None: sample = sample.append("missing")
+
+    print("${outputs.length()} ${sum} ${sample.join(" ")}")
+    print("same as List: ${outputs == inputs.filter(kept_large).map(doubled)}")
+
+
+func run_blocks() -> Void:
+    for size in [0, 1, MAX_BLOCKS - 1, MAX_BLOCKS, MAX_BLOCKS + 1, 50001]:
+        var values: List[Int] = []
+
+        for value in 0..size:
+            values = values.append(value)
+
+        print(
+            "${size}: ${values.compared(is_even)}, ${values.compared(by_block(size))}, ${values.compared(always)}, ${values.compared(never)}"
+        )
+
+    void
+
+
+func run_block_strings() -> Void:
+    for size in [0, 1, MAX_BLOCKS - 1, MAX_BLOCKS, MAX_BLOCKS + 1, 50001]:
+        var words: List[String] = []
+
+        for position in 0..size:
+            words = words.append(word_at(position, size))
+
+        kept: List[String] = words.parallel(pure func(items): items.filter(is_kept))
+        print("${size}: ${kept.length()} ${kept == words.filter(is_kept)}")
+
+    void
+
+
+func run_strings() -> Void:
+    var words: List[String] = []
+
+    for word in ["fig", "apple", "kiwi", "banana", "plum"]:
+        words = words.append(word + "s")
+
+    long_words: List[String] = words.parallel(pure func(items): items.filter(long_word))
+
+    every_word: List[String] = words.parallel(
+        pure func(items): items.filter(pure func(word: String) -> Bool: word != "")
+    )
+
+    print(long_words.join(" "))
+    print("${every_word.length()} of ${words.join(" ")}")
+
+
+func run_callbacks() -> Void:
+    values = [5, 2, 8, 1, 9, 4]
+    banned = [8, 9]
+    threshold = 4
+    keeper: Keeper = { keep = pure func(value: Int) -> Bool: value > threshold }
+    evens: List[Int] = values.parallel(pure func(items): items.filter(is_even))
+
+    allowed = values.parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]:
+        items.filter(
+            pure func(value: Int) -> Bool: banned
+                .contains(value)
+                .not()
+        )
+    )
+
+    large: List[Int] = values.parallel(pure func(items): items.filter(keeper.keep))
+    print("${evens.spelled()}; ${allowed.spelled()}; ${large.spelled()}")
+
+
+func run_chain() -> Void:
+    values = [3, 1, 4, 1, 5, 9, 2, 6]
+    result = values.chained()
+    print(result.spelled())
+    print("same as List: ${result == values.map(square).filter(is_even).map(halved)}")
+    print("same as the constant: ${result == CHAINED}")
+
+
+func run_nested() -> Void:
+    rows: List[List[Int]] = [[1, 2], [3], [], [4, 5, 6]]
+
+    filtered: List[List[Int]] = rows.parallel(
+        pure func(items): items
+            .map(evens_row)
+            .filter(padded_past_one)
+    )
+
+    for row in filtered:
+        print("[" + row.spelled() + "]")
+
+    print("${rows.length()} rows, ${rows.filter(padded_past_one).length()} longer than one padded")
+
+
+func run_in_task() -> Void:
+    print([3, 1, 4, 1, 5, 9, 2, 6].task_filter_summary())
+
+
+func main() -> Int:
+    allow Console:
+        run_large()
+        run_blocks()
+        run_block_strings()
+        run_strings()
+        run_callbacks()
+        run_chain()
+        run_nested()
+        run_in_task()
+        0

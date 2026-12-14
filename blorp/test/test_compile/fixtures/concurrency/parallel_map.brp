@@ -1,0 +1,258 @@
+-- Consolidated `parallel` map tests (including mixed `parallel` + `concurrent:`
+-- captures): named & Void callbacks, captured List mapping Strings, stored
+-- closure field, nested parallel maps, consuming element copy, map inside a
+-- `concurrent:` task, 10,000-element splitting, and captured record/union updates.
+import:
+    console/output: print
+    int64: to_string
+
+
+record Scorer {
+    score: pure (String) -> Int
+}
+
+
+record Pair {
+    left: String,
+    right: String
+}
+
+
+union Chain:
+    Link(Int, Chain)
+    End
+
+
+pure func square(value: Int) -> Int:
+    value * value
+
+
+pure func doubled(value: Int) -> Int:
+    value * 2
+
+
+pure func doubled_row(row: List[Int]) -> List[Int]:
+    row.parallel(pure func(items): items.map(doubled))
+
+
+pure func padded(row: List[Int]) -> List[Int]:
+    row.append(0)
+
+
+pure func total(values: List[Int]) -> Int:
+    var sum = 0
+
+    for value in values:
+        sum = sum + value
+
+    sum
+
+
+pure func spelled_ints(values: List[Int]) -> String:
+    values
+        .map(pure func(value: Int) -> String: "${value}")
+        .join(" ")
+
+
+pure func spelled_lengths(rows: List[List[Int]]) -> String:
+    rows
+        .map(pure func(row: List[Int]) -> String: "${row.length()}")
+        .join(" ")
+
+
+pure func task_summary(values: List[Int]) -> String:
+    concurrent:
+        squares: List[Int] = values.parallel(pure func(items): items.map(square))
+        sum: Int = values.total()
+
+    "${sum} ${squares.total()}"
+
+
+-- `extended` owns `pair` so its update can reuse unique cells. A task passing a
+-- captured record acquires it, so the update sees a shared cell, allocates a
+-- new record, and leaves the captured record unchanged.
+pure func extended(pair: Pair, suffix: String) -> Pair:
+    { pair | left = pair.left + suffix }
+
+
+pure func built_chain(count: Int) -> Chain:
+    var chain: Chain = End
+
+    for value in 0..count:
+        chain = Link(value, chain)
+
+    chain
+
+
+-- `doubled_chain` owns its chain: tasks acquire the captured chain so its
+-- shared nodes are never refilled, whereas `doubled_local_chain` builds and
+-- owns a fresh chain per task so its arms refill unshared nodes in place.
+pure func doubled_chain(chain: Chain) -> Chain:
+    match chain:
+        Link(value, rest): Link(value * 2, rest.doubled_chain())
+        End: End
+
+
+pure func doubled_local_chain(count: Int) -> Chain:
+    chain = built_chain(count)
+
+    match chain:
+        Link(value, rest): Link(value * 2, rest.doubled_chain())
+        End: End
+
+
+pure func chain_total(chain: Chain) -> Int:
+    var sum = 0
+    var cursor = chain
+    var going: Bool = True
+
+    while going:
+        match cursor:
+            Link(value, rest):
+                sum = sum + value
+                cursor = rest
+            End:
+                going = False
+
+    sum
+
+
+func run_named() -> Void:
+    values = [3, 1, 4, 1, 5]
+    squares: List[Int] = values.parallel(pure func(items): items.map(square))
+    print("${squares.length()}: ${squares.spelled_ints()}")
+    print("same as map: ${squares == values.map(square)}")
+
+    voids: List[Void] = values.parallel(
+        pure func(items): items.map(pure func(_: Int) -> Void: void)
+    )
+
+    print("voids: ${voids.length()}")
+
+
+func run_captured_strings() -> Void:
+    marks = ["!", "?", "."]
+    words = ["a", "bb", "ccc", "dddd"]
+
+    marked = words.parallel(pure func(items: ParallelList[String]) -> ParallelList[String]:
+        items.map(pure func(word: String) -> String:
+            match marks.get(word.length() % 3):
+                Some(mark): word + mark
+                None: word
+        )
+    )
+
+    print(marked.join(" "))
+    print(words.join(" "))
+
+
+func run_stored_closure() -> Void:
+    bonus = 10
+    scorer: Scorer = { score = pure func(word: String) -> Int: word.length() + bonus }
+    scores: List[Int] = ["a", "bb", "ccc"].parallel(pure func(items): items.map(scorer.score))
+    print(scores.spelled_ints())
+
+
+func run_nested() -> Void:
+    rows: List[List[Int]] = [[1, 2], [3], [], [4, 5, 6]]
+    doubled_rows: List[List[Int]] = rows.parallel(pure func(items): items.map(doubled_row))
+
+    for row in doubled_rows:
+        print("[" + row.spelled_ints() + "]")
+
+    void
+
+
+func run_consuming() -> Void:
+    rows: List[List[Int]] = [[1], [2, 3], []]
+    longer: List[List[Int]] = rows.parallel(pure func(items): items.map(padded))
+    print("${longer.spelled_lengths()} from ${rows.spelled_lengths()}")
+
+
+func run_in_task() -> Void:
+    print([3, 1, 4, 1, 5].task_summary())
+
+
+func run_large() -> Void:
+    var inputs: List[Int] = []
+
+    for index in 0..10000:
+        inputs = inputs.append(index)
+
+    outputs: List[Int] = inputs.parallel(
+        pure func(items): items.map(pure func(value: Int) -> Int: value * 3 + 1)
+    )
+
+    var sum = 0
+
+    for value in outputs:
+        sum = sum + value
+
+    var sample: List[String] = []
+
+    for position in [0, 1, 4999, 5000, 9998, 9999]:
+        match outputs.get(position):
+            Some(value): sample = sample.append("${value}")
+            None: sample = sample.append("missing")
+
+    print("${outputs.length()} ${sum} ${sample.join(" ")}")
+
+
+-- A record captured by a parallel map and by block tasks keeps its values when
+-- each task updates its own copy via `extended`.
+func run_captured_record_updates() -> Void:
+    base: Pair = { left = 1.to_string(), right = 2.to_string() }
+
+    lefts = [3, 4].parallel(pure func(items: ParallelList[Int]) -> ParallelList[String]:
+        items.map(pure func(step: Int) -> String: base.extended(step.to_string()).left)
+    )
+
+    concurrent:
+        first = base.extended("a")
+        second = base.extended("b")
+
+    print("${base.left} ${base.right}")
+    print("${lefts.join(" ")} ${first.left} ${second.left}")
+
+
+-- A recursive chain captured by a parallel map and by block tasks keeps its
+-- nodes intact while local per-task chains refill their unique nodes.
+func run_captured_union_rebuilds() -> Void:
+    chain = built_chain(100)
+
+    totals = [1, 2, 3, 4].parallel(pure func(items: ParallelList[Int]) -> ParallelList[Int]:
+        items.map(pure func(factor: Int) -> Int:
+            (
+                chain
+                    .doubled_chain()
+                    .chain_total()
+                    * factor
+                + doubled_local_chain(factor).chain_total()
+            )
+        )
+    )
+
+    concurrent:
+        first = chain
+            .doubled_chain()
+            .chain_total()
+
+        second = doubled_local_chain(10).chain_total()
+
+    texts = totals.map(pure func(value: Int) -> String: value.to_string())
+    print("${chain.chain_total()}")
+    print("${texts.join(" ")} ${first} ${second}")
+
+
+func main() -> Int:
+    allow Console:
+        run_named()
+        run_captured_strings()
+        run_stored_closure()
+        run_nested()
+        run_consuming()
+        run_in_task()
+        run_large()
+        run_captured_record_updates()
+        run_captured_union_rebuilds()
+        0
