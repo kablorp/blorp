@@ -1,0 +1,356 @@
+-- The HTTP/1.1 connection handler: `http_handler` turns the program's `answer` into
+-- the `(Connection) -> Void` that `serve_at` or `serve` runs on each connection. It
+-- reads each request whole with `network/http`'s reader, calls `answer`, writes the
+-- response with its writer, and keeps the connection for the next request when HTTP
+-- allows. Import it as `network/http_server: DEFAULT_SERVER_SETTINGS, Request,
+-- http_handler`.
+import:
+    _base: Int, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    _native_errors: fault
+    bytes: Bytes, from_list
+    first: cancelled
+    network/http:
+        BodyPart(Content, End),
+        Limits,
+        DEFAULT_LIMITS,
+        ReadOutcome(Complete, Incomplete, Rejected),
+        Rejection,
+        RequestHead,
+        Response,
+        Exchange,
+        keeps_connection,
+        read_body_part,
+        read_request_head,
+        write_continue,
+        write_rejection,
+        write_response
+    network/ip_address: IpAddress
+    network/tcp:
+        Connection,
+        ConnectionError,
+        Received,
+        discard_input,
+        finish_sending,
+        peer_address,
+        receive,
+        send
+    time: Duration, elapsed, milliseconds, seconds, to_nanoseconds
+
+
+---
+A request with all its content, and who sent it.
+---
+record Request {
+    head: RequestHead,
+    body: Bytes,
+    peer: IpAddress
+}
+
+
+---
+How long each wait of a connection may take, how large a request may be, and
+what to do with a request the server refuses.
+---
+record ServerSettings {
+    limits: Limits,
+    -- How long a kept connection may wait for its next request's first byte.
+    idle_timeout: Duration,
+    -- How long a request may take to arrive, from when the server starts reading
+    -- it (its first byte, or the end of the previous response for one already
+    -- buffered) to its last byte.
+    request_timeout: Duration,
+    -- How long one response's send may take.
+    send_timeout: Duration,
+    -- Called for each refused request, after its answer is sent.
+    on_rejection: (Rejection, IpAddress) -> Void
+}
+
+
+private pure func ignore_rejection(rejection: Rejection, peer: IpAddress) -> Void:
+    void
+
+
+DEFAULT_SERVER_SETTINGS: ServerSettings = {
+    limits = DEFAULT_LIMITS,
+    idle_timeout = seconds(60),
+    request_timeout = seconds(30),
+    send_timeout = seconds(30),
+    on_rejection = ignore_rejection
+}
+
+
+-- How long a closing server reads what the client still sends, so that its reset
+-- does not destroy the last response (RFC 9112, section 9.6): Go's `rstAvoidanceDelay`.
+private LINGER_TIMEOUT: Duration = milliseconds(500)
+
+
+---
+The handler that serves HTTP/1.1 on each connection, calling `answer` once per
+request. Pass it to `serve_at` or `serve`.
+---
+func http_handler(settings: ServerSettings, answer: (Request) -> Response) -> (Connection) -> Void:
+    func(connection: Connection) -> Void: exchange(connection, settings, answer)
+
+
+-- What a connection does after one request.
+private union Next:
+    -- The response was sent and the connection stays open; these are the bytes
+    -- after the request, which may be the start of a pipelined one.
+    KeepOpen(Bytes)
+    Close
+
+
+-- What `receive_until_read` found.
+private union Reading[t]:
+    -- The value, the bytes received, and where the bytes after the value start.
+    Read(t, Bytes, Int)
+    Refused(Rejection)
+    -- The elapsed time reached the deadline before the value was whole.
+    DeadlinePassed
+    -- The peer finished before the request was whole.
+    CutOff
+    -- The task was cancelled. Bytes buffered before the cancel were read first.
+    Cancelled
+
+
+private func exchange(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response
+) -> Void:
+    var next = Next.KeepOpen(from_list([]))
+
+    while stays_open(next):
+        next = match next:
+            KeepOpen(buffered): serve_request(connection, settings, answer, buffered)
+            Close: Close
+
+    connection.finish_sending()
+    connection.discard_input(LINGER_TIMEOUT)
+
+
+private pure func stays_open(next: Next) -> Bool:
+    match next:
+        KeepOpen(_): True
+        Close: False
+
+
+-- Reads one request, answers it, and says whether the connection stays open.
+private func serve_request(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response,
+    buffered: Bytes
+) -> Next:
+    match first_bytes(connection, settings.idle_timeout, buffered):
+        Some(bytes):
+            deadline = elapsed() + settings.request_timeout
+            serve_head(connection, settings, answer, bytes, deadline)
+        None:
+            Close
+
+
+-- The bytes of the next request: those already buffered, or else the first chunk
+-- to arrive within `idle_timeout`. None when the connection is idle, the client
+-- closed it, or the task was cancelled.
+private func first_bytes(
+    connection: Connection,
+    idle_timeout: Duration,
+    buffered: Bytes
+) -> Option[Bytes]:
+    if buffered.is_empty():
+        match receive(connection, idle_timeout):
+            Ok(Received.Chunk(data)): Some(data)
+            Ok(Received.NothingYet): None
+            Ok(Received.EndOfInput): None
+            Ok(Received.Cancelled): None
+            Err(_): None
+    else:
+        Some(buffered)
+
+
+private func serve_head(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response,
+    received: Bytes,
+    deadline: Duration
+) -> Next:
+    head_step = pure func(bytes: Bytes, start: Int, previous: Int) -> ReadOutcome[RequestHead]:
+        read_request_head(bytes, start, previous, False, settings.limits)
+
+    match receive_until_read(connection, received, 0, deadline, head_step):
+        Ok(Read(head, buffer, after)):
+            serve_body(connection, settings, answer, head, buffer, after, deadline)
+        Ok(Refused(rejection)):
+            refuse(connection, settings, rejection)
+        Ok(DeadlinePassed):
+            Close
+        Ok(CutOff):
+            Close
+        Ok(Reading.Cancelled):
+            Close
+        Err(_):
+            Close
+
+
+-- `Expect: 100-continue`: a `Length` over `body_bytes` was already refused with a
+-- 413 by the head's reader, so it never reaches the 100.
+private func serve_body(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response,
+    head: RequestHead,
+    received: Bytes,
+    start: Int,
+    deadline: Duration
+) -> Next:
+    interim_sent = if head.expects_continue:
+        send(connection, write_continue(), settings.send_timeout).is_ok()
+    else:
+        True
+
+    if interim_sent.not():
+        Close
+    else:
+        match read_body(connection, settings.limits, head, received, start, deadline):
+            Ok(Read(body, buffer, after)):
+                respond(connection, settings, answer, head, body, buffer, after)
+            Ok(Refused(rejection)):
+                refuse(connection, settings, rejection)
+            Ok(DeadlinePassed):
+                Close
+            Ok(CutOff):
+                Close
+            Ok(Reading.Cancelled):
+                Close
+            Err(_):
+                Close
+
+
+-- Reads the request's content part by part, each appended to the one body, within
+-- the request's deadline.
+private func read_body(
+    connection: Connection,
+    limits: Limits,
+    head: RequestHead,
+    received: Bytes,
+    start: Int,
+    deadline: Duration
+) -> Result[Reading[Bytes], ConnectionError]:
+    var body = from_list([])
+    var buffer = received
+    var offset = start
+    var finished: Option[Result[Reading[Bytes], ConnectionError]] = None
+
+    while finished.is_none():
+        content_read = body.length()
+
+        part_step = pure func(
+            bytes: Bytes,
+            part_start: Int,
+            previous: Int
+        ) -> ReadOutcome[BodyPart]:
+            read_body_part(bytes, part_start, head.framing, content_read, limits)
+
+        match receive_until_read(connection, buffer, offset, deadline, part_step):
+            Ok(Read(Content(data), grown, next_offset)):
+                body = body + data
+                buffer = grown
+                offset = next_offset
+            Ok(Read(End(_), grown, next_offset)):
+                finished = Some(Ok(Read(body, grown, next_offset)))
+            Ok(Refused(rejection)):
+                finished = Some(Ok(Refused(rejection)))
+            Ok(DeadlinePassed):
+                finished = Some(Ok(DeadlinePassed))
+            Ok(CutOff):
+                finished = Some(Ok(CutOff))
+            Ok(Reading.Cancelled):
+                finished = Some(Ok(Reading.Cancelled))
+            Err(failure):
+                finished = Some(Err(failure))
+
+    match finished:
+        Some(outcome): outcome
+        None: fault("read_body's loop ended with finished unset, which only a set finished ends")
+
+
+-- Answers a refused request, tells the program, and closes.
+private func refuse(connection: Connection, settings: ServerSettings, rejection: Rejection) -> Next:
+    sent = send(connection, write_rejection(rejection, None), settings.send_timeout)
+    on_rejection = settings.on_rejection
+    on_rejection(rejection, connection.peer_address())
+    Close
+
+
+-- Calls `answer` and sends its response. There is no wall clock yet, so the
+-- response carries no `date`. A server whose task is cancelled, as a `first:`
+-- block cancels its losing branches, is closing: it answers the request it has
+-- read with `connection: close`, then closes the connection.
+private func respond(
+    connection: Connection,
+    settings: ServerSettings,
+    answer: (Request) -> Response,
+    head: RequestHead,
+    body: Bytes,
+    received: Bytes,
+    after: Int
+) -> Next:
+    response = answer({ head = head, body = body, peer = connection.peer_address() })
+    state: Exchange = { head = head, body_read = True, closing = cancelled() }
+
+    match send(connection, write_response(response, state, None), settings.send_timeout):
+        Ok(_):
+            if keeps_connection(state):
+                KeepOpen(received.slice(after, received.length()))
+            else:
+                Close
+        Err(_):
+            Close
+
+
+---
+Receives into `received` until `step` completes or refuses the value that
+begins at `start`, or until the elapsed time reaches `deadline`. It tries `step`
+on the bytes it has before it receives. `step` gets the bytes, `start`, and the
+length `received` had at its previous call, as `read_request_head` takes them.
+---
+private func receive_until_read(
+    connection: Connection,
+    received: Bytes,
+    start: Int,
+    deadline: Duration,
+    step: pure (Bytes, Int, Int) -> ReadOutcome[t]
+) -> Result[Reading[t], ConnectionError]:
+    var buffer = received
+    var previous = start
+    var finished: Option[Result[Reading[t], ConnectionError]] = None
+
+    while finished.is_none():
+        match step(buffer, start, previous):
+            Complete(value, used):
+                finished = Some(Ok(Read(value, buffer, start + used)))
+            Rejected(rejection):
+                finished = Some(Ok(Refused(rejection)))
+            Incomplete:
+                previous = buffer.length()
+                left = deadline - elapsed()
+
+                if left.to_nanoseconds() == 0:
+                    finished = Some(Ok(DeadlinePassed))
+                else:
+                    match receive(connection, left):
+                        Ok(Received.Chunk(data)): buffer = buffer + data
+                        Ok(Received.NothingYet): finished = Some(Ok(DeadlinePassed))
+                        Ok(Received.EndOfInput): finished = Some(Ok(CutOff))
+                        Ok(Received.Cancelled): finished = Some(Ok(Reading.Cancelled))
+                        Err(failure): finished = Some(Err(failure))
+
+    match finished:
+        Some(outcome):
+            outcome
+        None:
+            fault(
+                "receive_until_read's loop ended with finished unset, which only a set finished ends"
+            )

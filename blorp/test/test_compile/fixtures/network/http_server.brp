@@ -1,0 +1,96 @@
+-- network/http_server's e2e program (test/test_compile/network.brp). It listens on
+-- a loopback port the system chooses, writes `port N` to standard error, which is
+-- not buffered, for fixtures/network/http_clients.c to read, and serves HTTP/1.1
+-- on each connection: a POST gets its own content back, a GET of SLOW_PATH gets
+-- `answer` only once the serve is cancelled, and anything else gets `answer` at
+-- once. The limits are small so that the tests send little: 64 bytes of content,
+-- and a connection that is idle for 200 milliseconds is closed. A refused request
+-- is reported on standard error as `rejected: ` and the rejection, after its
+-- answer is sent. A line on standard input ends the other branch of a `first:`
+-- block, which cancels the serve, and the program returns.
+import:
+    bytes: Bytes, to_bytes
+    console/output: print_error
+    console/read_line: read_line
+    first: First(Finished, Timeout)
+    network/http: DEFAULT_LIMITS, OK, Rejection, Response
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, ServerSettings, http_handler
+    network/ip_address: IpAddress, LOOPBACK_IPV4
+    network/tcp: ListenError, Listener, local_port, serve, with_listener_on_any_port
+    time: milliseconds, seconds, sleep
+
+
+private ANSWER: String = "the answer\n"
+
+private BODY_BYTES_LIMIT: Int = 64
+
+private IDLE_TIMEOUT_MS: Int = 200
+
+private HANDLERS: Int = 8
+
+-- A request for this path is still being answered when the clients cancel the
+-- serve, so its response is the one a closing server sends.
+private SLOW_PATH: String = "/slow"
+
+-- Longer than http_clients.c's alarm, so only the cancel ends the sleep.
+private SLOW_SECONDS: Int = 60
+
+
+func answer(request: Request) -> Response:
+    content = if request.head.method == "POST":
+        request.body
+    else if request.head.target.path == SLOW_PATH:
+        answer_slowly()
+    else:
+        ANSWER.to_bytes()
+
+    { status = OK, fields = [], body = content }
+
+
+-- Writes `answering slowly` to standard error, for the clients to read before
+-- they cancel the serve, then sleeps until the cancel wakes it.
+func answer_slowly() -> Bytes:
+    print_error("answering slowly")
+    sleep(seconds(SLOW_SECONDS))
+    ANSWER.to_bytes()
+
+
+func report_rejection(rejection: Rejection, peer: IpAddress) -> Void:
+    print_error("rejected: ${rejection}")
+
+
+func serve_http(listener: Listener) -> Result[Void, ListenError]:
+    settings: ServerSettings = { DEFAULT_SERVER_SETTINGS |
+        limits = { DEFAULT_LIMITS | body_bytes = BODY_BYTES_LIMIT },
+        idle_timeout = milliseconds(IDLE_TIMEOUT_MS),
+        on_rejection = report_rejection
+    }
+
+    print_error("port ${listener.local_port()}")
+    Ok(listener.serve(HANDLERS, http_handler(settings, answer)))
+
+
+-- Returns at the first line on standard input, or at its end.
+func stop_on_input() -> Result[Void, ListenError]:
+    line = read_line()
+    Ok(void)
+
+
+pure func same(error: ListenError) -> ListenError:
+    error
+
+
+func main() -> Int:
+    allow Network, Console, Clock:
+        outcome = first:
+            stop_on_input()
+            with_listener_on_any_port(LOOPBACK_IPV4, serve_http, same)
+
+        match outcome:
+            Finished(Ok(_)):
+                0
+            Finished(Err(error)):
+                print_error("listen failed: ${error}")
+                1
+            Timeout:
+                1

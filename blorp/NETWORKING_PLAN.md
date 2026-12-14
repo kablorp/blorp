@@ -9,7 +9,8 @@ connection on 2026-12-10, so landing 8 does not come before N5
 `standard_library/network/`, `http` included (NW6), and revision 5
 answered a proposal for receive helpers ("Reviews"). N1 and N2 are done
 ("Landings"). `serve` and `serve_at` came early, with admission by `limit`
-only, and were rebuilt on 5g's callback path ("N3, early", now N3a). Next:
+only, and were rebuilt on 5g's callback path ("N3, early", now N3a). N5's
+HTTP server followed, all but the response's `date` ("N5's results"). Next:
 N3b, the rest of N3, which waits for 5k's designation of `serve` (NW4 (a)),
 and N4, which 5e's landing unblocked.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
@@ -1563,6 +1564,8 @@ AGENTS.md, passing one stops the landing for a growth audit.
 - **N3a's test ceiling,** coordinator correction (2026-12-14): +1,060 to
   +1,156, for the peer check, the no-borrow emit test and the cancelled-serve
   case moved from N3b.
+- **N5's test ceiling,** coordinator correction (2026-12-14): +500 to +568,
+  for the closing case moved from N3b.
 
 N3's estimate is set from 5g's: +470 production lines for `concurrently`,
 whose native goes through the same phases.
@@ -1616,6 +1619,78 @@ importers:
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**N5's results** (2026-12-11, rebuilt on N3a on 2026-12-14):
+`network/http_server.brp`, all of N5 but the response's `date`.
+- **`cancelled()`:** 5e2's `first:` has landed, so `respond` writes
+  `closing = cancelled()` (step 4 of section 7). A server cancelled as a
+  `first:` branch answers the request it has read with `connection: close`,
+  then closes. The e2e server's route for `/slow` writes a line to standard
+  error and sleeps; the clients read that line, cancel the serve through the
+  server's standard input, and read `connection: close` on the reply. A
+  cancel wakes the sleep, so the case waits on no timer.
+- **The date:** `now` is `None`, so responses carry no `date`, until a wall
+  clock lands.
+- **Step 2's 413 needs no code here:** `read_request_head` already refuses a
+  `Length` over `body_bytes` with `BodyTooLarge`, so it takes the rejection path
+  before any 100.
+- **Lines,** against the rebuilt N3a: production +356 (the module, with its
+  docs), tests +568 (the e2e case; the `time_left` suite went with the
+  review's fixes), docs +139 with the plan's records.
+- **Importer cost** (2026-12-11, `BLORP_LEAK_CHECK=strict`, the test
+  compiler): a hello world compiles with 55,357 to 55,358 allocations, and
+  one that imports `network/http_server` and reads its settings with
+  163,860 to 163,861: **+108,503**, against the 45,000 ceiling.
+  - **Coordinator correction:** N5's importer ceiling is **124,779** (the
+    measurement plus 15%), where it was 45,000. The old figure was set from
+    `http` alone, before `time`, `ip_address` and `tcp` were counted in;
+    the module pulls in all of them, as N2's did.
+  - **The e2e fixture** (`fixtures/network/http_server.brp`) compiles with
+    692,918 allocations, about 3.5 times the TCP server fixture's 196,363.
+    After the review fixes, 693,749.
+  - **`HTTP_SERVER_CEILING`** is corrected on the new base (2026-12-14,
+    re-measured at the coordinator's request): the fixture, which now also
+    answers `/slow` and stops through `first:` and a line of standard input,
+    compiles with 714,116 allocations, so its ceiling, the measurement plus
+    15%, is 821,234, where it was 796,856.
+- **Does a body part copy the buffer?** Yes. `read_body` passes its `buffer`
+  to `receive_until_read` and rebinds it from the result, but its loop still
+  carries the old value out on the paths that leave the loop: emit dups it, `var buffer = received`
+  starts at a reference count of 2, and `buffer + data` copies the whole
+  buffer once per part (`blorp_list_concat_take_left` takes the left side in
+  place only when unique). Within a part, each further chunk of a receive
+  appends in place. A scratch program with no network (`copy-probe/` in the
+  coordinator's scratchpad) reproduces the shape, 1 KiB per part, with the
+  body's own `body + data`, which stays in place:
+
+  | Parts | Allocations | Bytes allocated | Peak heap |
+  | ---: | ---: | ---: | ---: |
+  | 9 | 13 | 48,522 | 26,720 |
+  | 99 | 103 | 5,073,402 | 333,920 |
+  | 999 | 1,003 | 511,514,202 | 3,094,624 |
+
+  Allocations grow with the parts, but the bytes allocated grow with their
+  square, and the peak heap does not. So a chunked body that arrives in many
+  small parts costs time quadratic in its size, bounded by `body_bytes`
+  and the head's `header_section_bytes`. A `Content-Length` body is one
+  part.
+  - **The cause is a gap in `own`, not in the source.** A `var` that a loop
+    carries is dup'd at a call whenever a path leaves the loop without
+    reassigning it, even when nothing reads it after the loop. The same call
+    outside a loop moves the buffer and appends in place, and so does a loop
+    whose every exit reassigns it: 5 allocations, growing in place, for 500
+    parts, against 504 allocations and 128 MB (`faithful_brk.brp` and
+    `faithful_brk_reassign.brp` in the coordinator's `copy-probe/`).
+  - **So the design stays and the compiler is fixed** (AGENTS.md: measure
+    the cost rather than bend a design to avoid it). Until then, a client
+    that sends a chunked body in many small packets can hold the one
+    carrier for up to `request_timeout`, so N5 must not serve untrusted
+    clients before that fix lands.
+- **Demo** (2026-12-14, `blorp run` of the coordinator's `hello_server.brp`
+  on a free port): its `check.sh` passed 10 of 10, and 2,000 requests from 50
+  parallel clients all got 200, in 2.73 s.
+- **Bite:** with `respond` always closing, the e2e keep-alive check fails;
+  with it never closing, the closing check fails.
 
 **N2's results** (2026-12-10):
 - **Lines:**

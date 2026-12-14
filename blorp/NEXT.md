@@ -518,10 +518,15 @@ done.
     "Before N3" for N5's.
   - **N3a done:** `serve` and `serve_at`, on 5g's `FiberEach` path
     ("Serve TCP connections with serve and serve_at", 2026-12-14).
-  - **Next:** N4 (`termination`), which 5e's landing unblocked, and N3b:
+  - **N5 done,** but for the response's `date`: `network/http_server`
+    ("Add network/http_server: the HTTP/1.1 connection handler",
+    2026-12-14). It must not serve untrusted clients until `own` stops
+    copying a loop-carried buffer, which makes a chunked body in many small
+    parts quadratic (the plan's N5 record).
+  - **Next:** N4 (`termination`), which 5e's landing unblocked; N3b:
     `connection_ceiling` and the ceiling, the fallible fiber create, the
     capture diagnostic, and the free-port tests, which wait for 5k's
-    designation of `serve` (NW4 (a)).
+    designation of `serve` (NW4 (a)); and the rest of N5, the date.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

@@ -1803,6 +1803,67 @@ Not here: reading a response, chunked or streamed responses, trailers, interim
 responses but `100`, HTTP/2, `CONNECT`, reading an HTTP date, cookies, compression
 and content negotiation.
 
+### HTTP servers
+
+Import `network/http_server` to serve HTTP/1.1 on a connection. `http_handler`
+turns your `answer` function into the `(Connection) -> Void` that a serving
+function runs on each connection; it reads each request whole with `network/http`,
+calls `answer` once per request, writes the response, and keeps the connection
+open for the next request when HTTP allows, including a pipelined one.
+
+```blorp
+import:
+    bytes: String methods
+    network/http: OK, Response
+    network/http_server: DEFAULT_SERVER_SETTINGS, Request, http_handler
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp: serve_at
+
+
+func answer(request: Request) -> Response:
+    { status = OK, fields = [], body = "hello\n".to_bytes() }
+
+
+func main() -> Int:
+    allow Network, Clock:
+        match serve_at(LOOPBACK_IPV4, 8080, 64, http_handler(DEFAULT_SERVER_SETTINGS, answer)):
+            Ok(_): 0
+            Err(_): 1
+```
+
+- **A `Request`** holds the `head` (method, target, fields, framing), the whole
+  `body` and the `peer`'s address. The handler answers with the whole `Response`:
+  there are no streamed bodies yet.
+- **Settings** are a record, changed by record update:
+  `{ DEFAULT_SERVER_SETTINGS | idle_timeout = seconds(5) }`. `idle_timeout` is how long
+  a kept connection waits for its next request's first byte, `request_timeout` how
+  long a request may take to arrive (one deadline for its head and body together),
+  `send_timeout` how long one response's send may take, `limits` how large a request
+  may be, and `on_rejection` is called with each refused request, after its answer.
+- **Memory:** a connection can hold a whole request, so the worst case is the serving
+  `limit` times `limits.header_section_bytes + limits.body_bytes`: about 1 GiB at a
+  `limit` of 1,000 with `DEFAULT_LIMITS`. Choose the two together.
+- **A refused request** gets the status its `Rejection` names, such as 413 for a
+  body over `limits.body_bytes`, with `connection: close`. A request that times out
+  or is cut off mid-way is closed with no answer.
+- **`Expect: 100-continue`:** the handler sends `100 Continue` before it reads the
+  body, unless the declared length is over `limits.body_bytes`, which is answered 413
+  at once.
+- **Closing** finishes sending, then reads what the client still sends for half a
+  second, so that the server's reset does not destroy the last response.
+- **Stopping:** make the call that opens the listener, such as `serve_at`, a
+  branch of a `first:` block. Once another branch finishes, a connection that
+  has read a whole request still gets its answer, with `connection: close`, and
+  one waiting for a request, or partway through one, is closed with no answer.
+  The branch returns once every handler has.
+- **Responses carry no `date`** until the program has a wall clock.
+- **`answer` may be impure,** and runs on the same core as every other connection's:
+  a long computation stalls them all, so give heavy pure work to `parallel` or a pure
+  task. The handler reads the clock, so the program allows `Clock` as well as
+  `Network`.
+- **No state is shared between requests:** each call of `answer` sees only its own
+  request, until channels arrive.
+
 ### WAV
 
 Explicitly import `wav` for pure RIFF/WAVE decoding and encoding (not in the

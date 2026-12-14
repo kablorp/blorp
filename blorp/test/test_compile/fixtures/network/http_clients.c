@@ -1,0 +1,433 @@
+/* The clients of network/http_server's e2e case (test/test_compile/network.brp). It starts fixtures/network/http_server
+ * with its standard input and error on pipes, reads the `port N` line the server writes to standard error, and checks
+ * in turn, each on connections of its own and each against the raw bytes of the replies:
+ *
+ *   get           a GET is answered 200 with the program's answer;
+ *   keep-alive    two requests, the second sent after the first's reply, are answered on one connection;
+ *   pipelining    two requests sent in one write are answered in order;
+ *   continue      `Expect: 100-continue` is answered `100 Continue` before the content is sent, and then the echo;
+ *   too large     a content length over the server's limit is answered 413, with no 100, and the connection closes;
+ *   one byte      content sent a byte per write is echoed whole;
+ *   malformed     a malformed request line is answered 400, the connection closes, and the server reports the rejection;
+ *   idle          a connection that sends nothing is closed, with no response;
+ *   clean close   clients that close after one reply leave the server serving the next;
+ *   closing       once the server reports that it is answering a request for SLOW_PATH, a line on its standard input
+ *                 cancels its serve, and that request is answered with `connection: close`, and the connection closes.
+ *
+ * Then it requires that the server returns 0, and copies whatever else the server writes to standard error to its own,
+ * for the e2e case to check: nothing, or a strict run's leak report. It prints one line per check and exits 0, or
+ * writes what went wrong to standard error and exits CLIENTS_FAILED.
+ *
+ *   http_clients SERVER [ARGUMENTS...]
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    CLIENTS_FAILED = 99,
+    ALARM_SECONDS = 30,
+    PORT_LINE_MOST = 32,
+    REPLY_MOST = 2048,
+    STATUS_MOST = 96,
+    CONTENT_MOST = 256,
+    /* No reply of a healthy server takes this long; a hung one fails the check instead of the alarm. */
+    RECEIVE_TIMEOUT_SECONDS = 5,
+    /* A byte of content a write, with this pause between them, so the server sees each one alone. */
+    BYTE_PAUSE_NANOSECONDS = 5 * 1000 * 1000,
+    CLEAN_CLOSES = 3
+};
+
+/* The server's limit on content is 64 bytes: this is the length that is over it. */
+#define OVER_THE_LIMIT "65"
+#define ANSWER "the answer\n"
+#define OK_STATUS "HTTP/1.1 200 OK"
+#define HOST_LINE "Host: localhost\r\n"
+#define GET_REQUEST "GET / HTTP/1.1\r\n" HOST_LINE "\r\n"
+/* The server answers this path only once its serve is cancelled. */
+#define SLOW_PATH "/slow"
+#define CLOSING_FIELD "\r\nconnection: close\r\n"
+
+static pid_t server = -1;
+static int errors = -1;
+
+static void fail(const char *what) {
+    fprintf(stderr, "http_clients: %s: %s\n", what, strerror(errno));
+    if (server > 0) kill(server, SIGKILL);
+    exit(CLIENTS_FAILED);
+}
+static void fail_because(const char *what) {
+    fprintf(stderr, "http_clients: %s\n", what);
+    if (server > 0) kill(server, SIGKILL);
+    exit(CLIENTS_FAILED);
+}
+static void fail_expecting(const char *check, const char *expected, const char *got) {
+    fprintf(stderr, "http_clients: %s: expected %s; got %s\n", check, expected, got);
+    if (server > 0) kill(server, SIGKILL);
+    exit(CLIENTS_FAILED);
+}
+
+static struct sockaddr_in address;
+
+/* A connection with a receive timeout, so a server that never answers fails the check that waits for it. */
+static int connected(void) {
+    const int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0) fail("socket");
+    const struct timeval timeout = {RECEIVE_TIMEOUT_SECONDS, 0};
+    if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0) fail("SO_RCVTIMEO");
+    if (connect(client, (const struct sockaddr *)&address, sizeof address) != 0) fail("connect");
+    return client;
+}
+static void send_all(int client, const char *bytes, size_t length) {
+    while (length > 0) {
+        const ssize_t sent = send(client, bytes, length, 0);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0) fail("send");
+        bytes += sent;
+        length -= (size_t)sent;
+    }
+}
+static void send_text(int client, const char *text) { send_all(client, text, strlen(text)); }
+
+/* What has arrived on one connection and has not been taken as a reply yet. */
+struct reader {
+    int client;
+    char bytes[REPLY_MOST];
+    size_t held;
+};
+static void start_reading(struct reader *reader, int client) {
+    reader->client = client;
+    reader->held = 0;
+}
+/* Takes more bytes: 1 when some arrived, 0 at the server's close. A timeout is a failure. */
+static int take_more(struct reader *reader, const char *check) {
+    for (;;) {
+        if (reader->held == sizeof reader->bytes) fail_expecting(check, "a reply that fits", "a longer one");
+        const ssize_t got = recv(reader->client, reader->bytes + reader->held, sizeof reader->bytes - reader->held, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) fail_expecting(check, "bytes or a close", "nothing in time");
+        if (got < 0) fail("recv");
+        reader->held += (size_t)got;
+        return got > 0;
+    }
+}
+
+/* One reply as it came: its status line, whether it says the connection closes, and its content, which is as long as
+   its `content-length` says. */
+struct reply {
+    char status[STATUS_MOST];
+    int closing;
+    char content[CONTENT_MOST];
+    size_t content_length;
+};
+
+static const char *header_end(const struct reader *reader) {
+    for (size_t at = 0; at + 4 <= reader->held; at++)
+        if (memcmp(reader->bytes + at, "\r\n\r\n", 4) == 0) return reader->bytes + at;
+    return NULL;
+}
+/* Where the bytes from `head` to `end` hold `text`, ignoring case, or NULL. */
+static const char *find_text(const char *head, const char *end, const char *text) {
+    const size_t length = strlen(text);
+    for (const char *at = head; at + length <= end; at++)
+        if (strncasecmp(at, text, length) == 0) return at;
+    return NULL;
+}
+static size_t declared_length(const char *head, const char *end) {
+    static const char name[] = "\r\ncontent-length: ";
+    const char *const field = find_text(head, end, name);
+    return field == NULL ? 0 : (size_t)strtoul(field + sizeof name - 1, NULL, 10);
+}
+/* Takes the next reply from `reader`, reading as much as it needs. An interim reply (1xx) has no content. */
+static void take_reply(struct reader *reader, struct reply *reply, const char *check) {
+    const char *end;
+    while ((end = header_end(reader)) == NULL)
+        if (!take_more(reader, check)) fail_expecting(check, "a reply", "the connection closing first");
+    const size_t head_length = (size_t)(end - reader->bytes) + 4;
+    const char *line_end = memchr(reader->bytes, '\r', head_length);
+    const size_t status_length = (size_t)(line_end - reader->bytes);
+    if (status_length >= sizeof reply->status) fail_expecting(check, "a short status line", "a long one");
+    memcpy(reply->status, reader->bytes, status_length);
+    reply->status[status_length] = '\0';
+    /* The head's last field ends at `end`, so the search takes in the line end that follows it. */
+    reply->closing = find_text(reader->bytes, end + 2, CLOSING_FIELD) != NULL;
+    const int interim = strncmp(reply->status, "HTTP/1.1 1", 10) == 0;
+    reply->content_length = interim ? 0 : declared_length(reader->bytes, end);
+    if (reply->content_length >= sizeof reply->content) fail_expecting(check, "short content", "long content");
+    const size_t reply_length = head_length + reply->content_length;
+    while (reader->held < reply_length)
+        if (!take_more(reader, check)) fail_expecting(check, "the whole content", "the connection closing first");
+    memcpy(reply->content, reader->bytes + head_length, reply->content_length);
+    reply->content[reply->content_length] = '\0';
+    memmove(reader->bytes, reader->bytes + reply_length, reader->held - reply_length);
+    reader->held -= reply_length;
+}
+static void expect_reply(struct reader *reader, const char *check, const char *status, const char *content) {
+    struct reply reply;
+    take_reply(reader, &reply, check);
+    if (strcmp(reply.status, status) != 0) fail_expecting(check, status, reply.status);
+    if (strcmp(reply.content, content) != 0) fail_expecting(check, content, reply.content);
+}
+/* The server closes without sending anything more, and nothing was left over from the replies. */
+static void expect_close(struct reader *reader, const char *check) {
+    if (reader->held != 0) fail_expecting(check, "no more bytes", "some");
+    if (take_more(reader, check)) fail_expecting(check, "the connection closed", "more bytes");
+}
+static void close_client(int client) {
+    if (close(client) != 0) fail("close");
+}
+
+static void post_request(char *request, size_t most, const char *content) {
+    snprintf(request, most, "POST / HTTP/1.1\r\n" HOST_LINE "Content-Length: %zu\r\n\r\n%s", strlen(content), content);
+}
+
+static void get_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, GET_REQUEST);
+    expect_reply(&reader, "get", OK_STATUS, ANSWER);
+    close_client(client);
+    printf("get: a GET was answered 200 with the answer\n");
+}
+
+static void keep_alive_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, GET_REQUEST);
+    expect_reply(&reader, "keep-alive, first", OK_STATUS, ANSWER);
+    send_text(client, GET_REQUEST);
+    expect_reply(&reader, "keep-alive, second", OK_STATUS, ANSWER);
+    close_client(client);
+    printf("keep-alive: two requests in turn on one connection were both answered\n");
+}
+
+static void pipelining_check(void) {
+    char requests[2 * CONTENT_MOST];
+    post_request(requests, sizeof requests / 2, "first");
+    post_request(requests + strlen(requests), sizeof requests / 2, "second");
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, requests);
+    expect_reply(&reader, "pipelining, first", OK_STATUS, "first");
+    expect_reply(&reader, "pipelining, second", OK_STATUS, "second");
+    close_client(client);
+    printf("pipelining: two requests in one write were answered in order\n");
+}
+
+static void continue_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "POST / HTTP/1.1\r\n" HOST_LINE "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+    expect_reply(&reader, "continue, interim", "HTTP/1.1 100 Continue", "");
+    send_text(client, "hello");
+    expect_reply(&reader, "continue, final", OK_STATUS, "hello");
+    close_client(client);
+    printf("continue: 100-continue was answered 100 before the content, then the echo\n");
+}
+
+/* A line the server writes to its standard error, such as a refused request's report, that starts with `prefix`. */
+static void expect_report(const char *check, const char *prefix) {
+    char line[CONTENT_MOST];
+    size_t held = 0;
+    for (;;) {
+        if (held == sizeof line - 1) fail_expecting(check, "a short report", "a long one");
+        const ssize_t got = read(errors, line + held, 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) fail("read the server's report");
+        if (got == 0) fail_expecting(check, "the server's report", "the server's end");
+        if (line[held] == '\n') break;
+        held++;
+    }
+    line[held] = '\0';
+    if (strncmp(line, prefix, strlen(prefix)) != 0) fail_expecting(check, prefix, line);
+}
+
+static void too_large_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "POST / HTTP/1.1\r\n" HOST_LINE "Expect: 100-continue\r\nContent-Length: " OVER_THE_LIMIT "\r\n\r\n");
+    expect_reply(&reader, "too large", "HTTP/1.1 413 Content Too Large", "");
+    expect_close(&reader, "too large");
+    close_client(client);
+    expect_report("too large", "rejected: ");
+    printf("too large: a content length over the limit was answered 413 with no 100, and the connection closed\n");
+}
+
+static void one_byte_check(void) {
+    static const char content[] = "abcdefghijklmnopqrst";
+    const int client = connected();
+    const int no_delay = 1;
+    if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof no_delay) != 0) fail("TCP_NODELAY");
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "POST / HTTP/1.1\r\n" HOST_LINE "Content-Length: 20\r\n\r\n");
+    const struct timespec pause = {0, BYTE_PAUSE_NANOSECONDS};
+    for (size_t at = 0; at < sizeof content - 1; at++) {
+        send_all(client, content + at, 1);
+        nanosleep(&pause, NULL);
+    }
+    expect_reply(&reader, "one byte", OK_STATUS, content);
+    close_client(client);
+    printf("one byte: content sent a byte per write was echoed whole\n");
+}
+
+static void malformed_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "GARBAGE\r\n\r\n");
+    expect_reply(&reader, "malformed", "HTTP/1.1 400 Bad Request", "");
+    expect_close(&reader, "malformed");
+    close_client(client);
+    expect_report("malformed", "rejected: invalid request line");
+    printf("malformed: a malformed request line was answered 400, the connection closed, and the server reported it\n");
+}
+
+static void idle_check(void) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    expect_close(&reader, "idle");
+    close_client(client);
+    printf("idle: a connection that sent nothing was closed without a response\n");
+}
+
+static void clean_close_check(void) {
+    for (int index = 0; index < CLEAN_CLOSES; index++) {
+        const int client = connected();
+        struct reader reader;
+        start_reading(&reader, client);
+        send_text(client, GET_REQUEST);
+        expect_reply(&reader, "clean close", OK_STATUS, ANSWER);
+        close_client(client);
+    }
+    const int next = connected();
+    struct reader reader;
+    start_reading(&reader, next);
+    send_text(next, GET_REQUEST);
+    expect_reply(&reader, "clean close, next client", OK_STATUS, ANSWER);
+    close_client(next);
+    printf("clean close: clients that closed after one reply left the server serving the next\n");
+}
+
+/* Writes the line that ends the server's other first: branch, and closes its standard input. */
+static void send_stop(int input) {
+    if (write(input, "stop\n", 5) != 5) fail("write the server's stop line");
+    if (close(input) != 0) fail("close the server's standard input");
+}
+
+static void closing_check(int input) {
+    const int client = connected();
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "GET " SLOW_PATH " HTTP/1.1\r\n" HOST_LINE "\r\n");
+    expect_report("closing", "answering slowly");
+    send_stop(input);
+    struct reply reply;
+    take_reply(&reader, &reply, "closing");
+    if (strcmp(reply.status, OK_STATUS) != 0) fail_expecting("closing", OK_STATUS, reply.status);
+    if (!reply.closing) fail_expecting("closing", "connection: close", "a reply without it");
+    expect_close(&reader, "closing");
+    close_client(client);
+    printf("closing: a request being answered when the serve was cancelled was answered with connection: close, "
+           "and the connection closed\n");
+}
+
+/* Copies the rest of the server's standard error to ours, until the server closes it. */
+static void copy_rest(void) {
+    char buffer[REPLY_MOST];
+    for (;;) {
+        const ssize_t got = read(errors, buffer, sizeof buffer);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) fail("read the server's standard error");
+        if (got == 0) return;
+        if (fwrite(buffer, 1, (size_t)got, stderr) != (size_t)got) fail("copy the server's standard error");
+    }
+}
+
+/* The server's first line on standard error, `port N`, read a byte at a time so nothing after it is taken. */
+static int read_port(int from) {
+    char line[PORT_LINE_MOST];
+    size_t held = 0;
+    for (;;) {
+        if (held == sizeof line - 1) fail_because("the server's first line is not a port");
+        const ssize_t got = read(from, line + held, 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) fail("read the server's port");
+        if (got == 0) fail_because("the server ended before writing its port");
+        if (line[held] == '\n') break;
+        held++;
+    }
+    line[held] = '\0';
+    int port = 0;
+    if (sscanf(line, "port %d", &port) != 1 || port < 1 || port > 65535) fail_because("the server's first line is not a port");
+    return port;
+}
+
+int main(int argc, char **argv) {
+    alarm(ALARM_SECONDS);
+    if (argc < 2) {
+        fprintf(stderr, "http_clients: usage: http_clients SERVER [ARGUMENTS...]\n");
+        return CLIENTS_FAILED;
+    }
+    /* A server that has gone makes the stop line's write fail with EPIPE, which fail reports, rather than end us. */
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) fail("ignore SIGPIPE");
+    int input[2], pipes[2];
+    if (pipe(input) != 0 || pipe(pipes) != 0) fail("pipe");
+    server = fork();
+    if (server < 0) fail("fork");
+    if (server == 0) {
+        if (dup2(input[0], STDIN_FILENO) < 0 || dup2(pipes[1], STDERR_FILENO) < 0) _exit(CLIENTS_FAILED);
+        close(input[0]);
+        close(input[1]);
+        close(pipes[0]);
+        close(pipes[1]);
+        execv(argv[1], argv + 1);
+        _exit(CLIENTS_FAILED);
+    }
+    if (close(input[0]) != 0 || close(pipes[1]) != 0) fail("close");
+    errors = pipes[0];
+
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((uint16_t)read_port(errors));
+    if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1) fail("inet_pton");
+
+    get_check();
+    keep_alive_check();
+    pipelining_check();
+    continue_check();
+    too_large_check();
+    one_byte_check();
+    malformed_check();
+    idle_check();
+    clean_close_check();
+    closing_check(input[1]);
+
+    copy_rest();
+    int status = 0;
+    while (waitpid(server, &status, 0) < 0)
+        if (errno != EINTR) fail("waitpid");
+    server = -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fail_because("the server did not return 0 once its serve was cancelled");
+    printf("the server returned once its serve was cancelled\n");
+    return 0;
+}
