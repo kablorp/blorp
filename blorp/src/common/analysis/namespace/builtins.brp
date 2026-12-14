@@ -105,6 +105,7 @@ import:
             ConcurrencyCancelledBuiltin,
             ConcurrencyFiberMapBuiltin,
             ConcurrencyFiberEachBuiltin,
+            TcpAcceptEachBuiltin,
             DebugLogBuiltin,
             DebugToStringBuiltin
         ),
@@ -157,7 +158,9 @@ import:
             TcpSend,
             TcpFinishSending,
             TcpDiscardInput,
-            TcpLocalPort
+            TcpLocalPort,
+            TcpPeerAddress,
+            TcpPeerPort
         ),
         Purity(Pure, Impure),
         Span,
@@ -404,6 +407,10 @@ union RuntimeOperation[variant, element]:
     -- each with a call naming the callback, so no later phase sees it.
     ConcurrencyFiberMap(MapTypes[element])
     ConcurrencyFiberEach(element)
+    -- Accepts on a listening socket and runs a callable on each connection in
+    -- a fiber of its own, at most a limit at once (NETWORKING_PLAN.md, section
+    -- 3). Specialization replaces it with a call that names the callable.
+    TcpAcceptEach
     -- Logs any value to standard error and returns it unchanged; elided in
     -- `--release` builds. Specialization lowers it away, so no later phase sees it.
     DebugLog(element)
@@ -450,6 +457,10 @@ union RuntimeType[variant, element]:
     -- A parallel filter's callback, `pure (Element) -> Bool`, whose Bool is
     -- the designated one, as a BooleanResult's is.
     PurePredicateRuntimeType(element, DesignatedBoolean[variant])
+    -- tcp.accept_each's callable, `(Int) -> Void` and impure: it takes each
+    -- accepted connection's descriptor. Its own form, as a filter's predicate
+    -- has, since a CallableRuntimeType's parameters are type parameters.
+    DescriptorHandlerRuntimeType
 
 
 -- A callable's result type in a runtime contract: a type parameter or Void.
@@ -524,7 +535,7 @@ pure func system_authority(operation: SystemOperation) -> OperationAuthority:
             Requires(single_permission(Network))
         FsReadChunk | FsNextLines | FsClose | FsWriterWriteAll | FsWriterFinish | FsWriterDiscard | TerminalReadInput | TerminalLeave:
             LentResource
-        TcpClose | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
+        TcpClose | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort | TcpPeerAddress | TcpPeerPort:
             LentResource
         ProcessFault:
             RuntimeFault
@@ -550,7 +561,7 @@ pure func runtime_effect(operation: RuntimeOperation[variant, element]) -> Runti
             ImpureEffect(Requires(single_permission(AudioOutput)))
         AudioIsConnected(_) | AudioWaitOutput(_) | AudioCall(_):
             ImpureEffect(LentResource)
-        ConcurrencySimulate(_) | ConcurrencyCancelled(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_):
+        ConcurrencySimulate(_) | ConcurrencyCancelled(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach:
             ImpureEffect(RuntimeScheduler)
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | DebugLog(_) | DebugToString(_) | DebugLogLine | DebugQuoteString:
             PureEffect
@@ -566,7 +577,7 @@ pure func parsed_runtime_effect(operation: ParsedRuntimeOperation) -> RuntimeEff
             ImpureEffect(system.system_authority())
         AudioBuiltin(audio):
             ImpureEffect(audio.audio_authority())
-        ConcurrencySimulateBuiltin | ConcurrencyCancelledBuiltin | ConcurrencyFiberMapBuiltin | ConcurrencyFiberEachBuiltin:
+        ConcurrencySimulateBuiltin | ConcurrencyCancelledBuiltin | ConcurrencyFiberMapBuiltin | ConcurrencyFiberEachBuiltin | TcpAcceptEachBuiltin:
             ImpureEffect(RuntimeScheduler)
         IntegerAddBuiltin(_) | IntegerSubtractBuiltin(_) | IntegerMultiplyBuiltin(_) | IntegerDivideBuiltin(_) | IntegerRemainderBuiltin(_) | IntegerToStringBuiltin(_) | IntegerConvertBuiltin(_, _) | IntegerBitwiseBuiltin(_, _) | FloatAddBuiltin(_) | FloatSubtractBuiltin(_) | FloatMultiplyBuiltin(_) | FloatDivideBuiltin(_) | FloatRemainderBuiltin(_) | FloatToStringBuiltin(_) | FloatCopySignBuiltin(_) | FloatEqualsBuiltin(_) | FloatLessThanBuiltin(_) | FloatUnaryBuiltin(_, _) | FloatBinaryBuiltin(_, _) | FloatToIntBuiltin(_) | IntToFloatBuiltin(_) | FloatConvertBuiltin(_) | FloatToBitsBuiltin(_) | FloatFromBitsBuiltin(_) | StringConcatBuiltin | StringAppendIntBuiltin | StringParseIntBuiltin | StringParseFloatBuiltin | StringByteAtUInt8Builtin | StringFromCodepointBuiltin | StringByteLengthBuiltin | StringByteSliceBuiltin | StringCodepointLengthBuiltin | StringCodepointSliceBuiltin | StringCodepointAtBuiltin | ListRepeatBuiltin | ListLengthBuiltin | ListGetBuiltin | ListAppendBuiltin | ListSetBuiltin | ListConcatBuiltin | StringEqualsBuiltin | StringToBytesBuiltin | BytesToTextBuiltin | IntegerEqualsBuiltin(_) | IntegerLessThanBuiltin(_) | ConcurrencyParallelMapBuiltin | ConcurrencyParallelFilterBuiltin | DebugLogBuiltin | DebugToStringBuiltin:
             PureEffect
@@ -983,6 +994,16 @@ pure func runtime_contract(
                 ],
                 return_type = ValueResult(PrimitiveRuntimeType(BuiltinVoid))
             }
+        TcpAcceptEach:
+            {
+                effect = ImpureEffect(RuntimeScheduler),
+                parameters = [
+                    PrimitiveRuntimeType(BuiltinInt),
+                    PrimitiveRuntimeType(BuiltinInt),
+                    DescriptorHandlerRuntimeType
+                ],
+                return_type = ValueResult(PrimitiveRuntimeType(BuiltinVoid))
+            }
         DebugLog(element):
             {
                 effect = PureEffect,
@@ -1177,8 +1198,12 @@ pure func system_signature(operation: SystemOperation) -> SystemSignature:
             { parameters = [IntParameter], success = VoidPayload, error = IntPayload }
         TcpDiscardInput:
             { parameters = [IntParameter, IntParameter], success = VoidPayload, error = IntPayload }
-        TcpLocalPort:
+        -- A listener's port, and an accepted connection's peer's port.
+        TcpLocalPort | TcpPeerPort:
             { parameters = [IntParameter], success = IntPayload, error = IntPayload }
+        -- An accepted connection's peer's address, as inet_ntop writes it.
+        TcpPeerAddress:
+            { parameters = [IntParameter], success = StringPayload, error = IntPayload }
 
 
 private pure func parameter_runtime_type(
@@ -1325,6 +1350,8 @@ pure func runtime_declaration_help(operation: ParsedRuntimeOperation) -> String:
             "declare fiber_map as an impure function with List[a], Int and (a) -> b parameters returning List[b]"
         ConcurrencyFiberEachBuiltin:
             "declare fiber_each as an impure function with List[a], Int and (a) -> Void parameters returning Void"
+        TcpAcceptEachBuiltin:
+            "declare native_accept_each as an impure nongeneric function with Int, Int and (Int) -> Void parameters returning Void"
         DebugLogBuiltin:
             "declare log as a pure function with one t parameter returning t"
         DebugToStringBuiltin:

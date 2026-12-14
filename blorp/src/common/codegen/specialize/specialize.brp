@@ -104,6 +104,7 @@ import:
             ConcurrencyCancelled,
             ConcurrencyFiberMap,
             ConcurrencyFiberEach,
+            TcpAcceptEach,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -119,7 +120,8 @@ import:
             UInt8ListRuntimeType,
             Float32ListRuntimeType,
             CallableRuntimeType,
-            PurePredicateRuntimeType
+            PurePredicateRuntimeType,
+            DescriptorHandlerRuntimeType
         ),
         RuntimeResult(ValueResult, OptionalResult, ResultResult, BooleanResult)
     ../../syntax/source: FunctionLabel, variant_constructor_label
@@ -466,6 +468,9 @@ union CallTarget:
     FiberEach(MapCallback)
     -- Its value is the body's, which it runs on a simulated scheduler.
     SimulateBody(SimulatedBody)
+    -- Its value is Void, running the callback on each accepted connection's
+    -- descriptor, each in a fiber of its own (NETWORKING_PLAN.md, section 3).
+    AcceptEach(MapCallback)
 
 
 record ConcreteCall {
@@ -510,6 +515,8 @@ pure func runtime_type_ref(
             Ok(CallableType(callable.parameters, result))
         PurePredicateRuntimeType(element, boolean):
             Ok(CallableType([element], UnionType(boolean.true_variant.variant_owner())))
+        DescriptorHandlerRuntimeType:
+            Ok(CallableType([BuiltinInt.primitive_ref()], VoidType))
 
 
 pure func contract_signature(
@@ -4277,7 +4284,7 @@ private pure func builtin_method(
                     .get(id.function_number())
                     .map(pure func(function) -> model.FunctionElaboration: function.elaboration)
             ):
-                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(ConcurrencySimulate(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyFiberMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyFiberEach(_), _)) | Some(model.ElaboratedBuiltin(DebugLog(_), _)) | Some(model.ElaboratedBuiltin(DebugToString(_), _)):
+                Some(model.ElaboratedBuiltin(ConcurrencyParallelMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyParallelFilter(_, _), _)) | Some(model.ElaboratedBuiltin(ConcurrencySimulate(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyFiberMap(_), _)) | Some(model.ElaboratedBuiltin(ConcurrencyFiberEach(_), _)) | Some(model.ElaboratedBuiltin(TcpAcceptEach, _)) | Some(model.ElaboratedBuiltin(DebugLog(_), _)) | Some(model.ElaboratedBuiltin(DebugToString(_), _)):
                     None
                 Some(model.ElaboratedBuiltin(operation, _)):
                     Some({
@@ -4770,7 +4777,7 @@ private pure func prepare_call(
                     prepared.prepare_parameter_call(parameter, request, checked, span)
                 _:
                     Err(internal_error(call.span, NATIVE_OPERANDS))
-        model.RuntimeFunction(builtins.ConcurrencyFiberMap(_)) | model.RuntimeFunction(builtins.ConcurrencyFiberEach(_)):
+        model.RuntimeFunction(builtins.ConcurrencyFiberMap(_)) | model.RuntimeFunction(builtins.ConcurrencyFiberEach(_)) | model.RuntimeFunction(builtins.TcpAcceptEach):
             match call.operands:
                 [model.ValueOperand(_), model.ValueOperand(_), model.CallableOperand(_, model.ForwardedCallable(parameter), span)]:
                     prepared.prepare_parameter_call(parameter, request, checked, span)
@@ -5477,6 +5484,10 @@ private pure func translate_call(
             context
                 .simulated_body(call, result)
                 .map(pure func(body): SimulateBody(body))
+        model.RuntimeFunction(builtins.TcpAcceptEach):
+            context
+                .mapped_callback(call, ACCEPTED_DESCRIPTOR_TYPES, True)
+                .map(pure func(callback): AcceptEach(callback))
         model.RuntimeFunction(builtins.DebugToString(element)):
             match semantic_type(element, context.substitution, call.span):
                 Err(error):
@@ -5795,7 +5806,7 @@ private pure func concrete_operation(
             boolean
                 .translate_boolean(result_type, unions, span)
                 .map(pure func(translated): builtins.ConcurrencyCancelled(translated))
-        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_):
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach:
             Err(internal_error(span, "a native's call names its callables"))
         DebugLog(_) | DebugToString(_):
             Err(internal_error(span, "a debug operation is lowered during specialization"))
@@ -5960,8 +5971,16 @@ private pure func forwarded_callee(
             Err(error)
 
 
--- A parallel map's/filter's or fiber map's/each's callback: the instance of a
--- static one, or a stored closure of `types`.
+-- tcp.accept_each's callback takes each accepted connection's Int descriptor,
+-- as fiber_each's takes an element, and returns Void.
+private ACCEPTED_DESCRIPTOR_TYPES: MapTypes[model.TypeRef] = {
+    element = model.IntegerType(Int64Format),
+    result = model.VoidType
+}
+
+
+-- A parallel map's/filter's or fiber map's/each's callback, or tcp.accept_each's:
+-- the instance of a static one, or a stored closure of `types`.
 private pure func mapped_callback(
     context: TranslationContext,
     call: model.CheckedCall,
@@ -7894,10 +7913,10 @@ private pure func expression_steps(
                     race
                         .race_instances()
                         .map(pure func(id): CallsInstance(id, call.span))
-                MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _) | FiberMap(DirectCallback(id)) | FiberEach(DirectCallback(id)) | SimulateBody(DirectBody(id)):
+                MapElements(DirectCallback(id)) | FilterElements(DirectCallback(id), _) | FiberMap(DirectCallback(id)) | FiberEach(DirectCallback(id)) | AcceptEach(DirectCallback(id)) | SimulateBody(DirectBody(id)):
                     [CallsInstance(id, call.span)]
                 -- A stored callback's instance is held where it was made.
-                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | FiberMap(ClosureCallback(_)) | FiberEach(ClosureCallback(_)) | SimulateBody(ClosureBody(_)) | RuntimeFunction(_):
+                MapElements(ClosureCallback(_)) | FilterElements(ClosureCallback(_), _) | FiberMap(ClosureCallback(_)) | FiberEach(ClosureCallback(_)) | AcceptEach(ClosureCallback(_)) | SimulateBody(ClosureBody(_)) | RuntimeFunction(_):
                     []
 
             found

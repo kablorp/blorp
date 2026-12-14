@@ -2831,10 +2831,11 @@ Impure `builtin("label", Authority)` declarations are restricted to library
 modules (or their owning first-party package: `audio.*` builtins are private to
 first-party package `audio`), where `Authority` is the exact permission name
 (`Console`, `FileRead`, `FileWrite`, `Process`, `Environment`, `Clock`,
-`Random`, `Terminal`, `AudioOutput`), `resource` (for operations on a lent
+`Random`, `Terminal`, `AudioOutput`, `Network`), `resource` (for operations on a lent
 resource handle), `fault` (for `process.fault`), or `scheduler` (for
-`concurrency.simulate`, which runs its body on a scheduler of its own, and
-`concurrency.cancelled`, which reads the current task's cancellation). User
+`concurrency.simulate`, which runs its body on a scheduler of its own,
+`concurrency.cancelled`, which reads the current task's cancellation, and
+`tcp.accept_each`, which runs its handler on each connection's fiber). User
 modules cannot declare impure builtins, and cannot import internal
 `_`-prefixed library modules (except `_base`). Selecting a custom
 `--library-root` explicitly trusts that library implementation.

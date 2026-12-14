@@ -1,15 +1,17 @@
--- End-to-end cases for network/tcp (NETWORKING_PLAN.md, section 2), on loopback
--- and on ports the system chooses. fixtures/network/local.brp needs no peer: it
--- runs as a harness program, with exact stdout and a balanced strict report
--- whose count is not held, since it lists the process's descriptors and an
--- emulator's own descriptors are listed too. A Blorp program cannot accept a
--- connection yet, so fixtures/network/client.brp talks to
--- fixtures/network/peer.c, which listens, starts the client with its port, and
--- serves it as each case's mode says. The client compiles once within its
--- ceiling, and each case runs its normal and its strict binary through the peer
--- with exact stdout. A strict run's report must balance, but its count is not
--- held: how many receives a payload takes depends on how the kernel delivers
--- it.
+-- End-to-end cases for network/tcp (NETWORKING_PLAN.md, sections 2 and 3), on
+-- loopback and on ports the system chooses. fixtures/network/local.brp needs no
+-- peer: it runs as a harness program, with exact stdout and a balanced strict
+-- report whose count is not held, since it lists the process's descriptors and
+-- an emulator's own descriptors are listed too. fixtures/network/client.brp
+-- talks to fixtures/network/peer.c, which listens, starts the client with its
+-- port, and serves it as each case's mode says. The client compiles once within
+-- its ceiling, and each case runs its normal and its strict binary through the
+-- peer with exact stdout. A strict run's report must balance, but its count is
+-- not held: how many receives a payload takes depends on how the kernel
+-- delivers it. fixtures/network/server.brp serves on a port the system chooses,
+-- and fixtures/network/clients.c starts it, connects to it, and stops it with a
+-- line on its standard input, which cancels its serve through `first:`, so it
+-- returns, and its strict binary's report must balance.
 import:
     test: TestSuite
     ../driver/harness:
@@ -33,11 +35,13 @@ private RUN_TIMEOUT_MS: Int = 30000
 
 
 private PEER_SOURCE: String = "blorp/test/test_compile/fixtures/network/peer.c"
+private CLIENTS_SOURCE: String = "blorp/test/test_compile/fixtures/network/clients.c"
 
 
 -- Each ceiling is the compile's measured cost plus 15%.
 private LOCAL_CEILING: CompileCeiling = { allocations = 225839 }
 private CLIENT_CEILING: CompileCeiling = { allocations = 216083 }
+private SERVER_CEILING: CompileCeiling = { allocations = 253796 }
 
 
 -- What local.brp prints. Each error is its Stringable text.
@@ -65,8 +69,14 @@ record PeerCase {
 private ECHOED: String = "echoed 200000 bytes, the same bytes, from 127.0.0.1, on the port it connected to\n"
 
 
-private func build_peer(c_compiler: CCompiler, work_directory: String) -> Result[String, String]:
-    peer = work_directory + "/network_peer"
+-- One of the C programs on a case's far side, `source`, built as `name`.
+private func build_c_side(
+    c_compiler: CCompiler,
+    work_directory: String,
+    source: String,
+    name: String
+) -> Result[String, String]:
+    executable = work_directory + "/" + name
 
     build ?= isolated(c_compiler.path, [
         "-std=c11",
@@ -75,13 +85,13 @@ private func build_peer(c_compiler: CCompiler, work_directory: String) -> Result
         "-Werror",
         "-pedantic",
         "-O2",
-        PEER_SOURCE,
+        source,
         "-o",
-        peer
+        executable
     ])
 
-    _ ?= run_expecting("the network peer's build", build, COMPILATION_TIMEOUT_MS, 0)
-    Ok(peer)
+    _ ?= run_expecting("${name}'s build", build, COMPILATION_TIMEOUT_MS, 0)
+    Ok(executable)
 
 
 -- The peer's run exits 0, the client prints `case.stdout`, and standard error
@@ -123,7 +133,7 @@ private func verify_peer_cases(
     work_directory: String,
     cases: List[PeerCase]
 ) -> Result[Void, String]:
-    peer ?= build_peer(c_compiler, work_directory)
+    peer ?= build_c_side(c_compiler, work_directory, PEER_SOURCE, "network_peer")
 
     binaries: ProgramBinaries ?= build_program(
         compiler,
@@ -168,6 +178,65 @@ private PEER_CASES: List[PeerCase] = [
 ]
 
 
+-- What clients.c prints when the server passes each of its checks.
+private SERVED_STDOUT: String =
+    |echo: 20 clients each got their own line back
+    |peer: a client got back its own address and port
+    |admission: a third client waited until one of two held handlers had ended
+    |reset: a client that reset before its accept left the server serving the next
+    |the server returned once its serve was cancelled
+    |
+
+
+-- The clients' run against `server`: they exit 0 and print `expected`. They
+-- copy to their standard error what the server writes there that they do not
+-- read themselves: nothing from the normal binary, and from the strict one,
+-- which returns once its serve is cancelled, a report that must balance at any
+-- count, as a peer case's does.
+private func run_clients(
+    clients: String,
+    server: String,
+    strict: Bool,
+    expected: String
+) -> Result[Void, String]:
+    started ?= isolated(clients, [server])
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(server, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+
+    _: Void ?= if strict:
+        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${server}: ${error}")
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${server}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == expected:
+        Ok(void)
+    else:
+        Err("${server}: expected stdout ${expected}; got ${ran.stdout}")
+
+
+-- Builds `clients_source` and the server fixture, then runs the clients
+-- against the server's normal binary and then its strict one.
+private func verify_served(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    clients_source: String,
+    server: Program,
+    expected: String
+) -> Result[Void, String]:
+    clients ?= build_c_side(c_compiler, work_directory, clients_source, "${server.name}_clients")
+    binaries: ProgramBinaries ?= build_program(compiler, c_compiler, work_directory, server)
+    _ ?= run_clients(clients, binaries.normal, False, expected)
+    run_clients(clients, binaries.strict, True, expected)
+
+
 pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
     run_program = func(program: Program) -> Bool: reported(
         verify_program(compiler, c_compiler, work_directory, program)
@@ -198,6 +267,19 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 "a client echoes more than a receive holds, alone and from two fibers, and a reset peer and one gone after its FIN are Reset without SIGPIPE",
                 func(): reported(
                     verify_peer_cases(compiler, c_compiler, work_directory, PEER_CASES)
+                )
+            ),
+            (
+                "a server's handler and the environment it captured are borrowed by every connection's fiber: it echoes 20 clients at once, records each one's address and port, admits two at a time, serves on after a reset before its accept, and returns with every allocation released once its serve is cancelled",
+                func(): reported(
+                    verify_served(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        CLIENTS_SOURCE,
+                        fixture_program("network_server", "network/server", SERVER_CEILING, []),
+                        SERVED_STDOUT
+                    )
                 )
             )
         ]

@@ -8,8 +8,10 @@ connection on 2026-12-10, so landing 8 does not come before N5
 ("Decisions"). The same day Keith put network code under
 `standard_library/network/`, `http` included (NW6), and revision 5
 answered a proposal for receive helpers ("Reviews"). N1 and N2 are done
-("Landings"). Next: N3, which waits for 5e, 5g and 5k, and N4, which waits
-for 5e.
+("Landings"). `serve` and `serve_at` came early, with admission by `limit`
+only, and were rebuilt on 5g's callback path ("N3, early", now N3a). Next:
+N3b, the rest of N3, which waits for 5k's designation of `serve` (NW4 (a)),
+and N4, which 5e's landing unblocked.
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -1534,10 +1536,20 @@ typing rules.
 | SN1 | the spike | 5c, landed | none | none |
 | N1 | `network/ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
 | N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,750) |
-| N3 | `serve`, `serve_at` and `connection_ceiling`: the `tcp.accept_each` native through specialize, own, verify and emit, as `FiberEach` goes; admission, the ceiling, accept's errors and the drain; the fallible fiber create and scope start; the capture diagnostic | N2, 5e, 5g, and 5k under NW4 | +780 (+940) | +950 (+1,150) |
+| N3a | `serve` and `serve_at`, early: the `tcp.accept_each` native on 5g's `FiberEach` path; the peer natives; admission by `limit` only; accept's errors and the drain ("N3, early") | N2, 5g | +587 (actual) | +1,156 (actual) |
+| N3b | the rest of N3, as "N3, early" lists it as owed: `connection_ceiling` and the ceiling; the fallible fiber create and scope start; the capture diagnostic; the free-port tests | 5k's designation of `serve`, under NW4 (a) | set from its own estimate before it starts | set likewise |
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
 | N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
 | 8 | readiness I/O, only if NW7 says so | SN1, N3 | `CONCURRENCY_PLAN.md`'s own | |
+
+**N3 is split** (coordinator correction, 2026-12-11). N3 became N3a, which is
+done, and N3b, the rest. At Keith's request on 2026-12-11 (a
+server soon), N3 came before 5g, so it first built its own callback path, at
++606 production and +1,012 tests. Once 5g landed, N3a was rebuilt on 5g's
+`FiberEach` path (2026-12-14), at +587 production and +1,156 tests against
+`76464a6e0`, under ceilings of +606 and +1,060, the second corrected below.
+N3's estimates were +780 and +950 (ceilings +940 and +1,150). N3b's ceilings
+are set from its own estimate before it starts.
 
 **Ceilings.** The line ceilings come from uncompiled sketches. Under
 AGENTS.md, passing one stops the landing for a growth audit.
@@ -1547,16 +1559,20 @@ AGENTS.md, passing one stops the landing for a growth audit.
   helper start and its race with a cancel.
   - **1,300 to 1,700,** when N2 measured +1,596.
   - **1,700 to 1,750,** when the review's tests (+119 lines) brought it to
-    +1,715. N3's estimate
-is set from 5g's: +470 production lines for `concurrently`, whose native
-goes through the same phases.
+    +1,715.
+- **N3a's test ceiling,** coordinator correction (2026-12-14): +1,060 to
+  +1,156, for the peer check, the no-borrow emit test and the cancelled-serve
+  case moved from N3b.
+
+N3's estimate is set from 5g's: +470 production lines for `concurrently`,
+whose native goes through the same phases.
 
 **Order.**
 - **N1** can land at any time, beside landing 5.
 - **N2** needs SN1, and nothing that has not landed: `Cancellable` bodies
   exist, though nothing cancels them before 5f.
-- **N3** waits for 5e, 5g and 5k, since its free-port tests race a lent
-  listener (NW4).
+- **N3a** needs N2 and 5g. **N3b** waits for 5k's designation of `serve`,
+  since its free-port tests race a lent listener (NW4 (a)); 5e2 has landed.
 - **N4** waits for 5e, and for N3 only for its e2e test.
 
 **No seed rotation.** `src` imports none of `ip_address`, `tcp`,
@@ -1719,6 +1735,102 @@ constants. These landed together before N3:
   - the leap-second difference between `time` and `toml`;
   - `join.brp`'s wake-up and signal mask;
   - hand-written `CallShape`s.
+
+**N3, early** (2026-12-11, rebuilt 2026-12-14). A Blorp HTTP server was
+wanted soon, so `serve` and `serve_at` came ahead of the rest of N3. Rebuilt
+once 5g landed, `tcp.accept_each` takes 5g's callback path: specialize's
+`MapCallback`, own's and verify's rows, a declared permission flow
+(`BUILTIN_ACCEPT_EACH`), and a third kind of job in emit's `fiber_jobs`
+inventory, `AcceptEachJob`, whose pieces call the callback through the same
+`piece_call` as a fiber each's. Its C is a fragment of its own,
+`TCP_ACCEPT_RUNTIME`, emitted only by a program that calls `serve`.
+- **What differs from §3:**
+  - **The handler takes the descriptor.** A native's callable crosses as
+    C values, and `Socket` is a record of the library's. `lend`, on the
+    connection's fiber, reads the peer once with `tcp.peer_address` and
+    `tcp.peer_port` (`getpeername`, siblings of `tcp.local_port`), records it
+    in the `Socket` and builds the `Connection`. A peer that reset between
+    the accept and `lend` leaves nothing to read, so its connection is closed
+    unserved, as one that fails setup is. `accepted_peer` faults if
+    `to_ip_address` ever refuses `inet_ntop`'s text.
+  - **Stored closures are accepted.** `serve` hands the native a lambda over
+    its handler, so the native's callback is always that lambda, with an
+    environment that holds the handler, whether the handler is named or a
+    closure held in a variable. The e2e server's handler is a closure that
+    captures a counted value, which every connection's fiber borrows.
+  - **Accept runs on the acceptor's fiber.** The listener is nonblocking,
+    so only an empty listener waits, through a cancellable job that polls
+    for `POLLIN`, as receive's wait does. No helper accepts or allocates.
+  - **Admission is `limit` only.** The acceptor parks only while `limit`
+    handlers are live, so a handler is always pending work when it parks
+    (rule 2). The ceiling, `connection_ceiling` and the FIFO across serves
+    wait for §6.
+  - **A connection that cannot be set up** (`O_NONBLOCK`, `TCP_NODELAY`,
+    `SO_NOSIGPIPE`, or a peer not IPv4 or IPv6) is closed, and the
+    acceptor tries again at once.
+- **macOS and a reset before accept** (rule 4's open question). A probe
+  connected and reset (`SO_LINGER` 0) before the accept. On macOS 26 and
+  in Linux's Docker image, `accept` succeeds. On macOS, `TCP_NODELAY` then
+  fails with EINVAL, so the connection is closed and the next is accepted.
+  On Linux, the first receive gives ECONNRESET. The direct-C suite and the
+  e2e case each cover it.
+- **Cancellation** (rule 5) is 5e1's cancel walk, which reaches the
+  acceptor and, through its scope, every handler. It ends the listener's
+  wait and a backoff's sleep, and the acceptor checks whether it is
+  cancelled before each accept, so nothing is accepted after a cancel. It
+  leaves the wait for admission, as it leaves a join, since a handler's end
+  wakes that wait and the cancel hastens it. Direct-C tests cancel the
+  acceptor while it waits for its listener and while it waits for
+  admission. A `first:` branch can call `serve_at`, or `serve` on a listener
+  it opens itself, as the e2e server does; `serve` on a lent listener waits
+  for 5k's designation (§4). The e2e server's other branch reads a line of
+  standard input, so the clients cancel its serve once they are done, and
+  its strict binary returns and reports its allocations balanced.
+- **Ownership:** every fiber borrows the callback's environment. emit's
+  accept job holds it in the run function's frame and passes the job by
+  address, or passes NULL when the callback borrows nothing, since C11 has
+  no empty struct. The caller owns the environment until `tcp.accept_each`
+  returns, after the last handler has ended.
+- **The early release** of finished handlers' records,
+  `blorp_scope_release_finished`, takes each finished start out of the
+  acceptor's scope in one pass. It is `SCHEDULER_RELEASE_RUNTIME`, beside the
+  scheduler as `SCHEDULER_POOL_RUNTIME` is, and only a program that calls
+  `serve` emits it, so every other program emits the C it emitted before.
+- **Still owed by N3 (N3b):**
+  - the process-wide ceiling and `connection_ceiling` (§6);
+  - the fallible fiber create and scope start: a handler fiber that
+    cannot be made aborts today;
+  - the capture diagnostic (§3, "Its diagnostic must change");
+  - the free-port tests that race `serve` on a lent listener in `first:`
+    (§4, 5k);
+  - a test that a cancelled task's connect and receive end `Cancelled`
+    through their submit's cancel ("Before N3").
+- **Lines,** against `76464a6e0`: production +587 (the compiler +188, the
+  runtime's C +310, the library +89), tests +1,156, and the READMEs +43.
+  The first build's own path is gone: `accepted_handler`, the three-value
+  handler's runtime type, `AcceptHandlerCall`, the `accept_jobs` inventory and
+  `InvalidAcceptHandler`. Verify's signature is now a few lines over
+  `fiber_each_signature`. The runtime's part grew by the two peer natives and
+  by the early release, a scheduler fragment of its own.
+- **Cost** (`self-compile-cost`, 3 rounds, from `76464a6e0`): on the fixed
+  input, allocations +0.0000% and retired instructions +0.1278%, within
+  +0.05% and +0.3%, with the compiler's C identical. On its own source,
+  which grew, allocations +0.2402% and instructions +0.6247%. The host was
+  loaded (load average about 6), and its instruction counts moved between
+  runs: base's own-source median moved by 0.35% from one run to the next, and
+  the build before the review's fixes, which the fixed input does not reach,
+  measured +0.0452% and +0.2683%.
+- **`SERVER_CEILING`** is corrected on the new base (2026-12-14, re-measured
+  at the coordinator's request). The e2e server fixture, which now also
+  answers `peer` and stops through `first:` and a line of standard input,
+  compiles with 220,692 allocations, so its ceiling, the measurement plus
+  15%, is 253,796, where it was 226,057.
+- **C:** hello world, the four `concurrent_list` fixtures and the two
+  parallel filter fixtures emit C byte-identical to `76464a6e0`'s, so
+  `piece_call`'s change leaves every list job's text as it was.
+- **Bite:** with the limit ignored, the direct-C admission case fails (more
+  than 2 handlers live at once), the cancel-during-admission case hangs to
+  its alarm, and the e2e admission check fails.
 
 **N1's results** (2026-12-10):
 - **Lines:** `network/ip_address.brp` 389, against a ceiling of 400;

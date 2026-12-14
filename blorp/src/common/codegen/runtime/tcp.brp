@@ -390,3 +390,267 @@ TCP_LOCAL_PORT_RUNTIME: String =
         |return BLORP_FS_SUCCEEDED;
         |}
         |
+
+
+-- An accepted connection's peer, which serve's lend reads on the connection's
+-- fiber before the handler runs, as local_port reads a listener's port. When
+-- the peer has reset since the accept, getpeername can fail, and its errno is
+-- the OtherOs code. accept_each admits only IPv4 and IPv6 peers, whose text
+-- INET6_ADDRSTRLEN holds, so inet_ntop's failure is reported the same way only
+-- for completeness.
+TCP_PEER_ADDRESS_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_peer_address(int64_t descriptor,struct blorp_string **text,int64_t *error){
+        |union blorp_tcp_address address;
+        |socklen_t length=sizeof address;
+        |if(getpeername((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
+        |char written[INET6_ADDRSTRLEN];
+        |const int v6=address.any.sa_family==AF_INET6;
+        |if(inet_ntop(v6?AF_INET6:AF_INET,v6?(const void *)&address.v6.sin6_addr:(const void *)&address.v4.sin_addr,written,sizeof written)==NULL){
+        |*error=blorp_fs_other_os_code(errno);
+        |return BLORP_FS_FAILED;
+        |}
+        |*text=blorp_string_from_bytes(written,(int64_t)strlen(written));
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+TCP_PEER_PORT_RUNTIME: String =
+    raw
+        |uint8_t blorp_tcp_peer_port(int64_t descriptor,int64_t *port,int64_t *error){
+        |union blorp_tcp_address address;
+        |socklen_t length=sizeof address;
+        |if(getpeername((int)descriptor,&address.any,&length)!=0){*error=blorp_fs_other_os_code(errno);return BLORP_FS_FAILED;}
+        |*port=ntohs(address.any.sa_family==AF_INET6?address.v6.sin6_port:address.v4.sin_port);
+        |return BLORP_FS_SUCCEEDED;
+        |}
+        |
+
+
+-- tcp.accept_each, serve's native (NETWORKING_PLAN.md, section 3), for after
+-- the scheduler, whose scopes, tasks and waits it uses, and the tcp helpers.
+-- It starts an acceptor task in a scope of the caller's, an outermost one off
+-- a fiber, whose wait makes the calling thread the carrier, as a block's does.
+-- The acceptor opens a scope of its own and starts each connection's handler
+-- there, so it alone starts, counts and frees them, and it waits for them all
+-- before it ends. It accepts on its fiber, as receive reads on one: only an
+-- empty listener waits, through a job whose helper only waits beside its
+-- cancel, so no helper accepts and none allocates. A handler is given only its
+-- connection's descriptor: the library reads the peer on the handler's fiber
+-- (TCP_PEER_ADDRESS_RUNTIME).
+--
+-- The acceptor frees each finished handler's record while it serves, which a
+-- scope's records otherwise outlive, through SCHEDULER_RELEASE_RUNTIME, which
+-- comes before it.
+--
+-- Its cancellation is 5e1's cancel walk, which reaches the acceptor and,
+-- through its scope, every handler. The walk ends the listener's wait and a
+-- backoff's sleep. It leaves the acceptor's wait for admission, as it leaves
+-- a join, since only a handler's end, which the walk hastens, ends that wait.
+-- The acceptor asks whether it is cancelled before each accept, with no
+-- switch between, so no connection is accepted after its cancel.
+TCP_ACCEPT_RUNTIME: String =
+    |
+    |/* What an accept leaves the acceptor to do: start a handler, wait for the listener, try again after a yield, or
+    |   try again after a backoff. */
+    |enum blorp_tcp_accept_next {BLORP_TCP_ACCEPT_TAKEN,BLORP_TCP_ACCEPT_EMPTY,BLORP_TCP_ACCEPT_AGAIN,BLORP_TCP_ACCEPT_BACK_OFF};
+    |/* What an errno from accept asks for, by accept(2) on Linux and macOS:
+    |   - a wait, when no connection is pending (EAGAIN, EWOULDBLOCK);
+    |   - another try, after a signal (EINTR), for a connection that went before its accept (ECONNABORTED, EPROTO), and for
+    |     the network errors of a pending connection that Linux's accept reports as its own, which accept(2) says to treat
+    |     as EAGAIN (ENETDOWN, ENOPROTOOPT, EHOSTDOWN, ENONET, EHOSTUNREACH, EOPNOTSUPP, ENETUNREACH);
+    |   - a fault, when the descriptor is not a listening socket (EBADF, EINVAL, ENOTSOCK), which serve's always is;
+    |   - a backoff for any other errno: running out of descriptors or memory (EMFILE, ENFILE, ENOBUFS, ENOMEM), and
+    |     EPERM, which Linux gives when a firewall refuses one connection. */
+    |static enum blorp_tcp_accept_next blorp_tcp_accept_failed(int number){
+    |switch(number){
+    |case EAGAIN:
+    |#if EWOULDBLOCK!=EAGAIN
+    |case EWOULDBLOCK:
+    |#endif
+    |return BLORP_TCP_ACCEPT_EMPTY;
+    |case EINTR:case ECONNABORTED:case EPROTO:
+    |case ENETDOWN:case ENOPROTOOPT:case EHOSTDOWN:case EHOSTUNREACH:case EOPNOTSUPP:case ENETUNREACH:
+    |#ifdef ENONET
+    |case ENONET:
+    |#endif
+    |return BLORP_TCP_ACCEPT_AGAIN;
+    |case EBADF:case EINVAL:case ENOTSOCK:
+    |(void)fprintf(stderr,"blorp: tcp runtime defect: serve's listener is not a listening socket (%s)\n",strerror(number));
+    |abort();
+    |default:
+    |return BLORP_TCP_ACCEPT_BACK_OFF;
+    |}
+    |}
+    |/* Accepts one connection, set up as blorp_tcp_socket sets up a socket, with TCP_NODELAY, as connect sets: nonblocking,
+    |   close-on-exec and above stderr, and on macOS with SO_NOSIGPIPE. BSD and XNU accepts hand the new socket
+    |   the listener's O_NONBLOCK and Linux's does not (accept(2), NOTES), so the code sets the flags on both, for one path.
+    |   Linux's accept4, which could set them, is a GNU extension, as pipe2 is, so they are set after the accept, under the
+    |   fork lock's read side, as blorp_process_pipe sets them. TAKEN with it; otherwise what accept's errno asks for. A
+    |   connection that cannot be set up, or whose peer is not an IP address, went before it could be served: it is
+    |   closed, and the acceptor tries again. */
+    |static enum blorp_tcp_accept_next blorp_tcp_accept(int listener,int *accepted){
+    |union blorp_tcp_address peer;
+    |memset(&peer,0,sizeof peer);
+    |socklen_t length=sizeof peer;
+    |blorp_process_fork_lock_read();
+    |const int descriptor=blorp_process_private(accept(listener,&peer.any,&length));
+    |/* Kept before the unlock, which may change errno, as blorp_tcp_socket keeps it. */
+    |const int made=descriptor<0?errno:0;
+    |blorp_process_fork_lock_release();
+    |if(descriptor<0)return blorp_tcp_accept_failed(made);
+    |const int on=1;
+    |const int flags=fcntl(descriptor,F_GETFL);
+    |int failed=flags<0||fcntl(descriptor,F_SETFL,flags|O_NONBLOCK)!=0||setsockopt(descriptor,IPPROTO_TCP,TCP_NODELAY,&on,sizeof on)!=0;
+    |#if defined(__APPLE__)
+    |failed=failed||setsockopt(descriptor,SOL_SOCKET,SO_NOSIGPIPE,&on,sizeof on)!=0;
+    |#endif
+    |failed=failed||(peer.any.sa_family!=AF_INET&&peer.any.sa_family!=AF_INET6);
+    |if(failed){
+    |(void)close(descriptor);
+    |return BLORP_TCP_ACCEPT_AGAIN;
+    |}
+    |*accepted=descriptor;
+    |return BLORP_TCP_ACCEPT_TAKEN;
+    |}
+    |/* The listener's wait for a pending connection, as a job of its own whose helper only waits beside its cancel, and
+    |   fails softly, as receive's does. READY; CANCELLED when a cancel ended or withdrew it; or UNKNOWN when no helper could
+    |   start it, or the wait could not watch the listener. */
+    |struct blorp_tcp_accept_wait_job{struct blorp_blocking_job job;int listener;enum blorp_readiness readiness;};
+    |static void blorp_tcp_accept_wait_run(struct blorp_blocking_job *job,int cancel){
+    |struct blorp_tcp_accept_wait_job *const self=(struct blorp_tcp_accept_wait_job *)job;
+    |self->readiness=blorp_wait_socket(self->listener,POLLIN,cancel,NULL);
+    |}
+    |static enum blorp_readiness blorp_tcp_accept_wait(struct blorp_task *self,int listener){
+    |struct blorp_tcp_accept_wait_job wait={.job={.run=blorp_tcp_accept_wait_run,${soft_failing_kind_fields(CancellableKind)}},.listener=listener,.readiness=BLORP_READINESS_UNKNOWN};
+    |const int64_t outcome=blorp_task_run_job(self,&wait.job);
+    |if(outcome==BLORP_BLOCKING_COMPLETED)return wait.readiness;
+    |return outcome==BLORP_BLOCKING_NOT_STARTED?BLORP_READINESS_UNKNOWN:BLORP_READINESS_CANCELLED;
+    |}
+    |/* The backoff after an accept that ran out of something, in nanoseconds: from 5 ms, doubling to 1 s, as Go's
+    |   Server.Serve sleeps. A connection served starts it again from 5 ms. */
+    |enum {BLORP_TCP_BACK_OFF_FIRST=5000000,BLORP_TCP_BACK_OFF_MOST=1000000000};
+    |/* One serve, in blorp_tcp_accept_each's frame, which outlives its acceptor and every handler. Only its acceptor and
+    |   its handlers touch it, all on one carrier, so it takes no lock. */
+    |struct blorp_tcp_serving {
+    |    struct blorp_task acceptor;
+    |    int listener;
+    |    int64_t limit;                 /* at least 1 */
+    |    int64_t live;                  /* handlers started whose work has not returned */
+    |    int64_t ended;                 /* handlers whose work has returned since the acceptor last freed their records */
+    |    int admitting;                 /* whether the acceptor is parked for admission, on the wait `admission` */
+    |    uint64_t admission;
+    |    void (*handle)(void *job,int64_t descriptor);
+    |    void *job;                     /* what the handler borrows, which the trampoline `handle` lends it */
+    |};
+    |/* One connection's handler: a task of the acceptor's scope, made with calloc, outside the Blorp allocator as the
+    |   scheduler's arrays are, and freed by the acceptor once its carrier has finished it. */
+    |struct blorp_tcp_accepted {
+    |    struct blorp_task task;        /* first, so a task its scope links is its record */
+    |    struct blorp_tcp_serving *serving;
+    |    int64_t descriptor;            /* the handler's, which closes it */
+    |};
+    |_Static_assert(offsetof(struct blorp_tcp_accepted,task)==0,"an accepted connection's record starts with its task");
+    |/* A handler's work, on its fiber: the trampoline runs the Blorp handler, which closes the connection. Its end admits
+    |   another connection, and wakes the acceptor if it is parked for that. */
+    |static void blorp_tcp_accepted_run(void *argument){
+    |struct blorp_tcp_accepted *const accepted=argument;
+    |struct blorp_tcp_serving *const serving=accepted->serving;
+    |serving->handle(serving->job,accepted->descriptor);
+    |serving->live--;
+    |serving->ended++;
+    |if(!serving->admitting)return;
+    |serving->admitting=0;
+    |if(blorp_wait_end(serving->acceptor.fiber,serving->admission,0)!=BLORP_WAIT_QUEUE)blorp_scheduler_broken("serve's acceptor was not parked for admission");
+    |blorp_turn_array_push(&serving->acceptor.scope->scheduler->batch,&serving->acceptor.turn);
+    |}
+    |/* Frees a finished handler's record, which blorp_scope_release_finished has taken out of the acceptor's scope. */
+    |static void blorp_tcp_accepted_release(struct blorp_task *task){
+    |free((struct blorp_tcp_accepted *)task);
+    |}
+    |/* Frees the records of the handlers in the acceptor's scope that their carrier has finished. A handler's work returns
+    |   on the carrier that finishes it right after, before any other turn, so each handler `ended` counts is finished by
+    |   the time the acceptor runs. */
+    |static void blorp_tcp_accepted_free(struct blorp_tcp_serving *serving,struct blorp_scope *handlers){
+    |if(serving->ended==0)return;
+    |blorp_scope_release_finished(handlers,blorp_tcp_accepted_release);
+    |serving->ended=0;
+    |}
+    |/* Parks the acceptor until a handler's end admits another connection. It parks only while `limit` handlers are live,
+    |   at least one, so a handler is always pending work and the carrier never finds every fiber waiting (section 3,
+    |   rule 2). The wait's kind is a join's, which a cancel leaves. */
+    |static void blorp_tcp_accept_admit(struct blorp_tcp_serving *serving){
+    |struct blorp_task *const self=&serving->acceptor;
+    |self->wait=BLORP_TASK_WAIT_JOIN;
+    |serving->admission=blorp_wait_arm(self->fiber);
+    |serving->admitting=1;
+    |blorp_fiber_park(self->fiber);
+    |(void)blorp_wait_outcome(self->fiber,serving->admission);
+    |self->wait=BLORP_TASK_NOT_WAITING;
+    |}
+    |/* The next backoff after `back_off`, 0 before the first. */
+    |static int64_t blorp_tcp_back_off_after(int64_t back_off){
+    |if(back_off==0)return BLORP_TCP_BACK_OFF_FIRST;
+    |if(back_off>BLORP_TCP_BACK_OFF_MOST/2)return BLORP_TCP_BACK_OFF_MOST;
+    |return 2*back_off;
+    |}
+    |/* Starts a handler in `handlers` for the connection a taken accept returned. AGAIN once it is started; BACK_OFF when
+    |   the record cannot be allocated, which closes the connection. */
+    |static enum blorp_tcp_accept_next blorp_tcp_accepted_start(struct blorp_tcp_serving *serving,struct blorp_scope *handlers,int descriptor){
+    |struct blorp_tcp_accepted *const accepted=calloc(1,sizeof *accepted);
+    |if(accepted==NULL){
+    |(void)close(descriptor);
+    |return BLORP_TCP_ACCEPT_BACK_OFF;
+    |}
+    |accepted->serving=serving;
+    |accepted->descriptor=descriptor;
+    |blorp_scope_start(handlers,&accepted->task,blorp_tcp_accepted_run,accepted);
+    |serving->live++;
+    |return BLORP_TCP_ACCEPT_AGAIN;
+    |}
+    |/* The acceptor, on its fiber: until it is cancelled, accepts on the listener and starts a handler for each connection,
+    |   at most `limit` live at once, yielding after each so the handler runs to its first wait, then waits for every
+    |   handler to end. In a cancelled task it accepts nothing (rule 1). */
+    |static void blorp_tcp_acceptor_run(void *argument){
+    |struct blorp_tcp_serving *const serving=argument;
+    |struct blorp_task *const self=&serving->acceptor;
+    |struct blorp_scope handlers;
+    |int64_t back_off=0;
+    |blorp_scope_open(&handlers);
+    |while(!self->cancelled){
+    |blorp_tcp_accepted_free(serving,&handlers);
+    |if(serving->live>=serving->limit){
+    |blorp_tcp_accept_admit(serving);
+    |continue;
+    |}
+    |int descriptor=-1;
+    |enum blorp_tcp_accept_next next=blorp_tcp_accept(serving->listener,&descriptor);
+    |if(next==BLORP_TCP_ACCEPT_EMPTY){
+    |if(blorp_tcp_accept_wait(self,serving->listener)!=BLORP_READINESS_UNKNOWN)continue;
+    |next=BLORP_TCP_ACCEPT_BACK_OFF;
+    |}
+    |if(next==BLORP_TCP_ACCEPT_TAKEN){
+    |next=blorp_tcp_accepted_start(serving,&handlers,descriptor);
+    |if(next==BLORP_TCP_ACCEPT_AGAIN)back_off=0;
+    |}
+    |if(next==BLORP_TCP_ACCEPT_AGAIN){
+    |blorp_task_yield(self);
+    |continue;
+    |}
+    |back_off=blorp_tcp_back_off_after(back_off);
+    |blorp_task_sleep(self,back_off);
+    |}
+    |blorp_scope_wait(&handlers);
+    |blorp_tcp_accepted_free(serving,&handlers);
+    |}
+    |/* tcp.accept_each's C, which emit's job for the handler calls with its trampoline and what the handler borrows, NULL
+    |   when it borrows nothing, and which returns once its acceptor and every handler have ended. */
+    |void blorp_tcp_accept_each(int64_t listener,int64_t limit,void (*handle)(void *job,int64_t descriptor),void *job){
+    |struct blorp_tcp_serving serving={.listener=(int)listener,.limit=limit<1?1:limit,.handle=handle,.job=job};
+    |struct blorp_scope scope;
+    |blorp_scope_open(&scope);
+    |blorp_scope_start(&scope,&serving.acceptor,blorp_tcp_acceptor_run,&serving);
+    |blorp_scope_wait(&scope);
+    |}
+    |

@@ -35,7 +35,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
-| `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes and the operations on a lent socket; the errors are pure | `Network` (the scopes), none (`receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`) |
+| `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (the scopes and `serve_at`), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
 | `glob` | compiled path glob matcher (`Glob`, `GlobError`, `compile`, `matches`, `matches_glob`); an explicit import, not in the prelude | pure | none |
@@ -1393,15 +1393,57 @@ func exchange(connection: Connection, request: String) -> Result[String, String]
         Err(error): Err("cannot receive: ${error}")
 ```
 
-A program calls `ask` inside `allow Network:`. A Blorp program cannot accept
-connections yet; a listener's port can already be connected to, since the system
-completes a connection into the listener's queue.
+A program calls `ask` inside `allow Network:`.
+
+To serve, give `serve_at` a handler. It accepts each connection and runs the
+handler on it in a fiber of its own, at most `limit` handlers at once, and closes
+the connection when the handler returns. A connection beyond the limit waits in
+the listener's queue until a handler ends.
+
+```blorp
+import:
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp: Connection, Received(Chunk), receive, send, serve_at
+    time: seconds
+
+
+-- Sends back the first bytes each client sends.
+func echo(connection: Connection) -> Void:
+    match connection.receive(seconds(5)):
+        Ok(Chunk(data)):
+            sent = connection.send(data, seconds(5))
+            void
+        _:
+            void
+
+
+func main() -> Int:
+    allow Network, Console:
+        match serve_at(LOOPBACK_IPV4, 8080, 100, echo):
+            Ok(_):
+                0
+            Err(error):
+                print_error("cannot serve: ${error}")
+                1
+```
+
+`serve_at` returns once its task is cancelled and every handler has returned, so
+this program serves until it is stopped. To stop serving, make the call that
+opens the listener, here `serve_at`, a branch of a `first:` block, which cancels
+it when another branch finishes. The
+`serve_at` call needs `Network` and whatever the handler needs, as a call of the
+handler would. A failed accept never stops the server: one the system expects,
+such as a client that reset before it was accepted, is retried at once, and one
+that runs out of descriptors or memory is retried after a pause that starts at
+5 ms and doubles to 1 second.
 
 | Function | What it does |
 | --- | --- |
 | `with_connection(address, port, timeout, body, on_error)` | connects, waiting at most `timeout`, and runs `body` with the `Connection` |
 | `with_listener(address, port, body, on_error)` | listens on `port` and runs `body` with the `Listener`; `ANY_IPV4` listens on every IPv4 interface |
 | `with_listener_on_any_port(address, body, on_error)` | the same on a free port the system chooses, which `local_port` reads: the shape for a test |
+| `serve_at(address, port, limit, handler)` | listens on `port` and serves it with `handler`; an `Err` is a `ListenError` |
+| `serve(listener, limit, handler)` | serves a lent `Listener`, as on a port the system chose; a `limit` below 1 is 1 |
 | `receive(connection, timeout)` | waits at most `timeout` for bytes, and returns up to 64 KiB of them |
 | `send(connection, data, timeout)` | sends every byte of `data` within `timeout`, one deadline for the whole send; a send is never cancelled |
 | `finish_sending(connection)` | tells the peer no more bytes will come (a TCP FIN); receiving goes on |

@@ -69,6 +69,7 @@ import:
             ConcurrencyCancelled,
             ConcurrencyFiberMap,
             ConcurrencyFiberEach,
+            TcpAcceptEach,
             DebugLog,
             DebugToString,
             DebugLogLine,
@@ -207,7 +208,7 @@ import:
         native_symbol,
         scheduler_call_runtime
     ../runtime/process: PROCESS_POSIX_PRELUDE
-    ../runtime/scheduler: SCHEDULER_POOL_RUNTIME, SCHEDULER_RUNTIME
+    ../runtime/scheduler: SCHEDULER_POOL_RUNTIME, SCHEDULER_RELEASE_RUNTIME, SCHEDULER_RUNTIME
     ../runtime/string:
         STRING_EQUALS_RUNTIME,
         STRING_SLICE_RUNTIME,
@@ -223,9 +224,11 @@ import:
         NativeListTypes,
         SharedFragment(ClockHelpers, ProcessHelpers, SigpipeGuard, StdoutExit),
         SystemRuntime,
+        TCP_ACCEPT_SHARED,
         SHARED_FRAGMENTS,
         shared_fragment_runtime,
         system_runtime
+    ../runtime/tcp: TCP_ACCEPT_RUNTIME
     ../runtime/thread: THREAD_RUNTIME, THREAD_SIMULATION_RUNTIME
     ../specialize/specialize as specialized:
         CallTarget(
@@ -238,7 +241,8 @@ import:
             FilterElements,
             FiberMap,
             FiberEach,
-            SimulateBody
+            SimulateBody,
+            AcceptEach
         ),
         FiberTasks,
         FunctionInstanceId,
@@ -393,6 +397,12 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                     .append_simulate_job_name(body)
                     .concat("_run")
             )
+        AcceptEach(callback):
+            Some(
+                ""
+                    .append_pool_job_name(ACCEPT_JOB, callback)
+                    .concat("_run")
+            )
         UserFunction(id):
             Some(
                 id
@@ -534,7 +544,7 @@ private pure func c_callable(target: CallTarget, fiber_blocks: Bool) -> Option[S
                 AudioCall(audio):
                     Some(AudioCallNative(DirectAudio(audio)).native_call_symbol(fiber_blocks))
                 -- append_operation writes a conversion as a C cast.
-                ConcurrencyCancelled(_) | StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | DebugLog(_) | DebugToString(_):
+                ConcurrencyCancelled(_) | StringEquals(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | IntegerConvert(_, _) | FloatEquals(_, _) | FloatLessThan(_, _) | BytesToText(_) | StringByteSlice(_) | StringCodepointAt(_) | SystemCall(_, _) | AudioOpenOutput(_) | AudioIsConnected(_) | AudioWaitOutput(_) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
                     None
 
 
@@ -2726,26 +2736,30 @@ private pure func append_pool_job_name(
                 .append_callable_suffix([types.element], types.result)
 
 
--- How a map's or filter's pieces call its callback on the element at
--- `index`: its element and result types, what the job lends the callback
--- besides each element, and the call. A direct callback's job lends it the
--- environment, if its instance takes one, and a closure's job holds the
+-- What a list job's piece or worker passes its callback: the element at
+-- `index` of the job's List.
+private LIST_JOB_ELEMENT: String = "slots->values->values[index]"
+
+
+-- How a job's pieces call its callback on `element`, the C of one element (a
+-- list job's LIST_JOB_ELEMENT, or an accept job's descriptor): its element and
+-- result types, the value the job lends the callback besides each element, by
+-- its member's name and type, and the call. A direct callback's job lends it
+-- the environment, if its instance takes one, and a closure's job holds the
 -- closure, which the piece invokes as InvokeCallable does.
 private record PieceCall {
     element: TypeRef,
     result: TypeRef,
-    lent: LentValue,
+    borrowed: Option[(String, TypeRef)],
     call: String
 }
 
 
 private pure func piece_call(
     callback: MapCallback,
-    functions: List[OwnedFunction],
-    unions: List[ConcreteUnion]
+    element: String,
+    functions: List[OwnedFunction]
 ) -> Result[PieceCall, Diagnostic]:
-    element = "slots->values->values[index]"
-
     -- The element and result types, the borrowed value's slot, and the call.
     called: (TypeRef, TypeRef, Option[(String, TypeRef)], String) ?= match callback:
         ClosureCallback(types):
@@ -2784,9 +2798,7 @@ private pure func piece_call(
                             Err(invalid)
 
     (taken, result, borrowed, call) = called
-    lent ?= borrowed.lent_value(unions)
-
-    Ok({ element = taken, result = result, lent = lent, call = call })
+    Ok({ element = taken, result = result, borrowed = borrowed, call = call })
 
 
 -- The value a job lends its callable beside its arguments: a direct
@@ -2835,7 +2847,8 @@ private pure func append_map_job(
     unions: List[ConcreteUnion]
 ) -> Result[String, Diagnostic]:
     job = "".append_pool_job_name(MAP_JOB, callback)
-    piece ?= callback.piece_call(functions, unions)
+    piece ?= callback.piece_call(LIST_JOB_ELEMENT, functions)
+    lent ?= piece.borrowed.lent_value(unions)
     values ?= "const ".append_type_name(ListType(piece.element), unions, compiler_span())
     results ?= "".append_type_name(ListType(piece.result), unions, compiler_span())
 
@@ -2846,7 +2859,7 @@ private pure func append_map_job(
     allocation = results.list_root_allocation("result", "count")
 
     Ok(
-        "${output}struct ${job}{${values} values;${results} result;${piece.lent.member}};"
+        "${output}struct ${job}{${values} values;${results} result;${lent.member}};"
             .concat(
                 "static void ${job}_piece(void *job,int64_t low,int64_t high){struct ${job} *const slots=job;"
             )
@@ -2854,14 +2867,14 @@ private pure func append_map_job(
                 "for(int64_t index=low;index<high;index++)slots->result->values[index]=${piece.call};}"
             )
             .concat(
-                "static ${results} ${job}_run(${values} values${piece.lent.parameter}){const int64_t count=values->length;"
+                "static ${results} ${job}_run(${values} values${lent.parameter}){const int64_t count=values->length;"
             )
             .concat("if(count==0)return ${empty};")
             .concat(
                 "if((uintmax_t)count>(SIZE_MAX-sizeof *((${results})0))/sizeof ((${results})0)->values[0])abort();"
             )
             .concat(
-                "${allocation}struct ${job} job={.values=values,.result=result${piece.lent.initializer}};"
+                "${allocation}struct ${job} job={.values=values,.result=result${lent.initializer}};"
             )
             .concat(
                 "blorp_join_range(${job}_piece,&job,count);result->length=count;return result;}"
@@ -2908,7 +2921,8 @@ private pure func append_filter_job(
     max_blocks = 1024
 
     job = "".append_pool_job_name(FILTER_JOB, callback)
-    piece ?= callback.piece_call(functions, unions)
+    piece ?= callback.piece_call(LIST_JOB_ELEMENT, functions)
+    lent ?= piece.borrowed.lent_value(unions)
     kept_value ?= "".append_union_value(keep, [], unions, compiler_span())
     key = piece.element.list_element_key()
     values ?= "const ".append_type_name(ListType(piece.element), unions, compiler_span())
@@ -2938,7 +2952,7 @@ private pure func append_filter_job(
     over_elements = "for(int64_t offset=0;offset<length;offset++){const int64_t index=first+offset;"
 
     Ok(
-        "${output}struct ${job}{${values} values;int64_t block_size;int64_t *offsets;unsigned char *flags;${results} result;${piece.lent.member}};"
+        "${output}struct ${job}{${values} values;int64_t block_size;int64_t *offsets;unsigned char *flags;${results} result;${lent.member}};"
             .concat("static void ${job}_keep${over_blocks}int64_t kept=0;${over_elements}")
             .concat(
                 "const unsigned char flag=${piece.call}==${kept_value};slots->flags[index]=flag;kept+=flag;}"
@@ -2952,7 +2966,7 @@ private pure func append_filter_job(
             )
             .concat("slots->result->values[slot++]=element;}}}}")
             .concat(
-                "static ${results} ${job}_run(${values} values${piece.lent.parameter}){const int64_t count=values->length;"
+                "static ${results} ${job}_run(${values} values${lent.parameter}){const int64_t count=values->length;"
             )
             .concat(
                 "if(count==0)return ${empty};const int64_t block_size=(count-1)/${max_blocks}+1;"
@@ -2963,7 +2977,7 @@ private pure func append_filter_job(
                 "int64_t *const offsets=blorp_memory_allocate((size_t)blocks*sizeof(int64_t)+(size_t)count);if(!offsets)abort();"
             )
             .concat(
-                "struct ${job} job={.values=values,.block_size=block_size,.offsets=offsets,.flags=(unsigned char *)(offsets+blocks)${piece.lent.initializer}};"
+                "struct ${job} job={.values=values,.block_size=block_size,.offsets=offsets,.flags=(unsigned char *)(offsets+blocks)${lent.initializer}};"
             )
             .concat("blorp_join_range(${job}_keep,&job,blocks);int64_t kept=0;")
             .concat(
@@ -2996,7 +3010,8 @@ private pure func append_fiber_list_job(
         FIBER_EACH_JOB
 
     job = "".append_pool_job_name(prefix, callback)
-    piece ?= callback.piece_call(functions, unions)
+    piece ?= callback.piece_call(LIST_JOB_ELEMENT, functions)
+    lent ?= piece.borrowed.lent_value(unions)
     values ?= "const ".append_type_name(ListType(piece.element), unions, compiler_span())
 
     result_type ?= if keeps_results:
@@ -3037,7 +3052,7 @@ private pure func append_fiber_list_job(
         "return 0;"
 
     Ok(
-        "${output}struct ${job}{${values} values;${result_field}int64_t next;${piece.lent.member}};"
+        "${output}struct ${job}{${values} values;${result_field}int64_t next;${lent.member}};"
             .concat(
                 "static void ${job}_worker(void *argument){struct ${job} *const slots=argument;"
             )
@@ -3045,10 +3060,10 @@ private pure func append_fiber_list_job(
                 "while(slots->next<slots->values->length){const int64_t index=slots->next;slots->next=index+1;${step}}}"
             )
             .concat(
-                "static ${result_type} ${job}_run(${values} values,int64_t limit${piece.lent.parameter}){const int64_t count=values->length;"
+                "static ${result_type} ${job}_run(${values} values,int64_t limit${lent.parameter}){const int64_t count=values->length;"
             )
             .concat(
-                "if(count==0)return ${empty_return};${setup}struct ${job} job={.values=values${result_init},.next=0${piece.lent.initializer}};"
+                "if(count==0)return ${empty_return};${setup}struct ${job} job={.values=values${result_init},.next=0${lent.initializer}};"
             )
             .concat("int64_t workers=limit<1?1:limit;if(workers>count)workers=count;")
             .concat("if(workers==1){${job}_worker(&job);}else{")
@@ -3148,6 +3163,54 @@ private pure func append_simulate_job(
             )
             .concat("blorp_simulate(seed,${job}_body,&job);return result;}")
     )
+
+
+-- The prefix of tcp.accept_each's job names, which end as a fiber each's do.
+private ACCEPT_JOB: String = "blorp_accept_each_"
+
+
+-- tcp.accept_each's job (NETWORKING_PLAN.md, section 3): a trampoline that
+-- calls the callback on one connection's descriptor, and the run function that
+-- the call names, which hands the trampoline and the job to
+-- blorp_tcp_accept_each. C11 has no empty struct, so a callback that borrows
+-- nothing has no job struct, and the native is given NULL.
+--
+-- Ownership. The call lends what the callback borrows, its environment or its
+-- closure, to the run function, whose frame holds the job, and the trampoline
+-- lends it on to the callback on every connection's fiber, so many fibers
+-- borrow it at once and none releases it. blorp_tcp_accept_each starts each
+-- fiber in a scope that it waits on before it returns, so every borrow ends
+-- before the call does, and the caller, which owns the value, releases it once
+-- after. Each descriptor is the callback's to close.
+private pure func append_accept_job(
+    output: String,
+    callback: MapCallback,
+    functions: List[OwnedFunction],
+    unions: List[ConcreteUnion]
+) -> Result[String, Diagnostic]:
+    job = "".append_pool_job_name(ACCEPT_JOB, callback)
+    descriptor = "descriptor"
+    piece ?= callback.piece_call(descriptor, functions)
+    lent ?= piece.borrowed.lent_value(unions)
+
+    match piece.borrowed:
+        None:
+            Ok(
+                "${output}static void ${job}_handle(void *argument,int64_t ${descriptor}){(void)argument;(void)(${piece.call});}"
+                    .concat("static uint8_t ${job}_run(int64_t listener,int64_t limit){")
+                    .concat("blorp_tcp_accept_each(listener,limit,${job}_handle,NULL);return 0;}")
+            )
+        Some((name, _)):
+            Ok(
+                "${output}struct ${job}{${lent.member}};"
+                    .concat(
+                        "static void ${job}_handle(void *argument,int64_t ${descriptor}){struct ${job} *const slots=argument;(void)(${piece.call});}"
+                    )
+                    .concat(
+                        "static uint8_t ${job}_run(int64_t listener,int64_t limit${lent.parameter}){struct ${job} job={.${name}=${name}};"
+                    )
+                    .concat("blorp_tcp_accept_each(listener,limit,${job}_handle,&job);return 0;}")
+            )
 
 
 private pure func append_value(
@@ -4969,6 +5032,7 @@ private fixed record RuntimeRequirements {
     clock_origin: Bool,
     range_splitter: Bool,
     simulates: Bool,
+    accepts_connections: Bool,
     audio_output: Bool,
     audio_push_frames: Bool
 }
@@ -5010,7 +5074,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
                     match job:
                         BlockFiberJob(block): block.beside.is_some()
-                        FiberMapJob(_) | FiberEachJob(_): False
+                        FiberMapJob(_) | FiberEachJob(_) | AcceptEachJob(_): False
                 )
             ),
         -- simulate runs its body on a scheduler of its own.
@@ -5036,6 +5100,12 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
         simulates = inventory.simulate_jobs
             .is_empty()
             .not(),
+        -- serve's native, whose C only a program that calls serve emits.
+        accepts_connections = inventory.fiber_jobs.any(pure func(job: FiberJob) -> Bool:
+            match job:
+                AcceptEachJob(_): True
+                BlockFiberJob(_) | FiberMapJob(_) | FiberEachJob(_): False
+        ),
         audio_output = False,
         audio_push_frames = False
     }
@@ -5108,8 +5178,9 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 void
             -- Specialization turns a parallel map or filter into a MapElements
             -- or FilterElements call, fiber list operations into FiberMap or
-            -- FiberEach, and simulate into a SimulateBody call.
-            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | DebugLog(_) | DebugToString(_):
+            -- FiberEach, simulate into a SimulateBody call, and tcp.accept_each
+            -- into an AcceptEach call.
+            FloatEquals(_, _) | FloatLessThan(_, _) | ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
                 void
             -- Each takes or returns a Float or Float32, selecting FLOAT_RUNTIME
             -- (<math.h> for direct libm/*f calls, plus Float's helpers) and, for
@@ -5161,7 +5232,7 @@ private pure func called_native(
         IntegerAdd(_) | IntegerSubtract(_) | IntegerMultiply(_) | IntegerDivide(_) | IntegerRemainder(_) | IntegerToString(_) | IntegerConvert(_, _) | IntegerBitwise(_, _) | FloatAdd(_) | FloatSubtract(_) | FloatMultiply(_) | FloatDivide(_) | FloatRemainder(_) | FloatToString(_) | FloatCopySign(_) | FloatEquals(_, _) | FloatLessThan(_, _) | FloatUnary(_, _) | FloatBinary(_, _) | FloatToInt(_) | IntToFloat(_) | FloatConvert(_) | FloatToBits(_) | FloatFromBits(_) | StringConcat | StringAppendInt | StringParseInt(_) | StringParseFloat(_) | StringByteAtUInt8(_) | StringFromCodepoint(_) | StringByteLength | StringByteSlice(_) | StringCodepointLength | StringCodepointSlice | StringCodepointAt(_) | ListRepeat(_) | ListLength(_) | ListGet(_, _) | ListAppend(_) | ListSet(_) | ListConcat(_) | StringEquals(_) | StringToBytes | BytesToText(_) | IntegerEquals(_, _) | IntegerLessThan(_, _) | DebugQuoteString:
             None
         -- Specialization lowers these away, so emission never sees them.
-        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | DebugLog(_) | DebugToString(_):
+        ConcurrencyParallelMap(_) | ConcurrencyParallelFilter(_, _) | ConcurrencySimulate(_) | ConcurrencyFiberMap(_) | ConcurrencyFiberEach(_) | TcpAcceptEach | DebugLog(_) | DebugToString(_):
             None
 
 
@@ -5271,7 +5342,7 @@ private record ProgramInventory {
     -- Each job the pool runs, once, in the walk's order: one list, since the
     -- walk's loop dups and drops every list it carries once per operation.
     pool_jobs: List[PoolJob],
-    -- Each fiber block or fiber list job, once, in the walk's order.
+    -- Each fiber block, fiber list or accept job, once, in the walk's order.
     fiber_jobs: List[FiberJob],
     race_jobs: List[TaskRace],
     -- Each simulate body's job, once, in the walk's order.
@@ -5293,11 +5364,12 @@ private union PoolJob:
 
 
 -- A job the cooperative scheduler runs on fibers: a concurrent: block's tasks,
--- or a concurrently map/each job.
+-- a concurrently map/each job, or serve's accept job.
 private union FiberJob:
     BlockFiberJob(FiberTasks)
     FiberMapJob(MapCallback)
     FiberEachJob(MapCallback)
+    AcceptEachJob(MapCallback)
 
 
 -- `entries` with `entry`, unless one already runs its instance at its type.
@@ -5451,6 +5523,13 @@ private pure func program_inventory(program: OwnershipProgram) -> ProgramInvento
                                                 .not()
                                         ):
                                             simulate_jobs = simulate_jobs.append(body)
+                                    AcceptEach(callback):
+                                        if (
+                                            fiber_jobs
+                                                .contains(AcceptEachJob(callback))
+                                                .not()
+                                        ):
+                                            fiber_jobs = fiber_jobs.append(AcceptEachJob(callback))
                                     UserFunction(_):
                                         void
                             ListSuffixDefinition(_, _):
@@ -6669,7 +6748,9 @@ pure func emit_program(
             ProcessHelpers | ClockHelpers: requirements.fibers
             _: False
 
-        selected: Bool = if requested:
+        accepting = requirements.accepts_connections.and(TCP_ACCEPT_SHARED.contains(shared))
+
+        selected: Bool = if requested.or(accepting):
             True
         else if system.is_empty():
             False
@@ -6695,6 +6776,14 @@ pure func emit_program(
         fragments = fragments.append(
             mock_body_runtime(requirements.fibers, requirements.thread_pool)
         )
+
+    -- tcp.accept_each starts fibers and waits for its listener through the
+    -- scheduler, and frees its finished handlers through
+    -- SCHEDULER_RELEASE_RUNTIME, so both follow it.
+    if requirements.accepts_connections:
+        fragments = fragments
+            .append(SCHEDULER_RELEASE_RUNTIME)
+            .append(TCP_ACCEPT_RUNTIME)
 
     -- print and print_error call SIGPIPE_GUARD_RUNTIME (and print calls
     -- STDOUT_EXIT_RUNTIME), so both follow the shared fragments.
@@ -6784,6 +6873,8 @@ pure func emit_program(
                     "".append_fiber_list_job(callback, True, checked.functions, checked.unions)
                 FiberEachJob(callback):
                     "".append_fiber_list_job(callback, False, checked.functions, checked.unions)
+                AcceptEachJob(callback):
+                    "".append_accept_job(callback, checked.functions, checked.unions)
 
             match emitted:
                 Ok(code): fragments = fragments.append(code)

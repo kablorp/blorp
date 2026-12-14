@@ -12,7 +12,7 @@ import:
     bytes: Bytes, from_list, to_list
     int64: Int methods
     list: List methods
-    network/ip_address: IpAddress
+    network/ip_address: IpAddress, to_ip_address
     time: Duration, to_nanoseconds
 
 
@@ -24,15 +24,15 @@ resource union Listener:
 
 
 ---
-A connected socket and its peer, lent by `with_connection` and closed when the
-body returns.
+A connected socket and its peer, lent by `serve` or `with_connection` and closed
+when the handler or body returns.
 ---
 resource union Connection:
     private Underlying(Socket)
 
 
--- The peer is recorded at connect, so reading it never fails, even after the
--- peer has gone, when getpeername would.
+-- The peer is recorded at accept or connect, so reading it never fails, even
+-- after the peer has gone, when getpeername would.
 private fixed record Socket {
     descriptor: Int,
     address: IpAddress,
@@ -167,6 +167,23 @@ private func native_discard_input(descriptor: Int, nanoseconds: Int) -> Result[V
 
 private func native_local_port(descriptor: Int) -> Result[Int, Int]:
     builtin("tcp.local_port", resource)
+
+
+-- An accepted connection's peer's address, as inet_ntop writes it, and port.
+private func native_peer_address(descriptor: Int) -> Result[String, Int]:
+    builtin("tcp.peer_address", resource)
+
+
+private func native_peer_port(descriptor: Int) -> Result[Int, Int]:
+    builtin("tcp.peer_port", resource)
+
+
+-- serve's scheduler native (NETWORKING_PLAN.md, section 3): accepts on
+-- `listener` and runs `each` on each connection's descriptor in a fiber of its
+-- own, at most `limit` at once. It returns once it is cancelled and every fiber
+-- it started has finished.
+private func native_accept_each(listener: Int, limit: Int, each: (Int) -> Void) -> Void:
+    builtin("tcp.accept_each", scheduler)
 
 
 -- Public so that its test binds it to literal native codes; it is not API for
@@ -355,6 +372,78 @@ func with_connection(
         connect_to(address, port, timeout, body, on_error)
 
 
+---
+Accepts connections on `listener` and runs `handler` on each in a fiber of its own,
+at most `limit` at once (below 1, one). The connection is lent to `handler` and
+closed once `handler` returns. `serve` returns once its task is cancelled and every
+handler has returned. To stop serving, make the call that opens the listener, such
+as `serve_at`, a branch of a `first:` block.
+---
+func serve(listener: Listener, limit: Int, handler: (Connection) -> Void) -> Void:
+    match listener:
+        Listener.Underlying(descriptor):
+            native_accept_each(
+                descriptor,
+                limit,
+                func(accepted: Int) -> Void: lend(accepted, handler)
+            )
+
+
+---
+Listens on `port` of `address` and serves it with `handler`, as `serve` does; an
+`Err` says why it could not listen.
+---
+func serve_at(
+    address: IpAddress,
+    port: Int,
+    limit: Int,
+    handler: (Connection) -> Void
+) -> Result[Void, ListenError]:
+    with_listener(
+        address,
+        port,
+        func(listener: Listener) -> Result[Void, ListenError]: Ok(listener.serve(limit, handler)),
+        same_error
+    )
+
+
+private pure func same_error(error: ListenError) -> ListenError:
+    error
+
+
+-- Runs in the connection's own fiber: the descriptor becomes a Connection only
+-- here, and is closed here, whatever the handler does. The peer is read once,
+-- here, before the handler runs, and recorded in the Socket, so reading it
+-- later never fails (Socket's comment). A peer that reset between accept and
+-- here leaves nothing to read: the connection is closed unserved, as a failed
+-- setup is.
+private func lend(descriptor: Int, handler: (Connection) -> Void) -> Void:
+    match (native_peer_address(descriptor), native_peer_port(descriptor)):
+        (Ok(address), Ok(port)):
+            handler(
+                Connection.Underlying({
+                    descriptor = descriptor,
+                    address = address.accepted_peer(),
+                    port = port
+                })
+            )
+        _:
+            void
+
+    -- Bound as listen_on's close is.
+    closed = native_close(descriptor)
+    void
+
+
+-- The peer's address is inet_ntop's text, which to_ip_address always reads.
+private func accepted_peer(address: String) -> IpAddress:
+    match to_ip_address(address):
+        Some(peer):
+            peer
+        None:
+            fault("tcp.peer_address gave the peer address ${address}, which inet_ntop never writes")
+
+
 private func connect_to(
     address: IpAddress,
     port: Int,
@@ -390,14 +479,14 @@ func local_port(listener: Listener) -> Int:
 
 
 ---
-The address of `connection`'s peer, recorded at connect.
+The address of `connection`'s peer, recorded at accept or connect.
 ---
 func peer_address(connection: Connection) -> IpAddress:
     connection.socket().address
 
 
 ---
-The port of `connection`'s peer, recorded at connect.
+The port of `connection`'s peer, recorded at accept or connect.
 ---
 func peer_port(connection: Connection) -> Int:
     connection.socket().port

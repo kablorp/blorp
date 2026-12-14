@@ -1,0 +1,84 @@
+-- serve's e2e program (test/test_compile/network.brp). It listens on a loopback
+-- port the system chooses, writes `port N` to standard error, which is not
+-- buffered, for fixtures/network/clients.c to read, and serves each connection
+-- in a fiber of its own, two at a time. It answers a connection whose first
+-- receive is `peer` with the peer's address and port, as serve recorded them,
+-- and echoes any other first receive. Its handler captures the `peer` request,
+-- a counted value that every connection's fiber borrows. A line on standard
+-- input ends the other branch of a `first:` block, which cancels the serve, and
+-- the program returns.
+import:
+    bytes: Bytes, to_bytes
+    console/read_line: read_line
+    first: First(Finished, Timeout)
+    network/ip_address: LOOPBACK_IPV4
+    network/tcp:
+        Connection,
+        ListenError,
+        Listener,
+        Received(Chunk),
+        local_port,
+        peer_address,
+        peer_port,
+        receive,
+        send,
+        serve,
+        with_listener_on_any_port
+    time: seconds
+
+
+func answer(connection: Connection, peer_request: Bytes) -> Void:
+    match connection.receive(seconds(5)):
+        Ok(Chunk(data)):
+            reply: Bytes = if data == peer_request:
+                "${connection.peer_address()} ${connection.peer_port()}\n".to_bytes()
+            else:
+                data
+
+            sent = connection.send(reply, seconds(5))
+            void
+        _:
+            void
+
+
+-- Serves two connections at a time on a port the system chooses.
+func serve_two(handler: (Connection) -> Void) -> Result[Void, ListenError]:
+    with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[Void, ListenError]: listener.serve_on(handler),
+        same
+    )
+
+
+func serve_on(listener: Listener, handler: (Connection) -> Void) -> Result[Void, ListenError]:
+    print_error("port ${listener.local_port()}")
+    Ok(listener.serve(2, handler))
+
+
+-- Returns at the first line on standard input, or at its end.
+func stop_on_input() -> Result[Void, ListenError]:
+    line = read_line()
+    Ok(void)
+
+
+pure func same(error: ListenError) -> ListenError:
+    error
+
+
+func main() -> Int:
+    peer_request = "peer\n".to_bytes()
+    handler = func(connection: Connection) -> Void: connection.answer(peer_request)
+
+    allow Network, Console:
+        outcome = first:
+            stop_on_input()
+            serve_two(handler)
+
+        match outcome:
+            Finished(Ok(_)):
+                0
+            Finished(Err(error)):
+                print_error("listen failed: ${error}")
+                1
+            Timeout:
+                1

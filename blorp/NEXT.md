@@ -516,8 +516,12 @@ done.
     bytes over without a copy, and `IpAddress` is `Hashable`. The audit's
     remaining items have owners: FIBERS_PLAN's "Before 5e2", and the plan's
     "Before N3" for N5's.
-  - **Next:** N3 (`serve`) and N4 (`termination`). N3 waits for 5e, 5g
-    and 5k; N4 for 5e, and for N3 only for its e2e test.
+  - **N3a done:** `serve` and `serve_at`, on 5g's `FiberEach` path
+    ("Serve TCP connections with serve and serve_at", 2026-12-14).
+  - **Next:** N4 (`termination`), which 5e's landing unblocked, and N3b:
+    `connection_ceiling` and the ceiling, the fallible fiber create, the
+    capture diagnostic, and the free-port tests, which wait for 5k's
+    designation of `serve` (NW4 (a)).
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.
