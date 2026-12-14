@@ -2329,6 +2329,77 @@ Implemented on `codex/5i-prelude-row` (`f05802848`, based on `land/concurrency-5
   error; every `capture` and `output` case passes on the new label.
 - **Bite:** the old label kept, which that test catches.
 
+#### 5s results (2026-12-13)
+
+Implemented on `codex/5s-capture-switch` (`c06016ad2`, based on
+`land/concurrency-5i-final` `10d0e9944` over `land/concurrency-5h-final`
+`23dcba756` pinning `blorp-seed-5f21337a4db2`):
+
+- **What landed in `c06016ad2`:**
+  - `blorp/standard_library/process.brp`: switched `native_capture` to 5-param
+    `builtin("process.capture_command", Process)` (keeping public
+    `process.capture(cmd)` intact), deleted `NO_TIMEOUT` and `timeout_ms`, and
+    updated internal defect strings to `"process.capture_command replied..."`.
+  - Compiler & runtime cleanup: deleted `ProcessCapture` / `"process.capture"`
+    from `syntax.brp` (`SYSTEM_OPERATIONS`: `50 -> 49`), `builtins.brp`, and
+    `runtime/system.brp`; collapsed `ProcessCaptureSupport` into
+    `ProcessCaptureCommand` and removed the now-unused `lists` parameter from
+    `shared_fragment_runtime` (`system.brp`, `emit.brp`, `system_job_suite.brp`);
+    removed `blorp_process_capture`, 6-arg `blorp_process_capture_cancellable`,
+    `#include <time.h>`, `BLORP_PROCESS_CLOCK`, `blorp_process_now`, and all
+    dead `timeout_ms`/`deadline`/`timed_out` code from `runtime/process.brp`;
+    cleaned stale comments in `scheduler.brp`, `sigpipe.brp`, and `clock.brp`;
+    removed `"\"process.capture\""` from `blorp/grammar.ebnf`.
+  - Tests: added `test_removed_capture_label_is_unknown_in_library_module` in
+    `test_process_natives.brp` (checking exact message, help, span, and
+    `LibraryModule` source); migrated all process native, parser label,
+    `BUILTIN_LABEL_HELP`, specialize/lower/own/verify/emit, runtime
+    (`process_suite.brp`, `process_child.c` with deterministic cancel-pipe
+    probes replacing dead timeout tests), and e2e native-input tests to
+    `"process.capture_command"`.
+- **Line counts (separate, vs `10d0e9944`):**
+  - **Production (`blorp/src/` + `blorp/standard_library/`):** `+33 / -144`
+    (**net `-111`**, ceiling `<= -20`).
+  - **Tests (`blorp/test/`):** `+229 / -219` (**net `+10`**, ceiling `<= +50`).
+  - **Grammar (`blorp/grammar.ebnf`):** `+1 / -1` (**net `0`**).
+- **Official self-compile cost (`blorp/scripts/self-compile-cost 10d0e9944 c06016ad2 --fixed-input candidate --rounds 3 --stage2 --output build/5s-capture-switch/cost`):**
+  *(Uses `--fixed-input candidate` per `blorp/AGENTS.md` because candidate removes the retired `"process.capture"` label that base's `process.brp` used.)*
+  - Host: Apple Silicon `arm64`, macOS `26.7.1`, Apple clang `21.0.0 (clang-2100.3.34.2)`.
+  - **Fixed input (candidate source):**
+    - Allocations: `17,003,290 -> 17,003,290` (**`+0.0000%`**, ceiling `<= +0.01%`), 0 leaked.
+    - Peak heap: `239,809,584 -> 239,808,703` B (**`-0.0004%`**, ceiling `<= +0.01%`).
+    - Instructions (median of 3): `17,055,597,201 -> 17,056,710,266` (**`+0.0065%`**, ceiling `±0.15%`; base `17,051,842,705`, `17,055,597,201`, `17,058,926,865`; candidate `17,072,516,548`, `17,054,366,601`, `17,056,710,266`).
+    - Emitted C: expected DIFFERENT (`e678e969cf349a52` vs `fb7da751cda8a533` — dead timeout runtime C deleted).
+  - **Own source:** allocs `17,011,151 -> 17,003,290` (**`-0.0462%`**), peak
+    `239,925,840 -> 239,808,702` B (**`-0.0488%`**), instructions median of 3
+    `17,048,615,877 -> 17,037,248,209` (**`-0.0667%`**; base `17,048,615,877`,
+    `17,048,280,543`, `17,052,891,734`; candidate `17,031,824,832`,
+    `17,037,248,209`, `17,053,072,144`).
+  - **Stage 2 (fixed input):** allocs `17,003,290 -> 17,003,290` (**`+0.0000%`**),
+    peak `239,808,706 -> 239,808,706` B (**`+0.0000%`**), instructions median of 3
+    `17,048,118,706 -> 17,045,042,742` (**`-0.0180%`**; base `17,050,575,961`,
+    `17,047,875,170`, `17,048,118,706`; candidate `17,056,873,208`,
+    `17,043,659,216`, `17,045,042,742`), **byte-identical C** (`fb7da751cda8a533`).
+- **Validation, bite & reviews:**
+  - **macOS (`c06016ad2`):** `make -C blorp format-check` PASS; `git diff --check`
+    PASS; `make -C blorp test` **5,490 `[PASS]`**, 0 fail, 0 leaks
+    (`build/5s-capture-switch/macos-test-final.log`); `make -C blorp test-runtime-tsan`
+    **97 `[PASS]`**, 0 fail, 0 races (`build/5s-capture-switch/macos-tsan-final.log`).
+  - **Linux CI (`./scripts/ci c06016ad2`, `build/ci/20261214-064057-c06016ad2953-before-77BW`, seed `blorp-seed-5f21337a4db2`):**
+    all three before-landing jobs passed on the first run:
+    - `linux-arm64-clang`: **4,681 `[PASS]`**, 0 fail (`314 s`).
+    - `linux-arm64-gcc`: **4,681 `[PASS]`**, 0 fail (`334 s`).
+    - `tsan`: **97 `[PASS]`**, 0 fail (`209 s`).
+  - **Bite check:** both pre-implementation TDD and post-implementation
+    restoration of `"process.capture"` in `parse.brp` failed
+    `test_removed_capture_label_is_unknown_in_library_module`, passing all 7/7
+    cases in `test_process_natives.brp` once reverted cleanly.
+  - **Reviews:** Two independent pre-commit reviews (code/runtime +
+    ergonomics/docs: 0 blockers; 1 should-fix `shared_fragment_runtime` unused
+    parameter + nits fixed and re-verified). **5s is complete and ready to
+    land** on `codex/5s-capture-switch` / `land/concurrency-5s-final` (on top
+    of `land/concurrency-5i-final`).
+
 **5j. Fibers park during pool work,** if spike S1 says continue. Pool work
 counts as pending, and choice 5 ends. It interacts with 5d's serial check.
 - **Test:** a fiber's map overlaps another fiber's timer.

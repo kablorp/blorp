@@ -50,7 +50,6 @@ PROCESS_HELPERS_RUNTIME: String =
         |#include <sys/types.h>
         |#include <sys/stat.h>
         |#include <sys/wait.h>
-        |#include <time.h>
         |#include <unistd.h>
         |extern char **environ;
         |enum {
@@ -203,30 +202,6 @@ PROCESS_HELPERS_RUNTIME: String =
         |void blorp_process_record_nofile(struct rlimit original) {
         |    blorp_process_original_nofile = original;
         |    blorp_process_restore_nofile = 1;
-        |}
-        |/* A timeout counts only time the host is awake, since no child runs while it sleeps.
-        | * Linux's CLOCK_MONOTONIC stops during suspend; Darwin's keeps counting, and its
-        | * CLOCK_UPTIME_RAW stops. */
-        |#if defined(__APPLE__)
-        |#define BLORP_PROCESS_CLOCK CLOCK_UPTIME_RAW
-        |#else
-        |#define BLORP_PROCESS_CLOCK CLOCK_MONOTONIC
-        |#endif
-        |int blorp_process_now(int64_t *milliseconds) {
-        |    struct timespec now;
-        |    if (clock_gettime(BLORP_PROCESS_CLOCK, &now) != 0) {
-        |        return errno;
-        |    }
-        |    if (now.tv_sec < 0 || (uintmax_t)now.tv_sec > (uintmax_t)(INT64_MAX / 1000)) {
-        |        return EOVERFLOW;
-        |    }
-        |    const int64_t whole = (int64_t)now.tv_sec * 1000;
-        |    const int64_t fraction = now.tv_nsec / 1000000;
-        |    if (whole > INT64_MAX - fraction) {
-        |        return EOVERFLOW;
-        |    }
-        |    *milliseconds = whole + fraction;
-        |    return 0;
         |}
         |int blorp_process_signal(pid_t child, int group) {
         |    int status;
@@ -518,7 +493,7 @@ private CAPTURE_SUPPORT: String =
         |    int broken;
         |};
         |/* Reads once, or with `drain` until the pipe is empty or DRAIN_LIMIT bytes are taken, so a
-        | * writer that never pauses cannot hold the poll loop past its deadline or the final drain
+        | * writer that never pauses cannot hold the poll loop past a cancel or the final drain
         | * open. Returns 0, or the errno of a failed read, and closes the descriptor at end of file.
         | * Growth has no limit of its own: a failed allocation aborts, as it does everywhere. */
         |static int blorp_process_read_available(struct blorp_process_output *output, int drain) {
@@ -622,8 +597,7 @@ private CAPTURE_SUPPORT: String =
         |
 
 
--- Validation, the launch and the poll loop. A timeout below 0 means none; 0
--- times out at once, after validation and before anything starts.
+-- Validation, the launch and the poll loop.
 private CAPTURE_BODY: String =
     raw
         |    const struct blorp_process_strings argument_strings = {arguments->values, arguments->length};
@@ -635,9 +609,6 @@ private CAPTURE_BODY: String =
         |    if (failure != 0) {
         |        *error = failure;
         |        return BLORP_PROCESS_ERROR;
-        |    }
-        |    if (timeout_ms == 0) {
-        |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_CANCELLED, 0), "", 0, "", 0);
         |    }
         |    if (blorp_process_cancelled(cancel)) {
         |        return blorp_process_reply(captured, blorp_process_exit(BLORP_PROCESS_CANCELLED, 0), "", 0, "", 0);
@@ -654,8 +625,7 @@ private CAPTURE_BODY: String =
         |    int stdout_pipe[2] = {-1, -1}, stderr_pipe[2] = {-1, -1}, stdin_pipe[2] = {-1, -1};
         |    int report[2] = {-1, -1};
         |    struct blorp_pipe_guard guard;
-        |    int guarded = 0, timed_out = 0, cancelled = 0, number = 0, status = 0;
-        |    int64_t now = 0, deadline = 0;
+        |    int guarded = 0, cancelled = 0, number = 0, status = 0;
         |    pid_t child = -1;
         |    out.bytes = blorp_memory_allocate(BLORP_PROCESS_READ_CHUNK);
         |    err.bytes = blorp_memory_allocate(BLORP_PROCESS_READ_CHUNK);
@@ -663,13 +633,7 @@ private CAPTURE_BODY: String =
         |        abort();
         |    }
         |    out.capacity = err.capacity = BLORP_PROCESS_READ_CHUNK;
-        |    number = blorp_process_now(&now);
-        |    /* A deadline past the clock's range is no deadline. */
-        |    const int timed = timeout_ms > 0 && timeout_ms <= INT64_MAX - now;
-        |    deadline = timed ? now + timeout_ms : 0;
-        |    if (number == 0) {
-        |        number = blorp_process_pipe(stdout_pipe);
-        |    }
+        |    number = blorp_process_pipe(stdout_pipe);
         |    if (number == 0) {
         |        number = blorp_process_pipe(stderr_pipe);
         |    }
@@ -730,8 +694,8 @@ private CAPTURE_BODY: String =
         |        guarded = 1;
         |        number = blorp_process_write_available(&in);
         |    }
-        |    /* One loop over the three pipes, the exec report and the deadline. It ends when the
-        |     * child has exited; a grandchild may still hold a pipe, so it never waits for the
+        |    /* One loop over the three pipes, the exec report and the cancel descriptor. It ends when
+        |     * the child has exited; a grandchild may still hold a pipe, so it never waits for the
         |     * pipes to close. */
         |    int reported[2] = {0, 0};
         |    size_t received = 0;
@@ -747,9 +711,7 @@ private CAPTURE_BODY: String =
         |                watched++;
         |            }
         |        }
-        |        const int64_t remaining = timed ? deadline - now : BLORP_PROCESS_POLL_MS;
-        |        const int delay = remaining <= 0 ? 0 : remaining < BLORP_PROCESS_POLL_MS ? (int)remaining : BLORP_PROCESS_POLL_MS;
-        |        if (poll(ready, watched, delay) < 0 && errno != EINTR) {
+        |        if (poll(ready, watched, BLORP_PROCESS_POLL_MS) < 0 && errno != EINTR) {
         |            number = errno;
         |            break;
         |        }
@@ -797,11 +759,6 @@ private CAPTURE_BODY: String =
         |            cancelled = 1;
         |            break;
         |        }
-        |        number = blorp_process_now(&now);
-        |        if (number == 0 && !exited && timed && now >= deadline) {
-        |            timed_out = 1;
-        |            break;
-        |        }
         |        if (exited) {
         |            break;
         |        }
@@ -839,14 +796,12 @@ private CAPTURE_BODY: String =
         |    int64_t ended = 0;
         |    if (cancelled) {
         |        ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
-        |    } else if (timed_out) {
-        |        ended = blorp_process_exit(BLORP_PROCESS_CANCELLED, 0);
         |    } else if (WIFSIGNALED(status)) {
         |        ended = blorp_process_exit(BLORP_PROCESS_SIGNALED, WTERMSIG(status));
         |    } else {
         |        ended = blorp_process_exit(BLORP_PROCESS_EXITED, WEXITSTATUS(status));
         |    }
-        |    if (failure == 0 && (timed_out || cancelled || WIFSIGNALED(status))) {
+        |    if (failure == 0 && (cancelled || WIFSIGNALED(status))) {
         |        out.used = blorp_process_complete_length(out.bytes, out.used);
         |        err.used = blorp_process_complete_length(err.bytes, err.used);
         |    }
@@ -868,10 +823,10 @@ private CAPTURE_BODY: String =
         |
 
 
--- Shared by process.capture and process.capture_command (ProcessCaptureSupport):
--- the output/input helpers, reply builder, and cancellable capture core.
--- External linkage so native_jobs.brp and both wrappers can call them.
-pure func process_capture_support_runtime(list_type: String) -> String:
+-- The emitter supplies the String-list C type from its existing typed key.
+-- blorp_process_reply has external linkage so native_jobs.brp's cancelled
+-- launch reply can call it too.
+pure func process_capture_command_runtime(list_type: String) -> String:
     "\n"
         .concat(CAPTURE_SUPPORT)
         .concat(
@@ -886,33 +841,15 @@ pure func process_capture_support_runtime(list_type: String) -> String:
         .concat(list_slot_store("result", "2", "blorp_string_from_bytes(err,(int64_t)err_length)"))
         .concat("\n*captured=result;\nreturn BLORP_PROCESS_OK;\n}\n")
         .concat(
-            "uint8_t blorp_process_capture_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,int64_t timeout_ms,${list_type} *captured,int64_t *error,int cancel){\n"
+            "uint8_t blorp_process_capture_command_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error,int cancel){\n"
         )
         .concat(CAPTURE_BODY)
-
-
-pure func process_capture_wrapper_runtime(list_type: String) -> String:
-    "uint8_t blorp_process_capture(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,int64_t timeout_ms,${list_type} *captured,int64_t *error){\n".concat(
-        "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,timeout_ms,captured,error,-1);\n}\n"
-    )
-
-
-pure func process_capture_command_runtime(list_type: String) -> String:
-    "uint8_t blorp_process_capture_command_cancellable(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error,int cancel){\n"
-        .concat(
-            "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,-1,captured,error,cancel);\n}\n"
-        )
         .concat(
             "uint8_t blorp_process_capture_command(const struct blorp_string *program,${list_type} arguments,${list_type} directory,${list_type} environment,${list_type} input,${list_type} *captured,int64_t *error){\n"
         )
         .concat(
-            "return blorp_process_capture_cancellable(program,arguments,directory,environment,input,-1,captured,error,-1);\n}\n"
+            "return blorp_process_capture_command_cancellable(program,arguments,directory,environment,input,captured,error,-1);\n}\n"
         )
-
-
--- Combined support + process.capture wrapper, for process_suite.brp.
-pure func process_capture_runtime(list_type: String) -> String:
-    process_capture_support_runtime(list_type).concat(process_capture_wrapper_runtime(list_type))
 
 
 -- What run needs beside the launch helpers: the counted swap of the caller's two

@@ -112,9 +112,16 @@ done.
       `land/concurrency-5i-final` (production `+4`, tests `+68`, hello-world
       `+1.65%` allocs / `+1.07%` insns vs `+4%`, own-source `+0.0379%` allocs /
       `+0.0075%` peak / `+0.0651%` insns, byte-identical fixed-input & stage-2
-      C; macOS 5,492/5,492, Linux Clang/GCC 4,683/4,683, TSan 97/97). Remaining
-      in landing 5: 5s (`process.capture` switch) and Spike S1 / 5j (fibers park
-      during pool work).
+      C; macOS 5,492/5,492, Linux Clang/GCC 4,683/4,683, TSan 97/97). 5s
+      (builtin label `process.capture` -> `process.capture_command` switch and
+      deletion of the old label and dead `timeout_ms` runtime code, "5s
+      results") is complete on `codex/5s-capture-switch` /
+      `land/concurrency-5s-final` (production `-111`, tests `+10`, fixed-input
+      `+0.0000%` allocs / `-0.0004%` peak / `+0.0065%` insns, own-source
+      `-0.0462%` allocs / `-0.0667%` insns, byte-identical stage-2 C
+      `fb7da751cda8a533`; bite verified; macOS 5,490/5,490, Linux Clang/GCC
+      4,681/4,681, TSan 97/97). Remaining in landing 5: Spike S1 / 5j (fibers
+      park during pool work).
     - Before landing 6's channels: a decision on the buffered round trip's
       remaining gap. In-place reuse of a uniquely owned record is done
       ([`RECORD_REUSE_PLAN.md`](RECORD_REUSE_PLAN.md), P0 `82c9e024d` and

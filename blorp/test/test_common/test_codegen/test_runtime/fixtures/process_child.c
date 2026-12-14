@@ -13,14 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The sleep probe pretends the host slept an hour before each read of a clock that
- * counts time asleep, so a deadline on such a clock passes at once. */
-enum { SLEEP_SECONDS = 3600 };
-static int host_sleeping = 0;
-static int sleeps = 0;
-static int probe_clock_gettime(clockid_t clock, struct timespec *now);
 /* A child about to exec writes one byte here, so a probe knows its native has forked; the
- * startup-timeout probe also stalls the child there. */
+ * startup-cancel probe also stalls the child there. */
 static int stall_exec = 0;
 static int exec_ready_writer = -1;
 static int probe_execve(const char *path, char *const arguments[], char *const environment[]);
@@ -57,11 +51,9 @@ static int probe_raise(int signal_number);
 #define fork probe_fork
 #define pipe probe_pipe
 #define write probe_write
-#define clock_gettime probe_clock_gettime
 #define raise probe_raise
 #include "process_runtime.c"
 #undef raise
-#undef clock_gettime
 #undef write
 #undef pipe
 #undef fork
@@ -108,21 +100,16 @@ static long milliseconds_since(const struct timespec *started) {
     return elapsed < 0 ? -1 : elapsed;
 }
 
-/* CLOCK_REALTIME counts time asleep everywhere, and so does Darwin's CLOCK_MONOTONIC
- * (clock_gettime(3)); Linux's CLOCK_MONOTONIC stops during suspend (clock_gettime(2)). */
-static int counts_sleep(clockid_t clock) {
-#if defined(__APPLE__)
-    if (clock == CLOCK_MONOTONIC) return 1;
-#endif
-    return clock == CLOCK_REALTIME;
-}
-
-static int probe_clock_gettime(clockid_t clock, struct timespec *now) {
-    const int status = clock_gettime(clock, now);
-    if (status == 0 && host_sleeping && counts_sleep(clock)) {
-        now->tv_sec += (time_t)SLEEP_SECONDS * ++sleeps;
-    }
-    return status;
+/* A pipe neither end of which a child keeps past exec. */
+static int private_pipe(int ends[2]) {
+    if (pipe(ends) != 0) return 0;
+    if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0)
+        return 1;
+    (void)close(ends[0]);
+    (void)close(ends[1]);
+    ends[0] = -1;
+    ends[1] = -1;
+    return 0;
 }
 
 static int probe_pipe(int ends[2]) {
@@ -214,11 +201,12 @@ static struct blorp_l_0_s *strings(int count, const char *const items[]) {
     return list;
 }
 
-/* Runs capture with no directory or environment change. On success `exit` is the
+/* Runs capture_command with no directory or environment change; `cancel` is a
+ * cancel pipe read end, or -1 for an uncancelled call. On success `exit` is the
  * reply's Exit code; on failure `error` is the error code. */
-static uint8_t run_capture(const char *program, int count, const char *const arguments[],
-                           const char *input, size_t input_length, int64_t timeout_ms,
-                           int64_t *exit, int64_t *error) {
+static uint8_t run_capture_cancellable(const char *program, int count, const char *const arguments[],
+                                       const char *input, size_t input_length, int cancel,
+                                       int64_t *exit, int64_t *error) {
     struct blorp_string *program_value = blorp_string_from_bytes(program, (int64_t)strlen(program));
     struct blorp_l_0_s *argument_list = strings(count, arguments);
     struct blorp_l_0_s *none = strings(0, NULL);
@@ -227,8 +215,11 @@ static uint8_t run_capture(const char *program, int count, const char *const arg
     struct blorp_l_0_s *stdin_list = blorp_list_repeat_0_s(text, input == NULL ? 0 : 1);
     blorp_string_release(text);
     struct blorp_l_0_s *reply = NULL;
-    const uint8_t succeeded = blorp_process_capture(program_value, argument_list, none, none,
-                                                    stdin_list, timeout_ms, &reply, error);
+    const uint8_t succeeded = cancel < 0
+        ? blorp_process_capture_command(program_value, argument_list, none, none,
+                                        stdin_list, &reply, error)
+        : blorp_process_capture_command_cancellable(program_value, argument_list, none, none,
+                                                    stdin_list, &reply, error, cancel);
     if (succeeded) {
         *exit = strtoll(reply->values[0]->bytes, NULL, 10);
         blorp_list_drop_0_s(reply);
@@ -238,6 +229,12 @@ static uint8_t run_capture(const char *program, int count, const char *const arg
     blorp_list_drop_0_s(argument_list);
     blorp_string_release(program_value);
     return succeeded;
+}
+
+static uint8_t run_capture(const char *program, int count, const char *const arguments[],
+                           const char *input, size_t input_length,
+                           int64_t *exit, int64_t *error) {
+    return run_capture_cancellable(program, count, arguments, input, input_length, -1, exit, error);
 }
 
 enum { LARGE_INPUT = 1 << 20, INTERRUPT_WAIT_SECONDS = 5 };
@@ -255,7 +252,7 @@ static int capture_signals(const char *program) {
     const char *const arguments[] = {"close-stdin"};
     int64_t exit = -1, error = 0;
     const uint8_t succeeded = run_capture(program, 1, arguments, input, LARGE_INPUT,
-                                          INT64_C(10000), &exit, &error);
+                                          &exit, &error);
     if (sigaction(SIGCHLD, NULL, &after_child) != 0 ||
         pthread_sigmask(SIG_BLOCK, NULL, &after_mask) != 0 || sigpending(&pending) != 0) return 1;
     const int restored = after_child.sa_handler == before_child.sa_handler &&
@@ -268,7 +265,7 @@ static int capture_signals(const char *program) {
         pthread_sigmask(SIG_BLOCK, &pipe_only, NULL) != 0 || raise(SIGPIPE) != 0) return 1;
     broken_writes = 0;
     const uint8_t again = run_capture(program, 1, arguments, input, LARGE_INPUT,
-                                      INT64_C(10000), &exit, &error);
+                                      &exit, &error);
     free(input);
     if (sigpending(&pending) != 0) return 1;
     const int kept = again && exit == 0 && broken_writes > 0 && sigismember(&pending, SIGPIPE) == 1;
@@ -287,7 +284,7 @@ static int capture_sigchld(const char *program) {
     const char *const arguments[] = {"exit", "0"};
     int64_t exit = -1, error = 0;
     const int forks = fork_count;
-    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, &exit, &error);
     if (sigaction(SIGCHLD, &original, NULL) != 0) return 1;
     const int64_t expected = blorp_process_error(-(int64_t)ECHILD, BLORP_PROCESS_LAUNCH_FAILED);
     return !succeeded && error == expected && fork_count == forks ? 0 : 1;
@@ -299,10 +296,10 @@ static int capture_fork_failure(const char *program) {
     const char *const arguments[] = {"exit", "0"};
     int64_t exit = -1, error = 0;
     fork_failure = ENOSPC;
-    const uint8_t unnamed = run_capture(program, 2, arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t unnamed = run_capture(program, 2, arguments, NULL, 0, &exit, &error);
     const int unnamed_ok = !unnamed && error == blorp_process_error(-(int64_t)ENOSPC, BLORP_PROCESS_LAUNCH_FAILED);
     fork_failure = EACCES;
-    const uint8_t named = run_capture(program, 2, arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t named = run_capture(program, 2, arguments, NULL, 0, &exit, &error);
     const int named_ok = !named && error == blorp_process_error(2, BLORP_PROCESS_LAUNCH_FAILED);
     fork_failure = 0;
     return unnamed_ok && named_ok ? 0 : 1;
@@ -315,65 +312,111 @@ static int no_child(void) {
     return waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD;
 }
 
-/* No child remains after a timeout, an exit or a signal; a zero timeout never forks,
- * while a 1 ms timeout (what sub-millisecond Durations round up to) always forks and reaps. */
+struct cancel_trigger {
+    int ready_read;
+    int cancel_write;
+    int acknowledged;
+};
+
+static void *trigger_cancel_when_ready(void *argument) {
+    struct cancel_trigger *trigger = argument;
+    unsigned char byte = 0;
+    ssize_t got;
+    do {
+        got = read(trigger->ready_read, &byte, sizeof byte);
+    } while (got < 0 && errno == EINTR);
+    if (got == (ssize_t)sizeof byte && byte == 1) {
+        trigger->acknowledged = 1;
+        const unsigned char wake = 1;
+        ssize_t written;
+        do {
+            written = write(trigger->cancel_write, &wake, sizeof wake);
+        } while (written < 0 && errno == EINTR);
+    }
+    return NULL;
+}
+
+/* Cancels a capture_command call once its child has reached execve, optionally stalling it there. */
+static uint8_t capture_cancelled_after_exec(const char *program, int count,
+                                            const char *const arguments[], int stall,
+                                            int64_t *exit, int64_t *error, int *acknowledged) {
+    int ready[2] = {-1, -1}, cancel[2] = {-1, -1};
+    if (!private_pipe(ready) || !private_pipe(cancel)) {
+        if (ready[0] >= 0) (void)close(ready[0]);
+        if (ready[1] >= 0) (void)close(ready[1]);
+        return 0;
+    }
+    struct cancel_trigger trigger = {ready[0], cancel[1], 0};
+    exec_ready_writer = ready[1];
+    stall_exec = stall;
+    pthread_t canceller;
+    if (pthread_create(&canceller, NULL, trigger_cancel_when_ready, &trigger) != 0) {
+        stall_exec = 0;
+        exec_ready_writer = -1;
+        (void)close(ready[0]);
+        (void)close(ready[1]);
+        (void)close(cancel[0]);
+        (void)close(cancel[1]);
+        return 0;
+    }
+    const uint8_t succeeded = run_capture_cancellable(program, count, arguments, NULL, 0,
+                                                      cancel[0], exit, error);
+    stall_exec = 0;
+    exec_ready_writer = -1;
+    (void)close(ready[1]);
+    (void)pthread_join(canceller, NULL);
+    (void)close(ready[0]);
+    (void)close(cancel[0]);
+    (void)close(cancel[1]);
+    *acknowledged = trigger.acknowledged;
+    return succeeded;
+}
+
+/* No child remains after a cancel, an exit or a signal; an already-cancelled call never forks. */
 static int capture_reap(const char *program) {
     const char *const pause_arguments[] = {"pause"};
     const char *const exit_arguments[] = {"exit", "0"};
     const char *const signal_arguments[] = {"signal"};
     int64_t exit = -1, error = 0;
-    const uint8_t timed = run_capture(program, 1, pause_arguments, NULL, 0, INT64_C(200), &exit, &error);
-    const int timed_out = timed && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN &&
-        no_child();
-    const uint8_t ended = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    int acknowledged = 0;
+    const uint8_t cancelled_call = capture_cancelled_after_exec(program, 1, pause_arguments, 0,
+                                                                &exit, &error, &acknowledged);
+    const int cancelled = cancelled_call && acknowledged &&
+        exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN && no_child();
+    const uint8_t ended = run_capture(program, 2, exit_arguments, NULL, 0, &exit, &error);
     const int exited = ended && exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN && no_child();
-    const uint8_t killed = run_capture(program, 1, signal_arguments, NULL, 0, INT64_C(10000), &exit,
-                                       &error);
+    const uint8_t killed = run_capture(program, 1, signal_arguments, NULL, 0, &exit, &error);
     const int signaled = killed && exit == BLORP_PROCESS_SIGNALED * BLORP_PROCESS_EXIT_SPAN + SIGTERM &&
         no_child();
+    int cancel[2] = {-1, -1};
+    if (!private_pipe(cancel)) return 1;
+    const unsigned char wake = 1;
+    if (write(cancel[1], &wake, sizeof wake) != (ssize_t)sizeof wake) {
+        (void)close(cancel[0]);
+        (void)close(cancel[1]);
+        return 1;
+    }
     const int forks = fork_count;
-    const uint8_t at_once = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(0), &exit, &error);
+    const uint8_t at_once = run_capture_cancellable(program, 2, exit_arguments, NULL, 0,
+                                                    cancel[0], &exit, &error);
+    (void)close(cancel[0]);
+    (void)close(cancel[1]);
     const int unstarted = at_once && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN &&
-        fork_count == forks;
-    exit = -1;
-    error = 0;
-    const uint8_t one_ms = run_capture(program, 2, exit_arguments, NULL, 0, INT64_C(1), &exit, &error);
-    const int one_ms_launched = one_ms &&
-        (exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN ||
-         exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN) &&
-        fork_count == forks + 1 && no_child();
-    return timed_out && exited && signaled && unstarted && one_ms_launched ? 0 : 1;
+        fork_count == forks && no_child();
+    return cancelled && exited && signaled && unstarted ? 0 : 1;
 }
 
-/* A child stalled before exec has neither exec'd nor written its report: the deadline
- * covers startup, so the call times out and the child is killed and reaped. The stall
- * writes one byte first, so the probe knows the child reached exec. */
+/* A child stalled before exec has neither exec'd nor written its report: cancelling
+ * covers startup, so the child is killed and reaped. The stall writes one byte first,
+ * so the probe knows the child reached exec before triggering cancel. */
 static int capture_startup(const char *program) {
-    int ready[2] = {-1, -1};
-    if (pipe(ready) != 0 || fcntl(ready[0], F_SETFL, O_NONBLOCK) != 0) return 1;
-    exec_ready_writer = ready[1];
-    stall_exec = 1;
     const char *const arguments[] = {"exit", "0"};
     int64_t exit = -1, error = 0;
-    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, INT64_C(1000), &exit, &error);
-    stall_exec = 0;
-    exec_ready_writer = -1;
-    unsigned char byte = 0;
-    const int acknowledged = read(ready[0], &byte, sizeof byte) == (ssize_t)sizeof byte && byte == 1;
-    if (close(ready[0]) != 0 || close(ready[1]) != 0) return 1;
+    int acknowledged = 0;
+    const uint8_t succeeded = capture_cancelled_after_exec(program, 2, arguments, 1,
+                                                           &exit, &error, &acknowledged);
     return succeeded && exit == BLORP_PROCESS_CANCELLED * BLORP_PROCESS_EXIT_SPAN && acknowledged &&
         no_child() ? 0 : 1;
-}
-
-/* A host asleep through a capture does not use up its timeout: no child runs then, so the
- * deadline counts only time awake, and a quick child exits normally. */
-static int capture_asleep(const char *program) {
-    const char *const arguments[] = {"exit", "0"};
-    int64_t exit = -1, error = 0;
-    host_sleeping = 1;
-    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, INT64_C(10000), &exit, &error);
-    host_sleeping = 0;
-    return succeeded && exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN ? 0 : 1;
 }
 
 /* With stdin, stdout and stderr closed, each descriptor capture opens would take one of
@@ -393,8 +436,8 @@ static int capture_closed_stdio(const char *program) {
     struct blorp_l_0_s *none = strings(0, NULL);
     struct blorp_l_0_s *reply = NULL;
     int64_t error = 0;
-    const uint8_t succeeded = blorp_process_capture(program_value, argument_list, none, none, none,
-                                                    INT64_C(10000), &reply, &error);
+    const uint8_t succeeded = blorp_process_capture_command(program_value, argument_list, none, none,
+                                                            none, &reply, &error);
     for (int index = 0; index < 3; index++) {
         if (dup2(saved[index], index) < 0 || close(saved[index]) != 0) return 1;
     }
@@ -414,14 +457,14 @@ static int capture_group_race(const char *program) {
     const char *const arguments[] = {"group-leader"};
     int64_t exit = -1, error = 0;
     lose_group_race = 1;
-    const uint8_t succeeded = run_capture(program, 1, arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t succeeded = run_capture(program, 1, arguments, NULL, 0, &exit, &error);
     lose_group_race = 0;
     return succeeded && exit == BLORP_PROCESS_EXITED * BLORP_PROCESS_EXIT_SPAN ? 0 : 1;
 }
 
-/* A stray process holds the exec report's write end open for STRAY_LIFETIME_SECONDS. The
- * timeout is the bound: capture must return once its own child has exited, long before
- * the stray does, and with the child's own outcome. */
+/* A stray process holds the exec report's write end open for STRAY_LIFETIME_SECONDS.
+ * capture must return once its own child has exited, long before the stray does,
+ * and with the child's own outcome. */
 static int capture_stray_report_holder(const char *program) {
     const char *const arguments[] = {"exit", "0"};
     int64_t exit = -1, error = 0;
@@ -429,7 +472,7 @@ static int capture_stray_report_holder(const char *program) {
     pipes_until_stray = 3;
     struct timespec started, ended;
     if (clock_gettime(CLOCK_MONOTONIC, &started) != 0) return 1;
-    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t succeeded = run_capture(program, 2, arguments, NULL, 0, &exit, &error);
     if (clock_gettime(CLOCK_MONOTONIC, &ended) != 0) return 1;
     pipes_until_stray = 0;
     int status = 0;
@@ -456,7 +499,7 @@ static void capture_call_run(struct capture_call *call) {
     struct timespec started;
     if (clock_gettime(CLOCK_MONOTONIC, &started) != 0) return;
     call->succeeded = run_capture(call->program, call->count, call->arguments, call->input,
-                                  call->input == NULL ? 0 : strlen(call->input), INT64_C(10000),
+                                  call->input == NULL ? 0 : strlen(call->input),
                                   &call->exit, &call->error);
     call->elapsed_ms = milliseconds_since(&started);
 }
@@ -776,12 +819,6 @@ static void *run_on_thread(void *argument) {
     return NULL;
 }
 
-/* A pipe neither end of which a child keeps past exec. */
-static int private_pipe(int ends[2]) {
-    return pipe(ends) == 0 && fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 &&
-           fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0;
-}
-
 /* A pipe whose read end a child keeps past exec, to wait on. The write end stays here, so
  * the child reads the end of input once this process writes or goes. */
 static int release_pipe(int ends[2]) {
@@ -880,7 +917,7 @@ static int capture_while_running(const char *program, void (*caller)(int), int f
     struct waiting_run waiting;
     const int set = set_interrupts(caller);
     const int ready = start_waiting_run(&waiting, program);
-    const uint8_t captured = run_capture(program, 1, observe, NULL, 0, INT64_C(10000), &exit, &error);
+    const uint8_t captured = run_capture(program, 1, observe, NULL, 0, &exit, &error);
     const int waited = finish_waiting_run(&waiting, found);
     return set && ready && captured && exit == RUN_EXITED(found) && waited && interrupts_are(disposition);
 }
@@ -1270,7 +1307,6 @@ static int child_case(int argc, char **argv) {
         if (strcmp(argv[1], "capture-reap") == 0) return capture_reap(argv[2]);
         if (strcmp(argv[1], "capture-fork-failure") == 0) return capture_fork_failure(argv[2]);
         if (strcmp(argv[1], "capture-startup") == 0) return capture_startup(argv[2]);
-        if (strcmp(argv[1], "capture-asleep") == 0) return capture_asleep(argv[2]);
         if (strcmp(argv[1], "capture-closed-stdio") == 0) return capture_closed_stdio(argv[2]);
         if (strcmp(argv[1], "capture-group-race") == 0) return capture_group_race(argv[2]);
         if (strcmp(argv[1], "capture-stray-report") == 0) return capture_stray_report_holder(argv[2]);
