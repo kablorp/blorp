@@ -241,7 +241,8 @@ Duration counted from program start, `sleep(duration)` and
 `terminal.brp`, beside `run`, has terminal input: `with_raw_mode(body, on_error)`,
 `with_alternate_screen(body, on_error)` and `with_screen_modes(modes, body, on_error)`
 lend a `Terminal`, which `read_input(terminal, timeout)` takes and answers with a
-`TerminalInput`, and `terminal_size()` reads the window as a `TerminalSize`;
+`TerminalInput` (and may run directly as the single lent-resource call in a
+`first:` branch), and `terminal_size()` reads the window as a `TerminalSize`;
 entry's failure is a `TerminalError`. `ScreenModes` (`PLAIN_SCREEN_MODES`)
 selects `MouseMode` (`Off`, `Clicks`, `Drags`, `Motion`), `bracketed_paste` and
 `focus`. See [Terminal input](../README.md#terminal-input). Its entry and query
@@ -265,7 +266,8 @@ parameter `0`, the parameters (attributes, foreground, background) and `m`. Whet
 the terminal supports colour is not detected here.
 
 `keys.brp` decodes the bytes `read_input` returns. `read_events(terminal, decoder,
-timeout)` makes one `read_input` call and returns a `DecodedEvents` record of
+timeout)` makes one `read_input` call (and may run directly as the single
+lent-resource call in a `first:` branch) and returns a `DecodedEvents` record of
 `events` (a `List[TerminalEvent]`) and the `decoder` for the next call;
 `new_decoder()`, `decode(decoder, input, waited)` and `read_deadline(decoder,
 timeout)` are its pure parts. `KeyDecoder` has two private variants, an
@@ -948,7 +950,9 @@ Import `first: First(Finished, Timeout)` in each module that writes a `first:`
 block. `First[t]` is `Finished(t)` when a branch wins, or `Timeout` when the
 deadline wins or the enclosing task is cancelled. The block cancels and joins
 its losing branches before returning; a deadline chooses the result, and
-does not promise that cleanup is finished at that instant. The main
+does not promise that cleanup is finished at that instant. A branch may capture
+a lent `Terminal` for at most one direct call to `terminal.read_input` or
+`keys.read_events`, outside any loop, with pure surrounding evaluation. The main
 [language reference](../README.md#waiting-for-the-first-result) owns the
 block's syntax, capture rules and permissions.
 

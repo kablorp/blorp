@@ -1606,6 +1606,113 @@ static int cancelled_launch_handed_admission(void) {
     return blorp_memory_finish(0);
 }
 
+/* Pre-cancelled read_input yields and returns BLORP_BLOCKING_CANCELLED without running a helper, whether admission is
+ * free or held (FIBERS_PLAN.md, 5k). */
+static void input_after_cancel(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_input(&self->task, &job) == BLORP_BLOCKING_CANCELLED);
+    if (self->argument != NULL) set_released(1);
+}
+static int input_when_cancelled(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    struct racer free_two[2] = {{.work = finish_at_once}, {.work = input_after_cancel}};
+    struct race_run free_run = {.racers = free_two, .count = 2};
+    run_race(&free_run);
+    assert(free_run.result == 0 && free_two[1].cancelled && !atomic_load(&waiter_ran));
+    assert(blorp_admission.holder == NULL && all_idle());
+    struct racer held_two[2] = {{.work = finish_at_once}, {.work = input_after_cancel, .argument = &held_two[1]}};
+    struct race_run held_run = {.racers = held_two, .count = 2};
+    race_beside_holder(&held_run);
+    assert(held_run.result == 0 && held_two[1].cancelled && !atomic_load(&waiter_ran));
+    return blorp_memory_finish(0);
+}
+
+/* A read_input granted admission in the same pass as cancellation passes admission on without starting a helper. */
+static void input_behind_holder(struct racer *self) {
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    *(int64_t *)self->argument = blorp_task_run_console_input(&self->task, &job);
+}
+static int cancelled_input_handed_admission(void) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    int64_t outcome = -1;
+    struct racer two[2] = {{.work = input_behind_holder, .argument = &outcome},
+                           {.work = claim_as_launch_admitted, .argument = &two[0]}};
+    struct race_run run = {.racers = two, .count = 2};
+    struct blorp_task holder, racing, follower;
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &holder, hold_admission, &holder);
+    blorp_scope_start(&scope, &racing, run_race, &run);
+    blorp_scope_start(&scope, &follower, follow_after_launch, &follower);
+    blorp_scope_wait(&scope);
+    assert(run.result == 1 && outcome == BLORP_BLOCKING_CANCELLED && !atomic_load(&waiter_ran));
+    assert(atomic_load(&follower_ran) && two[0].cancelled);
+    assert(blorp_admission.holder == NULL && blorp_admission.waiting.head == NULL && all_idle());
+    return blorp_memory_finish(0);
+}
+
+/* An outer read_input in BLORP_TASK_WAIT_INPUT_FINISH keeps console admission across nested simulate: non-console
+ * simulate completes normally, while nested simulate attempting console I/O triggers the deadlock check cleanly. */
+static void hold_input_admission(void *argument) {
+    struct blorp_task *const self = argument;
+    holder_job = (struct blorp_blocking_job){.run = held_until_released, .kind = BLORP_JOB_CANCELLABLE};
+    assert(blorp_task_run_console_input(self, &holder_job) == BLORP_BLOCKING_COMPLETED);
+    assert(blorp_admission.holder == self && self->wait == BLORP_TASK_WAIT_INPUT_FINISH);
+    blorp_task_release_console_admission(self);
+    holder_done = 1;
+}
+static void simulate_while_input_finishes(void *argument) {
+    struct blorp_task *const holder = argument;
+    struct blorp_task *const self = blorp_task_current();
+    assert(blorp_admission.holder == holder && holder->wait == BLORP_TASK_WAIT_INPUT_JOB);
+    set_released(1);
+    while (holder->wait != BLORP_TASK_WAIT_INPUT_FINISH) blorp_task_sleep(self, 0);
+    assert(blorp_admission.holder == holder && holder->scope->scheduler->deferred_holder == NULL);
+}
+static void simulate_without_console(void *argument) {
+    struct blorp_task *const holder = argument;
+    struct blorp_task *const self = blorp_task_current();
+    assert(blorp_admission.holder == holder && holder->wait == BLORP_TASK_WAIT_INPUT_FINISH);
+    assert(holder->scope->scheduler->deferred_holder == NULL);
+    blorp_task_sleep(self, 0);
+    assert(blorp_admission.holder == holder && holder->scope->scheduler->deferred_holder == NULL);
+}
+static void simulate_console_read(void *argument) {
+    (void)argument;
+    struct blorp_task *const self = blorp_task_current();
+    struct blorp_blocking_job job = {.run = note_waiter_ran, .kind = BLORP_JOB_CANCELLABLE};
+    (void)blorp_task_run_console_read(self, &job);
+}
+struct input_simulate_caller {
+    struct blorp_task *holder;
+    int deadlock;
+};
+static void call_simulate_during_input(void *argument) {
+    struct input_simulate_caller *const caller = argument;
+    struct blorp_task *const self = blorp_task_current();
+    while (caller->holder->wait != BLORP_TASK_WAIT_INPUT_JOB) blorp_task_sleep(self, 0);
+    blorp_simulate(0, simulate_while_input_finishes, caller->holder);
+    assert(blorp_admission.holder == caller->holder && caller->holder->wait == BLORP_TASK_WAIT_INPUT_FINISH);
+    if (caller->deadlock) blorp_simulate(1, simulate_console_read, NULL);
+    else blorp_simulate(1, simulate_without_console, caller->holder);
+}
+static int input_finish_across_simulate(int deadlock) {
+    alarm(ALARM_SECONDS);
+    blorp_blocking_start();
+    static struct blorp_task holder, caller;
+    static struct input_simulate_caller args;
+    args = (struct input_simulate_caller){.holder = &holder, .deadlock = deadlock};
+    struct blorp_scope scope;
+    blorp_scope_open(&scope);
+    blorp_scope_start(&scope, &holder, hold_input_admission, &holder);
+    blorp_scope_start(&scope, &caller, call_simulate_during_input, &args);
+    blorp_scope_wait(&scope);
+    assert(holder_done && blorp_admission.holder == NULL && all_idle());
+    return blorp_memory_finish(0);
+}
+
 /* ---- refusals under simulate ------------------------------------------------------------------- */
 
 /* A simulated task that waits on nothing stops the program while an outer job is in flight: the nested loop neither
@@ -1789,6 +1896,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "launch_when_cancelled") == 0) return launch_when_cancelled();
     if (strcmp(mode, "withdrawn_console_holder") == 0) return withdrawn_console_holder();
     if (strcmp(mode, "cancelled_launch_handed_admission") == 0) return cancelled_launch_handed_admission();
+    if (strcmp(mode, "input_when_cancelled") == 0) return input_when_cancelled();
+    if (strcmp(mode, "cancelled_input_handed_admission") == 0) return cancelled_input_handed_admission();
+    if (strcmp(mode, "input_finish_across_simulate") == 0) return input_finish_across_simulate(0);
     if (strcmp(mode, "late_loser") == 0) return late_loser(0);
     if (strcmp(mode, "late_console_read") == 0) return late_loser(1);
     if (strcmp(mode, "cancelled_read_held") == 0) return cancelled_read_held(0);
@@ -1858,6 +1968,8 @@ int main(int argc, char **argv) {
         run_in_scope(&task, claim_without_race, &task);
     } else if (strcmp(mode, "wait_out_of_order") == 0) {
         run_in_scope(&task, wait_outer_first, NULL);
+    } else if (strcmp(mode, "input_finish_simulate_console_deadlock") == 0) {
+        (void)input_finish_across_simulate(1);
     } else if (strcmp(mode, "simulate_off_fiber_live") == 0) {
         /* simulate off a fiber while an outermost scope's fiber is live: choice 1's check. */
         blorp_scope_open(&scope);

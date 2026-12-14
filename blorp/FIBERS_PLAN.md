@@ -2282,6 +2282,401 @@ terminal.
   each accepted connection in its own fiber under a bound, waits for
   networking.
 
+#### 5k Soundness Addendum (2026-12-13, Revision 2 — approved by soundness & ergonomics reviews)
+
+This addendum specifies the static and runtime rules for 5k and proves them
+against every guarantee that concurrency decision 6 ("no resources in concurrent
+tasks") protects.
+
+**1. Exact designation by path (no body inference, no user marker).**
+Following Decision 11 (`first_home`) and `NETWORKING_PLAN.md` §4 (`:649-654`),
+`load.brp` designates standard-library modules by exact normalized library-root
+path into `ParsedAssembly` (`assemble.brp`) **only when `home.role == LibraryModule`**
+(so compiling `terminal.brp` or `keys.brp` directly as a user root module is not
+an error, and user lookalike `./terminal.brp` or `./keys.brp` modules never
+qualify). `check` resolves the exact `FunctionId`s by filtering
+`inventory_functions()` on `row.role == FreeFunctionBody`,
+`row.declaration.module == home`, `row.declaration.visibility == Public`, and
+exact `row.declaration.function_name.id`:
+- `terminal.read_input` (`standard_library/terminal.brp`)
+- `keys.read_events` (`standard_library/keys.brp`, designed as a single-read
+  pure-decoder wrapper for 5k in `TUI_PLAN.md:130-144`)
+
+Because direct calls (`read_input(t, d)`), UFCS calls (`t.read_input(d)`),
+and module-aliased calls (`import: terminal as term` → `term.read_input(t, d)`)
+all resolve to the same `UserFunction(id, _)` target in `check`, the rule is
+invariant to call syntax. No syntax marker is exposed to users or library
+authors, and `check` infers nothing from arbitrary function bodies. Every other
+resource operation stays refused, including `files/write.write_all`,
+`files/read.read_chunk`, `network/tcp.receive`, `send`, `finish_sending`,
+`discard_input`, `local_port`, `packages/audio` operations, and all
+user-defined functions taking a resource.
+*(Extension bar for N3: `network/tcp.brp:serve` is not on `main` yet; when N3
+adds it under NW4(a), N3 plugs `network/tcp.brp` into the same designation
+table alongside mutual-exclusion enforcement for `Listener`, since `serve` is
+not serialized by console admission.)*
+
+**2. Static admission rule (in `check/resource_scopes.brp`, `RaceTasks` only).**
+Decision 6 stays unchanged for every non-`first:` task (`concurrent:` blocks
+and `concurrently` callbacks). Inside `admit_call`, `RaceTasks` uses a
+dedicated `admit_race_task` helper (leaving `admit_closure` untouched for
+`WrittenLambda`, so an outer `WrittenLambda` that wraps a `first:` using a
+captured resource still returns `Ok(True)` and stays `scoped`). `admit_race_task`
+walks **both `lambda.statements` and `lambda.body`** (because `bodies.brp`'s
+`normalize_void_body` moves `Void`-returning branch expressions into
+`lambda.statements` before `admit_resource_body` runs) and walks `If`/`Match`
+arm statements and `PermissionScope`/`ScopedStatements` transparently.
+
+Inside a `first:` branch (`RaceTasks`), conditions are checked in strict
+precedence order:
+1. **No `scoped` callable capture:** `captures.index_of(True)` is checked
+   independently of resource captures and rejected with `TaskScopedCallable`
+   (matching `concurrent:`).
+   *(Fast path: if the branch captures no resource under `admission.viewed`,
+   `admit_lambda` runs unchanged with zero overhead on non-resource races.)*
+2. **Direct call-argument use only:** every captured resource (under
+   `admission.viewed`) appears *only* as a direct
+   `ValueOperand(ReadCapture(id))` of a call expression—never in a
+   list/record/tuple construction, local binding (`t = terminal`), `match`
+   scrutinee, bare return, nested `WrittenLambda` capture, or nested
+   `concurrent:`/`first:` capture. Violations report `TaskResource` at the
+   offending `ReadCapture`'s `value.span`.
+3. **Designated callee on every resource call (checked before loop/count):**
+   every call receiving a captured resource targets a designated race-safe
+   `UserFunction` (`terminal.read_input` or `keys.read_events`).
+4. **No loops around a resource call, and at most one resource call:**
+   - *(4a, loop check)* No call receiving a captured resource may appear inside
+     a `RunWhile` (condition or body) or `RunFor` body (a `RunFor` iterable
+     evaluates once before the loop and is not inside the loop). Pure loops
+     that do not touch a captured resource remain allowed.
+   - *(4b, single-call check)* Counting all call sites across the entire branch
+     AST (including across `if`/`match` arms and arm statements), at most one
+     call may receive a resource argument.
+5. **Pure surrounding evaluation:** every call or block in the branch outside
+   that single designated call—all of its other arguments and every enclosing
+   wrapper (e.g. `Key(terminal.read_input(seconds(60)))`, pure operators like
+   `+`/`==`/`to_string`, record/tuple literals, pure helpers, pure `if`/`match`
+   over the result, `allow` blocks)—must be **pure**, matching
+   `check_debug_log_target` (`expressions.brp:5607-5671`):
+   - `UserFunction(id, _)`: allowed iff `accepted.signature.purity == Pure`.
+     *(Note: `debug.log` is `Pure`, cannot yield, and only writes stderr in
+     debug builds.)*
+   - `TraitMethod(method)`: allowed iff `method_id_contract(..., traits)` has
+     `purity == Pure` (`trait_table` from `bodies.brp:4867` is threaded into
+     `admit_resource_body`).
+   - `CallableParameter(param)` / `ValueCall(callee)`: allowed iff the callable
+     type is not `CallableType(Impure, _, _)` (with `callee` also walked).
+   - `RuntimeFunction(op)`: allowed iff
+     `op.runtime_effect().effect_purity() == Pure` and `op` is not a pool-work
+     operation (`ConcurrencyParallelMap` / `ConcurrencyParallelFilter`).
+   - `RunTask(_)` / `JoinTasks(_, _)` / `StartFibers(_)` / `RaceTasks(_)`:
+     always refused in a lent-resource `first:` branch (no nested `concurrent:`
+     or `first:` blocks).
+6. **Standard lambda scope checks still hold:** `admit_lambda` continues to
+   enforce `ResourceResult` (no returning a resource), `ResourceStorage`,
+   `ResourceInferredType`, and no returning of `scoped` callables.
+
+*Trait-default second walk (`admission.lent_self`):* `admit_race_task` applies
+the exact same six conditions under `admission.lent_self = Some(lent)` using
+`admission.viewed`. Thus a trait default whose `first:` captures only a concrete
+`Terminal` (not `self`) passes Walk 1 and still passes Walk 2 when inherited by
+another resource (`Reader`), avoiding an `UnlentRejection` compiler fault.
+Whenever a branch that passed Walk 1 (`lent_self == None`) fails Conditions
+2–5 in Walk 2 (`lent_self == Some(lent)`), `Self` (`lent.resource_type`) is
+necessarily the newly lent resource causing the failure, so `admit_race_task`
+returns `MisusedResource(lent.resource_type, ResourceTaskCapture)` at the
+offending span, which `as_lent_default` cleanly wraps in `InheritedDefault`.
+
+**3. Soundness proof against decision 6's three obligations (plus runtime fixes).**
+- **Lender outlives every branch:** Every resource originates from a `with_*`
+  scope (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`) that
+  lends it to a `scoped` callback and tears down (`native_leave`) only after
+  that callback returns. `resource_scopes.brp` prevents resources and `scoped`
+  callables from escaping that callback. `first:` is synchronous: `blorp_race_wait`
+  cancels all losing branches and joins every branch fiber before `first:`
+  returns, and Blorp has no `detach` or unwinding. Therefore every branch
+  finishes before its enclosing function/lambda can return to the lender.
+- **No unsynchronized concurrent access to one resource (and `simulate` fix):**
+  Both `terminal.read_input` and `keys.read_events` invoke `TerminalReadInput`
+  (`ConsoleRead(NothingYetByte)`), which is serialized by process-wide console
+  admission (`blorp_admission`, `scheduler.brp`) and holds admission across
+  `BLORP_TASK_WAIT_INPUT_FINISH` until `blorp_terminal_read_input_discard`
+  finishes (`native_jobs.brp`, 5f). Two `first:` branches on the same
+  `Terminal` (or a `first:` branch racing alongside another task's `read_line`,
+  `read_exact`, or `terminal.run`) are strictly ordered one at a time and never
+  race on `blorp_console_input` or the console line lock.
+  - *Required runtime fix (nested `simulate` + `BLORP_TASK_WAIT_INPUT_FINISH`):*
+    `blorp_root_wait` (`scheduler.brp:865`) and `blorp_admission_job_done`
+    (`scheduler.brp:437-441`) must **not** defer a `BLORP_TASK_WAIT_INPUT_FINISH`
+    holder into `deferred_holder` / clear `blorp_admission.holder`: uncommitted
+    stdin bytes live on the outer fiber's stack until its discard check runs,
+    so allowing a nested `simulate` to take console admission in between would
+    read later bytes ahead of the outer discard and reorder stdin. Keeping
+    `blorp_admission.holder = task` lets nested `simulate` without console I/O
+    run normally, while nested `simulate` attempting real stdin I/O against
+    uncommitted outer `read_input` bytes triggers the scheduler's deadlock
+    diagnostic cleanly (`holder_in_flight == 0`) instead of reordering stdin.
+- **A losing call consumes and produces nothing (and pre-cancelled `read_input` fix):**
+  - *Required runtime fix (cancelled `read_input` must not submit a helper):*
+    Unlike `read_line` (which delivers an already-buffered line on cancel by
+    decision 6), `read_input` never delivers input when cancelled, and its
+    helper calls `blorp_console_flush_stream(stdout)` (`console.brp:372`)
+    before checking `cancel` (`console.brp:379`). Therefore:
+    1. `blorp_task_run_console_input` (`scheduler.brp:794-798`) must match
+       `blorp_task_run_console_launch`: when `self->cancelled`, unconditionally
+       yield and return `BLORP_BLOCKING_CANCELLED` without taking admission or
+       submitting a helper.
+    2. `blorp_task_run_console_job` (`scheduler.brp:768`) must guard
+       `(admission == BLORP_TASK_WAIT_LAUNCH_ADMISSION || wait_kind == BLORP_TASK_WAIT_INPUT_JOB) && self->cancelled`
+       so a `read_input` handed admission in the same pass as cancellation
+       passes admission on without submitting a helper.
+  - *Cancelled before helper runs* (pre-cancelled, admission-cancelled, or
+    withdrawn from the blocking pool): `blorp_task_run_console_input` returns
+    `BLORP_BLOCKING_CANCELLED` -> `NothingYet` without flushing stdout, reading
+    stdin, draining the wake pipe, or touching `resumed_pending` /
+    `resized_pending`.
+  - *Cancelled while waiting (`poll`):* `blorp_terminal_read_input_cancellable`
+    (`runtime/console.brp:379-390`) checks `blorp_console_cancelled(cancel)` at
+    the top of its loop before draining wake or exchanging `resumed_pending` /
+    `resized_pending`, and breaks on `BLORP_READINESS_CANCELLED` before calling
+    `blorp_console_fill`.
+  - *Completed just before cancellation arrived:* `blorp_terminal_read_input_discard`
+    (`runtime/console.brp:412-431`) runs on the carrier while console admission
+    is still held: `Typed` bytes are prepended back into
+    `blorp_console_input.pending` via `blorp_console_give_back` (`memmove`) plus
+    `blorp_terminal_wake()`; `Resumed` calls `blorp_terminal_mark_resumed()`
+    (`resumed_pending = 1` + wake); `Resized` calls `blorp_terminal_mark_resized()`
+    (`resized_pending = 1` + wake); EOF persists on stdin; and `*reply` becomes
+    `NothingYet`. Flushing already-buffered `stdout` (`console.brp:372`) on an
+    active uncancelled `read_input` emits no new data and consumes no input. If
+    both `Resumed` and `Resized` were pending together (`console.brp:381-383`),
+    `Resumed` supersedes `Resized` and is restored on discard (and `Resumed`
+    already requires full redraw and size refresh).
+  - *`keys.read_events`:* evaluates pure `read_deadline`, makes one
+    `terminal.read_input` call, and runs pure `decode` on immutable value
+    `KeyDecoder`; on loss the caller retains its original `decoder` untouched.
+  - *No post-return yield window (and 5j precondition):* Because surrounding
+    expressions are pure (Condition 5) and `RunTask`/`JoinTasks`/pool-work ops
+    are excluded, once the designated call returns uncancelled on the single
+    cooperative carrier, zero yield points occur before `blorp_race_claim`
+    claims the race. Thus a branch cannot receive real input uncancelled, yield,
+    and subsequently lose the race without discarding. *(5j precondition: if 5j
+    later lets pure `parallel.map` / `parallel.filter` park on a fiber, 5j must
+    keep pure wrappers called inside a `first:` branch yield-free after a
+    designated resource call—for example by running pool work in place once a
+    race branch has completed a designated call, or disallowing pool parking on
+    such calls.)*
+  - *Known runtime boundaries (unchanged from 5f):* (a) an active uncancelled
+    `read_input` under `with_raw_mode` whose `stdout` is a full pipe still
+    blocks in `fflush(stdout)` (`console.brp:372`) until drained (fixed for
+    cancelled branches above); (b) in `first: terminal.read_input(...); console.read_line()`,
+    `read_line` itself still drops an already-buffered line on loss by
+    pre-existing decision 6.
+  - *Why other current resources stay refused:* `files/write.write_all`,
+    `network/tcp.send`, `finish_sending`, `discard_input`, and `audio` mutators
+    leave irreversible side effects on loss; `files/read.read_chunk` and
+    `network/tcp.receive` lack a loss-free discard/pushback path (a losing
+    branch can consume bytes from `read(2)`/`recv(2)` and drop them) and lack
+    per-handle admission serialization; user resource functions have arbitrary
+    bodies.
+
+**4. Diagnostics for refused `first:` resource branches (matching `render.brp:2911-3022`).**
+Non-call resource misuse in `first:` (e.g. `[writer].length()`, `t = terminal`,
+or returning a resource from an impure branch) and all resource captures in
+`concurrent:` keep the existing `TaskResource` message (`<name> is a resource,
+so a concurrent task cannot use it`), with Condition 2 pointing at the
+offending `ReadCapture`'s `value.span`. Call-shaped refusals in `first:` use
+bare `first:`, bare `<name>`, backticked `` `<callee>` `` (via existing
+`errors.ImpureCallee` / `callee_label`, producing `Trait.method` for trait
+methods), and bare `terminal.read_input` / `keys.read_events` in help text,
+each pointing at `call.span`:
+- *Non-designated call on a resource* (e.g. `writer.write_all(bytes)`):
+  - message (named): `` `<callee>` on resource <name> cannot run in a first: branch ``
+  - message (indirect): `a call on resource <name> cannot run in a first: branch`
+  - help: `only terminal.read_input and keys.read_events can be cancelled without losing input or leaving an effect; call one of them directly in first:, or use <name> before or after first:`
+- *Resource call inside a loop in a `first:` branch* (`while` condition/body or `for` body):
+  - message: `a call on a lent resource cannot run inside a loop in a first: branch`
+  - help: `put the first: block inside the loop, or run the loop after first:`
+- *Second resource call in one `first:` branch* (span at second call):
+  - message: `a first: branch can contain at most one call on a lent resource`
+  - help: `choose arguments or branch before first:, put an independent call in its own branch, or run the second call after first:`
+- *Other impure call or block alongside a lent-resource call in `first:`* (span at extra impure call/block):
+  - message (named `UserFunction` / `TraitMethod`): `` `<callee>` is impure, so it cannot run alongside a lent-resource call in first: ``
+    - help: `mark it pure if it has no side effects, or run it after first: so losing the race cannot lose input or leave an effect`
+  - message (indirect callable / impure runtime / nested `concurrent:` or `first:`): `a first: branch using a lent resource cannot run other impure work`
+    - help: `keep expressions around the resource call pure so losing the race cannot lose input or leave an effect, or run the other work after first:`
+
+**5. Compiler, codegen, and runtime scope + budgets.**
+- **Frontend (`load` / `assemble` / `check`):** `load.brp`, `assemble.brp`,
+  `check.brp`, `bodies.brp`, `errors.brp`, `resource_scopes.brp`, `render.brp`.
+- **Codegen (`emit.brp:732-736`):** `resource union Terminal: private Held(Void)`
+  (`standard_library/terminal.brp:246-247`) is `StoredAsPayload` and erases to
+  `VoidType`. When a `first:` branch captures only `terminal` (like the
+  flagship `next_key(terminal: Terminal)` example above), `prepare_capture_record`
+  builds `CaptureEnvironment([VoidType])`, which `sealed_record_layout`
+  (`specialize.brp:3369-3373`) seals as `ValueFields([VoidType])`. Today
+  `append_record` (`emit.brp:732-736`) emits the dummy `uint8_t blorp_rf_N_unit;`
+  only for `InlineFields` and skips `ValueFields`, emitting ISO C11 invalid
+  `struct blorp_r_N{};` / `((struct blorp_r_N){0})` under `-Wpedantic -Werror`.
+  Handling `InlineFields(fields) | ValueFields(fields):` identically in
+  `append_record` fixes empty capture structs (matching `emit.brp:1548, 1582,
+  2315, 6249`) without changing fixed-input compiler C.
+- **Runtime (`runtime/scheduler.brp`):** the two targeted fixes from §3 above
+  (`blorp_task_run_console_input` / `BLORP_TASK_WAIT_INPUT_JOB` cancellation
+  and keeping `BLORP_TASK_WAIT_INPUT_FINISH` out of `deferred_holder`).
+- `specialize`, `lower`, `own`, `verify`, and `evaluate` require zero changes.
+  Fixed-input compiler C remains byte-identical (the compiler itself has no
+  fibers and no all-`Void` `ValueFields` record).
+- **Pre-implementation ceilings & coordinator budget correction (2026-12-13):**
+  - Fixed-input self-compile cost (`ac9cef185..HEAD`): allocs/peak `<= +0.01%`,
+    retired instructions `±0.15%`, byte-identical stage-1 & stage-2 C.
+  - Production line count: sketch estimate `<= +400` -> corrected by
+    coordinator after growth audit to `<= +650` net lines (actual `+621`:
+    `resource_scopes.brp` `+397`, `assemble.brp` `+65`, `render.brp` `+54`,
+    `check.brp` `+38`, `load.brp` `+29`, `expressions.brp` `+20`, `errors.brp`
+    `+8`, `bodies.brp` `+5`, `names.brp` `+5`, `scheduler.brp` `+2`, `emit.brp`
+    `-2`). Reason: the uncompiled sketch underestimated canonical
+    `blorp format` multi-line wrapping of Revision 2's full 5-rank precedence
+    walker across all statements/expressions/match bodies, `LentSelf` Walk-2
+    handling, path-designation plumbing, shared `call_target_purity`, and 6
+    diagnostic templates; independent code review confirmed the scope is
+    clean and justified after extracting `checked_lambda_row` and
+    `optional_library_module_id`.
+  - Test line count: sketch estimate `<= +900` -> corrected by coordinator
+    after review to `<= +1,700` net lines (actual `+1,627`: `test_first_resources.brp`
+    `+965`, `pty_peer.c` `+232`, `terminal_first.brp` `+190`, `scheduler_test.c`
+    `+112`, `jobs.brp` `+101`, `scheduler_suite.brp` `+23`, plus 3 arity lines
+    and 1 `driver.brp` registration line).
+    Reason: full exact message/help/span assertions across all §6 checker cases
+    (including review-requested refused `First[Void]`, post-call impure work,
+    and all adjacent precedence boundaries), direct-C scheduler tests, and the
+    portable POSIX PTY harness with signal-safe cleanup.
+
+**6. Test and documentation plan.**
+- **Checker unit tests:**
+  - Admitted shapes: `terminal.read_input` (direct, UFCS, module-aliased) and
+    `keys.read_events` with `timeout(...)`; pure arithmetic/comparison
+    `TraitMethod` args (`+`, `seconds`), pure helper & `match` wrapper around
+    result, `Void`-returning branch (`normalize_void_body`), `allow` scope
+    wrapping the call, pure `for` loop transforming decoded events, outer
+    `WrittenLambda` capturing `terminal` around `first:` staying `scoped`, and
+    trait default whose `first:` captures concrete `Terminal` (not `self`)
+    inherited by `Reader`.
+  - Refused shapes (exact message, help, and span): non-designated resource
+    call (`writer.write_all`, `reader.read_chunk`, user function, trait method,
+    indirect callable); resource call inside `while` condition/body and `for`
+    body; second resource call (sequential and across `if`/`match` arms);
+    extra impure `UserFunction`, impure `TraitMethod`, indirect impure
+    callable, and nested `concurrent:`/`first:`; non-call resource use
+    (`[writer].length()`, `t = terminal`, nested lambda capturing `terminal`);
+    precedence (e.g. `(print("hi"), writer.write_all(bytes))` reports
+    non-designated call first, and `pair(writer.write_all(a), writer.write_all(b))`
+    reports non-designated call before second-call); `scoped` callable capture alongside `terminal`;
+    lookalike `./terminal.brp` / `./keys.brp`; trait default capturing `self`
+    alongside `terminal` inherited by `Reader` (`InheritedDefault`, never
+    `UnlentRejection`); `concurrent:` / `concurrently` still refusing
+    `terminal.read_input`.
+- **Direct-C runtime tests (`scheduler_test.c`):**
+  - Pre-cancelled `blorp_task_run_console_input` with free admission yields and
+    returns `BLORP_BLOCKING_CANCELLED` without running helper.
+  - `blorp_task_run_console_input` handed admission in the same pass as
+    cancellation passes admission to a waiting user without running helper.
+  - Outer `BLORP_TASK_WAIT_INPUT_FINISH` holder stays `blorp_admission.holder`
+    across nested `simulate` without console I/O, and nested `simulate`
+    attempting console I/O triggers the deadlock check cleanly.
+- **PTY E2E tests (portable POSIX `posix_openpt` + `TIOCSWINSZ`):**
+  - Flagship `next_key(terminal: Terminal)` compiles under `-std=c11 -Wpedantic -Werror`
+    and runs: key wins before timeout, and timeout wins before key.
+  - Two `first:` branches reading the same `Terminal` (serialized by console
+    admission; losing branch leaves subsequent key intact).
+  - Losing `terminal.read_input` preserves a typed key, a pending `Resized`
+    (`SIGWINCH`), and a pending `Resumed` (`SIGCONT`), verified by a following
+    read.
+  - `keys.read_events` winning and losing a race (preserving input and
+    `KeyDecoder` state on loss).
+- **Bite verification (run & revert before commit):** losing read consuming a
+  key or pending `Resized`; rule admitting a second resource call.
+- **Documentation updates:** `blorp/README.md`, `blorp/grammar.ebnf`,
+  `blorp/standard_library/terminal.brp`, `blorp/standard_library/keys.brp`, and
+  `blorp/standard_library/README.md`.
+
+#### 5k results (2026-12-13)
+
+Implemented on `codex/5k-lent-resource-first` (`d21e5b279`, based on `main`
+`ac9cef185`) following the approved Revision 2 addendum above:
+
+- **What landed in `d21e5b279`:**
+  - Exact library-root path designation for `standard_library/terminal.brp` and
+    `standard_library/keys.brp` (`home.role == LibraryModule` only) in
+    `load.brp` / `assemble.brp`, resolving public free `FunctionId`s
+    (`terminal.read_input`, `keys.read_events`) in `check.brp`.
+  - Dedicated `admit_race_task` and single-walk 5-rank precedence scanner in
+    `resource_scopes.brp` (sharing `call_target_purity` with `debug.log` in
+    `expressions.brp`, keeping `admit_closure` untouched for `WrittenLambda`
+    and `concurrent:`, enforcing Conditions 1–6 across `lambda.statements` +
+    `lambda.body` + `PermissionScope`/`ScopedStatements` + `RunWhile`/`RunFor`,
+    and converting Walk-2 `LentSelf` violations to `InheritedDefault` without
+    `UnlentRejection`), plus all four new `ConcurrencyError` diagnostics in
+    `errors.brp` / `render.brp`.
+  - Codegen C11 fix in `emit.brp` (`InlineFields(fields) | ValueFields(fields):`
+    padding all-`VoidType` capture records with `uint8_t blorp_rf_N_unit;`).
+  - Runtime scheduler fixes in `scheduler.brp` (cancelled `read_input` yields
+    without flushing stdout or submitting a helper, passes admission on if
+    handed in the same pass, and keeps `BLORP_TASK_WAIT_INPUT_FINISH` out of
+    `deferred_holder` across nested `simulate`).
+  - Docs updated across `blorp/README.md`, `blorp/grammar.ebnf`,
+    `blorp/standard_library/README.md`, `blorp/standard_library/terminal.brp`,
+    and `blorp/standard_library/keys.brp`.
+- **Line counts (separate, vs `ac9cef185`):**
+  - **Production (`blorp/src/`):** `+723 / -102` (**net `+621`** across 11
+    files; within coordinator-corrected ceiling `<= +650` after growth audit).
+  - **Tests (`blorp/test/`):** `+1,628 / -1` (**net `+1,627`** across 7
+    modified + 3 new files: `test_first_resources.brp`, `terminal_first.brp`,
+    `pty_peer.c`; within coordinator-corrected ceiling `<= +1,700`).
+  - **Docs (excl. `FIBERS_PLAN.md`):** `+48 / -15` (**net `+33`**, 5 files).
+- **Official self-compile cost (`blorp/scripts/self-compile-cost ac9cef185 d21e5b279 --rounds 3 --stage2 --output build/5k-lent-resource-first/cost`):**
+  - Host: Apple Silicon `arm64`, macOS `26.7.1`, Apple clang `21.0.0 (clang-2100.3.34.2)`.
+  - **Fixed input (`ac9cef185` compiler source):**
+    - Allocations: `16,905,461 -> 16,906,115` (**`+0.0039%`**, ceiling `<= +0.01%`), 0 leaked.
+    - Peak heap: `238,978,516 -> 238,978,548` B (**`+0.0000%`**, ceiling `<= +0.01%`).
+    - Retired instructions (median of 3): `16,923,917,572 -> 16,920,529,316` (**`-0.0200%`**, ceiling `±0.15%`; base samples `16,923,917,572`, `16,923,412,431`, `16,933,105,123`; candidate samples `16,920,529,316`, `16,919,227,776`, `16,939,333,277`).
+    - Emitted C: **byte-identical** (`d45c5b0dfdd8e471` == `d45c5b0dfdd8e471`).
+  - **Own source:** allocations `16,905,461 -> 17,004,712` (`+0.5871%`), peak
+    `238,978,515 -> 239,909,174` B (`+0.3894%`), instructions median of 3
+    `16,918,596,168 -> 17,053,940,318` (`+0.8000%`; base `16,937,667,949`,
+    `16,914,031,472`, `16,918,596,168`; candidate `17,053,940,318`,
+    `17,040,366,696`, `17,063,245,470`).
+  - **Stage 2 (fixed input):**
+    - Allocations: `16,905,461 -> 16,905,461` (**`+0.0000%`**), 0 leaked.
+    - Peak heap: `238,978,519 -> 238,978,519` B (**`+0.0000%`**).
+    - Retired instructions (median of 3): `16,908,956,666 -> 16,905,836,281` (**`-0.0185%`**; base `16,910,700,408`, `16,904,504,749`, `16,908,956,666`; candidate `16,910,854,985`, `16,902,192,868`, `16,905,836,281`).
+    - Emitted C: **byte-identical** (`d45c5b0dfdd8e471` == `d45c5b0dfdd8e471`).
+- **Validation, bites & reviews:**
+  - **macOS (`d21e5b279`):** `make -C blorp format-check` PASS; `git diff --check`
+    PASS; `make -C blorp test` **5,489 `[PASS]`**, 0 fail, 0 leaks (including
+    all 8 POSIX PTY modes via an `-O2` C11 PTY peer against both normal and
+    strict-leak `-std=c11 -Wall -Wextra -Werror -pedantic -O0` ASan+UBSan
+    builds); `make -C blorp test-runtime-tsan` **97 `[PASS]`**,
+    0 fail, 0 races, 0 leaks.
+  - **Linux CI (`./scripts/ci d21e5b279`, `build/ci/20261214-001827-d21e5b279088-before-9JFT`):**
+    Ubuntu 26.04.1 arm64, seed `blorp-seed-43e2a3e1f6f4`, all three
+    before-landing jobs passed on the first run:
+    - `linux-arm64-clang` (Ubuntu clang 21.1.8): **4,680 `[PASS]`**, 0 fail (`416 s`).
+    - `linux-arm64-gcc` (GCC 15.2.0): **4,680 `[PASS]`**, 0 fail (`443 s`).
+    - `tsan` (Ubuntu clang 21.1.8 ThreadSanitizer): **97 `[PASS]`**, 0 fail (`261 s`).
+  - **Bite verification (all 3 verified failing before clean revert):**
+    1. Disabling `blorp_console_give_back` (`console.brp:418`): `lose_preserves key`
+       and `keys_lose split_arrow` failed.
+    2. Disabling `blorp_terminal_mark_resized` (`console.brp:424`): `lose_preserves resized`
+       failed.
+    3. Relaxing `scan.resource_calls > 1` (`resource_scopes.brp:1126`):
+       `test_first_resources.brp` failed with 3 missed diagnostics.
+  - **Reviews:** Two independent rounds on the soundness addendum (soundness +
+    ergonomics: both Approved, 0 blockers / 0 should-fixes) and two independent
+    pre-commit reviews on the implementation (code/soundness + ergonomics/docs:
+    0 blockers; all should-fixes & nits applied and verified). **5k is complete
+    and ready to land** on `codex/5k-lent-resource-first` / `land/concurrency-5k-final`.
+
 ## Spikes
 
 | Spike | Question | Decides | Budget |

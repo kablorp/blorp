@@ -7,34 +7,47 @@ resource.
 ---
 import:
     list: repeat
+    ../../syntax/names: NameId
     ../../syntax/syntax: Span, Purity(Pure, Impure)
     ../ids: DeclarationInventory, FunctionId, TraitMethodId, function_number, variant_owner
     ../namespace/namespace: TypeHead(PrimitiveHead, ListHead, UnionHead, RecordHead)
     ./declarations: Substitution, TypeRef methods
     ./errors as errors: CheckError, ResourceUse, resource_error, scoped_error, Option methods
-    ./expressions: ResolvedBody
+    ./expressions: CallTargetPurity(PureTarget, ImpureTarget), ResolvedBody, call_target_purity
     ./model as model:
         AcceptedImplementation,
+        AcceptedTraits,
         FunctionSignature,
         TypeRef,
         TypeUse,
         binding_number,
+        block_captures,
+        child_expressions,
         lambda_number,
         capture_number,
         callable_owner,
         callable_position,
         fiber_block_tasks,
+        method_identity,
         method_receiver
     ./resource_types: TypeRef methods, declared_resource, first_mentioned, refuse
     ./signatures: AcceptedFunction
 
 
+private record LentSelf {
+    substitution: Substitution,
+    resource_type: model.AggregateId
+}
+
+
 private record Admission {
     inventory: DeclarationInventory,
     functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    race_safe_resources: List[FunctionId],
     lambdas: List[model.LambdaRow],
     -- Set while an inherited default is walked again: its Self, as the resource.
-    lent_self: Option[Substitution]
+    lent_self: Option[LentSelf]
 }
 
 
@@ -110,10 +123,21 @@ pure func admit_resource_body(
     id: FunctionId,
     signature: FunctionSignature,
     functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    race_safe_resources: List[FunctionId],
     inventory: DeclarationInventory,
     inherited: List[ResourceDefault]
 ) -> Result[Void, CheckError]:
-    var admitted = body.admit_body_loans(signature, functions, inventory, None)
+    base: Admission = {
+        inventory = inventory,
+        functions = functions,
+        traits = traits,
+        race_safe_resources = race_safe_resources,
+        lambdas = body.lambdas,
+        lent_self = None
+    }
+
+    var admitted = base.admit_body_loans(body, signature)
 
     for row in inherited:
         if (
@@ -121,12 +145,15 @@ pure func admit_resource_body(
                 .is_ok()
                 .and(row.default_body == id)
         ):
-            lent: Substitution = {
-                owner = model.FunctionDeclaration(id),
-                values = [model.NominalType(row.resource_type, [])]
+            lent: LentSelf = {
+                substitution = {
+                    owner = model.FunctionDeclaration(id),
+                    values = [model.NominalType(row.resource_type, [])]
+                },
+                resource_type = row.resource_type
             }
 
-            admitted = match body.admit_body_loans(signature, functions, inventory, Some(lent)):
+            admitted = match ({ base | lent_self = Some(lent) }).admit_body_loans(body, signature):
                 Ok(_): Ok(void)
                 Err(error): Err(error.as_lent_default(row))
 
@@ -155,11 +182,15 @@ pure func admit_resource_constant(
     bindings: List[model.BindingDefinition],
     lambdas: List[model.LambdaRow],
     functions: List[AcceptedFunction],
+    traits: AcceptedTraits,
+    race_safe_resources: List[FunctionId],
     inventory: DeclarationInventory
 ) -> Result[Void, CheckError]:
     admission: Admission = {
         inventory = inventory,
         functions = functions,
+        traits = traits,
+        race_safe_resources = race_safe_resources,
         lambdas = lambdas,
         lent_self = None
     }
@@ -176,19 +207,10 @@ pure func admit_resource_constant(
 
 
 private pure func admit_body_loans(
+    admission: Admission,
     body: ResolvedBody,
-    signature: FunctionSignature,
-    functions: List[AcceptedFunction],
-    inventory: DeclarationInventory,
-    lent_self: Option[Substitution]
+    signature: FunctionSignature
 ) -> Result[Void, CheckError]:
-    admission: Admission = {
-        inventory = inventory,
-        functions = functions,
-        lambdas = body.lambdas,
-        lent_self = lent_self
-    }
-
     _: Void ?= admission.admit_lent_types(body.bindings, signature.purity, signature.return_type)
     bindings ?= admission.seed_parameters(body.bindings)
     facts: Facts = { bindings = bindings, definitions = body.bindings, captures = [] }
@@ -204,7 +226,7 @@ private pure func viewed(
 ) -> Result[TypeRef, CheckError]:
     match admission.lent_self:
         None: Ok(value_type)
-        Some(lent): value_type.substitute_type(lent, span)
+        Some(lent): value_type.substitute_type(lent.substitution, span)
 
 
 -- Elaboration admitted written types (`resolve_type`) and refused a pure
@@ -621,15 +643,7 @@ private pure func admit_closure(
         Some(error): Err(error)
         None: Ok(void)
 
-    row ?= admission.lambdas
-        .get(id.lambda_number())
-        .or_checker_invariant(span, errors.InvalidInferenceWorklist)
-
-    lambda: model.CheckedLambda ?= match row:
-        model.CheckedLambdaRow(value, _):
-            Ok(value)
-        model.CollectingLambda(_):
-            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
+    lambda ?= admission.checked_lambda_row(id, span)
 
     -- A task may run at once with its block's code, so it captures neither a
     -- resource nor a scoped callable, each rejected at its first use. A default
@@ -649,6 +663,22 @@ private pure func admit_closure(
 
     _: Void ?= admission.admit_lambda(lambda, captures)
     Ok(scoped_capture.or(captured_resource.is_some()))
+
+
+private pure func checked_lambda_row(
+    admission: Admission,
+    id: model.LambdaId,
+    span: Span
+) -> Result[model.CheckedLambda, CheckError]:
+    row ?= admission.lambdas
+        .get(id.lambda_number())
+        .or_checker_invariant(span, errors.InvalidInferenceWorklist)
+
+    match row:
+        model.CheckedLambdaRow(value, _):
+            Ok(value)
+        model.CollectingLambda(_):
+            Err(errors.checker_invariant(span, errors.InvalidInferenceWorklist))
 
 
 -- The capture at `position`, if any, rejected under `rule` at its first use.
@@ -730,7 +760,10 @@ private pure func admit_call(
 
             for task in [race.first].concat(race.more):
                 each = each.and_then(
-                    pure func(_) -> Result[Void, CheckError]: admission.admit_task(task, facts)
+                    pure func(_) -> Result[Void, CheckError]: admission.admit_race_task(
+                        task,
+                        facts
+                    )
                 )
 
             each
@@ -753,6 +786,370 @@ private pure func admit_task(
         Ok(True): Err(scoped_error(task.span, errors.ScopedArgument))
         Ok(False): Ok(void)
         Err(error): Err(error)
+
+
+-- Precedence ranks for lent-resource `first:` branch checks (Conditions 2 > 3 > 4a > 4b > 5).
+private RANK_NON_CALL_USE: Int = 1
+private RANK_BAD_RESOURCE_CALL: Int = 2
+private RANK_RESOURCE_LOOP: Int = 3
+private RANK_SECOND_RESOURCE_CALL: Int = 4
+private RANK_IMPURE_WORK: Int = 5
+
+
+private record RaceBranchScan {
+    fault: Option[CheckError],
+    violation: Option[(Int, CheckError)],
+    resource_calls: Int
+}
+
+
+private record RaceBranch {
+    admission: Admission,
+    lambda: model.CheckedLambda,
+    resource_captures: List[Bool]
+}
+
+
+private fixed union CaptureLookup:
+    NotResourceCapture
+    ResourceCapture(NameId)
+    MissingCapture
+
+
+private pure func record_fault(scan: RaceBranchScan, span: Span) -> RaceBranchScan:
+    match scan.fault:
+        Some(_):
+            scan
+        None:
+            { scan | fault = Some(errors.checker_invariant(span, errors.InvalidInferenceWorklist)) }
+
+
+private pure func record_violation(
+    scan: RaceBranchScan,
+    rank: Int,
+    span: Span,
+    rejection: errors.ConcurrencyError
+) -> RaceBranchScan:
+    replace: Bool = match scan.violation:
+        None: True
+        Some((existing, _)): rank < existing
+
+    if replace:
+        { scan | violation = Some((rank, errors.concurrency_error(span, rejection))) }
+    else:
+        scan
+
+
+private pure func lookup_capture(branch: RaceBranch, id: model.CaptureId) -> CaptureLookup:
+    index = id.capture_number()
+
+    match (branch.resource_captures.get(index), branch.lambda.captures.get(index)):
+        (Some(True), Some(capture)): ResourceCapture(capture.name)
+        (Some(False), Some(_)): NotResourceCapture
+        _: MissingCapture
+
+
+-- `first:` branches admit at most one call to a designated cancel-safe resource
+-- function (`terminal.read_input` or `keys.read_events`), outside any loop,
+-- with pure surrounding evaluation (FIBERS_PLAN.md, 5k). Branches capturing no
+-- resource take the fast path directly to `admit_lambda`.
+private pure func admit_race_task(
+    admission: Admission,
+    task: model.BlockTask,
+    facts: Facts
+) -> Result[Void, CheckError]:
+    var captures: List[Bool] = []
+    var resource_captures: List[Bool] = []
+    var any_resource: Bool = False
+    var failure: Option[CheckError] = None
+
+    for value in task.captures:
+        match admission.admit_expression(value, facts):
+            Err(error):
+                failure = Some(error)
+                break
+            Ok(captured):
+                whole: Result[Option[model.AggregateId], CheckError] = admission
+                    .viewed(value.value_type, value.span)
+                    .and_then(pure func(seen): seen.as_resource(admission.inventory, value.span))
+
+                match whole:
+                    Err(error):
+                        failure = Some(error)
+                        break
+                    Ok(held):
+                        captures = captures.append(captured)
+                        resource_captures = resource_captures.append(held.is_some())
+                        any_resource = any_resource.or(held.is_some())
+
+    _: Void ?= match failure:
+        Some(error): Err(error)
+        None: Ok(void)
+
+    lambda ?= admission.checked_lambda_row(task.lambda, task.span)
+
+    -- Condition 1: scoped callable capture is rejected before resource checks.
+    _: Void ?= lambda.captures.refuse_capture(
+        captures.index_of(True),
+        errors.TaskScopedCallable,
+        task.span
+    )
+
+    _: Void ?= if any_resource:
+        branch: RaceBranch = {
+            admission = admission,
+            lambda = lambda,
+            resource_captures = resource_captures
+        }
+
+        empty: RaceBranchScan = { fault = None, violation = None, resource_calls = 0 }
+        var scan = branch.scan_race_stmts(lambda.statements, False, empty)
+
+        scan = match lambda.body:
+            model.CheckedValueBody(model.ReturnExpression(value)):
+                branch.scan_race_expr(value, False, scan)
+            model.CheckedValueBody(model.RecurWith(_, span)):
+                scan.record_fault(span)
+            model.CheckedMatchBody(matched):
+                var current = branch.scan_race_expr(matched.scrutinee, False, scan)
+
+                for arm in matched.arms:
+                    after_arm = branch.scan_race_stmts(arm.statements, False, current)
+
+                    current = match arm.body:
+                        model.ReturnExpression(value):
+                            branch.scan_race_expr(value, False, after_arm)
+                        model.RecurWith(_, span):
+                            after_arm.record_fault(span)
+
+                current
+
+        match (scan.fault, scan.violation, admission.lent_self):
+            (Some(fault), _, _):
+                Err(fault)
+            (None, Some((_, error)), Some(lent)):
+                Err(
+                    resource_error(
+                        error.span,
+                        errors.MisusedResource(lent.resource_type, errors.ResourceTaskCapture)
+                    )
+                )
+            (None, Some((_, error)), None):
+                Err(error)
+            (None, None, _):
+                Ok(void)
+    else:
+        Ok(void)
+
+    admission.admit_lambda(lambda, captures)
+
+
+private pure func scan_race_stmts(
+    branch: RaceBranch,
+    statements: List[model.CheckedStatement],
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    var scan = initial
+
+    for statement in statements:
+        if scan.fault.is_some():
+            break
+
+        scan = match statement:
+            model.InitializeBinding(_, value) | model.ReassignBinding(_, value) | model.DiscardExpression(value):
+                branch.scan_race_expr(value, in_loop, scan)
+            model.ScopedStatements(scope):
+                branch.scan_race_stmts(scope.statements, in_loop, scan)
+            model.RunWhile(loop):
+                branch.scan_race_stmts(
+                    loop.body,
+                    True,
+                    branch.scan_race_expr(loop.condition, True, scan)
+                )
+            model.RunFor(loop):
+                after_header = match loop.iteration:
+                    model.ListIteration(iterable, _, _):
+                        branch.scan_race_expr(iterable, in_loop, scan)
+                    model.AscendingIntRange(start, end, _):
+                        branch.scan_race_expr(
+                            end,
+                            in_loop,
+                            branch.scan_race_expr(start, in_loop, scan)
+                        )
+
+                branch.scan_race_stmts(loop.body, True, after_header)
+            model.BreakSourceLoop(_) | model.ContinueSourceLoop(_):
+                scan
+
+    scan
+
+
+private pure func scan_race_exprs(
+    branch: RaceBranch,
+    values: List[model.CheckedExpr],
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    var scan = initial
+
+    for value in values:
+        if scan.fault.is_some():
+            break
+
+        scan = branch.scan_race_expr(value, in_loop, scan)
+
+    scan
+
+
+private pure func scan_race_expr(
+    branch: RaceBranch,
+    value: model.CheckedExpr,
+    in_loop: Bool,
+    scan: RaceBranchScan
+) -> RaceBranchScan:
+    match value.form:
+        model.ReadCapture(id):
+            match branch.lookup_capture(id):
+                ResourceCapture(name):
+                    scan.record_violation(
+                        RANK_NON_CALL_USE,
+                        value.span,
+                        errors.TaskRejection(errors.TaskResource, name)
+                    )
+                NotResourceCapture:
+                    scan
+                MissingCapture:
+                    scan.record_fault(value.span)
+        model.InvokeFunction(call):
+            branch.scan_race_call(call, in_loop, scan)
+        model.Match(joined):
+            var current = branch.scan_race_expr(joined.scrutinee, in_loop, scan)
+
+            for arm in joined.arms:
+                current = branch.scan_race_expr(
+                    arm.value,
+                    in_loop,
+                    branch.scan_race_stmts(arm.statements, in_loop, current)
+                )
+
+            current
+        model.PermissionScope(scope):
+            branch.scan_race_expr(
+                scope.value,
+                in_loop,
+                branch.scan_race_stmts(scope.statements, in_loop, scan)
+            )
+        _:
+            branch.scan_race_exprs(value.form.child_expressions(), in_loop, scan)
+
+
+private pure func scan_race_call(
+    branch: RaceBranch,
+    call: model.CheckedCall,
+    in_loop: Bool,
+    initial: RaceBranchScan
+) -> RaceBranchScan:
+    target_children: List[model.CheckedExpr] = match call.target:
+        model.ValueCall(callee):
+            [callee]
+        model.RunTask(task):
+            task.captures
+        model.JoinTasks(left, right):
+            left.captures.concat(right.captures)
+        model.StartFibers(block):
+            block
+                .fiber_block_tasks()
+                .block_captures()
+        model.RaceTasks(race):
+            [race.first]
+                .concat(race.more)
+                .block_captures()
+        model.UserFunction(_, _) | model.TraitMethod(_) | model.CallableParameter(_) | model.RuntimeFunction(_):
+            []
+
+    var scan = branch.scan_race_exprs(target_children, in_loop, initial)
+    var first_resource_arg: Option[NameId] = None
+
+    for operand in call.operands:
+        if scan.fault.is_some():
+            break
+
+        match operand:
+            model.ValueOperand(arg):
+                match arg.form:
+                    model.ReadCapture(id):
+                        match branch.lookup_capture(id):
+                            ResourceCapture(name):
+                                if first_resource_arg.is_none():
+                                    first_resource_arg = Some(name)
+                            NotResourceCapture:
+                                void
+                            MissingCapture:
+                                scan = scan.record_fault(arg.span)
+                    _:
+                        scan = branch.scan_race_expr(arg, in_loop, scan)
+            model.CallableOperand(_, choice, _):
+                scan = branch.scan_race_exprs(
+                    model.MakeCallable(choice).child_expressions(),
+                    in_loop,
+                    scan
+                )
+
+    match first_resource_arg:
+        Some(resource_name):
+            designated: Bool = match call.target:
+                model.UserFunction(id, _): branch.admission.race_safe_resources.contains(id)
+                _: False
+
+            if designated.not():
+                callee: Option[errors.ImpureCallee] = match call.target:
+                    model.UserFunction(id, _): Some(errors.CalledFunction(id))
+                    model.TraitMethod(method): Some(errors.CalledMethod(method.method_identity()))
+                    _: None
+
+                scan = scan.record_violation(
+                    RANK_BAD_RESOURCE_CALL,
+                    call.span,
+                    errors.FirstResourceCall(callee, resource_name)
+                )
+
+            if in_loop:
+                scan = scan.record_violation(
+                    RANK_RESOURCE_LOOP,
+                    call.span,
+                    errors.FirstResourceLoop
+                )
+
+            scan = { scan | resource_calls = scan.resource_calls + 1 }
+
+            if scan.resource_calls > 1:
+                scan = scan.record_violation(
+                    RANK_SECOND_RESOURCE_CALL,
+                    call.span,
+                    errors.FirstResourceSecondCall
+                )
+
+            scan
+        None:
+            if scan.fault.is_some():
+                scan
+            else:
+                match call.call_target_purity(
+                    branch.admission.functions,
+                    branch.admission.traits,
+                    True
+                ):
+                    Err(error):
+                        { scan | fault = Some(error) }
+                    Ok(PureTarget):
+                        scan
+                    Ok(ImpureTarget(callee)):
+                        scan.record_violation(
+                            RANK_IMPURE_WORK,
+                            call.span,
+                            errors.FirstResourceImpureWork(callee)
+                        )
 
 
 -- Only a declared callee's scoped parameter may receive a scoped callable.

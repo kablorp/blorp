@@ -1681,10 +1681,27 @@ rename it so the line's meaning is clear.
 
 A branch is one impure expression. Move several steps into a function and
 call it. Pure work belongs in `concurrent:`, since it cannot cooperate with
-cancellation. As with concurrent tasks, branches cannot capture resources,
-scoped callables or mutable bindings. They inherit the enclosing permission
-scope. A `first:` stands only as a binding's value or a body's last
-expression; bind its result and match it to handle `Timeout`.
+cancellation. Branches cannot capture scoped callables or mutable bindings, and
+inherit the enclosing permission scope. A `first:` stands only as a binding's
+value or a body's last expression; bind its result and match it to handle
+`Timeout`.
+
+A `first:` branch may capture a lent `Terminal` for at most one direct call to
+`terminal.read_input` or `keys.read_events`, outside any loop, with pure
+surrounding evaluation:
+
+```blorp
+func next_key(terminal: Terminal) -> First[TerminalInput]:
+    first:
+        timeout(seconds(5))
+        terminal.read_input(seconds(10))
+```
+
+Both functions share console admission and restore pending bytes, `Resized`, and
+`Resumed` events if their branch loses, so racing a terminal read against
+`timeout(...)` or another branch does not lose input or corrupt a caller's
+`KeyDecoder`. All other resource uses in `first:`, and all resource captures in
+`concurrent:` and `concurrently`, remain refused.
 
 The block cancels losing branches and waits for all of them to finish before
 returning. Cancellation is cooperative: `sleep` wakes, and a longer-running
@@ -1722,7 +1739,7 @@ start no child in a task that is already cancelled):
 | `process.output` | Same kill and cancellation rules as `capture`, returning `Err(Unsuccessful(captured))` with `captured.exit == Cancelled`. |
 | `terminal.run` | Kills only the child's own PID (leaving grandchildren and the shared process group untouched) and returns `Ok(RunExit.Cancelled)`. In an already-cancelled task, starts no child and returns `Ok(RunExit.Cancelled)`. |
 | `console/read_line.read_line`, `console/read_exact.read_exact` | Return `Ok(None)` (end of input) when cancelled while waiting or while another task holds console admission, keeping any partial input for the next reader. Input already buffered when admission is free is still delivered. |
-| `terminal.read_input` | Returns `NothingYet` without consuming pending bytes or wake events; if cancelled after bytes or a `Resumed`/`Resized` event arrived, restores them so nothing is lost. |
+| `terminal.read_input` | Returns `NothingYet` without consuming pending bytes or wake events; if cancelled after bytes or a `Resumed`/`Resized` event arrived, restores them so nothing is lost. In an already-cancelled task, flushes nothing and returns `NothingYet` immediately. |
 | Non-regular file reads in `files/read` (`read_text`, `read_bytes`, `fold_lines`, `read_chunk` on pipes, FIFOs, terminals, character devices, sockets) | End at the cut without adding a cancellation error, dropping any cut-off trailing UTF-8 character at the cut: `read_text` returns `Ok` of the whole characters read so far, `read_bytes` returns `Ok` of the bytes read so far, `fold_lines` folds the completed lines plus any unfinished line and stops, and `read_chunk` returns `Ok(None)`. |
 | `time.sleep`, `time.sleep_until` | Wake immediately and return `Void`. |
 | `network/tcp.with_connection`, `network/tcp.receive` | `with_connection` fails with `ConnectError.Cancelled` (passed to `on_error`) if connecting must wait; `receive` returns `Ok(Received.Cancelled)` when nothing is buffered (`Chunk` and `EndOfInput` already buffered are delivered first). |
@@ -2435,7 +2452,9 @@ func main() -> Int:
   looks. Multiple resizes before a read collapse to one `Resized`, and `Resumed`
   absorbs a `Resized` pending alongside it. It flushes standard output first, so
   a frame shows before the wait, and shares the buffer of `read_line` and
-  `read_exact`, so bytes they left come first.
+  `read_exact`, so bytes they left come first. It may run directly as the single
+  lent-resource call in a `first:` branch; if that branch loses, any bytes or
+  `Resumed`/`Resized` event it received are restored for the next read.
 - `terminal_size()` is standard output's window, `Some` of a `TerminalSize`
   with `columns` and `rows`, read each call; `None` when standard output is not
   a terminal or the terminal does not know its size.
@@ -2486,7 +2505,9 @@ Terminal gotchas:
 decoder, timeout)` makes one `read_input` call and decodes what it returns into
 `TerminalEvent`s, so a program handles keys, not bytes. It returns a record: the
 `events` and the `decoder` to pass to the next call. `new_decoder()` makes the
-first.
+first. Like `read_input`, `read_events` may run directly as the single
+lent-resource call in a `first:` branch; if that branch loses, pending bytes and
+events are restored and the caller's `KeyDecoder` stays unchanged.
 
 - A `Key` is `Character(text)` (one code point, so `Character("q")` is a
   pattern), `Enter`, `Tab`, `Backspace`, `Escape`, `ArrowUp`, `ArrowDown`,

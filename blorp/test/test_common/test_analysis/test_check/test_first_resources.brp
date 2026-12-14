@@ -1,0 +1,965 @@
+---
+Lent-resource `first:` branch rules (FIBERS_PLAN.md, 5k): exact path-based
+designation (`terminal.read_input` and `keys.read_events`), single-call and
+loop limits, pure surrounding evaluation, non-call use, precedence, scoped
+wrappers, trait defaults, lookalike modules, and unchanged `concurrent:` /
+`concurrently` refusals.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: analyze
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(LibraryDirectory),
+        PackagesSource(NoPackages),
+        SourceLoadFailure(LoadingFailed),
+        load_program_with_sources
+    ../../../../src/common/syntax/source: SourceFile, module_source, root_module_id
+    ../../../../src/common/syntax/syntax:
+        DiagnosticNote(NoteLines),
+        Diagnostics,
+        compiler_span,
+        diagnostic
+    ../../../support/marked_rejection: rejects_marked
+    ../../../support/text_search: find_text
+
+
+private ROOT: String = "build/first-resources/root.brp"
+private LIBRARY: String = "blorp/standard_library"
+
+
+private HEADER: String =
+    |import:
+    |    bytes: Bytes, to_bytes
+    |    console/output: print
+    |    files/read: Reader, read_chunk
+    |    files/write: Writer, write_all
+    |    first: First(Finished, Timeout)
+    |    keys: DecodedEvents, KeyDecoder, TerminalEvent, new_decoder, read_events
+    |    terminal: Terminal, TerminalInput(NothingYet, Typed), read_input
+    |    time: Duration, milliseconds, seconds
+    |
+    |
+
+
+private func diagnose_files(source: String, files: List[SourceFile]) -> Result[Void, Diagnostics]:
+    match load_program_with_sources(
+        ROOT,
+        LibraryDirectory(LIBRARY),
+        NoPackages,
+        [{ path = ROOT, contents = source }].concat(files),
+        None
+    ):
+        Err(LoadingFailed(failure)):
+            Err({ first = failure.diagnostic, remaining = [] })
+        Err(_):
+            Err({
+                first = diagnostic(
+                    compiler_span(),
+                    "test sources failed to load",
+                    "list each source once"
+                ),
+                remaining = []
+            })
+        Ok(loaded):
+            analyze(loaded.program)
+                .map(pure func(_): void)
+                .map_err(render_failure)
+
+
+private func diagnose(source: String) -> Result[Void, Diagnostics]:
+    diagnose_files(source, [])
+
+
+private func admits(label: String, source: String) -> Bool:
+    match diagnose(source):
+        Ok(_):
+            True
+        Err(diagnostics):
+            print_error(
+                "${label}: unexpected error: ${diagnostics.first.message} / ${diagnostics.first.help}"
+            )
+
+            False
+
+
+private func rejects_case(marked: String, message: String, help: String) -> Bool:
+    rejects_marked(marked, message, help, diagnose)
+
+
+private func rejects_with_header(cases: List[(String, String, String)]) -> Bool:
+    var ok: Bool = True
+
+    for entry in cases:
+        match entry:
+            (body, message, help):
+                if rejects_case(HEADER + body, message, help).not():
+                    ok = False
+
+    ok
+
+
+private pure func resource_call_help(name: String) -> String:
+    "only terminal.read_input and keys.read_events can be cancelled without losing input or leaving an effect; call one of them directly in first:, or use ${name} before or after first:"
+
+
+private LOOP_MESSAGE: String = "a call on a lent resource cannot run inside a loop in a first: branch"
+
+
+private LOOP_HELP: String = "put the first: block inside the loop, or run the loop after first:"
+private SECOND_MESSAGE: String = "a first: branch can contain at most one call on a lent resource"
+
+
+private SECOND_HELP: String = "choose arguments or branch before first:, put an independent call in its own branch, or run the second call after first:"
+
+
+private IMPURE_NAMED_HELP: String = "mark it pure if it has no side effects, or run it after first: so losing the race cannot lose input or leave an effect"
+
+
+private IMPURE_OTHER_MESSAGE: String = "a first: branch using a lent resource cannot run other impure work"
+
+
+private IMPURE_OTHER_HELP: String = "keep expressions around the resource call pure so losing the race cannot lose input or leave an effect, or run the other work after first:"
+
+
+private TASK_RESOURCE_HELP: String = "use the resource before or after the block"
+
+
+func test_admitted_lent_resource_races() -> Bool:
+    allow Console, FileRead, Environment:
+        admitted_body: String =
+            |pure func wrap_input(input: TerminalInput) -> Int:
+            |    match input:
+            |        Typed(raw): raw.length()
+            |        _: 0
+            |
+            |pure func count_events(decoded: DecodedEvents) -> Int:
+            |    var total = 0
+            |    for _ in decoded.events:
+            |        total = total + 1
+            |    total
+            |
+            |pure func to_list(input: TerminalInput) -> List[TerminalInput]:
+            |    [input]
+            |
+            |func ufcs_and_direct(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        terminal.read_input(seconds(30 + 30))
+            |        read_input(terminal, seconds(60))
+            |
+            |func events_and_pure_loop(terminal: Terminal, decoder: KeyDecoder) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        count_events(terminal.read_events(decoder, seconds(60)))
+            |
+            |func pure_wrapper_and_match(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        match terminal.read_input(seconds(1 + 2)):
+            |            Typed(raw): raw.length() + 1
+            |            _: wrap_input(NothingYet)
+            |
+            |func void_branch_and_allow(terminal: Terminal) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        allow Console:
+            |            d = seconds(60)
+            |            got = terminal.read_input(d)
+            |            void
+            |
+            |func for_iterable_outside_loop(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if 1 < 2:
+            |            var count = 0
+            |            for item in to_list(terminal.read_input(seconds(1))):
+            |                count = count + wrap_input(item)
+            |            count
+            |        else:
+            |            0
+            |
+            |func invoke_scoped(body: scoped () -> First[TerminalInput]) -> First[TerminalInput]:
+            |    body()
+            |
+            |func scoped_wrapper(terminal: Terminal) -> First[TerminalInput]:
+            |    read_once = func() -> First[TerminalInput]:
+            |        first:
+            |            timeout(milliseconds(250))
+            |            terminal.read_input(seconds(60))
+            |    invoke_scoped(read_once)
+            |
+            |trait ConcreteTerminalRace:
+            |    func tag(self: Self) -> Int
+            |    func poll_terminal(self: Self, terminal: Terminal) -> First[TerminalInput]:
+            |        first:
+            |            timeout(milliseconds(250))
+            |            terminal.read_input(seconds(60))
+            |
+            |implements ConcreteTerminalRace for Reader:
+            |    func tag(self: Self) -> Int:
+            |        0
+            |
+
+        aliased_program: String =
+            |import:
+            |    first: First(Finished, Timeout)
+            |    terminal as term: Terminal, TerminalInput
+            |    time: milliseconds, seconds
+            |
+            |func aliased(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        term.read_input(terminal, seconds(60))
+            |
+
+        escaping_body: String =
+            |func escape(terminal: Terminal) -> () -> First[TerminalInput]:
+            |    [[func() -> First[TerminalInput]:
+            |        first:
+            |            timeout(milliseconds(250))
+            |            terminal.read_input(seconds(60))]]
+            |
+
+        root_terminal_ok = match load_program_with_sources(
+            "blorp/standard_library/terminal.brp",
+            LibraryDirectory(LIBRARY),
+            NoPackages,
+            [
+                {
+                    path = "blorp/standard_library/terminal.brp",
+                    contents = "func main() -> Int:\n    0\n"
+                }
+            ],
+            None
+        ):
+            Ok(_): True
+            Err(_): False
+
+        root_keys_ok = match load_program_with_sources(
+            "blorp/standard_library/keys.brp",
+            LibraryDirectory(LIBRARY),
+            NoPackages,
+            [
+                {
+                    path = "blorp/standard_library/keys.brp",
+                    contents = "func main() -> Int:\n    0\n"
+                }
+            ],
+            None
+        ):
+            Ok(_): True
+            Err(_): False
+
+        admits("admitted main", HEADER + admitted_body)
+            .and(admits("aliased terminal", aliased_program))
+            .and(
+                rejects_case(
+                    HEADER + escaping_body,
+                    "scoped callables cannot be returned",
+                    "invoke the callable during this call, or return a closure that captures only ordinary values"
+                )
+            )
+            .and(root_terminal_ok)
+            .and(root_keys_ok)
+
+
+func test_non_designated_resource_calls_refused() -> Bool:
+    allow Console, FileRead, Environment:
+        write_body: String =
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = writer.[[write_all]]("a".to_bytes())
+            |            0
+            |        else:
+            |            0
+            |
+
+        read_body: String =
+            |func race(reader: Reader) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = reader.[[read_chunk]]()
+            |            0
+            |        else:
+            |            0
+            |
+
+        user_fn_body: String =
+            |func custom_read(terminal: Terminal) -> TerminalInput:
+            |    terminal.read_input(seconds(1))
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        [[custom_read]](terminal)
+            |
+
+        trait_body: String =
+            |resource union Device:
+            |    private Held(Int)
+            |trait DeviceOps:
+            |    func poll(self: Self) -> Int
+            |implements DeviceOps for Device:
+            |    func poll(self: Device) -> Int:
+            |        0
+            |func race(device: Device) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        device.[[poll]]()
+            |
+
+        param_body: String =
+            |func race(terminal: Terminal, op: (Terminal) -> Int) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        [[op]](terminal)
+            |
+
+        value_call_body: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    op: (Terminal, Duration) -> TerminalInput = read_input
+            |    first:
+            |        timeout(milliseconds(250))
+            |        [[op]](terminal, seconds(60))
+            |
+
+        void_bad_body: String =
+            |func race(writer: Writer) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        allow Console:
+            |            ignored = writer.[[write_all]]("a".to_bytes())
+            |            void
+            |
+
+        rejects_with_header([
+            (
+                write_body,
+                "`write_all` on resource writer cannot run in a first: branch",
+                resource_call_help("writer")
+            ),
+            (
+                read_body,
+                "`read_chunk` on resource reader cannot run in a first: branch",
+                resource_call_help("reader")
+            ),
+            (
+                user_fn_body,
+                "`custom_read` on resource terminal cannot run in a first: branch",
+                resource_call_help("terminal")
+            ),
+            (
+                trait_body,
+                "`DeviceOps.poll` on resource device cannot run in a first: branch",
+                resource_call_help("device")
+            ),
+            (
+                param_body,
+                "a call on resource terminal cannot run in a first: branch",
+                resource_call_help("terminal")
+            ),
+            (
+                value_call_body,
+                "a call on resource terminal cannot run in a first: branch",
+                resource_call_help("terminal")
+            ),
+            (
+                void_bad_body,
+                "`write_all` on resource writer cannot run in a first: branch",
+                resource_call_help("writer")
+            )
+        ])
+
+
+func test_loops_and_second_calls_refused() -> Bool:
+    allow Console, FileRead, Environment:
+        while_cond: String =
+            |pure func is_nothing(input: TerminalInput) -> Bool:
+            |    match input:
+            |        NothingYet: True
+            |        _: False
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while is_nothing(terminal.[[read_input]](seconds(1))):
+            |                void
+            |            0
+            |        else:
+            |            0
+            |
+
+        while_body: String =
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while True:
+            |                ignored = terminal.[[read_input]](seconds(1))
+            |                break
+            |            0
+            |        else:
+            |            0
+            |
+
+        for_body: String =
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            for _ in 0..2:
+            |                ignored = terminal.[[read_input]](seconds(1))
+            |            0
+            |        else:
+            |            0
+            |
+
+        for_iter_in_loop: String =
+            |pure func to_list(input: TerminalInput) -> List[TerminalInput]:
+            |    [input]
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while True:
+            |                for _ in to_list(terminal.[[read_input]](seconds(1))):
+            |                    void
+            |                break
+            |            0
+            |        else:
+            |            0
+            |
+
+        second_seq: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = terminal.read_input(seconds(1))
+            |            terminal.[[read_input]](seconds(2))
+            |        else:
+            |            NothingYet
+            |
+
+        second_if: String =
+            |func race(terminal: Terminal, fast: Bool) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if fast:
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            terminal.[[read_input]](seconds(2))
+            |
+
+        second_match: String =
+            |func race(terminal: Terminal, choice: Bool) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        match choice:
+            |            True:
+            |                ignored = terminal.read_input(seconds(1))
+            |                1
+            |            False:
+            |                ignored = terminal.[[read_input]](seconds(2))
+            |                2
+            |
+
+        void_second: String =
+            |func race(terminal: Terminal) -> First[Void]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        allow Console:
+            |            first_read = terminal.read_input(seconds(1))
+            |            second_read = terminal.[[read_input]](seconds(2))
+            |            void
+            |
+
+        rejects_with_header([
+            (while_cond, LOOP_MESSAGE, LOOP_HELP),
+            (while_body, LOOP_MESSAGE, LOOP_HELP),
+            (for_body, LOOP_MESSAGE, LOOP_HELP),
+            (for_iter_in_loop, LOOP_MESSAGE, LOOP_HELP),
+            (second_seq, SECOND_MESSAGE, SECOND_HELP),
+            (second_if, SECOND_MESSAGE, SECOND_HELP),
+            (second_match, SECOND_MESSAGE, SECOND_HELP),
+            (void_second, SECOND_MESSAGE, SECOND_HELP)
+        ])
+
+
+func test_impure_surrounding_and_non_call_uses_refused() -> Bool:
+    allow Console, FileRead, Environment:
+        impure_fn: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            [[print]]("hi")
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        impure_after_call: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            got = terminal.read_input(seconds(1))
+            |            [[print]]("hi")
+            |            got
+            |        else:
+            |            NothingYet
+            |
+
+        impure_method: String =
+            |trait Auditor:
+            |    func record_event(self: Self, text: String) -> Void
+            |record Sink { id: Int }
+            |implements Auditor for Sink:
+            |    func record_event(self: Sink, text: String) -> Void:
+            |        print(text)
+            |func race(terminal: Terminal, sink: Sink) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            sink.[[record_event]]("hi")
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        impure_param: String =
+            |func race(terminal: Terminal, side: () -> Void) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            [[side]]()
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        impure_value_call: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    side = func() -> Void: print("hi")
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            [[side]]()
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        nested_concurrent: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            [[concurrent]]:
+            |                a = 1
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        nested_first: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            nested = [[first]]:
+            |                print("hi")
+            |            terminal.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        list_use: String =
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = terminal.read_input(seconds(1))
+            |            [ [[terminal]] ].length()
+            |        else:
+            |            0
+            |
+
+        local_bind: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            t = [[terminal]]
+            |            t.read_input(seconds(1))
+            |        else:
+            |            NothingYet
+            |
+
+        nested_lambda: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            f = func() -> TerminalInput: [[terminal]].read_input(seconds(1))
+            |            f()
+            |        else:
+            |            NothingYet
+            |
+
+        nested_first_resource: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            nested = first:
+            |                [[terminal]].read_input(seconds(1))
+            |            terminal.read_input(seconds(2))
+            |        else:
+            |            NothingYet
+            |
+
+        rejects_with_header([
+            (
+                impure_fn,
+                "`print` is impure, so it cannot run alongside a lent-resource call in first:",
+                IMPURE_NAMED_HELP
+            ),
+            (
+                impure_after_call,
+                "`print` is impure, so it cannot run alongside a lent-resource call in first:",
+                IMPURE_NAMED_HELP
+            ),
+            (
+                impure_method,
+                "`Auditor.record_event` is impure, so it cannot run alongside a lent-resource call in first:",
+                IMPURE_NAMED_HELP
+            ),
+            (impure_param, IMPURE_OTHER_MESSAGE, IMPURE_OTHER_HELP),
+            (impure_value_call, IMPURE_OTHER_MESSAGE, IMPURE_OTHER_HELP),
+            (nested_concurrent, IMPURE_OTHER_MESSAGE, IMPURE_OTHER_HELP),
+            (nested_first, IMPURE_OTHER_MESSAGE, IMPURE_OTHER_HELP),
+            (
+                list_use,
+                "terminal is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            ),
+            (
+                local_bind,
+                "terminal is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            ),
+            (
+                nested_lambda,
+                "terminal is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            ),
+            (
+                nested_first_resource,
+                "terminal is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            )
+        ])
+
+
+func test_precedence_and_scoped_capture() -> Bool:
+    allow Console, FileRead, Environment:
+        impure_and_bad: String =
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            print("hi")
+            |            ignored = writer.[[write_all]]("a".to_bytes())
+            |            0
+            |        else:
+            |            0
+            |
+
+        two_bad: String =
+            |pure func pair(a: a, b: b) -> Int:
+            |    0
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        pair(
+            |            writer.[[write_all]]("a".to_bytes()),
+            |            writer.write_all("b".to_bytes())
+            |        )
+            |
+
+        loop_and_bad: String =
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while True:
+            |                ignored = writer.[[write_all]]("a".to_bytes())
+            |                break
+            |            0
+            |        else:
+            |            0
+            |
+
+        loop_and_second: String =
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            while True:
+            |                first_read = terminal.[[read_input]](seconds(1))
+            |                second_read = terminal.read_input(seconds(2))
+            |                break
+            |            0
+            |        else:
+            |            0
+            |
+
+        bad_and_non_call: String =
+            |func race(writer: Writer) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = writer.write_all("a".to_bytes())
+            |            [ [[writer]] ].length()
+            |        else:
+            |            0
+            |
+
+        impure_and_second: String =
+            |func race(terminal: Terminal) -> First[TerminalInput]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            print("hi")
+            |            first_read = terminal.read_input(seconds(1))
+            |            terminal.[[read_input]](seconds(2))
+            |        else:
+            |            NothingYet
+            |
+
+        scoped_with_resource: String =
+            |func race(writer: Writer, callback: scoped () -> Int) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        if True:
+            |            ignored = writer.write_all("a".to_bytes())
+            |            got = [[callback]]()
+            |            0
+            |        else:
+            |            0
+            |
+
+        rejects_with_header([
+            (
+                bad_and_non_call,
+                "writer is a resource, so a concurrent task cannot use it",
+                TASK_RESOURCE_HELP
+            ),
+            (
+                impure_and_bad,
+                "`write_all` on resource writer cannot run in a first: branch",
+                resource_call_help("writer")
+            ),
+            (
+                two_bad,
+                "`write_all` on resource writer cannot run in a first: branch",
+                resource_call_help("writer")
+            ),
+            (
+                loop_and_bad,
+                "`write_all` on resource writer cannot run in a first: branch",
+                resource_call_help("writer")
+            ),
+            (loop_and_second, LOOP_MESSAGE, LOOP_HELP),
+            (impure_and_second, SECOND_MESSAGE, SECOND_HELP),
+            (
+                scoped_with_resource,
+                "callback is scoped, so a concurrent task cannot use it",
+                "call it before or after the block"
+            )
+        ])
+
+
+func test_lookalikes_inherited_default_and_concurrent_unchanged() -> Bool:
+    allow Console, FileRead, Environment:
+        fake_terminal: SourceFile = {
+            path = "build/first-resources/terminal.brp",
+            contents =
+                |import:
+                |    time: Duration
+                |resource union Terminal:
+                |    private Held(Int)
+                |func read_input(terminal: Terminal, timeout: Duration) -> Int:
+                |    0
+                |
+        }
+
+        fake_terminal_root: String =
+            |import:
+            |    first: First(Finished, Timeout)
+            |    time: milliseconds, seconds
+            |    ./terminal: Terminal, read_input
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        terminal.[[read_input]](seconds(60))
+            |
+
+        fake_keys: SourceFile = {
+            path = "build/first-resources/keys.brp",
+            contents =
+                |import:
+                |    terminal: Terminal
+                |    time: Duration
+                |func read_events(terminal: Terminal, timeout: Duration) -> Int:
+                |    0
+                |
+        }
+
+        fake_keys_root: String =
+            |import:
+            |    first: First(Finished, Timeout)
+            |    terminal: Terminal
+            |    time: milliseconds, seconds
+            |    ./keys: read_events
+            |func race(terminal: Terminal) -> First[Int]:
+            |    first:
+            |        timeout(milliseconds(250))
+            |        terminal.[[read_events]](seconds(60))
+            |
+
+        fake_term_ok = rejects_marked(
+            fake_terminal_root,
+            "`read_input` on resource terminal cannot run in a first: branch",
+            resource_call_help("terminal"),
+            func(source: String): diagnose_files(source, [fake_terminal])
+        )
+
+        fake_keys_ok = rejects_marked(
+            fake_keys_root,
+            "`read_events` on resource terminal cannot run in a first: branch",
+            resource_call_help("terminal"),
+            func(source: String): diagnose_files(source, [fake_keys])
+        )
+
+        default_body: String =
+            |pure func touch(value: t) -> Int:
+            |    0
+            |trait BadDefault:
+            |    func tag(self: Self) -> Int
+            |    func bad(self: Self, terminal: Terminal) -> First[Int]:
+            |        first:
+            |            timeout(milliseconds(250))
+            |            if True:
+            |                ignored = terminal.read_input(seconds(1))
+            |                touch(self)
+            |            else:
+            |                0
+            |implements BadDefault for Reader:
+            |    func tag(self: Self) -> Int:
+            |        0
+            |
+
+        default_source = HEADER + default_body
+
+        inherited_ok = match diagnose(default_source):
+            Ok(_):
+                print_error("inherited default checked without diagnostic")
+                False
+            Err(diagnostics):
+                first = diagnostics.first
+                expected_msg = "the resource type Reader cannot use BadDefault's default bad"
+                expected_help = "write bad in this implementation without a concurrent task that uses the Reader, or do not implement BadDefault for Reader"
+                expected_note = "in BadDefault's default, with Self as Reader: a concurrent task cannot use the resource type Reader"
+
+                impl_pos = find_text(default_source, "implements BadDefault for Reader:", 0).get_or(
+                    0
+                )
+
+                touch_pos = find_text(default_source, "touch(self)", 0).get_or(0)
+
+                note_ok = match first.note:
+                    Some(NoteLines([line])):
+                        (line.text == expected_note)
+                            .and(line.span.source == module_source(root_module_id()))
+                            .and(line.span.start == touch_pos)
+                            .and(line.span.end == touch_pos + "touch".byte_length())
+                    _:
+                        False
+
+                matched = diagnostics.remaining
+                    .is_empty()
+                    .and(first.message == expected_msg)
+                    .and(first.help == expected_help)
+                    .and(first.span.source == module_source(root_module_id()))
+                    .and(first.span.start == impl_pos)
+                    .and(note_ok)
+
+                if matched.not():
+                    print_error(
+                        "inherited default mismatch: ${first.message} / ${first.help} (remaining=${diagnostics.remaining.length()})"
+                    )
+
+                matched
+
+        concurrent_body: String =
+            |func block(terminal: Terminal) -> Int:
+            |    concurrent:
+            |        input = [[terminal]].read_input(seconds(1))
+            |        other = 1
+            |    other
+            |
+
+        concurrently_source: String =
+            |import:
+            |    concurrent_list: ConcurrentList, concurrently
+            |    terminal: Terminal, read_input
+            |    time: seconds
+            |func fanout(terminal: Terminal) -> Int:
+            |    [1].concurrently(2).map([[func(_: Int) -> Int:
+            |        ignored = terminal.read_input(seconds(1))
+            |        0]]
+            |    ).length()
+            |
+
+        fake_term_ok
+            .and(fake_keys_ok)
+            .and(inherited_ok)
+            .and(
+                rejects_case(
+                    HEADER + concurrent_body,
+                    "terminal is a resource, so a concurrent task cannot use it",
+                    TASK_RESOURCE_HELP
+                )
+            )
+            .and(
+                rejects_case(
+                    concurrently_source,
+                    "scoped callables require a scoped parameter",
+                    "declare the receiving callback parameter scoped and call the function directly"
+                )
+            )
+
+
+TESTS: TestSuite = {
+    description = "Lent-resource first: branch rules",
+    tests = [
+        ("admitted lent-resource races", test_admitted_lent_resource_races),
+        ("non-designated resource calls refused", test_non_designated_resource_calls_refused),
+        ("resource calls in loops and second calls refused", test_loops_and_second_calls_refused),
+        (
+            "impure surrounding work and non-call uses refused",
+            test_impure_surrounding_and_non_call_uses_refused
+        ),
+        ("precedence and scoped callable capture", test_precedence_and_scoped_capture),
+        (
+            "lookalikes, inherited default and concurrent/concurrently unchanged",
+            test_lookalikes_inherited_default_and_concurrent_unchanged
+        )
+    ]
+}

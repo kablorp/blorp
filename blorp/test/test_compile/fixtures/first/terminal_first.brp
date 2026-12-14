@@ -1,0 +1,190 @@
+-- End-to-end PTY cases for lent-resource `first:` branches (FIBERS_PLAN.md, 5k):
+-- flagship `next_key(terminal: Terminal)` (key wins vs timeout wins), two branches
+-- on one `Terminal`, losing `terminal.read_input` preserving a typed key, pending
+-- `Resized` (`SIGWINCH`), and pending `Resumed` (`SIGCONT`), and `keys.read_events`
+-- winning and losing a race without losing input or `KeyDecoder` state.
+import:
+    bytes: to_text
+    console/output: flush, print
+    files/read: read_text
+    first: First(Finished, Timeout)
+    keys:
+        DecodedEvents,
+        Key(ArrowUp, Character, Escape),
+        KeyDecoder,
+        TerminalEvent(Closed, KeyPressed),
+        new_decoder,
+        read_events
+    list: get
+    path: Path, to_path
+    terminal:
+        Terminal,
+        TerminalError,
+        TerminalInput(EndOfInput, NothingYet, Resized, Resumed, Typed),
+        read_input,
+        with_raw_mode
+    time: elapsed, milliseconds, seconds, to_nanoseconds
+
+
+-- Flagship 5k example: captures ONLY `terminal` (erased VoidType), exercising
+-- ISO C11 empty-struct prevention on `ValueFields([VoidType])`.
+func next_key(terminal: Terminal) -> First[TerminalInput]:
+    first:
+        timeout(milliseconds(250))
+        terminal.read_input(seconds(60))
+
+
+private pure func show_input(input: TerminalInput) -> String:
+    match input:
+        Typed(raw):
+            match raw.to_text():
+                Some(text): "Typed(${text})"
+                None: "Typed(bytes)"
+        NothingYet:
+            "NothingYet"
+        Resumed:
+            "Resumed"
+        Resized:
+            "Resized"
+        EndOfInput:
+            "EndOfInput"
+
+
+private pure func show_first_input(result: First[TerminalInput]) -> String:
+    match result:
+        Finished(input): "Finished(${show_input(input)})"
+        Timeout: "Timeout"
+
+
+private pure func show_events(events: List[TerminalEvent]) -> String:
+    var parts: List[String] = []
+
+    for event in events:
+        label = match event:
+            KeyPressed(Character(text), _): "Key(${text})"
+            KeyPressed(ArrowUp, _): "Key(ArrowUp)"
+            KeyPressed(Escape, _): "Key(Esc)"
+            KeyPressed(_, _): "Key(other)"
+            TerminalEvent.Resumed: "Resumed"
+            TerminalEvent.Resized: "Resized"
+            Closed: "Closed"
+            _: "Other"
+
+        parts = parts.append(label)
+
+    parts.join(",")
+
+
+-- Holds the carrier thread without yielding so a sibling `read_input` helper
+-- completes on its worker thread before this branch claims the race, ensuring
+-- the losing branch executes `blorp_terminal_read_input_discard`.
+private func hold_carrier_and_win(delay_ms: Int) -> TerminalInput:
+    start = elapsed().to_nanoseconds()
+    target = start + delay_ms * 1000000
+
+    while elapsed().to_nanoseconds() < target:
+        void
+
+    NothingYet
+
+
+private func wait_gate(gate: Path) -> Void:
+    print("READY")
+    flush()
+    ignored = read_text(gate)
+    void
+
+
+private func run_mode(mode: String, gate: Path, terminal: Terminal) -> Result[Void, String]:
+    if mode == "key_wins":
+        wait_gate(gate)
+        print(show_first_input(next_key(terminal)))
+    else if mode == "timeout_wins":
+        print(show_first_input(next_key(terminal)))
+    else if mode == "two_branches":
+        wait_gate(gate)
+
+        got = first:
+            timeout(seconds(5))
+            terminal.read_input(seconds(60))
+            terminal.read_input(seconds(60))
+
+        print("first:${show_first_input(got)}")
+        flush()
+        print("after:${show_input(terminal.read_input(seconds(5)))}")
+    else if mode == "lose_preserves":
+        wait_gate(gate)
+
+        raced = first:
+            terminal.read_input(seconds(5))
+            hold_carrier_and_win(50)
+
+        print("raced:${show_first_input(raced)}")
+        print("after:${show_input(terminal.read_input(milliseconds(250)))}")
+    else if mode == "keys_win":
+        decoder = new_decoder()
+        wait_gate(gate)
+
+        raced = first:
+            timeout(seconds(5))
+            terminal.read_events(decoder, seconds(60))
+
+        match raced:
+            Finished(decoded): print("events:${show_events(decoded.events)}")
+            Timeout: print("Timeout")
+    else if mode == "keys_lose":
+        -- Stage the leading ESC byte into `pending.decoder` before the race so
+        -- losing `keys.read_events` proves both pending input bytes (`[A`) and
+        -- immutable `KeyDecoder` state (the carried ESC prefix) survive intact.
+        wait_gate(gate)
+        pending = terminal.read_events(new_decoder(), milliseconds(500))
+        print("staged:${show_events(pending.events)}")
+        flush()
+        ignored = read_text(gate)
+
+        raced: First[DecodedEvents] = first:
+            terminal.read_events(pending.decoder, seconds(5))
+
+            if True:
+                discard = hold_carrier_and_win(50)
+                { events = [], decoder = pending.decoder }
+            else:
+                { events = [], decoder = pending.decoder }
+
+        match raced:
+            Finished(decoded): print("raced:${show_events(decoded.events)}")
+            Timeout: print("Timeout")
+
+        after = terminal.read_events(pending.decoder, milliseconds(250))
+        print("after:${show_events(after.events)}")
+    else:
+        print("unknown:${mode}")
+
+    Ok(void)
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, FileRead, Terminal:
+        match (get(arguments, 1), get(arguments, 2)):
+            (Some(mode), Some(gate_text)):
+                match gate_text.to_path():
+                    Ok(gate):
+                        match with_raw_mode(
+                            func(terminal: Terminal) -> Result[Void, String]: run_mode(
+                                mode,
+                                gate,
+                                terminal
+                            ),
+                            pure func(error: TerminalError) -> String: "${error}"
+                        ):
+                            Ok(_):
+                                0
+                            Err(message):
+                                print("error:${message}")
+                                1
+                    Err(error):
+                        print("path:${error}")
+                        2
+            _:
+                print("usage")
+                2

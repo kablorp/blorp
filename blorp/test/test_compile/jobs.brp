@@ -14,6 +14,7 @@ import:
     test: TestSuite
     ../driver/harness:
         CCompiler,
+        COMPILATION_TIMEOUT_MS,
         CompileCeiling,
         FIXTURES,
         LIBRARY_ROOT,
@@ -29,7 +30,7 @@ import:
         verify_optimized_builds,
         verify_program,
         with_arguments
-    ../driver/reports: report_allocations
+    ../driver/reports: report_allocations, verify_accounting
 
 
 private RUN_TIMEOUT_MS: Int = 10000
@@ -83,6 +84,8 @@ private CONSOLE_LINE_DELIVERED_CEILING: CompileCeiling = { allocations = 130502 
 private ADMISSION_HELD_CEILING: CompileCeiling = { allocations = 208001 }
 private CHILD_NOFILE_RESTORED_CEILING: CompileCeiling = { allocations = 216398 }
 private TERMINAL_SCOPE_CHILD_RUNNING_CEILING: CompileCeiling = { allocations = 276623 }
+private TERMINAL_FIRST_CEILING: CompileCeiling = { allocations = 370850 }
+private PTY_PEER_SOURCE: String = "blorp/test/test_compile/fixtures/first/pty_peer.c"
 
 
 -- The lines console_readers is given: "line 0" to "line 1999".
@@ -315,6 +318,100 @@ private func verify_child_nofile_restored(
             )
         )
     )
+
+
+private func verify_terminal_first(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    peer = work_directory + "/terminal_first_pty_peer"
+
+    build ?= isolated(c_compiler.path, [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        "-O2",
+        PTY_PEER_SOURCE,
+        "-o",
+        peer
+    ])
+
+    _ ?= run_expecting("the PTY peer's build", build, COMPILATION_TIMEOUT_MS, 0)
+
+    binaries ?= build_program(
+        compiler,
+        c_compiler,
+        work_directory,
+        fixture_program("first_terminal_first", "first/terminal_first", TERMINAL_FIRST_CEILING, [])
+    )
+
+    cases: List[(String, String, String)] = [
+        ("key", "key_wins", "Finished(Typed(k))\n"),
+        ("timeout", "timeout_wins", "Timeout\n"),
+        ("two_keys", "two_branches", "first:Finished(Typed(a))\nafter:Typed(b)\n"),
+        ("key", "lose_preserves", "raced:Finished(NothingYet)\nafter:Typed(k)\n"),
+        ("resized", "lose_preserves", "raced:Finished(NothingYet)\nafter:Resized\n"),
+        ("resumed", "lose_preserves", "raced:Finished(NothingYet)\nafter:Resumed\n"),
+        ("key", "keys_win", "events:Key(k)\n"),
+        ("split_arrow", "keys_lose", "staged:\nraced:\nafter:Key(ArrowUp)\n")
+    ]
+
+    gate = work_directory + "/terminal_first_gate.fifo"
+    var outcome: Result[Void, String] = Ok(void)
+
+    for entry in cases:
+        match (outcome, entry):
+            (Ok(_), (peer_mode, binary_mode, expected_stdout)):
+                for target in [(binaries.normal, False), (binaries.strict, True)]:
+                    match (outcome, target):
+                        (Ok(_), (binary, strict)):
+                            label = "${binary}.${peer_mode}.${binary_mode}"
+                            started = isolated(peer, [peer_mode, gate, binary, binary_mode])
+
+                            outcome = match started:
+                                Err(error):
+                                    Err(error)
+                                Ok(command):
+                                    environment = if strict:
+                                        strict_leak_check()
+                                    else:
+                                        command.environment
+
+                                    match run_expecting(
+                                        label,
+                                        { command | environment = environment },
+                                        RUN_TIMEOUT_MS,
+                                        0
+                                    ):
+                                        Err(error):
+                                            Err(error)
+                                        Ok(ran):
+                                            stderr_ok = if strict:
+                                                verify_accounting(ran.stderr, True)
+                                            else if ran.stderr == "":
+                                                Ok(void)
+                                            else:
+                                                Err("expected no stderr; got ${ran.stderr}")
+
+                                            match stderr_ok:
+                                                Err(error):
+                                                    Err("${label}: ${error}")
+                                                Ok(_):
+                                                    if ran.stdout == expected_stdout:
+                                                        Ok(void)
+                                                    else:
+                                                        Err(
+                                                            "${label}: expected stdout ${expected_stdout}; got ${ran.stdout}"
+                                                        )
+                        _:
+                            void
+            _:
+                void
+
+    outcome
 
 
 -- seeded_order's input: a line for each of its four readers in each run.
@@ -684,6 +781,10 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                         )
                     )
                 )
+            ),
+            (
+                "lent-resource first: branches read terminal input and keys, serialize on one Terminal, and preserve typed keys, Resized, Resumed, and KeyDecoder state on loss",
+                func(): reported(verify_terminal_first(compiler, c_compiler, work_directory))
             )
         ]
     }

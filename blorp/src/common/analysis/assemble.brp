@@ -113,6 +113,9 @@ record ParsedContents {
     foundation: FoundationModules,
     -- The exact configured first.brp, when ordinary imports loaded it.
     first_home: Option[ModuleId],
+    -- The exact configured terminal.brp and keys.brp, when loaded as library modules.
+    terminal_home: Option[ModuleId],
+    keys_home: Option[ModuleId],
     builtin_types: List[ParsedBuiltinDeclaration],
     modules: List[ParsedModuleRow],
     -- The rows of `modules` again, each once, after the modules it imports
@@ -133,6 +136,8 @@ private record ProgramBuilder {
     entrypoint: NameId,
     synthesized_entry: Bool,
     first_home: Option[ModuleId],
+    terminal_home: Option[ModuleId],
+    keys_home: Option[ModuleId],
     builtin_types: List[ParsedBuiltinDeclaration],
     modules: List[ParsedModuleRow],
     functions: List[ParsedFunctionGroup],
@@ -165,6 +170,8 @@ EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
     entrypoint = PROGRAM_NAMES.main,
     synthesized_entry = False,
     first_home = None,
+    terminal_home = None,
+    keys_home = None,
     builtin_types = [],
     modules = [],
     functions = [],
@@ -181,6 +188,35 @@ pure func assembly_names(assembly: ParsedAssembly) -> NameTable:
         ParsedAssembly.Underlying(contents): contents.names
 
 
+private pure func library_module_id(
+    modules: List[ParsedModuleRow],
+    module: ModuleId,
+    label: String
+) -> Result[ModuleId, Diagnostic]:
+    match modules.find(pure func(row: ParsedModuleRow) -> Bool: row.module == module):
+        Some(row):
+            if row.role == LibraryModule:
+                Ok(module)
+            else:
+                Err(source_bundle_error("the ${label} module must be a library module"))
+        None:
+            Err(source_bundle_error("the ${label} module is absent from the source bundle"))
+
+
+private pure func optional_library_module_id(
+    modules: List[ParsedModuleRow],
+    module: Option[ModuleId],
+    label: String
+) -> Result[Option[ModuleId], Diagnostic]:
+    match module:
+        Some(id):
+            modules
+                .library_module_id(id, label)
+                .map(Some)
+        None:
+            Ok(None)
+
+
 -- Loading supplies a path identity, never a module stem or a declaration name.
 pure func designate_first_home(
     assembly: ParsedAssembly,
@@ -189,14 +225,39 @@ pure func designate_first_home(
     builder = match assembly:
         ParsedAssembly.Underlying(builder): builder
 
-    match builder.modules.find(pure func(row: ParsedModuleRow) -> Bool: row.module == module):
-        Some(row):
-            if row.role == LibraryModule:
-                Ok(ParsedAssembly.Underlying({ builder | first_home = Some(module) }))
-            else:
-                Err(source_bundle_error("the first module must be a library module"))
-        None:
-            Err(source_bundle_error("the first module is absent from the source bundle"))
+    id ?= builder.modules.library_module_id(module, "first")
+    Ok(ParsedAssembly.Underlying({ builder | first_home = Some(id) }))
+
+
+pure func designate_race_resource_homes(
+    assembly: ParsedAssembly,
+    terminal: Option[ModuleId],
+    keys: Option[ModuleId]
+) -> Result[ParsedAssembly, Diagnostic]:
+    match (terminal, keys):
+        (None, None):
+            Ok(assembly)
+        _:
+            builder = match assembly:
+                ParsedAssembly.Underlying(builder): builder
+
+            builder.modules
+                .optional_library_module_id(terminal, "terminal")
+                .and_then(
+                    pure func(
+                        terminal_home: Option[ModuleId]
+                    ) -> Result[ParsedAssembly, Diagnostic]:
+                        builder.modules
+                            .optional_library_module_id(keys, "keys")
+                            .map(pure func(keys_home: Option[ModuleId]) -> ParsedAssembly:
+                                ParsedAssembly.Underlying(
+                                    { builder |
+                                        terminal_home = terminal_home,
+                                        keys_home = keys_home
+                                    }
+                                )
+                            )
+                )
 
 
 private SUITE_DECLARATION: String = "TESTS: TestSuite = { description = ..., tests = [...] }"
@@ -668,6 +729,8 @@ pure func append_module(
             entrypoint = builder.entrypoint,
             synthesized_entry = builder.synthesized_entry,
             first_home = builder.first_home,
+            terminal_home = builder.terminal_home,
+            keys_home = builder.keys_home,
             builtin_types = builtin_types,
             modules = builder.modules.append({
                 module = contents.module,
@@ -962,6 +1025,8 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
             synthesized_entry = builder.synthesized_entry,
             foundation = foundation,
             first_home = builder.first_home,
+            terminal_home = builder.terminal_home,
+            keys_home = builder.keys_home,
             builtin_types = builder.builtin_types,
             modules = builder.modules,
             dependency_order = ordered,

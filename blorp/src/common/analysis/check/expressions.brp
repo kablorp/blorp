@@ -5597,51 +5597,56 @@ private pure func freeze_pending_step(
     Ok({ form = form, value_type = value_type, span = step.span })
 
 
--- Impure calls inside a `debug.log(...)` argument are rejected even in an
--- impure function so `--release` elision can never drop a side effect.
-private pure func check_debug_log_target(
+union CallTargetPurity:
+    PureTarget
+    ImpureTarget(Option[ImpureCallee])
+
+
+-- Classifies a call target as pure or impure. Shared by `debug.log` argument
+-- validation and lent-resource `first:` branches (which also forbid pool work).
+pure func call_target_purity(
     call: CheckedCall,
     signatures: List[AcceptedFunction],
-    traits: TraitAvailability
-) -> Result[Void, CheckError]:
+    traits: model.AcceptedTraits,
+    forbid_pool_work: Bool
+) -> Result[CallTargetPurity, CheckError]:
     match call.target:
         UserFunction(id, _):
             match signatures.get(id.function_number()):
                 Some(accepted):
                     if accepted.signature.purity == Impure:
-                        Err(call_error(call.span, DebugLogImpureCall(CalledFunction(id))))
+                        Ok(ImpureTarget(Some(CalledFunction(id))))
                     else:
-                        Ok(void)
+                        Ok(PureTarget)
                 None:
                     Err(checker_invariant(call.span, InvalidInferenceWorklist))
         TraitMethod(method):
-            match method_id_contract(
-                call.span,
-                model.method_identity(method),
-                traits.accepted_traits()
-            ):
+            match method_id_contract(call.span, model.method_identity(method), traits):
                 Err(error):
                     Err(error)
                 Ok(contract):
                     if contract.signature.purity == Impure:
-                        Err(
-                            call_error(
-                                call.span,
-                                DebugLogImpureCall(CalledMethod(model.method_identity(method)))
-                            )
-                        )
+                        Ok(ImpureTarget(Some(CalledMethod(model.method_identity(method)))))
                     else:
-                        Ok(void)
+                        Ok(PureTarget)
         RuntimeFunction(operation):
-            if (
-                operation
-                    .runtime_effect()
-                    .effect_purity()
-                == Impure
+            pool_work: Bool = match operation:
+                builtins.ConcurrencyParallelMap(_) | builtins.ConcurrencyParallelFilter(_, _):
+                    forbid_pool_work
+                _:
+                    False
+
+            if pool_work.or(
+                (
+                    operation
+                        .runtime_effect()
+                        .effect_purity()
+                    == Impure
+                )
             ):
-                Err(call_error(call.span, DebugLogImpureCallable))
+                Ok(ImpureTarget(None))
             else:
-                Ok(void)
+                Ok(PureTarget)
         CallableParameter(parameter):
             match signatures.get(
                 parameter
@@ -5656,19 +5661,34 @@ private pure func check_debug_log_target(
                             Err(checker_invariant(call.span, InvalidInferenceWorklist))
                         Some(param_type):
                             match param_type.value_type:
-                                CallableType(Impure, _, _):
-                                    Err(call_error(call.span, DebugLogImpureCallable))
-                                _:
-                                    Ok(void)
+                                CallableType(Impure, _, _): Ok(ImpureTarget(None))
+                                _: Ok(PureTarget)
         ValueCall(callee):
             match callee.value_type:
-                CallableType(Impure, _, _): Err(call_error(call.span, DebugLogImpureCallable))
-                _: Ok(void)
+                CallableType(Impure, _, _): Ok(ImpureTarget(None))
+                _: Ok(PureTarget)
         RunTask(_) | JoinTasks(_, _):
-            Ok(void)
+            if forbid_pool_work:
+                Ok(ImpureTarget(None))
+            else:
+                Ok(PureTarget)
         -- Fibers run only impure tasks.
         StartFibers(_) | RaceTasks(_):
-            Err(call_error(call.span, DebugLogImpureCallable))
+            Ok(ImpureTarget(None))
+
+
+-- Impure calls inside a `debug.log(...)` argument are rejected even in an
+-- impure function so `--release` elision can never drop a side effect.
+private pure func check_debug_log_target(
+    call: CheckedCall,
+    signatures: List[AcceptedFunction],
+    traits: TraitAvailability
+) -> Result[Void, CheckError]:
+    match call.call_target_purity(signatures, traits.accepted_traits(), False):
+        Err(error): Err(error)
+        Ok(PureTarget): Ok(void)
+        Ok(ImpureTarget(Some(callee))): Err(call_error(call.span, DebugLogImpureCall(callee)))
+        Ok(ImpureTarget(None)): Err(call_error(call.span, DebugLogImpureCallable))
 
 
 private pure func validate_debug_log_expr(
