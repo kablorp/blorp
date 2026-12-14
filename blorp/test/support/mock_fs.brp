@@ -1,0 +1,395 @@
+---
+In-memory virtual filesystem and `mock`-backed helpers for unit tests.
+
+Replaces temporary directories, fixture file reads, working-directory lookups,
+and symlink-creating subprocesses in `--test-suite` tests by mocking
+`environment.get_current_directory`, `files/entry.entry_kind`,
+`files/read.read_text`, and `files/list.list_directory` with pure closures over
+an immutable `VirtualFs`. Because `mock` discharges the mocked I/O functions'
+permissions at compile time and intercepts their calls at runtime, callers need
+no `FileRead`, `FileWrite`, `Environment`, or `Process` permissions.
+---
+import:
+    bool: and, not, or
+    dict: empty, Dict methods
+    environment: CurrentDirectoryError, get_current_directory
+    files/entry: Entry, EntryError, EntryKind(File, Directory, Symlink), entry_kind
+    files/list: ListError, list_directory
+    files/read: ReadError, read_text
+    path: Path, is_absolute, join, normalize, to_path
+    ../../build/generated/embedded_library: EMBEDDED_LIBRARY_PATHS, embedded_library_file
+    ../../src/common/analysis/load/load:
+        LibrarySource,
+        LoadFailure,
+        LoadedProgram,
+        PackagesSource,
+        SourceLoadFailure,
+        load_program,
+        load_program_with_sources,
+        load_test_program
+    ../../src/common/syntax/source: SourceFile
+    ../../src/common/syntax/syntax: CompletionHole
+    ../../src/common/utils/text: byte_order_before
+
+
+private DEFAULT_WORK_DIR: String = "/work/project"
+
+
+private SLASH_BYTE: UInt8 = 47
+
+
+record VirtualFs {
+    cwd: String,
+    files: Dict[String, String],
+    symlinks: List[String],
+    directories: List[String],
+    stdlib_root: Option[String]
+}
+
+
+pure func empty_fs() -> VirtualFs:
+    { cwd = DEFAULT_WORK_DIR, files = empty(), symlinks = [], directories = [], stdlib_root = None }
+
+
+private pure func resolve_virtual_path(cwd: String, path: Path) -> String:
+    if path.is_absolute():
+        "${path.normalize()}"
+    else:
+        match cwd.to_path():
+            Ok(base): "${base.join(path).normalize()}"
+            Err(_): "${path.normalize()}"
+
+
+private pure func normalize_path_under(cwd: String, raw: String) -> String:
+    match raw.to_path():
+        Err(_): raw
+        Ok(path): resolve_virtual_path(cwd, path)
+
+
+pure func virtual_path(fs: VirtualFs, path: String) -> String:
+    normalize_path_under(fs.cwd, path)
+
+
+pure func with_stdlib_at(fs: VirtualFs, root: String) -> VirtualFs:
+    { fs | stdlib_root = Some(normalize_path_under(fs.cwd, root)) }
+
+
+pure func with_file(fs: VirtualFs, path: String, contents: String) -> VirtualFs:
+    resolved = normalize_path_under(fs.cwd, path)
+    { fs | files = fs.files.set(resolved, contents) }
+
+
+pure func with_files(fs: VirtualFs, entries: List[(String, String)]) -> VirtualFs:
+    var next = fs
+
+    for entry in entries:
+        (path, contents) = entry
+        next = next.with_file(path, contents)
+
+    next
+
+
+pure func with_directory(fs: VirtualFs, path: String) -> VirtualFs:
+    resolved = normalize_path_under(fs.cwd, path)
+
+    if fs.directories.contains(resolved):
+        fs
+    else:
+        { fs | directories = fs.directories.append(resolved) }
+
+
+pure func with_symlink(fs: VirtualFs, path: String) -> VirtualFs:
+    resolved = normalize_path_under(fs.cwd, path)
+
+    if fs.symlinks.contains(resolved):
+        fs
+    else:
+        { fs | symlinks = fs.symlinks.append(resolved) }
+
+
+private pure func child_prefix(directory: String) -> String:
+    if directory == "/":
+        "/"
+    else:
+        "${directory}/"
+
+
+private pure func stdlib_relative(fs: VirtualFs, target: String) -> Option[String]:
+    match fs.stdlib_root:
+        None:
+            None
+        Some(root):
+            prefix = child_prefix(root)
+
+            if target.starts_with(prefix):
+                target.byte_slice(prefix.byte_length(), target.byte_length())
+            else:
+                None
+
+
+private pure func has_virtual_file(fs: VirtualFs, target: String) -> Bool:
+    if (
+        fs.files
+            .get(target)
+            .is_some()
+    ):
+        True
+    else:
+        match stdlib_relative(fs, target):
+            Some(relative): embedded_library_file(relative).is_some()
+            None: False
+
+
+private pure func stdlib_has_directory(fs: VirtualFs, target: String) -> Bool:
+    match fs.stdlib_root:
+        None:
+            False
+        Some(root):
+            if or(target == root, root.starts_with(child_prefix(target))):
+                True
+            else:
+                match stdlib_relative(fs, target):
+                    None:
+                        False
+                    Some(relative):
+                        prefix = "${relative}/"
+                        EMBEDDED_LIBRARY_PATHS.any(pure func(path): path.starts_with(prefix))
+
+
+private pure func is_virtual_directory(fs: VirtualFs, target: String) -> Bool:
+    if or(target == "/", target == fs.cwd):
+        True
+    else if fs.directories.contains(target):
+        True
+    else if stdlib_has_directory(fs, target):
+        True
+    else:
+        prefix = child_prefix(target)
+
+        if fs.cwd.starts_with(prefix):
+            True
+        else if fs.symlinks.any(pure func(path): path.starts_with(prefix)):
+            True
+        else if fs.directories.any(pure func(path): path.starts_with(prefix)):
+            True
+        else:
+            fs.files
+                .entries()
+                .any(pure func(entry: (String, String)) -> Bool:
+                    (path, _) = entry
+                    path.starts_with(prefix)
+                )
+
+
+private pure func virtual_cwd(fs: VirtualFs) -> Result[Path, CurrentDirectoryError]:
+    match fs.cwd.to_path():
+        Ok(path): Ok(path)
+        Err(_): Err(CurrentDirectoryError.NotFound)
+
+
+private pure func virtual_entry_kind(
+    fs: VirtualFs,
+    path: Path
+) -> Result[Option[EntryKind], EntryError]:
+    target = resolve_virtual_path(fs.cwd, path)
+
+    if fs.symlinks.contains(target):
+        Ok(Some(Symlink))
+    else if has_virtual_file(fs, target):
+        Ok(Some(File))
+    else if is_virtual_directory(fs, target):
+        Ok(Some(Directory))
+    else:
+        Ok(None)
+
+
+private pure func virtual_read_text(fs: VirtualFs, path: Path) -> Result[String, ReadError]:
+    target = resolve_virtual_path(fs.cwd, path)
+
+    match fs.files.get(target):
+        Some(contents):
+            Ok(contents)
+        None:
+            stdlib_contents = match stdlib_relative(fs, target):
+                Some(relative): embedded_library_file(relative)
+                None: None
+
+            match stdlib_contents:
+                Some(contents):
+                    Ok(contents)
+                None:
+                    if is_virtual_directory(fs, target):
+                        Err(ReadError.IsADirectory)
+                    else:
+                        Err(ReadError.NotFound)
+
+
+private pure func first_slash(text: String) -> Option[Int]:
+    var found: Option[Int] = None
+
+    for position in 0..text.byte_length():
+        if text.byte_at(position) == Some(SLASH_BYTE):
+            found = Some(position)
+            break
+
+    found
+
+
+private pure func add_direct_child(
+    children: Dict[String, EntryKind],
+    prefix: String,
+    candidate: String,
+    leaf_kind: EntryKind
+) -> Dict[String, EntryKind]:
+    if not(candidate.starts_with(prefix)):
+        children
+    else:
+        match candidate.byte_slice(prefix.byte_length(), candidate.byte_length()):
+            None:
+                children
+            Some(rest):
+                if rest.is_empty():
+                    children
+                else:
+                    match first_slash(rest):
+                        Some(slash):
+                            match rest.byte_slice(0, slash):
+                                Some(name):
+                                    if (
+                                        children
+                                            .get(name)
+                                            .is_some()
+                                    ):
+                                        children
+                                    else:
+                                        children.set(name, Directory)
+                                None:
+                                    children
+                        None:
+                            children.set(rest, leaf_kind)
+
+
+private pure func sort_entries(entries: List[Entry]) -> List[Entry]:
+    var sorted: List[Entry] = []
+
+    for entry in entries:
+        var position = sorted.length()
+        var moving: Bool = True
+
+        while moving.and(position > 0):
+            moving = match sorted.get(position - 1):
+                Some(previous): byte_order_before(entry.name, previous.name)
+                None: False
+
+            if moving:
+                position = position - 1
+
+        sorted = sorted
+            .take(position)
+            .append(entry)
+            .concat(sorted.drop(position))
+
+    sorted
+
+
+private pure func virtual_list_directory(
+    fs: VirtualFs,
+    path: Path
+) -> Result[List[Entry], ListError]:
+    target = resolve_virtual_path(fs.cwd, path)
+
+    if has_virtual_file(fs, target):
+        Err(ListError.NotADirectory)
+    else if not(is_virtual_directory(fs, target)):
+        Err(ListError.NotFound)
+    else:
+        prefix = child_prefix(target)
+        var children: Dict[String, EntryKind] = add_direct_child(empty(), prefix, fs.cwd, Directory)
+
+        for dir in fs.directories:
+            children = add_direct_child(children, prefix, dir, Directory)
+
+        match fs.stdlib_root:
+            Some(root):
+                stdlib_prefix = child_prefix(root)
+
+                for rel in EMBEDDED_LIBRARY_PATHS:
+                    children = add_direct_child(children, prefix, "${stdlib_prefix}${rel}", File)
+            None:
+                void
+
+        for entry in fs.files.entries():
+            (file_path, _) = entry
+            children = add_direct_child(children, prefix, file_path, File)
+
+        for link in fs.symlinks:
+            children = add_direct_child(children, prefix, link, Symlink)
+
+        var listed: List[Entry] = []
+
+        for item in children.entries():
+            (name, kind) = item
+            listed = listed.append({ name = name, kind = kind })
+
+        Ok(sort_entries(listed))
+
+
+pure func mock_cwd(fs: VirtualFs) -> pure () -> Result[Path, CurrentDirectoryError]:
+    pure func() -> Result[Path, CurrentDirectoryError]: fs.virtual_cwd()
+
+
+pure func mock_entry_kind(fs: VirtualFs) -> pure (Path) -> Result[Option[EntryKind], EntryError]:
+    pure func(path: Path) -> Result[Option[EntryKind], EntryError]: fs.virtual_entry_kind(path)
+
+
+pure func mock_read_text(fs: VirtualFs) -> pure (Path) -> Result[String, ReadError]:
+    pure func(path: Path) -> Result[String, ReadError]: fs.virtual_read_text(path)
+
+
+pure func mock_list_directory(fs: VirtualFs) -> pure (Path) -> Result[List[Entry], ListError]:
+    pure func(path: Path) -> Result[List[Entry], ListError]: fs.virtual_list_directory(path)
+
+
+func load_program_in_fs(
+    fs: VirtualFs,
+    root: String,
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    mock (
+        get_current_directory = fs.mock_cwd(),
+        entry_kind = fs.mock_entry_kind(),
+        read_text = fs.mock_read_text()
+    ):
+        load_program(root, library, packages)
+
+
+func load_program_with_sources_in_fs(
+    fs: VirtualFs,
+    root: String,
+    library: LibrarySource,
+    packages: PackagesSource,
+    overrides: List[SourceFile],
+    hole: Option[CompletionHole]
+) -> Result[LoadedProgram, SourceLoadFailure]:
+    mock (
+        get_current_directory = fs.mock_cwd(),
+        entry_kind = fs.mock_entry_kind(),
+        read_text = fs.mock_read_text()
+    ):
+        load_program_with_sources(root, library, packages, overrides, hole)
+
+
+func load_test_program_in_fs(
+    fs: VirtualFs,
+    root: String,
+    extra_roots: List[String],
+    library: LibrarySource,
+    packages: PackagesSource
+) -> Result[LoadedProgram, LoadFailure]:
+    mock (
+        get_current_directory = fs.mock_cwd(),
+        entry_kind = fs.mock_entry_kind(),
+        read_text = fs.mock_read_text()
+    ):
+        load_test_program(root, extra_roots, library, packages)

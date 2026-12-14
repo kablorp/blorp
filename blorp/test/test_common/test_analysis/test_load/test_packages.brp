@@ -5,14 +5,10 @@ and checker boundaries (`allow`/`disallow`, stdlib builtins, orphan traits).
 ---
 import:
     bool: and, not
-    files/create_directory: create_directories
-    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
-    files/write: write_text
-    path: Path, join, parent, to_path
+    path: Path, to_path
     test: TestSuite
     ../../../../src/common/analysis/assemble:
         EMPTY_ASSEMBLY,
-        ParsedModuleRow,
         append_module,
         assembly_names,
         parsed_contents
@@ -26,8 +22,6 @@ import:
         SourceLoadFailure(LoadingFailed),
         embedded_package_stem_ambiguity,
         library_layout,
-        load_program,
-        load_program_with_sources,
         module_role,
         package_name,
         package_relative_path
@@ -41,10 +35,18 @@ import:
         module_source,
         root_module_id
     ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs:
+        VirtualFs,
+        empty_fs,
+        load_program_in_fs,
+        load_program_with_sources_in_fs,
+        with_file,
+        with_files,
+        with_stdlib_at
     ../../../support/text_search: find_text
 
 
-private LIBRARY_ROOT: String = "blorp/standard_library"
+private LIBRARY_ROOT: String = "/stdlib"
 
 private WORK: String = "/work"
 
@@ -67,43 +69,8 @@ private pure func is_overlapping(library: LibrarySource, packages: PackagesSourc
     make_layout(library, packages) == Err("overlapping")
 
 
-private pure func path_under(base: Path, relative: String) -> Path:
-    match relative.to_path():
-        Ok(rel): base.join(rel)
-        Err(_): base
-
-
-private func write_tree_file(
-    base: Path,
-    relative: String,
-    contents: String
-) -> Result[Path, String]:
-    full = base.path_under(relative)
-    _ ?= create_directories(full.parent()).map_err(pure func(_) -> String: "mkdir failed")
-    _ ?= write_text(full, contents).map_err(pure func(_) -> String: "write failed")
-    Ok(full)
-
-
-private func in_temp_dir(prefix: String, body: (Path) -> Result[Bool, String]) -> Bool:
-    allow Console, FileRead, FileWrite, Environment:
-        match "/tmp".to_path():
-            Err(_):
-                False
-            Ok(tmp):
-                match with_temporary_directory(
-                    tmp,
-                    prefix,
-                    body,
-                    pure func(_: TemporaryDirectoryError) -> String: "tmp failed"
-                ):
-                    Ok(passed):
-                        passed
-                    Err(message):
-                        print_error(message)
-                        False
-
-
 private func load_expecting_diagnostic(
+    fs: VirtualFs,
     root: String,
     library: LibrarySource,
     packages: PackagesSource,
@@ -111,7 +78,7 @@ private func load_expecting_diagnostic(
     expected_message: String,
     expected_help: String
 ) -> Bool:
-    match load_program_with_sources(root, library, packages, overrides, None):
+    match load_program_with_sources_in_fs(fs, root, library, packages, overrides, None):
         Ok(_):
             allow Console:
                 print_error("expected load failure [${expected_message}], but succeeded")
@@ -137,13 +104,14 @@ private func load_expecting_diagnostic(
 
 
 private func check_expecting_fragments(
+    fs: VirtualFs,
     root: String,
     library: LibrarySource,
     packages: PackagesSource,
     overrides: List[SourceFile],
     fragments: List[String]
 ) -> Bool:
-    match load_program_with_sources(root, library, packages, overrides, None):
+    match load_program_with_sources_in_fs(fs, root, library, packages, overrides, None):
         Err(LoadingFailed(failure)):
             allow Console:
                 print_error(
@@ -181,32 +149,6 @@ private func check_expecting_fragments(
 
 -- 1. Overlapping roots rejection
 
-private func run_overlapping_in(dir: Path) -> Result[Bool, String]:
-    root_file ?= dir.write_tree_file("main.brp", "func main() -> Int:\n    0\n")
-    lib_dir = dir.path_under("lib")
-    pkg_dir = dir.path_under("lib/pkgs")
-
-    match load_program(
-        root_file.to_string(),
-        LibraryDirectory(lib_dir.to_string()),
-        PackagesDirectory(pkg_dir.to_string())
-    ):
-        Ok(_):
-            Ok(False)
-        Err(failure):
-            Ok(
-                find_text(failure.diagnostic.message, "must not overlap", 0)
-                    .is_some()
-                    .and(
-                        find_text(
-                            failure.diagnostic.help,
-                            "pass separate --library-root and --packages-root directories that are not nested inside each other",
-                            0
-                        ).is_some()
-                    )
-            )
-
-
 func test_overlapping_library_and_packages_roots_rejected() -> Bool:
     pure_checks = is_overlapping(LibraryDirectory("/work/same"), PackagesDirectory("/work/same"))
         .and(is_overlapping(LibraryDirectory("/work/lib"), PackagesDirectory("/work/lib/pkgs")))
@@ -220,7 +162,28 @@ func test_overlapping_library_and_packages_roots_rejected() -> Bool:
         .and(make_layout(LibraryDirectory("/work/lib"), EmbeddedPackages).is_ok())
         .and(make_layout(LibraryDirectory("/work/lib"), NoPackages).is_ok())
 
-    pure_checks.and(in_temp_dir("blorp-pkg-overlap-", run_overlapping_in))
+    fs = empty_fs().with_file("/work/main.brp", "func main() -> Int:\n    0\n")
+
+    load_check: Bool = match load_program_in_fs(
+        fs,
+        "/work/main.brp",
+        LibraryDirectory("/work/lib"),
+        PackagesDirectory("/work/lib/pkgs")
+    ):
+        Ok(_):
+            False
+        Err(failure):
+            find_text(failure.diagnostic.message, "must not overlap", 0)
+                .is_some()
+                .and(
+                    find_text(
+                        failure.diagnostic.help,
+                        "pass separate --library-root and --packages-root directories that are not nested inside each other",
+                        0
+                    ).is_some()
+                )
+
+    pure_checks.and(load_check)
 
 
 -- 2. Strict trust root (`module_role`, `package_name`, `package_relative_path`)
@@ -345,42 +308,43 @@ pure func test_embedded_package_stem_ambiguity() -> Bool:
 
 -- 4. Package loading, implicit prelude, and ParsedModuleRow.package_name
 
-private func run_package_loading_in(dir: Path) -> Result[Bool, String]:
-    pkgs = dir.path_under("pkgs")
+func test_package_loading_implicit_prelude_and_parsed_module_row_ownership() -> Bool:
+    pkgs = "/work/pkgs"
+    main_file = "/work/main.brp"
 
-    _ ?= pkgs.write_tree_file("alpha/src/_priv.brp", "pure func base_offset() -> Int:\n    10\n")
+    -- Uses prelude (`Int`, `Option`, `Some`, `List`) and public stdlib without `_base`.
+    fs = empty_fs()
+        .with_stdlib_at(LIBRARY_ROOT)
+        .with_files([
+            ("${pkgs}/alpha/src/_priv.brp", "pure func base_offset() -> Int:\n    10\n"),
+            ("${pkgs}/alpha/src/_dir/inner.brp", "pure func extra() -> Int:\n    5\n"),
+            ("${pkgs}/beta/src/beta.brp", "pure func scale(x: Int) -> Int:\n    x * 2\n"),
+            (
+                "${pkgs}/alpha/src/sub.brp",
+                "import:\n    ./_priv: base_offset\n    alpha/_dir/inner: extra\n    beta: scale\n\npure func compute(x: Option[Int]) -> Int:\n    match x:\n        Some(v): scale(v + base_offset() + extra())\n        None: 0\n"
+            ),
+            (
+                "${pkgs}/alpha/src/alpha.brp",
+                "import:\n    ./sub: compute\n\npure func run(n: Int) -> Int:\n    compute(Some(n))\n"
+            ),
+            (
+                main_file,
+                "import:\n    alpha: run\n    alpha/sub: compute\n    beta: scale\n\nfunc main() -> Int:\n    run(1) + compute(Some(2)) + scale(3)\n"
+            )
+        ])
 
-    _ ?= pkgs.write_tree_file("alpha/src/_dir/inner.brp", "pure func extra() -> Int:\n    5\n")
-
-    _ ?= pkgs.write_tree_file("beta/src/beta.brp", "pure func scale(x: Int) -> Int:\n    x * 2\n")
-
-    -- Uses prelude (`Int`, `Option`, `Some`, `List`) and public stdlib (`int64`) without `_base`.
-    _ ?= pkgs.write_tree_file(
-        "alpha/src/sub.brp",
-        "import:\n    ./_priv: base_offset\n    alpha/_dir/inner: extra\n    beta: scale\n\npure func compute(x: Option[Int]) -> Int:\n    match x:\n        Some(v): scale(v + base_offset() + extra())\n        None: 0\n"
-    )
-
-    _ ?= pkgs.write_tree_file(
-        "alpha/src/alpha.brp",
-        "import:\n    ./sub: compute\n\npure func run(n: Int) -> Int:\n    compute(Some(n))\n"
-    )
-
-    main_file ?= dir.write_tree_file(
-        "main.brp",
-        "import:\n    alpha: run\n    alpha/sub: compute\n    beta: scale\n\nfunc main() -> Int:\n    run(1) + compute(Some(2)) + scale(3)\n"
-    )
-
-    match load_program(
-        main_file.to_string(),
+    match load_program_in_fs(
+        fs,
+        main_file,
         LibraryDirectory(LIBRARY_ROOT),
-        PackagesDirectory(pkgs.to_string())
+        PackagesDirectory(pkgs)
     ):
         Err(_):
-            Ok(False)
+            False
         Ok(loaded):
             match check(loaded.program):
                 Err(_):
-                    Ok(False)
+                    False
                 Ok(_):
                     rows = loaded.program.parsed_contents().modules
                     var ok: Bool = True
@@ -408,38 +372,39 @@ private func run_package_loading_in(dir: Path) -> Result[Bool, String]:
                             _:
                                 ok = False
 
-                    Ok(
-                        ok
-                            .and(saw_alpha_pub)
-                            .and(saw_alpha_priv)
-                            .and(saw_beta_pub)
-                    )
-
-
-func test_package_loading_implicit_prelude_and_parsed_module_row_ownership() -> Bool:
-    in_temp_dir("blorp-pkg-load-", run_package_loading_in)
+                    ok
+                        .and(saw_alpha_pub)
+                        .and(saw_alpha_priv)
+                        .and(saw_beta_pub)
 
 
 -- 5. Complete import admission matrix (bare and relative)
 
-private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
-    pkgs = dir.path_under("pkgs")
-    _ ?= pkgs.write_tree_file("alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n")
-    _ ?= pkgs.write_tree_file("alpha/src/_priv.brp", "pure func secret() -> Int:\n    2\n")
-    _ ?= pkgs.write_tree_file("alpha/src/_dir/deep.brp", "pure func deep() -> Int:\n    3\n")
-    _ ?= pkgs.write_tree_file("alpha/examples/demo.brp", "pure func ex() -> Int:\n    4\n")
-    _ ?= pkgs.write_tree_file("beta/src/beta.brp", "pure func b() -> Int:\n    5\n")
-    _ ?= dir.write_tree_file("helper.brp", "pure func h() -> Int:\n    6\n")
+func test_import_admission_matrix_rejects_forbidden_edges_bare_and_relative() -> Bool:
+    pkgs = "/work/pkgs"
+    rel_lib = "/work/stdlib"
+    root_file = "/work/main.brp"
 
-    root_file = dir
-        .path_under("main.brp")
-        .to_string()
+    fs = empty_fs()
+        .with_stdlib_at(LIBRARY_ROOT)
+        .with_files([
+            ("${pkgs}/alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n"),
+            ("${pkgs}/alpha/src/_priv.brp", "pure func secret() -> Int:\n    2\n"),
+            ("${pkgs}/alpha/src/_dir/deep.brp", "pure func deep() -> Int:\n    3\n"),
+            ("${pkgs}/alpha/examples/demo.brp", "pure func ex() -> Int:\n    4\n"),
+            ("${pkgs}/beta/src/beta.brp", "pure func b() -> Int:\n    5\n"),
+            ("/work/helper.brp", "pure func h() -> Int:\n    6\n"),
+            ("${rel_lib}/_base.brp", ""),
+            ("${rel_lib}/prelude.brp", ""),
+            ("${rel_lib}/_methods.brp", "")
+        ])
 
-    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    pkg_src: PackagesSource = PackagesDirectory(pkgs)
     lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
 
     -- (a) stdlib -> PackageModule (bare)
     std_bare = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -459,6 +424,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (b) stdlib -> InternalPackageModule (bare)
     std_internal = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -477,14 +443,10 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
     )
 
     -- (c) stdlib -> PackageModule (relative path via synthetic stdlib dir beside pkgs)
-    rel_lib_dir = dir.path_under("stdlib")
-    _ ?= rel_lib_dir.write_tree_file("_base.brp", "")
-    _ ?= rel_lib_dir.write_tree_file("prelude.brp", "")
-    _ ?= rel_lib_dir.write_tree_file("_methods.brp", "")
-
     std_rel = load_expecting_diagnostic(
+        fs,
         root_file,
-        LibraryDirectory(rel_lib_dir.to_string()),
+        LibraryDirectory(rel_lib),
         pkg_src,
         [
             {
@@ -492,9 +454,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
                 contents = "import:\n    test_rel: f\nfunc main() -> Int:\n    f()\n"
             },
             {
-                path = rel_lib_dir
-                    .path_under("test_rel.brp")
-                    .to_string(),
+                path = "${rel_lib}/test_rel.brp",
                 contents = "import:\n    ../pkgs/alpha/src/alpha: a\npure func f() -> Int:\n    a()\n"
             }
         ],
@@ -504,6 +464,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (d) package -> _base
     pkg_base = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -513,9 +474,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
                 contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
             },
             {
-                path = pkgs
-                    .path_under("alpha/src/alpha.brp")
-                    .to_string(),
+                path = "${pkgs}/alpha/src/alpha.brp",
                 contents = "import:\n    _base: Int\npure func a() -> Int:\n    1\n"
             }
         ],
@@ -525,6 +484,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (e) package -> InternalLibraryModule
     pkg_int_lib = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -534,9 +494,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
                 contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
             },
             {
-                path = pkgs
-                    .path_under("alpha/src/alpha.brp")
-                    .to_string(),
+                path = "${pkgs}/alpha/src/alpha.brp",
                 contents = "import:\n    _native_errors: native_error\npure func a() -> Int:\n    1\n"
             }
         ],
@@ -546,6 +504,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (f) package -> UserModule (both external user file and own examples/ file)
     pkg_user_ext = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -555,9 +514,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
                 contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
             },
             {
-                path = pkgs
-                    .path_under("alpha/src/alpha.brp")
-                    .to_string(),
+                path = "${pkgs}/alpha/src/alpha.brp",
                 contents = "import:\n    ../../../helper: h\npure func a() -> Int:\n    h()\n"
             }
         ],
@@ -566,6 +523,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
     )
 
     pkg_user_ex = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -575,9 +533,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
                 contents = "import:\n    alpha: a\nfunc main() -> Int:\n    a()\n"
             },
             {
-                path = pkgs
-                    .path_under("alpha/src/alpha.brp")
-                    .to_string(),
+                path = "${pkgs}/alpha/src/alpha.brp",
                 contents = "import:\n    ../examples/demo: ex\npure func a() -> Int:\n    ex()\n"
             }
         ],
@@ -587,6 +543,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (g) user -> InternalPackageModule (bare, nested internal dir, and relative)
     user_int_bare = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -601,6 +558,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
     )
 
     user_int_dir = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -615,6 +573,7 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
     )
 
     user_int_rel = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -630,15 +589,14 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
 
     -- (h) package beta -> package alpha's InternalPackageModule (bare and relative)
     cross_pkg_bare = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
         [
             { path = root_file, contents = "import:\n    beta: b\nfunc main() -> Int:\n    b()\n" },
             {
-                path = pkgs
-                    .path_under("beta/src/beta.brp")
-                    .to_string(),
+                path = "${pkgs}/beta/src/beta.brp",
                 contents = "import:\n    alpha/_priv: secret\npure func b() -> Int:\n    secret()\n"
             }
         ],
@@ -647,15 +605,14 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
     )
 
     cross_pkg_rel = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
         [
             { path = root_file, contents = "import:\n    beta: b\nfunc main() -> Int:\n    b()\n" },
             {
-                path = pkgs
-                    .path_under("beta/src/beta.brp")
-                    .to_string(),
+                path = "${pkgs}/beta/src/beta.brp",
                 contents = "import:\n    ../../alpha/src/_priv: secret\npure func b() -> Int:\n    secret()\n"
             }
         ],
@@ -663,46 +620,43 @@ private func run_import_matrix_in(dir: Path) -> Result[Bool, String]:
         "use a public module of package `alpha` instead"
     )
 
-    Ok(
-        std_bare
-            .and(std_internal)
-            .and(std_rel)
-            .and(pkg_base)
-            .and(pkg_int_lib)
-            .and(pkg_user_ext)
-            .and(pkg_user_ex)
-            .and(user_int_bare)
-            .and(user_int_dir)
-            .and(user_int_rel)
-            .and(cross_pkg_bare)
-            .and(cross_pkg_rel)
-    )
-
-
-func test_import_admission_matrix_rejects_forbidden_edges_bare_and_relative() -> Bool:
-    in_temp_dir("blorp-pkg-matrix-", run_import_matrix_in)
+    std_bare
+        .and(std_internal)
+        .and(std_rel)
+        .and(pkg_base)
+        .and(pkg_int_lib)
+        .and(pkg_user_ext)
+        .and(pkg_user_ex)
+        .and(user_int_bare)
+        .and(user_int_dir)
+        .and(user_int_rel)
+        .and(cross_pkg_bare)
+        .and(cross_pkg_rel)
 
 
 -- 6. Bare import collisions, src/ omission, redundant entry, ambiguity, and NoPackages hint
 
-private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
-    pkgs = dir.path_under("pkgs")
-    _ ?= pkgs.write_tree_file("alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n")
-    _ ?= pkgs.write_tree_file("alpha/src/sub.brp", "pure func s() -> Int:\n    2\n")
-    _ ?= pkgs.write_tree_file("time/src/time.brp", "pure func t() -> Int:\n    3\n")
-    _ ?= pkgs.write_tree_file("files/src/files.brp", "pure func f() -> Int:\n    4\n")
-    _ ?= pkgs.write_tree_file("ambig/src/ambig.brp", "pure func x() -> Int:\n    5\n")
-    _ ?= pkgs.write_tree_file("ambig/src/ambig/nested.brp", "pure func y() -> Int:\n    6\n")
+func test_bare_import_collisions_and_package_import_diagnostics() -> Bool:
+    pkgs = "/work/pkgs"
+    root_file = "/work/main.brp"
 
-    root_file = dir
-        .path_under("main.brp")
-        .to_string()
+    fs = empty_fs()
+        .with_stdlib_at(LIBRARY_ROOT)
+        .with_files([
+            ("${pkgs}/alpha/src/alpha.brp", "pure func a() -> Int:\n    1\n"),
+            ("${pkgs}/alpha/src/sub.brp", "pure func s() -> Int:\n    2\n"),
+            ("${pkgs}/time/src/time.brp", "pure func t() -> Int:\n    3\n"),
+            ("${pkgs}/files/src/files.brp", "pure func f() -> Int:\n    4\n"),
+            ("${pkgs}/ambig/src/ambig.brp", "pure func x() -> Int:\n    5\n"),
+            ("${pkgs}/ambig/src/ambig/nested.brp", "pure func y() -> Int:\n    6\n")
+        ])
 
-    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    pkg_src: PackagesSource = PackagesDirectory(pkgs)
     lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
 
     -- Collision with stdlib file (`time.brp`)
     collide_file = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -713,6 +667,7 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
 
     -- Collision with stdlib folder (`files/`)
     collide_dir = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -723,6 +678,7 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
 
     -- `pkg/src/sub` rejected
     omit_src_sub = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -738,6 +694,7 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
 
     -- `pkg/src` rejected
     omit_src_bare = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -753,6 +710,7 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
 
     -- `pkg/src/pkg` rejected (suggests `pkg`, not `pkg/pkg`)
     omit_src_entry = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -768,6 +726,7 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
 
     -- `pkg/pkg` rejected
     redundant_entry = load_expecting_diagnostic(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -782,7 +741,8 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
     )
 
     -- Ambiguous package entry stem (`ambig/src/ambig.brp` beside `ambig/src/ambig/`)
-    ambig_entry: Bool = match load_program_with_sources(
+    ambig_entry: Bool = match load_program_with_sources_in_fs(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -795,7 +755,8 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
             False
 
     -- NoPackages with `--library-root` includes `--packages-root DIRECTORY` help
-    no_pkg_hint: Bool = match load_program_with_sources(
+    no_pkg_hint: Bool = match load_program_with_sources_in_fs(
+        fs,
         root_file,
         lib_src,
         NoPackages,
@@ -815,50 +776,39 @@ private func run_bare_import_diagnostics_in(dir: Path) -> Result[Bool, String]:
         _:
             False
 
-    Ok(
-        collide_file
-            .and(collide_dir)
-            .and(omit_src_sub)
-            .and(omit_src_bare)
-            .and(omit_src_entry)
-            .and(redundant_entry)
-            .and(ambig_entry)
-            .and(no_pkg_hint)
-    )
-
-
-func test_bare_import_collisions_and_package_import_diagnostics() -> Bool:
-    in_temp_dir("blorp-pkg-bare-", run_bare_import_diagnostics_in)
+    collide_file
+        .and(collide_dir)
+        .and(omit_src_sub)
+        .and(omit_src_bare)
+        .and(omit_src_entry)
+        .and(redundant_entry)
+        .and(ambig_entry)
+        .and(no_pkg_hint)
 
 
 -- 7. Examples under `<pkg>/examples/` are UserModule
 
-private func run_package_examples_in(dir: Path) -> Result[Bool, String]:
-    pkgs = dir.path_under("pkgs")
-    _ ?= pkgs.write_tree_file("demo/src/_priv.brp", "pure func secret() -> Int:\n    7\n")
+func test_package_examples_are_user_modules() -> Bool:
+    pkgs = "/work/pkgs"
+    good_example = "${pkgs}/demo/examples/ok.brp"
+    bad_internal = "${pkgs}/demo/examples/bad_internal.brp"
+    bad_builtin = "${pkgs}/demo/examples/bad_builtin.brp"
 
-    _ ?= pkgs.write_tree_file(
-        "demo/src/demo.brp",
-        "import:\n    ./_priv: secret\n\npure func tone() -> Int:\n    secret()\n"
-    )
+    fs = empty_fs()
+        .with_stdlib_at(LIBRARY_ROOT)
+        .with_files([
+            ("${pkgs}/demo/src/_priv.brp", "pure func secret() -> Int:\n    7\n"),
+            (
+                "${pkgs}/demo/src/demo.brp",
+                "import:\n    ./_priv: secret\n\npure func tone() -> Int:\n    secret()\n"
+            ),
+            (good_example, "import:\n    demo: tone\n\nfunc main() -> Int:\n    tone()\n")
+        ])
 
-    good_example ?= pkgs.write_tree_file(
-        "demo/examples/ok.brp",
-        "import:\n    demo: tone\n\nfunc main() -> Int:\n    tone()\n"
-    )
-
-    bad_internal = pkgs
-        .path_under("demo/examples/bad_internal.brp")
-        .to_string()
-
-    bad_builtin = pkgs
-        .path_under("demo/examples/bad_builtin.brp")
-        .to_string()
-
-    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    pkg_src: PackagesSource = PackagesDirectory(pkgs)
     lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
 
-    good_ok: Bool = match load_program(good_example.to_string(), lib_src, pkg_src):
+    good_ok: Bool = match load_program_in_fs(fs, good_example, lib_src, pkg_src):
         Ok(loaded):
             match check(loaded.program):
                 Ok(_):
@@ -875,6 +825,7 @@ private func run_package_examples_in(dir: Path) -> Result[Bool, String]:
             False
 
     internal_rejected = load_expecting_diagnostic(
+        fs,
         bad_internal,
         lib_src,
         pkg_src,
@@ -889,6 +840,7 @@ private func run_package_examples_in(dir: Path) -> Result[Bool, String]:
     )
 
     builtin_rejected = check_expecting_fragments(
+        fs,
         bad_builtin,
         lib_src,
         pkg_src,
@@ -904,36 +856,28 @@ private func run_package_examples_in(dir: Path) -> Result[Bool, String]:
         ]
     )
 
-    Ok(
-        good_ok
-            .and(internal_rejected)
-            .and(builtin_rejected)
-    )
-
-
-func test_package_examples_are_user_modules() -> Bool:
-    in_temp_dir("blorp-pkg-examples-", run_package_examples_in)
+    good_ok
+        .and(internal_rejected)
+        .and(builtin_rejected)
 
 
 -- 8. Checker boundaries: allow/disallow, stdlib builtins, restricted builtins, orphan traits
 
-private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
-    pkgs = dir.path_under("pkgs")
-    _ ?= pkgs.write_tree_file("demo/src/demo.brp", "pure func ok() -> Int:\n    0\n")
+func test_package_check_boundaries_permissions_builtins_and_orphan_traits() -> Bool:
+    pkgs = "/work/pkgs"
+    pkg_file = "${pkgs}/demo/src/demo.brp"
+    root_file = "/work/main.brp"
 
-    pkg_file = pkgs
-        .path_under("demo/src/demo.brp")
-        .to_string()
+    fs = empty_fs()
+        .with_stdlib_at(LIBRARY_ROOT)
+        .with_file(pkg_file, "pure func ok() -> Int:\n    0\n")
 
-    root_file = dir
-        .path_under("main.brp")
-        .to_string()
-
-    pkg_src: PackagesSource = PackagesDirectory(pkgs.to_string())
+    pkg_src: PackagesSource = PackagesDirectory(pkgs)
     lib_src: LibrarySource = LibraryDirectory(LIBRARY_ROOT)
 
     -- allow in package module
     pkg_allow = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -955,6 +899,7 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
 
     -- disallow in package module
     pkg_disallow = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -976,6 +921,7 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
 
     -- stdlib OS builtins remain banned in packages
     pkg_fs_builtin = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -993,6 +939,7 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
     )
 
     pkg_print_builtin = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -1008,6 +955,7 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
 
     -- restricted filesystem handle builtin remains banned in packages
     pkg_restricted = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -1023,6 +971,7 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
 
     -- foundation orphan trait exemption remains strictly stdlib-only
     pkg_orphan = check_expecting_fragments(
+        fs,
         root_file,
         lib_src,
         pkg_src,
@@ -1039,18 +988,12 @@ private func run_package_check_boundaries_in(dir: Path) -> Result[Bool, String]:
         ["error: implementation belongs to neither the trait nor receiver module"]
     )
 
-    Ok(
-        pkg_allow
-            .and(pkg_disallow)
-            .and(pkg_fs_builtin)
-            .and(pkg_print_builtin)
-            .and(pkg_restricted)
-            .and(pkg_orphan)
-    )
-
-
-func test_package_check_boundaries_permissions_builtins_and_orphan_traits() -> Bool:
-    in_temp_dir("blorp-pkg-check-", run_package_check_boundaries_in)
+    pkg_allow
+        .and(pkg_disallow)
+        .and(pkg_fs_builtin)
+        .and(pkg_print_builtin)
+        .and(pkg_restricted)
+        .and(pkg_orphan)
 
 
 -- 9. `append_module` package_name <-> role invariant
