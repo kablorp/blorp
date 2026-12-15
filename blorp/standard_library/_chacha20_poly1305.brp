@@ -1,0 +1,564 @@
+-- ChaCha20-Poly1305 (RFC 8439): `seal` encrypts bytes and adds a tag, and `open`
+-- gives them back only when the tag is theirs. Internal to TLS, and not API.
+--
+-- No branch, index or division depends on the key, the nonce or the plain bytes,
+-- so that the time taken tells nothing of them. test_compile/ciphers.brp checks
+-- the compiled program. Words are Ints whose bits above the low 32 are zero.
+import:
+    _base: Int, UInt8, List, Bool, Option(None, Some)
+    _bytes32: Bytes32
+    _sha_blocks: WORD_MASK, rotate_left, same_bytes
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+private KEY_WORDS: Int = 8
+private NONCE_WORDS: Int = 3
+private BLOCK_BYTES: Int = 64
+private BLOCK_WORDS: Int = 16
+private TAG_BYTES: Int = 16
+
+
+private fixed record Quarter {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int
+}
+
+
+-- A quarter round (RFC 8439, section 2.1).
+private pure func quarter(a: Int, b: Int, c: Int, d: Int) -> Quarter:
+    a1 = (a + b).bit_and(WORD_MASK)
+    d1 = rotate_left(d.bit_xor(a1), 16)
+    c1 = (c + d1).bit_and(WORD_MASK)
+    b1 = rotate_left(b.bit_xor(c1), 12)
+    a2 = (a1 + b1).bit_and(WORD_MASK)
+    d2 = rotate_left(d1.bit_xor(a2), 8)
+    c2 = (c1 + d2).bit_and(WORD_MASK)
+    b2 = rotate_left(b1.bit_xor(c2), 7)
+    { a = a2, b = b2, c = c2, d = d2 }
+
+
+-- The little-endian word of the four bytes from `at`.
+private pure func word_at(data: List[UInt8], at: Int) -> Int:
+    data
+        .get_or(at, 0)
+        .to_int()
+        .bit_or(
+            data
+                .get_or(at + 1, 0)
+                .to_int()
+                .shift_left(8)
+        )
+        .bit_or(
+            data
+                .get_or(at + 2, 0)
+                .to_int()
+                .shift_left(16)
+        )
+        .bit_or(
+            data
+                .get_or(at + 3, 0)
+                .to_int()
+                .shift_left(24)
+        )
+
+
+private pure func put_word(to: List[UInt8], word: Int) -> List[UInt8]:
+    to
+        .append(word.wrapped_to_uint8())
+        .append(
+            word
+                .shift_right(8)
+                .wrapped_to_uint8()
+        )
+        .append(
+            word
+                .shift_right(16)
+                .wrapped_to_uint8()
+        )
+        .append(
+            word
+                .shift_right(24)
+                .wrapped_to_uint8()
+        )
+
+
+-- The 16 words of one block of the key stream (RFC 8439, section 2.3).
+private pure func block(key: List[Int], counter: Int, nonce: List[Int]) -> List[Int]:
+    var x0 = 0x61707865
+    var x1 = 0x3320646e
+    var x2 = 0x79622d32
+    var x3 = 0x6b206574
+    var x4 = key.get_or(0, 0)
+    var x5 = key.get_or(1, 0)
+    var x6 = key.get_or(2, 0)
+    var x7 = key.get_or(3, 0)
+    var x8 = key.get_or(4, 0)
+    var x9 = key.get_or(5, 0)
+    var x10 = key.get_or(6, 0)
+    var x11 = key.get_or(7, 0)
+    var x12 = counter.bit_and(WORD_MASK)
+    var x13 = nonce.get_or(0, 0)
+    var x14 = nonce.get_or(1, 0)
+    var x15 = nonce.get_or(2, 0)
+
+    for _ in 0..10:
+        q0 = quarter(x0, x4, x8, x12)
+        q1 = quarter(x1, x5, x9, x13)
+        q2 = quarter(x2, x6, x10, x14)
+        q3 = quarter(x3, x7, x11, x15)
+        d0 = quarter(q0.a, q1.b, q2.c, q3.d)
+        d1 = quarter(q1.a, q2.b, q3.c, q0.d)
+        d2 = quarter(q2.a, q3.b, q0.c, q1.d)
+        d3 = quarter(q3.a, q0.b, q1.c, q2.d)
+        x0 = d0.a
+        x1 = d1.a
+        x2 = d2.a
+        x3 = d3.a
+        x4 = d3.b
+        x5 = d0.b
+        x6 = d1.b
+        x7 = d2.b
+        x8 = d2.c
+        x9 = d3.c
+        x10 = d0.c
+        x11 = d1.c
+        x12 = d1.d
+        x13 = d2.d
+        x14 = d3.d
+        x15 = d0.d
+
+    [
+        (x0 + 0x61707865).bit_and(WORD_MASK),
+        (x1 + 0x3320646e).bit_and(WORD_MASK),
+        (x2 + 0x79622d32).bit_and(WORD_MASK),
+        (x3 + 0x6b206574).bit_and(WORD_MASK),
+        (x4 + key.get_or(0, 0)).bit_and(WORD_MASK),
+        (x5 + key.get_or(1, 0)).bit_and(WORD_MASK),
+        (x6 + key.get_or(2, 0)).bit_and(WORD_MASK),
+        (x7 + key.get_or(3, 0)).bit_and(WORD_MASK),
+        (x8 + key.get_or(4, 0)).bit_and(WORD_MASK),
+        (x9 + key.get_or(5, 0)).bit_and(WORD_MASK),
+        (x10 + key.get_or(6, 0)).bit_and(WORD_MASK),
+        (x11 + key.get_or(7, 0)).bit_and(WORD_MASK),
+        (x12 + counter).bit_and(WORD_MASK),
+        (x13 + nonce.get_or(0, 0)).bit_and(WORD_MASK),
+        (x14 + nonce.get_or(1, 0)).bit_and(WORD_MASK),
+        (x15 + nonce.get_or(2, 0)).bit_and(WORD_MASK)
+    ]
+
+
+private pure func words_of(data: List[UInt8], count: Int) -> List[Int]:
+    var words: List[Int] = []
+
+    for index in 0..count:
+        words = words.append(word_at(data, index * 4))
+
+    words
+
+
+-- `data` XORed with the key stream from block 1 (RFC 8439, section 2.4).
+private pure func stream_xor(key: List[Int], nonce: List[Int], data: List[UInt8]) -> List[UInt8]:
+    var result: List[UInt8] = []
+    whole = data.length() / BLOCK_BYTES
+
+    for index in 0..whole:
+        stream = block(key, index + 1, nonce)
+
+        for place in 0..BLOCK_WORDS:
+            result = put_word(
+                result,
+                word_at(data, index * BLOCK_BYTES + place * 4).bit_xor(stream.get_or(place, 0))
+            )
+
+    last = block(key, whole + 1, nonce)
+
+    for index in whole * BLOCK_BYTES..data.length():
+        place = index - whole * BLOCK_BYTES
+
+        result = result.append(
+            data
+                .get_or(index, 0)
+                .bit_xor(
+                    last
+                        .get_or(place / 4, 0)
+                        .shift_right(place % 4 * 8)
+                        .wrapped_to_uint8()
+                )
+        )
+
+    result
+
+
+private LIMB_MASK: Int = 0x3FF_FFFF
+
+
+-- What Poly1305 has read so far (RFC 8439, section 2.5), in five limbs of 26 bits.
+private fixed record Tag {
+    h0: Int,
+    h1: Int,
+    h2: Int,
+    h3: Int,
+    h4: Int
+}
+
+
+private fixed record TagKey {
+    r0: Int,
+    r1: Int,
+    r2: Int,
+    r3: Int,
+    r4: Int
+}
+
+
+-- Reads the 16 bytes from `at` (RFC 8439, section 2.5.1): h = (h + block) * r.
+private pure func absorb(tag: Tag, key: TagKey, t0: Int, t1: Int, t2: Int, t3: Int) -> Tag:
+    h0 = tag.h0 + t0.bit_and(LIMB_MASK)
+
+    h1 = (
+        tag.h1
+        + t0
+            .shift_right(26)
+            .bit_or(t1.shift_left(6))
+            .bit_and(LIMB_MASK)
+    )
+
+    h2 = (
+        tag.h2
+        + t1
+            .shift_right(20)
+            .bit_or(t2.shift_left(12))
+            .bit_and(LIMB_MASK)
+    )
+
+    h3 = (
+        tag.h3
+        + t2
+            .shift_right(14)
+            .bit_or(t3.shift_left(18))
+            .bit_and(LIMB_MASK)
+    )
+
+    h4 = (
+        tag.h4
+        + t3
+            .shift_right(8)
+            .bit_or(0x100_0000)
+    )
+
+    s1 = key.r1 * 5
+    s2 = key.r2 * 5
+    s3 = key.r3 * 5
+    s4 = key.r4 * 5
+    d0 = h0 * key.r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+    d1 = h0 * key.r1 + h1 * key.r0 + h2 * s4 + h3 * s3 + h4 * s2 + d0.shift_right(26)
+    d2 = h0 * key.r2 + h1 * key.r1 + h2 * key.r0 + h3 * s4 + h4 * s3 + d1.shift_right(26)
+    d3 = h0 * key.r3 + h1 * key.r2 + h2 * key.r1 + h3 * key.r0 + h4 * s4 + d2.shift_right(26)
+    d4 = h0 * key.r4 + h1 * key.r3 + h2 * key.r2 + h3 * key.r1 + h4 * key.r0 + d3.shift_right(26)
+    low = d0.bit_and(LIMB_MASK) + d4.shift_right(26) * 5
+
+    {
+        h0 = low.bit_and(LIMB_MASK),
+        h1 = d1.bit_and(LIMB_MASK) + low.shift_right(26),
+        h2 = d2.bit_and(LIMB_MASK),
+        h3 = d3.bit_and(LIMB_MASK),
+        h4 = d4.bit_and(LIMB_MASK)
+    }
+
+
+-- The 16 bytes of (h mod 2^130 - 5) + s.
+private pure func tag_bytes(tag: Tag, pad: List[Int]) -> List[UInt8]:
+    c1 = tag.h1
+    h2 = tag.h2 + c1.shift_right(26)
+    h3 = tag.h3 + h2.shift_right(26)
+    h4 = tag.h4 + h3.shift_right(26)
+    h0 = tag.h0 + h4.shift_right(26) * 5
+    f0 = h0.bit_and(LIMB_MASK)
+    f1 = c1.bit_and(LIMB_MASK) + h0.shift_right(26)
+    f2 = h2.bit_and(LIMB_MASK)
+    f3 = h3.bit_and(LIMB_MASK)
+    f4 = h4.bit_and(LIMB_MASK)
+    g0 = f0 + 5
+    g1 = f1 + g0.shift_right(26)
+    g2 = f2 + g1.shift_right(26)
+    g3 = f3 + g2.shift_right(26)
+    g4 = f4 + g3.shift_right(26) - 0x400_0000
+    -- All ones when g4 is negative, when h is below the prime and stays.
+    keep = 0 - g4.shift_right(63)
+    take = keep.bit_not()
+
+    e0 = f0
+        .bit_and(keep)
+        .bit_or(
+            g0
+                .bit_and(LIMB_MASK)
+                .bit_and(take)
+        )
+
+    e1 = f1
+        .bit_and(keep)
+        .bit_or(
+            g1
+                .bit_and(LIMB_MASK)
+                .bit_and(take)
+        )
+
+    e2 = f2
+        .bit_and(keep)
+        .bit_or(
+            g2
+                .bit_and(LIMB_MASK)
+                .bit_and(take)
+        )
+
+    e3 = f3
+        .bit_and(keep)
+        .bit_or(
+            g3
+                .bit_and(LIMB_MASK)
+                .bit_and(take)
+        )
+
+    e4 = f4
+        .bit_and(keep)
+        .bit_or(
+            g4
+                .bit_and(LIMB_MASK)
+                .bit_and(take)
+        )
+
+    w0 = (
+        e0
+            .bit_or(e1.shift_left(26))
+            .bit_and(WORD_MASK)
+        + pad.get_or(0, 0)
+    )
+
+    w1 = (
+        e1
+            .shift_right(6)
+            .bit_or(e2.shift_left(20))
+            .bit_and(WORD_MASK)
+        + pad.get_or(1, 0)
+        + w0.shift_right(32)
+    )
+
+    w2 = (
+        e2
+            .shift_right(12)
+            .bit_or(e3.shift_left(14))
+            .bit_and(WORD_MASK)
+        + pad.get_or(2, 0)
+        + w1.shift_right(32)
+    )
+
+    w3 = (
+        e3
+            .shift_right(18)
+            .bit_or(e4.shift_left(8))
+            .bit_and(WORD_MASK)
+        + pad.get_or(3, 0)
+        + w2.shift_right(32)
+    )
+
+    put_word(put_word(put_word(put_word([], w0), w1), w2), w3)
+
+
+-- The numbers r and s of a one-time key's eight words, r with the bits cleared that
+-- RFC 8439, section 2.5, clears. s is the last four words.
+private pure func tag_key(once: List[Int]) -> TagKey:
+    t0 = once.get_or(0, 0)
+    t1 = once.get_or(1, 0)
+    t2 = once.get_or(2, 0)
+    t3 = once.get_or(3, 0)
+
+    {
+        r0 = t0.bit_and(0x3ffffff),
+        r1 = t0
+            .shift_right(26)
+            .bit_or(t1.shift_left(6))
+            .bit_and(0x3ffff03),
+        r2 = t1
+            .shift_right(20)
+            .bit_or(t2.shift_left(12))
+            .bit_and(0x3ffc0ff),
+        r3 = t2
+            .shift_right(14)
+            .bit_or(t3.shift_left(18))
+            .bit_and(0x3f03fff),
+        r4 = t3
+            .shift_right(8)
+            .bit_and(0x00fffff)
+    }
+
+
+-- The Poly1305 tag of `data`, whole blocks of 16 bytes, under the one-time key whose
+-- words are `once`. `tag_for` gives only whole blocks, and any part of one is left out.
+-- Not private, so that RFC 8439's vectors can reach the edges of its arithmetic, which
+-- no known key reaches through `seal`.
+pure func tag_of_blocks(once: List[Int], data: List[UInt8]) -> List[UInt8]:
+    key = tag_key(once)
+    var tag: Tag = { h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0 }
+
+    for index in 0..data.length() / TAG_BYTES:
+        at = index * TAG_BYTES
+
+        tag = absorb(
+            tag,
+            key,
+            word_at(data, at),
+            word_at(data, at + 4),
+            word_at(data, at + 8),
+            word_at(data, at + 12)
+        )
+
+    tag_bytes(tag, once.slice(4, 8))
+
+
+-- `data`, then zeros up to a whole block.
+private pure func padded(data: List[UInt8]) -> List[UInt8]:
+    over = data.length() % TAG_BYTES
+
+    if over == 0:
+        data
+    else:
+        data.concat(repeat(0, TAG_BYTES - over))
+
+
+-- The tag of `extra` and the encrypted `data` (RFC 8439, section 2.8): each filled to
+-- whole blocks, then their two lengths.
+private pure func tag_for(
+    key: List[Int],
+    nonce: List[Int],
+    extra: List[UInt8],
+    data: List[UInt8]
+) -> List[UInt8]:
+    lengths = put_word(
+        put_word(
+            put_word(
+                put_word([], extra.length()),
+                extra
+                    .length()
+                    .shift_right(32)
+            ),
+            data.length()
+        ),
+        data
+            .length()
+            .shift_right(32)
+    )
+
+    block(key, 0, nonce)
+        .slice(0, KEY_WORDS)
+        .tag_of_blocks(
+            extra
+                .padded()
+                .concat(data.padded())
+                .concat(lengths)
+        )
+
+
+-- The 12 bytes that TLS makes each record's nonce from. A type of its own, so that it
+-- and the key cannot change places.
+union Iv:
+    private First12(Bytes32)
+
+
+-- The first 12 bytes of `expanded`. The label that HKDF expands a secret with holds the
+-- length asked for, so `expanded` must be the answer for 12 bytes.
+pure func to_iv(expanded: Bytes32) -> Iv:
+    First12(expanded)
+
+
+private pure func iv_words(iv: Iv) -> List[Int]:
+    match iv:
+        First12(expanded):
+            words_of(
+                expanded
+                    .to_bytes()
+                    .to_list(),
+                NONCE_WORDS
+            )
+
+
+-- The nonce's three words: `iv`, the last 8 bytes XORed with `number` written
+-- big-endian (RFC 8446, section 5.3).
+private pure func nonce_words(iv: Iv, number: Int) -> List[Int]:
+    words = iv.iv_words()
+
+    [
+        words.get_or(0, 0),
+        words
+            .get_or(1, 0)
+            .bit_xor(reversed_bytes(number.shift_right(32))),
+        words
+            .get_or(2, 0)
+            .bit_xor(reversed_bytes(number.bit_and(WORD_MASK)))
+    ]
+
+
+private pure func reversed_bytes(word: Int) -> Int:
+    word
+        .shift_right(24)
+        .bit_or(
+            word
+                .shift_right(8)
+                .bit_and(0xFF00)
+        )
+        .bit_or(
+            word
+                .bit_and(0xFF00)
+                .shift_left(8)
+        )
+        .bit_or(
+            word
+                .bit_and(0xFF)
+                .shift_left(24)
+        )
+
+
+private pure func key_words(key: Bytes32) -> List[Int]:
+    words_of(
+        key
+            .to_bytes()
+            .to_list(),
+        KEY_WORDS
+    )
+
+
+-- `plain` encrypted, then the 16 bytes of its tag, which also covers `extra`.
+-- The nonce is made from `iv` and `number`. Two calls with one key and nonce let
+-- anyone who sees both forge more, so a caller counts `number` up. `plain` must be
+-- shorter than 2^38 - 64 bytes, where the block counter would start again.
+pure func seal(key: Bytes32, iv: Iv, number: Int, extra: Bytes, plain: Bytes) -> Bytes:
+    words = key.key_words()
+    nonce = iv.nonce_words(number)
+    sealed = stream_xor(words, nonce, plain.to_list())
+    from_list(sealed.concat(tag_for(words, nonce, extra.to_list(), sealed)))
+
+
+-- The bytes that `seal` was given, or None when the tag is not theirs. Nothing of
+-- them is worked out until the tag is known to be right.
+pure func open(key: Bytes32, iv: Iv, number: Int, extra: Bytes, sealed: Bytes) -> Option[Bytes]:
+    words = key.key_words()
+    nonce = iv.nonce_words(number)
+    count = sealed.length() - TAG_BYTES
+
+    if count < 0:
+        None
+    else:
+        content = sealed
+            .to_list()
+            .slice(0, count)
+
+        tag = tag_for(words, nonce, extra.to_list(), content)
+
+        if from_list(tag).same_bytes(sealed.slice(count, sealed.length())):
+            Some(from_list(stream_xor(words, nonce, content)))
+        else:
+            None

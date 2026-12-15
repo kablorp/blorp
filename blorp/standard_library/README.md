@@ -15,7 +15,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_native_errors` | the natives' error protocol, and `fault` | internal, mixed: `fault` is impure | none (`fault` authority) |
 | `_launch` | what `process` and `terminal` share to start a program | internal, pure | none |
 | `_display_width_tables` | the generated code point ranges that `display_width` bisects; Unicode 18.0.0 | internal, pure | none |
-| `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison | internal, pure | none |
+| `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison, which the ciphers use too | internal, pure | none |
+| `_bytes32` | `Bytes32`, exactly 32 bytes that may be secret, compared in constant time | internal, pure | none |
+| `_chacha20_poly1305` | RFC 8439 ChaCha20-Poly1305: `seal` and `open`, with the nonce made from a record's number as TLS 1.3 makes it | internal, pure | none |
+| `_x25519` | RFC 7748 X25519: `share` and `shared_secret` | internal, pure | none |
 | `bool`, `float32`, `float64`, `int32`, `int64`, `uint8` | number, bit and Boolean operations; `int64` and `float64` hold `Int` and `Float`, which are 64-bit, named for their width beside `int32` and `float32` | pure | none |
 | `bytes`, `string` | byte sequences and text | pure | none |
 | `binary` | fixed-width integers in `Bytes`, in either byte order | pure | none |
@@ -57,9 +60,8 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 
 Three things the table does not say:
 
-- `_base` is importable: any module may import it. `_launch`,
-  `_native_errors`, `_sha_blocks` and `_display_width_tables` (and any library module with a
-  `_`-prefixed path segment) are internal: the loader rejects imports of them
+- `_base` is importable: any module may import it. Every other library module with a
+  `_`-prefixed path segment, such as `_launch` or `_sha_blocks`, is internal: the loader rejects imports of them
   from user modules (`internal standard library modules cannot be imported`).
 - `console/` is the standard streams of the program, piped or not.
   `terminal` is the terminal the program runs in.
@@ -842,12 +844,12 @@ and their explicit wire encoding, and `fault`, which stops the program on a
 reply a native never sends. Its encoder is exhaustive; its decoder's
 inventory order and compiler variant tags do not determine wire values.
 Operation decoders preserve unsupported and unknown codes as `OtherOs` with the
-original code negated. `_native_errors`, `_launch`, `_sha_blocks` and
-`_display_width_tables` are internal by convention only: Blorp has neither re-exports nor module-private imports, so
-their types and helpers are public by necessity, but they are not part of the
-library's API. Programs should not import them, and they may change without
-notice. (`_base` and `_methods` are the other two underscore modules: `_base` is
-importable by any module, and `_methods` is implicitly imported by library
+original code negated. `_native_errors` and the other modules whose names start
+with `_` are internal, and the loader rejects a program's import of one. Blorp
+has neither re-exports nor module-private imports, so their types and helpers are
+public by necessity, but they are not part of the library's API and may change
+without notice. (`_base` and `_methods` are the exceptions: `_base` is importable
+by any module, and `_methods` is implicitly imported by library
 modules.) The protocol decoders and encoders in the `files/`, `console/`,
 `environment`, `process` and `terminal` modules are public for the same reason:
 tests bind them to literal codes, and they are not API.

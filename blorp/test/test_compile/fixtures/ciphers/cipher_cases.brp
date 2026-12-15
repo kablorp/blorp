@@ -1,0 +1,435 @@
+-- Cases for the ciphers inside the library, which no program can import. The suite
+-- compiles this module as part of a copy of the library. The numbers are from the RFCs,
+-- or from Python's integers where a comment says so.
+import:
+    _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some)
+    _bytes32: Bytes32, bytes32
+    _chacha20_poly1305: Iv, open, seal, tag_of_blocks, to_iv
+    _x25519: share, shared_secret
+    binary: uint32_le_at
+    bytes: Bytes, from_list, String methods
+    hex: Bytes methods, String methods
+    int64: Int methods
+    list: List methods, repeat
+    option: Option methods
+    sha256: Sha256Digest, sha256
+    test: TestSuite
+
+
+private pure func unhex(text: String) -> Bytes:
+    text
+        .from_hex()
+        .get_or(from_list([]))
+
+
+-- Text of any other length is a mistake in a case, and gives zeros.
+private pure func key_of(text: String) -> Bytes32:
+    match bytes32(unhex(text)):
+        Some(key): key
+        None: key_of(repeat("00", 32).join(""))
+
+
+-- A nonce of 12 bytes: number 0 leaves the first 12 bytes of an iv as they are.
+private pure func iv_of(nonce: String) -> Iv:
+    key_of(nonce + repeat("00", 20).join("")).to_iv()
+
+
+private SUNSCREEN: Bytes = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".to_bytes()
+
+
+-- What `seal` and `open` take besides the bytes themselves.
+private record Keys {
+    key: Bytes32,
+    iv: Iv,
+    number: Int,
+    extra: Bytes
+}
+
+
+-- RFC 8439, section 2.8.2. Functions, since a constant cannot be read from hex.
+private pure func sunscreen_keys() -> Keys:
+    {
+        key = key_of("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+        iv = iv_of("070000004041424344454647"),
+        number = 0,
+        extra = unhex("50515253c0c1c2c3c4c5c6c7")
+    }
+
+
+private pure func sunscreen_sealed() -> Bytes:
+    unhex(
+        [
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6",
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36",
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc",
+            "3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd060",
+            "0691"
+        ].join("")
+    )
+
+
+private pure func sealed_with(keys: Keys, plain: Bytes) -> Bytes:
+    seal(keys.key, keys.iv, keys.number, keys.extra, plain)
+
+
+private pure func opened_with(keys: Keys, sealed: Bytes) -> Option[Bytes]:
+    open(keys.key, keys.iv, keys.number, keys.extra, sealed)
+
+
+private pure func test_rfc_8439_example_seals_and_opens() -> Bool:
+    sealed = sunscreen_keys().sealed_with(SUNSCREEN)
+    opened = sunscreen_keys().opened_with(sealed)
+    (sealed == sunscreen_sealed()).and(opened == Some(SUNSCREEN))
+
+
+-- RFC 8439, A.5.
+private pure func test_rfc_8439_decryption_example_opens() -> Bool:
+    keys: Keys = {
+        key = key_of("1c9240a5eb55d38af333888604f6b5f0473917c1402b80099dca5cbc207075c0"),
+        iv = iv_of("000000000102030405060708"),
+        number = 0,
+        extra = unhex("f33388860000000000004e91")
+    }
+
+    sealed = unhex(
+        [
+            "64a0861575861af460f062c79be643bd5e805cfd345cf389f108670ac76c8cb2",
+            "4c6cfc18755d43eea09ee94e382d26b0bdb7b73c321b0100d4f03b7f355894cf",
+            "332f830e710b97ce98c8a84abd0b948114ad176e008d33bd60f982b1ff37c855",
+            "9797a06ef4f0ef61c186324e2b3506383606907b6a7c02b0f9f6157b53c867e4",
+            "b9166c767b804d46a59b5216cde7a4e99040c5a40433225ee282a1b0a06c523e",
+            "af4534d7f83fa1155b0047718cbc546a0d072b04b3564eea1b422273f548271a",
+            "0bb2316053fa76991955ebd63159434ecebb4e466dae5a1073a6727627097a10",
+            "49e617d91d361094fa68f0ff77987130305beaba2eda04df997b714d6c6f2c29",
+            "a6ad5cb4022b02709beead9d67890cbb22392336fea1851f38"
+        ].join("")
+    )
+
+    match keys.opened_with(sealed):
+        Some(plain): keys.sealed_with(plain) == sealed
+        None: False
+
+
+-- RFC 8446, section 5.3: the number counts in the nonce's last 8 bytes, big-endian.
+-- The tag is Python's.
+private pure func test_a_record_number_changes_the_nonce() -> Bool:
+    keys: Keys = {
+        key = key_of("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+        iv = key_of("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20").to_iv(),
+        number = 0x102030405060708,
+        extra = unhex("")
+    }
+
+    sealed = keys.sealed_with(SUNSCREEN)
+    sealed.slice(sealed.length() - 16, sealed.length()) == unhex("d8d914e7a2d6df004e1e7990468724da")
+
+
+private pure func one_time_tag(key: String, data: String) -> Bytes:
+    key_bytes = unhex(key)
+    var words: List[Int] = []
+
+    for index in 0..8:
+        words = words.append(
+            key_bytes
+                .uint32_le_at(index * 4)
+                .get_or(0)
+        )
+
+    from_list(words.tag_of_blocks(unhex(data).to_list()))
+
+
+-- A key's r and s, the data and its tag: RFC 8439, A.3, numbers 5 to 11, then one of
+-- Python's whose last reduction carries out of the lowest limb.
+private EDGES_OF_POLY1305: List[(String, String, String, String)] = [
+    (
+        "02000000000000000000000000000000",
+        "00000000000000000000000000000000",
+        "ffffffffffffffffffffffffffffffff",
+        "03000000000000000000000000000000"
+    ),
+    (
+        "02000000000000000000000000000000",
+        "ffffffffffffffffffffffffffffffff",
+        "02000000000000000000000000000000",
+        "03000000000000000000000000000000"
+    ),
+    (
+        "01000000000000000000000000000000",
+        "00000000000000000000000000000000",
+        [
+            "fffffffffffffffffffffffffffffffff0ffffffffffffffffffffffffffffff",
+            "11000000000000000000000000000000"
+        ].join(""),
+        "05000000000000000000000000000000"
+    ),
+    (
+        "01000000000000000000000000000000",
+        "00000000000000000000000000000000",
+        [
+            "fffffffffffffffffffffffffffffffffbfefefefefefefefefefefefefefefe",
+            "01010101010101010101010101010101"
+        ].join(""),
+        "00000000000000000000000000000000"
+    ),
+    (
+        "02000000000000000000000000000000",
+        "00000000000000000000000000000000",
+        "fdffffffffffffffffffffffffffffff",
+        "faffffffffffffffffffffffffffffff"
+    ),
+    (
+        "01000000000000000400000000000000",
+        "00000000000000000000000000000000",
+        [
+            "e33594d7505e43b900000000000000003394d7505e4379cd0100000000000000",
+            "0000000000000000000000000000000001000000000000000000000000000000"
+        ].join(""),
+        "14000000000000005500000000000000"
+    ),
+    (
+        "01000000000000000400000000000000",
+        "00000000000000000000000000000000",
+        [
+            "e33594d7505e43b900000000000000003394d7505e4379cd0100000000000000",
+            "00000000000000000000000000000000"
+        ].join(""),
+        "13000000000000000000000000000000"
+    ),
+    (
+        "590b2a0d1098f10d283cf20ba4e36903",
+        "00000000000000000000000000000000",
+        "9474d5d119d3d2ba5fa891d4b2061315",
+        "00000004000000000000000000000000"
+    )
+]
+
+
+private pure func test_edges_of_poly1305() -> Bool:
+    EDGES_OF_POLY1305.all(pure func(one: (String, String, String, String)) -> Bool:
+        (r, s, data, tag) = one
+        one_time_tag(r + s, data) == unhex(tag)
+    )
+
+
+private pure func counted(start: Int, count: Int) -> Bytes:
+    var values: List[UInt8] = []
+
+    for index in 0..count:
+        values = values.append((start + index).wrapped_to_uint8())
+
+    from_list(values)
+
+
+private LONGEST_RECORD: Int = 16_385
+
+
+-- Every length on both sides of a block's edge, two blocks long, under record numbers
+-- that between them set each bit; then a record as long as TLS allows. The digest of all
+-- that is sealed is Python's.
+private pure func test_every_length_to_130_bytes() -> Bool:
+    key = key_of("030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc")
+    iv = key_of("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20").to_iv()
+    var all = unhex("")
+    var opened = True
+
+    for count in 0..131:
+        extra = counted(0, count % 40)
+        number = count * 0x0123_4567_89AB_CDEF
+        plain = counted(count, count)
+        sealed = seal(key, iv, number, extra, plain)
+        all = all + sealed
+        opened = opened.and(open(key, iv, number, extra, sealed) == Some(plain))
+
+    all = all + seal(key, iv, 1, counted(0, 5), counted(0, LONGEST_RECORD))
+
+    opened.and(
+        (
+            all
+                .sha256()
+                .to_hex()
+            == "4f73a0cda3a770cbbdb2f11e95234e479e46aecf70e9712d7ead1e9aa7ce238b"
+        )
+    )
+
+
+private pure func with_changed_byte(data: Bytes, place: Int) -> Bytes:
+    values = data.to_list()
+
+    from_list(
+        values.set(
+            place,
+            values
+                .get_or(place, 0)
+                .bit_xor(
+                    1
+                        .shift_left(place % 8)
+                        .wrapped_to_uint8()
+                )
+        )
+    )
+
+
+private pure func test_any_changed_byte_is_refused() -> Bool:
+    keys = sunscreen_keys()
+    sealed = sunscreen_sealed()
+    var refused = True
+
+    for place in 0..sealed.length():
+        refused = refused.and(keys.opened_with(with_changed_byte(sealed, place)) == None)
+
+    for place in 0..keys.extra.length():
+        changed = { keys | extra = with_changed_byte(keys.extra, place) }
+        refused = refused.and(changed.opened_with(sealed) == None)
+
+    refused
+        .and({ keys | key = key_of(SECRET) }.opened_with(sealed) == None)
+        .and({ keys | iv = iv_of("070000004041424344454648") }.opened_with(sealed) == None)
+        .and({ keys | number = 1 }.opened_with(sealed) == None)
+
+
+private pure func test_any_cut_is_refused() -> Bool:
+    sealed = sunscreen_sealed()
+    var refused = True
+
+    for count in 0..sealed.length():
+        refused = refused.and(sunscreen_keys().opened_with(sealed.slice(0, count)) == None)
+
+    refused
+
+
+private pure func agrees(secret: String, other: String, expected: String) -> Bool:
+    shared_secret(key_of(secret), key_of(other)) == Some(unhex(expected))
+
+
+private pure func test_rfc_7748_examples() -> Bool:
+    agrees(
+        "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+        "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+        "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+    )
+        .and(
+            agrees(
+                "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+                "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+                "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"
+            )
+        )
+        -- One round of the section's repeated test.
+        .and(
+            agrees(
+                "0900000000000000000000000000000000000000000000000000000000000000",
+                "0900000000000000000000000000000000000000000000000000000000000000",
+                "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"
+            )
+        )
+
+
+-- RFC 7748, section 6.1.
+private pure func test_two_sides_agree() -> Bool:
+    alice = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    bob = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+    from_alice = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    from_bob = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+    both = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+    (share(key_of(alice)) == unhex(from_alice))
+        .and(share(key_of(bob)) == unhex(from_bob))
+        .and(agrees(alice, from_bob, both))
+        .and(agrees(bob, from_alice, both))
+
+
+private SECRET: String = "05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a"
+
+
+-- Values at or past the prime count as what is left of them, and a share's top bit is not
+-- read (RFC 7748, section 5). The results are Python's.
+private pure func test_unusual_shares() -> Bool:
+    [
+        -- p + 2, which is 2 again
+        (
+            "efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "a341097076005f455173454f7deee076f69c738d13b95b9a0de2f6caa214432e"
+        ),
+        -- 2^255 - 1, the largest value
+        (
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "7c8e95dfa6fa3c8dc4cbc33147c94c5c6fd7fb455518c8174ce45a9a1562c552"
+        ),
+        -- 9 with the top bit set, which is not read
+        (
+            "0900000000000000000000000000000000000000000000000000000000000080",
+            "14ee0e07f34e3a17030c6eecf66d3705e80d1e153f7a0ca5b345e83ce9d62643"
+        ),
+        -- p - 2
+        (
+            "ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "9ca4c9d2c68c11b7a18113fe12850ec3e03e1062651e5064d1d285b233cf2745"
+        ),
+        -- a share whose secret is p - 8, so the last reduction carries through every limb
+        (
+            "70c84df12d9b214eb9d42ad8de52d1a4e207091216444b8f400099c1cdfd1159",
+            "e5ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        )
+    ].all(pure func(one: (String, String)) -> Bool: agrees(SECRET, one[0], one[1]))
+
+
+-- The values that give zeros for every secret.
+private pure func test_shares_that_fix_the_secret_are_refused() -> Bool:
+    [
+        -- 0
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        -- 1
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        -- a point of order 8
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        -- the other point of order 8
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        -- p - 1
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        -- p, which is 0 again
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        -- p + 1, which is 1 again
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    ].all(pure func(other: String) -> Bool: shared_secret(key_of(SECRET), key_of(other)) == None)
+
+
+private pure func test_only_32_bytes_make_a_key() -> Bool:
+    others = [0, 1, 31, 33, 64].all(pure func(count: Int) -> Bool:
+        bytes32(counted(0, count)) == None
+    )
+
+    match bytes32(counted(1, 32)):
+        Some(key): others.and(key.to_bytes() == counted(1, 32))
+        None: False
+
+
+private pure func test_keys_are_equal_only_byte_for_byte() -> Bool:
+    data = counted(1, 32)
+
+    var told_apart = bytes32(data) == bytes32(data)
+
+    for place in 0..32:
+        changed = with_changed_byte(data, place)
+        told_apart = told_apart.and(bytes32(data) != bytes32(changed))
+
+    told_apart
+
+
+CASES: TestSuite = {
+    description = "Ciphers",
+    tests = [
+        ("RFC 8439's example seals and opens", test_rfc_8439_example_seals_and_opens),
+        ("RFC 8439's decryption example opens", test_rfc_8439_decryption_example_opens),
+        ("a record's number changes the nonce", test_a_record_number_changes_the_nonce),
+        ("the edges of Poly1305", test_edges_of_poly1305),
+        ("every length to 130 bytes", test_every_length_to_130_bytes),
+        ("any changed byte is refused", test_any_changed_byte_is_refused),
+        ("any cut is refused", test_any_cut_is_refused),
+        ("RFC 7748's examples", test_rfc_7748_examples),
+        ("two sides agree", test_two_sides_agree),
+        ("shares past the prime, and the top bit", test_unusual_shares),
+        ("shares that fix the secret are refused", test_shares_that_fix_the_secret_are_refused),
+        ("only 32 bytes make a key", test_only_32_bytes_make_a_key),
+        ("keys are equal only byte for byte", test_keys_are_equal_only_byte_for_byte)
+    ]
+}

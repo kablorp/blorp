@@ -1,0 +1,254 @@
+-- End-to-end checks of the ciphers that TLS is made of. No program can import the
+-- library's internal modules, so each case copies the library, adds a module of its own
+-- from fixtures/ciphers, and compiles a program against the copy.
+--
+-- cipher_cases.brp holds the RFCs' numbers. secret_paths.brp holds each computation on
+-- secrets, and trace.c counts the ways that the compiled program goes on many secrets.
+-- It must be one, at -O0 and at -O2, since an optimizer can both add a branch and hide
+-- one. What the count cannot see: a path so rare that no secret tried takes it, an
+-- instruction whose own time depends on its numbers, a branch that the C compiler makes
+-- after it has added its hooks, and with GCC, which hooks blocks of code alone, an
+-- address or a divisor.
+import:
+    test: TestSuite
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        CompileCeiling,
+        CompileInput(SingleSource),
+        NativeRun,
+        Program,
+        STRICT_C_FLAGS,
+        StrictReport(BalancedAtAnyCount),
+        compile_allocations,
+        isolated,
+        library_with,
+        once,
+        reported,
+        run_expecting,
+        verify_program
+
+
+private FIXTURES: String = "blorp/test/test_compile/fixtures/ciphers"
+private RUN_TIMEOUT_MS: Int = 120000
+
+
+-- The compile's measured cost, 338659, plus 15%.
+private VECTORS_CEILING: CompileCeiling = { allocations = 389458 }
+
+
+private VECTORS_STDOUT: String =
+    |
+    |>> Ciphers Tests
+    |  [PASS] RFC 8439's example seals and opens
+    |  [PASS] RFC 8439's decryption example opens
+    |  [PASS] a record's number changes the nonce
+    |  [PASS] the edges of Poly1305
+    |  [PASS] every length to 130 bytes
+    |  [PASS] any changed byte is refused
+    |  [PASS] any cut is refused
+    |  [PASS] RFC 7748's examples
+    |  [PASS] two sides agree
+    |  [PASS] shares past the prime, and the top bit
+    |  [PASS] shares that fix the secret are refused
+    |  [PASS] only 32 bytes make a key
+    |  [PASS] keys are equal only byte for byte
+    |
+    |All 13 tests passed
+    |
+
+
+private func verify_vectors(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    library ?= library_with(work_directory + "/cipher_vectors_library", [
+        FIXTURES + "/cipher_cases.brp"
+    ])
+
+    verify_program(compiler, c_compiler, work_directory, {
+        name = "cipher_vectors",
+        input = SingleSource(FIXTURES + "/vectors.brp"),
+        library_root = library,
+        ceiling = VECTORS_CEILING,
+        runs = once(0, VECTORS_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+
+-- What the C compiler can report to trace.c, and whether that is more than blocks.
+private record Hooks {
+    flag: String,
+    sees_addresses: Bool
+}
+
+
+-- Asked of the compiler itself, since `cc` may be either.
+private func available_hooks(c_compiler: CCompiler) -> Result[Hooks, String]:
+    ask ?= isolated(c_compiler.path, ["-dM", "-E", "-x", "c", "/dev/null"])
+    macros ?= run_expecting("the C compiler's macros", ask, COMPILATION_TIMEOUT_MS, 0)
+
+    if macros.stdout.contains("#define __clang__ "):
+        Ok({
+            flag = "-fsanitize-coverage=trace-pc-guard,trace-loads,trace-stores,trace-div,trace-gep",
+            sees_addresses = True
+        })
+    else:
+        Ok({ flag = "-fsanitize-coverage=trace-pc", sees_addresses = False })
+
+
+-- Computations that must go one way whatever the secret, by constant_time.brp's names.
+private ONE_WAY: List[String] = [
+    "key exchange",
+    "sealing",
+    "opening",
+    "refusing",
+    "comparing",
+    "authenticating"
+]
+
+
+-- Leaks that the count must show, or it would show no other.
+private LEAKS_BY_BRANCH: List[String] = ["leaking by branch", "leaking by comparison"]
+
+
+private LEAKS_BY_ADDRESS: List[String] = [
+    "leaking by address",
+    "leaking by record",
+    "leaking by division"
+]
+
+
+-- constant_time.brp's RUNS.
+private ONE_WAY_REPORT: String = "64 runs, 1 ways\n"
+
+
+private func count_ways(binary: String, computation: String) -> Result[String, String]:
+    run ?= isolated(binary, [computation])
+    ran ?= run_expecting(computation, run, RUN_TIMEOUT_MS, 0)
+    Ok(ran.stderr)
+
+
+private func goes_one_way(binary: String, computation: String) -> Result[Void, String]:
+    ways ?= count_ways(binary, computation)
+
+    if ways == ONE_WAY_REPORT:
+        Ok(void)
+    else:
+        Err("${binary}: ${computation}: its secret chooses its way: ${ways}")
+
+
+private func is_caught(binary: String, computation: String) -> Result[Void, String]:
+    ways ?= count_ways(binary, computation)
+
+    if (
+        ways
+            .starts_with("64 runs, ")
+            .and(ways != ONE_WAY_REPORT)
+    ):
+        Ok(void)
+    else:
+        Err("${binary}: ${computation}: the count did not show this leak: ${ways}")
+
+
+-- Checks each computation until one fails.
+private func each(
+    computations: List[String],
+    check: (String) -> Result[Void, String]
+) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for computation in computations:
+        match outcome:
+            Ok(_): outcome = check(computation)
+            Err(_): void
+
+    outcome
+
+
+-- The program's random bytes and memory come from trace.c, by these names.
+private TRACED_NAMES: List[String] = [
+    "-Dgetentropy=traced_getentropy",
+    "-Dmalloc=traced_malloc",
+    "-Dcalloc=traced_calloc",
+    "-Drealloc=traced_realloc",
+    "-Dfree=traced_free"
+]
+
+
+-- constant_time.brp, compiled against `library`, built at `level` with trace.c.
+private func build_traced(
+    compiler: String,
+    c_compiler: CCompiler,
+    library: String,
+    level: String,
+    hooks: Hooks
+) -> Result[String, String]:
+    generated = "${library}/constant_time"
+    tracer = "${library}/trace.o"
+    object = "${library}/constant_time.o"
+    binary = "${library}/constant_time${level}"
+
+    -- Writes the C; the compile's allocations are not held here.
+    _: Int ?= compile_allocations(compiler, library, [FIXTURES + "/constant_time.brp"], generated)
+
+    trace ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS.concat(["-O2", "-c", FIXTURES + "/trace.c", "-o", tracer])
+    )
+
+    _ ?= run_expecting("trace.c's build", trace, COMPILATION_TIMEOUT_MS, 0)
+
+    -- Without the warnings: the renamed functions lose what the C compiler knows of them.
+    compile ?= isolated(
+        c_compiler.path,
+        ["-std=c11", "-w", level, c_compiler.stack_probe, hooks.flag, "-c", generated + ".c"]
+            .concat(["-o", object])
+            .concat(TRACED_NAMES)
+    )
+
+    _ ?= run_expecting("constant_time.c at ${level}", compile, COMPILATION_TIMEOUT_MS, 0)
+    link ?= isolated(c_compiler.path, [object, tracer, "-lm", "-lpthread", "-o", binary])
+    _ ?= run_expecting("constant_time's link at ${level}", link, COMPILATION_TIMEOUT_MS, 0)
+    Ok(binary)
+
+
+private func verify_one_way(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    level: String
+) -> Result[Void, String]:
+    hooks ?= available_hooks(c_compiler)
+    library ?= library_with("${work_directory}/ways${level}", [FIXTURES + "/secret_paths.brp"])
+    binary ?= build_traced(compiler, c_compiler, library, level, hooks)
+
+    leaks = if hooks.sees_addresses:
+        LEAKS_BY_BRANCH.concat(LEAKS_BY_ADDRESS)
+    else:
+        LEAKS_BY_BRANCH
+
+    _ ?= each(leaks, func(computation: String): is_caught(binary, computation))
+    each(ONE_WAY, func(computation: String): goes_one_way(binary, computation))
+
+
+pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
+    {
+        description = "Blorp ciphers",
+        tests = [
+            (
+                "the RFCs' numbers, altered messages and weak shares",
+                func(): reported(verify_vectors(compiler, c_compiler, work_directory))
+            ),
+            (
+                "no secret chooses a computation's way at -O0",
+                func(): reported(verify_one_way(compiler, c_compiler, work_directory, "-O0"))
+            ),
+            (
+                "no secret chooses a computation's way at -O2",
+                func(): reported(verify_one_way(compiler, c_compiler, work_directory, "-O2"))
+            )
+        ]
+    }
