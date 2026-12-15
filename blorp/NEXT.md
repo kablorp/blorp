@@ -527,9 +527,10 @@ done.
     ("Add network/http_server: the HTTP/1.1 connection handler",
     2026-12-14). The compiler no longer copies a loop-carried buffer that
     nothing reads after the loop: 500 parts went from 504 allocations to 5.
-    It must not serve untrusted clients until `read_body` leaves its loop by
-    `break`: ending on a flag, it still copies, which makes a chunked body in
-    many small parts quadratic (the plan's N5 record).
+    Its `read_body` now leaves its loop by `break` and drops what it has read
+    (HTTP client landing 4), so a body in many small parts costs neither CPU nor
+    memory out of proportion. It is still not for untrusted clients: that waits
+    for N3b's ceiling and a review that attacks the server (the plan's N5 record).
   - **N4 done:** `termination`'s `wait_for_termination`, one handler for
     SIGTERM and SIGINT that composes with the terminal's ("Add termination:
     wait_for_termination for SIGTERM and SIGINT", 2026-12-14). The HTTP e2e
@@ -541,13 +542,21 @@ done.
 - **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It
     covers `network/dns`, the client half of `network/http`, and
-    `network/http_client`'s `send` and `get`.
-  - **Done:** landing 1, the HTTP reply reader and request writer ("Add the client
-    half of network/http", 2026-12-15), and landing 2, `network/dns` and its native
-    ("Add network/dns: names to addresses through the system resolver", 2026-12-15).
-  - **Next:** landing 3, the compiler's copy of a `var` that a loop carries. The
-    client follows it, then HTTPS on macOS through Secure Transport (HC1,
-    [`HTTPS_PLAN.md`](HTTPS_PLAN.md)).
+    `network/http_client`'s `send`, `get` and `send_following`.
+  - **Done** (all 2026-12-15): landing 1, the HTTP reply reader and request writer ("Add the client
+    half of network/http"); landing 2, `network/dns` and its native ("Add
+    network/dns: names to addresses through the system resolver"); landing 3, the
+    compiler's copy of a `var` that a loop carries ("Hand out of a loop only the
+    variables read after it"); and landing 4, `network/_reading` and `network/http_client`:
+    `send`, `get`, `send_following` and `redirected`, with the README's section
+    and an e2e fixture (`fixtures/network/http_client.brp`). Its loops leave by
+    `break`: 15 MiB then 2,000 one-byte chunks cost 0.05 s of CPU. Plain `http`
+    only; `https` is `HttpsUnavailable`.
+  - **Next:** landing 5, HTTPS on macOS through Secure Transport (HC1,
+    [`HTTPS_PLAN.md`](HTTPS_PLAN.md)). It touches `exchange` and
+    `receive_response` in `http_client.brp`. Left from landing 4:
+    `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands
+    second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

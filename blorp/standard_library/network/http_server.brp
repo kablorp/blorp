@@ -6,21 +6,18 @@
 -- http_handler`.
 import:
     _base: Int, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
-    _native_errors: fault
     bytes: Bytes, from_list
     first: cancelled
+    network/_reading: Reading(Read, Refused, DeadlinePassed, CutOff), read_body, receive_until_read
     network/http:
-        BodyPart(Content, End),
         Limits,
         DEFAULT_LIMITS,
         ReadOutcome(Complete, Incomplete, Rejected),
-        MessageFault,
         Rejection,
         RequestHead,
         Response,
         Exchange,
         keeps_connection,
-        read_body_part,
         read_request_head,
         write_continue,
         write_rejection,
@@ -101,19 +98,6 @@ private union Next:
     Close
 
 
--- What `receive_until_read` found.
-private union Reading[t, f]:
-    -- The value, the bytes received, and where the bytes after the value start.
-    Read(t, Bytes, Int)
-    Refused(f)
-    -- The elapsed time reached the deadline before the value was whole.
-    DeadlinePassed
-    -- The peer finished before the request was whole.
-    CutOff
-    -- The task was cancelled. Bytes buffered before the cancel were read first.
-    Cancelled
-
-
 private func exchange(
     connection: Connection,
     settings: ServerSettings,
@@ -191,7 +175,7 @@ private func serve_head(
             refuse(connection, settings, rejection)
         Ok(DeadlinePassed):
             Close
-        Ok(CutOff):
+        Ok(CutOff(_)):
             Close
         Ok(Reading.Cancelled):
             Close
@@ -218,67 +202,27 @@ private func serve_body(
     if interim_sent.not():
         Close
     else:
-        match read_body(connection, settings.limits, head, received, start, deadline):
+        match read_body(
+            connection,
+            head.framing,
+            received,
+            start,
+            deadline,
+            settings.limits,
+            Rejection.InvalidMessage
+        ):
             Ok(Read(body, buffer, after)):
                 respond(connection, settings, answer, head, body, buffer, after)
             Ok(Refused(rejection)):
                 refuse(connection, settings, rejection)
             Ok(DeadlinePassed):
                 Close
-            Ok(CutOff):
+            Ok(CutOff(_)):
                 Close
             Ok(Reading.Cancelled):
                 Close
             Err(_):
                 Close
-
-
--- Reads the request's content part by part, each appended to the one body, within
--- the request's deadline.
-private func read_body(
-    connection: Connection,
-    limits: Limits,
-    head: RequestHead,
-    received: Bytes,
-    start: Int,
-    deadline: Duration
-) -> Result[Reading[Bytes, Rejection], ConnectionError]:
-    var body = from_list([])
-    var buffer = received
-    var offset = start
-    var finished: Option[Result[Reading[Bytes, Rejection], ConnectionError]] = None
-
-    while finished.is_none():
-        content_read = body.length()
-
-        part_step = pure func(
-            bytes: Bytes,
-            part_start: Int,
-            previous: Int
-        ) -> ReadOutcome[BodyPart, MessageFault]:
-            read_body_part(bytes, part_start, head.framing, content_read, limits)
-
-        match receive_until_read(connection, buffer, offset, deadline, part_step):
-            Ok(Read(Content(data), grown, next_offset)):
-                body = body + data
-                buffer = grown
-                offset = next_offset
-            Ok(Read(End(_), grown, next_offset)):
-                finished = Some(Ok(Read(body, grown, next_offset)))
-            Ok(Refused(message)):
-                finished = Some(Ok(Refused(Rejection.InvalidMessage(message))))
-            Ok(DeadlinePassed):
-                finished = Some(Ok(DeadlinePassed))
-            Ok(CutOff):
-                finished = Some(Ok(CutOff))
-            Ok(Reading.Cancelled):
-                finished = Some(Ok(Reading.Cancelled))
-            Err(failure):
-                finished = Some(Err(failure))
-
-    match finished:
-        Some(outcome): outcome
-        None: fault("read_body's loop ended with finished unset, which only a set finished ends")
 
 
 -- Answers a refused request, tells the program, and closes.
@@ -313,49 +257,3 @@ private func respond(
                 Close
         Err(_):
             Close
-
-
----
-Receives into `received` until `step` completes or refuses the value that
-begins at `start`, or until the elapsed time reaches `deadline`. It tries `step`
-on the bytes it has before it receives. `step` gets the bytes, `start`, and the
-length `received` had at its previous call, as `read_request_head` takes them.
----
-private func receive_until_read(
-    connection: Connection,
-    received: Bytes,
-    start: Int,
-    deadline: Duration,
-    step: pure (Bytes, Int, Int) -> ReadOutcome[t, f]
-) -> Result[Reading[t, f], ConnectionError]:
-    var buffer = received
-    var previous = start
-    var finished: Option[Result[Reading[t, f], ConnectionError]] = None
-
-    while finished.is_none():
-        match step(buffer, start, previous):
-            Complete(value, used):
-                finished = Some(Ok(Read(value, buffer, start + used)))
-            Rejected(rejection):
-                finished = Some(Ok(Refused(rejection)))
-            Incomplete:
-                previous = buffer.length()
-                left = deadline - elapsed()
-
-                if left.to_nanoseconds() == 0:
-                    finished = Some(Ok(DeadlinePassed))
-                else:
-                    match receive(connection, left):
-                        Ok(Received.Chunk(data)): buffer = buffer + data
-                        Ok(Received.NothingYet): finished = Some(Ok(DeadlinePassed))
-                        Ok(Received.EndOfInput): finished = Some(Ok(CutOff))
-                        Ok(Received.Cancelled): finished = Some(Ok(Reading.Cancelled))
-                        Err(failure): finished = Some(Err(failure))
-
-    match finished:
-        Some(outcome):
-            outcome
-        None:
-            fault(
-                "receive_until_read's loop ended with finished unset, which only a set finished ends"
-            )

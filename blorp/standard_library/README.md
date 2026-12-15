@@ -2031,6 +2031,107 @@ second signal ends it at once.
 - **No state is shared between requests:** each call of `answer` sees only its own
   request, until channels arrive.
 
+### HTTP clients
+
+Import `network/http_client` to fetch over HTTP/1.1, as `http` below. `get(url)`
+sends a `GET` and follows up to 10 redirects; `send(request)` makes one exchange
+and never follows; `send_following(request, limit)` follows up to `limit`. All three
+return `Result[HttpResponse, HttpError]`. **A 404 is an `Ok`:** `Err` means there
+is no response, so check `response.status.is_success()` before you use the body.
+
+```blorp
+-- Checks many pages at once: `blorp run links.brp URL URL ...`
+import:
+    console/output: print
+    list: List methods
+    network/http_client as http
+    url: to_url
+
+
+func status_line(text: String) -> String:
+    match text.to_url():
+        Err(error):
+            "${text}: ${error}"
+        Ok(url):
+            match http.get(url):
+                Ok(response): "${text}: ${response.status}"
+                Err(error): "${text}: ${error}"
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, Network:
+        lines = arguments
+            .drop(1)
+            .concurrently(8)
+            .map(status_line)
+
+        for line in lines:
+            print(line)
+
+    0
+```
+
+Anything else is a record update of `http_request(method, url)`, which has no
+fields and no body, a 30-second `timeout` and a 16 MiB `max_body_bytes`:
+
+```blorp
+import:
+    bytes: String methods
+    network/http: Field, POST
+    network/http_client as http: HttpError, HttpResponse, http_request
+    time: seconds
+    url: Url
+
+
+func send_order(url: Url, fields: List[Field]) -> Result[HttpResponse, HttpError]:
+    request = { http_request(POST, url) |
+        fields = fields,
+        body = "{\"size\": \"large\"}".to_bytes(),
+        timeout = seconds(5)
+    }
+
+    http.send(request)
+```
+
+Make `fields` once with `to_fields([("content-type", "application/json")])`, which is
+`None` when a name or value cannot be written, and read one from a response with
+`response.fields.find_field("Content-Type")`, which ignores case. Import them, and
+`response.status.is_success()`'s `is_success`, from `network/http`:
+`network/http: find_field, is_success, to_fields`.
+
+- **One deadline.** `timeout` covers the name's lookup, connecting, sending and
+  receiving, and, for `send_following`, every redirect together.
+- **One exchange per connection:** the request says `connection: close`. A
+  `user-agent: blorp` is added unless the request has one.
+- **Addresses.** A name with several addresses is tried in the system's order,
+  and only a failure to connect moves to the next. Once connected, the server may
+  have acted on the request, so it is never sent twice: `TimedOut` and `Closed` do
+  not say whether it did, and a program whose request must not repeat checks before it
+  tries again.
+- **Redirects** are 301, 302, 303, 307 and 308 with a `location`. 303 becomes a
+  `GET`, and so does a `POST` answered 301 or 302; 307 and 308 keep the method and
+  the body, to another origin too: a body can hold a password, so send one only
+  where every redirect may see it. To another scheme, host or port, only `accept`, `accept-encoding`,
+  `accept-language`, `content-type` and `user-agent` travel, so a new field, such as
+  a vendor's `x-api-key`, is dropped by default. A redirect from `https` to `http`
+  is not followed, nor is one to a URL with user info, which is `InvalidUrl`. Past
+  the limit, the last redirect is returned as it came.
+- **Bodies** are read whole: by length, chunked, or until the server closes. More
+  than `max_body_bytes` is `ResponseTooLarge`; a hostile server cannot make the client
+  hold more. The client never asks for compression.
+- **`https` is `HttpsUnavailable`,** before any lookup, until
+  [HTTPS_PLAN.md](../HTTPS_PLAN.md) lands, and so is a redirect to it.
+- **Waiting.** A cancelled task's lookup, connect and receive end with
+  `Cancelled`: at once when nothing is arriving, and by the timeout at the latest
+  while bytes keep coming, since bytes already buffered are read first. A send does not, since `tcp.send` cannot be cancelled, so a stalled
+  upload holds its task until the timeout. The request is written whole before the
+  response is read, so a server that answers at length without reading can stall
+  both until the timeout.
+- **Permissions.** A fetch needs `Network` and `Clock`. A program's tests need
+  neither: `mock http.send = answered:` replaces the exchange, and `get` and
+  `send_following` go through it. A mock sees the URL's host, not the address it
+  resolves to, so it cannot stop a name that points at a private address.
+
 ### WAV
 
 Explicitly import `wav` for pure RIFF/WAVE decoding and encoding (not in the

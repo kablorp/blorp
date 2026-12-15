@@ -1,0 +1,602 @@
+-- network/http_client's e2e program (test/test_compile/network.brp). It serves on
+-- 127.0.0.1 and ::1 at one port the system chooses, with `tcp`, answering each
+-- path with the raw bytes its case needs, and fetches from itself with
+-- `http_client`. Each case prints a line: what the client got, or its error's
+-- text. A server that closes without answering prints `server saw` first, so the
+-- output shows how many times a request arrived. Nothing here asks a name server:
+-- only `localhost`, which the system answers from its own table.
+import:
+    bytes: Bytes, from_list, to_bytes
+    console/output: print
+    first: First(Finished, Timeout), cancelled
+    list: List methods, repeat
+    network/http:
+        DEFAULT_LIMITS,
+        Field,
+        Framing(Length),
+        GET,
+        Limits,
+        Method,
+        HEAD,
+        POST,
+        ReadOutcome(Complete),
+        Rejection,
+        RequestHead,
+        read_request_head,
+        to_fields
+    network/http_client as http: HttpError, HttpRequest, HttpResponse, http_request
+    network/ip_address: IpAddress, LOOPBACK_IPV4, LOOPBACK_IPV6
+    network/tcp:
+        Connection,
+        ListenError,
+        Listener,
+        discard_input,
+        finish_sending,
+        Received(Chunk),
+        local_port,
+        receive,
+        send,
+        serve,
+        with_listener,
+        with_listener_on_any_port
+    option: Option methods
+    string: String methods
+    time: Duration, elapsed, milliseconds, seconds, sleep
+    url: Url, to_url
+
+
+private PATIENCE: Duration = seconds(5)
+private HANDLERS: Int = 8
+
+-- How long a hop of /hop waits before it redirects, and how long all of a fetch's
+-- hops may take: more than two hops, fewer than five.
+private HOP_DELAY: Duration = milliseconds(150)
+private HOP_NAMES: List[String] = ["a", "b", "c", "d", "e"]
+
+-- The server reads any request here, so that it can answer one with too much content.
+private REQUEST_LIMITS: Limits = { DEFAULT_LIMITS | body_bytes = 16_000_000 }
+
+-- A port that nothing listens on: tcpmux's, which no machine runs.
+private UNUSED_PORT: Int = 1
+
+-- Bodies longer than this are reported by length alone.
+private LONGEST_PREVIEW: Int = 80
+
+private REQUEST_BODY: String = "payload"
+
+
+---
+What the server does for a path.
+---
+private union Answer:
+    -- Send these bytes, then close.
+    Bytes(String)
+    -- Send nothing, then close.
+    Nothing
+    -- Send nothing, and wait until the serve is cancelled.
+    Stall
+
+
+private func answer_for(head: RequestHead, body: Bytes, port: Int) -> Answer:
+    path = head.target.path
+    origin = "http://127.0.0.1:${port}"
+
+    match path:
+        "/length":
+            Answer.Bytes(length_answer(head))
+        "/chunked":
+            Bytes(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n"
+            )
+        "/until-close":
+            Bytes("HTTP/1.1 200 OK\r\n\r\nuntil close")
+        "/no-content":
+            Bytes("HTTP/1.1 204 No Content\r\n\r\n")
+        "/not-modified":
+            Bytes("HTTP/1.1 304 Not Modified\r\ncontent-length: 5\r\n\r\n")
+        "/interim":
+            Bytes("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        "/cut-off":
+            Bytes("HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc")
+        "/http2":
+            Bytes("HTTP/2 200\r\n\r\n")
+        "/silent":
+            Stall
+        "/closed":
+            Nothing
+        "/redirect":
+            redirect(302, "/length")
+        "/loop":
+            redirect(302, "/loop")
+        "/elsewhere":
+            redirect(302, "${origin}/fields")
+        "/same":
+            redirect(302, "/fields")
+        "/see-other":
+            redirect(303, "/method")
+        "/repeat":
+            redirect(307, "/echo")
+        "/user-info":
+            redirect(302, "http://user:pass@127.0.0.1:${port}/length")
+        "/to-https":
+            redirect(302, "https://127.0.0.1:${port}/length")
+        "/method":
+            text_answer(head.method.name)
+        "/echo":
+            text_answer(
+                body
+                    .to_text()
+                    .get_or("not text")
+            )
+        "/fields":
+            text_answer(
+                head.fields
+                    .map(pure func(field: Field) -> String: field.name)
+                    .join(",")
+            )
+        _:
+            hop_answer(path)
+
+
+private pure func length_answer(head: RequestHead) -> String:
+    if head.method == HEAD:
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n"
+    else:
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
+
+
+private pure func redirect(code: Int, location: String) -> Answer:
+    Answer.Bytes("HTTP/1.1 ${code} Redirect\r\nlocation: ${location}\r\ncontent-length: 0\r\n\r\n")
+
+
+private pure func text_answer(text: String) -> Answer:
+    Answer.Bytes("HTTP/1.1 200 OK\r\ncontent-length: ${text.byte_length()}\r\n\r\n${text}")
+
+
+-- /hop/a to /hop/e, each redirecting to the next after HOP_DELAY, the last answering.
+private func hop_answer(path: String) -> Answer:
+    position = HOP_NAMES.index_of("${path.strip_prefix("/hop/").get_or("")}")
+
+    match position:
+        Some(index):
+            sleep(HOP_DELAY)
+
+            match HOP_NAMES.get(index + 1):
+                Some(next): redirect(302, "/hop/${next}")
+                None: text_answer("arrived")
+        None:
+            Answer.Bytes("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
+
+
+-- `received` and what arrives, until `enough` says that is all the request needs or
+-- the connection gives nothing more.
+private func receive_enough(
+    connection: Connection,
+    received: Bytes,
+    enough: (Bytes) -> Bool
+) -> Bytes:
+    var bytes = received
+
+    while enough(bytes).not():
+        match connection.receive(PATIENCE):
+            Ok(Chunk(data)): bytes = bytes + data
+            _: break
+
+    bytes
+
+
+private func serve_connection(connection: Connection, port: Int) -> Void:
+    head_end = "\r\n\r\n".to_bytes()
+
+    received = receive_enough(
+        connection,
+        from_list([]),
+        func(bytes: Bytes) -> Bool: bytes
+            .index_of(head_end, 0)
+            .is_some()
+    )
+
+    match read_request_head(received, 0, 0, False, REQUEST_LIMITS):
+        Complete(head, used):
+            match unread_for(head.target.path):
+                Some(Politely(text)):
+                    answer_politely(connection, text)
+                Some(Abruptly(text)):
+                    answer_abruptly(connection, text)
+                None:
+                    body = receive_content(connection, head, received, used)
+                    answer(connection, head, answer_for(head, body, port))
+        _:
+            void
+
+
+-- The content of a request with a length: a request here has no other kind.
+private func receive_content(
+    connection: Connection,
+    head: RequestHead,
+    received: Bytes,
+    start: Int
+) -> Bytes:
+    size = match head.framing:
+        Length(length): length
+        _: 0
+
+    whole = receive_enough(
+        connection,
+        received,
+        func(bytes: Bytes) -> Bool: bytes.length() >= start + size
+    )
+
+    whole.slice(start, start + size)
+
+
+private func answer(connection: Connection, head: RequestHead, what: Answer) -> Void:
+    match what:
+        Bytes(text):
+            sent = connection.send(text.to_bytes(), PATIENCE)
+            void
+        Nothing:
+            if head.method == POST:
+                print("server saw ${head.method.name} ${head.target.path}")
+        Stall:
+            sleep(seconds(60))
+
+
+-- How a server answers a request whose content it leaves unread.
+private union Unread:
+    -- It answers, finishes sending, and reads what is still coming for a moment, so
+    -- that its close is not a reset.
+    Politely(String)
+    -- It answers and closes at once, so the client's rest of the content is reset.
+    Abruptly(String)
+
+
+private pure func unread_for(path: String) -> Option[Unread]:
+    match path:
+        "/early":
+            Some(
+                Politely(
+                    "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            )
+        "/reset-413":
+            Some(Abruptly("HTTP/1.1 413 Content Too Large\r\ncontent-length: 4\r\n\r\nstop"))
+        "/reset-until-close":
+            Some(Abruptly("HTTP/1.1 200 OK\r\n\r\nHALF OF THE PAGE"))
+        _:
+            None
+
+
+private func answer_politely(connection: Connection, text: String) -> Void:
+    sent = connection.send(text.to_bytes(), PATIENCE)
+    connection.finish_sending()
+    connection.discard_input(seconds(2))
+
+
+private func answer_abruptly(connection: Connection, text: String) -> Void:
+    sent = connection.send(text.to_bytes(), PATIENCE)
+    void
+
+
+private pure func shown(result: Result[HttpResponse, HttpError]) -> String:
+    match result:
+        Ok(response):
+            "${response.status}, ${response.body.length()} bytes, ${preview(response.body)}"
+        Err(error):
+            "failed: ${error}"
+
+
+private pure func preview(body: Bytes) -> String:
+    if body.length() > LONGEST_PREVIEW:
+        "not shown"
+    else:
+        body
+            .to_text()
+            .get_or("not text")
+
+
+-- Runs `action` on the URL `text` names, or says that it names none.
+private func with_url(text: String, action: (Url) -> String) -> String:
+    match text.to_url():
+        Ok(url): action(url)
+        Err(error): "not a URL: ${error}"
+
+
+private func get_text(text: String) -> String:
+    with_url(text, func(url: Url) -> String: shown(http.get(url)))
+
+
+private func send_with(request: HttpRequest) -> String:
+    shown(http.send(request))
+
+
+private func report(label: String, outcome: String) -> Void:
+    print("${label}: ${outcome}")
+
+
+private func fetch_report(label: String, base: String, path: String) -> Void:
+    report(label, get_text("${base}${path}"))
+
+
+-- A request with the fields and content its case sends.
+private func request_to(
+    text: String,
+    method: Method,
+    pairs: List[(String, String)],
+    body: String
+) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: send_with(
+            { http_request(method, url) |
+                fields = to_fields(pairs).get_or([]),
+                body = body.to_bytes(),
+                timeout = seconds(2)
+            }
+        )
+    )
+
+
+private func with_limit(text: String, limit: Int) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: send_with({ http_request(GET, url) | max_body_bytes = limit })
+    )
+
+
+private func with_timeout(text: String, timeout: Duration) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: send_with({ http_request(GET, url) | timeout = timeout })
+    )
+
+
+private func post_with_no_time(text: String) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: send_with({ http_request(POST, url) | timeout = seconds(0) })
+    )
+
+
+-- Follows redirects with `fields`, as the first request of `send_following`.
+private func following(text: String, pairs: List[(String, String)], limit: Int) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: shown(
+            http.send_following(
+                { http_request(GET, url) |
+                    fields = to_fields(pairs).get_or([]),
+                    timeout = seconds(2)
+                },
+                limit
+            )
+        )
+    )
+
+
+private SECRETS: List[(String, String)] = [
+    ("authorization", "Bearer secret"),
+    ("cookie", "session=secret"),
+    ("x-api-key", "secret"),
+    ("accept", "text/html")
+]
+
+
+-- The send is cancelled when the other branch of `first:` finishes, long before the
+-- server answers, and it must end then: its own timeout is 30 seconds.
+private func cancelled_send(text: String) -> String:
+    start = elapsed()
+
+    outcome = first:
+        give_up()
+        get_text(text)
+
+    ended_promptly = elapsed() - start < PATIENCE
+
+    match outcome:
+        Finished(gave_up):
+            if ended_promptly:
+                "${gave_up}, and the send ended with it"
+            else:
+                "the send outlived its cancel"
+        Timeout:
+            "the block timed out"
+
+
+private func give_up() -> String:
+    sleep(milliseconds(100))
+    "gave up"
+
+
+-- A port the system chose for a listener now closed, so that nobody listens on it.
+private func free_port() -> Int:
+    chosen = with_listener_on_any_port(
+        LOOPBACK_IPV4,
+        func(listener: Listener) -> Result[Int, String]: Ok(listener.local_port()),
+        listen_text
+    )
+
+    chosen.get_or(0)
+
+
+private pure func listen_text(error: ListenError) -> String:
+    "${error}"
+
+
+private func run_cases(port: Int, only_v4_port: Int) -> String:
+    other_names = "http://localhost:${only_v4_port}"
+    base = "http://127.0.0.1:${port}"
+    names = "http://localhost:${port}"
+
+    fetch_report("content-length", base, "/length")
+    fetch_report("chunked", base, "/chunked")
+    fetch_report("until close", base, "/until-close")
+    fetch_report("204", base, "/no-content")
+    fetch_report("304 with a length", base, "/not-modified")
+    fetch_report("after 100 Continue", base, "/interim")
+    fetch_report("localhost", names, "/length")
+    fetch_report("localhost, where ::1 has no server", other_names, "/length")
+    report("HEAD with a length", with_url("${base}/length", head_text))
+    report("no user info", get_text("http://user:pass@127.0.0.1:${port}/length"))
+    report("not http", get_text("ftp://127.0.0.1:${port}/length"))
+    report("an address that is a number", get_text("http://127.1:${port}/length"))
+    report("a bracket that holds no address", get_text("http://[v1.localhost]:1/"))
+    report("https", get_text("https://127.0.0.1:${port}/length"))
+    report("refused", get_text("http://127.0.0.1:${UNUSED_PORT}/length"))
+    report("silent until the timeout", with_timeout("${base}/silent", milliseconds(300)))
+    report("cancelled", cancelled_send("${base}/silent"))
+    fetch_report("closed unanswered", base, "/closed")
+    fetch_report("cut short", base, "/cut-off")
+    fetch_report("HTTP/2", base, "/http2")
+    report("a body at the limit", with_limit("${base}/length", 5))
+    report("a body one over", with_limit("${base}/length", 4))
+    report("a chunked body at the limit", with_limit("${base}/chunked", 11))
+    report("a chunked body one over", with_limit("${base}/chunked", 10))
+    report("until close at the limit", with_limit("${base}/until-close", 11))
+    report("until close one over", with_limit("${base}/until-close", 10))
+    report("POST sent once", request_to("${names}/closed", POST, [], REQUEST_BODY))
+    report("POST with no time left is not sent", post_with_no_time("${base}/closed"))
+    report("answered with a length, then reset", with_content("${base}/reset-413", 8_000_000))
+    report("answered until close, then reset", with_content("${base}/reset-until-close", 8_000_000))
+    report("answered before its content was read", with_content("${base}/early", 2_000_000))
+    fetch_report("redirect", base, "/redirect")
+    fetch_report("redirect loop", base, "/loop")
+    report("send does not follow", with_url("${base}/redirect", send_text))
+    report("303 turns POST into GET", request_following("${base}/see-other", POST))
+    report("307 keeps POST and its content", request_following("${base}/repeat", POST))
+    report("same origin keeps secrets", following("${names}/same", SECRETS, 10))
+    report("other origin keeps no secrets", following("${names}/elsewhere", SECRETS, 10))
+    fetch_report("redirect to user info", base, "/user-info")
+    fetch_report("redirect to https", base, "/to-https")
+    report("one deadline for every hop", with_timeout_following("${base}/hop/a"))
+    "done"
+
+
+private func head_text(url: Url) -> String:
+    shown(http.send({ http_request(HEAD, url) | timeout = seconds(2) }))
+
+
+private func send_text(url: Url) -> String:
+    shown(http.send({ http_request(GET, url) | timeout = seconds(2) }))
+
+
+private func request_following(text: String, method: Method) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: shown(
+            http.send_following(
+                { http_request(method, url) |
+                    body = REQUEST_BODY.to_bytes(),
+                    timeout = seconds(2)
+                },
+                10
+            )
+        )
+    )
+
+
+private func with_timeout_following(text: String) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: shown(
+            http.send_following({ http_request(GET, url) | timeout = milliseconds(400) }, 10)
+        )
+    )
+
+
+-- `count` bytes of content to a server that answers before it reads any.
+private func with_content(text: String, count: Int) -> String:
+    with_url(
+        text,
+        func(url: Url) -> String: send_with(
+            { http_request(POST, url) |
+                body = from_list(repeat(120, count)),
+                timeout = seconds(10)
+            }
+        )
+    )
+
+
+-- Serves on `address` until the serve is cancelled. None when another program has the
+-- port, which ends the `first:` block at once, for a run on other ports. A machine
+-- without that address has nothing to serve, and waits for the cancel, so that the
+-- other branches run on.
+private func serve_on(
+    address: IpAddress,
+    port: Int,
+    handler: (Connection) -> Void
+) -> Option[String]:
+    served = with_listener(
+        address,
+        port,
+        func(listener: Listener) -> Result[String, ListenError]: Ok(
+            serve_listener(listener, handler)
+        ),
+        pure func(error: ListenError) -> ListenError: error
+    )
+
+    match served:
+        Ok(text):
+            Some(text)
+        Err(ListenError.AddressInUse):
+            None
+        Err(_):
+            sleep(seconds(60))
+            Some("no such address")
+
+
+private func serve_listener(listener: Listener, handler: (Connection) -> Void) -> String:
+    listener.serve(HANDLERS, handler)
+    "serve ended"
+
+
+-- A serve that could not listen has ended the block before this branch starts.
+private func run_unless_taken(port: Int, only_v4_port: Int) -> Option[String]:
+    if cancelled():
+        None
+    else:
+        Some(run_cases(port, only_v4_port))
+
+
+-- `port` is served on 127.0.0.1 and ::1, so `localhost` has two addresses to try;
+-- `only_v4_port` on 127.0.0.1 alone, so that `localhost` falls through from ::1 when
+-- the system lists it first. The servers start before the cases do: branches start in
+-- order, and a serve binds before it first waits.
+private func run_all(port: Int, only_v4_port: Int) -> Option[String]:
+    handler = func(connection: Connection) -> Void: serve_connection(connection, port)
+    other_handler = func(connection: Connection) -> Void: serve_connection(connection, only_v4_port)
+
+    outcome = first:
+        serve_on(LOOPBACK_IPV4, port, handler)
+        serve_on(LOOPBACK_IPV6, port, handler)
+        serve_on(LOOPBACK_IPV4, only_v4_port, other_handler)
+        run_unless_taken(port, only_v4_port)
+
+    match outcome:
+        Finished(text): text
+        Timeout: Some("cancelled")
+
+
+-- How many pairs of ports to try before giving up: a port that the system chose can
+-- be taken by another program before the serve binds it.
+private PORT_TRIES: Int = 20
+
+
+func main() -> Int:
+    allow Network, Console, Clock:
+        var status = 1
+
+        for attempt in 0..PORT_TRIES:
+            port = free_port()
+            only_v4_port = free_port()
+
+            if port != only_v4_port:
+                match run_all(port, only_v4_port):
+                    Some(text):
+                        print(text)
+                        status = 0
+                        break
+                    None:
+                        void
+
+        status

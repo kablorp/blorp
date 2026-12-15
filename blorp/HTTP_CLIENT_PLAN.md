@@ -1,7 +1,8 @@
 # An HTTP client
 
 Status: approved by Keith, 2026-12-14, with HC1 to HC6 as recommended
-("Decisions"). Written against `main` (`14f4f86c3`). Nothing here is landed.
+("Decisions"). Written against `main` (`14f4f86c3`). Landings 1 to 4
+landed on 2026-12-15; landing 5, HTTPS, is designed ([`HTTPS_PLAN.md`](HTTPS_PLAN.md)).
 One soundness and one ergonomics review found no blockers; their fixes are in
 ("Reviews").
 
@@ -556,7 +557,7 @@ never holds a bad one. Its `None` does not say which pair was bad.
 | 1 | `network/http`: the fault split, `Method`, the response reader and the request writer. Pure. | +480; built +573: the fault split cost 96 lines the spike had not measured |
 | 2 | `network/dns` and its native | +360; landed +491, since the spike measured `dns.brp` alone, with a stand-in for the native |
 | 3 | No copy of a carried `var` that nothing reads after the loop (HC5). Done 2026-12-14; landing 4's loop must leave by `break` to gain from it (`NETWORKING_PLAN.md`, "N5's results") | its own brief |
-| 4 | `network/_reading` and `network/http_client`, and the README | +600 |
+| 4 | `network/_reading` and `network/http_client`, and the README | +600, raised to +650 for what the review found (memory kept past the limit, a cut-off reply read as whole); built +648, counting the 102 lines `http_server` gave up |
 | 5 | HTTPS on macOS | [`HTTPS_PLAN.md`](HTTPS_PLAN.md) |
 
 After `blorp format`, the spike measured +326 for landing 1 without the split

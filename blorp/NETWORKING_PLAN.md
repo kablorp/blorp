@@ -1695,15 +1695,6 @@ importers:
     Specialization turns the table into one flag per carried binding. Lowering
     unbinds the others, so a read the table missed would be an internal
     compiler error, not a stale value.
-  - **`read_body` still copies, as it is written.** It ends on a flag,
-    `while finished.is_none()`, so the round that sets `finished` goes back to
-    the condition with the old `buffer`, and the call cannot take it. Measured
-    with one-byte chunks that each arrive alone, 1,000 after a first chunk of
-    8 MiB: 0.56 s of CPU before the fix and 0.54 s after. The same loop
-    written as `while True` with a `break` in each ending arm goes from 0.63 s
-    to 0.09 s, against 0.07 s after a first chunk of 1 KiB, so its cost no
-    longer grows with the body. So N5 must not serve untrusted clients until
-    `read_body` leaves by `break`.
   - **Left in `own`:** a loop drops a `var` it never reads before reassigning
     it at the end of the round, not the start. If another `var` holds the same
     List, a call on that one copies. `for` and `while condition` loops did
@@ -1725,6 +1716,26 @@ importers:
     which landed on `main` first, make 34 of those. Production lines are +229
     net against a ceiling of +180, accepted because that figure came from no
     spike.
+  - **`read_body` leaves by `break`, and drops what it has read** (HTTP client
+    landing 4, 2026-12-15). Written on a flag, `while finished.is_none()`, it
+    copied its buffer at every part, since the round that set the flag went back
+    to the condition with the old `buffer`. It now lives with the receive loop in
+    `network/_reading.brp`, which `http_server` and `http_client` share. Past
+    128 KiB read, it slices the buffer and starts again at offset 0: without that
+    it kept every byte it had handed on, so a chunk line of 1,000 bytes of
+    extension for one content byte took the client to 3.0 GB and the server to
+    2.5 GB of resident memory under a 16 MiB limit, in 8 s to 30 s; now 18 MB and
+    5.8 MB. Measured on macOS arm64, C at `-O1`, no sanitizer, on a scratch
+    server whose body limit was 20 MB: one 8 MiB chunk and then 1,000 one-byte
+    chunks that each arrive alone cost the server 0.25 s of CPU on a flag
+    (landing 3's compiler included) and 0.06 to 0.08 s with `break`, before and
+    after the slice; the client's 15 MiB chunk and 2,000 lone chunks cost 0.07 s
+    either way. `http_server`'s e2e suite is unchanged and passes, and its
+    fixture compiles with 734,121 allocations, from 732,499.
+  - **Not yet for untrusted clients.** Both known ways for one client to cost the
+    server out of proportion, the copy and the kept bytes, are closed. No review
+    has attacked the server as landing 4's attacked the client, and N3b's
+    connection ceiling is not built: both come first.
 - **Demo** (2026-12-14, `blorp run` of the coordinator's `hello_server.brp`
   on a free port): its `check.sh` passed 10 of 10, and 2,000 requests from 50
   parallel clients all got 200, in 2.73 s.
