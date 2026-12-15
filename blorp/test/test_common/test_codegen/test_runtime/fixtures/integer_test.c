@@ -1,9 +1,10 @@
-/* Native probe of the Int32 helpers and UInt8's shift and bit helpers, built
- * with the unmodified production fragments (integer_runtime.c) under ASan and
- * UBSan with no recovery. Each case is one argument; a case that passes returns
+/* Native probe of the Int and Int32 helpers and UInt8's shift and bit helpers,
+ * built with the unmodified production fragments (integer_runtime.c) under ASan
+ * and UBSan with no recovery. Each case is one argument; a case that passes returns
  * 0 and prints nothing. The edge tables hold expected values computed by hand,
  * not by the helpers' own arithmetic: a UBSan report on a shift or an overflow
- * aborts the case, so a missing guard fails here. */
+ * aborts the case, so a missing guard fails here. The case one_path instead
+ * compares the blocks that the helpers run, which no operand may choose. */
 #include <assert.h>
 #ifdef NDEBUG
 #error the cases keep their work inside assert, so NDEBUG would skip it
@@ -11,7 +12,107 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The compiler's coverage hook, called at each basic block. Mixing the blocks'
+ * addresses tells two paths apart, also where they have as many blocks. The
+ * probe is built at -O0: an optimizer may copy a function into each of its
+ * callers, which would give one path two sets of addresses. Clang
+ * leaves the hook itself uninstrumented by its name, GCC by the attribute. */
+static uintptr_t path;
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((no_sanitize_coverage))
+#endif
+void __sanitizer_cov_trace_pc(void);
+void __sanitizer_cov_trace_pc(void) {
+    path = path * 31 + (uintptr_t)__builtin_return_address(0);
+}
+
 #include "integer_runtime.c"
+
+struct wide_pair_case {
+    int64_t first;
+    int64_t second;
+    int64_t expected;
+};
+
+static int int_add_subtract_multiply_wrap_at_both_ends(void) {
+    static const struct wide_pair_case adds[] = {
+        {INT64_MAX, 1, INT64_MIN},
+        {INT64_MIN, -1, INT64_MAX},
+        {INT64_MAX, INT64_MAX, -2},
+        {INT64_MIN, INT64_MIN, 0},
+        {INT64_MAX, INT64_MIN, -1},
+        {7, -9, -2},
+    };
+    static const struct wide_pair_case subtractions[] = {
+        {INT64_MIN, 1, INT64_MAX},
+        {0, INT64_MIN, INT64_MIN},
+        {INT64_MAX, -1, INT64_MIN},
+        {INT64_MIN, INT64_MIN, 0},
+        {INT64_MAX, INT64_MIN, -1},
+        {5, 9, -4},
+    };
+    static const struct wide_pair_case products[] = {
+        {INT64_MAX, INT64_MAX, 1},
+        {INT64_MIN, INT64_MIN, 0},
+        {INT64_MIN, -1, INT64_MIN},
+        {INT64_C(4294967296), INT64_C(4294967296), 0},
+        {INT64_C(4294967296), INT64_C(2147483648), INT64_MIN},
+        {-3, 7, -21},
+    };
+    for (size_t index = 0; index < sizeof adds / sizeof adds[0]; index++) {
+        assert(blorp_int_add(adds[index].first, adds[index].second) == adds[index].expected);
+    }
+    for (size_t index = 0; index < sizeof subtractions / sizeof subtractions[0]; index++) {
+        assert(blorp_int_subtract(subtractions[index].first, subtractions[index].second) ==
+               subtractions[index].expected);
+    }
+    for (size_t index = 0; index < sizeof products / sizeof products[0]; index++) {
+        assert(blorp_int_multiply(products[index].first, products[index].second) ==
+               products[index].expected);
+    }
+    return 0;
+}
+
+typedef int64_t (*operation)(int64_t first, int64_t second);
+
+static uintptr_t path_of(operation run, int64_t first, int64_t second) {
+    path = 0;
+    (void)run(first, second);
+    return path;
+}
+
+static int64_t int32_wrap_of_sum(int64_t first, int64_t second) {
+    return blorp_int32_wrap(first + second);
+}
+
+struct sign_case {
+    operation run;
+    int64_t first;
+    int64_t for_positive;
+    int64_t for_negative;
+};
+
+/* Cryptography needs arithmetic whose time does not depend on its operands, so
+ * a result's sign must not choose a path. */
+static int no_result_chooses_the_path_that_computes_it(void) {
+    static const struct sign_case cases[] = {
+        {blorp_int_add, 3, 4, -4},
+        {blorp_int_subtract, 3, -4, 4},
+        {blorp_int_multiply, 3, 4, -4},
+        {blorp_int_shift_left, 1, 62, 63},
+        {int32_wrap_of_sum, 3, 4, -4},
+    };
+    for (size_t index = 0; index < sizeof cases / sizeof cases[0]; index++) {
+        const struct sign_case *one = &cases[index];
+        assert(one->run(one->first, one->for_positive) > 0);
+        assert(one->run(one->first, one->for_negative) < 0);
+        const uintptr_t positive = path_of(one->run, one->first, one->for_positive);
+        /* The hook ran: without it, equal paths would say nothing. */
+        assert(positive != 0);
+        assert(positive == path_of(one->run, one->first, one->for_negative));
+    }
+    return 0;
+}
 
 struct wrap_case {
     int64_t value;
@@ -164,7 +265,11 @@ static int uint8_and_or_xor_keep_the_byte(void) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *name = argv[1];
-    if (strcmp(name, "int32_wrap") == 0) {
+    if (strcmp(name, "int_add_subtract_multiply") == 0) {
+        return int_add_subtract_multiply_wrap_at_both_ends();
+    } else if (strcmp(name, "one_path") == 0) {
+        return no_result_chooses_the_path_that_computes_it();
+    } else if (strcmp(name, "int32_wrap") == 0) {
         return int32_wrap_keeps_the_low_32_bits();
     } else if (strcmp(name, "int32_add_subtract_multiply") == 0) {
         return int32_add_subtract_multiply_wrap_at_both_ends();
