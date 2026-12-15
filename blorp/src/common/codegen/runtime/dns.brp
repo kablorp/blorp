@@ -1,0 +1,235 @@
+-- The C half of standard_library/network/dns.brp (HTTP_CLIENT_PLAN.md, section
+-- 2). A native reports a failure as an Int code that the module decodes: a kind
+-- its error union names has the positive code below, and any other errno is
+-- sent negated, so OtherOs keeps the platform's own number. The codes agree with
+-- the library only by the tests that name each as a literal.
+--
+-- getaddrinfo cannot be cancelled, and took 5 s on macOS and 10 s on glibc when
+-- no server answered. So a detached thread runs it, and the job that waits for
+-- it can leave at its deadline or a cancel. The two share one record, which the
+-- last of them to leave frees, so a waiter that has left does not wait for the
+-- system to give up.
+
+
+import:
+    ./list: list_root_allocation, list_slot_store
+
+
+-- The codes a lookup's job fails it with (NETWORKING_PLAN.md, section 6, as
+-- tcp.connect's): OutOfResources when no helper could start it, and Cancelled when
+-- a cancel withdrew the job before a helper took it.
+DNS_NOT_STARTED: String = "BLORP_DNS_OUT_OF_RESOURCES"
+DNS_WITHDRAWN: String = "BLORP_DNS_CANCELLED"
+
+
+-- After the fs helpers, whose codes it uses, the process helpers, whose fork lock
+-- and private descriptors its pipe takes, the clock's deadline and the readable
+-- wait, and the thread's stack rule. Only a program that looks a name up emits
+-- it. Its `lookup` is the native in place, and its `_body` the job of a helper,
+-- which waits beside its cancel.
+--
+-- - The pipe comes from blorp_process_pipe, which holds the fork lock and sets
+--   close-on-exec before any child can be forked. A child that inherited the
+--   write end would keep the waiter asleep until its deadline (probed).
+-- - The thread starts as a pool helper does, detached, with the same stack and
+--   guard and with every signal blocked throughout. When the pipe or the thread
+--   cannot be made, the waiter undoes what it did and reports OutOfResources.
+-- - The thread leaves the record, then closes the pipe. A close publishes nothing
+--   under C's memory model, so the waiter it wakes reads `holders` with acquire,
+--   finds 1, and may then read the result. Closed first, ThreadSanitizer reported
+--   a race on the result. blorp_dns_finish aborts if it finds otherwise.
+-- - At most BLORP_DNS_LOOKUPS_MOST threads run at once, abandoned ones included
+--   until getaddrinfo returns, so a dead name server cannot pile up threads.
+-- - A name that holds a NUL, or that is empty, is the library's to refuse, so
+--   one that arrives is a defect, as an address that IpAddress never writes is
+--   the tcp runtime's.
+pure func dns_lookup_runtime(string_list_type: String) -> String:
+    |
+    |#include <arpa/inet.h>
+    |#include <netdb.h>
+    |#include <netinet/in.h>
+    |/* glibc's netdb.h declares these two only under _GNU_SOURCE, which the runtime does not set, though its resolver
+    |   returns them: the values are the ones in glibc's netdb.h. */
+    |#if defined(__GLIBC__)&&!defined(EAI_NODATA)
+    |#define EAI_NODATA -5
+    |#define EAI_ADDRFAMILY -9
+    |#endif
+    |#include <pthread.h>
+    |#include <signal.h>
+    |#include <stdatomic.h>
+    |#include <sys/socket.h>
+    |enum {
+    |BLORP_DNS_NOT_FOUND=1,BLORP_DNS_UNAVAILABLE=2,BLORP_DNS_TIMED_OUT=3,BLORP_DNS_CANCELLED=4,BLORP_DNS_OUT_OF_RESOURCES=5,
+    |BLORP_DNS_LOOKUPS_MOST=256
+    |};
+    |/* Lookups whose thread is still inside getaddrinfo, abandoned ones included. */
+    |static atomic_int blorp_dns_running;
+    |struct blorp_dns_lookup{
+    |    atomic_int holders;    /* the thread and its waiter; the last to leave frees it */
+    |    int finished;          /* the write end of the waiter's pipe */
+    |    int code;              /* getaddrinfo's, and the fields below are valid only once the thread has left */
+    |    int number;            /* errno, when code is EAI_SYSTEM */
+    |    struct addrinfo *found;
+    |    char name[];
+    |};
+    |static void blorp_dns_leave(struct blorp_dns_lookup *lookup){
+    |if(atomic_fetch_sub_explicit(&lookup->holders,1,memory_order_acq_rel)!=1)return;
+    |if(lookup->found!=NULL)freeaddrinfo(lookup->found);
+    |free(lookup);
+    |}
+    |static void *blorp_dns_run(void *argument){
+    |struct blorp_dns_lookup *const lookup=argument;
+    |struct addrinfo hints;
+    |memset(&hints,0,sizeof hints);
+    |hints.ai_flags=AI_ADDRCONFIG;
+    |hints.ai_family=AF_UNSPEC;
+    |hints.ai_socktype=SOCK_STREAM;
+    |lookup->code=getaddrinfo(lookup->name,NULL,&hints,&lookup->found);
+    |/* errno means something only after EAI_SYSTEM, and is not touched otherwise: ThreadSanitizer on macOS sees two detached
+    |   threads that reuse one thread's memory as racing on errno, which lives there. */
+    |lookup->number=lookup->code==EAI_SYSTEM?errno:0;
+    |if(lookup->code!=0)lookup->found=NULL;
+    |atomic_fetch_sub_explicit(&blorp_dns_running,1,memory_order_relaxed);
+    |const int finished=lookup->finished;
+    |blorp_dns_leave(lookup);
+    |(void)close(finished);
+    |return NULL;
+    |}
+    |/* Takes one of the BLORP_DNS_LOOKUPS_MOST places, or reports that none is left. */
+    |static int blorp_dns_reserve(void){
+    |int running=atomic_load_explicit(&blorp_dns_running,memory_order_relaxed);
+    |do{
+    |if(running>=BLORP_DNS_LOOKUPS_MOST)return 0;
+    |}while(!atomic_compare_exchange_weak_explicit(&blorp_dns_running,&running,running+1,memory_order_relaxed,memory_order_relaxed));
+    |return 1;
+    |}
+    |/* Starts `lookup`'s thread: 0, or the errno of the step that failed. The thread has the stack and guard of the
+    |   runtime's other threads, and is detached, so exit does not wait for it. Every signal is blocked while it starts, so
+    |   it never runs with its creator's mask, and stays blocked, since the thread only resolves. */
+    |static int blorp_dns_start(struct blorp_dns_lookup *lookup){
+    |pthread_attr_t attributes;
+    |int code=pthread_attr_init(&attributes);
+    |if(code!=0)return code;
+    |code=pthread_attr_setstacksize(&attributes,blorp_thread_stack_bytes());
+    |if(code==0)code=pthread_attr_setguardsize(&attributes,BLORP_THREAD_GUARD_BYTES);
+    |if(code==0)code=pthread_attr_setdetachstate(&attributes,PTHREAD_CREATE_DETACHED);
+    |sigset_t all,creator;
+    |(void)sigfillset(&all);
+    |if(code==0)code=pthread_sigmask(SIG_SETMASK,&all,&creator);
+    |if(code==0){
+    |pthread_t thread;
+    |code=pthread_create(&thread,&attributes,blorp_dns_run,lookup);
+    |/* Not a start's failure: the creator's mask comes back whether or not the thread started. */
+    |const int restored=pthread_sigmask(SIG_SETMASK,&creator,NULL);
+    |if(restored!=0){
+    |(void)fprintf(stderr,"error: cannot start a lookup thread: pthread_sigmask failed: %s\n",strerror(restored));
+    |abort();
+    |}
+    |}
+    |(void)pthread_attr_destroy(&attributes);
+    |return code;
+    |}
+    |/* Writes `entry`'s address as inet_ntop does into `text` and returns 1, or returns 0 for an address an IpAddress
+    |   cannot name: another family, or a link-local one, which needs an interface to be reached. The system's address is
+    |   copied into the family's own struct, so no cast aliases one as another. */
+    |static int blorp_dns_address_text(const struct addrinfo *entry,char text[INET6_ADDRSTRLEN]){
+    |if(entry->ai_family==AF_INET&&entry->ai_addrlen>=sizeof(struct sockaddr_in)){
+    |struct sockaddr_in v4;
+    |memcpy(&v4,entry->ai_addr,sizeof v4);
+    |return inet_ntop(AF_INET,&v4.sin_addr,text,INET6_ADDRSTRLEN)!=NULL;
+    |}
+    |if(entry->ai_family==AF_INET6&&entry->ai_addrlen>=sizeof(struct sockaddr_in6)){
+    |struct sockaddr_in6 v6;
+    |memcpy(&v6,entry->ai_addr,sizeof v6);
+    |if(v6.sin6_scope_id!=0||IN6_IS_ADDR_LINKLOCAL(&v6.sin6_addr))return 0;
+    |return inet_ntop(AF_INET6,&v6.sin6_addr,text,INET6_ADDRSTRLEN)!=NULL;
+    |}
+    |return 0;
+    |}
+    |/* The code of getaddrinfo's failure `code`, whose errno is `number` when it is EAI_SYSTEM. The runtime's own codes,
+    |   since getaddrinfo's differ by platform: "no such name" is 8 on macOS and -2 on glibc. One that this runtime's own
+    |   fixed hints cannot cause is Unavailable. */
+    |static int64_t blorp_dns_failure(int code,int number){
+    |switch(code){
+    |case EAI_NONAME:
+    |#ifdef EAI_NODATA
+    |case EAI_NODATA:
+    |#endif
+    |#ifdef EAI_ADDRFAMILY
+    |case EAI_ADDRFAMILY:
+    |#endif
+    |return BLORP_DNS_NOT_FOUND;
+    |case EAI_MEMORY:return BLORP_DNS_OUT_OF_RESOURCES;
+    |case EAI_SYSTEM:
+    |switch(number){
+    |case ENOMEM:case EMFILE:case ENFILE:case ENOBUFS:return BLORP_DNS_OUT_OF_RESOURCES;
+    |default:return blorp_fs_other_os_code(number);
+    |}
+    |default:return BLORP_DNS_UNAVAILABLE;
+    |}
+    |}
+    |/* The addresses `lookup` found, each once as text and in the order the system gave, which a caller reads once the
+    |   thread has left and no other holds the record. */
+    |static ${string_list_type} blorp_dns_addresses(const struct blorp_dns_lookup *lookup){
+    |char text[INET6_ADDRSTRLEN];
+    |size_t count=0;
+    |for(const struct addrinfo *entry=lookup->found;entry!=NULL;entry=entry->ai_next)count+=(size_t)blorp_dns_address_text(entry,text);
+    |${list_root_allocation(string_list_type, "result", "count")}
+    |for(const struct addrinfo *entry=lookup->found;entry!=NULL;entry=entry->ai_next){
+    |if(blorp_dns_address_text(entry,text)){${list_slot_store("result", "result->length", "blorp_string_from_bytes(text,(int64_t)strlen(text))")}}
+    |}
+    |return result;
+    |}
+    |/* What the waiter found, once its wait ended: the addresses, or the failure's code. */
+    |static uint8_t blorp_dns_finish(struct blorp_dns_lookup *lookup,${string_list_type} *addresses,int64_t *error){
+    |if(atomic_load_explicit(&lookup->holders,memory_order_acquire)!=1){
+    |(void)fprintf(stderr,"blorp: dns runtime defect: a lookup's pipe closed before its thread left the record\n");
+    |abort();
+    |}
+    |if(lookup->code!=0){*error=blorp_dns_failure(lookup->code,lookup->number);return BLORP_FS_FAILED;}
+    |*addresses=blorp_dns_addresses(lookup);
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |uint8_t blorp_dns_lookup_body(const struct blorp_string *name,int64_t nanoseconds,${string_list_type} *addresses,int64_t *error,int cancel){
+    |if(name->length==0||blorp_fs_has_nul(name)){
+    |(void)fprintf(stderr,"blorp: dns runtime defect: a name the library never sends\n");
+    |abort();
+    |}
+    |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+    |if(!blorp_dns_reserve()){*error=BLORP_DNS_OUT_OF_RESOURCES;return BLORP_FS_FAILED;}
+    |int ends[2]={-1,-1};
+    |struct blorp_dns_lookup *lookup=NULL;
+    |if(blorp_process_pipe(ends)==0)lookup=calloc(1,sizeof *lookup+(size_t)name->length+1);
+    |if(lookup!=NULL){
+    |atomic_init(&lookup->holders,2);
+    |lookup->finished=ends[1];
+    |memcpy(lookup->name,name->bytes,(size_t)name->length);
+    |if(blorp_dns_start(lookup)!=0){
+    |free(lookup);
+    |lookup=NULL;
+    |}
+    |}
+    |if(lookup==NULL){
+    |(void)blorp_process_close(&ends[0]);
+    |(void)blorp_process_close(&ends[1]);
+    |atomic_fetch_sub_explicit(&blorp_dns_running,1,memory_order_relaxed);
+    |*error=BLORP_DNS_OUT_OF_RESOURCES;
+    |return BLORP_FS_FAILED;
+    |}
+    |const enum blorp_readiness readiness=blorp_wait_readable(ends[0],cancel,-1,&deadline);
+    |(void)blorp_process_close(&ends[0]);
+    |uint8_t outcome=BLORP_FS_FAILED;
+    |switch(readiness){
+    |case BLORP_READINESS_READY:outcome=blorp_dns_finish(lookup,addresses,error);break;
+    |case BLORP_READINESS_CANCELLED:*error=BLORP_DNS_CANCELLED;break;
+    |case BLORP_READINESS_TIMED_OUT:*error=BLORP_DNS_TIMED_OUT;break;
+    |/* A wait that could not watch the pipe, as tcp's is: EAGAIN. WOKEN needs a wake descriptor, which this wait has none of. */
+    |case BLORP_READINESS_UNKNOWN:case BLORP_READINESS_WOKEN:*error=blorp_fs_other_os_code(EAGAIN);break;
+    |}
+    |blorp_dns_leave(lookup);
+    |return outcome;
+    |}
+    |uint8_t blorp_dns_lookup(const struct blorp_string *name,int64_t nanoseconds,${string_list_type} *addresses,int64_t *error){
+    |return blorp_dns_lookup_body(name,nanoseconds,addresses,error,-1);
+    |}
+    |

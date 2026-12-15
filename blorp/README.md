@@ -1753,6 +1753,7 @@ start no child in a task that is already cancelled):
 | `terminal.read_input` | Returns `NothingYet` without consuming pending bytes or wake events; if cancelled after bytes or a `Resumed`/`Resized` event arrived, restores them so nothing is lost. In an already-cancelled task, flushes nothing and returns `NothingYet` immediately. |
 | Non-regular file reads in `files/read` (`read_text`, `read_bytes`, `fold_lines`, `read_chunk` on pipes, FIFOs, terminals, character devices, sockets) | End at the cut without adding a cancellation error, dropping any cut-off trailing UTF-8 character at the cut: `read_text` returns `Ok` of the whole characters read so far, `read_bytes` returns `Ok` of the bytes read so far, `fold_lines` folds the completed lines plus any unfinished line and stops, and `read_chunk` returns `Ok(None)`. |
 | `time.sleep`, `time.sleep_until` | Wake immediately and return `Void`. |
+| `network/dns.lookup` | Fails with `LookupError.Cancelled`. The system's lookup goes on in its own thread, which gives its place back when it ends. |
 | `network/tcp.with_connection`, `network/tcp.receive` | `with_connection` fails with `ConnectError.Cancelled` (passed to `on_error`) if connecting must wait; `receive` returns `Ok(Received.Cancelled)` when nothing is buffered (`Chunk` and `EndOfInput` already buffered are delivered first). |
 | Other blocking natives (`print`, `print_error`, `console/output` writes and `flush`, regular-file reads, file writes and directory operations, `network/tcp.send`, `network/tcp.discard_input`, terminal scope entry/leave, `audio` waits) | Not cancellable: each runs to completion (or its own timeout, for `send` and `discard_input`). |
 
@@ -2953,6 +2954,8 @@ bytes, with the framing, `connection` and `date` fields the RFCs make easy to ge
 wrong. A client's half writes a request (`write_request`, with a checked `Method`)
 and reads the head of the reply (`read_response_head`, with its own `ResponseFault`),
 skipping interim responses and reading a folded line as one field.
+The [`network/dns` module](standard_library/README.md#names) turns a name into
+addresses through the system's resolver, within a timeout and a cancel; it needs `Network`.
 The [`network/tcp` module](standard_library/README.md#tcp) connects to TCP ports
 and listens on them in scopes that close the socket, and sends and receives `Bytes`
 with a timeout on every wait; its scopes need `Network`.

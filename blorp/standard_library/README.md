@@ -35,6 +35,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`), and for a client, requests written (`write_request`, `Method`) and a reply's head read (`read_response_head`, `ResponseFault`); an explicit import, not in the prelude | pure | none |
+| `network/dns` | names to addresses through the system's resolver (`lookup`, `LookupError`), given up at a timeout or a cancel; an explicit import, not in the prelude | mixed: `lookup`; the error is pure | `Network` |
 | `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (the scopes and `serve_at`), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
@@ -1481,6 +1482,69 @@ it. A listener sets `SO_REUSEADDR`, so a restarted server can listen at once, an
 an IPv6 listener `IPV6_V6ONLY`, so `ANY_IPV6` means the same on macOS and Linux:
 to serve IPv4 and IPv6, listen twice. A send to a peer that has gone is `Reset`,
 never `SIGPIPE`. Connections set `TCP_NODELAY`, so a small send goes out at once.
+
+### Names
+
+Import `network/dns` to turn a name into addresses. `lookup` asks the system's
+resolver, so it gives what `/etc/hosts`, mDNS, a VPN's resolver and DNS give every
+other program on the machine, in the order the system says to try them (RFC 6724),
+each address once. It needs `Network`.
+
+```blorp
+import:
+    network/dns: lookup
+    network/tcp: ConnectError, Connection, with_connection
+    time: seconds
+
+
+-- Connects to the first address of `name`, and runs `body` on the connection.
+func connect_to(
+    name: String,
+    port: Int,
+    body: (Connection) -> Result[String, String]
+) -> Result[String, String]:
+    match lookup(name, seconds(5)):
+        Ok(found):
+            with_connection(
+                found.head,
+                port,
+                seconds(5),
+                body,
+                pure func(error: ConnectError) -> String: "${error}"
+            )
+        Err(error):
+            Err("cannot look up ${name}: ${error}")
+```
+
+A program calls `connect_to` inside `allow Network:`.
+
+An address's own text, such as `127.0.0.1` or `::1`, is that address, and needs no
+lookup. A link-local IPv6 address, which needs an interface to be reached, is left
+out, since an `IpAddress` names none. The result is a `NonEmptyList`, and a name
+with no usable address is `NotFound`.
+
+A name is letters, digits, `-`, `_` and `.`, at most 253 bytes, and a name
+with non-ASCII letters is written in its `xn--` form. Any other text is
+`InvalidName`, and the system never sees it. So is a name whose last label is a
+number, such as `2130706433`, `0x7f.1` or `127.1`: the system reads each as
+127.0.0.1, which a program that refuses `127.0.0.1` by its name would miss. The
+WHATWG URL Standard reads such a host as an address too.
+
+The system's own lookup cannot be cancelled, and took 5 s on macOS and 10 s on
+glibc when no server answered. So `lookup` runs it on a thread of its own, and
+leaves at its `timeout` (`TimedOut`) or when its task is cancelled (`Cancelled`),
+whichever comes first, while that thread goes on to the system's answer and then
+ends. At most 256 lookups run at once, each abandoned one included until the
+system gives up on it; one more is `OutOfResources`, so a name server that does
+not answer cannot pile up threads. Inside `simulate` a lookup still asks the real
+system, and its timeout counts real time, not the virtual clock, as a socket's wait
+does.
+
+| Union | Variants |
+| --- | --- |
+| `LookupError` | `InvalidName`, `NotFound` (no such name, or no address this machine can use; on macOS also when it is offline), `Unavailable` (the name service did not answer, or failed; a later try may work), `TimedOut`, `Cancelled`, `OutOfResources` (256 lookups are running, or no descriptor, memory or thread is left), `OtherOs(Int)` |
+
+`OtherOs` keeps the platform's errno number.
 
 ### HTTP requests
 

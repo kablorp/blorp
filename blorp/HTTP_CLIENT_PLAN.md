@@ -554,7 +554,7 @@ never holds a bad one. Its `None` does not say which pair was bad.
 | Landing | What | Production lines |
 | --- | --- | --- |
 | 1 | `network/http`: the fault split, `Method`, the response reader and the request writer. Pure. | +480; built +573: the fault split cost 96 lines the spike had not measured |
-| 2 | `network/dns` and its native | +360 |
+| 2 | `network/dns` and its native | +360; landed +491, since the spike measured `dns.brp` alone, with a stand-in for the native |
 | 3 | `own`: no copy of a carried `var` that nothing reads after the loop (HC5) | its own brief |
 | 4 | `network/_reading` and `network/http_client`, and the README | +600 |
 | 5 | HTTPS on macOS | [`HTTPS_PLAN.md`](HTTPS_PLAN.md) |

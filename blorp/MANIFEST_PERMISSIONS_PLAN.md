@@ -77,7 +77,7 @@ Deliver all three pillars over one 16-byte bitwise `CapabilitySet` and flat stdl
   - Store structured gateway/predicate nodes and optional outer paren spans on `ParsedPermissionBlock` (`syntax.brp:1343`). Lift `parse.brp:3132` to permit `allow (...):` / `disallow (...):` with trailing commas inside `(...)`; `disallow` rejects `(pred)`.
   - Replace `emit_permission_block`'s unbreakable `HeaderConstruct` / `permission_list_text` (`layout.brp:1594-1606`) with `emit_list` (`hug = True`) + `emit_value(..., InBrackets)` so comments and multi-line lambdas format cleanly.
   - Resolve gateway references in `.brp` via normal imports and in `blorp.toml` via canonical `module/path.func` strings (D2, e.g., `"Network(network/http.send)"`). Phase 2 remains **100% erased** in `check.brp:502`.
-  - Add `PermissionDenied` to `tcp.ConnectError` and `process.FindProgramError`; generalize `ListenError.PermissionDenied`'s `<1024` text.
+  - Add `PermissionDenied` to `tcp.ConnectError` and `process.FindProgramError`; generalize `ListenError.PermissionDenied`'s `<1024` text. `network/dns.lookup` is a gateway too (`Network`, `check_permission(Network, name, LookupError.PermissionDenied)`), so `dns.LookupError` gains it then (HTTP_CLIENT_PLAN.md, section 4).
 
 ### Phase 3: Runtime `pure (...) -> Bool` Checks in `allow`
 

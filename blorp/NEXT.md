@@ -540,9 +540,11 @@ done.
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It
     covers `network/dns`, the client half of `network/http`, and
     `network/http_client`'s `send` and `get`.
-  - **Next:** landings 1 to 3, which are independent: the HTTP reader and
-    writer, name lookup, and `own`'s copy of a `var` that a loop carries. The
-    client follows them, then HTTPS on macOS through Secure Transport (HC1,
+  - **Done:** landing 1, the HTTP reply reader and request writer ("Add the client
+    half of network/http", 2026-12-15), and landing 2, `network/dns` and its native
+    ("Add network/dns: names to addresses through the system resolver", 2026-12-15).
+  - **Next:** landing 3, the compiler's copy of a `var` that a loop carries. The
+    client follows it, then HTTPS on macOS through Secure Transport (HC1,
     [`HTTPS_PLAN.md`](HTTPS_PLAN.md)).
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library

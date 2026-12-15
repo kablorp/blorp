@@ -1,0 +1,209 @@
+-- Names to addresses, through the system's resolver: `lookup` gives what
+-- /etc/hosts, mDNS, a VPN's resolver and DNS say, as every other program on the
+-- machine sees it (HTTP_CLIENT_PLAN.md, section 2). src/common/codegen/runtime/dns.brp
+-- owns the C side. A native reports a failure as an Int code: a kind the error
+-- union names has its positive code below, and any other errno arrives negated,
+-- so OtherOs keeps the platform's number.
+import:
+    _base:
+        Int,
+        UInt8,
+        String,
+        List,
+        Bool(True, False),
+        Option(Some, None),
+        Result(Ok, Err),
+        Stringable
+    _native_errors: fault, other_os_number
+    bytes: Bytes, String methods
+    list: List methods
+    network/ip_address: IpAddress, to_ip_address
+    non_empty_list: NonEmptyList, to_non_empty_list
+    option: Option methods
+    string: String methods
+    time: Duration, to_nanoseconds
+
+
+---
+Why `lookup` has no address.
+
+`OtherOs` keeps the platform's own errno number.
+---
+fixed union LookupError:
+    -- Not letters, digits, `-`, `_` and `.`, or its last label is a number such as
+    -- `2130706433`, which the system would read as an address.
+    InvalidName
+    -- No such name, or it has no address this machine can use. On macOS also when
+    -- the machine is offline.
+    NotFound
+    -- The name service did not answer, or failed; a later try may work.
+    Unavailable
+    -- The timeout passed, and the lookup was given up.
+    TimedOut
+    -- The task was cancelled while looking up.
+    Cancelled
+    -- 256 lookups are running already, or no descriptor, memory or thread is left.
+    OutOfResources
+    OtherOs(Int)
+
+
+implements Stringable for LookupError:
+    pure func to_string(value: Self) -> String:
+        match value:
+            InvalidName:
+                "not a host name: use letters, digits, - and ., and write an international name in its xn-- form; an address is written in full, such as 127.0.0.1"
+            NotFound:
+                "no address for that name: check its spelling, and that the machine is online"
+            Unavailable:
+                "the name service did not answer: check the network, then try again"
+            TimedOut:
+                "no answer within the timeout; raise it, or check the network"
+            Cancelled:
+                "the task was cancelled while looking up the name"
+            OutOfResources:
+                "too many lookups are running, or no thread or descriptor is left; look up fewer names at once"
+            OtherOs(number):
+                "operating system error ${number}"
+
+
+-- A name's longest length in bytes: 253, RFC 1035's 255 less its length bytes.
+private LONGEST_NAME: Int = 253
+
+-- The natives' codes for the kinds the error union names (BLORP_DNS_* in the C
+-- side).
+private NOT_FOUND_CODE: Int = 1
+private UNAVAILABLE_CODE: Int = 2
+private TIMED_OUT_CODE: Int = 3
+private CANCELLED_CODE: Int = 4
+private OUT_OF_RESOURCES_CODE: Int = 5
+
+-- The bytes a name may hold.
+private NAME_BYTES: String = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+private ZERO_TO_NINE: String = "0123456789"
+private HEX_DIGITS: String = "0123456789abcdefABCDEF"
+
+
+-- The native resolves `name`, which `is_host_name` has passed, within
+-- `nanoseconds`: its addresses as inet_ntop writes them, in the order the system
+-- says to try them, or a code. A name goes as C text, and a timeout as
+-- nanoseconds.
+private func native_lookup(name: String, nanoseconds: Int) -> Result[List[String], Int]:
+    builtin("dns.lookup", Network)
+
+
+---
+The addresses of `name`, in the order the system says to try them (RFC 6724), each
+once. An address's own text, such as `127.0.0.1`, is that address, without a lookup.
+A link-local address that needs an interface is left out, since an `IpAddress` names
+none.
+
+A lookup that has not answered within `timeout` is `TimedOut`, and it ends at its
+task's cancel as `Cancelled`. Its answer is the system's, so it differs by machine.
+At most 256 lookups run at once, counting each one abandoned at its timeout or
+cancel until the system gives up on it, since the system cannot cancel it: one more
+is `OutOfResources`, so a name server that does not answer cannot pile up threads.
+Inside `simulate` a lookup still asks the real system, and its timeout counts real
+time, not the virtual clock, as a socket's wait does.
+---
+func lookup(name: String, timeout: Duration) -> Result[NonEmptyList[IpAddress], LookupError]:
+    match name.to_ip_address():
+        Some(address):
+            Ok({ head = address, tail = [] })
+        None:
+            if name.is_host_name():
+                match native_lookup(name, timeout.to_nanoseconds()):
+                    Ok(texts): texts.addresses_of()
+                    Err(code): Err(decode_lookup_error(code))
+            else:
+                Err(InvalidName)
+
+
+-- Public so that its test binds it to literal native codes; it is not API for
+-- programs. A code this union does not name is OtherOs with the code negated, as
+-- tcp's decoders do.
+pure func decode_lookup_error(code: Int) -> LookupError:
+    if code == NOT_FOUND_CODE:
+        NotFound
+    else if code == UNAVAILABLE_CODE:
+        Unavailable
+    else if code == TIMED_OUT_CODE:
+        TimedOut
+    else if code == CANCELLED_CODE:
+        Cancelled
+    else if code == OUT_OF_RESOURCES_CODE:
+        OutOfResources
+    else:
+        OtherOs(other_os_number(code))
+
+
+-- The native's answer as addresses, each once, in its order. A name with none is
+-- NotFound. Public for its test, which the resolver cannot give repeats.
+func addresses_of(texts: List[String]) -> Result[NonEmptyList[IpAddress], LookupError]:
+    var found: List[IpAddress] = []
+
+    for text in texts:
+        address = text.address_from_native()
+
+        if (
+            found
+                .contains(address)
+                .not()
+        ):
+            found = found.append(address)
+
+    found
+        .to_non_empty_list()
+        .to_result(NotFound)
+
+
+-- The native writes only what inet_ntop writes, which to_ip_address reads.
+private func address_from_native(text: String) -> IpAddress:
+    match text.to_ip_address():
+        Some(address): address
+        None: fault("dns.lookup gave the address ${text}, which inet_ntop never writes")
+
+
+-- Whether the system may see `name`. It takes C text, so a NUL would cut a name
+-- short, and it reads numbers as addresses: `2130706433`, `0x7f.1` and `127.1` are
+-- all 127.0.0.1, which a program that checks hosts by name would not expect, so a
+-- name whose last label is a number is refused (the WHATWG URL Standard reads
+-- such a host as an address too). Public for its test.
+pure func is_host_name(name: String) -> Bool:
+    labels = name.split(".")
+
+    last = if name.ends_with("."):
+        labels.get_or(labels.length() - 2, "")
+    else:
+        labels.get_or(labels.length() - 1, "")
+
+    (last != "")
+        .and(name.byte_length() <= LONGEST_NAME)
+        .and(name.is_made_of(NAME_BYTES))
+        .and(is_number(last).not())
+
+
+-- Whether the resolver would read `label`, the last of a name, as a number: all
+-- digits, or `0x` and hex digits.
+private pure func is_number(label: String) -> Bool:
+    if (
+        label
+            .starts_with("0x")
+            .or(label.starts_with("0X"))
+    ):
+        label
+            .slice(2, label.length())
+            .is_made_of(HEX_DIGITS)
+    else:
+        label.is_made_of(ZERO_TO_NINE)
+
+
+private pure func is_made_of(text: String, allowed: String) -> Bool:
+    text
+        .to_bytes()
+        .to_list()
+        .all(pure func(byte: UInt8) -> Bool:
+            allowed
+                .to_bytes()
+                .to_list()
+                .contains(byte)
+        )
