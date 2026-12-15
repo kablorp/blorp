@@ -233,7 +233,7 @@ pure func without_final_newline(text: String) -> String:
             text
 
 
--- The driver's five modes. Make passes absolute tool paths, so the driver never
+-- The driver's six modes. Make passes absolute tool paths, so the driver never
 -- searches PATH or guesses a working directory, and the C compiler's
 -- stack-probing flag, STACK_PROBE_FLAG, which it chooses per platform. Make
 -- starts several drivers on one group at once, each with its SHARD,
@@ -251,6 +251,9 @@ pure func without_final_newline(text: String) -> String:
 --   e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the language fixtures, whose C is the same on every platform,
 --       in a directory made inside TEMPORARY_PARENT.
+--   e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]
+--       runs only the e2e suites of blorp/test/test_compile that SUITE...
+--       names, each by name or path.
 --   runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT
 --       runs the runtime suites whose probes start threads or fibers, built
 --       under ThreadSanitizer, in a directory made inside TEMPORARY_PARENT.
@@ -258,13 +261,16 @@ private COMPONENTS_MODE: String = "components"
 private BINARY_CACHE_MODE: String = "binary-cache"
 private PLATFORM_E2E_MODE: String = "e2e-platform"
 private LANGUAGE_E2E_MODE: String = "e2e-language"
+private SELECTED_E2E_MODE: String = "e2e-selected"
 private THREAD_SANITIZER_MODE: String = "runtime-tsan"
 private SOURCES_SEPARATOR: String = "--"
 private SHARD_SEPARATOR: String = "/"
 private PATH_ROOT: String = "/"
+-- The arguments of an e2e group, which a selected run takes before its suites.
+private END_TO_END_ARGUMENTS: Int = 5
 
 
-USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted binary-cache C_COMPILER STACK_PROBE\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT"
+USAGE: String = "usage: self-hosted components SHARD COMPILER C_COMPILER STACK_PROBE [LIBRARY...] [-- SOURCE...]\n       self-hosted binary-cache C_COMPILER STACK_PROBE\n       self-hosted e2e-platform SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-language SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT\n       self-hosted e2e-selected SHARD COMPILER C_COMPILER STACK_PROBE TEMPORARY_PARENT [SUITE...]\n       self-hosted runtime-tsan C_COMPILER STACK_PROBE TEMPORARY_PARENT"
 
 
 NOT_ABSOLUTE: String = "self-hosted driver requires absolute compiler, C compiler and temporary-parent paths"
@@ -369,6 +375,89 @@ pure func shard_group(group: List[GroupSuite], shard: Shard) -> List[GroupSuite]
         .fold(nothing, pure func(kept, part) -> List[GroupSuite]: kept.concat(part))
 
 
+-- A suite of an e2e group. A suite of test_compile can also be run alone, by its
+-- name, the stem of its file; the others run only with their group.
+union EndToEndSuite:
+    Selectable(String, GroupSuite)
+    GroupOnly(GroupSuite)
+
+
+-- Where the selectable suites' files are.
+private SELECTABLE_ROOT: String = "blorp/test/test_compile/"
+
+
+-- What a run of whole groups shards: every entry, in order.
+pure func group_suites(entries: List[EndToEndSuite]) -> List[GroupSuite]:
+    entries.map(pure func(entry: EndToEndSuite) -> GroupSuite:
+        match entry:
+            Selectable(_, suite): suite
+            GroupOnly(suite): suite
+    )
+
+
+-- Whether `request` names the suite `name`: by the name or by its file.
+private pure func names_suite(request: String, name: String) -> Bool:
+    request
+        .equals(name)
+        .or(request.equals(SELECTABLE_ROOT + name + TEST_SOURCE_SUFFIX))
+
+
+private pure func selectable_names(entries: List[EndToEndSuite]) -> List[String]:
+    var names: List[String] = []
+
+    for entry in entries:
+        match entry:
+            Selectable(name, _): names = names.append(name)
+            GroupOnly(_): void
+
+    names
+
+
+private pure func selection_help(names: List[String]) -> String:
+    listed = names
+        .sort()
+        .join(", ")
+
+    "help: choose from ${listed}, each by name or as ${SELECTABLE_ROOT}NAME${TEST_SOURCE_SUFFIX}"
+
+
+-- The suites a selected run shards: each selectable entry `requested` names,
+-- once, in group order. Asking for none is an error, because running no suite
+-- would report success.
+pure func selected_suites(
+    entries: List[EndToEndSuite],
+    requested: List[String]
+) -> Result[List[GroupSuite], String]:
+    names = selectable_names(entries)
+
+    unknown = requested.filter(
+        pure func(request: String) -> Bool: names
+            .any(pure func(name: String): names_suite(request, name))
+            .not()
+    )
+
+    if requested.is_empty():
+        Err("no e2e suites selected; name them in TARGET_E2E_SUITES\n" + selection_help(names))
+    else if unknown.length() > 0:
+        rejections = unknown
+            .map(
+                pure func(request: String): "${request}: no suite of ${SELECTABLE_ROOT} has this name"
+            )
+            .join("\n")
+
+        Err(rejections + "\n" + selection_help(names))
+    else:
+        selected = entries.filter(pure func(entry: EndToEndSuite) -> Bool:
+            match entry:
+                Selectable(name, _):
+                    requested.any(pure func(request: String): names_suite(request, name))
+                GroupOnly(_):
+                    False
+        )
+
+        Ok(group_suites(selected))
+
+
 record ComponentRun {
     shard: Shard,
     tools: Tools,
@@ -391,12 +480,14 @@ record ThreadSanitizerRun {
 }
 
 
--- The two e2e groups share a run and differ only in their suites.
+-- The e2e modes share a run and differ only in their suites.
 union Invocation:
     Components(ComponentRun)
     PrepareBinaryCache(CCompiler)
     PlatformEndToEnd(EndToEndRun)
     LanguageEndToEnd(EndToEndRun)
+    -- A run of only the suites named, each as given.
+    SelectedEndToEnd(EndToEndRun, List[String])
     ThreadSanitizer(ThreadSanitizerRun)
 
 
@@ -510,7 +601,7 @@ private pure func parse_end_to_end(rest: List[String]) -> Result[EndToEndRun, St
 
     _: Void ?= if (
         rest
-            .drop(5)
+            .drop(END_TO_END_ARGUMENTS)
             .is_empty()
     ):
         Ok(void)
@@ -566,6 +657,13 @@ pure func parse_invocation(arguments: List[String]) -> Result[Invocation, String
         parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation: PlatformEndToEnd(run))
     else if mode.equals(LANGUAGE_E2E_MODE):
         parse_end_to_end(rest).map(pure func(run: EndToEndRun) -> Invocation: LanguageEndToEnd(run))
+    else if mode.equals(SELECTED_E2E_MODE):
+        parse_end_to_end(rest.take(END_TO_END_ARGUMENTS)).map(
+            pure func(run: EndToEndRun) -> Invocation: SelectedEndToEnd(
+                run,
+                rest.drop(END_TO_END_ARGUMENTS)
+            )
+        )
     else if mode.equals(THREAD_SANITIZER_MODE):
         parse_thread_sanitized(rest)
     else:

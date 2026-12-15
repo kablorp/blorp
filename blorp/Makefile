@@ -59,6 +59,9 @@ DEFAULT_STACK_KIB := 8192
 # The component programs are listed in test/driver/driver.brp. Setting this
 # to source paths runs exactly those instead, for the narrow loop.
 TARGET_COMPONENT_SOURCES :=
+# The suites of test/test_compile that test-target-e2e runs, each by name or as
+# blorp/test/test_compile/NAME.brp, as in TARGET_E2E_SUITES="network jobs".
+TARGET_E2E_SUITES :=
 # Beside the component programs, whose root is BUILD_ROOT in
 # test/driver/selection.brp. Component programs are built from `test_*.brp`
 # files, so none is named `driver` and none overwrites it.
@@ -79,7 +82,7 @@ TEST_SHARD_LOGS := blorp/build/test-shards
 EMBED_LIBRARY := build/generated/embed_library
 EMBEDDED_LIBRARY := build/generated/embedded_library.brp
 
-.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-e2e-platform test-e2e-language test-runtime-tsan build-test-driver
+.PHONY: compiler generate-compiler link-compiler example stack-probe-flag test format-check test-target-components test-compiler link-test-compiler test-e2e test-e2e-platform test-e2e-language test-target-e2e test-runtime-tsan build-test-driver
 
 # Links the test compiler too, so that a test target run after `make compiler`
 # tests this C, not whatever test compiler an earlier build left.
@@ -237,13 +240,14 @@ endef
 
 # Runs the e2e group the driver's mode $(1) names, at a user's default stack,
 # after preparing the binary cache the group's shards share. Both groups use
-# that one cache, and .NOTPARALLEL keeps them from running at once.
+# that one cache, and .NOTPARALLEL keeps them from running at once. $(2) adds
+# to the mode's arguments.
 define RUN_E2E_GROUP
 set -eu; $(RESOLVE_TEST_TOOLS); \
 	temporary_parent=$$(cd "$${TMPDIR:-/tmp}" && pwd -P); \
 	ulimit -S -s $(DEFAULT_STACK_KIB); \
 	BLORP_LEAK_CHECK=strict "$(TEST_DRIVER)" binary-cache "$$cc_path" "$(STACK_PROBE_FLAG)"; \
-	set -- "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" "$$temporary_parent"; \
+	set -- "$$compiler_path" "$$cc_path" "$(STACK_PROBE_FLAG)" "$$temporary_parent" $(2); \
 	$(call RUN_SHARDS,$(1))
 endef
 
@@ -260,6 +264,10 @@ test-e2e-language: build-test-driver
 
 # Both groups, in that order: what `make test` runs.
 test-e2e: test-e2e-platform test-e2e-language
+
+# Only the suites TARGET_E2E_SUITES names, for the narrow loop.
+test-target-e2e: build-test-driver
+	@$(call RUN_E2E_GROUP,e2e-selected,$(TARGET_E2E_SUITES))
 
 # The runtime suites whose probes start threads or fibers, with their racing
 # cases built under ThreadSanitizer instead of AddressSanitizer. CI runs it on

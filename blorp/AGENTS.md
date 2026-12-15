@@ -104,6 +104,7 @@ Commands, from the repository root:
 make -C blorp compiler                  # build the compiler from the pinned seed
 make -C blorp test                      # components and native e2e
 make -C blorp test-target-components TARGET_COMPONENT_SOURCES=<paths>   # one suite
+make -C blorp test-target-e2e TARGET_E2E_SUITES=<names or paths>          # e2e suites of test/test_compile
 make -C blorp test-runtime-tsan         # threaded runtime suites under ThreadSanitizer (Clang; CI's Linux x64 job)
 scripts/blorp-fixpoint --prove          # A builds B, B builds C; B == C, A and B agree on fixtures
 bash blorp/test/test_bootstrap/test_bootstrap.sh   # bootstrap resolver and Makefile recipes
@@ -180,20 +181,26 @@ results can differ by platform or C compiler (the runtime's C, the natives that 
 the OS and the programs that use them), and `test-e2e-language`, the language
 fixtures. A new suite joins one list, as `CaseByCase` when building it does no
 work, so its `suite` constructor is pure, or as `WholeSuite` when building it
-links probes or prepares files. Make runs `TEST_SHARDS` drivers, 4 by default,
-on the components and on each e2e group at once, each running its share of
-the cases ([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a); `TEST_SHARDS=1`
-runs one. The shards share the binary cache, so a program's name must be
-unique in its run, which `build_program` checks.
+links probes or prepares files. A suite of `test/test_compile/` joins as
+`Selectable`, named by its file stem.
+`make -C blorp test-target-e2e TARGET_E2E_SUITES="network jobs"` runs only those
+suites, each given by name or as `blorp/test/test_compile/NAME.brp`; like
+`test-target-components`, it uses the already-built test compiler. Make runs
+`TEST_SHARDS` drivers, 4 by default, on the components, on each e2e group and on
+a selected e2e run at once, each running its share of the cases
+([TEST_SPEED_PLAN.md](TEST_SPEED_PLAN.md), T4a); `TEST_SHARDS=1` runs one. The
+shards share the binary cache, so a program's name must be unique in its run,
+which `build_program` checks.
 The driver's approved orchestration entry is an ordinary `main(args)` that
-constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once per
-invocation with the compiler under test and passes a mode (`components`,
-`binary-cache`, `e2e-platform`, `e2e-language` or `runtime-tsan`), the shard,
-the exact compiler and C compiler paths, the C compiler's
-stack-probing flag (`STACK_PROBE_FLAG`) and, for the
-component modes, the link libraries as argv; the driver makes its own e2e work
-directory with `files/temporary_directory`'s `with_temporary_directory`. This narrow entry exception
-does not authorize alternate fixture mains or assertion frameworks.
+constructs Blorp `TestSuite`s and calls `test.run_suite`. Make builds it once
+per invocation with the compiler under test and passes a mode (`components`,
+`binary-cache`, `e2e-platform`, `e2e-language`, `e2e-selected` or
+`runtime-tsan`), the shard, the exact compiler and C compiler paths, the C
+compiler's stack-probing flag (`STACK_PROBE_FLAG`), for the component modes the
+link libraries and for `e2e-selected` the suite names as argv; the driver makes
+its own e2e work directory with `files/temporary_directory`'s
+`with_temporary_directory`. This narrow entry exception does not authorize
+alternate fixture mains or assertion frameworks.
 Port bounded suites incrementally through ordinary target TestSuites and real
 fixture mains. Existing fixture parity checks compare compiler outputs only;
 they do not establish native execution. Keep artifacts under ignored `build/`.
