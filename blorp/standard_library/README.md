@@ -2311,15 +2311,16 @@ namespace of names. `ArgumentError` is a `Stringable` union
 `test: TestSuite` holds `description: String` and
 `tests: List[(String, () -> Bool)]`. Declare a `TESTS: TestSuite` constant with
 named callback entries in each suite file itself; a `TESTS()` function or an
-imported `TESTS` is rejected. `blorp compile --test-suite` accepts one or more such files: its
-entry passes each file's constant to `run_suite_with` (passing a line writer that
+imported `TESTS` is rejected. `blorp test` runs one or more such files: their
+program's entry passes each file's constant to `run_suite_with` (passing a line writer that
 calls `write_test_line` inside `allow Console:`) in command-line order
 and returns `suites_exit_status` of the counts, so test callbacks start
 default-deny. Both pure and impure callbacks
 run in registration order, including entries after a False result. Empty suites
 pass. `run_suite_with(suite, write_line)` requires no permissions of its own and
 returns `TestCounts { passed, failed }`; `run_suite_result` and `run_suite`
-require `Console` and print via `write_test_line`;
+require `Console` and print via `write_test_line`, which flushes each line, so
+a test that crashes leaves the results before it;
 `suites_exit_status` returns 0 when no suite failed and 1 otherwise. See the
 [text suite](../test/test_common/test_utils/test_text.brp).
 
@@ -2327,8 +2328,8 @@ require `Console` and print via `write_test_line`;
 
 `process` runs a program, waits for it and keeps what it printed. A program
 that should share this terminal instead, as a shell does, is `run` in `terminal`
-(below). Neither is in the prelude (`blorp run` in `src/run/run_command.brp`
-imports both). [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
+(below). Neither is in the prelude (`src/common/launch/launch.brp`, under
+`blorp run` and `blorp test`, imports both). [PROCESS_DECISIONS.md](../PROCESS_DECISIONS.md)
 records the design and its decisions.
 
 ```blorp

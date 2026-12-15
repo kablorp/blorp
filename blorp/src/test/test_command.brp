@@ -1,0 +1,185 @@
+---
+`blorp test`: reads its options into a request, and runs the request: load the
+suites as one program, link it with memory diagnostics and run it on this
+terminal under the leak check.
+---
+import:
+    path: Path
+    terminal: INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled)
+    ../common/analysis/load/load: LibrarySource, PackagesSource, chosen_sources, load_test_program
+    ../common/cli/usage:
+        EXIT_INTERNAL,
+        EXIT_REJECTED,
+        error_message,
+        source_argument,
+        unknown_option
+    ../common/launch/launch:
+        CommandFailure,
+        KILL_SIGNAL,
+        LaunchOptions,
+        NO_LAUNCH_OPTIONS,
+        REPORT_HELP,
+        RunOutcome(ExitWith, Interrupted),
+        launch_loaded,
+        read_launch_options,
+        signal_status
+    ../common/utils/results: translated_list
+
+
+-- The suites, each a .brp path, run in command-line order, the first one first.
+record TestRequest {
+    first_suite: String,
+    later_suites: List[String],
+    c_compiler: Option[Path],
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+}
+
+
+TEST_HELP: String =
+    |usage: blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] SUITE.brp [SUITE.brp ...]
+    |
+    |Compiles the suites and the modules they import into one program, links the C
+    |with the C compiler at -O0 (or -O2 with --release) in a temporary directory,
+    |runs every test on this terminal and removes the directory. A suite is a file
+    |that declares its tests in a TESTS constant. The run also fails when the
+    |program leaks memory.
+    |
+    |options:
+    |  --cc PATH                 the C compiler to link with (default: cc on PATH)
+    |  --release                 elide debug.log calls and link at -O2
+    |  --library-root DIRECTORY  use this standard library directory instead of the one
+    |                            built into blorp
+    |  --packages-root DIRECTORY use this first-party packages directory instead of the
+    |                            ones built into blorp
+    |  -h, --help                show this help
+    |
+    |exit status: 0 every test passed; 1 a test failed or crashed, memory leaked or
+    |the code needs fixing; 2 bad usage; 3 a path could not be read or written, or no
+    |C compiler was found; 4 a fault in blorp (report it). Ctrl-C ends blorp by that
+    |signal
+
+
+-- Options may stand before, between and after the suites, since a suite takes no
+-- arguments of its own.
+private pure func read_test_words(
+    words: List[String],
+    options: LaunchOptions,
+    suites: List[String]
+) -> Result[(LaunchOptions, List[String]), String]:
+    read ?= words.read_launch_options(options)
+    (later_options, following) = read
+
+    match following:
+        []:
+            Ok((later_options, suites))
+        [word, ...later]:
+            if word.starts_with("-"):
+                Err(unknown_option(word, "test"))
+            else:
+                later.read_test_words(later_options, suites.append(word))
+
+
+pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
+    read ?= words.read_test_words(NO_LAUNCH_OPTIONS, [])
+    (options, written) = read
+    suites ?= written.translated_list(source_argument)
+    (library, packages) = chosen_sources(options.library_root, options.packages_root)
+
+    match suites:
+        []:
+            Err(
+                error_message(
+                    "blorp test needs at least one suite file",
+                    "run blorp test SUITE.brp, or blorp help test"
+                )
+            )
+        [first, ...later]:
+            Ok({
+                first_suite = first,
+                later_suites = later,
+                c_compiler = options.c_compiler,
+                library = library,
+                packages = packages,
+                release = options.release
+            })
+
+
+-- How a test program exits: `suites_exit_status` in standard_library/test.brp
+-- gives the first two, and the memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS is
+-- the third, whatever the tests did.
+private PASSED_STATUS: Int = 0
+
+private FAILED_STATUS: Int = 1
+
+private LEAKED_STATUS: Int = 99
+
+
+-- SIGQUIT, which Ctrl-\ sends.
+private QUIT_SIGNAL: Int = 3
+
+
+-- A signal ended the program that no key sends.
+private pure func crashed(signal: Int) -> CommandFailure:
+    {
+        status = EXIT_REJECTED,
+        message = error_message(
+            "the tests crashed: signal ${signal}",
+            "look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
+        )
+    }
+
+
+-- What blorp does once the test program has ended. The program has already
+-- written which tests failed, or what leaked.
+pure func test_outcome(exit: RunExit) -> Result[RunOutcome, CommandFailure]:
+    match exit:
+        Exited(status):
+            if status == PASSED_STATUS:
+                Ok(ExitWith(0))
+            else if status == FAILED_STATUS:
+                Ok(ExitWith(EXIT_REJECTED))
+            else if status == LEAKED_STATUS:
+                Err({
+                    status = EXIT_REJECTED,
+                    message = error_message(
+                        "the tests leaked memory",
+                        "Blorp code should not be able to leak; report this with the suite"
+                    )
+                })
+            else:
+                Err({
+                    status = EXIT_INTERNAL,
+                    message = error_message(
+                        "the test program ended with status ${status}",
+                        REPORT_HELP
+                    )
+                })
+        Signaled(signal):
+            if signal == INTERRUPT_SIGNAL:
+                Ok(Interrupted)
+            else if signal == QUIT_SIGNAL:
+                Ok(ExitWith(signal.signal_status()))
+            else:
+                Err(crashed(signal))
+        -- `blorp test` starts no task, so Cancelled is unreachable here.
+        Cancelled:
+            Err(crashed(KILL_SIGNAL))
+
+
+func test_request(request: TestRequest) -> Int:
+    request.first_suite
+        .load_test_program(request.later_suites, request.library, request.packages)
+        .launch_loaded(
+            {
+                command_word = "test",
+                c_compiler = request.c_compiler,
+                release = request.release,
+                memory_diagnostics = True,
+                arguments = [],
+                -- Not strict, which writes its report even when nothing leaked.
+                environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
+            },
+            test_outcome
+        )

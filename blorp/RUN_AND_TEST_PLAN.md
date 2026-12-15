@@ -3,9 +3,10 @@
 Status: revision 2 after review. Keith chose R0(a), the process API first,
 on 2026-11-08. On 2026-12-01 he confirmed R2, R3, R5 and R6. `blorp run`
 (including `--release` at `-O2`, which also elides `debug.log`, landed in
-`DEBUG_PLAN.md` Landing D1) has landed; `blorp test` has not. Its design is now
-[`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md), which keeps R2 to R4. On 2026-12-15
-Keith changed R5 for `blorp test`: a test that crashes exits 1 (K2 there).
+`DEBUG_PLAN.md` Landing D1) has landed, and so has `blorp test SUITE.brp`. The
+design of `blorp test` is now [`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md), which
+keeps R2 to R4. On 2026-12-15 Keith changed R5 for `blorp test`: a test that
+crashes exits 1 (K2 there).
 
 ## Problem
 

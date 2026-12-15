@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Landing 1 is done; landing 2 is next.
+([Decisions](#decisions)). Landings 1 and 2 are done; landing 3 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -14,12 +14,8 @@ It completes the `blorp test` half of
 Blorp has purity, permissions and `mock`, but tests are a library convention
 that the compiler does not know about.
 
-1. **There is no command that runs tests.**
-
-   ```text
-   $ blorp test math.brp
-   blorp: error: unknown command `test`
-   ```
+1. **There is no command that runs tests.** Landing 2 added one for the suites
+   below; finding them is landing 7.
 
 2. **A test says only `True` or `False`, and registers itself by hand.** Every
    suite keeps a `TESTS` list beside its functions. To say *why* it failed, a
@@ -46,7 +42,8 @@ that the compiler does not know about.
 
 3. **A crash hides everything.** A suite with a passing test and one that
    overflows the stack exits with status 139. With its output sent to a file, as
-   CI does, it prints nothing: not the passing test, and not which test crashed.
+   CI does, it printed nothing: not the passing test, and not which test crashed.
+   Since landing 2 it keeps the results before the crash.
 
 4. **`mock` is allowed by build mode, not by place.** The language server
    guesses that mode from a `TESTS` constant, so it rejects a shared helper such
@@ -80,7 +77,8 @@ total: 0 passed, 1 failed
 
 | Area | Where it is |
 | --- | --- |
-| Commands | `src/main.brp`, `src/run/run_command.brp`, `src/compile/compile_command.brp` |
+| Commands | `src/main.brp`, `src/test/test_command.brp`, `src/run/run_command.brp`, `src/compile/compile_command.brp` |
+| Linking and running a program | `src/common/launch/launch.brp`, which `blorp run` and `blorp test` share |
 | Today's test entry | `prepare_test_entry` in `src/common/analysis/assemble.brp` |
 | Module roles | `ModuleKind` in `src/common/syntax/source.brp`, assigned in `load.brp` |
 | `?=` | `resolve_scoped_stream` and `finish_propagation` in `src/common/analysis/check/bodies.brp` |
@@ -477,8 +475,8 @@ and prints the total. A program built by `blorp compile --test-suite` and starte
 without arguments runs every test and writes no report.
 
 A new builtin opens the report, and a second records a line. Recording also
-flushes standard output, so a later crash cannot take earlier lines with it, and
-sets the time limit. If a line cannot be written, the program ends with a status
+flushes standard output, as `write_test_line` does today, so a later crash cannot
+take earlier lines with it, and sets the time limit. If a line cannot be written, the program ends with a status
 of its own, so that a full disk is not blamed on a test. Both carry the
 `RuntimeTestOutput` authority that `MANIFEST_PERMISSIONS_PLAN.md` proposes, so
 only `_test_runner` can use them and a test never needs a permission for them.
@@ -700,8 +698,22 @@ is written when its turn comes, from the sources of that day.
   Cost (`self-compile-cost 3693bd97d f455c61a0 --rounds 3`, Apple M4, macOS): on
   fixed input, identical C, allocations and peak heap, and -0.03% instructions;
   on own source, -0.01% allocations. `src/` gained 45 lines and lost 26.
-- **Landing 2** has no report yet, so a crash gives 1 and
-  `crashed: signal 11`, without the name of a test. Landing 8 adds the name.
+- **Landing 2** (done) has no report yet, so a crash gives 1 and
+  `the tests crashed: signal 11`, without the name of a test. Its help points to
+  the first test without a result line, so `write_test_line` now flushes each
+  line; before, a crash with the output in a pipe lost them all. Landing 8 adds
+  the name. A first commit, with no change in behavior, moved what `blorp run`
+  does after its options, and its reader of the four options both commands take,
+  to `src/common/launch/`.
+  Cost (`self-compile-cost dd0b715c4 75913cb2c --rounds 3 --stage2`, Apple M4,
+  macOS): on fixed input, one allocation, the same peak heap and +0.02%
+  instructions; on own source, +0.15% allocations, +0.14% peak heap and +0.26%
+  instructions. The C is not identical, as the ceiling asks, because the runtime
+  in it knows `quiet`; nothing else in it differs.
+  Size: `src/` gained 739 lines and lost 451, so 288 net against an estimate of
+  200, which set off the growth audit. It found the option reader written twice,
+  now shared, and nothing else to cut. The ceiling became 300: the estimate left
+  out the command's help text and the exit statuses each with its own message.
 - **Landing 4** rejects an `assert` in a nested statement until landing 5, with a
   message, and says nothing of `test func` in its helps until landing 10. A
   failure that has no location yet shows the test's own. It must already keep
@@ -754,8 +766,9 @@ For every landing:
 ## Testing
 
 Each landing starts with a failing test and adds both accepted and rejected
-programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them;
-the command's are in `test/test_test/`, which mirrors a new `src/test/`. Landings
+programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them:
+`test/test_test/` mirrors `src/test/`, and the command as a user runs it is in
+`test/test_main/cli.brp`, as for every command. Landings
 4 to 6, 10 and 11 update the README and `grammar.ebnf`, and add their rows of
 [Error messages](#error-messages).
 

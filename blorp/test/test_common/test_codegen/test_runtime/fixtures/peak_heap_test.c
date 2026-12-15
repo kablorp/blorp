@@ -54,6 +54,10 @@ static void peak_by_threads(void) {
         if (pthread_join(threads[thread], NULL) != 0) abort();
 }
 
+/* Never released. It stays reachable, so LeakSanitizer leaves it to the leak
+ * check. */
+static void *unreleased;
+
 int main(int argc, char **argv) {
     blorp_memory_start();
     assert(argc == 2);
@@ -61,6 +65,8 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "allocation") == 0) peak_by_allocation();
     else if (strcmp(mode, "resize") == 0) peak_by_resize();
     else if (strcmp(mode, "threads") == 0) peak_by_threads();
+    else if (strcmp(mode, "unreleased") == 0) unreleased = blorp_memory_allocate(SMALL_BYTES);
+    else if (strcmp(mode, "static_off_base") == 0) blorp_static_moved(0, 1);
     /* "idle" allocates nothing. */
     else if (strcmp(mode, "idle") != 0) return 2;
     return blorp_memory_finish(0);

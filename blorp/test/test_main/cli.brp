@@ -12,6 +12,7 @@ import:
     ../../src/lsp/protocol: file_uri
     ../../src/lsp/server: EXIT_ABANDONED
     ../../src/run/run_command: RUN_HELP
+    ../../src/test/test_command: TEST_HELP
     ../driver/file_access: read_file, write_file, kind_of, make_directories
     ../driver/harness:
         CCompiler,
@@ -40,13 +41,14 @@ private SUITE_TWO: String = "import:\n    test: TestSuite\npure func test_second
 
 
 private OVERVIEW: String =
-    |blorp compiles Blorp programs to C and formats Blorp source.
+    |blorp compiles, runs and tests Blorp programs and formats Blorp source.
     |
     |usage: blorp COMMAND [ARGUMENT ...]
     |
     |commands:
     |  compile  write the C for a program
     |  run      compile a program, link it and run it
+    |  test     compile test suites, link them and run their tests
     |  format   put source files in the canonical layout
     |  lsp      serve the Language Server Protocol to an editor
     |  help     show this overview, or the help of one command
@@ -1678,6 +1680,28 @@ private INTERRUPTED_C_COMPILER: String =
     |
 
 
+private func directory_is_gone(directory: String) -> Result[Void, String]:
+    entry ?= kind_of(directory)
+
+    if entry.is_none():
+        Ok(void)
+    else:
+        Err("${directory} was left behind")
+
+
+-- `blorp WORDS`, leading a process group of its own, and how it ended, on stdout.
+private func run_in_a_group_of_its_own(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    name: String,
+    words: List[String]
+) -> Result[Captured, String]:
+    signals ?= build_c_side(c_compiler, work_directory, SIGNALS_DRIVER, name + "_signals")
+    invocation ?= isolated(signals, ["", compiler].concat(words))
+    run_expecting(name, invocation, COMPILATION_TIMEOUT_MS, 0)
+
+
 -- That the C compiler has ended, for which `kill -0` fails, and that its directory
 -- is gone.
 private func nothing_remains(process: String, directory: String) -> Result[Void, String]:
@@ -1690,12 +1714,7 @@ private func nothing_remains(process: String, directory: String) -> Result[Void,
         1
     )
 
-    entry ?= kind_of(directory)
-
-    if entry.is_none():
-        Ok(void)
-    else:
-        Err("${directory} was left behind")
+    directory_is_gone(directory)
 
 
 private func run_interrupted_while_linking_leaves_nothing_behind(
@@ -1703,14 +1722,12 @@ private func run_interrupted_while_linking_leaves_nothing_behind(
     c_compiler: CCompiler,
     work_directory: String
 ) -> Result[Void, String]:
-    prefix = "${work_directory}/cli_run_interrupted_link"
+    name = "cli_run_interrupted_link"
+    prefix = "${work_directory}/${name}"
     _ ?= written(prefix + ".brp", PRINTS_AND_EXITS_THREE)
     slow_compiler ?= scripted_c_compiler(prefix, INTERRUPTED_C_COMPILER)
-    signals ?= build_c_side(c_compiler, work_directory, SIGNALS_DRIVER, "cli_run_signals")
 
-    invocation ?= isolated(signals, [
-        "",
-        compiler,
+    output ?= run_in_a_group_of_its_own(compiler, c_compiler, work_directory, name, [
         "run",
         "--library-root",
         LIBRARY_ROOT,
@@ -1719,13 +1736,276 @@ private func run_interrupted_while_linking_leaves_nothing_behind(
         prefix + ".brp"
     ])
 
-    output ?= run_expecting(prefix, invocation, COMPILATION_TIMEOUT_MS, 0)
     _ ?= expect_output(output, "signal 2\n", "")
     started ?= read_file(slow_compiler + ".started")
 
     match started.split("\n"):
         [process, directory, ""]: nothing_remains(process, directory)
         _: Err("${prefix}: the C compiler recorded [${started}]")
+
+
+-- test
+
+private FAILING_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |
+    |private pure func passes() -> Bool:
+    |    True
+    |
+    |
+    |private pure func fails() -> Bool:
+    |    False
+    |
+    |
+    |TESTS: TestSuite = { description = "mixed", tests = [("passes", passes), ("fails", fails)] }
+    |
+
+
+private OVERFLOWING_SUITE: String =
+    |import:
+    |    test: TestSuite
+    |
+    |
+    |private pure func passes() -> Bool:
+    |    True
+    |
+    |
+    |private pure func depth(count: Int) -> Int:
+    |    if count == 0:
+    |        0
+    |    else:
+    |        1 + depth(count + 1)
+    |
+    |
+    |private pure func overflows() -> Bool:
+    |    depth(1) == 0
+    |
+    |
+    |TESTS: TestSuite = {
+    |    description = "deep",
+    |    tests = [("passes", passes), ("overflows", overflows), ("never runs", passes)]
+    |}
+    |
+
+
+-- `blorp test --library-root LIBRARY_ROOT WORDS`.
+private func run_tests(
+    compiler: String,
+    prefix: String,
+    words: List[String],
+    status: Int
+) -> Result[Captured, String]:
+    run(compiler, ["test", "--library-root", LIBRARY_ROOT].concat(words), prefix, status)
+
+
+-- Nothing on stderr: the leak check ran, and is silent when nothing leaked.
+private func test_runs_every_suite_in_order(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_passes"
+    _ ?= written(prefix + "_one.brp", SUITE_ONE)
+    _ ?= written(prefix + "_two.brp", SUITE_TWO)
+    output ?= run_tests(compiler, prefix, [prefix + "_one.brp", prefix + "_two.brp"], 0)
+
+    expect_output(
+        output,
+        "\n>> first suite Tests\n  [PASS] passes\n\nAll 1 tests passed\n\n>> second suite Tests\n  [PASS] passes\n\nAll 1 tests passed\n",
+        ""
+    )
+
+
+private func test_exits_1_when_a_test_fails(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_fails"
+    _ ?= written(prefix + ".brp", FAILING_SUITE)
+    output ?= run_tests(compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "\n>> mixed Tests\n  [PASS] passes\n  [FAIL] fails\n\n1 of 2 tests failed\n",
+        ""
+    )
+
+
+-- stdout is a pipe here, and what the suite printed before the crash is on it.
+-- SIGSEGV is signal 11.
+private func test_names_the_signal_of_a_crash(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_crashes"
+    _ ?= written(prefix + ".brp", OVERFLOWING_SUITE)
+    output ?= run_tests(compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "\n>> deep Tests\n  [PASS] passes\n",
+        "blorp: error: the tests crashed: signal 11\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11\n"
+    )
+
+
+private func test_reports_a_compile_error_as_compile_does(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_rejected"
+    _ ?= written(prefix + ".brp", UNPARSABLE)
+    output ?= run_tests(compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+    expect_output(output, "", prefix + ".brp" + UNPARSABLE_DIAGNOSTIC)
+
+
+private func test_names_a_file_without_tests(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_no_suite"
+    _ ?= written(prefix + ".brp", FORMATTED)
+    output ?= run_tests(compiler, prefix, [prefix + ".brp"], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "",
+        "${prefix}.brp:4:1: error: test suite file declares no TESTS constant\nhelp: declare TESTS: TestSuite = { description = ..., tests = [...] } in this file\n"
+    )
+
+
+private func test_names_a_c_compiler_that_cannot_start(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_no_compiler"
+    _ ?= written(prefix + ".brp", SUITE_ONE)
+
+    output ?= run_tests(compiler, prefix, ["--cc", "/nonexistent/cc", prefix + ".brp"], EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp test --cc PATH\n"
+    )
+
+
+private func test_reports_rejected_c_as_a_fault_in_blorp(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_rejected_link"
+    _ ?= written(prefix + ".brp", SUITE_ONE)
+    rejecting ?= scripted_c_compiler(prefix, "exit 1\n")
+    output ?= run_tests(compiler, prefix, ["--cc", rejecting, prefix + ".brp"], EXIT_INTERNAL)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+-- The start of a C compiler that links another program in place of the C, and
+-- writes the directory it linked in to a file beside itself. It refuses a link
+-- without memory diagnostics, with which the leak check would pass unmade.
+private SUBSTITUTING_C_COMPILER: String =
+    |case " $* " in
+    |    *" -DBLORP_MEMORY_DIAGNOSTICS=1 "*) ;;
+    |    *) echo 'linked without memory diagnostics' >&2; exit 1 ;;
+    |esac
+    |while [ "$1" != -o ]; do shift; done
+    |printf %s "$(dirname "$2")" > "$0.directory"
+    |
+
+
+-- A C compiler that links `program`, a shell script. No Blorp source leaks or
+-- exits with a status of its own, so a script stands in for a program that a
+-- fault in blorp made do so.
+private func substituting_c_compiler(prefix: String, program: String) -> Result[String, String]:
+    _ ?= written(prefix + "_program", "#!/bin/sh\n" + program)
+
+    scripted_c_compiler(
+        prefix,
+        SUBSTITUTING_C_COMPILER + "cp '${prefix}_program' \"$2\"\nchmod +x \"$2\"\n"
+    )
+
+
+-- What `blorp test` prints around `program`, once its directory is gone.
+private func test_around(
+    compiler: String,
+    prefix: String,
+    program: String,
+    status: Int
+) -> Result[Captured, String]:
+    _ ?= written(prefix + ".brp", SUITE_ONE)
+    substituting ?= substituting_c_compiler(prefix, program)
+    output ?= run_tests(compiler, prefix, ["--cc", substituting, prefix + ".brp"], status)
+    recorded ?= read_file(substituting + ".directory")
+    _ ?= directory_is_gone(recorded)
+    Ok(output)
+
+
+private func test_fails_when_the_program_leaks(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= test_around(
+        compiler,
+        "${work_directory}/cli_test_leaks",
+        "echo \"checked: $BLORP_LEAK_CHECK\" >&2\nexit 99\n",
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "",
+        "checked: quiet\nblorp: error: the tests leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite\n"
+    )
+
+
+private func test_reports_a_status_no_suite_gives_as_a_fault_in_blorp(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    output ?= test_around(
+        compiler,
+        "${work_directory}/cli_test_odd_status",
+        "exit 7\n",
+        EXIT_INTERNAL
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the test program ended with status 7\nhelp: this is a fault in blorp; report it\n"
+    )
+
+
+private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    name = "cli_test_interrupted"
+    prefix = "${work_directory}/${name}"
+    _ ?= written(prefix + ".brp", SUITE_ONE)
+
+    -- As the terminal does on Ctrl-C: to blorp's process group, which blorp leads.
+    substituting ?= substituting_c_compiler(prefix, "kill -s INT -- \"-$PPID\"\nexec sleep 30\n")
+
+    output ?= run_in_a_group_of_its_own(compiler, c_compiler, work_directory, name, [
+        "test",
+        "--library-root",
+        LIBRARY_ROOT,
+        "--cc",
+        substituting,
+        prefix + ".brp"
+    ])
+
+    _ ?= expect_output(output, "signal 2\n", "")
+    recorded ?= read_file(substituting + ".directory")
+    directory_is_gone(recorded)
 
 
 -- `Makefile` compiles `scripts/embed_library.brp` with the pinned seed, so this
@@ -1773,6 +2053,8 @@ private func help_format_and_the_flag_print_the_command_help(
     _ ?= expect_output(output, FORMAT_HELP + "\n", "")
     run_help ?= run(compiler, ["help", "run"], prefix + "_run", 0)
     _ ?= expect_output(run_help, RUN_HELP + "\n", "")
+    test_help ?= run(compiler, ["test", "a.brp", "--help"], prefix + "_test", 0)
+    _ ?= expect_output(test_help, TEST_HELP + "\n", "")
     compile_help ?= run(compiler, ["help", "compile"], prefix + "_compile", 0)
     _ ?= expect_output(compile_help, COMPILE_HELP + "\n", "")
     help_help ?= run(compiler, ["help", "help"], prefix + "_help", 0)
@@ -2184,6 +2466,63 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 "run interrupted while linking stops the C compiler, removes its directory and ends by SIGINT",
                 func(): reported(
                     run_interrupted_while_linking_leaves_nothing_behind(
+                        compiler,
+                        c_compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "test runs every suite in order and is silent about memory",
+                func(): reported(test_runs_every_suite_in_order(compiler, work_directory))
+            ),
+            (
+                "test exits 1 when a test fails",
+                func(): reported(test_exits_1_when_a_test_fails(compiler, work_directory))
+            ),
+            (
+                "test names the signal of a crash, after what the suite printed",
+                func(): reported(test_names_the_signal_of_a_crash(compiler, work_directory))
+            ),
+            (
+                "test reports a compile error as compile does",
+                func(): reported(
+                    test_reports_a_compile_error_as_compile_does(compiler, work_directory)
+                )
+            ),
+            (
+                "test names a file without tests",
+                func(): reported(test_names_a_file_without_tests(compiler, work_directory))
+            ),
+            (
+                "test names a C compiler that cannot start",
+                func(): reported(
+                    test_names_a_c_compiler_that_cannot_start(compiler, work_directory)
+                )
+            ),
+            (
+                "test reports rejected C as a fault in blorp",
+                func(): reported(
+                    test_reports_rejected_c_as_a_fault_in_blorp(compiler, work_directory)
+                )
+            ),
+            (
+                "test checks for leaks quietly and fails on one",
+                func(): reported(test_fails_when_the_program_leaks(compiler, work_directory))
+            ),
+            (
+                "test reports a status no suite gives as a fault in blorp",
+                func(): reported(
+                    test_reports_a_status_no_suite_gives_as_a_fault_in_blorp(
+                        compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "test interrupted ends by SIGINT and removes its directory",
+                func(): reported(
+                    test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
                         compiler,
                         c_compiler,
                         work_directory

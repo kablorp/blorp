@@ -1,0 +1,213 @@
+---
+Tests for `blorp test`: how its words are read, and what the test program's end
+means for blorp.
+---
+import:
+    bool: and
+    terminal: RunExit(Exited, Signaled, Cancelled)
+    test: TestSuite
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary, LibraryDirectory),
+        PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
+    ../../src/common/cli/usage: path_argument
+    ../../src/common/launch/launch: RunOutcome(ExitWith, Interrupted)
+    ../../src/test/test_command: TestRequest, parse_test, test_outcome
+
+
+-- What `blorp test a.brp` asks for.
+private DEFAULTS: TestRequest = {
+    first_suite = "a.brp",
+    later_suites = [],
+    c_compiler = None,
+    library = EmbeddedLibrary,
+    packages = EmbeddedPackages,
+    release = False
+}
+
+
+private pure func rejected(words: List[String], message: String, help: String) -> Bool:
+    words.parse_test() == Err("blorp: error: ${message}\nhelp: ${help}")
+
+
+pure func test_one_suite_uses_the_embedded_library_and_a_found_compiler() -> Bool:
+    ["a.brp"].parse_test() == Ok(DEFAULTS)
+
+
+pure func test_suites_keep_their_order() -> Bool:
+    ["a.brp", "c.brp", "b.brp"].parse_test() == Ok({ DEFAULTS | later_suites = ["c.brp", "b.brp"] })
+
+
+pure func test_options_may_stand_before_between_and_after_the_suites() -> Bool:
+    match "gcc".path_argument():
+        Ok(gcc):
+            words = [
+                "--cc",
+                "gcc",
+                "a.brp",
+                "--library-root",
+                "lib",
+                "b.brp",
+                "--release",
+                "--packages-root",
+                "pkgs"
+            ]
+
+            expected: TestRequest = {
+                first_suite = "a.brp",
+                later_suites = ["b.brp"],
+                c_compiler = Some(gcc),
+                library = LibraryDirectory("lib"),
+                packages = PackagesDirectory("pkgs"),
+                release = True
+            }
+
+            words.parse_test() == Ok(expected)
+        Err(_):
+            False
+
+
+pure func test_a_library_root_alone_leaves_no_packages() -> Bool:
+    (
+        ["--library-root", "lib", "a.brp"].parse_test()
+        == Ok({ DEFAULTS | library = LibraryDirectory("lib"), packages = NoPackages })
+    )
+
+
+pure func test_no_suite_is_a_usage_error() -> Bool:
+    rejected(
+        ["--release"],
+        "blorp test needs at least one suite file",
+        "run blorp test SUITE.brp, or blorp help test"
+    )
+
+
+pure func test_every_suite_must_be_a_source_file() -> Bool:
+    rejected(
+        ["a.brp", "b.c"],
+        "`b.c` is not a .brp source file",
+        "name a file that ends in .brp and has a name before it, such as main.brp"
+    )
+
+
+pure func test_an_unknown_option_is_named() -> Bool:
+    rejected(
+        ["a.brp", "--filter", "adds"],
+        "unknown option `--filter` for blorp test",
+        "run blorp help test to list its options"
+    )
+
+
+pure func test_each_option_is_given_once_and_with_its_value() -> Bool:
+    rejected(["--cc"], "`--cc` needs a value", "write --cc PATH")
+        .and(rejected(["--cc", "", "a.brp"], "a path cannot be empty", "write a nonempty path"))
+        .and(
+            rejected(
+                ["--cc", "gcc", "a.brp", "--cc", "clang"],
+                "`--cc` was given twice",
+                "give `--cc` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--library-root", "a", "--library-root", "b"],
+                "`--library-root` was given twice",
+                "give `--library-root` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--packages-root", "a", "--packages-root", "b"],
+                "`--packages-root` was given twice",
+                "give `--packages-root` once"
+            )
+        )
+        .and(
+            rejected(
+                ["--release", "--release"],
+                "`--release` was given twice",
+                "give `--release` once"
+            )
+        )
+
+
+pure func test_a_run_with_its_tests_reported_says_nothing_more() -> Bool:
+    (test_outcome(Exited(0)) == Ok(ExitWith(0))).and(test_outcome(Exited(1)) == Ok(ExitWith(1)))
+
+
+pure func test_a_leak_fails_the_run() -> Bool:
+    (
+        test_outcome(Exited(99))
+        == Err({
+            status = 1,
+            message = "blorp: error: the tests leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite"
+        })
+    )
+
+
+pure func test_any_other_status_is_a_fault_in_blorp() -> Bool:
+    (
+        test_outcome(Exited(2))
+        == Err({
+            status = 4,
+            message = "blorp: error: the test program ended with status 2\nhelp: this is a fault in blorp; report it"
+        })
+    )
+
+
+private pure func crash(signal: Int) -> Bool:
+    (
+        test_outcome(Signaled(signal))
+        == Err({
+            status = 1,
+            message = "blorp: error: the tests crashed: signal ${signal}\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
+        })
+    )
+
+
+pure func test_a_crash_fails_the_run_and_names_the_signal() -> Bool:
+    crash(6).and(crash(11))
+
+
+-- SIGINT is signal 2, and Ctrl-\ sends SIGQUIT, signal 3.
+pure func test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash() -> Bool:
+    (test_outcome(Signaled(2)) == Ok(Interrupted)).and(
+        test_outcome(Signaled(3)) == Ok(ExitWith(131))
+    )
+
+
+TESTS: TestSuite = {
+    description = "blorp test",
+    tests = [
+        (
+            "one suite uses the embedded library and a found compiler",
+            test_one_suite_uses_the_embedded_library_and_a_found_compiler
+        ),
+        ("suites keep their order", test_suites_keep_their_order),
+        (
+            "options may stand before, between and after the suites",
+            test_options_may_stand_before_between_and_after_the_suites
+        ),
+        ("a library root alone leaves no packages", test_a_library_root_alone_leaves_no_packages),
+        ("no suite is a usage error", test_no_suite_is_a_usage_error),
+        ("every suite must be a source file", test_every_suite_must_be_a_source_file),
+        ("an unknown option is named", test_an_unknown_option_is_named),
+        (
+            "each option is given once and with its value",
+            test_each_option_is_given_once_and_with_its_value
+        ),
+        (
+            "a run with its tests reported says nothing more",
+            test_a_run_with_its_tests_reported_says_nothing_more
+        ),
+        ("a leak fails the run", test_a_leak_fails_the_run),
+        ("any other status is a fault in blorp", test_any_other_status_is_a_fault_in_blorp),
+        (
+            "a crash fails the run and names the signal",
+            test_a_crash_fails_the_run_and_names_the_signal
+        ),
+        (
+            "Ctrl-C and Ctrl-backslash stop the run and are no crash",
+            test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash
+        )
+    ]
+}

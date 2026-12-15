@@ -3,7 +3,7 @@ import:
     test: TestSuite
     ../../../../src/common/codegen/runtime/memory: MEMORY_RUNTIME
     ../../../driver/file_access: write_file
-    ../../../driver/harness: isolated, run_expecting, strict_leak_check
+    ../../../driver/harness: isolated, run_expecting
 
 
 private COMPILE_TIMEOUT_MS: Int = 600000
@@ -37,6 +37,21 @@ private IDLE_REPORT: String =
     |
 
 
+-- The memory runtime's BLORP_STRICT_LEAK_EXIT_STATUS.
+private STRICT_LEAK_EXIT_STATUS: Int = 99
+
+
+-- The "unreleased" mode keeps its one allocation of 100 bytes, and the
+-- "static_off_base" mode leaves one static object off its base count.
+private UNRELEASED_REPORT: String =
+    |blorp: leak check: 1 allocs, 0 releases, 1 leaked, 100 bytes
+    |blorp: peak heap: 100 bytes
+    |
+
+
+private STATIC_REPORT: String = "blorp: leak check: unbalanced static objects: 1\n" + IDLE_REPORT
+
+
 private func ready(c_compiler: String, directory: String) -> Result[String, String]:
     _ ?= write_file(directory + "/memory_runtime.c", MEMORY_RUNTIME)
     executable = directory + "/peak_heap_probe"
@@ -67,19 +82,21 @@ private func ready(c_compiler: String, directory: String) -> Result[String, Stri
         Err("peak heap native build: " + built.stderr)
 
 
--- Runs the probe in `mode`, under the strict check when `strict`.
-private func run_probe(executable: String, mode: String, strict: Bool) -> Result[Captured, String]:
+-- Runs the probe in `mode` with `leak_check` as BLORP_LEAK_CHECK.
+private func run_probe(
+    executable: String,
+    mode: String,
+    leak_check: Option[String],
+    status: Int
+) -> Result[Captured, String]:
     probe ?= isolated(executable, [mode])
 
-    if strict:
-        run_expecting(
-            "peak heap " + mode,
-            { probe | environment = strict_leak_check() },
-            CHILD_TIMEOUT_MS,
-            0
-        )
-    else:
-        run_expecting("peak heap " + mode, probe, CHILD_TIMEOUT_MS, 0)
+    run_expecting(
+        "peak heap " + mode,
+        { probe | environment = probe.environment.set("BLORP_LEAK_CHECK", leak_check) },
+        CHILD_TIMEOUT_MS,
+        status
+    )
 
 
 private func expect(label: String, actual: String, expected: String) -> Result[Void, String]:
@@ -89,8 +106,14 @@ private func expect(label: String, actual: String, expected: String) -> Result[V
         Err(label + ": expected [" + expected + "] got [" + actual + "]")
 
 
-private func outcome(executable: String, mode: String, strict: Bool, stderr: String) -> Bool:
-    checked: Result[Void, String] = match run_probe(executable, mode, strict):
+private func outcome(
+    executable: String,
+    mode: String,
+    leak_check: Option[String],
+    status: Int,
+    stderr: String
+) -> Bool:
+    checked: Result[Void, String] = match run_probe(executable, mode, leak_check, status):
         Err(error):
             Err(error)
         Ok(run):
@@ -110,35 +133,94 @@ func suite(c_compiler: String, directory: String) -> TestSuite:
     match ready(c_compiler, directory):
         Err(error):
             print_error(error)
-            { description = "Peak heap setup", tests = [("native probe builds", func(): False)] }
+
+            {
+                description = "Peak heap and leak check setup",
+                tests = [("native probe builds", func(): False)]
+            }
         Ok(executable):
             {
-                description = "Peak heap",
+                description = "Peak heap and leak check",
                 tests = [
                     (
                         "an allocation that reaches the peak sets it",
                         func(): outcome(
                             executable,
                             "allocation",
-                            True,
+                            Some("strict"),
+                            0,
                             TWO_BALANCED + ALLOCATION_PEAK
                         )
                     ),
                     (
                         "a resize that grows past the peak sets it",
-                        func(): outcome(executable, "resize", True, TWO_BALANCED + RESIZE_PEAK)
+                        func(): outcome(
+                            executable,
+                            "resize",
+                            Some("strict"),
+                            0,
+                            TWO_BALANCED + RESIZE_PEAK
+                        )
                     ),
                     (
                         "a run that allocates nothing reports a zero peak",
-                        func(): outcome(executable, "idle", True, IDLE_REPORT)
+                        func(): outcome(executable, "idle", Some("strict"), 0, IDLE_REPORT)
                     ),
                     (
                         "threads below the fold threshold count exactly and share no bytes",
-                        func(): outcome(executable, "threads", True, THREADS_REPORT)
+                        func(): outcome(executable, "threads", Some("strict"), 0, THREADS_REPORT)
                     ),
                     (
                         "without the strict check the peak is not printed",
-                        func(): outcome(executable, "resize", False, "")
+                        func(): outcome(executable, "resize", None, 0, "")
+                    ),
+                    (
+                        "the strict check reports an allocation never released and fails",
+                        func(): outcome(
+                            executable,
+                            "unreleased",
+                            Some("strict"),
+                            STRICT_LEAK_EXIT_STATUS,
+                            UNRELEASED_REPORT
+                        )
+                    ),
+                    (
+                        "the quiet check prints nothing when everything balances",
+                        func(): outcome(executable, "resize", Some("quiet"), 0, "")
+                    ),
+                    (
+                        "the quiet check reports an allocation never released and fails",
+                        func(): outcome(
+                            executable,
+                            "unreleased",
+                            Some("quiet"),
+                            STRICT_LEAK_EXIT_STATUS,
+                            UNRELEASED_REPORT
+                        )
+                    ),
+                    (
+                        "the quiet check reports an unbalanced static object and fails",
+                        func(): outcome(
+                            executable,
+                            "static_off_base",
+                            Some("quiet"),
+                            STRICT_LEAK_EXIT_STATUS,
+                            STATIC_REPORT
+                        )
+                    ),
+                    (
+                        "without a check an allocation never released is not reported",
+                        func(): outcome(executable, "unreleased", None, 0, "")
+                    ),
+                    (
+                        "a check by another name is refused",
+                        func(): outcome(
+                            executable,
+                            "idle",
+                            Some("loud"),
+                            1,
+                            "error: BLORP_LEAK_CHECK must be 'strict', 'quiet' or unset\n"
+                        )
                     )
                 ]
             }

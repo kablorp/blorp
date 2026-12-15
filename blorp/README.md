@@ -6,7 +6,7 @@ Blorp, compiles itself and emits C. Memory is managed by reference counting:
 there is no garbage collector and no shared mutable state.
 
 The compiler is in [`src/`](src/): `main.brp` dispatches each command to its
-folder (`compile/`, and `format/` with the formatter), and `common/` holds
+folder (such as `compile/`, or `format/` with the formatter), and `common/` holds
 what the commands share (the front end, the analysis and code-generation
 phases, and command-line reporting). Programs compile
 against [`standard_library/`](standard_library/), whose
@@ -26,7 +26,7 @@ make -C blorp example          # compile, build and run test/test_compile/fixtur
 ```
 
 The `blorp` command (`blorp/build/blorp`) has the commands
-`compile`, `run`, `format`, `lsp` and `help`. `compile` takes the input and where to write the
+`compile`, `run`, `test`, `format`, `lsp` and `help`. `compile` takes the input and where to write the
 C; the standard library is built into the binary:
 
 ```sh
@@ -59,6 +59,16 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
+`blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] SUITE.brp [SUITE.brp ...]`
+compiles the suites ([Tests](#tests)) into one program, links it as `blorp run`
+does but with memory diagnostics, and runs every test on the terminal. The status
+is 0 when every test passed, and 1 when one failed or crashed, when the program
+leaked memory, or for a compile error. A crash ends the run: `blorp` names the
+signal, and the test that crashed is the first without a result line. Ctrl-C ends
+`blorp` by SIGINT, and Ctrl-\ gives 131. Bad usage is 2, a C compiler that cannot
+start is 3, and C that fails to compile or link, or a status that no suite gives,
+is 4, a fault in `blorp`.
+
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
 embedded copy, as the tests and the compiler's own build do; passing `--library-root`
@@ -78,7 +88,7 @@ C and leaves an existing output file as it was. Programs that use Float need
 terminal, filesystem, audio or concurrency natives need `-lpthread`. When
 linking `blorp compile` output manually for a program that uses audio, also
 pass `-framework AudioToolbox` on macOS (or `-ldl` on older Linux); `blorp run`
-passes platform link flags automatically. `BLORP_CC` selects
+and `blorp test` pass platform link flags automatically. `BLORP_CC` selects
 the C compiler `make` uses (default `clang`).
 
 ```sh
@@ -2751,14 +2761,14 @@ TESTS: TestSuite = {
 A test file declares a `TESTS: TestSuite` constant whose entries are named
 callbacks returning `Bool`, or lambdas that capture nothing; a `TESTS`
 function and an imported `TESTS` are rejected. A lowercase `tests` constant is a naming error that
-says to write `TESTS`. Compile one or more suite files into one program:
+says to write `TESTS`. Run one or more suite files as one program:
 
 ```sh
-blorp/build/blorp compile --test-suite blorp/test/test_common/test_utils/test_text.brp \
-  [MORE_SUITES.brp ...] --library-root blorp/standard_library -o blorp/build/test_text.c
+blorp/build/blorp test blorp/test/test_common/test_utils/test_text.brp [MORE_SUITES.brp ...]
 ```
 
-The generated entry runs each file's suite with `run_suite_with` (printing suite
+`blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c` writes that
+program's C and stops. The generated entry runs each file's suite with `run_suite_with` (printing suite
 output via `write_test_line` inside `allow Console:`) in command-line order and
 exits with `suites_exit_status`: 0 when no case failed, otherwise 1. Test
 callbacks start default-deny and enclose any impure operations they need in their
@@ -2768,7 +2778,7 @@ only once, and a `private TESTS` constant is accepted only in the first file.
 
 ### Mocking functions in tests (`mock`)
 
-Test suites compiled with `blorp compile --test-suite` can temporarily replace
+Test suites, under `blorp test` or `blorp compile --test-suite`, can temporarily replace
 functions and trait methods inside a scoped `mock` block:
 
 ```blorp
@@ -3180,9 +3190,9 @@ lex -> parse -> load -> namespace -> check -> specialize -> lower -> own -> veri
 Load drives lexing and parsing of each module, and checking begins by
 building the namespace.
 
-`src/` has `compile/`, `format/` and `lsp/`, one folder per command (each holds its
-`*_command.brp`: options, help text and shell), `common/`, and the entry
-point `main.brp`. `common/` holds what the commands share, one folder per
+`src/` has `compile/`, `run/`, `test/`, `format/` and `lsp/`, one folder per
+command (each holds its `*_command.brp`: options, help text and shell),
+`common/`, and the entry point `main.brp`. `common/` holds what the commands share, one folder per
 layer. `utils/` holds helpers with no Blorp knowledge. `syntax/` is the front
 end both tools share:
 the lexer, the parser, and the token, source and name tables they build.
@@ -3190,11 +3200,12 @@ the lexer, the parser, and the token, source and name tables they build.
 `ids.brp`). `codegen/` holds the phases after checking, specialize through
 emit, plus `runtime` for the C fragments `emit` embeds, and `generate_c`, the
 pipeline from a parsed program to C. `cli/` holds what the commands' command
-lines share: exit statuses, usage errors and diagnostic reports. `format/` is
-the formatter and the format command. Layers import only downward: `utils/`
+lines share: exit statuses, usage errors and diagnostic reports. `launch/` links
+a loaded program and runs it on this terminal, for `run/` and `test/`. `format/`
+is the formatter and the format command. Layers import only downward: `utils/`
 imports itself; `syntax/` imports `utils/`; `analysis/` imports `syntax/` and
 `utils/`; `codegen/` imports `analysis/`, `syntax/` and `utils/`; `cli/`
-imports `syntax/` and `utils/`. A command folder imports itself and
+imports `syntax/` and `utils/`; `launch/` imports them all. A command folder imports itself and
 `common/`, never another command or `main.brp`; `format/` imports only
 `common/syntax/`, `common/cli/` and `common/utils/`, never `analysis/` or
 `codegen/`. `main.brp` imports the commands and `common/cli/`. Inside
@@ -3412,8 +3423,9 @@ probes the stack by default, but not under `-fsanitize=address` unless asked.
 With `BLORP_LEAK_CHECK=strict`, a diagnostic build prints two lines to stderr
 as it exits, `blorp: leak check: N allocs, N releases, N leaked, N bytes` and
 then `blorp: peak heap: N bytes`, and exits with status 99 unless allocations
-and releases balance and nothing is live. Any other value of
-`BLORP_LEAK_CHECK` is an error. Immortal objects are checked too: every
+and releases balance and nothing is live. `BLORP_LEAK_CHECK=quiet`, which
+`blorp test` sets, makes the same check with the same status, but prints nothing
+when everything balances. Any other value of `BLORP_LEAK_CHECK` is an error. Immortal objects are checked too: every
 static object, a String literal or a constant's String, List, record or union,
 must be back at its base reference count (else
 `blorp: leak check: unbalanced static objects: N`), and the shared empty List
