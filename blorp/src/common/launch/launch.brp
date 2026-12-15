@@ -1,0 +1,420 @@
+---
+Runs a loaded program on this terminal: generates its C, links it with the C
+compiler in a temporary directory, starts it and removes the directory. `blorp
+run` and `blorp test` share this, and each says what its program's end means.
+---
+import:
+    files/temporary_directory: TemporaryDirectoryError, with_temporary_directory
+    files/write: WriteError, write_text
+    path: Path, PathError, to_path
+    process: Exit, FindProgramError, command, capture, find_program
+    terminal:
+        INTERRUPT_SIGNAL,
+        RunError(LaunchFailed, NotExecutable),
+        RunExit(Exited, Signaled, Cancelled),
+        exit_interrupted,
+        run,
+        terminal_command
+    ../analysis/load/load: LoadFailure, LoadedProgram
+    ../cli/report: report_failure
+    ../cli/usage:
+        EXIT_INTERNAL,
+        EXIT_PATH,
+        error_message,
+        given_twice,
+        path_argument,
+        single_option_value
+    ../codegen/generate_c: GeneratedProgram, LinkRequirements, generate_program_with_release
+    ../syntax/syntax: singleton_diagnostic
+
+
+-- What the options that the launching commands share ask for.
+record LaunchOptions {
+    -- None finds cc on PATH.
+    c_compiler: Option[Path],
+    library_root: Option[String],
+    packages_root: Option[String],
+    release: Bool
+}
+
+
+NO_LAUNCH_OPTIONS: LaunchOptions = {
+    c_compiler = None,
+    library_root = None,
+    packages_root = None,
+    release = False
+}
+
+
+-- Reads shared options up to the first word that is not one, adding them to
+-- `options`, and returns the words from there on.
+pure func read_launch_options(
+    words: List[String],
+    options: LaunchOptions
+) -> Result[(LaunchOptions, List[String]), String]:
+    match words:
+        ["--cc", ...following]:
+            single_option_value("--cc", "PATH", options.c_compiler, following)
+                .and_then(path_argument)
+                .and_then(
+                    pure func(path: Path): following
+                        .drop(1)
+                        .read_launch_options({ options | c_compiler = Some(path) })
+                )
+        ["--library-root", ...following]:
+            single_option_value("--library-root", "DIRECTORY", options.library_root, following).and_then(
+                pure func(root: String): following
+                    .drop(1)
+                    .read_launch_options({ options | library_root = Some(root) })
+            )
+        ["--packages-root", ...following]:
+            single_option_value("--packages-root", "DIRECTORY", options.packages_root, following).and_then(
+                pure func(root: String): following
+                    .drop(1)
+                    .read_launch_options({ options | packages_root = Some(root) })
+            )
+        ["--release", ...following]:
+            if options.release:
+                Err(given_twice("--release"))
+            else:
+                following.read_launch_options({ options | release = True })
+        _:
+            Ok((options, words))
+
+
+-- How a command links its program and starts it.
+record Launch {
+    -- The command's word, such as "run", for the messages that name it.
+    command_word: String,
+    -- None finds cc on PATH.
+    c_compiler: Option[Path],
+    release: Bool,
+    -- Counts allocations, which the leak check needs.
+    memory_diagnostics: Bool,
+    arguments: List[String],
+    -- As in TerminalCommand: what differs from this process's environment.
+    environment: Dict[String, Option[String]]
+}
+
+
+-- Where blorp ends up once its program has ended: with a status, or interrupted
+-- as the program was.
+fixed union RunOutcome:
+    ExitWith(Int)
+    Interrupted
+
+
+-- A failure already worded for the error stream, and the status that goes with it.
+record CommandFailure {
+    status: Int,
+    message: String
+}
+
+
+private SIGNAL_STATUS_BASE: Int = 128
+
+
+-- A shell reports a program ended by signal S as 128 + S.
+pure func signal_status(signal: Int) -> Int:
+    SIGNAL_STATUS_BASE + signal
+
+
+-- The signal that kills a cancelled child, SIGKILL.
+KILL_SIGNAL: Int = 9
+
+
+-- Named: with no environment read there is no TMPDIR to ask.
+private TEMPORARY_PARENT: String = "/tmp"
+
+private C_FILE: String = "program.c"
+
+private BINARY_FILE: String = "program"
+
+REPORT_HELP: String = "this is a fault in blorp; report it"
+
+
+private pure func directory_failure(error: TemporaryDirectoryError) -> CommandFailure:
+    {
+        status = EXIT_PATH,
+        message = error_message(
+            "could not make or remove a temporary directory in ${TEMPORARY_PARENT}: ${error}",
+            "make ${TEMPORARY_PARENT} writable"
+        )
+    }
+
+
+-- A path blorp builds from the temporary directory is nonempty, so it cannot
+-- fail to be one; if it did, that is blorp's fault.
+private pure func invalid_path(error: PathError) -> CommandFailure:
+    {
+        status = EXIT_INTERNAL,
+        message = error_message("blorp made an invalid path: ${error}", REPORT_HELP)
+    }
+
+
+private pure func file_in(directory: Path, name: String) -> Result[Path, CommandFailure]:
+    "${directory}/${name}"
+        .to_path()
+        .map_err(invalid_path)
+
+
+private pure func c_compiler_missing(
+    name: String,
+    cause: String,
+    command_word: String
+) -> CommandFailure:
+    {
+        status = EXIT_PATH,
+        message = error_message(
+            "could not run the C compiler ${name}: ${cause}",
+            "install a C compiler, or name one with blorp ${command_word} --cc PATH"
+        )
+    }
+
+
+private func c_compiler_path(
+    named: Option[Path],
+    command_word: String
+) -> Result[Path, CommandFailure]:
+    match named:
+        Some(path):
+            Ok(path)
+        None:
+            find_program("cc").map_err(
+                pure func(error: FindProgramError) -> CommandFailure: c_compiler_missing(
+                    "cc",
+                    "${error}",
+                    command_word
+                )
+            )
+
+
+-- The host's operating system, by `uname -s`. blorp starts what it links here, so
+-- the host is the program's platform.
+union HostSystem:
+    MacOS
+    Linux
+    OtherSystem
+
+
+private func host_system() -> HostSystem:
+    match find_program("uname"):
+        Err(_):
+            OtherSystem
+        Ok(uname):
+            match capture(command(uname, ["-s"])):
+                Ok(captured):
+                    if captured.exit != Exit.Exited(0):
+                        OtherSystem
+                    else if captured.stdout.starts_with("Darwin"):
+                        MacOS
+                    else if captured.stdout.starts_with("Linux"):
+                        Linux
+                    else:
+                        OtherSystem
+                Err(_):
+                    OtherSystem
+
+
+-- Stack probing first, since the program may run fibers or threads, whose
+-- guards stop a large frame only when it probes (CONCURRENCY_PLAN.md, "Stack
+-- overflow"): Apple's clang spells it -fstack-check, and GCC and Clang
+-- elsewhere -fstack-clash-protection. Then a program with audio links its
+-- platform's framework, or libdl.
+pure func platform_link_arguments(system: HostSystem, links: LinkRequirements) -> List[String]:
+    probe = match system:
+        MacOS: "-fstack-check"
+        _: "-fstack-clash-protection"
+
+    audio: List[String] = if links.audio.not():
+        []
+    else:
+        match system:
+            MacOS: ["-framework", "AudioToolbox"]
+            Linux: ["-ldl"]
+            OtherSystem: []
+
+    [probe].concat(audio)
+
+
+-- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
+-- sanitizers, which are the repository's checks and not a user's. -w, because the
+-- C compiler writes on this terminal, and its user cannot act on a warning about
+-- the C that blorp generated.
+private pure func link_arguments(
+    c_file: Path,
+    binary: Path,
+    release: Bool,
+    memory_diagnostics: Bool,
+    extra: List[String]
+) -> List[String]:
+    optimization = if release:
+        "-O2"
+    else:
+        "-O0"
+
+    diagnostics = if memory_diagnostics:
+        "1"
+    else:
+        "0"
+
+    [
+        "-std=c11",
+        "-w",
+        optimization,
+        "-DBLORP_MEMORY_DIAGNOSTICS=${diagnostics}",
+        "${c_file}",
+        "-o",
+        "${binary}",
+        "-lm",
+        "-lpthread"
+    ].concat(extra)
+
+
+private REJECTED_C: CommandFailure = {
+    status = EXIT_INTERNAL,
+    message = error_message("the C compiler rejected the C that blorp generated", REPORT_HELP)
+}
+
+
+-- The C compiler crashed, or something stopped it, such as a lack of memory. It
+-- may have written nothing, so blorp says what happened.
+private pure func c_compiler_stopped(signal: Int, command_word: String) -> CommandFailure:
+    {
+        status = signal.signal_status(),
+        message = error_message(
+            "the C compiler was ended by signal ${signal}",
+            "try again, or name another C compiler with blorp ${command_word} --cc PATH"
+        )
+    }
+
+
+-- The program blorp just linked did not start. A temporary directory on a
+-- filesystem mounted noexec stops it, which the user can see to; anything else
+-- is blorp's fault.
+private pure func start_failure(error: RunError, command_word: String) -> CommandFailure:
+    help = match error:
+        LaunchFailed(_) | NotExecutable:
+            "if ${TEMPORARY_PARENT} is mounted noexec, blorp ${command_word} cannot start programs from it"
+        _:
+            REPORT_HELP
+
+    {
+        status = EXIT_INTERNAL,
+        message = error_message("could not start the program: ${error}", help)
+    }
+
+
+-- The temporary directory's whole use: write the C, link it, start the program.
+-- The C compiler runs on this terminal, as the program does. Ctrl-C then ends it
+-- and returns here, so that the temporary directory is removed, and it means what
+-- Ctrl-C in the program means.
+private func link_and_start(
+    launch: Launch,
+    c_compiler: Path,
+    generated: GeneratedProgram,
+    directory: Path
+) -> Result[RunExit, CommandFailure]:
+    command_word = launch.command_word
+    c_file ?= file_in(directory, C_FILE)
+    binary ?= file_in(directory, BINARY_FILE)
+
+    _ ?= c_file
+        .write_text(generated.c_source)
+        .map_err(
+            pure func(error: WriteError) -> CommandFailure: {
+                status = EXIT_PATH,
+                message = error_message(
+                    "could not write ${c_file}: ${error}",
+                    "make ${TEMPORARY_PARENT} writable"
+                )
+            }
+        )
+
+    arguments = link_arguments(
+        c_file,
+        binary,
+        launch.release,
+        launch.memory_diagnostics,
+        platform_link_arguments(host_system(), generated.links)
+    )
+
+    linked ?= run(terminal_command(c_compiler, arguments)).map_err(
+        pure func(error: RunError) -> CommandFailure: c_compiler_missing(
+            "${c_compiler}",
+            "${error}",
+            command_word
+        )
+    )
+
+    match linked:
+        Exited(0):
+            run({ terminal_command(binary, launch.arguments) | environment = launch.environment }).map_err(
+                pure func(error: RunError) -> CommandFailure: error.start_failure(command_word)
+            )
+        -- The C compiler's own diagnostics are on the terminal already.
+        Exited(_):
+            Err(REJECTED_C)
+        Signaled(signal):
+            if signal == INTERRUPT_SIGNAL:
+                Ok(linked)
+            else:
+                Err(c_compiler_stopped(signal, command_word))
+        -- blorp starts no task here, so Cancelled is unreachable.
+        Cancelled:
+            Err(c_compiler_stopped(KILL_SIGNAL, command_word))
+
+
+-- Finds the C compiler first, so that a missing one makes no directory.
+private func linked_and_started(
+    launch: Launch,
+    generated: GeneratedProgram
+) -> Result[RunExit, CommandFailure]:
+    c_compiler ?= c_compiler_path(launch.c_compiler, launch.command_word)
+
+    parent ?= TEMPORARY_PARENT
+        .to_path()
+        .map_err(invalid_path)
+
+    with_temporary_directory(
+        parent,
+        "blorp-${launch.command_word}-",
+        func(directory: Path): launch.link_and_start(c_compiler, generated, directory),
+        directory_failure
+    )
+
+
+-- The status blorp returns after Ctrl-C when SIGINT itself cannot end it, as a
+-- shell reports it.
+private INTERRUPTED_STATUS: Int = 130
+
+
+-- Runs what loading gave, and returns blorp's status. `outcome` says what the
+-- program's end means for the command. It acts only after the directory is gone:
+-- Ctrl-C ends blorp last.
+func launch_loaded(
+    loaded: Result[LoadedProgram, LoadFailure],
+    launch: Launch,
+    outcome: pure (RunExit) -> Result[RunOutcome, CommandFailure]
+) -> Int:
+    match loaded:
+        Err(failure):
+            failure.sources.report_failure(failure.diagnostic.singleton_diagnostic())
+        Ok(program):
+            match program.program.generate_program_with_release(launch.release):
+                Err(errors):
+                    program.sources.report_failure(errors)
+                Ok(generated):
+                    match (
+                        launch
+                            .linked_and_started(generated)
+                            .and_then(outcome)
+                    ):
+                        Err(failure):
+                            print_error(failure.message)
+                            failure.status
+                        Ok(ExitWith(status)):
+                            status
+                        Ok(Interrupted):
+                            exit_interrupted()
+                            INTERRUPTED_STATUS
