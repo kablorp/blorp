@@ -17,6 +17,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +26,7 @@
 
 enum { DRIVER_FAILED = 99, ALARM_SECONDS = 30, LINE_MOST = 256 };
 
-/* The program's process group, once it has one: the alarm's handler reads it. */
+/* The program's process group, from its start to its end: the alarm's handler reads it. */
 static volatile sig_atomic_t program_group = 0;
 
 static void fail(const char *what) {
@@ -81,8 +82,11 @@ int main(int argc, char **argv) {
     const int ignore_interrupts = step != NULL && strcmp(step, "ignore") == 0;
     if (ignore_interrupts) step = strtok(NULL, ",");
 
-    int input[2], output[2];
-    if (pipe(input) != 0 || pipe(output) != 0) fail("pipe");
+    /* `started` closes as the program execs, so reading its end waits until the program leads its group. Only the child
+     * calls setpgid: when the parent did too, Darwin returned EPERM to whichever lost the race, about once in 4,000. */
+    int input[2], output[2], started[2];
+    if (pipe(input) != 0 || pipe(output) != 0 || pipe(started) != 0) fail("pipe");
+    if (fcntl(started[1], F_SETFD, FD_CLOEXEC) != 0) fail("fcntl");
     const pid_t child = fork();
     if (child < 0) fail("fork");
     if (child == 0) {
@@ -91,12 +95,13 @@ int main(int argc, char **argv) {
         close(input[1]);
         close(output[0]);
         close(output[1]);
+        close(started[0]);
         start_program(ignore_interrupts, argv + 2);
     }
+    if (close(input[0]) != 0 || close(output[1]) != 0 || close(started[1]) != 0) fail("close");
     program_group = (sig_atomic_t)child;
-    /* Also here, so the group exists before any step signals it, whichever process runs first. */
-    if (setpgid(child, child) != 0 && errno != EACCES) fail("setpgid");
-    if (close(input[0]) != 0 || close(output[1]) != 0) fail("close");
+    char none;
+    if (read(started[0], &none, 1) != 0) fail("wait for the program to start");
     FILE *const from_program = fdopen(output[0], "r");
     if (from_program == NULL) fail("fdopen");
 
