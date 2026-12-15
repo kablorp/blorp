@@ -1,0 +1,239 @@
+-- End-to-end cases for termination (NETWORKING_PLAN.md, section 4).
+-- fixtures/termination/signals.c starts fixtures/termination/wait.brp, which
+-- never enters a terminal scope, with standard input and output on pipes and
+-- signals it by steps. fixtures/first/pty_peer.c starts
+-- fixtures/termination/terminal_scopes.brp on a terminal it opens, signals it,
+-- and requires the terminal's settings as they were. Each waits for termination
+-- as its mode says, and the two end a second signal differently.
+-- fixtures/termination/no_wait.brp never waits, so it shows what a program
+-- without the call does. Each driver prints what the program wrote and how it
+-- ended. A program that returns writes a strict report that must balance, at
+-- any count since how many lines it reads depends on how its input arrives;
+-- one a signal ends writes none.
+import:
+    test: TestSuite
+    ../driver/harness:
+        CCompiler,
+        CompileCeiling,
+        Program,
+        ProgramBinaries,
+        build_c_side,
+        build_program,
+        fixture_program,
+        isolated,
+        reported,
+        run_expecting,
+        strict_leak_check
+    ../driver/reports: verify_accounting
+
+
+private RUN_TIMEOUT_MS: Int = 30000
+
+
+private SIGNALS_SOURCE: String = "blorp/test/test_compile/fixtures/termination/signals.c"
+private PTY_PEER_SOURCE: String = "blorp/test/test_compile/fixtures/first/pty_peer.c"
+
+
+-- Each ceiling is the compile's measured cost plus 15%.
+private WAIT_CEILING: CompileCeiling = { allocations = 212169 }
+private TERMINAL_SCOPES_CEILING: CompileCeiling = { allocations = 152285 }
+private NO_WAIT_CEILING: CompileCeiling = { allocations = 93416 }
+
+
+-- What starts a program and signals it, in each of its cases.
+union Driver:
+    -- signals.c, with the program's standard input and output on pipes.
+    Signals
+    -- pty_peer.c, with the program on a terminal it opens.
+    OnTerminal
+
+
+-- One run of a program through its driver.
+record SignalCase {
+    -- What the driver does: signals.c's steps, or the pty_peer.c mode that
+    -- names them.
+    steps: String,
+    -- The program's mode.
+    mode: String,
+    -- What the driver prints.
+    stdout: String,
+    -- Whether the program returns, so its strict run writes a report. A signal
+    -- ends it otherwise.
+    returns: Bool
+}
+
+
+private RETURNED: String = "READY\nstopped\nexit 0\n"
+
+
+-- The waiting program's cases, on pipes: SIGTERM and SIGINT each end the wait,
+-- a second signal ends the process by that signal through termination's own
+-- ending, one that came before the wait is remembered, a SIGINT ignored at the
+-- start stays ignored, and Ctrl-C while terminal.run runs a child reaches only
+-- the child.
+private WAIT_CASES: List[SignalCase] = [
+    { steps = "read,TERM", mode = "wait", stdout = RETURNED, returns = True },
+    { steps = "read,INT", mode = "wait", stdout = RETURNED, returns = True },
+    {
+        steps = "read,TERM,read,TERM",
+        mode = "wait",
+        stdout = "READY\nstopped\nsignal 15\n",
+        returns = False
+    },
+    {
+        steps = "read,INT,read,INT",
+        mode = "wait",
+        stdout = "READY\nstopped\nsignal 2\n",
+        returns = False
+    },
+    { steps = "read,TERM,line", mode = "early", stdout = RETURNED, returns = True },
+    { steps = "ignore,read,INT,TERM", mode = "wait", stdout = RETURNED, returns = True },
+    {
+        steps = "read,group",
+        mode = "run",
+        stdout = "READY\nrun: signal 2\nTimeout\nexit 0\n",
+        returns = True
+    }
+]
+
+
+-- The terminal scopes' cases, on a terminal: a scope gives the terminal back as
+-- it leaves after the first signal, and a second signal gives back a terminal a
+-- scope holds, through the terminal's ending, whether the scope entered before
+-- the first signal or after.
+private TERMINAL_SCOPES_CASES: List[SignalCase] = [
+    { steps = "terminate", mode = "scope", stdout = "stopped\n", returns = True },
+    { steps = "terminate_twice", mode = "held", stdout = "stopped\nsignal 15\n", returns = False },
+    { steps = "terminate_twice", mode = "after", stdout = "entered\nsignal 15\n", returns = False }
+]
+
+
+-- Without the call, SIGTERM and SIGINT end the program as they would any other.
+private NO_WAIT_CASES: List[SignalCase] = [
+    { steps = "read,TERM", mode = "-", stdout = "READY\nsignal 15\n", returns = False },
+    { steps = "read,INT", mode = "-", stdout = "READY\nsignal 2\n", returns = False }
+]
+
+
+private func run_case(
+    driver: Driver,
+    driver_binary: String,
+    binary: String,
+    strict: Bool,
+    case: SignalCase
+) -> Result[Void, String]:
+    arguments = match driver:
+        Signals: [case.steps, binary, case.mode]
+        -- pty_peer makes its gate, which the terminate modes never open.
+        OnTerminal: [case.steps, "${driver_binary}_gate.fifo", binary, case.mode]
+
+    name = "${binary}.${case.mode}.${case.steps}"
+    started ?= isolated(driver_binary, arguments)
+
+    environment = if strict:
+        strict_leak_check()
+    else:
+        started.environment
+
+    ran ?= run_expecting(name, { started | environment = environment }, RUN_TIMEOUT_MS, 0)
+
+    _: Void ?= if strict.and(case.returns):
+        verify_accounting(ran.stderr, True).map_err(pure func(error: String): "${name}: ${error}")
+    else if ran.stderr == "":
+        Ok(void)
+    else:
+        Err("${name}: expected no stderr; got ${ran.stderr}")
+
+    if ran.stdout == case.stdout:
+        Ok(void)
+    else:
+        Err("${name}: expected stdout ${case.stdout}; got ${ran.stdout}")
+
+
+-- Builds `driver` and `program`, then runs each case on the program's normal
+-- binary and then its strict one, until one fails.
+private func verify_cases(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program,
+    driver: Driver,
+    cases: List[SignalCase]
+) -> Result[Void, String]:
+    source = match driver:
+        Signals: SIGNALS_SOURCE
+        OnTerminal: PTY_PEER_SOURCE
+
+    driver_binary ?= build_c_side(c_compiler, work_directory, source, "${program.name}_driver")
+    binaries: ProgramBinaries ?= build_program(compiler, c_compiler, work_directory, program)
+    var outcome: Result[Void, String] = Ok(void)
+
+    for case in cases:
+        match outcome:
+            Ok(_):
+                outcome = run_case(driver, driver_binary, binaries.normal, False, case)
+
+                match outcome:
+                    Ok(_): outcome = run_case(driver, driver_binary, binaries.strict, True, case)
+                    Err(_): void
+            Err(_):
+                void
+
+    outcome
+
+
+pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
+    {
+        description = "Blorp termination",
+        tests = [
+            (
+                "wait_for_termination returns at SIGTERM and at SIGINT and remembers one before the call, a second ends the process by that signal, an ignored SIGINT stays ignored, and Ctrl-C during terminal.run reaches only the child",
+                func(): reported(
+                    verify_cases(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        fixture_program("termination_wait", "termination/wait", WAIT_CEILING, []),
+                        Signals,
+                        WAIT_CASES
+                    )
+                )
+            ),
+            (
+                "a terminal scope gives the terminal back as it leaves after the first signal, and a second signal gives back a terminal a scope holds, entered before the first signal or after",
+                func(): reported(
+                    verify_cases(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        fixture_program(
+                            "termination_terminal_scopes",
+                            "termination/terminal_scopes",
+                            TERMINAL_SCOPES_CEILING,
+                            []
+                        ),
+                        OnTerminal,
+                        TERMINAL_SCOPES_CASES
+                    )
+                )
+            ),
+            (
+                "a program that never waits for termination ends at SIGTERM and at SIGINT",
+                func(): reported(
+                    verify_cases(
+                        compiler,
+                        c_compiler,
+                        work_directory,
+                        fixture_program(
+                            "termination_no_wait",
+                            "termination/no_wait",
+                            NO_WAIT_CEILING,
+                            []
+                        ),
+                        Signals,
+                        NO_WAIT_CASES
+                    )
+                )
+            )
+        ]
+    }

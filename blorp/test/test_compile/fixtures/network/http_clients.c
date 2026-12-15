@@ -1,5 +1,5 @@
 /* The clients of network/http_server's e2e case (test/test_compile/network.brp). It starts fixtures/network/http_server
- * with its standard input and error on pipes, reads the `port N` line the server writes to standard error, and checks
+ * with its standard error on a pipe and SIGTERM at its default, reads the `port N` line the server writes to standard error, and checks
  * in turn, each on connections of its own and each against the raw bytes of the replies:
  *
  *   get           a GET is answered 200 with the program's answer;
@@ -11,8 +11,8 @@
  *   malformed     a malformed request line is answered 400, the connection closes, and the server reports the rejection;
  *   idle          a connection that sends nothing is closed, with no response;
  *   clean close   clients that close after one reply leave the server serving the next;
- *   closing       once the server reports that it is answering a request for SLOW_PATH, a line on its standard input
- *                 cancels its serve, and that request is answered with `connection: close`, and the connection closes.
+ *   closing       once the server reports that it is answering a request for SLOW_PATH, SIGTERM cancels its serve,
+ *                 and that request is answered with `connection: close`, and the connection closes.
  *
  * Then it requires that the server returns 0, and copies whatever else the server writes to standard error to its own,
  * for the e2e case to check: nothing, or a strict run's leak report. It prints one line per check and exits 0, or
@@ -327,27 +327,22 @@ static void clean_close_check(void) {
     printf("clean close: clients that closed after one reply left the server serving the next\n");
 }
 
-/* Writes the line that ends the server's other first: branch, and closes its standard input. */
-static void send_stop(int input) {
-    if (write(input, "stop\n", 5) != 5) fail("write the server's stop line");
-    if (close(input) != 0) fail("close the server's standard input");
-}
-
-static void closing_check(int input) {
+static void closing_check(void) {
     const int client = connected();
     struct reader reader;
     start_reading(&reader, client);
     send_text(client, "GET " SLOW_PATH " HTTP/1.1\r\n" HOST_LINE "\r\n");
     expect_report("closing", "answering slowly");
-    send_stop(input);
+    /* Ends the server's other first: branch, which cancels its serve. */
+    if (kill(server, SIGTERM) != 0) fail("send the server SIGTERM");
     struct reply reply;
     take_reply(&reader, &reply, "closing");
     if (strcmp(reply.status, OK_STATUS) != 0) fail_expecting("closing", OK_STATUS, reply.status);
     if (!reply.closing) fail_expecting("closing", "connection: close", "a reply without it");
     expect_close(&reader, "closing");
     close_client(client);
-    printf("closing: a request being answered when the serve was cancelled was answered with connection: close, "
-           "and the connection closed\n");
+    printf("closing: a request being answered at SIGTERM was answered with connection: close, and the connection "
+           "closed\n");
 }
 
 /* Copies the rest of the server's standard error to ours, until the server closes it. */
@@ -387,22 +382,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "http_clients: usage: http_clients SERVER [ARGUMENTS...]\n");
         return CLIENTS_FAILED;
     }
-    /* A server that has gone makes the stop line's write fail with EPIPE, which fail reports, rather than end us. */
+    /* A server that has gone makes a send fail with EPIPE, which fail reports, rather than end us. */
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) fail("ignore SIGPIPE");
-    int input[2], pipes[2];
-    if (pipe(input) != 0 || pipe(pipes) != 0) fail("pipe");
+    int pipes[2];
+    if (pipe(pipes) != 0) fail("pipe");
     server = fork();
     if (server < 0) fail("fork");
     if (server == 0) {
-        if (dup2(input[0], STDIN_FILENO) < 0 || dup2(pipes[1], STDERR_FILENO) < 0) _exit(CLIENTS_FAILED);
-        close(input[0]);
-        close(input[1]);
+        /* The server's handler installs itself only over the default, which this run may not have inherited. */
+        if (signal(SIGTERM, SIG_DFL) == SIG_ERR || dup2(pipes[1], STDERR_FILENO) < 0) _exit(CLIENTS_FAILED);
         close(pipes[0]);
         close(pipes[1]);
         execv(argv[1], argv + 1);
         _exit(CLIENTS_FAILED);
     }
-    if (close(input[0]) != 0 || close(pipes[1]) != 0) fail("close");
+    if (close(pipes[1]) != 0) fail("close");
     errors = pipes[0];
 
     memset(&address, 0, sizeof address);
@@ -419,7 +413,7 @@ int main(int argc, char **argv) {
     malformed_check();
     idle_check();
     clean_close_check();
-    closing_check(input[1]);
+    closing_check();
 
     copy_rest();
     int status = 0;
@@ -427,7 +421,7 @@ int main(int argc, char **argv) {
         if (errno != EINTR) fail("waitpid");
     server = -1;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        fail_because("the server did not return 0 once its serve was cancelled");
-    printf("the server returned once its serve was cancelled\n");
+        fail_because("the server did not return 0 at SIGTERM");
+    printf("the server returned 0 at SIGTERM, once it had drained\n");
     return 0;
 }

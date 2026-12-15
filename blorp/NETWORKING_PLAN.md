@@ -10,9 +10,9 @@ connection on 2026-12-10, so landing 8 does not come before N5
 answered a proposal for receive helpers ("Reviews"). N1 and N2 are done
 ("Landings"). `serve` and `serve_at` came early, with admission by `limit`
 only, and were rebuilt on 5g's callback path ("N3, early", now N3a). N5's
-HTTP server followed, all but the response's `date` ("N5's results"). Next:
-N3b, the rest of N3, which waits for 5k's designation of `serve` (NW4 (a)),
-and N4, which 5e's landing unblocked.
+HTTP server followed, all but the response's `date` ("N5's results"), and
+then N4's `wait_for_termination` ("N4's results"). Next: N3b, the rest of
+N3, which waits for 5k's designation of `serve` (NW4 (a)).
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -688,7 +688,8 @@ func wait_for_termination() -> Void
   its handlers only over a default disposition. A server that a
   non-interactive shell starts in the background, with SIGINT ignored, is
   not stopped by SIGINT.
-- **The wait** is a `Cancellable` job on the pipe. It returns at once if a
+- **The wait** is a cancellable job on the pipe, of a kind whose withdrawn
+  job succeeds (`CancellableWait`, "N4's results"). It returns at once if a
   signal came before the call. A cancelled wait leaves the record for a
   later call.
 - **`process.run`.** Its counted swap ignores SIGINT while a child holds
@@ -1566,6 +1567,9 @@ AGENTS.md, passing one stops the landing for a growth audit.
   case moved from N3b.
 - **N5's test ceiling,** coordinator correction (2026-12-14): +500 to +568,
   for the closing case moved from N3b.
+- **N4's test ceiling** (Keith, 2026-12-14): +380 to +690, for the C
+  signal driver, since no harness run can signal a running program, the pty
+  cases and the fixture without a terminal scope ("N4's results").
 
 N3's estimate is set from 5g's: +470 production lines for `concurrently`,
 whose native goes through the same phases.
@@ -1691,6 +1695,103 @@ importers:
   parallel clients all got 200, in 2.73 s.
 - **Bite:** with `respond` always closing, the e2e keep-alive check fails;
   with it never closing, the closing check fails.
+
+**N4's results** (2026-12-14): `termination.brp`'s `wait_for_termination`,
+on `ba910b98b`.
+- **The handler** is §4's: installed at start, beside the clock's origin,
+  only in a program that calls the native, and only over a default
+  disposition. The first signal is recorded and writes one byte; a second,
+  or any signal in a forked child before its `exec`, ends the process.
+  - **The ending is chosen at emit time:** a program that selects the
+    terminal's entry fragment ends through `blorp_terminal_on_end`, which
+    gives a held terminal back and acts by default otherwise, and any other
+    program acts by default itself (`termination_ending_runtime`). No weak
+    symbol, hook or name test is involved.
+  - **The byte stays in the pipe,** and the record is never cleared, so every
+    later wait returns at once.
+  - **A pipe that cannot be made at start** installs no handler, and every
+    wait fails with its errno, as every clock reading does when the origin
+    could not be read.
+- **One new job kind, `CancellableWait`.** §4 calls the wait `Cancellable`,
+  but a `Cancellable` job that a cancel withdraws before its helper takes it
+  stops the program ("a withdrawable job ended its wait with an unexpected
+  outcome"), since only console reads, which have a reply for it, were
+  `Cancellable`. A server whose `serve_at` fails at once while the wait is
+  handed reaches that. `CancellableWait` is a `Cancellable` body whose call
+  answers a withdrawn job by succeeding, as the body does when it sees the
+  cancel.
+- **§3's claims hold, with no change to `terminal.brp` or `process.brp`.**
+  One parenthetical in the brief was wrong: raw mode keeps `ISIG`, so Ctrl-C
+  in a scope is SIGINT, not a byte. The handler covers it as §4 says.
+- **The HTTP e2e server now drains on SIGTERM:** it races
+  `Ok(wait_for_termination())` against its listener, and the clients send
+  SIGTERM instead of a stdin line, so the closing check reads
+  `connection: close` and the server returns 0 with its strict report
+  balanced. The fixture compiles with 702,647 allocations, so
+  `HTTP_SERVER_CEILING`, the measurement plus 15%, is 808,045, where it was
+  821,234.
+- **A known limit,** recorded in the runtime's header: a second SIGINT is
+  lost when `process.run`, on another thread, swaps in SIG_IGN between the
+  ending's SIG_DFL and its raise. The terminal's `act_by_default` has the
+  same window, and a handler cannot take the fork lock. SIGTERM is not
+  affected.
+- **Lines,** against `ba910b98b`: production +224, against the ceiling of
+  250; tests +690, against 380 ("Ceilings"); docs +155 with this record.
+  - **The tests' growth** is the e2e coverage the plan's "Testing" lists:
+    `signals.c` (137 lines), a C driver that starts a program in a process
+    group of its own and signals it by steps, since no harness run can
+    signal a running program; the programs it drives, `wait.brp` (94),
+    which never enters a terminal scope, so its second signal ends it
+    through termination's own ending, as a server's does, and `no_wait.brp`
+    (15); `terminal_scopes.brp` (79), whose scopes `pty_peer.c` drives on a
+    terminal; the suite (239); `pty_peer.c`'s terminate modes and settings
+    check (+32); the probe's withdrawn wait and forked child (+43); and the
+    component tests (+86). The C side's build moved from
+    `network.brp` into the harness as `build_c_side`, which `jobs.brp` uses
+    too (net -23), and the HTTP case's switch to SIGTERM is -12.
+- **Cost** (`self-compile-cost`, 3 rounds, `ba910b98b` against the
+  candidate): fixed-input allocations +0.0000% and retired instructions
+  -0.0501%, with the compiler's C identical; own source, allocations
+  +0.0601% and instructions +0.0983%.
+- **C:** every e2e fixture that compiled at `ba910b98b` emits identical C
+  but two: `lookup_errors/append_modules`, which compiles the compiler's
+  `SystemOperation`, and `network/http_server`, whose source changed. A
+  hello world, `concurrently_only`, `network/server.brp` and
+  `first/terminal_first` hash as before.
+- **Tests:**
+  - `termination`'s e2e suite: SIGTERM and SIGINT each end the wait, a
+    second of either ends the process by it, one before the call is
+    remembered, a SIGINT ignored at start stays ignored, Ctrl-C to the
+    process group while `terminal.run` runs a child ends only the child and
+    is not recorded (a later wait loses to a timeout), all in a program
+    without a terminal scope; in a program with one, on a pty, a scope
+    gives the terminal back as it leaves after the first SIGTERM, and a
+    second gives back a held terminal, the scope entered before the first
+    signal or after; and a program without the call ends at either signal;
+  - the HTTP server's drain on SIGTERM, above;
+  - in the system job probe, a withdrawn wait returns, and SIGTERM ends a
+    child forked before its `exec` by the default action, unrecorded and
+    with the pipe empty;
+  - the `Requires(Process)` row, its label, the library audit, and an emit
+    test that a program without the call has no start and no fragment.
+- **Bites,** each reverted: without the `getpid` guard, the forked child
+  case fails; installing over any disposition fails the ignored-SIGINT case;
+  clearing the record as the wait returns fails the second-signal case;
+  ending by default when a scope can hold the terminal fails the held-scope
+  pty case on its settings; dropping the default ending's SIG_DFL step
+  fails the second-SIGTERM case, since the raise enters the handler again
+  until the stack overflows and the program ends by SIGSEGV; and a
+  withdrawn wait answered as `Cancellable`'s fails the probe's withdrawn
+  wait.
+- **Live check:** the coordinator's `hello_server.brp`, raced against the
+  wait under `blorp run` on a free port, answered a GET, answered a `/slow`
+  request in flight at SIGTERM with `connection: close`, and returned 0;
+  two Ctrl-Cs to its process group ended it by SIGINT.
+- **Linux:** the drivers, the HTTP clients and the generated C of the
+  termination fixtures and the HTTP server build under GCC 15 and clang 21
+  at `-O0`, `-O2` and `-O3`, and every termination case, `terminal_first`'s
+  pty cases and the HTTP clients pass in the arm64 CI image. The SIG_DFL
+  bite ends the program by SIGSEGV there too.
 
 **N2's results** (2026-12-10):
 - **Lines:**

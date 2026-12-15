@@ -523,10 +523,13 @@ done.
     2026-12-14). It must not serve untrusted clients until `own` stops
     copying a loop-carried buffer, which makes a chunked body in many small
     parts quadratic (the plan's N5 record).
-  - **Next:** N4 (`termination`), which 5e's landing unblocked; N3b:
-    `connection_ceiling` and the ceiling, the fallible fiber create, the
-    capture diagnostic, and the free-port tests, which wait for 5k's
-    designation of `serve` (NW4 (a)); and the rest of N5, the date.
+  - **N4 done:** `termination`'s `wait_for_termination`, one handler for
+    SIGTERM and SIGINT that composes with the terminal's ("Add termination:
+    wait_for_termination for SIGTERM and SIGINT", 2026-12-14). The HTTP e2e
+    server now drains on SIGTERM (the plan's N4 record).
+  - **Next:** N3b: `connection_ceiling` and the ceiling, the fallible fiber
+    create, the capture diagnostic, and the free-port tests, which wait for
+    5k's designation of `serve` (NW4 (a)); and the rest of N5, the date.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.

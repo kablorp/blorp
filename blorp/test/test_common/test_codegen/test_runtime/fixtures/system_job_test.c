@@ -11,6 +11,8 @@
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
  *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
+ *   system_job_test withdrawn_termination_wait checks that a termination wait a cancel withdraws returns
+ *   system_job_test termination_fork_before_exec checks that a child forked before its exec dies by SIGTERM, unrecorded
  * Every thread the runtime starts is a helper, counted as it starts. While `fail_starts` is set none starts, and while
  * `cancel_at_start` is set the next start first cancels its helper's job. */
 #define _POSIX_C_SOURCE 200809L
@@ -716,6 +718,34 @@ static void withdrawn_run(void *argument) {
     blorp_list_drop_0_s(empty);
     blorp_string_release(program);
 }
+/* Without blorp_termination_start the wait has no pipe, so a body that ran would fail with EBADF. */
+static void withdrawn_termination_wait(void *argument) {
+    (void)argument;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_termination_wait_call(&error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+}
+
+/* ---- termination's handler in a child forked before its exec (NETWORKING_PLAN.md, section 4) ------------------- */
+
+/* The child inherits the handler, the record and the pipe. Its SIGTERM must end it by the default action, and must
+   neither be recorded nor write the pipe that wakes the parent's wait. */
+static int termination_fork_before_exec(void) {
+    blorp_termination_start();
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        (void)raise(SIGTERM);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    char byte = 0;
+    assert(atomic_load(&blorp_termination_record) == 0);
+    assert(read(blorp_termination_pipe[0], &byte, 1) < 0 && errno == EAGAIN);
+    return blorp_memory_finish(0);
+}
 
 static void launch_when_cancelled_starts_no_helper(void *argument) {
     (void)argument;
@@ -988,6 +1018,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "withdrawn_next_lines_empty") == 0) return on_a_fiber(withdrawn_next_lines_empty);
     if (argc == 2 && strcmp(argv[1], "withdrawn_capture_command") == 0) return on_a_fiber(withdrawn_capture_command);
     if (argc == 2 && strcmp(argv[1], "withdrawn_run") == 0) return on_a_fiber(withdrawn_run);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_termination_wait") == 0) return on_a_fiber(withdrawn_termination_wait);
+    if (argc == 2 && strcmp(argv[1], "termination_fork_before_exec") == 0) return termination_fork_before_exec();
     if (argc == 2 && strcmp(argv[1], "launch_when_cancelled_starts_no_helper") == 0)
         return on_a_fiber(launch_when_cancelled_starts_no_helper);
     if (argc == 2 && strcmp(argv[1], "cancelled_send") == 0) return on_a_fiber(cancelled_send);

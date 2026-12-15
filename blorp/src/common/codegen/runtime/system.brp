@@ -51,7 +51,8 @@ import:
             TcpDiscardInput,
             TcpLocalPort,
             TcpPeerAddress,
-            TcpPeerPort
+            TcpPeerPort,
+            TerminationWait
         )
     ./clock: CLOCK_ELAPSED_RUNTIME, CLOCK_HELPERS_RUNTIME, CLOCK_SLEEP_RUNTIME
     ./console:
@@ -126,6 +127,7 @@ import:
         TERMINAL_LEAVE_RUNTIME,
         TERMINAL_SIZE_RUNTIME,
         TERMINAL_STATE_RUNTIME
+    ./termination: TERMINATION_RUNTIME
 
 
 -- The working directory, failing with an Int code of the shared fs protocol
@@ -242,6 +244,7 @@ pure func system_symbol(operation: SystemOperation) -> String:
         TcpLocalPort: "blorp_tcp_local_port"
         TcpPeerAddress: "blorp_tcp_peer_address"
         TcpPeerPort: "blorp_tcp_peer_port"
+        TerminationWait: "blorp_termination_wait"
 
 
 -- How a system operation's call runs on a fiber (FIBERS_PLAN.md, "The C
@@ -299,8 +302,14 @@ fixed union LaunchCancelledReply:
 union UncappedJob:
     Unbounded -- may wait without bound, and runs to its end
     -- Its body, which waits beside the cancel, is this C function, defined beside
-    -- its native in the fragment every program that calls it emits.
+    -- its native in the fragment every program that calls it emits. Only a
+    -- console read is one, whose call answers a withdrawn job with ConsoleRead's
+    -- reply.
     Cancellable(String)
+    -- A Cancellable body whose native succeeds with no payload, as its body does
+    -- when it sees the cancel, so the call answers a withdrawn job by
+    -- succeeding: termination.wait's.
+    CancellableWait(String)
     -- capture_command and run: cancellable while waiting, and start
     -- nothing once cancelled, returning the reply LaunchCancelledReply names.
     Launch(String, LaunchCancelledReply)
@@ -344,6 +353,9 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
         TerminalReadInput:
             Blocking(Uncapped(Cancellable("blorp_terminal_read_input_cancellable")))
+        -- Waits for the termination pipe beside the cancel, so it can lose a race.
+        TerminationWait:
+            Blocking(Uncapped(CancellableWait("blorp_termination_wait_cancellable")))
         -- Process launches: cancellable while waiting, and start nothing once cancelled.
         ProcessCaptureCommand:
             Blocking(
@@ -444,7 +456,7 @@ pure func console_use(operation: SystemOperation) -> ConsoleUse:
             NotConsoleUser
         TcpListen | TcpClose | TcpConnect | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
             NotConsoleUser
-        TcpPeerAddress | TcpPeerPort:
+        TcpPeerAddress | TcpPeerPort | TerminationWait:
             NotConsoleUser
 
 
@@ -469,7 +481,7 @@ pure func call_returns(operation: SystemOperation) -> Bool:
             True
         TcpListen | TcpClose | TcpConnect | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
             True
-        TcpPeerAddress | TcpPeerPort:
+        TcpPeerAddress | TcpPeerPort | TerminationWait:
             True
 
 
@@ -816,6 +828,14 @@ pure func system_runtime(operation: SystemOperation, lists: NativeListTypes) -> 
             { fragment = TCP_PEER_ADDRESS_RUNTIME, shared = TCP_SHARED }
         TcpPeerPort:
             { fragment = TCP_PEER_PORT_RUNTIME, shared = TCP_SHARED }
+        -- The wake pipe comes from the process helpers, and the wait selects as
+        -- the console's reads do. The ending its handler calls comes before it
+        -- (termination.brp).
+        TerminationWait:
+            {
+                fragment = TERMINATION_RUNTIME,
+                shared = [FsHelpers, ProcessHelpers, ClockHelpers, WaitOutcomes, Readiness]
+            }
 
 
 -- The C of `bodies`, the file reads' job bodies a program with fiber blocks

@@ -2383,6 +2383,39 @@ and written by `"${moment}"`. There is no wall clock yet. The
 [standard library reference](standard_library/README.md#time) lists the types
 and rules.
 
+#### Termination
+
+`termination`'s `wait_for_termination()` returns once the process is asked to
+stop: SIGTERM, as a supervisor such as systemd or Docker sends, or SIGINT, as
+Ctrl-C sends. Race it in a `first:` block against the work it stops, and that
+work is cancelled and allowed to finish:
+
+```blorp
+import:
+    first: First
+    termination: wait_for_termination
+    time: seconds, sleep
+func main() -> Int:
+    allow Process, Clock:
+        outcome = first:
+            wait_for_termination()
+            sleep(seconds(3600))
+        0
+```
+
+This returns 0 at the first SIGTERM or Ctrl-C. A signal that came before the
+call counts, so the call returns at once. The call also returns when its task
+is cancelled, as when another branch of its `first:` finishes first. A second
+signal ends the process at once, by that signal, giving back a terminal a scope
+holds first. The handler is installed as the program starts, only in a program
+that calls `wait_for_termination`, and only over a signal's default: one the
+parent left ignored, as a shell leaves SIGINT for a background job, stays
+ignored. The handler covers the whole program, so a program that waits on only
+some paths, such as a command-line tool with a `serve` command, only records the
+first SIGTERM or Ctrl-C on the others: its other commands need two Ctrl-Cs to
+stop. While `terminal.run` runs a child, Ctrl-C reaches the child and does not
+count. It needs `Process`, as running a program does.
+
 #### Terminal input
 
 `terminal` takes the terminal for a program that reacts to each key as it
@@ -2486,6 +2519,9 @@ Terminal gotchas:
   screen if it was: type `reset`. A second Ctrl-C or Ctrl-Z typed in the
   instant the screen is left can discard the escapes that leave it, with the
   same remedy.
+- A program that calls `wait_for_termination` drains on its first SIGTERM or
+  SIGINT instead of ending, and the terminal comes back as its scope leaves; a
+  second signal gives the terminal back as it ends the process.
 - What the program writes to standard error on the alternate screen leaves
   with it, a fault's message included. Redirect standard error to keep it:
   `./game 2> errors.log`.

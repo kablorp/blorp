@@ -1,0 +1,94 @@
+-- termination's e2e program (test/test_compile/termination.brp), which
+-- fixtures/termination/signals.c starts and signals. It never enters a terminal
+-- scope, so a second signal ends it through termination's own ending, as it
+-- does a server. Its first argument is its mode. Every line it writes is
+-- flushed, for its driver to read.
+--
+--   wait   writes READY, waits for termination, writes `stopped`, then reads a
+--          line, so a second signal can come before it returns;
+--   early  as wait, but reads a line before the wait, which its driver writes
+--          after a signal;
+--   run    runs a shell on this terminal that writes READY and sleeps, writes
+--          how the shell ended, then races a wait against a short timeout.
+import:
+    console/output: flush, print
+    console/read_line: read_line
+    first: First(Finished, Timeout)
+    list: get
+    path: to_path
+    terminal: RunExit(Exited, Signaled, Cancelled), run, terminal_command
+    termination: wait_for_termination
+    time: milliseconds
+
+
+-- Longer than the driver's alarm, so only a signal ends the shell's sleep.
+private SLEEP_SECONDS: Int = 60
+
+
+private func say(line: String) -> Void:
+    print(line)
+    flush()
+
+
+private func read_a_line() -> Void:
+    ignored = read_line()
+    void
+
+
+private func run_a_sleeping_shell() -> String:
+    match "/bin/sh".to_path():
+        Err(error):
+            "path: ${error}"
+        Ok(sh):
+            match run(terminal_command(sh, ["-c", "echo READY; exec sleep ${SLEEP_SECONDS}"])):
+                Ok(Exited(status)): "exit ${status}"
+                Ok(Signaled(number)): "signal ${number}"
+                Ok(Cancelled): "cancelled"
+                Err(error): "run failed: ${error}"
+
+
+private func race_a_wait() -> String:
+    outcome = first:
+        timeout(milliseconds(100))
+        wait_for_termination()
+
+    match outcome:
+        Finished(_): "Finished"
+        Timeout: "Timeout"
+
+
+private func run_mode(mode: String) -> Result[Void, String]:
+    if mode == "wait":
+        say("READY")
+        wait_for_termination()
+        say("stopped")
+        read_a_line()
+        Ok(void)
+    else if mode == "early":
+        say("READY")
+        read_a_line()
+        wait_for_termination()
+        say("stopped")
+        read_a_line()
+        Ok(void)
+    else if mode == "run":
+        say("run: ${run_a_sleeping_shell()}")
+        say(race_a_wait())
+        Ok(void)
+    else:
+        Err("unknown mode ${mode}")
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, Process, Terminal:
+        match arguments.get(1):
+            Some(mode):
+                match run_mode(mode):
+                    Ok(_):
+                        0
+                    Err(message):
+                        say("error: ${message}")
+                        1
+            None:
+                say("usage: wait MODE")
+                2

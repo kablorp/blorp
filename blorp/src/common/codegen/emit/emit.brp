@@ -90,7 +90,7 @@ import:
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span,
-        SystemOperation(ClockElapsed),
+        SystemOperation(ClockElapsed, TerminationWait),
         AudioDirectOperation(AudioPushFrames),
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio)
     ../../utils/results: translated_list
@@ -222,13 +222,14 @@ import:
     ../runtime/string_concat: STRING_APPEND_INT_RUNTIME, STRING_CONCAT_RUNTIME
     ../runtime/system:
         NativeListTypes,
-        SharedFragment(ClockHelpers, ProcessHelpers, SigpipeGuard, StdoutExit),
+        SharedFragment(ClockHelpers, ProcessHelpers, SigpipeGuard, StdoutExit, TerminalEntry),
         SystemRuntime,
         TCP_ACCEPT_SHARED,
         SHARED_FRAGMENTS,
         shared_fragment_runtime,
         system_runtime
     ../runtime/tcp: TCP_ACCEPT_RUNTIME
+    ../runtime/termination: termination_ending_runtime
     ../runtime/thread: THREAD_RUNTIME, THREAD_SIMULATION_RUNTIME
     ../specialize/specialize as specialized:
         CallTarget(
@@ -5030,6 +5031,7 @@ private fixed record RuntimeRequirements {
     thread_pool: Bool,
     fibers: Bool,
     clock_origin: Bool,
+    termination_handler: Bool,
     range_splitter: Bool,
     simulates: Bool,
     accepts_connections: Bool,
@@ -5092,6 +5094,7 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                     )
             ),
         clock_origin = False,
+        termination_handler = False,
         range_splitter = inventory.pool_jobs.any(pure func(job: PoolJob) -> Bool:
             match job:
                 MapJob(_) | FilterJob(_, _): True
@@ -5190,6 +5193,10 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             -- Reading the clock needs its origin taken when the program starts.
             SystemCall(ClockElapsed, _):
                 requirements = { requirements | string_types = True, clock_origin = True }
+            -- Waiting for termination needs its handler installed when the
+            -- program starts, so a signal that comes before the wait counts.
+            SystemCall(TerminationWait, _):
+                requirements = { requirements | string_types = True, termination_handler = True }
             -- Shared system helpers name String storage even when the selected
             -- operation has only Int or byte-list parameters and results.
             SystemCall(_, _):
@@ -6739,6 +6746,8 @@ pure func emit_program(
             )
         )
 
+    var enters_terminal = False
+
     for shared in SHARED_FRAGMENTS:
         requested: Bool = match shared:
             SigpipeGuard: requirements.string_output.or(requirements.string_error_output)
@@ -6759,6 +6768,7 @@ pure func emit_program(
 
         if selected:
             fragments = fragments.append(shared.shared_fragment_runtime())
+            enters_terminal = enters_terminal.or(shared == TerminalEntry)
 
     -- The scheduler, which submits a fiber's blocking natives to the pool, follows
     -- the process helpers the pool calls.
@@ -6792,6 +6802,11 @@ pure func emit_program(
 
     if requirements.string_error_output:
         fragments = fragments.append(STRING_PRINT_ERROR_RUNTIME)
+
+    -- The termination handler ends the process through the terminal's ending
+    -- when a scope can hold the terminal, and its fragment calls the ending.
+    if requirements.termination_handler:
+        fragments = fragments.append(termination_ending_runtime(enters_terminal))
 
     for runtime in system:
         fragments = fragments.append(runtime.fragment)
@@ -6990,6 +7005,13 @@ pure func emit_program(
             else:
                 ""
 
+            -- One that waits for termination installs its handler there, so a
+            -- signal before the wait is remembered.
+            termination_start = if requirements.termination_handler:
+                "blorp_termination_start();"
+            else:
+                ""
+
             -- A program with fiber blocks starts its blocking pool on main,
             -- before any job, recording main's signal mask for its helpers.
             blocking_start = if fiber_blocks:
@@ -6997,7 +7019,7 @@ pure func emit_program(
             else:
                 ""
 
-            start = "blorp_memory_start();${blocking_start}${pool_start}${clock_start}"
+            start = "blorp_memory_start();${blocking_start}${pool_start}${clock_start}${termination_start}"
 
             wrapper = match checked.entrypoint:
                 NoArguments(_, IntegerExitStatus):

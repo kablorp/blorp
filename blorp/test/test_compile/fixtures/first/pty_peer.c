@@ -1,8 +1,12 @@
-/* Portable POSIX PTY peer for lent-resource `first:` E2E tests (test/test_compile/jobs.brp).
+/* Portable POSIX PTY peer for lent-resource `first:` E2E tests (test/test_compile/jobs.brp) and
+ * termination's terminal cases (test/test_compile/termination.brp).
  * Opens a pseudo-terminal (`posix_openpt`), spawns the Blorp test binary as session leader with the
  * PTY slave on STDIN and a pipe on STDOUT (preserving STDERR for strict leak accounting), waits for
  * the child's "READY\n" handshake inside `with_raw_mode`, injects the mode's input/signal stimulus,
- * releases the child via a FIFO gate, and forwards the child's remaining STDOUT verbatim.
+ * releases the child via a FIFO gate, and forwards the child's remaining STDOUT verbatim. The
+ * terminate modes send SIGTERM instead, and once more after the child's next line for
+ * terminate_twice, and release no gate. A child a signal ended is reported as `signal N` on STDOUT,
+ * and the child must leave the terminal's settings as they were before it ran.
  *
  *   pty_peer MODE GATE_FIFO BINARY BINARY_MODE
  */
@@ -22,6 +26,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 enum { PEER_FAILED = 99, ALARM_SECONDS = 30 };
@@ -108,6 +113,14 @@ static void read_line_or_fail(int fd, char *line, size_t capacity, size_t *out_l
     if (out_len != NULL) *out_len = used;
 }
 
+/* terminal_test.c's comparison: PENDIN and FLUSHO are the line's state, not its settings. */
+static int same_settings(const struct termios *left, const struct termios *right) {
+    const tcflag_t line_state = PENDIN | FLUSHO;
+    return left->c_iflag == right->c_iflag && left->c_oflag == right->c_oflag && left->c_cflag == right->c_cflag &&
+           (left->c_lflag & ~line_state) == (right->c_lflag & ~line_state) &&
+           memcmp(left->c_cc, right->c_cc, sizeof left->c_cc) == 0;
+}
+
 static void release_gate(const char *fifo) {
     int fd;
     while ((fd = open(fifo, O_WRONLY)) < 0 && errno == EINTR) {}
@@ -141,6 +154,12 @@ int main(int argc, char **argv) {
     if (grantpt(controller) != 0 || unlockpt(controller) != 0) fail_parent("grantpt/unlockpt", errno);
     const char *const slave_path = ptsname(controller);
     if (slave_path == NULL) fail_parent("ptsname", errno);
+    /* The slave's settings before the child runs. macOS gives the controller none until a slave has been open, and
+       afterwards the controller reads the slave's, as Linux's does from the start. */
+    struct termios before;
+    const int observer = open(slave_path, O_RDWR | O_NOCTTY);
+    if (observer < 0 || tcgetattr(observer, &before) != 0) fail_parent("the terminal's settings", errno);
+    if (close(observer) != 0) fail_parent("close the observer", errno);
 
     int out_pipe[2];
     if (pipe(out_pipe) != 0) fail_parent("pipe", errno);
@@ -182,6 +201,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(mode, "resized") == 0) {
             struct winsize ws = {.ws_row = 40, .ws_col = 120};
             if (ioctl(controller, TIOCSWINSZ, &ws) != 0) fail_parent("TIOCSWINSZ", errno);
+        } else if (strcmp(mode, "terminate") == 0 || strcmp(mode, "terminate_twice") == 0) {
+            if (kill(child, SIGTERM) != 0) fail_parent("SIGTERM", errno);
         } else if (strcmp(mode, "resumed") == 0) {
             if (kill(child, SIGSTOP) != 0) fail_parent("SIGSTOP", errno);
             int stopped = 0;
@@ -192,7 +213,15 @@ int main(int argc, char **argv) {
         } else {
             fail_parent("unknown mode", 0);
         }
-        release_gate(gate);
+        if (strncmp(mode, "terminate", strlen("terminate")) != 0) release_gate(gate);
+    }
+
+    if (strcmp(mode, "terminate_twice") == 0) {
+        char line[128];
+        size_t used = 0;
+        read_line_or_fail(out_pipe[0], line, sizeof line, &used, "child closed stdout before its line after SIGTERM");
+        write_all(STDOUT_FILENO, line, used);
+        if (kill(child, SIGTERM) != 0) fail_parent("second SIGTERM", errno);
     }
 
     if (strcmp(mode, "two_keys") == 0 || strcmp(mode, "split_arrow") == 0) {
@@ -221,12 +250,15 @@ int main(int argc, char **argv) {
     while (waitpid(child, &status, 0) < 0)
         if (errno != EINTR) fail_parent("waitpid", errno);
     child_group = 0;
+    struct termios after;
+    if (tcgetattr(controller, &after) != 0) fail_parent("tcgetattr after", errno);
+    if (!same_settings(&before, &after)) fail_parent("the child left the terminal's settings changed", 0);
     close(controller);
     (void)unlink(gate);
     gate_path = NULL;
     if (WIFSIGNALED(status)) {
-        fprintf(stderr, "pty_peer: child ended with signal %d\n", WTERMSIG(status));
-        return PEER_FAILED;
+        printf("signal %d\n", WTERMSIG(status));
+        return 0;
     }
     return WEXITSTATUS(status);
 }

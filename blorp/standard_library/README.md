@@ -51,6 +51,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `environment` | the current directory | mixed: `get_current_directory` | `Environment` |
 | `process` | running a program and capturing its output | mixed: `capture`, `output` and `find_program` | `Process` |
 | `terminal` | running a program on this terminal, and reading its keys in raw mode | mixed: `run`, `exit_interrupted`, `with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `read_input` and `terminal_size` | `Process` (`run`, `exit_interrupted`), `Terminal` (`with_raw_mode`, `with_alternate_screen`, `with_screen_modes`, `terminal_size`), none (`read_input` uses lent `Terminal`) |
+| `termination` | waiting until this process is asked to stop, by SIGTERM or SIGINT (`wait_for_termination`) | impure | `Process` |
 
 Three things the table does not say:
 
@@ -1430,7 +1431,8 @@ func main() -> Int:
 `serve_at` returns once its task is cancelled and every handler has returned, so
 this program serves until it is stopped. To stop serving, make the call that
 opens the listener, here `serve_at`, a branch of a `first:` block, which cancels
-it when another branch finishes. The
+it when another branch finishes: `termination`'s `wait_for_termination()`
+finishes at SIGTERM or Ctrl-C, as [HTTP servers](#http-servers) shows. The
 `serve_at` call needs `Network` and whatever the handler needs, as a call of the
 handler would. A failed accept never stops the server: one the system expects,
 such as a client that reset before it was accepted, is retried at once, and one
@@ -1814,10 +1816,12 @@ open for the next request when HTTP allows, including a pipelined one.
 ```blorp
 import:
     bytes: String methods
+    first: First(Finished)
     network/http: OK, Response
     network/http_server: DEFAULT_SERVER_SETTINGS, Request, http_handler
     network/ip_address: LOOPBACK_IPV4
-    network/tcp: serve_at
+    network/tcp: ListenError, serve_at
+    termination: wait_for_termination
 
 
 func answer(request: Request) -> Response:
@@ -1825,11 +1829,21 @@ func answer(request: Request) -> Response:
 
 
 func main() -> Int:
-    allow Network, Clock:
-        match serve_at(LOOPBACK_IPV4, 8080, 64, http_handler(DEFAULT_SERVER_SETTINGS, answer)):
-            Ok(_): 0
-            Err(_): 1
+    allow Network, Clock, Process:
+        public = http_handler(DEFAULT_SERVER_SETTINGS, answer)
+
+        outcome: First[Result[Void, ListenError]] = first:
+            Ok(wait_for_termination())
+            serve_at(LOOPBACK_IPV4, 8080, 64, public)
+
+        match outcome:
+            Finished(Err(_)): 1
+            _: 0
 ```
+
+This serves until SIGTERM, as a supervisor sends, or Ctrl-C: either stops the
+serve, which drains as **Stopping** below says, and the program returns 0. A
+second signal ends it at once.
 
 - **A `Request`** holds the `head` (method, target, fields, framing), the whole
   `body` and the `peer`'s address. The handler answers with the whole `Response`:
@@ -1852,7 +1866,8 @@ func main() -> Int:
 - **Closing** finishes sending, then reads what the client still sends for half a
   second, so that the server's reset does not destroy the last response.
 - **Stopping:** make the call that opens the listener, such as `serve_at`, a
-  branch of a `first:` block. Once another branch finishes, a connection that
+  branch of a `first:` block, with `wait_for_termination()` as the other, as
+  above. Once another branch finishes, a connection that
   has read a whole request still gets its answer, with `connection: close`, and
   one waiting for a request, or partway through one, is closed with no answer.
   The branch returns once every handler has.
