@@ -24,9 +24,9 @@ DNS_WITHDRAWN: String = "BLORP_DNS_CANCELLED"
 
 -- After the fs helpers, whose codes it uses, the process helpers, whose fork lock
 -- and private descriptors its pipe takes, the clock's deadline and the readable
--- wait, and the thread's stack rule. Only a program that looks a name up emits
--- it. Its `lookup` is the native in place, and its `_body` the job of a helper,
--- which waits beside its cancel.
+-- wait, and the thread's start. Only a program that looks a name up emits it.
+-- Its `lookup` is the native in place, and its `_body` the job of a helper, which
+-- waits beside its cancel.
 --
 -- - The pipe comes from blorp_process_pipe, which holds the fork lock and sets
 --   close-on-exec before any child can be forked. A child that inherited the
@@ -54,8 +54,6 @@ pure func dns_lookup_runtime(string_list_type: String) -> String:
     |#define EAI_NODATA -5
     |#define EAI_ADDRFAMILY -9
     |#endif
-    |#include <pthread.h>
-    |#include <signal.h>
     |#include <stdatomic.h>
     |#include <sys/socket.h>
     |enum {
@@ -102,32 +100,6 @@ pure func dns_lookup_runtime(string_list_type: String) -> String:
     |if(running>=BLORP_DNS_LOOKUPS_MOST)return 0;
     |}while(!atomic_compare_exchange_weak_explicit(&blorp_dns_running,&running,running+1,memory_order_relaxed,memory_order_relaxed));
     |return 1;
-    |}
-    |/* Starts `lookup`'s thread: 0, or the errno of the step that failed. The thread has the stack and guard of the
-    |   runtime's other threads, and is detached, so exit does not wait for it. Every signal is blocked while it starts, so
-    |   it never runs with its creator's mask, and stays blocked, since the thread only resolves. */
-    |static int blorp_dns_start(struct blorp_dns_lookup *lookup){
-    |pthread_attr_t attributes;
-    |int code=pthread_attr_init(&attributes);
-    |if(code!=0)return code;
-    |code=pthread_attr_setstacksize(&attributes,blorp_thread_stack_bytes());
-    |if(code==0)code=pthread_attr_setguardsize(&attributes,BLORP_THREAD_GUARD_BYTES);
-    |if(code==0)code=pthread_attr_setdetachstate(&attributes,PTHREAD_CREATE_DETACHED);
-    |sigset_t all,creator;
-    |(void)sigfillset(&all);
-    |if(code==0)code=pthread_sigmask(SIG_SETMASK,&all,&creator);
-    |if(code==0){
-    |pthread_t thread;
-    |code=pthread_create(&thread,&attributes,blorp_dns_run,lookup);
-    |/* Not a start's failure: the creator's mask comes back whether or not the thread started. */
-    |const int restored=pthread_sigmask(SIG_SETMASK,&creator,NULL);
-    |if(restored!=0){
-    |(void)fprintf(stderr,"error: cannot start a lookup thread: pthread_sigmask failed: %s\n",strerror(restored));
-    |abort();
-    |}
-    |}
-    |(void)pthread_attr_destroy(&attributes);
-    |return code;
     |}
     |/* Writes `entry`'s address as inet_ntop does into `text` and returns 1, or returns 0 for an address an IpAddress
     |   cannot name: another family, or a link-local one, which needs an interface to be reached. The system's address is
@@ -204,7 +176,8 @@ pure func dns_lookup_runtime(string_list_type: String) -> String:
     |atomic_init(&lookup->holders,2);
     |lookup->finished=ends[1];
     |memcpy(lookup->name,name->bytes,(size_t)name->length);
-    |if(blorp_dns_start(lookup)!=0){
+    |const char *step;
+    |if(blorp_thread_start(blorp_dns_run,lookup,&step)!=0){
     |free(lookup);
     |lookup=NULL;
     |}

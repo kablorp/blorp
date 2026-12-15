@@ -8,8 +8,8 @@ THREAD_RUNTIME: String = THREAD_STACK_RUNTIME + THREAD_PAUSE_RUNTIME
 
 
 -- A bounded stack following the main thread's limit, with a guard below it. It ends without a
--- line break: the pause after it starts with one. A program that starts a thread of its own
--- and has no pool or fibers emits it alone, with a line break (name_lookup in emit.brp).
+-- line break: the pause and the start below each begin with one. A program that starts a thread
+-- of its own and has no pool or fibers emits it without the pause (name_lookup in emit.brp).
 THREAD_STACK_RUNTIME: String =
     raw
         |
@@ -63,6 +63,49 @@ private THREAD_PAUSE_RUNTIME: String =
         |#elif defined(__x86_64__)||defined(__i386__)
         |__asm__ __volatile__("pause");
         |#endif
+        |}
+        |
+
+
+-- The start of a detached thread, for the blocking pool's helpers and a lookup's thread. It
+-- follows the stack rule, and a program emits it only for one of them.
+THREAD_START_RUNTIME: String =
+    raw
+        |
+        |#include <errno.h>
+        |#include <pthread.h>
+        |#include <signal.h>
+        |#include <string.h>
+        |/* Runs `body` with `argument` on a thread of its own: 0, or the errno of the step it names in `step`. The thread has
+        |   the runtime's stack and guard, and is detached, so exit does not wait for it. Every signal is blocked while it
+        |   starts, as Go starts its threads, so it never runs with its creator's mask, and stays blocked unless `body` sets a
+        |   mask of its own. */
+        |static int blorp_thread_start(void *(*body)(void *),void *argument,const char **step){
+        |pthread_attr_t attributes;
+        |*step="pthread_attr_init";
+        |int code=pthread_attr_init(&attributes);
+        |if(code!=0)return code;
+        |*step="pthread_attr_setstacksize";
+        |code=pthread_attr_setstacksize(&attributes,blorp_thread_stack_bytes());
+        |if(code==0){*step="pthread_attr_setguardsize";code=pthread_attr_setguardsize(&attributes,BLORP_THREAD_GUARD_BYTES);}
+        |if(code==0){*step="pthread_attr_setdetachstate";code=pthread_attr_setdetachstate(&attributes,PTHREAD_CREATE_DETACHED);}
+        |sigset_t all,creator;
+        |(void)sigfillset(&all);
+        |if(code==0){*step="pthread_sigmask";code=pthread_sigmask(SIG_SETMASK,&all,&creator);}
+        |if(code==0){
+        |pthread_t thread;
+        |*step="pthread_create";
+        |code=pthread_create(&thread,&attributes,body,argument);
+        |/* Not a start's failure: the creator's mask comes back whether or not the thread started, and one that cannot would
+        |   leave this thread with every signal blocked. */
+        |const int restored=pthread_sigmask(SIG_SETMASK,&creator,NULL);
+        |if(restored!=0){
+        |(void)fprintf(stderr,"error: cannot start a thread: pthread_sigmask failed: %s\n",strerror(restored));
+        |abort();
+        |}
+        |}
+        |(void)pthread_attr_destroy(&attributes);
+        |return code;
         |}
         |
 
