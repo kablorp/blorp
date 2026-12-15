@@ -1,7 +1,7 @@
-/* The driver of termination's e2e cases (test/test_compile/termination.brp). It starts PROGRAM with MODE as its one
- * argument, in a process group of its own, with standard input and output on pipes, its own standard error, no signal
- * blocked, and SIGTERM and SIGINT at their defaults, whatever this driver inherited. Then it takes each of STEPS, a
- * comma-separated list, in turn:
+/* The driver of termination's e2e cases (test/test_compile/termination.brp), and of `blorp run`'s interrupted link
+ * (test/test_main/cli.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
+ * and output on pipes, its own standard error, no signal blocked, and SIGTERM and SIGINT at their defaults, whatever
+ * this driver inherited. Then it takes each of STEPS, a comma-separated list that may be empty, in turn:
  *
  *   ignore  only first: the program starts with SIGINT ignored, as a shell starts a background job;
  *   read    reads a line the program writes, and prints it;
@@ -13,7 +13,7 @@
  * Then it closes the program's standard input, prints the rest of what the program writes, and prints how it ended:
  * `exit N` or `signal N`. It exits 0, or writes what went wrong to standard error and exits DRIVER_FAILED.
  *
- *   signals STEPS PROGRAM MODE
+ *   signals STEPS PROGRAM [ARGUMENT ...]
  */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -59,8 +59,8 @@ static void send_signal(pid_t to, int number) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "signals: usage: signals STEPS PROGRAM MODE\n");
+    if (argc < 3) {
+        fprintf(stderr, "signals: usage: signals STEPS PROGRAM [ARGUMENT ...]\n");
         return DRIVER_FAILED;
     }
     struct sigaction alarm_action;
@@ -91,8 +91,7 @@ int main(int argc, char **argv) {
         close(input[1]);
         close(output[0]);
         close(output[1]);
-        char *arguments[] = {argv[2], argv[3], NULL};
-        start_program(ignore_interrupts, arguments);
+        start_program(ignore_interrupts, argv + 2);
     }
     program_group = (sig_atomic_t)child;
     /* Also here, so the group exists before any step signals it, whichever process runs first. */

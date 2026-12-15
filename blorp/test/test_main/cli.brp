@@ -12,8 +12,15 @@ import:
     ../../src/lsp/protocol: file_uri
     ../../src/lsp/server: EXIT_ABANDONED
     ../../src/run/run_command: RUN_HELP
-    ../driver/file_access: read_file, write_file, make_directories
-    ../driver/harness: COMPILATION_TIMEOUT_MS, LIBRARY_ROOT, isolated, reported, run_expecting
+    ../driver/file_access: read_file, write_file, kind_of, make_directories
+    ../driver/harness:
+        CCompiler,
+        COMPILATION_TIMEOUT_MS,
+        LIBRARY_ROOT,
+        build_c_side,
+        isolated,
+        reported,
+        run_expecting
     ../support/text_search: occurrences
 
 
@@ -1557,17 +1564,28 @@ private func run_names_a_c_compiler_that_cannot_start(
     )
 
 
--- /usr/bin/false exits 1 and writes nothing, as a C compiler that rejects the C
--- would exit nonzero.
+-- A C compiler for `--cc` that runs `script`, at the path returned.
+private func scripted_c_compiler(prefix: String, script: String) -> Result[String, String]:
+    path = prefix + "_cc"
+    _ ?= written(path, "#!/bin/sh\n" + script)
+    executable ?= isolated("/bin/chmod", ["+x", path])
+    _ ?= run_expecting(prefix + "_chmod", executable, COMPILATION_TIMEOUT_MS, 0)
+    Ok(path)
+
+
+-- The C compiler's own words come first, then blorp's.
 private func run_reports_a_rejected_link_as_a_fault_in_blorp(
     compiler: String,
     work_directory: String
 ) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_run_rejected_link"
+    rejecting ?= scripted_c_compiler(prefix, "echo 'program.c:1: no' >&2\nexit 1\n")
+
     output ?= run_program(
         compiler,
-        "${work_directory}/cli_run_rejected_link",
+        prefix,
         PRINTS_AND_EXITS_THREE,
-        ["--cc", "/usr/bin/false"],
+        ["--cc", rejecting],
         [],
         None,
         EXIT_INTERNAL
@@ -1576,8 +1594,49 @@ private func run_reports_a_rejected_link_as_a_fault_in_blorp(
     expect_output(
         output,
         "",
-        "blorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
+        "program.c:1: no\nblorp: error: the C compiler rejected the C that blorp generated\nhelp: this is a fault in blorp; report it\n"
     )
+
+
+-- SIGKILL is signal 9.
+private func run_names_the_signal_that_ended_the_c_compiler(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_run_killed_link"
+    killed ?= scripted_c_compiler(prefix, "kill -s KILL $$\n")
+
+    output ?= run_program(compiler, prefix, PRINTS_AND_EXITS_THREE, ["--cc", killed], [], None, 137)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: the C compiler was ended by signal 9\nhelp: try again, or name another C compiler with blorp run --cc PATH\n"
+    )
+
+
+-- Adds a warning to the C before the real C compiler sees it. These scripts know
+-- the C by its name in run_command.brp, `program.c`.
+private WARNED_C_COMPILER: String =
+    |for argument; do
+    |    case $argument in
+    |        */program.c) echo '#warning about the C that blorp generated' >> "$argument" ;;
+    |    esac
+    |done
+    |
+
+
+private func run_hides_warnings_about_the_generated_c(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_run_warned_link"
+    warned ?= scripted_c_compiler(prefix, WARNED_C_COMPILER + "exec '${c_compiler.path}' \"$@\"\n")
+
+    output ?= run_program(compiler, prefix, PRINTS_AND_EXITS_THREE, ["--cc", warned], [], None, 3)
+
+    expect_output(output, "hello\n", "")
 
 
 -- SIGKILL is signal 9.
@@ -1596,6 +1655,77 @@ private func run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal(
     )
 
     expect_output(output, "", "")
+
+
+private SHELL: String = "/bin/sh"
+
+
+private SIGNALS_DRIVER: String = "blorp/test/test_compile/fixtures/termination/signals.c"
+
+
+-- A slow C compiler, and the user who presses Ctrl-C while it runs. It writes its
+-- process ID and the directory of the C it was given to a file beside itself. Then
+-- it sends SIGINT to blorp's process group, as the terminal would: blorp leads that
+-- group, since signals.c starts it so.
+private INTERRUPTED_C_COMPILER: String =
+    |for argument; do
+    |    case $argument in
+    |        */program.c) printf '%s\n%s\n' "$$" "$(dirname "$argument")" > "$0.started" ;;
+    |    esac
+    |done
+    |kill -s INT -- "-$PPID"
+    |exec sleep 30
+    |
+
+
+-- That the C compiler has ended, for which `kill -0` fails, and that its directory
+-- is gone.
+private func nothing_remains(process: String, directory: String) -> Result[Void, String]:
+    probe ?= isolated(SHELL, ["-c", "kill -0 \"$0\"", process])
+
+    _ ?= run_expecting(
+        "the interrupted C compiler, which must not still run",
+        probe,
+        COMPILATION_TIMEOUT_MS,
+        1
+    )
+
+    entry ?= kind_of(directory)
+
+    if entry.is_none():
+        Ok(void)
+    else:
+        Err("${directory} was left behind")
+
+
+private func run_interrupted_while_linking_leaves_nothing_behind(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_run_interrupted_link"
+    _ ?= written(prefix + ".brp", PRINTS_AND_EXITS_THREE)
+    slow_compiler ?= scripted_c_compiler(prefix, INTERRUPTED_C_COMPILER)
+    signals ?= build_c_side(c_compiler, work_directory, SIGNALS_DRIVER, "cli_run_signals")
+
+    invocation ?= isolated(signals, [
+        "",
+        compiler,
+        "run",
+        "--library-root",
+        LIBRARY_ROOT,
+        "--cc",
+        slow_compiler,
+        prefix + ".brp"
+    ])
+
+    output ?= run_expecting(prefix, invocation, COMPILATION_TIMEOUT_MS, 0)
+    _ ?= expect_output(output, "signal 2\n", "")
+    started ?= read_file(slow_compiler + ".started")
+
+    match started.split("\n"):
+        [process, directory, ""]: nothing_remains(process, directory)
+        _: Err("${prefix}: the C compiler recorded [${started}]")
 
 
 -- `Makefile` compiles `scripts/embed_library.brp` with the pinned seed, so this
@@ -1715,7 +1845,7 @@ private func an_empty_compile_input_is_a_usage_error(
     expect_output(output, "", "blorp: error: a path cannot be empty\nhelp: write a nonempty path\n")
 
 
-pure func suite(compiler: String, work_directory: String) -> TestSuite:
+pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
     {
         description = "The blorp command",
         tests = [
@@ -2030,10 +2160,32 @@ pure func suite(compiler: String, work_directory: String) -> TestSuite:
                 )
             ),
             (
+                "run names the signal that ended the C compiler",
+                func(): reported(
+                    run_names_the_signal_that_ended_the_c_compiler(compiler, work_directory)
+                )
+            ),
+            (
+                "run hides the C compiler's warnings about the generated C",
+                func(): reported(
+                    run_hides_warnings_about_the_generated_c(compiler, c_compiler, work_directory)
+                )
+            ),
+            (
                 "run reports a program ended by a signal as 128 plus the signal",
                 func(): reported(
                     run_reports_a_program_ended_by_a_signal_as_128_plus_the_signal(
                         compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "run interrupted while linking stops the C compiler, removes its directory and ends by SIGINT",
+                func(): reported(
+                    run_interrupted_while_linking_leaves_nothing_behind(
+                        compiler,
+                        c_compiler,
                         work_directory
                     )
                 )

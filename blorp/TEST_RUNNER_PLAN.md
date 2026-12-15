@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Nothing is implemented. Landing 1 is next.
+([Decisions](#decisions)). Landing 1 is done; landing 2 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -687,10 +687,19 @@ is written when its turn comes, from the sources of that day.
 | 13 | Blorp's own suites move to test files; `TESTS` and `test.brp` are removed | 5 to 11 | fewer |
 | 14 | Doctests | 5, 6, 8, 10, 11 | 800 |
 
-- **Landing 1** is a fault that exists today. `blorp run` links through
-  `process.capture`, which puts the C compiler in its own process group. Ctrl-C
-  ends `blorp`, leaves the compiler running, and leaves
-  `/tmp/blorp-run-*` behind. Linking through `terminal.run` fixes it.
+- **Landing 1** (done) fixed a fault in `blorp run`. It linked through
+  `process.capture`, which puts the C compiler in its own process group, so Ctrl-C
+  ended `blorp` but left the compiler running and `/tmp/blorp-run-*` behind. It
+  now links through `terminal.run`. The C compiler therefore writes its errors
+  straight to the terminal. `-w` keeps its warnings about the generated C off it; a
+  warning from the linker itself would now show.
+  Apple clang, GCC 13 and Clang 18 each end by `SIGINT`. Two small limits remain. A
+  Ctrl-C in the few milliseconds when `blorp` itself writes the C, outside any
+  child, still leaves the directory. A compiler wrapper that answers Ctrl-C with an
+  exit status of its own is reported as a rejected compile.
+  Cost (`self-compile-cost 3693bd97d f455c61a0 --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, allocations and peak heap, and -0.03% instructions;
+  on own source, -0.01% allocations. `src/` gained 45 lines and lost 26.
 - **Landing 2** has no report yet, so a crash gives 1 and
   `crashed: signal 11`, without the name of a test. Landing 8 adds the name.
 - **Landing 4** rejects an `assert` in a nested statement until landing 5, with a

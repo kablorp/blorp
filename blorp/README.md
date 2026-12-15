@@ -50,13 +50,14 @@ Pass `--release` to elide `debug.log` calls.
 `blorp run [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] INPUT.brp [ARGUMENT ...]`
 compiles the program, links it at `-O0` (or `-O2` with `--release`, which also
 elides `debug.log` calls), with its platform's stack-probing flag, using `cc`
-(found on `PATH`, or `--cc`) in
-a temporary directory under `/tmp`, runs it on the terminal and removes the
-directory. Options come before the input; every word after it, `--help`
-included, goes to the program. The program's exit status is `blorp`'s; a
-program ended by signal S gives 128 + S, except Ctrl-C, which ends `blorp` by
-SIGINT as well. A compile error gives the statuses `blorp compile` gives, a C
-compiler that cannot start is 3, and C that fails to compile or link is 4.
+(found on `PATH`, or `--cc`) in a temporary directory under `/tmp`, runs it on the
+terminal and removes the directory. Options come before the input; every word
+after it, `--help` included, goes to the program. The program's exit status is
+`blorp`'s; a program or C compiler ended by signal S gives 128 + S, except Ctrl-C,
+which ends `blorp` by SIGINT as well. A compile error gives the statuses
+`blorp compile` gives, a C compiler that cannot start is 3, and C that fails to
+compile or link is 4. The C compiler writes its errors straight to the terminal;
+its warnings about the generated C are off.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the

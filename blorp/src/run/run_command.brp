@@ -323,7 +323,9 @@ pure func platform_link_arguments(system: HostSystem, links: LinkRequirements) -
 
 
 -- -O0 keeps dev linking fast; --release links at -O2. No -Werror and no
--- sanitizers, which are the repository's checks and not a user's.
+-- sanitizers, which are the repository's checks and not a user's. -w, because the
+-- C compiler writes on this terminal, and its user cannot act on a warning about
+-- the C that blorp generated.
 private pure func link_arguments(
     c_file: Path,
     binary: Path,
@@ -337,6 +339,7 @@ private pure func link_arguments(
 
     [
         "-std=c11",
+        "-w",
         optimization,
         "-DBLORP_MEMORY_DIAGNOSTICS=0",
         "${c_file}",
@@ -347,35 +350,38 @@ private pure func link_arguments(
     ].concat(extra)
 
 
+-- The C compiler runs on this terminal, as the program does. Ctrl-C then ends it
+-- and returns here, so that the temporary directory is removed.
 private func link(
     c_compiler: Path,
     c_file: Path,
     binary: Path,
     release: Bool,
     links: LinkRequirements
-) -> Result[Void, RunFailure]:
+) -> Result[RunExit, RunFailure]:
     extra = platform_link_arguments(host_system(), links)
-    linked = capture(command(c_compiler, link_arguments(c_file, binary, release, extra)))
 
-    match linked:
-        Err(error):
-            Err(c_compiler_missing("${c_compiler}", "${error}"))
-        Ok(captured):
-            if captured.exit == Exit.Exited(0):
-                Ok(void)
-            else:
-                -- The C compiler's own diagnostics end in a line break, and
-                -- come before blorp's.
-                Err({
-                    status = EXIT_INTERNAL,
-                    message = (
-                        captured.stderr
-                        + error_message(
-                            "the C compiler rejected the C that blorp generated",
-                            REPORT_HELP
-                        )
-                    )
-                })
+    run(terminal_command(c_compiler, link_arguments(c_file, binary, release, extra))).map_err(
+        pure func(error: RunError) -> RunFailure: c_compiler_missing("${c_compiler}", "${error}")
+    )
+
+
+private REJECTED_C: RunFailure = {
+    status = EXIT_INTERNAL,
+    message = error_message("the C compiler rejected the C that blorp generated", REPORT_HELP)
+}
+
+
+-- The C compiler crashed, or something stopped it, such as a lack of memory. It
+-- may have written nothing, so blorp says what happened.
+private pure func c_compiler_stopped(signal: Int) -> RunFailure:
+    {
+        status = SIGNAL_STATUS_BASE + signal,
+        message = error_message(
+            "the C compiler was ended by signal ${signal}",
+            "try again, or name another C compiler with blorp run --cc PATH"
+        )
+    }
 
 
 -- The program blorp just linked did not start. A temporary directory on a
@@ -417,11 +423,24 @@ private func link_and_run(
             }
         )
 
-    _ ?= link(c_compiler, c_file, binary, release, generated.links)
+    linked ?= link(c_compiler, c_file, binary, release, generated.links)
 
-    match run(terminal_command(binary, arguments)):
-        Ok(exit): Ok(exit.run_status())
-        Err(error): Err(launch_failure(error))
+    match linked:
+        Exited(0):
+            match run(terminal_command(binary, arguments)):
+                Ok(exit): Ok(exit.run_status())
+                Err(error): Err(launch_failure(error))
+        -- The C compiler's own diagnostics are on the terminal already.
+        Exited(_):
+            Err(REJECTED_C)
+        Signaled(signal):
+            if signal == INTERRUPT_SIGNAL:
+                Ok(Interrupted)
+            else:
+                Err(c_compiler_stopped(signal))
+        -- `blorp run` starts no task, so Cancelled is unreachable here.
+        Cancelled:
+            Err(c_compiler_stopped(KILL_SIGNAL))
 
 
 -- Finds the C compiler first, so that a missing one makes no directory.
