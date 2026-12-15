@@ -552,9 +552,9 @@ done.
     and an e2e fixture (`fixtures/network/http_client.brp`). Its loops leave by
     `break`: 15 MiB then 2,000 one-byte chunks cost 0.05 s of CPU. Plain `http`
     only; `https` is `HttpsUnavailable`.
-  - **Next:** landing 5, HTTPS on macOS through Secure Transport (HC1,
-    [`HTTPS_PLAN.md`](HTTPS_PLAN.md)). It touches `exchange` and
-    `receive_response` in `http_client.brp`. Left from landing 4:
+  - **Next:** stage 1 of [`TLS_PLAN.md`](TLS_PLAN.md), TLS 1.3 in Blorp on macOS,
+    approved on 2026-12-15 (T1 to T5); then certificates in Blorp, which brings
+    Linux. It replaces [`HTTPS_PLAN.md`](HTTPS_PLAN.md). Left from landing 4:
     `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands
     second.
 

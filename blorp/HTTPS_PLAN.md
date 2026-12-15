@@ -1,9 +1,13 @@
 # HTTPS for the client, on macOS
 
-Status: landing 5 of [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md), whose HC1
-(b) Keith approved on 2026-12-14: Secure Transport, on macOS only. This is its
-design. It waits for landing 4, the plain client. A security review found one
-blocker, in the order of the certificate check; its fixes are in ("Review").
+Status: dropped on 2026-12-15, and not to land. A check against the TLS
+specifications found faults inside Secure Transport that our code cannot repair.
+[`TLS_PLAN.md`](TLS_PLAN.md) is TLS 1.3 in Blorp instead, and keeps this plan's
+rules for judging a certificate. It is built on the local branch
+`claude/https-macos`. It was landing 5 of
+[`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md), whose HC1 (b) Keith approved on
+2026-12-14. A security review found one blocker, in the order of the certificate
+check; its fixes are in ("Review").
 
 ## Problem
 

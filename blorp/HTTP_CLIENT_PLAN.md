@@ -2,7 +2,8 @@
 
 Status: approved by Keith, 2026-12-14, with HC1 to HC6 as recommended
 ("Decisions"). Written against `main` (`14f4f86c3`). Landings 1 to 4
-landed on 2026-12-15; landing 5, HTTPS, is designed ([`HTTPS_PLAN.md`](HTTPS_PLAN.md)).
+landed on 2026-12-15. Landing 5, HTTPS through Secure Transport, was dropped for
+TLS 1.3 in Blorp ([`TLS_PLAN.md`](TLS_PLAN.md)).
 One soundness and one ergonomics review found no blockers; their fixes are in
 ("Reviews").
 
@@ -497,6 +498,9 @@ sites and both against three bad certificates.
   brief and soundness review, behind one internal module. It is the smallest
   step to real demos, and the API does not change if (c) or (d) replaces it.
   **The cost:** the same program gives `HttpsUnavailable` on Linux until (d).
+- **Dropped, 2026-12-15:** built, then checked against the TLS specifications,
+  which found faults inside the library. [`TLS_PLAN.md`](TLS_PLAN.md) is (d),
+  approved the same day, and measures the protocol at 2,775 lines without certificates.
 
 **HC2. Name lookup.** (a) `getaddrinfo` on a thread its waiter can leave; (b)
 `DNSServiceGetAddrInfo` on macOS, which can be cancelled, and (a) on Linux,
@@ -558,7 +562,7 @@ never holds a bad one. Its `None` does not say which pair was bad.
 | 2 | `network/dns` and its native | +360; landed +491, since the spike measured `dns.brp` alone, with a stand-in for the native |
 | 3 | No copy of a carried `var` that nothing reads after the loop (HC5). Done 2026-12-14; landing 4's loop must leave by `break` to gain from it (`NETWORKING_PLAN.md`, "N5's results") | its own brief |
 | 4 | `network/_reading` and `network/http_client`, and the README | +600, raised to +650 for what the review found (memory kept past the limit, a cut-off reply read as whole); built +648, counting the 102 lines `http_server` gave up |
-| 5 | HTTPS on macOS | [`HTTPS_PLAN.md`](HTTPS_PLAN.md) |
+| 5 | HTTPS on macOS. Dropped: [`HTTPS_PLAN.md`](HTTPS_PLAN.md) | [`TLS_PLAN.md`](TLS_PLAN.md) replaces it |
 
 After `blorp format`, the spike measured +326 for landing 1 without the split
 or HC6, 195 for `dns.brp`, and 585 for landing 4's two modules, before

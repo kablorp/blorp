@@ -213,6 +213,8 @@ planned, with the legacy precedent in brackets.
 - **Amended 2026-12-14:** Keith chose HTTPS for clients on macOS only,
   through Secure Transport, the platform's own interface
   (`HTTP_CLIENT_PLAN.md`, HC1). On Linux it waits for (d). Servers stay (a).
+- **On hold 2026-12-15:** that interface has faults that our code cannot repair.
+  [`TLS_PLAN.md`](TLS_PLAN.md) does (d) for clients, approved on 2026-12-15.
 
 **LD4. How a lent resource takes part in concurrent work.**
 - **The problem:** decision 6 blocks a TUI that waits for keys and
