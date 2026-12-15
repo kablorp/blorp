@@ -2707,7 +2707,7 @@ offending span, which `as_lent_default` cleanly wraps in `InheritedDefault`.
   finishes before its enclosing function/lambda can return to the lender.
 - **No unsynchronized concurrent access to one resource (and `simulate` fix):**
   Both `terminal.read_input` and `keys.read_events` invoke `TerminalReadInput`
-  (`ConsoleRead(NothingYetByte)`), which is serialized by process-wide console
+  (`ConsoleUser(TerminalRead)`), which is serialized by process-wide console
   admission (`blorp_admission`, `scheduler.brp`) and holds admission across
   `BLORP_TASK_WAIT_INPUT_FINISH` until `blorp_terminal_read_input_discard`
   finishes (`native_jobs.brp`, 5f). Two `first:` branches on the same
@@ -5345,15 +5345,16 @@ under `build/concurrency/landing5/5e1/`, `5e1/` below.
   outer cancel arrives during it. No interleaving that needs the lock was
   found, so it is gone from the lock-order comment and from "Lock order"
   above.
-- **Console reads.** `system.brp`'s `console_user` became `ConsoleUse`:
-  `NotConsoleUser`, `ConsoleRead(CancelledReply)` or `ConsoleLaunch`. A
-  read's `_call` gives its `CancelledReply` without reading when a cancel
-  ended its admission wait, or when its task was cancelled before it asked
-  while another task held admission. `read_line` and `read_exact` give no
-  bytes, which is the end of input. `read_input` gives `NothingYet`'s tag
-  byte alone, which is what a cancel during its wait gives and what the
-  terminal library accepts. What the console buffered stays for the next
-  reader.
+- **Console reads.** `system.brp`'s `console_user` became `ConsoleUse`, which
+  since 2026-12-14 is part of the operation's job, `Cancellable(body,
+  ConsoleUser(use))`: `ConsoleRead`, `TerminalRead` or `ConsoleLaunch`
+  (`NETWORKING_PLAN.md`, "N4's results"). A read's `_call` gives its use's
+  reply without reading when a cancel ended its admission wait, or when its
+  task was cancelled before it asked while another task held admission.
+  `read_line` and `read_exact` give no bytes, which is the end of input.
+  `read_input` gives `NothingYet`'s tag byte alone, which is what a cancel
+  during its wait gives and what the terminal library accepts. What the
+  console buffered stays for the next reader.
 - **`cancelled()`'s C** is `int blorp_task_cancelled(void)`: the running
   task's flag, or 0 off a fiber. It skips choice 1's check, since a pure
   task may ask on any thread. A sleep in a cancelled task yields once.

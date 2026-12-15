@@ -291,28 +291,44 @@ record SoftFailureCodes {
 }
 
 
--- What a cancelled launch returns without starting a child: capture's
--- three-element reply with empty output, or run's Exit code alone.
-fixed union LaunchCancelledReply:
-    CaptureCancelled
-    RunCancelled
-
-
 -- The kinds of blocking job that never count against the cap.
 union UncappedJob:
     Unbounded -- may wait without bound, and runs to its end
     -- Its body, which waits beside the cancel, is this C function, defined beside
-    -- its native in the fragment every program that calls it emits. Only a
-    -- console read is one, whose call answers a withdrawn job with ConsoleRead's
-    -- reply.
-    Cancellable(String)
-    -- A Cancellable body whose native succeeds with no payload, as its body does
-    -- when it sees the cancel, so the call answers a withdrawn job by
-    -- succeeding: termination.wait's.
-    CancellableWait(String)
-    -- capture_command and run: cancellable while waiting, and start
-    -- nothing once cancelled, returning the reply LaunchCancelledReply names.
-    Launch(String, LaunchCancelledReply)
+    -- its native in the fragment every program that calls it emits.
+    Cancellable(String, CancellableCall)
+
+
+-- How a Cancellable job's call waits for it, and so what the call gives when a
+-- cancel ends that wait before the body runs, by withdrawing the job before a
+-- helper takes it or by ending a console user's wait for admission. One fact
+-- decides both, so every wait a cancel can end has its reply.
+union CancellableCall:
+    -- Through blorp_task_run_job. It gives success alone, so its native's
+    -- success is Void.
+    VoidWait
+    -- capture_command's, through blorp_task_run_launch: in a cancelled task it
+    -- starts no child. It gives Cancelled with empty output.
+    CaptureLaunch
+    ConsoleUser(ConsoleUse)
+
+
+-- How a console user's call waits for console admission before its job (choice
+-- 4), so that one user at a time reads the console's input or lends the
+-- terminal to a child.
+fixed union ConsoleUse:
+    -- read_line's or read_exact's, through blorp_task_run_console_read: in a
+    -- cancelled task it never waits for admission another task holds. It gives
+    -- no bytes, the end of input, and what the console buffered stays for the
+    -- next reader (FIBERS_PLAN.md, "Natives in a cancelled task").
+    ConsoleRead
+    -- read_input's, through blorp_task_run_console_input: in a cancelled task it
+    -- starts nothing, and it holds admission after its job, until it gives back
+    -- what a cancelled task's read took. It gives the tag byte alone, NothingYet.
+    TerminalRead
+    -- run's, through blorp_task_run_console_launch: in a cancelled task it starts
+    -- no child. It gives Cancelled.
+    ConsoleLaunch
 
 
 -- A file read's job body. It calls the pool to leave the cap, so only a program
@@ -346,23 +362,37 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
         FsReadChunk:
             Blocking(FileRead(FileReadChunkBody))
         ConsoleReadLine:
-            Blocking(Uncapped(Cancellable("blorp_console_read_line_cancellable")))
+            Blocking(
+                Uncapped(
+                    Cancellable("blorp_console_read_line_cancellable", ConsoleUser(ConsoleRead))
+                )
+            )
         ConsoleReadExact:
-            Blocking(Uncapped(Cancellable("blorp_console_read_exact_cancellable")))
+            Blocking(
+                Uncapped(
+                    Cancellable("blorp_console_read_exact_cancellable", ConsoleUser(ConsoleRead))
+                )
+            )
         -- The third reader of the console's buffer, waiting beside the cancel as
         -- the line reads do (TERMINAL_INPUT_PLAN.md, "Landing 5's obligations").
         TerminalReadInput:
-            Blocking(Uncapped(Cancellable("blorp_terminal_read_input_cancellable")))
+            Blocking(
+                Uncapped(
+                    Cancellable("blorp_terminal_read_input_cancellable", ConsoleUser(TerminalRead))
+                )
+            )
         -- Waits for the termination pipe beside the cancel, so it can lose a race.
         TerminationWait:
-            Blocking(Uncapped(CancellableWait("blorp_termination_wait_cancellable")))
+            Blocking(Uncapped(Cancellable("blorp_termination_wait_cancellable", VoidWait)))
         -- Process launches: cancellable while waiting, and start nothing once cancelled.
         ProcessCaptureCommand:
             Blocking(
-                Uncapped(Launch("blorp_process_capture_command_cancellable", CaptureCancelled))
+                Uncapped(Cancellable("blorp_process_capture_command_cancellable", CaptureLaunch))
             )
         ProcessRun:
-            Blocking(Uncapped(Launch("blorp_process_run_cancellable", RunCancelled)))
+            Blocking(
+                Uncapped(Cancellable("blorp_process_run_cancellable", ConsoleUser(ConsoleLaunch)))
+            )
         -- Fault and exit_interrupted write to standard error and output, which can block.
         ProcessFault | ProcessExitInterrupted:
             Blocking(Uncapped(Unbounded))
@@ -407,57 +437,6 @@ pure func system_job(operation: SystemOperation) -> SystemJob:
             Blocking(Bounded)
         FsRemoveDirectoryTree | FsCreateTemporaryDirectory:
             Blocking(Bounded)
-
-
--- Whether an operation is a console user (choice 4): on a fiber its call waits
--- for console admission before its job, so one user at a time reads the
--- console's input or lends the terminal to a child.
-union ConsoleUse:
-    NotConsoleUser
-    -- A read, whose job is Cancellable (system_job), and whose call waits
-    -- through blorp_task_run_console_read. A cancel ends its wait for admission,
-    -- and in a cancelled task it never waits for admission another task holds,
-    -- so its job never runs, and its call then gives this reply without
-    -- reading: what the console buffered stays for the next reader
-    -- (FIBERS_PLAN.md, "Natives in a cancelled task").
-    ConsoleRead(CancelledReply)
-    -- A terminal run, whose job is Launch (system_job), and whose call waits
-    -- through blorp_task_run_console_launch: a cancel ends its wait for
-    -- admission, and in a cancelled task it starts no child.
-    ConsoleLaunch
-
-
--- What a console read gives when a cancel stops it, as a cancel during its
--- read does: read_line's and read_exact's end of input, no bytes, or
--- read_input's tag byte alone, NothingYet.
-fixed union CancelledReply:
-    NoBytes
-    NothingYetByte
-
-
--- Each operation's console use. A new operation is a compile error here.
-pure func console_use(operation: SystemOperation) -> ConsoleUse:
-    match operation:
-        ConsoleReadLine | ConsoleReadExact:
-            ConsoleRead(NoBytes)
-        TerminalReadInput:
-            ConsoleRead(NothingYetByte)
-        ProcessRun:
-            ConsoleLaunch
-        CurrentDirectory | ProcessCaptureCommand | ProcessFindProgram | ProcessFault | ProcessExitInterrupted | RandomSeed | ClockElapsed | ClockSleep:
-            NotConsoleUser
-        FsReadText | FsReadBytes | FsWriteText | FsWriteBytes | FsEntryKind | FsListDirectory | FsCreateDirectory | FsCreateDirectories:
-            NotConsoleUser
-        FsRemoveFile | FsRemoveDirectory | FsRename | FsRemoveDirectoryTree | FsCreateTemporaryDirectory | FsOpenRead | FsNextLines | FsClose:
-            NotConsoleUser
-        FsReadChunk | FsWriterBegin | FsWriterWriteAll | FsWriterFinish | FsWriterDiscard | ConsoleWrite | ConsoleWriteError | ConsoleFlush:
-            NotConsoleUser
-        TerminalEnterRawMode | TerminalEnterAlternateScreen | TerminalEnterScreenModes | TerminalLeave | TerminalSize:
-            NotConsoleUser
-        TcpListen | TcpClose | TcpConnect | TcpReceive | TcpSend | TcpFinishSending | TcpDiscardInput | TcpLocalPort:
-            NotConsoleUser
-        TcpPeerAddress | TcpPeerPort | TerminationWait:
-            NotConsoleUser
 
 
 -- Whether an operation's call returns to its caller. A fault reports a runtime

@@ -92,7 +92,7 @@ plan is for:
   (`src/common/codegen/runtime/system.brp`):
   - `Bounded`: counted against a cap of 16, and may queue;
   - `Unbounded`: never queues, and runs to its end;
-  - `Cancellable(body)`: a C body that waits beside its helper's cancel
+  - `Cancellable(body, call)`: a C body that waits beside its helper's cancel
     pipe. It uses `READINESS_RUNTIME`'s `blorp_wait_readable`, which is
     `select` on macOS and `poll` on Linux, with an optional deadline. That
     wait watches only for reads (`POLLIN`), and a cancel wins over input
@@ -688,8 +688,8 @@ func wait_for_termination() -> Void
   its handlers only over a default disposition. A server that a
   non-interactive shell starts in the background, with SIGINT ignored, is
   not stopped by SIGINT.
-- **The wait** is a cancellable job on the pipe, of a kind whose withdrawn
-  job succeeds (`CancellableWait`, "N4's results"). It returns at once if a
+- **The wait** is a `Cancellable` job on the pipe, whose withdrawn job
+  succeeds (`VoidWait`, "N4's results"). It returns at once if a
   signal came before the call. A cancelled wait leaves the record for a
   later call.
 - **`process.run`.** Its counted swap ignores SIGINT while a child holds
@@ -1720,6 +1720,21 @@ on `ba910b98b`.
   handed reaches that. `CancellableWait` is a `Cancellable` body whose call
   answers a withdrawn job by succeeding, as the body does when it sees the
   cancel.
+  - **Folded into `Cancellable` after N4** (2026-12-14). `Cancellable(body,
+    call)` names how the call waits for its job and so what it gives when a
+    cancel ends that wait before the body runs, whether by withdrawing the job
+    or by ending a console user's wait for admission. Before, `system_job`,
+    `console_use` and two reply types stated these apart, and a pair that
+    disagreed stopped the program. `VoidWait` is the termination wait's, and
+    `Launch` became two of the calls. Emitted C is identical for 486 of 488
+    compared sources; the two that wait for termination on a fiber gain a pair
+    of braces.
+    - **Lines:** production -41 (+107, -148), tests +45.
+    - **Cost** (`self-compile-cost --rounds 3 --stage2`, arm64 macOS,
+      `945c7b952` against the candidate): fixed-input allocations and peak
+      heap +0.0000%, retired instructions -0.0011%, the compiler's C
+      identical; own source, allocations -0.0897% and instructions +0.0179%;
+      stage 2, allocations +0.0000% and instructions -0.0273%.
 - **§3's claims hold, with no change to `terminal.brp` or `process.brp`.**
   One parenthetical in the brief was wrong: raw mode keeps `ISIG`, so Ctrl-C
   in a scope is SIGINT, not a byte. The handler covers it as §4 says.

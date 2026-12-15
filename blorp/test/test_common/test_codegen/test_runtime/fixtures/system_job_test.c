@@ -11,6 +11,8 @@
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
  *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
+ *   system_job_test withdrawn_read_line, withdrawn_read_exact, withdrawn_read_input
+ *                                             check that a console read a cancel withdraws gives no input
  *   system_job_test withdrawn_termination_wait checks that a termination wait a cancel withdraws returns
  *   system_job_test termination_fork_before_exec checks that a child forked before its exec dies by SIGTERM, unrecorded
  * Every thread the runtime starts is a helper, counted as it starts. While `fail_starts` is set none starts, and while
@@ -589,8 +591,8 @@ static void network_jobs_without_helpers(void *argument) {
 /* ---- network jobs a cancel withdraws (FIBERS_PLAN.md, "Cancellation") ------------------------------------------- */
 
 /* As a canceller that reaches a job between its hand-off and its helper's taking it: cancels the job `argument`, a
- * helper whose thread is about to start, holds, and ends its wait if the cancel withdrew it. The helper then starts
- * with no job, and idles. */
+ * helper whose thread is about to start, holds, and if the cancel withdrew it, ends its wait and passes on the console
+ * admission its task held, as the scheduler's walk does. The helper then starts with no job, and idles. */
 static atomic_int handed_cancel = -1;
 static void cancel_handed(void *argument) {
     struct blorp_helper *const helper = argument;
@@ -600,7 +602,10 @@ static void cancel_handed(void *argument) {
     assert(job != NULL);
     const enum blorp_blocking_cancel result = blorp_blocking_cancel(job);
     atomic_store(&handed_cancel, (int)result);
-    if (result == BLORP_CANCEL_WITHDRAWN) assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
+    if (result != BLORP_CANCEL_WITHDRAWN) return;
+    assert(blorp_wait_end(job->waiter, job->generation, BLORP_BLOCKING_CANCELLED) == BLORP_WAIT_WOKEN);
+    struct blorp_task *const submitter = blorp_task_current();
+    if (blorp_admission.holder == submitter) blorp_admission_pass(submitter->scope->scheduler);
 }
 /* Each starts the program's first helper, so each runs in a process of its own: no idle helper takes its job. */
 static void withdrawn_connect(void *argument) {
@@ -717,6 +722,37 @@ static void withdrawn_run(void *argument) {
     assert(ended == blorp_process_exit(BLORP_PROCESS_CANCELLED, 0));
     blorp_list_drop_0_s(empty);
     blorp_string_release(program);
+}
+/* Admission is free, so unlike admission_wait_cancelled's reads, each of these has its job handed and withdrawn. */
+static void withdrawn_read_line(void *argument) {
+    (void)argument;
+    probe_bytes line = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_console_read_line_call(&line, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(line->length == 0);
+    blorp_list_drop_0_b(line);
+}
+static void withdrawn_read_exact(void *argument) {
+    (void)argument;
+    probe_bytes bytes = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_console_read_exact_call(3, &bytes, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(bytes->length == 0);
+    blorp_list_drop_0_b(bytes);
+}
+static void withdrawn_read_input(void *argument) {
+    (void)argument;
+    probe_bytes input = NULL;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(blorp_terminal_read_input_call(SECOND, &input, &error) == BLORP_FS_SUCCEEDED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
+    assert(input->length == 1 && input->values[0] == BLORP_TERMINAL_NOTHING_YET);
+    blorp_list_drop_0_b(input);
 }
 /* Without blorp_termination_start the wait has no pipe, so a body that ran would fail with EBADF. */
 static void withdrawn_termination_wait(void *argument) {
@@ -1018,6 +1054,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "withdrawn_next_lines_empty") == 0) return on_a_fiber(withdrawn_next_lines_empty);
     if (argc == 2 && strcmp(argv[1], "withdrawn_capture_command") == 0) return on_a_fiber(withdrawn_capture_command);
     if (argc == 2 && strcmp(argv[1], "withdrawn_run") == 0) return on_a_fiber(withdrawn_run);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_line") == 0) return on_a_fiber(withdrawn_read_line);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_exact") == 0) return on_a_fiber(withdrawn_read_exact);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_read_input") == 0) return on_a_fiber(withdrawn_read_input);
     if (argc == 2 && strcmp(argv[1], "withdrawn_termination_wait") == 0) return on_a_fiber(withdrawn_termination_wait);
     if (argc == 2 && strcmp(argv[1], "termination_fork_before_exec") == 0) return termination_fork_before_exec();
     if (argc == 2 && strcmp(argv[1], "launch_when_cancelled_starts_no_helper") == 0)
