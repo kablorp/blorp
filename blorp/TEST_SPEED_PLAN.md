@@ -39,6 +39,9 @@ parallel, have landed. [T5b's design](#t5b-design) is written, with its
 spike and its reviews, and Keith approved D12 to D16 as recommended that
 day. D14 has landed, and [T5c's design](#t5c-design), from the T5c spike
 and a compiled prototype, waits for D17 to D19.
+On 2026-12-15 he chose `pure test` declarations
+([`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md), K6) in place of D13's `PureTest`
+and `ImpureTest`.
 
 ## Problem
 

@@ -3,7 +3,9 @@
 Status: revision 2 after review. Keith chose R0(a), the process API first,
 on 2026-11-08. On 2026-12-01 he confirmed R2, R3, R5 and R6. `blorp run`
 (including `--release` at `-O2`, which also elides `debug.log`, landed in
-`DEBUG_PLAN.md` Landing D1) has landed; `blorp test` has not.
+`DEBUG_PLAN.md` Landing D1) has landed; `blorp test` has not. Its design is now
+[`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md), which keeps R2 to R4. On 2026-12-15
+Keith changed R5 for `blorp test`: a test that crashes exits 1 (K2 there).
 
 ## Problem
 
@@ -97,7 +99,7 @@ links with diagnostics off.
 | the emitted C fails to compile or link | 4 (a fault in Blorp) | 4 |
 | `Exited(n)` | `n` | 0 → 0; 1 → 1; 99 (leak) → 1, after printing the leak line; anything else → 4 |
 | `Signaled(2)`, SIGINT (Ctrl-C) | ends by SIGINT itself, after removing its temporary directory | the same |
-| any other `Signaled(s)` | `128 + s`, as shells report it | `128 + s` |
+| any other `Signaled(s)` | `128 + s`, as shells report it | 1, naming the signal (K2 of `TEST_RUNNER_PLAN.md`) |
 
 `blorp run` passes the program's status through, so a program that exits 1
 and a compile diagnostic are both 1; stderr tells them apart, as with `cargo

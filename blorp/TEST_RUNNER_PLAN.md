@@ -1,0 +1,881 @@
+# First-class tests and `blorp test`
+
+Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
+independent reviews of revision 6 and a second round on their serious findings.
+Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
+([Decisions](#decisions)). Nothing is implemented. Landing 1 is next.
+
+It completes the `blorp test` half of
+[`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
+[`TEST_SPEED_PLAN.md`](TEST_SPEED_PLAN.md) marks pure tests.
+
+## Problem
+
+Blorp has purity, permissions and `mock`, but tests are a library convention
+that the compiler does not know about.
+
+1. **There is no command that runs tests.**
+
+   ```text
+   $ blorp test math.brp
+   blorp: error: unknown command `test`
+   ```
+
+2. **A test says only `True` or `False`, and registers itself by hand.** Every
+   suite keeps a `TESTS` list beside its functions. To say *why* it failed, a
+   test must print, so it needs `Console` and stops being pure. 247 of Blorp's
+   865 impure component tests are impure for that reason alone
+   (`TEST_SPEED_PLAN.md`, "T5b design").
+
+   ```blorp
+   private func test_tax() -> Bool:
+       got = compute_tax(1000, 8)
+
+       if got != 80:
+           allow Console:
+               print("got ${got}, want 80")
+
+       got == 80
+
+
+   TESTS: TestSuite = {
+       description = "billing",
+       tests = [("computes tax in cents", test_tax)]
+   }
+   ```
+
+3. **A crash hides everything.** A suite with a passing test and one that
+   overflows the stack exits with status 139. With its output sent to a file, as
+   CI does, it prints nothing: not the passing test, and not which test crashed.
+
+4. **`mock` is allowed by build mode, not by place.** The language server
+   guesses that mode from a `TESTS` constant, so it rejects a shared helper such
+   as `test/support/mock_fs.brp` when that file is opened alone.
+
+Wanted:
+
+```blorp
+-- src/billing.test.brp
+import:
+    ./billing: compute_tax
+
+
+pure test "computes tax in cents":
+    for (cents, rate, want) in [(1000, 8, 80), (0, 8, 0), (250, 10, 25)]:
+        assert compute_tax(cents, rate) == want
+```
+
+```text
+$ blorp test
+FAIL src/billing.test.brp:8:9 "computes tax in cents"
+  assert compute_tax(cents, rate) == want
+    left:  81
+    right: 80
+    where: cents = 1000, rate = 8
+src: 0 passed, 1 failed
+total: 0 passed, 1 failed
+```
+
+## Background
+
+| Area | Where it is |
+| --- | --- |
+| Commands | `src/main.brp`, `src/run/run_command.brp`, `src/compile/compile_command.brp` |
+| Today's test entry | `prepare_test_entry` in `src/common/analysis/assemble.brp` |
+| Module roles | `ModuleKind` in `src/common/syntax/source.brp`, assigned in `load.brp` |
+| `?=` | `resolve_scoped_stream` and `finish_propagation` in `src/common/analysis/check/bodies.brp` |
+| What a module offers importers | `offer` and `variant_offer` in `src/common/analysis/namespace/namespace.brp` |
+| Today's runner | `standard_library/test.brp` |
+| Blorp's own test driver | `test/driver/` |
+
+Facts this design rests on, each checked on `14f4f86c3`, on an Apple M4 with
+macOS. The programs are in the main checkout's
+`build/reviews/2026-12-14-test-runner-plan/probes/`, which Git ignores.
+
+| Fact | Evidence |
+| --- | --- |
+| `assert` needs no change after `check` | Its translation, written by hand, compiles and runs today in pure and impure bodies, nested loops, `match`, `mock`, `allow`, `concurrent:` and generic helpers, with no leak (`assert_loop.brp`, `hybrid.brp`, and the soundness review's programs) |
+| A long test is not a problem | 1,000 `?=` in one function: 0.22 s in `blorp`, 0.38 s in Apple clang at `-O0`. 2,500 compile; 3,000 overflow the compiler's stack. GCC was not tried. |
+| `alarm` stops a test that never yields | A pure endless loop ends with `SIGALRM`, status 142 (`hang.brp`) |
+| The emitted C changes only when the program does | Editing a comment gives the same bytes. In a test file a moved line does not, because failure messages hold line numbers. |
+| Linking, not compiling, is the cost of a small run | One-test suite: compile 11–14 ms, link 67–69 ms, first run 185–189 ms, later runs 2–6 ms (`steps.py`) |
+| Compiling stays cheap for a large suite | The checker's 78 suites, which pull in the compiler: 1.8 s for 46 MB of C |
+
+The large first run is macOS checking a new executable. It happens once per
+linked file.
+
+## The language
+
+### Test files
+
+A test file's name ends in `.test.brp`. It sits beside the code it tests or in a
+separate directory.
+
+- It is a new module role, `TestModule`, assigned when the file is loaded. Later
+  phases read the role and never the name. Test files are always roots, and
+  `load.brp` gives a root the fixed role `UserModule` in two places today; both
+  change, as does the match in `seal_program` that accepts only that role.
+- No module can import a test file.
+- `blorp run` and `blorp compile` reject a test file and name `blorp test`. The
+  exception is `blorp compile --test-suite`, the build-only form that the test
+  driver uses.
+- `testing` is available without an import, as `debug` is (D5). As with `debug`,
+  a name or alias `testing` of the file's own is an error. An ordinary module
+  that holds a `test func` imports it.
+
+### `test` and `pure test`
+
+```ebnf
+test_declaration = [ "pure" required_spaces ] "test" required_spaces
+                   string_literal spaces ":" NEWLINE
+                   INDENT function_statement { function_statement } DEDENT ;
+```
+
+- `test` is a contextual word (D1), so `for test in tests:` stays valid. At
+  column 1 nothing else starts with a lower-case name.
+- The description is a plain quoted string, which excludes `${`. It is not
+  empty, and it is unique in its file.
+- `pure test` has the rules of a `pure func` body, and a plain `test` those of an
+  impure one: it starts with no permissions and takes them with `allow`. The
+  README teaches `pure test` first, and `test` for a test that needs `allow` or
+  `mock`.
+- A test stands only at the top level. `private` and `@tail_recursive` are
+  rejected on it.
+- `test` outside a test file is an error after parsing, so `blorp format` still
+  formats the file.
+
+**A test body is a list of statements. It has no value (K5).** Today a discarded
+value is an error in the middle of a body, but not on the last line of a `Void`
+function, where `x == 2` passes silently. In a test, and in a `Void` `test
+func`, the last line has the same rule as the others. So has the last line of a
+`Void` lambda written inside one.
+
+A test passes when its body reaches the end. It fails at its first failed
+`assert` or `?=`.
+
+### `assert`
+
+```ebnf
+assert_statement = "assert" required_spaces expression
+                   [ spaces "," spaces expression ] NEWLINE ;
+statement        = assert_statement | ... ;
+```
+
+`assert` is a reserved word. Nothing in `src/`, `standard_library/`,
+`packages/` or `test/` uses the name.
+
+It takes one of two things:
+
+- **A `Bool`.** The condition is resolved as the condition of an `if` is. For a
+  comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), each side is evaluated once and
+  both are shown. Any other condition, such as `(a == 1).and(b == 2)`, shows no
+  sides, so the README teaches one `assert` for each condition.
+- **A `Result[Void, TestFailure]`,** which is what the checks in `testing`
+  return. An `Err` fails the test with that failure:
+
+  ```blorp
+  for (celsius, want) in [(0.0, 32.0), (37.0, 98.6)]:
+      assert testing.expect_close(to_fahrenheit(celsius), want, 0.001)
+  ```
+
+Any other type is an error. A `Result` with another payload is rejected because
+`assert is_valid(x)` on a `Result[Bool, e]` would pass on `Ok(False)`.
+
+The optional second part is a `String`, evaluated only on failure.
+
+A failure shows the source text, both sides, and a `where` line with the locals
+that the condition names. Values are written by `debug.to_string`, and each is
+cut at 200 characters. A local that is a whole side is not repeated. Resources
+and scoped functions are left out, since `debug.to_string` cannot take them.
+
+**Where it is allowed.** In a test body, in a `test func` that returns
+`Result[_, TestFailure]`, and in any statement nested in them. It is rejected
+when a lambda, a concurrent task or a block that produces a value stands anywhere
+between it and the body, even with a loop in between. The rule for `break` is not
+enough: a `break` may leave a loop inside such a block, but the failure must leave
+the block too.
+
+A block produces a value when something takes it: a binding, an argument, or the
+end of a `test func` that returns one. The last `if` or `match` of a test body is
+a statement (K5), so it may hold an `assert`. An `allow`, `disallow` or `mock` used
+as a statement is never the reason to reject one, at any depth. Directly in the
+body, so may be one that holds the last value, as for `?=` today.
+
+**Format.** A condition too long for the line is wrapped in parentheses, as a
+binding's value is, and the message follows the closing one. A string is never
+split.
+
+```blorp
+assert (
+    orders
+        .filter(is_overdue)
+        .length()
+    == 3
+), "only the three March orders are overdue"
+```
+
+### `?=` in a test
+
+In a test body, and in a `test func` that returns `Result[_, TestFailure]`,
+`x ?= value` accepts any `Result` or `Option` (D4). On `Err(e)` it fails the test
+with the location and `debug.to_string(e)`; on `None`, with the location. An
+`Err` that already holds a `TestFailure` keeps its message and gets a location if
+it has none.
+
+Elsewhere `?=` keeps today's rule, where the error types must match. It stays
+forbidden in loops and branches (`COST_QUIRKS_PLAN.md`).
+
+**Inference.** Today the function's return type supplies the error type, so
+`propagation_expectation` can build a full expected type from an annotation. That
+stays as it is for ordinary functions. In a test neither the error type nor the
+choice of `Result` or `Option` is known first. So there the checker resolves the
+right side with no expectation, chooses `Result` or `Option` from its type, and
+then checks the annotation against the payload. When the right side needed the
+annotation, as in `items: List[Int] ?= decode(text)`, the error's help is to bind
+it first: `decoded: Result[List[Int], DecodeError] = decode(text)`. For a test,
+the choice moves from `resolve_scoped_propagation`, which makes it before
+entering a `mock` or `allow`, to `finish_propagation`.
+
+The README teaches `assert` for checks and `?=` for taking a value out.
+
+### The `testing` module
+
+```blorp
+record TestFailure {
+    message: String,
+    detail: Option[String],
+    -- Set by the `assert` or `?=` that the failure first passes through.
+    location: Option[String]
+}
+
+pure func fail(message: String) -> Result[Void, TestFailure]
+pure func expect_equal[t: Equatable](actual: t, expected: t) -> Result[Void, TestFailure]
+pure func expect_close(actual: Float, expected: Float, tolerance: Float) -> Result[Void, TestFailure]
+pure func expect_none(option: Option[t]) -> Result[Void, TestFailure]
+pure func expect_err(result: Result[t, e]) -> Result[e, TestFailure]
+```
+
+These are the functions that D4 names. `test.brp` stays until landing 13, as D2
+says.
+
+### `test func` helpers
+
+`[private] [pure] test func` declares a helper that only tests and other
+`test func`s may call or refer to (D3). It may be in any user module, including
+an ordinary `.brp` file.
+
+- `mock` is allowed in an impure `test` or `test func`, and in lambdas inside
+  them, and nowhere else. The place decides, so the language server no longer
+  guesses.
+- An application build checks the header and records the body as
+  `BodyNotReached`, as it does for library functions that nothing reaches. This
+  is safe only if every production use is an error, so the check covers calls,
+  function values and constants. As a second check, `resolve_functions` ends with
+  an internal error if an application build resolved the body of a `test func`.
+  D3 asked `verify` for this, but no phase after `check` knows the build mode or
+  which functions are tests.
+- `blorp test` and the language server check every `test func` body.
+- It is never a method candidate, so call it as a function. Method candidates are
+  collected for a module, not for a caller, so a `test func` named like a
+  production method would otherwise make the production code ambiguous.
+- It cannot be a trait method or stand in an implementation.
+
+### Private access
+
+A test file may use the `private` declarations of any **user** module, and build
+its `private_create` values (D6), by selecting them
+(`import: ./billing: round_half`) or through an alias (`billing.round_half`).
+
+One predicate decides: `may_use_private` ([Code](#code)). Today the rule is
+enforced in several places, and each must ask it:
+
+| Place | What it decides |
+| --- | --- |
+| `offer` and `variant_offer`, `namespace.brp` | selected and qualified names |
+| `visible_variants`, `check/model.brp` | variants in matches, exhaustiveness and `Union.Variant` |
+| `is_foreign_private_create`, `check/constructors.brp` | building a `private_create` variant |
+| `refuse_foreign_record_creation`, `check/constructors.brp` | building a `private_create` record |
+
+What stays closed:
+
+- The standard library, packages and, later, dependencies.
+- Doctests and ordinary modules, including modules that hold a `test func`.
+- `resource union`s. `refuse_outside_module` in `check/bodies.brp` already rejects
+  a `match` on one outside its module, and does not change. Only visibility stops
+  another module from building one or naming its variants, so `visible_variants`
+  and `variant_offer` must also know that the union is a resource. Neither has the
+  inventory that says so. The fact is read from it once (`is_resource_union`) and
+  carried to both, and a union that the inventory does not know is an internal
+  error, not a "no".
+- Trait rules: a test cannot write an implementation that the declaring module
+  alone may write.
+- Methods that come with a type. Importing a public type brings only its public
+  methods, so `offered_function` and `receiver_clashes.brp` keep today's rule.
+
+What keeps it predictable:
+
+- `==` and `to_string` work on an imported private type, as they do on a public
+  one. Methods of other traits are imported by name.
+- If a module has a public and a private variant with one name, the bare name
+  means the public one.
+- A declaration in a test file may mention a private type without being
+  `private`, since nothing can import it.
+
+### Doctests
+
+A ` ```blorp ` fence in a `---` docblock that contains a `test` or `pure test` is
+run by `blorp test` (D7).
+
+- Each fence is its own module, with the role `DoctestModule`, in the program of
+  its directory. It sees only the public names of the module it documents, plus
+  that module's `test func`s.
+- It receives `testing`, the documented module under its file name, and the
+  public declaration that follows the docblock. A name that the fence declares or
+  imports itself is not supplied.
+- A fence without a test is prose. A fence with a malformed `test` header, or an
+  `assert` outside a test, is an error rather than a silent skip.
+- Errors and failures point at the line in the original file.
+- `blorp compile` and `blorp run` do not read fences.
+
+### Error messages
+
+Today `test adds:` says "start with func main() -> Int:", and importing a test
+file says "import paths omit file extensions". These are the new words:
+
+| Written | Error | Help |
+| --- | --- | --- |
+| `test adds:`, `test("adds"):`, `test 'adds':` | a test is named by a string | write `test "adds":` |
+| `test "":` | a test needs a description | say what it shows |
+| a second `test "adds":` | this file already has a test named "adds" | the first one is on line 12 |
+| `private test`, `@tail_recursive` | a test cannot be `private` | remove `private`: nothing can call a test |
+| `test` in `billing.brp` | a test belongs in a test file | move it to `billing.test.brp` |
+| `import: ./billing.test: x` | a test file cannot be imported | move what you share to an ordinary `.brp` file, as a `test func` |
+| an unused `Bool` | this Bool is not checked, so the test would pass either way | write `assert` before it |
+| an unused `Result` | this Result is not checked | write `assert` before it, or take its value with `x ?= ...` |
+| `assert x = 3` | `=` gives a name to a value | write `==` to compare |
+| `assert a == 1 and b == 2` | `and` is a method | write two asserts |
+| `assert (a, b)` | `assert` takes a Bool, not a tuple | write `assert a, b`, without parentheses |
+| `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | write `assert parse(x).is_ok()`, or take its value with `n ?= parse(x)` |
+| `assert` in a lambda, a `concurrent:` task, a `first:` branch, or an `if` or `match` used as a value | `assert` cannot end the test from here | return the value, and assert it in the test |
+| `assert` in a nested statement, until landing 5 | `assert` works only directly in a test for now | collect the values, and assert them after the loop or branch |
+| `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]` |
+| `?=` in a loop in a test | as today | move the body to a `test func` that returns `Result[Void, TestFailure]`, and `assert` its result |
+| `assert` or `mock` in an ordinary function | `assert` belongs in a test | declare it `test func` |
+| `order.round_half()`, a private method | `round_half` is private to `./billing` | import it by name |
+
+## How `assert` is checked
+
+The translation is made in `check/bodies.brp`, from pieces that exist.
+
+**Directly in the body,** `assert c` is a propagating statement: the checker
+builds a `Result[Void, TestFailure]` from the condition and continues as for
+`_ ?= ...`. That path already splits `allow`, `disallow` and `mock` scopes, and
+handles a helper that returns a value.
+
+**Inside a nested statement** there is no early return to use, so the outermost
+statement that holds the `assert` runs inside a loop of one pass. An `allow`,
+`disallow` or `mock` that the first path splits never counts as that statement.
+Written as source:
+
+```blorp
+pure test "parses integers":
+    for (text, want) in [("0", Some(0)), ("x", None)]:
+        assert parse_int(text) == want
+
+    assert parse_int("7").is_some()
+```
+
+becomes
+
+```blorp
+var failure: Option[TestFailure] = None
+
+while True:
+    for (text, want) in [("0", Some(0)), ("x", None)]:
+        left = parse_int(text)
+        right = want
+
+        if (left == right).not():
+            failure = Some(comparison_failure(...))
+            break
+
+    if failure.is_some():
+        break
+
+    break
+
+_ ?= failure_result(failure)
+_ ?= condition_result(parse_int("7").is_some(), ...)
+Ok(void)
+```
+
+This is a picture, not the method. The checker resolves the whole comparison
+first and then binds its checked operands. Binding the source of one side alone
+would make `7` an `Int` beside a `UInt8`, and could not type `[]`.
+
+One rule covers every nested position. A failed `assert` records the failure and
+breaks. Each source loop that holds an `assert` is followed by the same check. An
+`if` or `match` needs nothing extra, because the break leaves the one-pass loop.
+`break` already unwinds `mock` scopes, and `verify` already checks that. A user's
+own `break` outside a loop is still an error, because the parser reports it.
+
+`comparison_failure` and the other helpers are private functions of
+`testing.brp`, which any module that can hold an `assert` has loaded. The checker
+finds them and `TestFailure` by designation, as `designate_race` in `check.brp`
+does for `first:`.
+
+**Alternatives rejected.** An early return in the IR touches `lower`, `own`,
+`verify`, `evaluate` and `emit`. A soft `assert` that records and continues runs
+the rest of a test on values already known to be wrong, and D4 chose fail-fast.
+Nesting the rest of the body inside each branch duplicates it in every arm.
+
+## Running tests
+
+### Selecting and grouping
+
+`blorp test` with no path walks the current directory, as `blorp format` walks
+its arguments: hidden entries are skipped, and `--exclude` leaves out a file or
+directory. The walk moves from `src/format/` to `src/common/cli/`, and both
+commands use it. A path that names a file runs that file alone.
+
+Each directory's test files make **one program**, in path order. This matches
+Blorp's driver (`group_sources` in `test/driver/selection.brp`). It bounds the
+size of each program, names the directory that leaks, and relinks only what
+changed. The cost is one link for each directory on a first run. Tests run one at
+a time, in file order (K6).
+
+A directory that does not compile is reported, the others still run, and the
+command fails.
+
+The loaded program publishes its list of tests: file, position, description and
+purity. `--list` and `--filter` read that list, so neither needs a run.
+
+### The test program
+
+The program's entry calls `_test_runner`, which user code cannot import.
+`blorp test` starts it as
+
+```text
+program REPORT SECONDS [INDEX ...]
+```
+
+and the program runs the tests with those indexes, or every test when none is
+given. `blorp test` starts no program when it selected no test. `REPORT` is a
+file in the run's temporary directory. The runner appends one line when a test
+starts and one when it ends:
+
+```text
+start 4 src/parse.test.brp:40:1 "deep nesting"
+pass 4
+start 5 src/parse.test.brp:52:1 "unterminated string"
+fail 5
+```
+
+The runner prints failures itself, right after anything the test printed. Output
+from tests passes straight through. `blorp test` reads the report for the counts
+and prints the total. A program built by `blorp compile --test-suite` and started
+without arguments runs every test and writes no report.
+
+A new builtin opens the report, and a second records a line. Recording also
+flushes standard output, so a later crash cannot take earlier lines with it, and
+sets the time limit. If a line cannot be written, the program ends with a status
+of its own, so that a full disk is not blamed on a test. Both carry the
+`RuntimeTestOutput` authority that `MANIFEST_PERMISSIONS_PLAN.md` proposes, so
+only `_test_runner` can use them and a test never needs a permission for them.
+Neither needs a seed rotation: the compiler holds the library as text, and
+`945c7b952` and `f904b864f` added library builtins without one.
+
+### Crashes and hangs
+
+The time limit is an `alarm` in the test program, set when each test starts and
+cancelled when it ends. It is 60 seconds for each test; `--timeout SECONDS`
+changes it, and 0 turns it off. A test that runs longer ends the program with
+`SIGALRM`. `blorp test` starts no task and stays single-threaded, as D8 requires.
+
+When the program ends early, the report says which test had started and not
+ended. `blorp test` names that test, says how many in the directory did not run,
+and goes on to the next directory:
+
+```text
+FAIL src/parse.test.brp:40:1 "deep nesting"
+  crashed: signal 11 (a stack overflow ends this way)
+src: 12 passed, 1 failed, 6 not run
+```
+
+A test stopped by the limit says `stopped after 60 s` instead.
+
+Go treats a crash the same way. Revision 6 started the program again for the
+remaining tests. The reviews found three faults in that loop, one of them an
+endless restart. Crashes should be rare in Blorp, and `--filter` runs the rest.
+
+### Keeping linked programs
+
+`blorp test` still compiles every directory on every run, then links only when
+the C is new:
+
+```text
+.blorp-cache/                  # in the current directory
+  .gitignore                   # "*", so that the directory is never committed
+  test/<hash of the directory's path>/
+    program-<digest>
+```
+
+The digest covers the C, the C compiler's path, what `cc -v` prints, and the link
+arguments. `cc -v` names the target; `cc --version` does not, and GCC prints the
+same version text on arm64 and amd64. The C holds everything the compiler and the
+library contributed, so the cache needs no compiler fingerprint and no list of
+source files.
+
+- The C and the report go in a temporary directory, as for `blorp run`. Two runs
+  at once therefore never share a report.
+- A link writes to a name of its own, the random name of the run's temporary
+  directory, and then renames. A partial file is therefore never used. After
+  that, the other files in the directory are removed. The cache holds one
+  program for each directory, and needs no index, clock or eviction rule.
+- **One rule covers every fault.** If a link into the cache fails for any reason,
+  or a kept program does not start, `blorp test` removes the kept program, links
+  in the temporary directory and runs that, once. "Did not start" means that it
+  left no report: it was missing, damaged, removed by another run, or on a volume
+  that forbids running programs. A failure there is status 4. A program that
+  Ctrl-C ended is never tried again; that is checked first.
+- `--no-cache` goes straight to the temporary directory. Deleting the cache is
+  always safe.
+
+For the one-test suite this takes a repeated run from about 275 ms to about
+35 ms, 13 to 19 ms of which is asking the C compiler for its version. For the
+checker's suites, hashing 46 MB of C adds about 0.26 s to the 1.8 s compile.
+
+**Every selected test runs on every run.** No result is stored, so `blorp test`
+cannot report a pass that did not happen. Running only the affected tests may come
+later as an option, never as the default (K1, [Later](#later)).
+
+### Command
+
+```text
+blorp test [OPTION ...] [PATH ...]
+
+  --filter TEXT             run tests whose `FILE "DESCRIPTION"` contains TEXT
+  --list                    list the selected tests and stop
+  --timeout SECONDS         stop a test that runs longer (default 60; 0: never)
+  --verbose                 also print each passing test
+  --exclude PATH            leave a file or directory out of the walk
+  --no-cache                link in a temporary directory
+  --release                 drop debug.log and link at -O2
+  --cc PATH                 the C compiler (default: cc on PATH)
+  --library-root DIRECTORY  --packages-root DIRECTORY   as for blorp run
+```
+
+Failures and `--list` both begin with `FILE:LINE:COLUMN "DESCRIPTION"`, so tools
+can read them. `--filter '"adds"'`, with the quotes, selects one description
+exactly. A run where everything passes prints one line for each directory and the
+total.
+
+| Status | When |
+| ---: | --- |
+| 0 | every selected test passed |
+| 1 | a compile error; a test that failed, crashed or ran too long; a leak; no test selected |
+| 2 | wrong usage |
+| 3 | a path or report that cannot be read or written, or no C compiler |
+| 4 | a fault in Blorp: the C does not compile, the program does not start, or its status and report disagree |
+| `SIGINT` | Ctrl-C stops the whole run, and `blorp` ends by that signal, as `blorp run` does |
+| 131 | Ctrl-\\ stops the whole run, as in `blorp run` |
+
+With several directories, the highest status wins, as in `blorp format`. "No test
+selected" is 1 so that a mistyped filter in CI does not pass.
+
+Leak checking stays on (R4 of `RUN_AND_TEST_PLAN.md`). `BLORP_LEAK_CHECK=strict`
+prints two lines even when nothing leaks, so a second value, `quiet`, makes the
+same check but prints only on a leak. The driver keeps `strict`.
+
+## Code
+
+The module role (`src/common/syntax/source.brp`), with the helper that replaces
+each `== UserModule`:
+
+```blorp
+fixed union ModuleKind:
+    ...
+    UserModule
+    TestModule
+    DoctestModule
+
+
+-- Whether a module is the user's own source.
+pure func is_user_code(role: ModuleKind) -> Bool:
+    match role:
+        UserModule | TestModule | DoctestModule:
+            True
+        FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | PackageModule | InternalPackageModule:
+            False
+```
+
+A match without `_` fails to compile until it handles a new role. An `==`
+comparison and a match with `_` do not. Both kinds exist: the comparisons in
+`check.brp`, `bodies.brp` and `assemble.brp`, the `_` in `seal_program`, and the
+`UserModule` defaults in `permissions.brp`. Landing 3 changes them first, with no
+change in behavior. `DoctestModule` arrives with doctests.
+
+The parsed declaration (`src/common/syntax/syntax.brp`). It has its own list in
+the module, so no existing union grows:
+
+```blorp
+record ParsedTest {
+    start: Span,
+    module: ModuleId,
+    purity: Purity,
+    description: String,
+    description_span: Span,
+    body: ParsedBlock,
+    span: Span
+}
+```
+
+Assembly turns each test into a private function that returns `Result[Void,
+TestFailure]` and whose name no source can spell, as it does for today's entry.
+From specialization on, a test is an ordinary function.
+
+The predicate for private access, and one of its callers
+(`check/constructors.brp`). A `ModuleId` does not carry its role, so the contexts
+that hold the calling module today hold this record instead:
+
+```blorp
+-- Which private declarations the code being checked may use.
+record PrivateAccess {
+    module: ModuleId,
+    -- Every module's role, by module number.
+    roles: List[ModuleKind]
+}
+
+
+pure func may_use_private(access: PrivateAccess, declaring: ModuleId) -> Bool:
+    if access.module == declaring:
+        True
+    else:
+        match (access.role_of(access.module), access.role_of(declaring)):
+            (TestModule, UserModule): True
+            _: False
+
+
+-- today
+if declared_in == caller:
+    False
+
+-- after
+if access.may_use_private(declared_in):
+    False
+```
+
+## Landings
+
+Each is one squashed commit, useful alone and reversible. The brief for each one
+is written when its turn comes, from the sources of that day.
+
+| # | Landing | Needs | Lines in `src/` |
+| ---: | --- | --- | ---: |
+| 1 | `blorp run`: Ctrl-C during the link stops the C compiler and removes its files | – | 50 |
+| 2 | `blorp test FILE...` for today's `TESTS` suites, sharing the C compiler code, with the quiet leak check | 1 | 200 |
+| 3 | Role checks ask `is_user_code`; identical C | – | 80 |
+| 4 | Test files, `test`, `pure test`, `testing`, and `assert` directly in a body | 2, 3 | 1,200 |
+| 5 | `assert` in nested statements, and the `where` line | 4 | 400 |
+| 6 | `?=` for any `Result` or `Option` in a test | 4 | 500 |
+| 7 | Discovery, one program for each directory, `--filter`, `--list`, `--exclude` | 4 | 350 |
+| 8 | Reports: totals, crashes, the time limit | 7 | 250 |
+| 9 | Kept programs (`.blorp-cache`) | 8 | 200 |
+| 10 | `test func`, and `mock` by place | 4 | 600 |
+| 11 | Private access from test files | 4 | 400 |
+| 12 | Language server: completion, tokens and outline in test files | 4 | 300 |
+| 13 | Blorp's own suites move to test files; `TESTS` and `test.brp` are removed | 5 to 11 | fewer |
+| 14 | Doctests | 5, 6, 8, 10, 11 | 800 |
+
+- **Landing 1** is a fault that exists today. `blorp run` links through
+  `process.capture`, which puts the C compiler in its own process group. Ctrl-C
+  ends `blorp`, leaves the compiler running, and leaves
+  `/tmp/blorp-run-*` behind. Linking through `terminal.run` fixes it.
+- **Landing 2** has no report yet, so a crash gives 1 and
+  `crashed: signal 11`, without the name of a test. Landing 8 adds the name.
+- **Landing 4** rejects an `assert` in a nested statement until landing 5, with a
+  message, and says nothing of `test func` in its helps until landing 10. A
+  failure that has no location yet shows the test's own. It must already keep
+  the language server correct for an open test file. Landing 12 adds the
+  conveniences.
+- **Landing 8** also adds `SIGALRM` to the signals on which a program restores
+  the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
+  and unblocks `SIGALRM` before use, in case a parent ignored it.
+
+**Landing 13 in more detail.**
+
+- 349 files under `test/` hold a `TESTS` suite. They move one directory at a
+  time, since each directory is one program, and `test_parse.brp` becomes
+  `parse.test.brp`. A script turns each registered case into a declaration,
+  starting from T5b's `build/candidates-2026-12-10/t5b/tools/test_cases.py` in
+  the main checkout. Better failure messages come later, as people edit.
+- The driver stays, with its shards, sanitizer builds, `-Werror` flags and e2e
+  cases. It builds test files through `blorp compile --test-suite`, starts each
+  program with a report and no indexes, and reads the report, so a crash in CI
+  names its test. `blorp test` does not replace it: one shard took 177–226 s
+  where four took 93–107 s (T5b's baseline).
+- The driver's check that every test file belongs to a suite recognizes only
+  `test_*.brp` (`is_test_source` in `selection.brp`). It changes with the first
+  directory. Otherwise a renamed file would silently stop running.
+- The driver's e2e cases are `TestSuite` values built at run time. They keep the
+  small runner in `test.brp`, which moves to `test/driver/`.
+- `mock_fs.brp` becomes a `test func` after its last caller has moved, since an
+  ordinary function may not call one. Then the rule that ordinary functions may
+  use `mock` in a test build goes, with the `TESTS` guess in `check.brp`.
+
+### Ceilings
+
+The line figures above come from comparing with other landings, not from compiled
+code, so each is a trigger for a growth audit (`AGENTS.md`). They may be far too
+low: `mock` was estimated at 2,500 lines and needed 5,700.
+
+Landing 4 therefore starts with a spike of at most three hours on a branch that
+never lands. It implements `test` and `assert` in the checker for the cases in
+`assert_loop.brp` and `hybrid.brp`. Its line count sets the ceilings of landings
+4 and 5. If it passes 1,600 lines, or needs a change after `check`, stop and
+report.
+
+For every landing:
+
+- Fixed input: at most +0.05% allocations and peak heap, at most +0.40%
+  instructions, and identical C.
+- Own source: reported. `blorp run` cost +1.05% allocations for 380 lines, so
+  expect roughly +0.3% for each 100 lines. More than twice that is investigated.
+
+## Testing
+
+Each landing starts with a failing test and adds both accepted and rejected
+programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them;
+the command's are in `test/test_test/`, which mirrors a new `src/test/`. Landings
+4 to 6, 10 and 11 update the README and `grammar.ebnf`, and add their rows of
+[Error messages](#error-messages).
+
+| Landing | What its tests must show |
+| ---: | --- |
+| 1 | Ctrl-C while a slow C compiler runs: the compiler is gone, the directory is gone, and `blorp` ended by `SIGINT` |
+| 2 | Pass, fail, leak, crash, compile error, missing `cc` and failing `cc` each give their status; nothing is left under the temporary directory; a clean run prints no leak line |
+| 3 | The whole suite passes with identical C |
+| 4 | `assert` first, middle and last, and inside a top-level `allow` and `mock`; a failure inside `mock` restores the real function; each side evaluated once; `UInt8` and `[]` beside a literal; an unused value on the last line, and in a lambda; `for test in tests`; `testing` without an import, and the error for reusing its name; formatting twice changes nothing |
+| 5 | `assert` in `if`, `match`, `for`, `while` with `continue`, and loops inside them; in an `allow` and a `mock` inside a loop, with the real function restored after a failure; in the last `if` of a body; each rejected position, also with a loop in between; a resource and a scoped function in a condition |
+| 6 | Each error type; `Result` and `Option`; an annotation that decides nothing and one that the right side needed; a helper's own location is kept; inside `mock` and `allow`; annotated `?=` in ordinary functions is unchanged |
+| 7 | A directory that fails to compile does not stop the others; a filter that matches nothing exits 1; a file path runs that file alone |
+| 8 | A stack overflow, a pure endless loop and a blocked read are each named; tests before them are counted and those after are "not run"; the next directory runs; the terminal is restored; a report that cannot be written gives 3 and blames no test |
+| 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is replaced, so the run after links nothing; Ctrl-C during the first launch ends the run |
+| 10 | A production call, function value and constant are each rejected; a production method with the same name still works; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server |
+| 11 | Each kind of private declaration opens, through each row of the table under [Private access](#private-access); each closed case has a failing program, with `ResourceMatchedOutsideModule`'s message for a `match` on a resource union |
+| 12 | The existing LSP suites, with a test file open |
+| 13 | For each directory, the same number of cases before and after, and one broken case that fails in both |
+| 14 | A failure points into the original file; private names stay closed; a malformed header is an error |
+
+Prove each oracle by breaking the code it protects. For landing 9, make the
+digest ignore the C and watch the code-change test fail.
+
+## Risks
+
+- **Landing 4 is large.** Syntax, formatter, checker and runner only make sense
+  together. The spike tests the uncertain part first.
+- **A test that starts a process.** The limit kills the test program, not the
+  processes it started, because `process.capture` cleans up from inside that
+  program. Such a process can outlive `blorp test` and hold a CI pipe open.
+- **Tests that handle signals.** A program that can reach
+  `wait_for_termination` records the first Ctrl-C instead of ending, so
+  `blorp test` continues after it. A test that calls `terminal.exit_interrupted`
+  looks like Ctrl-C. Such tests belong in a directory of their own.
+- **Ctrl-Z.** The limit counts time while the program is stopped, so a test
+  continued after the limit is ended at once.
+- **Comparing dictionaries.** `debug.to_string` on a `Dict` prints its internal
+  table, which makes a failed comparison hard to read. The fix belongs to the
+  library, as its own change before landing 13.
+- **Work nearby.** `MANIFEST_PERMISSIONS_PLAN.md` plans a module
+  `_test_output.brp` for runner output. Whichever plan lands second uses the
+  first one's module. T5c, the loader's pure core, shares no code with this plan
+  except the code that assigns module roles.
+
+## Not in this plan
+
+Watch mode, coverage, benchmarks, fuzzing, snapshot files, tests inside ordinary
+`.brp` files outside doctests, JSON output, one process for each test, Windows,
+and moving the e2e driver onto `blorp test`.
+
+## Later
+
+**Parallel pure tests.** `pure test` says which tests may run together, so T5b
+needs no `PureTest` or `ImpureTest` type. But T5b's spike measured about 1 s
+saved for Blorp's suite, because 64.9 of its 72.1 s are in impure tests. Keith
+approved T5b only together with T5c, which makes many of those pure (D12 of
+`TEST_SPEED_PLAN.md`). It also needs a rule for a crash among tests that run
+together, and a report that pure code can write to.
+
+**Running only the affected tests.** A goal, and an option when it comes (K1).
+Revision 5 planned a manifest of source files, a hash of each test's call
+graph, and a store of results. No landing here builds them, for three reasons:
+
+- The kept program already saves the link and the first run, which are 250 of the
+  275 ms. Running the small suite again costs a few milliseconds.
+- A build of only the affected tests is a new program, so it pays the link and
+  the first run that it was meant to avoid.
+- An error in that hash would leave out a test that should have run.
+
+It becomes worth building when running the tests, not linking them, is the slow
+part. Its design then keeps three rules:
+
+- `blorp test` without the option runs every selected test.
+- A test that was left out is counted as not run, never as passed.
+- When it is unclear whether a test is affected, the test runs.
+
+The cheapest first step leaves out a directory's pure tests when the same program
+has passed them before. It keeps the linked program, and needs no call graph.
+It should come with a measurement from a project that needs it.
+
+## Decisions
+
+**Settled by Keith, 2026-12-14.**
+
+| # | Decision |
+| --- | --- |
+| D1 | `test` is a contextual word |
+| D2 | The library module is `testing`; `test.brp` retires after the migration |
+| D3 | `[private] [pure] test func`, in any user module |
+| D4 | Failures are values; `?=` takes any `Result` or `Option` in a test; `assert`; a small `testing` |
+| D5 | `testing` is available in test files and doctests without an import |
+| D6 | Test files may use `private` and `private_create` items of user modules |
+| D7 | A doctest receives its module and the public declaration that follows |
+| D8 | `blorp test` itself stays single-threaded |
+| D9 | `.blorp-cache` for `blorp test` |
+
+**Settled by Keith, 2026-12-15.** Each changes one of the decisions above or an
+older plan's, or adds a mechanism, which `blorp/AGENTS.md` asks him to approve. He
+approved K2 to K6 as proposed.
+
+- **K1. Running only the affected tests is a goal.** The proposal was to leave it
+  out (revision 5's phases 3 and 4, with `--affected`, `--since`, `--rerun` and the
+  hermeticity classes). Keith: "That's something we can aspire to or make
+  optional." This plan reads that as: no landing below builds it, and when it is
+  built the user asks for it. [Later](#later) says when it is worth building and
+  which rules it keeps.
+- **K2. A crashed or stopped test is a failed test, so `blorp test` exits 1.** R5
+  of `RUN_AND_TEST_PLAN.md` gives `128 + signal`. That fits one program, but here
+  other directories run after the crash, and the message names the signal.
+- **K3. New mechanisms:** the report file, the two builtins behind it, a default
+  limit of 60 seconds for each test, and `BLORP_LEAK_CHECK=quiet`. Without the
+  report a crash cannot be named.
+- **K4. A smaller cache than D9 approved:** the newest program for each
+  directory, with no index, eviction, stored results, `--cache-dir` or
+  `--clean-cache`. It keeps D9's repair of damaged files and its fallback.
+- **K5. A test body has no result value.** D4 let a body end in a
+  `Result[Void, TestFailure]`. Writing `assert` before that line does the same,
+  and then no last line can pass unchecked.
+- **K6. Pure tests do not run in parallel yet.** D8 expected it inside the test
+  program. This waits for T5c, as D12 of `TEST_SPEED_PLAN.md` already says, and
+  then uses `pure test` in place of D13's `PureTest` and `ImpureTest`.
+
+Two smaller changes to D3's details are not confirmed yet, and landing 10 needs
+them: the second check against production use sits at the end of `check`, not in
+`verify`, and a `test func` cannot be called as a method.
+
+## Handback
+
+For each landing, return the commit, the evidence for its row under
+[Testing](#testing), the cost measurement, and the line counts for source and
+tests. Stop and ask if a landing needs a change after `check` that this plan does
+not name, passes its line figure, or meets a rule here that proves ambiguous.

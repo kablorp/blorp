@@ -212,7 +212,10 @@ done.
     natives. L4 pinned a seed that knows both labels
     (`blorp-seed-d62b0aacb2f1`).
   - **Landed:** `blorp run` (`RUN_AND_TEST_PLAN.md`), at -O0 by default, and `--release` (eliding `debug.log` and linking at -O2) in `DEBUG_PLAN.md` D1.
-  - **Next:** `blorp test` (`RUN_AND_TEST_PLAN.md`).
+  - **Next:** `blorp test`, with first-class tests:
+    [`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md). Keith settled its decisions on
+    2026-12-14 and 2026-12-15. Nothing is implemented; its landing 1, Ctrl-C
+    while `blorp run` links, is next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses
