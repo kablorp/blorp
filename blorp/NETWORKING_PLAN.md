@@ -1659,7 +1659,7 @@ importers:
     15%, is 821,234, where it was 796,856.
 - **Does a body part copy the buffer?** Yes. `read_body` passes its `buffer`
   to `receive_until_read` and rebinds it from the result, but its loop still
-  carries the old value out on the paths that leave the loop: emit dups it, `var buffer = received`
+  carries the old value on the paths that end it: emit dups it, `var buffer = received`
   starts at a reference count of 2, and `buffer + data` copies the whole
   buffer once per part (`blorp_list_concat_take_left` takes the left side in
   place only when unique). Within a part, each further chunk of a receive
@@ -1678,18 +1678,53 @@ importers:
   small parts costs time quadratic in its size, bounded by `body_bytes`
   and the head's `header_section_bytes`. A `Content-Length` body is one
   part.
-  - **The cause is a gap in `own`, not in the source.** A `var` that a loop
-    carries is dup'd at a call whenever a path leaves the loop without
-    reassigning it, even when nothing reads it after the loop. The same call
-    outside a loop moves the buffer and appends in place, and so does a loop
-    whose every exit reassigns it: 5 allocations, growing in place, for 500
-    parts, against 504 allocations and 128 MB (`faithful_brk.brp` and
-    `faithful_brk_reassign.brp` in the coordinator's `copy-probe/`).
-  - **So the design stays and the compiler is fixed** (AGENTS.md: measure
-    the cost rather than bend a design to avoid it). Until then, a client
-    that sends a chunked body in many small packets can hold the one
-    carrier for up to `request_timeout`, so N5 must not serve untrusted
-    clients before that fix lands.
+  - **The compiler's part of the cause is fixed** (2026-12-14). A `var` that a
+    loop carries was dup'd at a call whenever a path left the loop without
+    reassigning it, even when nothing read it after the loop, because the
+    loop handed every carried `var` out. It now hands out only those read
+    after it, and so does a match. `faithful_brk.brp`, 500 parts through a
+    loop that leaves by `break`, went from 504 allocations and 128 MB to 5
+    allocations, growing in place, with the same output.
+  - **Where the fact lives.** Checking records it, because it is the first
+    phase that resolves every read, and it meets them in order: one table per
+    body holds each `var`'s last read, so there is no extra pass and no scan
+    per loop. The clock is the count of carrying loops and matches that have
+    ended, and it only goes up, so a read in one arm counts as after a loop in
+    an arm above it: that can keep a value no run needs, never drop one. A
+    loop's end counts as a read of all it carries, for its next round.
+    Specialization turns the table into one flag per carried binding. Lowering
+    unbinds the others, so a read the table missed would be an internal
+    compiler error, not a stale value.
+  - **`read_body` still copies, as it is written.** It ends on a flag,
+    `while finished.is_none()`, so the round that sets `finished` goes back to
+    the condition with the old `buffer`, and the call cannot take it. Measured
+    with one-byte chunks that each arrive alone, 1,000 after a first chunk of
+    8 MiB: 0.56 s of CPU before the fix and 0.54 s after. The same loop
+    written as `while True` with a `break` in each ending arm goes from 0.63 s
+    to 0.09 s, against 0.07 s after a first chunk of 1 KiB, so its cost no
+    longer grows with the body. So N5 must not serve untrusted clients until
+    `read_body` leaves by `break`.
+  - **Left in `own`:** a loop drops a `var` it never reads before reassigning
+    it at the end of the round, not the start. If another `var` holds the same
+    List, a call on that one copies. `for` and `while condition` loops did
+    this already; a loop with a `break` now does too when nothing reads the
+    `var` after it, where the dead output used to drop it early. Declaring it
+    inside the loop avoids the copy.
+  - **What it costs the compiler** (macOS arm64, `self-compile-cost 81b7886fd
+    HEAD --stage2 --rounds 3` on this landing's commit): on the fixed input,
+    18,309,123 to 18,375,554 allocations (+0.36%) and +0.13% retired
+    instructions. Stage 2 makes 0.01% fewer allocations and retires 0.04%
+    more instructions, so the compiler's own loops gain nothing. 2,378 random
+    programs of nested loops, matches and `?=` printed the same under both
+    compilers, with no leak, 646 of them under ASan and UBSan.
+  - **Limits moved:** two compile ceilings, because the last-read table adds
+    about 0.4% to a compile and both were within 0.5% of their limits.
+    `int32`'s values program went from 75,536 allocations to 86,972, its
+    measured 75,627 plus 15%; the terminal input program from 143,820 to
+    144,300, its measured count rounded up to ten. Test files with `assert`,
+    which landed on `main` first, make 34 of those. Production lines are +229
+    net against a ceiling of +180, accepted because that figure came from no
+    spike.
 - **Demo** (2026-12-14, `blorp run` of the coordinator's `hello_server.brp`
   on a free port): its `check.sh` passed 10 of 10, and 2,000 requests from 50
   parallel clients all got 200, in 2.73 s.

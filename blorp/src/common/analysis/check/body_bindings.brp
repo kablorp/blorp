@@ -1,0 +1,115 @@
+---
+The bindings a body has declared while it is checked, and where it last read
+each `var`.
+
+A loop or match carries out the `var`s it may have reassigned, but only those
+that later code reads need a value there. Lowering gives the others none, so
+ownership does not keep, and copy, a value for a read that never comes.
+
+Checking has seen every read only when the body ends. So it numbers each loop
+and match that carries a `var`, from 1, as it ends: its exit. It notes for each
+`var` the newest exit before a read of it, in the order checking meets them. A
+`var` is read after an exit when that number is the exit's or a later one:
+- code checked after a loop or match is taken to follow it, even in another arm
+  of a match around it, which keeps a value that arm cannot need;
+- a loop's next iteration may read every `var` the loop carries, so the loop's
+  end is a read of each that follows every exit inside the loop.
+
+A read this missed could not compile to a wrong value: lowering leaves the
+binding without one, and reports the read as a compiler error.
+---
+import:
+    ./model:
+        BindingDefinition,
+        BindingId,
+        BodyOwner,
+        CarriedBindings,
+        NOTHING_CARRIED,
+        binding_id,
+        binding_number
+    ./name_uses: NameUse, Referent(BindingReferent)
+
+
+record BodyBindings {
+    definitions: List[BindingDefinition],
+    -- The newest exit, which counts them.
+    exits: Int,
+    -- By binding, the newest exit before a read of it. A binding with no row
+    -- has none.
+    last_reads: List[Int]
+}
+
+
+pure func body_bindings(definitions: List[BindingDefinition]) -> BodyBindings:
+    { definitions = definitions, exits = 0, last_reads = [] }
+
+
+pure func next_binding(bindings: BodyBindings) -> BindingId:
+    binding_id(bindings.definitions.length())
+
+
+pure func declare(bindings: BodyBindings, definition: BindingDefinition) -> BodyBindings:
+    { bindings | definitions = bindings.definitions.append(definition) }
+
+
+-- Notes the reads among a value's name uses. Only a `var` is ever carried, and
+-- only its own body can read it.
+pure func note_reads(bindings: BodyBindings, uses: List[NameUse], body: BodyOwner) -> BodyBindings:
+    var noted = bindings
+
+    if bindings.exits > 0:
+        for use in uses:
+            match use.referent:
+                BindingReferent(read):
+                    if read.owner == body:
+                        match bindings.definitions.get(read.binding.binding_number()):
+                            Some(definition):
+                                if definition.mutable:
+                                    noted = noted.note_read(read.binding)
+                            None:
+                                void
+                _:
+                    void
+
+    noted
+
+
+private pure func note_read(bindings: BodyBindings, id: BindingId) -> BodyBindings:
+    position = id.binding_number()
+
+    if bindings.last_reads.get_or(position, 0) == bindings.exits:
+        bindings
+    else:
+        var last_reads = bindings.last_reads
+
+        while last_reads.length() <= position:
+            last_reads = last_reads.append(0)
+
+        { bindings | last_reads = last_reads.set(position, bindings.exits) }
+
+
+-- What a loop or match that has ended carries, and the bindings after it.
+record EndedFlow {
+    carried: CarriedBindings,
+    bindings: BodyBindings
+}
+
+
+-- The end of a match that carries `carried`.
+pure func end_match(bindings: BodyBindings, carried: List[BindingId]) -> EndedFlow:
+    if carried.is_empty():
+        { carried = NOTHING_CARRIED, bindings = bindings }
+    else:
+        exit = bindings.exits + 1
+
+        { carried = { bindings = carried, exit = exit }, bindings = { bindings | exits = exit } }
+
+
+-- As `end_match`, once the loop's next iteration has read what it carries.
+pure func end_loop(bindings: BodyBindings, carried: List[BindingId]) -> EndedFlow:
+    var read_again = bindings
+
+    for id in carried:
+        read_again = read_again.note_read(id)
+
+    read_again.end_match(carried)

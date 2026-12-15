@@ -3391,7 +3391,9 @@ the output may already be new.
    definitions with function-owned `ValueId`s, separate from the bindings that
    name them. Matches become selection graphs over typed places that enter one
    shared body per arm; bound matches and `if` become joins with typed carried
-   values, and loops carry values through their headers. A match with no test
+   values, and loops carry values through their headers. A loop or join hands
+   out only the carried values that later code reads, which checking recorded
+   ([`body_bindings`](src/common/analysis/check/body_bindings.brp)). A match with no test
    whose pattern binds nothing or only the scrutinee itself, as `_`, `(_, _)`,
    `Unit.Only` and any pattern on an erased union do, instead continues its
    block with that arm, so it costs what a plain binding does.

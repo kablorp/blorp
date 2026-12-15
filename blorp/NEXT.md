@@ -525,9 +525,11 @@ done.
     ("Serve TCP connections with serve and serve_at", 2026-12-14).
   - **N5 done,** but for the response's `date`: `network/http_server`
     ("Add network/http_server: the HTTP/1.1 connection handler",
-    2026-12-14). It must not serve untrusted clients until `own` stops
-    copying a loop-carried buffer, which makes a chunked body in many small
-    parts quadratic (the plan's N5 record).
+    2026-12-14). The compiler no longer copies a loop-carried buffer that
+    nothing reads after the loop: 500 parts went from 504 allocations to 5.
+    It must not serve untrusted clients until `read_body` leaves its loop by
+    `break`: ending on a flag, it still copies, which makes a chunked body in
+    many small parts quadratic (the plan's N5 record).
   - **N4 done:** `termination`'s `wait_for_termination`, one handler for
     SIGTERM and SIGINT that composes with the terminal's ("Add termination:
     wait_for_termination for SIGTERM and SIGINT", 2026-12-14). The HTTP e2e

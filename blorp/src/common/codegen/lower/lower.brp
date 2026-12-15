@@ -27,6 +27,7 @@ import:
         or_internal_error
     ../../utils/results: translated_list
     ../specialize/specialize as specialized:
+        CarriedBinding,
         ConcreteArm,
         ConcreteBinding,
         ConcreteBody(ConcreteValueBody, ConcreteMatchBody),
@@ -462,7 +463,7 @@ private record PendingJoin {
 -- and `continue` emit LIFO `PopMocks` steps before transferring.
 private record SourceLoopContext {
     target: LoopTarget,
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     next: List[ValueId],
     result: ValueId,
     active_mocks: Option[List[List[ValueId]]]
@@ -490,7 +491,7 @@ private record PendingFor {
     iteration: ForInput,
     item: Option[BindingId],
     body: PreparedBlock,
-    source_carried: List[BindingId],
+    source_carried: List[CarriedBinding],
     bindings: List[Option[ValueId]],
     span: Span
 }
@@ -1273,39 +1274,18 @@ private pure func lower_pending_join(
     binding_facts: List[ConcreteBinding],
     context: Option[SourceLoopContext]
 ) -> Result[BuiltBlockValue, Diagnostic]:
-    span = join.span
-    value_type = join.value_type
-    id = ValueId.Underlying(scrutinee.builder.next_value)
-    var next_value = scrutinee.builder.next_value + 1
-    var carried: List[ValueParameter] = []
-    var values = scrutinee.bindings
-    var failure: Option[Diagnostic] = None
-
-    for binding in join.carried:
-        position = binding.binding_number()
-
-        match binding_facts.get(position):
-            None:
-                failure = Some(invalid_binding(span))
-                break
-            Some(fact):
-                parameter: ValueParameter = {
-                    id = ValueId.Underlying(next_value),
-                    value_type = fact.value_type,
-                    span = fact.span
-                }
-
-                carried = carried.append(parameter)
-                values = values.set(position, Some(parameter.id))
-                next_value = next_value + 1
-
-    ready: Void ?= match failure:
-        Some(error): Err(error)
-        None: Ok(void)
+    reserved ?= reserve_outputs(
+        scrutinee.builder.next_value,
+        scrutinee.bindings,
+        join.carried,
+        join.value_type,
+        join.span,
+        binding_facts
+    )
 
     pending: PendingJoin = {
-        result = { id = id, value_type = value_type, span = span },
-        carried = carried,
+        result = reserved.result,
+        carried = reserved.carried,
         scrutinee = scrutinee.value,
         join = join,
         bindings = scrutinee.bindings,
@@ -1314,11 +1294,11 @@ private pure func lower_pending_join(
 
     Ok({
         builder = {
-            next_value = next_value,
+            next_value = reserved.next_value,
             entries = scrutinee.builder.entries.append(AwaitingArms(pending))
         },
-        value = id,
-        bindings = values
+        value = reserved.result.id,
+        bindings = reserved.bindings
     })
 
 
@@ -1475,9 +1455,9 @@ private pure func lower_exit(
                     })
 
 
--- Reserve the parent outputs now; headers and the complete local interval are
--- numbered only after the containing block has published all its definitions.
-private record ReservedLoopOutputs {
+-- What a join or loop hands to the block after it: its result, the carried
+-- bindings that block reads, and the binding map without the others.
+private record ReservedOutputs {
     next_value: Int,
     result: ValueParameter,
     carried: List[ValueParameter],
@@ -1485,16 +1465,19 @@ private record ReservedLoopOutputs {
 }
 
 
-private pure func reserve_loop_outputs(
+-- Reserve the parent outputs now; arms, headers and the complete local interval
+-- are numbered only after the containing block has published all its definitions.
+private pure func reserve_outputs(
     next_value: Int,
     bindings: List[Option[ValueId]],
-    carried_bindings: List[BindingId],
+    carried_bindings: List[CarriedBinding],
+    value_type: TypeRef,
     span: Span,
     facts: List[ConcreteBinding]
-) -> Result[ReservedLoopOutputs, Diagnostic]:
+) -> Result[ReservedOutputs, Diagnostic]:
     result: ValueParameter = {
         id = ValueId.Underlying(next_value),
-        value_type = VoidType,
+        value_type = value_type,
         span = span
     }
 
@@ -1503,23 +1486,28 @@ private pure func reserve_loop_outputs(
     var values = bindings
     var failure: Option[Diagnostic] = None
 
-    for id in carried_bindings:
-        position = id.binding_number()
+    for outgoing in carried_bindings:
+        position = outgoing.binding.binding_number()
 
         match facts.get(position):
             None:
                 failure = Some(invalid_binding(span))
                 break
             Some(fact):
-                parameter: ValueParameter = {
-                    id = ValueId.Underlying(cursor),
-                    value_type = fact.value_type,
-                    span = fact.span
-                }
+                if outgoing.read_after:
+                    parameter: ValueParameter = {
+                        id = ValueId.Underlying(cursor),
+                        value_type = fact.value_type,
+                        span = fact.span
+                    }
 
-                carried = carried.append(parameter)
-                values = values.set(position, Some(parameter.id))
-                cursor = cursor + 1
+                    carried = carried.append(parameter)
+                    values = values.set(position, Some(parameter.id))
+                    cursor = cursor + 1
+                else:
+                    -- A read before the next assignment would be an error here,
+                    -- not a stale value.
+                    values = values.set(position, None)
 
     match failure:
         Some(error): Err(error)
@@ -1532,7 +1520,14 @@ private pure func prepare_while(
     loop: ConcreteWhile,
     facts: List[ConcreteBinding]
 ) -> Result[BuiltBlockValue, Diagnostic]:
-    reserved ?= reserve_loop_outputs(builder.next_value, bindings, loop.carried, loop.span, facts)
+    reserved ?= reserve_outputs(
+        builder.next_value,
+        bindings,
+        loop.carried,
+        VoidType,
+        loop.span,
+        facts
+    )
 
     pending: PendingWhile = {
         result = reserved.result,
@@ -1620,10 +1615,11 @@ private pure func prepare_for(
 ) -> Result[BuiltBlockValue, Diagnostic]:
     input ?= builder.prepare_for_input(bindings, loop.iteration, facts)
 
-    reserved ?= reserve_loop_outputs(
+    reserved ?= reserve_outputs(
         input.builder.next_value,
         input.bindings,
         loop.carried,
+        VoidType,
         loop.span,
         facts
     )
@@ -1725,7 +1721,7 @@ private record PreparedSelection {
     scrutinee: ConcreteExpr,
     selection: ConcreteSelection,
     arms: List[PreparedArm],
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     value_type: TypeRef,
     span: Span
 }
@@ -1884,7 +1880,11 @@ private pure func source_edge(
     control: SourceControl,
     span: Span
 ) -> Result[LoopExit, Diagnostic]:
-    carried ?= bindings.carried_values(context.carried, span)
+    leaving = match control:
+        BreakSource: context.carried.handed_out()
+        ContinueSource: context.carried
+
+    carried ?= bindings.carried_values(leaving, span)
 
     match control:
         BreakSource: Ok(Break({ value = context.result, carried = carried, span = span }))
@@ -2668,12 +2668,20 @@ private pure func complete_joins(
 
 private pure func carried_values(
     bindings: List[Option[ValueId]],
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     span: Span
 ) -> Result[List[ValueId], Diagnostic]:
     carried.translated_list(
-        pure func(id: BindingId) -> Result[ValueId, Diagnostic]: bindings.read_binding(id, span)
+        pure func(each: CarriedBinding) -> Result[ValueId, Diagnostic]: bindings.read_binding(
+            each.binding,
+            span
+        )
     )
+
+
+-- Those a loop or match arm hands out, in the order `reserve_outputs` gave.
+private pure func handed_out(carried: List[CarriedBinding]) -> List[CarriedBinding]:
+    carried.filter(pure func(each: CarriedBinding) -> Bool: each.read_after)
 
 
 private pure func boolean_selection(
@@ -2706,7 +2714,7 @@ private record BuiltHeaders {
 private pure func build_headers(
     next_value: Int,
     bindings: List[Option[ValueId]],
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     span: Span,
     facts: List[ConcreteBinding]
 ) -> Result[BuiltHeaders, Diagnostic]:
@@ -2715,15 +2723,15 @@ private pure func build_headers(
     var values = bindings
     var failure: Option[Diagnostic] = None
 
-    for id in carried:
-        position = id.binding_number()
+    for each in carried:
+        position = each.binding.binding_number()
 
         match facts.get(position):
             None:
                 failure = Some(invalid_binding(span))
                 break
             Some(fact):
-                match bindings.read_binding(id, span):
+                match bindings.read_binding(each.binding, span):
                     Err(error):
                         failure = Some(error)
                         break
@@ -2814,7 +2822,7 @@ private pure func complete_while(
 
     condition ?= empty.builder.lower_block_value(headers.bindings, loop.condition, facts, None)
     -- Both the final False edge and the True body consume the condition's map.
-    false_values ?= condition.bindings.carried_values(loop.carried, loop.span)
+    false_values ?= condition.bindings.carried_values(loop.carried.handed_out(), loop.span)
 
     condition_block ?= condition.builder.entries.complete_joins(
         condition.builder.next_value,
@@ -3059,7 +3067,11 @@ private pure func complete_for(
 
     prefixed = { body | entries = next.builder.entries.concat(body.entries) }
     true_block ?= prefixed.complete_source_body(context, pending.span, facts, unions)
-    false_values ?= headers.bindings.carried_values(pending.source_carried, pending.span)
+
+    false_values ?= headers.bindings.carried_values(
+        pending.source_carried.handed_out(),
+        pending.span
+    )
 
     arms: List[LoopArm] = [
         { id = match_arm_id(0), inputs = inputs.inputs, body = true_block.body },
@@ -3301,7 +3313,7 @@ private pure func lower_yielding_arm(
     inputs: BoundInputs,
     prefix: BuiltBlock,
     arm: PreparedArm,
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     facts: List[ConcreteBinding],
     unions: List[ConcreteUnion],
     context: Option[SourceLoopContext]
@@ -3318,7 +3330,7 @@ private pure func lower_yielding_arm(
         context
     )
 
-    outgoing ?= result.bindings.carried_values(carried, arm.span)
+    outgoing ?= result.bindings.carried_values(carried.handed_out(), arm.span)
 
     completed ?= prefix.entries
         .concat(result.builder.entries)
@@ -3358,7 +3370,7 @@ private pure func lower_join_arm(
     initial_value: Int,
     outer: List[Option[ValueId]],
     arm: PreparedArm,
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     facts: List[ConcreteBinding],
     unions: List[ConcreteUnion],
     context: Option[SourceLoopContext]

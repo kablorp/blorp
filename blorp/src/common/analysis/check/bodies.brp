@@ -146,6 +146,7 @@ import:
         named_value,
         offered_entries,
         offered_value
+    ./body_bindings: BodyBindings, body_bindings
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./callables:
         CheckedTest,
@@ -475,6 +476,7 @@ import:
         parameter_position,
         union_occurrence,
         callable_parameter,
+        NOTHING_CARRIED,
         binding_id,
         implementation_rows
     ./name_uses:
@@ -520,7 +522,7 @@ private record MatchContext {
 private record ResolvedMatch {
     lambdas: List[LambdaRow],
     body: CheckedJoin,
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     uses: List[NameUse],
     scopes: BodyScopes
 }
@@ -614,14 +616,14 @@ private pure func resolve_arm_prefix(
     match_context: MatchContext,
     previous: List[patterns.PatternRow],
     id: MatchArmId,
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     context: ResolutionContext,
     lambdas: List[LambdaRow]
 ) -> Result[ResolvedArmPrefix, CheckError]:
     pattern ?= arm.pattern.resolve_arm(
         match_context.subject,
         match_context.scope,
-        bindings.length(),
+        bindings.definitions.length(),
         id,
         previous,
         context
@@ -630,7 +632,7 @@ private pure func resolve_arm_prefix(
     block ?= arm.block.statements.resolve_statements(
         {
             lambdas = lambdas,
-            bindings = bindings.concat(pattern.bindings),
+            bindings = { bindings | definitions = bindings.definitions.concat(pattern.bindings) },
             scope = pattern.scope,
             statements = [],
             reassigned = [],
@@ -648,7 +650,7 @@ private pure func resolve_match(
     return_type: TypeUse,
     scope: List[ScopedValue],
     body: ParsedMatch,
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     context: ResolutionContext,
     lambdas: List[LambdaRow]
 ) -> Result[ResolvedMatch, CheckError]:
@@ -660,7 +662,7 @@ private pure func resolve_match(
             lambdas = started.lambdas,
             arms = [],
             cases = [],
-            bindings = bindings,
+            bindings = bindings.note_reads(started.uses, context.caller.body),
             expectation = return_type.return_expectation(),
             reassigned = [],
             uses = started.uses,
@@ -682,7 +684,7 @@ private pure func resolve_match(
             selection = selected,
             arms = resolved.arms,
             -- Only the function return follows this match.
-            carried = []
+            carried = NOTHING_CARRIED
         },
         lambdas = resolved.lambdas,
         bindings = resolved.bindings,
@@ -725,7 +727,7 @@ private union ValueExpectation:
 private record ResolvedValue {
     lambdas: List[LambdaRow],
     value: CheckedExpr,
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     reassigned: List[BindingId],
     -- The value's uses alone, not those of the block it follows.
     uses: List[NameUse],
@@ -739,7 +741,7 @@ private record JoinProgress {
     lambdas: List[LambdaRow],
     arms: List[CheckedJoinArm],
     cases: List[patterns.PatternRow],
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     expectation: ValueExpectation,
     reassigned: List[BindingId],
     -- The scrutinee's and the arms' uses so far.
@@ -2033,7 +2035,7 @@ private record ResolvedMockBindings {
     bindings: List[CheckedMockBinding],
     setup: List[CheckedStatement],
     lambdas: List[LambdaRow],
-    definitions: List[BindingDefinition],
+    definitions: BodyBindings,
     uses: List[NameUse]
 }
 
@@ -2124,7 +2126,7 @@ private pure func resolve_mock_bindings(
 
                                     break
 
-                                handler_id = binding_id(definitions.length())
+                                handler_id = definitions.next_binding()
 
                                 definition: BindingDefinition = {
                                     origin = BodyLocal,
@@ -2134,7 +2136,10 @@ private pure func resolve_mock_bindings(
                                     span = binding.replacement.span
                                 }
 
-                                definitions = definitions.append(definition)
+                                definitions = definitions
+                                    .note_reads(checked.uses, context.caller.body)
+                                    .declare(definition)
+
                                 lambdas = checked.lambdas
                                 uses = uses.concat(checked.uses)
 
@@ -2377,7 +2382,10 @@ private pure func resolve_value(
                             Ok({
                                 value = value.value,
                                 lambdas = value.lambdas,
-                                bindings = block.bindings,
+                                bindings = block.bindings.note_reads(
+                                    value.uses,
+                                    context.caller.body
+                                ),
                                 reassigned = block.reassigned,
                                 uses = value.uses,
                                 scopes = NO_SCOPES
@@ -2481,7 +2489,7 @@ private pure func resolve_join(
             lambdas = started.lambdas,
             arms = [],
             cases = [],
-            bindings = block.bindings,
+            bindings = block.bindings.note_reads(started.uses, context.caller.body),
             expectation = arm_expectation,
             reassigned = [],
             uses = started.uses,
@@ -2515,19 +2523,21 @@ private pure func resolve_join(
     else:
         block.carried_bindings(resolved.reassigned)
 
+    ended = resolved.bindings.end_match(carried)
+
     Ok({
         value = {
             form = Match({
                 scrutinee = started.scrutinee,
                 selection = selected,
                 arms = resolved.arms,
-                carried = carried
+                carried = ended.carried
             }),
             value_type = value_type,
             span = body.span
         },
         lambdas = resolved.lambdas,
-        bindings = resolved.bindings,
+        bindings = ended.bindings,
         reassigned = block.reassigned.concat(carried),
         uses = resolved.uses,
         scopes = resolved.scopes
@@ -2730,7 +2740,7 @@ private pure func parameter_scope(
 -- bindings so far.
 private record ResolvedStatements {
     lambdas: List[LambdaRow],
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     scope: List[ScopedValue],
     statements: List[CheckedStatement],
     reassigned: List[BindingId],
@@ -2754,7 +2764,10 @@ private pure func carried_bindings(
     entry: ResolvedStatements,
     written: List[BindingId]
 ) -> List[BindingId]:
-    var states: List[JoinBindingState] = repeat(OutsideJoinScope, entry.bindings.length())
+    var states: List[JoinBindingState] = repeat(
+        OutsideJoinScope,
+        entry.bindings.definitions.length()
+    )
 
     for binding in entry.scope:
         match binding:
@@ -3154,6 +3167,8 @@ private pure func resolve_if(
             .concat(other.block.reassigned)
     )
 
+    ended = other.block.bindings.end_match(carried)
+
     matched_selection ?= condition.value.boolean_selection(written.span, context)
 
     scopes = merge_scopes(condition.scopes, merge_scopes(selected.block.scopes, other.block.scopes))
@@ -3177,13 +3192,13 @@ private pure func resolve_if(
                         value = other.value
                     }
                 ],
-                carried = carried
+                carried = ended.carried
             }),
             value_type = value_type,
             span = written.span
         },
         lambdas = other.block.lambdas,
-        bindings = other.block.bindings,
+        bindings = ended.bindings,
         reassigned = block.reassigned.concat(carried),
         uses = condition.uses
             .concat(selected.block.uses)
@@ -3214,18 +3229,19 @@ private pure func resolve_while(
     )
 
     carried = block.carried_bindings(condition.reassigned.concat(body.reassigned))
+    ended = body.bindings.end_loop(carried)
 
     scopes = merge_scopes(block.scopes, merge_scopes(condition.scopes, body.scopes))
 
     Ok(
         { block |
             lambdas = body.lambdas,
-            bindings = body.bindings,
+            bindings = ended.bindings,
             statements = block.statements.append(
                 RunWhile({
                     condition = condition.value,
                     body = body.statements,
-                    carried = carried,
+                    carried = ended.carried,
                     boolean = context.designated.boolean,
                     span = written.span
                 })
@@ -3364,7 +3380,7 @@ private pure func bind_for_item(
         DiscardBinder(_):
             Ok({ item = None, block = block })
         NamedBinder(name):
-            id = binding_id(block.bindings.length())
+            id = block.bindings.next_binding()
 
             definition: BindingDefinition = {
                 origin = BodyLocal,
@@ -3388,7 +3404,7 @@ private pure func bind_for_item(
                     Ok({
                         item = Some(id),
                         block = { block |
-                            bindings = block.bindings.append(definition),
+                            bindings = block.bindings.declare(definition),
                             scope = [binding].concat(block.scope)
                         }
                     })
@@ -3464,7 +3480,7 @@ private pure func finish_tuple_binding(
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
     fields ?= binders.tuple_binder_types(resolved.value.value_type, span)
-    id = binding_id(resolved.bindings.length())
+    id = resolved.bindings.next_binding()
 
     definition: BindingDefinition = {
         origin = BodyLocal,
@@ -3487,7 +3503,7 @@ private pure func finish_tuple_binding(
         subject,
         {
             lambdas = resolved.lambdas,
-            bindings = resolved.bindings.append(definition),
+            bindings = resolved.bindings.declare(definition),
             scope = block.scope,
             statements = block.statements.append(InitializeBinding(id, resolved.value)),
             reassigned = resolved.reassigned,
@@ -3516,7 +3532,7 @@ private pure func bind_projection(
     projection: CheckedExpr,
     context: ResolutionContext
 ) -> Result[ResolvedStatements, CheckError]:
-    id = binding_id(block.bindings.length())
+    id = block.bindings.next_binding()
 
     definition: BindingDefinition = {
         origin = BodyLocal,
@@ -3537,7 +3553,7 @@ private pure func bind_projection(
 
     Ok(
         { block |
-            bindings = block.bindings.append(definition),
+            bindings = block.bindings.declare(definition),
             scope = [binding].concat(block.scope),
             statements = block.statements.append(InitializeBinding(id, projection))
         }
@@ -3563,7 +3579,7 @@ private pure func bind_tuple_for_item(
     context: ResolutionContext
 ) -> Result[ForItemScope, CheckError]:
     fields ?= binders.tuple_binder_types(element, span)
-    id = binding_id(block.bindings.length())
+    id = block.bindings.next_binding()
 
     definition: BindingDefinition = {
         origin = BodyLocal,
@@ -3578,7 +3594,7 @@ private pure func bind_tuple_for_item(
     resolved ?= binders.bind_tuple_elements(
         fields,
         subject,
-        { block | bindings = block.bindings.append(definition) },
+        { block | bindings = block.bindings.declare(definition) },
         context
     )
 
@@ -3600,18 +3616,19 @@ private pure func resolve_for(
 
     body ?= written.body.resolve_statement_block(item.block, { context | in_source_loop = True })
     carried = iterated.block.carried_bindings(body.reassigned)
+    ended = body.bindings.end_loop(carried)
     scopes = merge_scopes(iterated.block.scopes, body.scopes)
 
     Ok(
         { block |
             lambdas = body.lambdas,
-            bindings = body.bindings,
+            bindings = ended.bindings,
             statements = block.statements.append(
                 RunFor({
                     iteration = iterated.iteration,
                     item = item.item,
                     body = body.statements,
-                    carried = carried,
+                    carried = ended.carried,
                     span = written.span
                 })
             ),
@@ -3742,7 +3759,8 @@ private pure func finished_lambda(
         root = context.root,
         parameters = [],
         return_type = { value_type = result, span = span },
-        bindings = body.bindings,
+        bindings = body.bindings.definitions,
+        last_reads = body.bindings.last_reads,
         captures = pending.captures,
         statements = body.statements,
         body = body.body
@@ -3787,7 +3805,7 @@ private pure func lambda_start(
         lambdas = lambdas.append(
             CollectingLambda({ parent = parent, captures = [], calls_impure = False })
         ),
-        bindings = [],
+        bindings = body_bindings([]),
         scope = site.scope,
         statements = [],
         reassigned = [],
@@ -4179,7 +4197,8 @@ private pure func resolve_first(
             span = span
         },
         lambdas = rows,
-        bindings = block.bindings,
+        -- A branch cannot read a `var`, so only the deadline may.
+        bindings = block.bindings.note_reads(before_uses, context.caller.body),
         reassigned = block.reassigned,
         uses = uses,
         scopes = scopes
@@ -4466,7 +4485,7 @@ private pure func rebind(
 ) -> Result[ResolvedStatements, CheckError]:
     site = made.binding_site()
     definition = made.binding_definition()
-    id = binding_id(block.bindings.length())
+    id = block.bindings.next_binding()
 
     bound ?= block.scope.bind_local(
         context.namespace,
@@ -4483,7 +4502,7 @@ private pure func rebind(
 
     Ok(
         { block |
-            bindings = block.bindings.append(definition),
+            bindings = block.bindings.declare(definition),
             scope = [noted].concat(block.scope),
             statements = block.statements.append(InitializeBinding(id, value))
         }
@@ -4641,7 +4660,7 @@ private pure func resolve_concurrent_block(
     else:
         Ok(call.lambdas)
 
-    id = binding_id(block.bindings.length())
+    id = block.bindings.next_binding()
 
     definition: BindingDefinition = {
         origin = BodyLocal,
@@ -4659,7 +4678,7 @@ private pure func resolve_concurrent_block(
 
     { block |
         lambdas = rows,
-        bindings = block.bindings.append(definition),
+        bindings = block.bindings.declare(definition),
         statements = block.statements.append(
             InitializeBinding(id, task_call(call.target, call.value_type, written.keyword))
         ),
@@ -4779,7 +4798,7 @@ private pure func finish_new_binding(
     }
 
     -- A match's arm captures and locals precede this binding's ordinal.
-    id = binding_id(resolved.bindings.length())
+    id = resolved.bindings.next_binding()
 
     match block.scope.bind_local(
         context.namespace,
@@ -4815,7 +4834,7 @@ private pure func finish_new_binding(
 
             Ok({
                 lambdas = resolved.lambdas,
-                bindings = resolved.bindings.append(definition),
+                bindings = resolved.bindings.declare(definition),
                 scope = [noted].concat(block.scope),
                 statements = block.statements.append(InitializeBinding(id, value)),
                 reassigned = resolved.reassigned,
@@ -4881,7 +4900,7 @@ private pure func resolve_body(
 
     block: ResolvedStatements = {
         lambdas = lambdas,
-        bindings = bound.definitions,
+        bindings = body_bindings(bound.definitions),
         scope = bound.scope,
         statements = [],
         reassigned = [],
@@ -5026,11 +5045,11 @@ private record BoundValue {
 -- Evaluates `value` here: reading it again does not, and a permission or mock
 -- scope that it opens ends here, not inside the expression that reads it.
 private pure func bind_value(block: ResolvedStatements, value: CheckedExpr) -> BoundValue:
-    id = binding_id(block.bindings.length())
+    id = block.bindings.next_binding()
 
     {
         block = { block |
-            bindings = block.bindings.append({
+            bindings = block.bindings.declare({
                 origin = BodyLocal,
                 mutable = False,
                 named = False,
@@ -5205,8 +5224,11 @@ private pure func assert_result(
 
     selection ?= asserted.holds.boolean_selection(span, context)
 
+    ended = told.block.bindings.end_match(asserted.block.carried_bindings(told.block.reassigned))
+
     Ok(
         { told.block.void_block_value(span) |
+            bindings = ended.bindings,
             uses = told.block.uses,
             scopes = told.block.scopes,
             value = expression(
@@ -5233,7 +5255,7 @@ private pure func assert_result(
                             )
                         }
                     ],
-                    carried = asserted.block.carried_bindings(told.block.reassigned)
+                    carried = ended.carried
                 }),
                 result_type
             )
@@ -5316,7 +5338,9 @@ private pure func finish_body(
                 bindings = prefix.bindings,
                 statements = prefix.statements,
                 body = CheckedValueBody(
-                    ReturnExpression(signature.builtin_value(prefix.bindings, operation, span))
+                    ReturnExpression(
+                        signature.builtin_value(prefix.bindings.definitions, operation, span)
+                    )
                 ),
                 uses = prefix.uses,
                 scopes = prefix.scopes
@@ -5430,7 +5454,7 @@ private pure func builtin_value(
 -- of an Ok or Some arm.
 private record ResolvedFunctionValue {
     lambdas: List[LambdaRow],
-    bindings: List[BindingDefinition],
+    bindings: BodyBindings,
     statements: List[CheckedStatement],
     value: CheckedExpr,
     -- Every use from the block it continues to the function's end.
@@ -5987,7 +6011,11 @@ private pure func finish_outer_tail(
                 bindings = block.bindings,
                 statements = block.statements,
                 lambdas = block.lambdas,
-                value = stream.accepted.signature.builtin_value(block.bindings, operation, span),
+                value = stream.accepted.signature.builtin_value(
+                    block.bindings.definitions,
+                    operation,
+                    span
+                ),
                 uses = block.uses,
                 scopes = block.scopes,
                 propagation_span = None
@@ -6322,7 +6350,7 @@ private pure func finish_propagation(
 
     -- Keep RHS evaluation as a statement: its match may publish new versions
     -- of mutable prefix bindings before the success continuation reads them.
-    source_id = binding_id(source.bindings.length())
+    source_id = source.bindings.next_binding()
 
     source_definition: BindingDefinition = {
         origin = BodyLocal,
@@ -6332,8 +6360,8 @@ private pure func finish_propagation(
         span = written.value.span
     }
 
-    bindings = source.bindings.append(source_definition)
-    success = binding_id(bindings.length())
+    bindings = source.bindings.declare(source_definition)
+    success = bindings.next_binding()
 
     named: Bool = match written.binder:
         NamedBinder(_): True
@@ -6381,7 +6409,7 @@ private pure func finish_propagation(
 
     continuation ?= stream.resolve_scoped_stream(statements, next_position, tail, cleared_frames, {
         lambdas = source.lambdas,
-        bindings = bindings.append(definition),
+        bindings = bindings.declare(definition),
         scope = scope,
         statements = [],
         reassigned = [],
@@ -6394,7 +6422,7 @@ private pure func finish_propagation(
 
     match target:
         ResultPropagation(error_type):
-            failure = binding_id(continuation.bindings.length())
+            failure = continuation.bindings.next_binding()
 
             error_definition: BindingDefinition = {
                 origin = MatchCapture,
@@ -6446,7 +6474,7 @@ private pure func finish_propagation(
                     -- but their enclosing Result instantiations can differ after specialization.
                     Ok({
                         lambdas = continuation.lambdas,
-                        bindings = continuation.bindings.append(error_definition),
+                        bindings = continuation.bindings.declare(error_definition),
                         statements = pre_statements,
                         uses = pre_uses.concat(continuation.uses),
                         scopes = continuation_scopes,
@@ -6459,7 +6487,7 @@ private pure func finish_propagation(
                                     span = written.value.span
                                 },
                                 selection = matched_selection,
-                                carried = [],
+                                carried = NOTHING_CARRIED,
                                 arms = [
                                     {
                                         id = match_arm_id(0),
@@ -6523,7 +6551,7 @@ private pure func finish_propagation(
                                     span = written.value.span
                                 },
                                 selection = matched_selection,
-                                carried = [],
+                                carried = NOTHING_CARRIED,
                                 arms = [
                                     {
                                         id = match_arm_id(0),
@@ -6953,7 +6981,7 @@ pure func resolve_functions(
 
                 empty: ResolvedStatements = {
                     lambdas = lambdas,
-                    bindings = [],
+                    bindings = body_bindings([]),
                     scope = [],
                     statements = [],
                     reassigned = [],
@@ -6973,7 +7001,8 @@ pure func resolve_functions(
                             id = row.id,
                             label = header.label,
                             annotation = annotation.span,
-                            bindings = resolved.bindings,
+                            bindings = resolved.bindings.definitions,
+                            last_reads = resolved.bindings.last_reads,
                             value = { resolved.value | span = declaration.value.span }
                         }
 
@@ -7165,7 +7194,8 @@ pure func resolve_functions(
 
                                         elaborated: CheckedFunctionBody = {
                                             execution = execution.execution,
-                                            bindings = published.bindings,
+                                            bindings = published.bindings.definitions,
+                                            last_reads = published.bindings.last_reads,
                                             statements = published.statements,
                                             body = published.body
                                         }
@@ -7547,7 +7577,7 @@ pure func resolve_lambda_block(
 ) -> Result[ResolvedBody, CheckError]:
     prefix ?= block.statements.resolve_statements(
         {
-            bindings = parameters,
+            bindings = body_bindings(parameters),
             scope = scope,
             statements = [],
             reassigned = [],

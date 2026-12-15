@@ -23,7 +23,8 @@ import:
         LambdaId,
         TypeParameterId,
         block_captures,
-        fiber_block_tasks
+        fiber_block_tasks,
+        read_after
     ../../analysis/ids as declared:
         ConstantId,
         FunctionId,
@@ -634,10 +635,18 @@ union ConcreteStatement:
     ContinueSourceLoop(Span)
 
 
+-- An outer `var` a loop or match may reassign, and whether code after the loop
+-- or match reads it.
+fixed record CarriedBinding {
+    binding: BindingId,
+    read_after: Bool
+}
+
+
 record ConcreteWhile {
     condition: ConcreteExpr,
     body: List[ConcreteStatement],
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     boolean: DesignatedBoolean[VariantInstanceId],
     span: Span
 }
@@ -652,7 +661,7 @@ record ConcreteFor {
     iteration: ConcreteIteration,
     item: Option[BindingId],
     body: List[ConcreteStatement],
-    carried: List[BindingId],
+    carried: List[CarriedBinding],
     span: Span
 }
 
@@ -726,7 +735,7 @@ record ConcreteJoin {
     scrutinee: ConcreteExpr,
     selection: ConcreteSelection,
     arms: List[ConcreteJoinArm],
-    carried: List[BindingId]
+    carried: List[CarriedBinding]
 }
 
 
@@ -3727,6 +3736,7 @@ private record SelectedBody {
     parameters: List[model.TypeUse],
     return_type: model.TypeUse,
     bindings: List[model.BindingDefinition],
+    last_reads: List[Int],
     statements: List[model.CheckedStatement],
     body: model.CheckedBody,
     execution: FunctionExecution
@@ -3850,6 +3860,7 @@ private pure func selected_body(
                                         parameters = template.parameters,
                                         return_type = template.return_type,
                                         bindings = template.bindings,
+                                        last_reads = template.last_reads,
                                         statements = template.statements,
                                         body = template.body,
                                         execution = OrdinaryCalls
@@ -3870,6 +3881,7 @@ private pure func selected_body(
                                 parameters = function.signature.parameters,
                                 return_type = function.signature.return_type,
                                 bindings = elaborated.bindings,
+                                last_reads = elaborated.last_reads,
                                 statements = elaborated.statements,
                                 body = elaborated.body,
                                 execution = elaborated.execution
@@ -3899,6 +3911,7 @@ private pure func selected_body(
                                 parameters = lambda.parameters,
                                 return_type = lambda.return_type,
                                 bindings = lambda.bindings,
+                                last_reads = lambda.last_reads,
                                 statements = lambda.statements,
                                 body = lambda.body,
                                 execution = OrdinaryCalls
@@ -3922,6 +3935,7 @@ private pure func selected_body(
                             span = constant.annotation
                         },
                         bindings = constant.bindings,
+                        last_reads = constant.last_reads,
                         statements = [],
                         body = model.CheckedValueBody(model.ReturnExpression(constant.value)),
                         execution = OrdinaryCalls
@@ -3940,6 +3954,7 @@ private pure func selected_body(
                         parameters = template.signature.parameters,
                         return_type = template.signature.return_type,
                         bindings = template.bindings,
+                        last_reads = [],
                         statements = [],
                         body = template.body,
                         execution = OrdinaryCalls
@@ -3962,6 +3977,7 @@ private pure func selected_body(
                                 parameters = template.signature.parameters,
                                 return_type = template.signature.return_type,
                                 bindings = template.bindings,
+                                last_reads = [],
                                 statements = [],
                                 body = template.body,
                                 execution = OrdinaryCalls
@@ -3983,6 +3999,7 @@ private pure func selected_body(
                             parameters = template.parameters,
                             return_type = template.return_type,
                             bindings = template.bindings,
+                            last_reads = template.last_reads,
                             statements = template.statements,
                             body = template.body,
                             execution = OrdinaryCalls
@@ -4063,6 +4080,7 @@ private pure func variant_constructor_body(
         parameters = checked_variant.fields,
         return_type = result_type,
         bindings = bindings,
+        last_reads = [],
         statements = [],
         body = model.CheckedValueBody(model.ReturnExpression(constructed)),
         execution = OrdinaryCalls
@@ -5344,6 +5362,7 @@ private record TranslationBindings {
 private record TranslationContext {
     substitution: declarations.Substitution,
     callables: TranslationBindings,
+    last_reads: List[Int],
     -- Check's rows, which say which selected trait-method bodies are builtins.
     functions: List[model.CheckedFunction],
     mocked_targets: List[model.CheckedMockTarget],
@@ -7044,7 +7063,7 @@ private pure func translate_statements(
                         Err(error):
                             Err(error)
                 model.RunWhile(loop):
-                    match context.callables.runtime_bindings(loop.carried, loop.span):
+                    match context.carried_bindings(loop.carried, loop.span):
                         Err(error):
                             Err(error)
                         Ok(carried):
@@ -7106,7 +7125,7 @@ private pure func translate_statements(
                                                 })
                                             )
                 model.RunFor(loop):
-                    match context.callables.runtime_bindings(loop.carried, loop.span):
+                    match context.carried_bindings(loop.carried, loop.span):
                         Err(error):
                             Err(error)
                         Ok(carried):
@@ -7358,13 +7377,30 @@ private pure func translate_selection(
     Ok({ nodes = nodes, entry = selection.entry })
 
 
+private pure func carried_bindings(
+    context: TranslationContext,
+    carried: model.CarriedBindings,
+    span: Span
+) -> Result[List[CarriedBinding], Diagnostic]:
+    carried.bindings.translated_list(pure func(id: BindingId) -> Result[CarriedBinding, Diagnostic]:
+        context.callables
+            .runtime_binding(id, span)
+            .map(
+                pure func(binding) -> CarriedBinding: {
+                    binding = binding,
+                    read_after = context.last_reads.read_after(id, carried.exit)
+                }
+            )
+    )
+
+
 -- A non-tail match specializes exactly as the tail match does, arm by arm.
 private pure func translate_join(
     context: TranslationContext,
     join: model.CheckedJoin,
     span: Span
 ) -> Result[ConcreteJoin, Diagnostic]:
-    carried ?= context.callables.runtime_bindings(join.carried, span)
+    carried ?= context.carried_bindings(join.carried, span)
     scrutinee ?= translate_expr(context, join.scrutinee)
     selected ?= translate_selection(context, join.selection, span)
 
@@ -7642,8 +7678,8 @@ private pure func admit_scalar_join(
 ) -> Result[Void, Diagnostic]:
     var admitted: Result[Void, Diagnostic] = Ok(void)
 
-    for binding in join.carried:
-        admitted = binding.admit_scalar_binding(bindings, unions, records)
+    for carried in join.carried:
+        admitted = carried.binding.admit_scalar_binding(bindings, unions, records)
 
         match admitted:
             Err(_): break
@@ -7933,6 +7969,7 @@ private pure func translate_function(
     context: TranslationContext = {
         substitution = substitution,
         callables = runtime.translation,
+        last_reads = function.last_reads,
         functions = functions,
         mocked_targets = mocked_targets,
         keys = prepared.functions,
