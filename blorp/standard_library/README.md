@@ -34,7 +34,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `url` | RFC 3986 URLs (`Url`, `UrlError`, `to_url`, `resolve`), percent-coding and `application/x-www-form-urlencoded` query strings | pure | none |
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
-| `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`); an explicit import, not in the prelude | pure | none |
+| `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`), and for a client, requests written (`write_request`, `Method`) and a reply's head read (`read_response_head`, `ResponseFault`); an explicit import, not in the prelude | pure | none |
 | `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (the scopes and `serve_at`), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
 | `path` | logical paths | pure | none |
@@ -1489,7 +1489,8 @@ It reads in two steps, so a server can act between them: `read_request_head` rea
 the request line and header section, and `read_body_part` reads the content one
 part at a time.
 The module is pure and opens no socket: it also writes the answer, as `Bytes` (see
-"Writing a response", below).
+"Writing a response", below), and has the client's half (see "A client's half",
+below).
 
 ```blorp
 import:
@@ -1564,7 +1565,8 @@ with 0 and 0 gives `GET http://example.com/hello?name=blorp (53 bytes)`; without
 `Host` line it gives `400:` and `MissingHost`'s hint.
 
 Each step reads `received` from an offset, `start`, and gives `Complete(value, used)`,
-`Incomplete` or `Rejected(rejection)`. `used` counts from `start`, so the next
+`Incomplete` or `Rejected(fault)`: a `Rejection` from the head step and a `MessageFault`
+from the body step. `used` counts from `start`, so the next
 step begins at `start + used`: a server keeps one buffer and one offset, and nothing
 is sliced or copied but a part's own content. (`Bytes.slice` copies, so slicing the
 rest of a buffer per part is quadratic in the body; with a thousand-byte chunks, or
@@ -1584,7 +1586,7 @@ when the section's CRLF CRLF arrives, or when the head passes its bound (the met
 target and header section limits, and the request line's 12 fixed bytes). So the
 head's faults and limits are reported then, not at their first bytes (a request line's
 fault is not reported at its CRLF: `GET /\r\n`, an HTTP/0.9 request, is `Incomplete`
-and `GET /\r\n\r\n` is `InvalidRequestLine`; a server's timeout ends the first), and
+and `GET /\r\n\r\n` is `InvalidMessage(InvalidStartLine)`; a server's timeout ends the first), and
 waiting stays bounded: 9,000 bytes of target with no CRLF are `Incomplete` until the
 bound is passed. The hint decides only when the parse runs, never its result: `start`
 is always correct, only slower (a 16 KiB head fed a byte at a time costs about 3 s of
@@ -1593,14 +1595,16 @@ answer until the section ends or the bound is passed.
 
 | Function | Result |
 | --- | --- |
-| `received.read_request_head(start, previously_received, secured, limits)` | `ReadOutcome[RequestHead]`: the request line and the header section, read from `start`; `previously_received` is the hint above; `secured` says whether the connection used TLS, which only the server knows, and makes the target URI `https` |
-| `received.read_body_part(start, framing, content_read, limits)` | `ReadOutcome[BodyPart]`, read from `start`: the next `Content(bytes)`, a whole chunk or a whole `Content-Length` body, or `End(trailer fields)`; `content_read` is the content bytes the earlier parts held; a request with no content gives `End` at once with 0 bytes used |
+| `received.read_request_head(start, previously_received, secured, limits)` | `ReadOutcome[RequestHead, Rejection]`: the request line and the header section, read from `start`; `previously_received` is the hint above; `secured` says whether the connection used TLS, which only the server knows, and makes the target URI `https` |
+| `received.read_body_part(start, framing, content_read, limits)` | `ReadOutcome[BodyPart, MessageFault]`, read from `start`: the next `Content(bytes)`, a whole chunk or a whole `Content-Length` body, or `End(trailer fields)`; `content_read` is the content bytes the earlier parts held; a request with no content gives `End` at once with 0 bytes used |
 | `head.is_server_wide()` | `Bool`, a function of the target: `OPTIONS *`, or `OPTIONS` with an absolute-form target whose path is empty, which is the one case where the target's path is empty |
 | `head.get_field(name)` | `Option[String]`: the first value of a field, its name matched without regard to ASCII case |
 | `head.get_field_values(name)` | `List[String]`: every value, in order |
 | `response_status(rejection)` | `Status`: the code to answer, in its `code` field |
 
-A `RequestHead` holds the method as written (methods are case-sensitive), the
+A `RequestHead` holds the `Method` as written (methods are case-sensitive: `GET`,
+`HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` are constants, and `to_method`
+makes any other token but `CONNECT`), the
 target URI as a `Url` (the `Host` joined to an origin-form target, as RFC 9112
 section 3.3 says), the `Version` (`HTTP/1.x` for x above 1 reads as 1.1), every
 field in order with repeats, the body's `Framing` (`NoBody`, `Length(n)` or
@@ -1625,13 +1629,17 @@ pure func utf8_of(value: String) -> Option[String]:
 A server answers `expects_continue` with `100 Continue` or a final
 status before it reads the body.
 
-The reader is strict, and every strictness is a `Rejection` that
-`response_status` maps to a code (every rejection also closes the connection,
-because the content may be unread, RFC 9112 section 9.3):
+The reader is strict, and every strictness is a fault. A fault only a request has is
+a `Rejection`; one a request shares with a response is a `MessageFault`, which a
+`Rejection` holds as `InvalidMessage(fault)`, so `read_body_part` gives it directly
+and a server writes `InvalidMessage(fault).write_rejection(now)`. `response_status`
+maps a rejection to a code (every rejection also closes the connection, because the
+content may be unread, RFC 9112 section 9.3). The table names the faults by their
+own names, `InvalidMessage` ones included:
 
 | Code | Reasons |
 | --- | --- |
-| 400 | `InvalidRequestLine`, `InvalidTarget`, `BareLineEnd`, `WhitespaceBeforeField`, `FoldedLine`, `InvalidFieldName`, `WhitespaceBeforeColon`, `InvalidFieldValue`, `MissingHost`, `RepeatedHost`, `InvalidHost`, `InvalidContentLength`, `RepeatedContentLength`, `ConflictingLengths`, `TransferEncodingInHttp10`, `InvalidTransferEncoding`, `InvalidChunk`, `ChunkLineTooLong` |
+| 400 | `InvalidStartLine`, `InvalidTarget`, `BareLineEnd`, `WhitespaceBeforeField`, `FoldedLine`, `InvalidFieldName`, `WhitespaceBeforeColon`, `InvalidFieldValue`, `MissingHost`, `RepeatedHost`, `InvalidHost`, `InvalidContentLength`, `RepeatedContentLength`, `ConflictingLengths`, `TransferEncodingInHttp10`, `InvalidTransferEncoding`, `InvalidChunk`, `ChunkLineTooLong` |
 | 413 | `BodyTooLarge` |
 | 414 | `TargetTooLong` |
 | 417 | `UnsupportedExpectation` |
@@ -1651,7 +1659,7 @@ HTTP/1.0 request. The `Host` field is validated alone, as the authority of
 hexadecimal, is compared with `body_bytes` as its digits are read, so a numeral too
 large for `Int` is refused before it can wrap. Two leniencies remain, because
 the RFCs say a recipient should or must: one empty line before the request line is
-skipped (a second is `InvalidRequestLine`, so a peer cannot send empty lines
+skipped (a second is `InvalidStartLine`, so a peer cannot send empty lines
 forever), and empty elements in a list field (`chunked,`, `, close`) are skipped.
 Anything else strict RFC 9112 refuses is refused.
 
@@ -1690,12 +1698,15 @@ import:
         write_rejection,
         to_field,
         DEFAULT_LIMITS,
+        GET,
+        HEAD,
         OK,
         NOT_FOUND,
         NOT_IMPLEMENTED,
         Exchange,
         Field,
         RequestHead,
+        Rejection(InvalidMessage),
         Response,
         ReadOutcome(Complete, Incomplete, Rejected),
         BodyPart(Content, End)
@@ -1712,7 +1723,7 @@ pure func html_fields() -> List[Field]:
 -- A page at /, 404 elsewhere, and 501 for a method other than GET and HEAD, which a
 -- general-purpose server must answer (RFC 9110, section 9.1).
 pure func respond(head: RequestHead) -> Response:
-    if (head.method != "GET").and(head.method != "HEAD"):
+    if (head.method != GET).and(head.method != HEAD):
         { status = NOT_IMPLEMENTED, fields = [], body = "".to_bytes() }
     else if head.target.path == "/":
         { status = OK, fields = html_fields(), body = "<p>Hello from Blorp</p>\n".to_bytes() }
@@ -1738,8 +1749,8 @@ pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> O
                 reading = False
             Incomplete:
                 reading = False
-            Rejected(rejection):
-                result = Some(rejection.write_rejection(None))
+            Rejected(fault):
+                result = Some(InvalidMessage(fault).write_rejection(None))
                 reading = False
 
     result
@@ -1802,9 +1813,85 @@ The writer decides what the protocol makes easy to get wrong, so a handler canno
   written back as itself.
 - **The version** is always `HTTP/1.1`, also to an HTTP/1.0 request.
 
-Not here: reading a response, chunked or streamed responses, trailers, interim
-responses but `100`, HTTP/2, `CONNECT`, reading an HTTP date, cookies, compression
+Not here: chunked or streamed responses written, trailers, interim
+responses but `100` written, HTTP/2, `CONNECT`, reading an HTTP date, cookies, compression
 and content negotiation.
+
+#### A client's half
+
+A client writes a request and reads the head of the reply; both are pure, over
+`Bytes`. The caller owns the socket.
+
+```blorp
+import:
+    bytes: Bytes, String methods
+    network/http:
+        write_request,
+        read_response_head,
+        to_fields,
+        find_field,
+        is_success,
+        GET,
+        DEFAULT_LIMITS,
+        ReadOutcome(Complete, Incomplete, Rejected)
+    url: to_url
+
+
+-- The bytes of `GET /status` with one field, or None when the URL, the field or the
+-- scheme is bad.
+pure func request_for(text: String) -> Option[Bytes]:
+    match (text.to_url(), to_fields([("accept", "text/plain")])):
+        (Ok(url), Some(fields)): write_request(GET, url, fields, "".to_bytes())
+        _: None
+
+
+-- Whether a reply's head says the server did what was asked, and its media type.
+pure func describe_reply(received: Bytes) -> Option[String]:
+    match received.read_response_head(0, 0, GET, DEFAULT_LIMITS):
+        Complete(head, _):
+            kind = head.fields.find_field("Content-Type").get_or("no type")
+            Some("${head.status} success=${head.status.is_success()} ${kind}")
+        Incomplete:
+            None
+        Rejected(fault):
+            Some("refused: ${fault}")
+```
+
+| Function | Result |
+| --- | --- |
+| `write_request(method, url, fields, body)` | `Option[Bytes]`, None unless the URL is `http` or `https`, with a host and no user info: an HTTP/1.1 request that closes its connection after the reply: the request line in origin-form (an empty path is `/`; the fragment and user info are not written), `host` from the URL (its port left out when it is the scheme's default), `user-agent: blorp` unless a field gives one, the fields in order, `content-length` when there is content or the method is `POST`, `PUT` or `PATCH`, `connection: close`, and the content |
+| `received.read_response_head(start, previously_received, method, limits)` | `ReadOutcome[ResponseHead, ResponseFault]`: the final response's head, read from `start`, after any interim (1xx) responses; `method` is the request's, since a response to `HEAD` has no content; `previously_received` is the hint of `read_request_head` |
+| `to_fields(pairs)` | `Option[List[Field]]`: the fields these (name, value) pairs make, in order, or None when `to_field` refuses one of them; it does not say which |
+| `fields.find_field(name)` | `Option[String]`: the first value of a field, its name matched without regard to ASCII case; `head.get_field(name)` is the same on a `RequestHead` |
+| `status.is_success()` | `Bool`: a 2xx status. A 404 is a reply, so a client checks this before it trusts the content |
+| `to_method(text)` | `Option[Method]`: any token but `CONNECT`, case kept; `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` are constants |
+
+A `Status` prints as its status line without the version, `404 Not Found`, and as the
+bare code when it has no registered phrase. A `ResponseHead` holds the `status`, the
+`fields` in order with repeats, and the content's `ResponseFraming`: `Framed(framing)`,
+which `read_body_part` reads as for a request, or `UntilClose`, when the reply has
+neither a length nor `chunked`, so its content is every byte until the server closes
+the connection (the caller limits it). The content starts at `start + used`.
+
+The reader skips interim responses (`100`, `103` and the like), which count together
+against one `header_section_bytes`, so a server cannot send them for ever. A `101` is
+`UnexpectedUpgrade`, since this library never asks for an upgrade. A reply to `HEAD`,
+a `204` and a `304` have no content, whatever their length fields say. A reply with
+`Content-Length` and `Transfer-Encoding`, or repeated `Content-Length` fields, is
+refused as a request is. Two leniencies, as RFC 9112 requires of a client: a status
+line may leave out the space before an empty reason (`HTTP/1.1 200`), and a folded
+line (section 5.2) is read as one field, its folds as single spaces; a request
+refuses a fold (`FoldedLine`). A reply that is not HTTP/1.x, such as an HTTP/2 one,
+is `InvalidMessage(InvalidStartLine)`, whose text says the first line is not a start
+line, and not that a request line is bad.
+
+Nothing a caller passes to `write_request` can add a line to the request. A `Method`
+is a token, so it holds no space or line end; a `Url` holds no space, control
+character or non-ASCII byte, and `%0D%0A` stays text; a `Field` has a token name and a
+value with no CR or LF. `Method`, `Url` and `Field` are `private_create` types that
+only their module's functions build, so no program can write one with a line end in
+it. The writer owns `host`, `content-length`, `connection` and the framing fields, and
+drops a caller's own.
 
 ### HTTP servers
 

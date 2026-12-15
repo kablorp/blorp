@@ -210,6 +210,9 @@ planned, with the legacy precedent in brackets.
   constant time.
 - **Decided:** (a). An HTTPS client later means (d) or no TLS on Linux, a
   decision of its own.
+- **Amended 2026-12-14:** Keith chose HTTPS for clients on macOS only,
+  through Secure Transport, the platform's own interface
+  (`HTTP_CLIENT_PLAN.md`, HC1). On Linux it waits for (d). Servers stay (a).
 
 **LD4. How a lent resource takes part in concurrent work.**
 - **The problem:** decision 6 blocks a TUI that waits for keys and

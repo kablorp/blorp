@@ -11,14 +11,27 @@ import:
     network/http:
         Field,
         Framing(NoBody, Length, Chunked),
+        Method,
+        GET,
+        HEAD,
+        POST,
+        PUT,
+        PATCH,
+        DELETE,
+        OPTIONS,
+        to_method,
+        ResponseFault,
+        ResponseFraming(Framed, UntilClose),
+        ResponseHead,
+        read_response_head,
+        write_request,
+        to_fields,
+        find_field,
+        is_success,
         Limits,
-        Rejection(
-            InvalidRequestLine,
-            MethodTooLong,
+        MessageFault(
+            InvalidStartLine,
             UnsupportedVersion,
-            TargetTooLong,
-            InvalidTarget,
-            ConnectNotImplemented,
             BareLineEnd,
             WhitespaceBeforeField,
             FoldedLine,
@@ -26,9 +39,6 @@ import:
             WhitespaceBeforeColon,
             InvalidFieldValue,
             HeaderSectionTooLarge,
-            MissingHost,
-            RepeatedHost,
-            InvalidHost,
             InvalidContentLength,
             RepeatedContentLength,
             ConflictingLengths,
@@ -37,8 +47,18 @@ import:
             UnsupportedTransferCoding,
             InvalidChunk,
             ChunkLineTooLong,
-            BodyTooLarge,
-            UnsupportedExpectation
+            BodyTooLarge
+        ),
+        Rejection(
+            MethodTooLong,
+            TargetTooLong,
+            InvalidTarget,
+            ConnectNotImplemented,
+            MissingHost,
+            RepeatedHost,
+            InvalidHost,
+            UnsupportedExpectation,
+            InvalidMessage
         ),
         ReadOutcome(Complete, Incomplete, Rejected),
         BodyPart(Content, End),
@@ -107,6 +127,7 @@ import:
     string: String methods, from_codepoint
     test: TestSuite
     time: Instant, String methods, from_unix_seconds, minus, nanoseconds
+    url: to_url
 
 
 -- The README's examples, as written.
@@ -175,10 +196,10 @@ pure func utf8_of(value: String) -> Option[String]:
 
 -- What the head step says as chunks arrive, each call given the length at the
 -- previous incomplete call: the first answer that is not incomplete.
-private pure func arrivals(chunks: List[String]) -> ReadOutcome[RequestHead]:
+private pure func arrivals(chunks: List[String]) -> ReadOutcome[RequestHead, Rejection]:
     var received = "".to_bytes()
     var previous = 0
-    var outcome: ReadOutcome[RequestHead] = Incomplete
+    var outcome: ReadOutcome[RequestHead, Rejection] = Incomplete
 
     for chunk in chunks:
         received = received + chunk.to_bytes()
@@ -192,7 +213,7 @@ private pure func arrivals(chunks: List[String]) -> ReadOutcome[RequestHead]:
     outcome
 
 
-private pure func head_of(text: String, limits: Limits) -> ReadOutcome[RequestHead]:
+private pure func head_of(text: String, limits: Limits) -> ReadOutcome[RequestHead, Rejection]:
     text
         .to_bytes()
         .read_request_head(0, 0, False, limits)
@@ -207,7 +228,7 @@ private pure func get_1_0(lines: String) -> String:
     "GET / HTTP/1.0\r\nHost: h\r\n${lines}\r\n"
 
 
-private pure func refusal(outcome: ReadOutcome[t]) -> Option[Rejection]:
+private pure func refusal(outcome: ReadOutcome[t, Rejection]) -> Option[Rejection]:
     match outcome:
         Rejected(rejection): Some(rejection)
         _: None
@@ -230,7 +251,7 @@ private pure func fields_shown(fields: List[Field]) -> String:
         .join(" ")
 
 
-private pure func shown(outcome: ReadOutcome[RequestHead]) -> String:
+private pure func shown(outcome: ReadOutcome[RequestHead, Rejection]) -> String:
     match outcome:
         Complete(head, used):
             "${head.method} ${head.target} ${head.version} wide=${head.is_server_wide()} ${framing_name(head.framing)} continue=${head.expects_continue} persistent=${head.persistent} used=${used} ${fields_shown(head.fields)}"
@@ -342,31 +363,31 @@ private pure func test_a_head_reports_every_part() -> Bool:
 
 private pure func test_every_rejection_maps_to_its_status() -> Bool:
     statuses: List[(Rejection, Int)] = [
-        (InvalidRequestLine, 400),
+        (InvalidMessage(InvalidStartLine), 400),
         (MethodTooLong, 501),
-        (UnsupportedVersion, 505),
+        (InvalidMessage(UnsupportedVersion), 505),
         (TargetTooLong, 414),
         (InvalidTarget, 400),
         (ConnectNotImplemented, 501),
-        (BareLineEnd, 400),
-        (WhitespaceBeforeField, 400),
-        (FoldedLine, 400),
-        (InvalidFieldName, 400),
-        (WhitespaceBeforeColon, 400),
-        (InvalidFieldValue, 400),
-        (HeaderSectionTooLarge, 431),
+        (InvalidMessage(BareLineEnd), 400),
+        (InvalidMessage(WhitespaceBeforeField), 400),
+        (InvalidMessage(FoldedLine), 400),
+        (InvalidMessage(InvalidFieldName), 400),
+        (InvalidMessage(WhitespaceBeforeColon), 400),
+        (InvalidMessage(InvalidFieldValue), 400),
+        (InvalidMessage(HeaderSectionTooLarge), 431),
         (MissingHost, 400),
         (RepeatedHost, 400),
         (InvalidHost, 400),
-        (InvalidContentLength, 400),
-        (RepeatedContentLength, 400),
-        (ConflictingLengths, 400),
-        (TransferEncodingInHttp10, 400),
-        (InvalidTransferEncoding, 400),
-        (UnsupportedTransferCoding, 501),
-        (InvalidChunk, 400),
-        (ChunkLineTooLong, 400),
-        (BodyTooLarge, 413),
+        (InvalidMessage(InvalidContentLength), 400),
+        (InvalidMessage(RepeatedContentLength), 400),
+        (InvalidMessage(ConflictingLengths), 400),
+        (InvalidMessage(TransferEncodingInHttp10), 400),
+        (InvalidMessage(InvalidTransferEncoding), 400),
+        (InvalidMessage(UnsupportedTransferCoding), 501),
+        (InvalidMessage(InvalidChunk), 400),
+        (InvalidMessage(ChunkLineTooLong), 400),
+        (InvalidMessage(BodyTooLarge), 413),
         (UnsupportedExpectation, 417)
     ]
 
@@ -381,31 +402,31 @@ private pure func test_every_rejection_maps_to_its_status() -> Bool:
 
 private pure func test_a_bad_request_line_is_refused_when_its_byte_makes_it_certain() -> Bool:
     (unmet([
-        ("GET /\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET\r\n\r\n", InvalidRequestLine),
-        ("GET  HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        (" GET / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("G@T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET /a b HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.1 \r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / http/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/a.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.10\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET /a\nb HTTP/1.1\r\n", BareLineEnd),
-        ("GET / HTTP/1.1\rHost: h", BareLineEnd),
-        ("GET / HTTP/1.1\nHost: h\n\n", BareLineEnd),
-        ("GET / HTTP/1.1\nHost: h\r\n\r\n", BareLineEnd),
-        ("\rGET / HTTP/1.1\r\n", BareLineEnd),
-        ("\nGET / HTTP/1.1\r\n", BareLineEnd)
+        ("GET /\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET  HTTP/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        (" GET / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("G@T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET /a b HTTP/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.1 \r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / http/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/a.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.10\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET /a\nb HTTP/1.1\r\n", InvalidMessage(BareLineEnd)),
+        ("GET / HTTP/1.1\rHost: h", InvalidMessage(BareLineEnd)),
+        ("GET / HTTP/1.1\nHost: h\n\n", InvalidMessage(BareLineEnd)),
+        ("GET / HTTP/1.1\nHost: h\r\n\r\n", InvalidMessage(BareLineEnd)),
+        ("\rGET / HTTP/1.1\r\n", InvalidMessage(BareLineEnd)),
+        ("\nGET / HTTP/1.1\r\n", InvalidMessage(BareLineEnd))
     ]) == "").and(head_shown("GET / HTTP/1.1") == "incomplete")
 
 
 private pure func test_a_line_end_fault_is_reported_on_the_byte_after_the_cr() -> Bool:
     (head_shown("GET / HTTP/1.1\r") == "incomplete")
-        .and(refusal_of("GET / HTTP/1.1\rX") == Some(BareLineEnd))
+        .and(refusal_of("GET / HTTP/1.1\rX") == Some(InvalidMessage(BareLineEnd)))
         .and(head_shown("GET / HTTP/1.1\r\nHost: h\r\n\r") == "incomplete")
-        .and(refusal_of("GET / HTTP/1.1\r\nHost: h\r\n\rX") == Some(BareLineEnd))
+        .and(refusal_of("GET / HTTP/1.1\r\nHost: h\r\n\rX") == Some(InvalidMessage(BareLineEnd)))
         .and(head_shown("GET / HTTP/1.1\r\nHost: h\r\n") == "incomplete")
         .and(head_shown("") == "incomplete")
 
@@ -414,16 +435,21 @@ private pure func test_empty_lines_before_the_request_line_are_skipped() -> Bool
     text = "\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n"
 
     (head_shown(text) == "GET http://h/ HTTP/1.1 wide=False no body continue=False persistent=True used=${text.byte_length()} host=<h>")
-        .and(refusal_of("\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n") == Some(InvalidRequestLine))
-        .and(refusal_of("\r\n\nGET / HTTP/1.1\r\n\r\n") == Some(BareLineEnd))
-        .and(refusal_of("\r\n\rXGET / HTTP/1.1\r\n\r\n") == Some(BareLineEnd))
+        .and(
+            (
+                refusal_of("\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n")
+                == Some(InvalidMessage(InvalidStartLine))
+            )
+        )
+        .and(refusal_of("\r\n\nGET / HTTP/1.1\r\n\r\n") == Some(InvalidMessage(BareLineEnd)))
+        .and(refusal_of("\r\n\rXGET / HTTP/1.1\r\n\r\n") == Some(InvalidMessage(BareLineEnd)))
         .and(
             (
                 refusal(arrivals(["\r\n", "\r", "\n", "GET / HTTP/1.1\r\n"]))
-                == Some(InvalidRequestLine)
+                == Some(InvalidMessage(InvalidStartLine))
             )
         )
-        .and(refusal(arrivals(["\r\n", "\r", "X"])) == Some(BareLineEnd))
+        .and(refusal(arrivals(["\r\n", "\r", "X"])) == Some(InvalidMessage(BareLineEnd)))
         .and(
             shown(arrivals(["\r\n", "GET / HTTP/1.1\r\nHost: h\r\n", "\r\n"])).starts_with(
                 "GET http://h/"
@@ -581,24 +607,24 @@ private pure func test_host_on_http_1_0_is_needed_only_without_an_authority() ->
 private pure func test_field_faults_are_refused() -> Bool:
     (
         unmet([
-            ("GET / HTTP/1.1\r\n Host: h\r\n\r\n", WhitespaceBeforeField),
-            ("GET / HTTP/1.1\r\n\tHost: h\r\n\r\n", WhitespaceBeforeField),
-            (get("X: a\r\n b\r\n"), FoldedLine),
-            (get("X: a\r\n\tb\r\n"), FoldedLine),
-            (get(": x\r\n"), InvalidFieldName),
-            (get("A(B: c\r\n"), InvalidFieldName),
-            (get("Nocolon\r\n"), InvalidFieldName),
-            (get("A B: c\r\n"), InvalidFieldName),
-            (get("\u{E9}: c\r\n"), InvalidFieldName),
-            (get("X : a\r\n"), WhitespaceBeforeColon),
-            (get("X\t: a\r\n"), WhitespaceBeforeColon),
-            (get("X: a\u{0}b\r\n"), InvalidFieldValue),
-            (get("X: a\u{1}b\r\n"), InvalidFieldValue),
-            (get("X: a\u{7F}b\r\n"), InvalidFieldValue),
-            (get("X: a\nb: c\r\n"), BareLineEnd),
-            (get("X: a\rb: c\r\n"), BareLineEnd),
-            ("GET / HTTP/1.1\r\nHost: h\n\r\n", BareLineEnd),
-            ("GET / HTTP/1.1\r\nHost: h\r\n\n", BareLineEnd)
+            ("GET / HTTP/1.1\r\n Host: h\r\n\r\n", InvalidMessage(WhitespaceBeforeField)),
+            ("GET / HTTP/1.1\r\n\tHost: h\r\n\r\n", InvalidMessage(WhitespaceBeforeField)),
+            (get("X: a\r\n b\r\n"), InvalidMessage(FoldedLine)),
+            (get("X: a\r\n\tb\r\n"), InvalidMessage(FoldedLine)),
+            (get(": x\r\n"), InvalidMessage(InvalidFieldName)),
+            (get("A(B: c\r\n"), InvalidMessage(InvalidFieldName)),
+            (get("Nocolon\r\n"), InvalidMessage(InvalidFieldName)),
+            (get("A B: c\r\n"), InvalidMessage(InvalidFieldName)),
+            (get("\u{E9}: c\r\n"), InvalidMessage(InvalidFieldName)),
+            (get("X : a\r\n"), InvalidMessage(WhitespaceBeforeColon)),
+            (get("X\t: a\r\n"), InvalidMessage(WhitespaceBeforeColon)),
+            (get("X: a\u{0}b\r\n"), InvalidMessage(InvalidFieldValue)),
+            (get("X: a\u{1}b\r\n"), InvalidMessage(InvalidFieldValue)),
+            (get("X: a\u{7F}b\r\n"), InvalidMessage(InvalidFieldValue)),
+            (get("X: a\nb: c\r\n"), InvalidMessage(BareLineEnd)),
+            (get("X: a\rb: c\r\n"), InvalidMessage(BareLineEnd)),
+            ("GET / HTTP/1.1\r\nHost: h\n\r\n", InvalidMessage(BareLineEnd)),
+            ("GET / HTTP/1.1\r\nHost: h\r\n\n", InvalidMessage(BareLineEnd))
         ])
         == ""
     )
@@ -656,9 +682,18 @@ private pure func test_field_lookup_ignores_case_and_keeps_order() -> Bool:
 private pure func test_both_length_fields_are_refused() -> Bool:
     (
         unmet([
-            (get("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"), ConflictingLengths),
-            (get("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"), ConflictingLengths),
-            (get("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"), ConflictingLengths)
+            (
+                get("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"),
+                InvalidMessage(ConflictingLengths)
+            ),
+            (
+                get("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"),
+                InvalidMessage(ConflictingLengths)
+            ),
+            (
+                get("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"),
+                InvalidMessage(ConflictingLengths)
+            )
         ])
         == ""
     )
@@ -667,17 +702,26 @@ private pure func test_both_length_fields_are_refused() -> Bool:
 private pure func test_a_repeated_or_malformed_content_length_is_refused() -> Bool:
     (
         unmet([
-            (get("Content-Length: 5\r\nContent-Length: 5\r\n"), RepeatedContentLength),
-            (get("Content-Length: 5\r\nContent-Length: 6\r\n"), RepeatedContentLength),
-            (get("Content-Length: 5, 5\r\n"), InvalidContentLength),
-            (get("Content-Length: \r\n"), InvalidContentLength),
-            (get("Content-Length: abc\r\n"), InvalidContentLength),
-            (get("Content-Length: -1\r\n"), InvalidContentLength),
-            (get("Content-Length: +1\r\n"), InvalidContentLength),
-            (get("Content-Length: 1.5\r\n"), InvalidContentLength),
-            (get("Content-Length: 0x10\r\n"), InvalidContentLength),
-            (get("Content-Length: 12345678901234567890x\r\n"), InvalidContentLength),
-            (get("Content-Length: 99999999999999999999\r\n"), BodyTooLarge)
+            (
+                get("Content-Length: 5\r\nContent-Length: 5\r\n"),
+                InvalidMessage(RepeatedContentLength)
+            ),
+            (
+                get("Content-Length: 5\r\nContent-Length: 6\r\n"),
+                InvalidMessage(RepeatedContentLength)
+            ),
+            (get("Content-Length: 5, 5\r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: \r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: abc\r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: -1\r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: +1\r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: 1.5\r\n"), InvalidMessage(InvalidContentLength)),
+            (get("Content-Length: 0x10\r\n"), InvalidMessage(InvalidContentLength)),
+            (
+                get("Content-Length: 12345678901234567890x\r\n"),
+                InvalidMessage(InvalidContentLength)
+            ),
+            (get("Content-Length: 99999999999999999999\r\n"), InvalidMessage(BodyTooLarge))
         ])
         == ""
     )
@@ -710,28 +754,37 @@ private pure func test_a_length_too_large_for_int_does_not_wrap() -> Bool:
 private pure func test_transfer_encoding_must_end_in_chunked_alone() -> Bool:
     (
         unmet([
-            (get("Transfer-Encoding: chunked, gzip\r\n"), InvalidTransferEncoding),
-            (get("Transfer-Encoding: gzip\r\n"), InvalidTransferEncoding),
-            (get("Transfer-Encoding: chunked;q=1\r\n"), InvalidTransferEncoding),
-            (get("Transfer-Encoding: chunked, chunked\r\n"), InvalidTransferEncoding),
+            (get("Transfer-Encoding: chunked, gzip\r\n"), InvalidMessage(InvalidTransferEncoding)),
+            (get("Transfer-Encoding: gzip\r\n"), InvalidMessage(InvalidTransferEncoding)),
+            (get("Transfer-Encoding: chunked;q=1\r\n"), InvalidMessage(InvalidTransferEncoding)),
+            (
+                get("Transfer-Encoding: chunked, chunked\r\n"),
+                InvalidMessage(InvalidTransferEncoding)
+            ),
             (
                 get("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"),
-                InvalidTransferEncoding
+                InvalidMessage(InvalidTransferEncoding)
             ),
             (
                 get("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"),
-                InvalidTransferEncoding
+                InvalidMessage(InvalidTransferEncoding)
             ),
-            (get("Transfer-Encoding: \r\n"), InvalidTransferEncoding),
-            (get("Transfer-Encoding: ,\r\n"), InvalidTransferEncoding),
-            (get("Transfer-Encoding: gzip, chunked\r\n"), UnsupportedTransferCoding),
+            (get("Transfer-Encoding: \r\n"), InvalidMessage(InvalidTransferEncoding)),
+            (get("Transfer-Encoding: ,\r\n"), InvalidMessage(InvalidTransferEncoding)),
+            (
+                get("Transfer-Encoding: gzip, chunked\r\n"),
+                InvalidMessage(UnsupportedTransferCoding)
+            ),
             (
                 get("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"),
-                UnsupportedTransferCoding
+                InvalidMessage(UnsupportedTransferCoding)
             ),
-            (get("Transfer-Encoding: GZIP, Chunked\r\n"), UnsupportedTransferCoding),
-            (get_1_0("Transfer-Encoding: chunked\r\n"), TransferEncodingInHttp10),
-            (get_1_0("Transfer-Encoding: gzip\r\n"), TransferEncodingInHttp10)
+            (
+                get("Transfer-Encoding: GZIP, Chunked\r\n"),
+                InvalidMessage(UnsupportedTransferCoding)
+            ),
+            (get_1_0("Transfer-Encoding: chunked\r\n"), InvalidMessage(TransferEncodingInHttp10)),
+            (get_1_0("Transfer-Encoding: gzip\r\n"), InvalidMessage(TransferEncodingInHttp10))
         ])
         == ""
     )
@@ -967,7 +1020,7 @@ private pure func test_the_request_line_limits_apply_before_the_version_is_known
     short_method: Limits = { DEFAULT_LIMITS | method_bytes = 3 }
 
     (refusal(head_of("POST / HTTP/2.0\r\n\r\n", short_method)) == Some(MethodTooLong)).and(
-        refusal_of("CONNECT / HTTP/2.0\r\n\r\n") == Some(UnsupportedVersion)
+        refusal_of("CONNECT / HTTP/2.0\r\n\r\n") == Some(InvalidMessage(UnsupportedVersion))
     )
 
 
@@ -1111,7 +1164,7 @@ private pure func test_a_head_of_the_default_limit_fed_one_byte_at_a_time_agrees
 -- rejection.
 private record Walk {
     seen: String,
-    refusal: Option[Rejection]
+    refusal: Option[MessageFault]
 }
 
 
@@ -1120,7 +1173,7 @@ private pure func walk(framing: Framing, text: String, limits: Limits) -> Walk:
     var seen = ""
     var offset = 0
     var content_read = 0
-    var first_refusal: Option[Rejection] = None
+    var first_refusal: Option[MessageFault] = None
     var running = True
 
     while running:
@@ -1147,16 +1200,20 @@ private pure func seen_in(framing: Framing, text: String) -> String:
     walk(framing, text, DEFAULT_LIMITS).seen
 
 
-private pure func refusal_in(framing: Framing, text: String, limits: Limits) -> Option[Rejection]:
+private pure func refusal_in(
+    framing: Framing,
+    text: String,
+    limits: Limits
+) -> Option[MessageFault]:
     walk(framing, text, limits).refusal
 
 
-private pure func part_shown(outcome: ReadOutcome[BodyPart]) -> String:
+private pure func part_shown(outcome: ReadOutcome[BodyPart, MessageFault]) -> String:
     match outcome:
         Complete(Content(part), used): "content <${part.to_text().get_or("?")}> used=${used}"
         Complete(End(trailers), used): "end{${fields_shown(trailers)}} used=${used}"
         Incomplete: "incomplete"
-        Rejected(rejection): "rejected ${rejection.response_status().code}"
+        Rejected(fault): "rejected ${InvalidMessage(fault).response_status().code}"
 
 
 private pure func body_prefixes_agree(framing: Framing, text: String, limits: Limits) -> Bool:
@@ -1368,7 +1425,7 @@ private pure func test_a_chunk_line_may_end_exactly_at_its_limit() -> Bool:
 
 
 private pure func test_chunked_bodies_with_faults_are_refused() -> Bool:
-    cases: List[(String, Rejection)] = [
+    cases: List[(String, MessageFault)] = [
         ("z\r\n", InvalidChunk),
         ("\r\n", InvalidChunk),
         ("5\nhello\r\n", BareLineEnd),
@@ -1419,7 +1476,7 @@ private pure func test_chunk_sizes_are_checked_against_the_body_limit_digit_by_d
         .and(refusal_in(Chunked, "3\r\nabc\r\n3\r\nabc\r\n", small) == Some(BodyTooLarge))
         .and(refusal_in(Chunked, "1\r\na\r\n", none) == Some(BodyTooLarge))
         .and(refusal_in(Chunked, "0\r\n\r\n", none) == None)
-        .and(response_status(BodyTooLarge).code == 413)
+        .and(response_status(InvalidMessage(BodyTooLarge)).code == 413)
         .and(
             (
                 part_shown(
@@ -1492,7 +1549,7 @@ private pure func test_a_chunk_line_longer_than_its_limit_is_refused_at_the_firs
                 == Some(ChunkLineTooLong)
             )
         )
-        .and(response_status(ChunkLineTooLong).code == 400)
+        .and(response_status(InvalidMessage(ChunkLineTooLong)).code == 400)
 
 
 private pure func test_a_trailer_section_is_limited_like_a_header_section() -> Bool:
@@ -1585,10 +1642,10 @@ private pure func test_a_request_line_fault_waits_for_the_section_to_end() -> Bo
 
     (failures == "")
         .and(head_shown("GET /\r\n") == "incomplete")
-        .and(refusal_of("GET /\r\n\r\n") == Some(InvalidRequestLine))
-        .and(refusal_of("GET / HTTPX\r\n\r\n") == Some(InvalidRequestLine))
+        .and(refusal_of("GET /\r\n\r\n") == Some(InvalidMessage(InvalidStartLine)))
+        .and(refusal_of("GET / HTTPX\r\n\r\n") == Some(InvalidMessage(InvalidStartLine)))
         .and(refusal_of("GET /\u{E9} HTTP/1.1\r\n\r\n") == Some(InvalidTarget))
-        .and(refusal_of("GET / HTTP/3.0\r\n\r\n") == Some(UnsupportedVersion))
+        .and(refusal_of("GET / HTTP/3.0\r\n\r\n") == Some(InvalidMessage(UnsupportedVersion)))
 
 
 -- RFC 9112, section 6.1 and 6.3: framing is read from the field values as written, so
@@ -1599,28 +1656,46 @@ private pure func test_framing_obfuscations_are_refused() -> Bool:
 
     (
         unmet([
-            ("${prefix}Transfer-Encoding:\u{B}chunked\r\n\r\n", InvalidFieldValue),
-            ("${prefix}Transfer-Encoding: chunked\u{B}\r\n\r\n", InvalidFieldValue),
-            ("${prefix}Transfer-Encoding: chunked\u{C}\r\n\r\n", InvalidFieldValue),
-            ("${prefix}Transfer-Encoding\u{B}: chunked\r\n\r\n", InvalidFieldName),
-            ("${prefix}Transfer-Encoding:\u{A0}chunked\r\n\r\n", InvalidTransferEncoding),
-            ("${prefix}Transfer-Encoding: chunked\u{A0}\r\n\r\n", InvalidTransferEncoding),
-            ("${prefix}Transfer-Encoding: chunk\r\n\r\n", InvalidTransferEncoding),
-            ("${prefix}Transfer-Encoding: identity\r\n\r\n", InvalidTransferEncoding),
-            ("${prefix}Transfer-Encoding: \"chunked\"\r\n\r\n", InvalidTransferEncoding),
-            ("${prefix}Transfer-Encoding: chunked, identity\r\n\r\n", InvalidTransferEncoding),
+            ("${prefix}Transfer-Encoding:\u{B}chunked\r\n\r\n", InvalidMessage(InvalidFieldValue)),
+            ("${prefix}Transfer-Encoding: chunked\u{B}\r\n\r\n", InvalidMessage(InvalidFieldValue)),
+            ("${prefix}Transfer-Encoding: chunked\u{C}\r\n\r\n", InvalidMessage(InvalidFieldValue)),
+            ("${prefix}Transfer-Encoding\u{B}: chunked\r\n\r\n", InvalidMessage(InvalidFieldName)),
+            (
+                "${prefix}Transfer-Encoding:\u{A0}chunked\r\n\r\n",
+                InvalidMessage(InvalidTransferEncoding)
+            ),
+            (
+                "${prefix}Transfer-Encoding: chunked\u{A0}\r\n\r\n",
+                InvalidMessage(InvalidTransferEncoding)
+            ),
+            ("${prefix}Transfer-Encoding: chunk\r\n\r\n", InvalidMessage(InvalidTransferEncoding)),
+            (
+                "${prefix}Transfer-Encoding: identity\r\n\r\n",
+                InvalidMessage(InvalidTransferEncoding)
+            ),
+            (
+                "${prefix}Transfer-Encoding: \"chunked\"\r\n\r\n",
+                InvalidMessage(InvalidTransferEncoding)
+            ),
+            (
+                "${prefix}Transfer-Encoding: chunked, identity\r\n\r\n",
+                InvalidMessage(InvalidTransferEncoding)
+            ),
             (
                 "${prefix}Transfer-Encoding: chunked\r\nTransfer-Encoding: x\r\n\r\n",
-                InvalidTransferEncoding
+                InvalidMessage(InvalidTransferEncoding)
             ),
-            ("${prefix}content-length: 5\r\nCONTENT-LENGTH: 5\r\n\r\n", RepeatedContentLength),
-            ("${prefix}Content-Length: 5 5\r\n\r\n", InvalidContentLength),
-            ("${prefix}Content-Length: 5\u{A0}\r\n\r\n", InvalidContentLength),
-            ("${prefix}Content-Length: \u{663}\r\n\r\n", InvalidContentLength),
-            ("${prefix}Content-Length: \u{B}5\r\n\r\n", InvalidFieldValue),
+            (
+                "${prefix}content-length: 5\r\nCONTENT-LENGTH: 5\r\n\r\n",
+                InvalidMessage(RepeatedContentLength)
+            ),
+            ("${prefix}Content-Length: 5 5\r\n\r\n", InvalidMessage(InvalidContentLength)),
+            ("${prefix}Content-Length: 5\u{A0}\r\n\r\n", InvalidMessage(InvalidContentLength)),
+            ("${prefix}Content-Length: \u{663}\r\n\r\n", InvalidMessage(InvalidContentLength)),
+            ("${prefix}Content-Length: \u{B}5\r\n\r\n", InvalidMessage(InvalidFieldValue)),
             (
                 "POST / HTTP/1.0\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n",
-                TransferEncodingInHttp10
+                InvalidMessage(TransferEncodingInHttp10)
             ),
             (
                 "${prefix}Content-Length: 5\r\nExpect: y 100-continue\r\n\r\n",
@@ -1698,16 +1773,16 @@ private pure func test_target_and_version_edge_cases() -> Bool:
         ("GET http://:80/${tail}", InvalidTarget),
         ("GET http:/h/${tail}", InvalidTarget),
         ("GET http://h:abc/${tail}", InvalidTarget),
-        ("GET / HTTP/1.1x\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/01.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.01\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/ 1.1\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("GET / HTTP/1.1\u{0}\r\nHost: h\r\n\r\n", InvalidRequestLine),
-        ("G\u{0}T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidRequestLine)
+        ("GET / HTTP/1.1x\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/01.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.01\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/ 1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("GET / HTTP/1.1\u{0}\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine)),
+        ("G\u{0}T / HTTP/1.1\r\nHost: h\r\n\r\n", InvalidMessage(InvalidStartLine))
     ]) == "")
         .and(
             head_shown("GET //evil.example/x${tail}").starts_with(
@@ -1724,7 +1799,7 @@ private pure func test_target_and_version_edge_cases() -> Bool:
 -- RFC 9112, section 7.1: a chunk-size line is hexadecimal digits and then extensions,
 -- and a size is its value, so leading zeros are any number within the line's limit.
 private pure func test_chunk_size_lines_and_leading_zeros() -> Bool:
-    cases: List[(String, Rejection)] = [
+    cases: List[(String, MessageFault)] = [
         (" 5\r\nhello\r\n", InvalidChunk),
         ("\t5\r\nhello\r\n", InvalidChunk),
         ("5 \r\nhello\r\n", InvalidChunk),
@@ -1757,7 +1832,7 @@ private pure func test_chunk_size_lines_and_leading_zeros() -> Bool:
                 == Some(BodyTooLarge)
             )
         )
-        .and(response_status(ChunkLineTooLong).code == 400)
+        .and(response_status(InvalidMessage(ChunkLineTooLong)).code == 400)
 
 
 -- RFC 9112, section 7.1.1 and RFC 9110, section 5.6.4: extensions are `;` name and an
@@ -1783,7 +1858,7 @@ private pure func test_chunk_extension_edge_cases() -> Bool:
         ):
             failures = "${failures} [${text}]"
 
-    cases: List[(String, Rejection)] = [
+    cases: List[(String, MessageFault)] = [
         ("5;a\nb\r\nhello\r\n", BareLineEnd),
         ("5;a=b\rc\r\nhello\r\n", BareLineEnd),
         ("5;a=\"x\ny\"\r\nhello\r\n", BareLineEnd),
@@ -1807,7 +1882,7 @@ private pure func test_chunk_extension_edge_cases() -> Bool:
 -- wherever it stands outside the content: after chunk data, on the last chunk, in the
 -- trailer. A wrong terminator that is no line end is `InvalidChunk`.
 private pure func test_chunk_terminators_and_trailers() -> Bool:
-    cases: List[(String, Rejection)] = [
+    cases: List[(String, MessageFault)] = [
         ("5\r\nhello\n\r", BareLineEnd),
         ("5\r\nhello\n\r\n", BareLineEnd),
         ("5\r\nhello\r\r\n", BareLineEnd),
@@ -2538,7 +2613,7 @@ private pure func test_to_http_date_names_every_month_and_weekday() -> Bool:
 private pure func test_a_rejection_writes_its_status_with_no_content_and_close() -> Bool:
     cases: List[(Rejection, String)] = [
         (
-            InvalidRequestLine,
+            InvalidMessage(InvalidStartLine),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
@@ -2546,7 +2621,7 @@ private pure func test_a_rejection_writes_its_status_with_no_content_and_close()
             "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            UnsupportedVersion,
+            InvalidMessage(UnsupportedVersion),
             "HTTP/1.1 505 HTTP Version Not Supported\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
@@ -2561,26 +2636,32 @@ private pure func test_a_rejection_writes_its_status_with_no_content_and_close()
             ConnectNotImplemented,
             "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
-        (BareLineEnd, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
         (
-            WhitespaceBeforeField,
-            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        ),
-        (FoldedLine, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
-        (
-            InvalidFieldName,
+            InvalidMessage(BareLineEnd),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            WhitespaceBeforeColon,
+            InvalidMessage(WhitespaceBeforeField),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            InvalidFieldValue,
+            InvalidMessage(FoldedLine),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            HeaderSectionTooLarge,
+            InvalidMessage(InvalidFieldName),
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidMessage(WhitespaceBeforeColon),
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidMessage(InvalidFieldValue),
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        ),
+        (
+            InvalidMessage(HeaderSectionTooLarge),
             "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (MissingHost, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
@@ -2590,39 +2671,39 @@ private pure func test_a_rejection_writes_its_status_with_no_content_and_close()
         ),
         (InvalidHost, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
         (
-            InvalidContentLength,
+            InvalidMessage(InvalidContentLength),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            RepeatedContentLength,
+            InvalidMessage(RepeatedContentLength),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            ConflictingLengths,
+            InvalidMessage(ConflictingLengths),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            TransferEncodingInHttp10,
+            InvalidMessage(TransferEncodingInHttp10),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            InvalidTransferEncoding,
+            InvalidMessage(InvalidTransferEncoding),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            UnsupportedTransferCoding,
+            InvalidMessage(UnsupportedTransferCoding),
             "HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            InvalidChunk,
+            InvalidMessage(InvalidChunk),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            ChunkLineTooLong,
+            InvalidMessage(ChunkLineTooLong),
             "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
-            BodyTooLarge,
+            InvalidMessage(BodyTooLarge),
             "HTTP/1.1 413 Content Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         ),
         (
@@ -2659,7 +2740,7 @@ pure func html_fields() -> List[Field]:
 
 
 pure func respond(head: RequestHead) -> Response:
-    if (head.method != "GET").and(head.method != "HEAD"):
+    if (head.method != GET).and(head.method != HEAD):
         { status = NOT_IMPLEMENTED, fields = [], body = "".to_bytes() }
     else if head.target.path == "/":
         { status = OK, fields = html_fields(), body = "<p>Hello from Blorp</p>\n".to_bytes() }
@@ -2684,8 +2765,8 @@ pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> O
                 reading = False
             Incomplete:
                 reading = False
-            Rejected(rejection):
-                result = Some(rejection.write_rejection(None))
+            Rejected(fault):
+                result = Some(InvalidMessage(fault).write_rejection(None))
                 reading = False
 
     result
@@ -2770,6 +2851,722 @@ private pure func test_an_early_final_answer_to_expect_continue_closes_the_conne
             == "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Basic\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         )
     )
+
+
+-- A reply's head as the client reads it: status, framing, fields and the bytes used.
+private pure func reply_shown(outcome: ReadOutcome[ResponseHead, ResponseFault]) -> String:
+    match outcome:
+        Complete(head, used):
+            "${head.status} ${response_framing_name(head.framing)} ${fields_shown(head.fields)} used=${used}"
+        Incomplete:
+            "incomplete"
+        Rejected(fault):
+            "rejected: ${fault}"
+
+
+private pure func response_framing_name(framing: ResponseFraming) -> String:
+    match framing:
+        Framed(NoBody): "no content"
+        Framed(Length(size)): "length ${size}"
+        Framed(Chunked): "chunked"
+        UntilClose: "until close"
+
+
+private pure func reply_for(
+    method: Method,
+    text: String,
+    limits: Limits
+) -> ReadOutcome[ResponseHead, ResponseFault]:
+    text
+        .to_bytes()
+        .read_response_head(0, 0, method, limits)
+
+
+private pure func reply_head(text: String) -> String:
+    reply_shown(reply_for(GET, text, DEFAULT_LIMITS))
+
+
+private pure func reply_fault(
+    method: Method,
+    text: String,
+    limits: Limits
+) -> Option[ResponseFault]:
+    match reply_for(method, text, limits):
+        Rejected(fault): Some(fault)
+        _: None
+
+
+private pure func reply_refusal(text: String) -> Option[ResponseFault]:
+    reply_fault(GET, text, DEFAULT_LIMITS)
+
+
+private pure func test_a_reply_head_reads_its_status_fields_and_framing() -> Bool:
+    sized = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\n"
+    chunked = "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n"
+    until_close = "HTTP/1.0 200 OK\r\nServer: old\r\n\r\n"
+
+    (reply_head("${sized}hello") == "200 OK length 5 content-type=<text/html> content-length=<5> used=${sized.byte_length()}")
+        .and(
+            (
+                reply_head("${chunked}5\r\nhello")
+                == "404 Not Found chunked transfer-encoding=<chunked> used=${chunked.byte_length()}"
+            )
+        )
+        .and(
+            (
+                reply_head("${until_close}body")
+                == "200 OK until close server=<old> used=${until_close.byte_length()}"
+            )
+        )
+        .and(reply_head("HTTP/1.1 200 OK\r\n\r\n") == "200 OK until close  used=19")
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").starts_with(
+                "200 OK length 0"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\nLocation: /c\r\n\r\n").starts_with(
+                "301 Moved Permanently until close location=</b> location=</c>"
+            )
+        )
+        .and(reply_head("HTTP/1.1 599 Made Up\r\n\r\n").starts_with("599 until close"))
+
+
+private pure func test_a_status_line_may_leave_out_an_empty_reason_with_or_without_its_space() -> Bool:
+    (reply_head("HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n").starts_with("200 OK length 0"))
+        .and(reply_head("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n").starts_with("200 OK length 0"))
+        .and(reply_head("HTTP/1.1 418 \r\n\r\n").starts_with("418 until close"))
+        .and(reply_head("HTTP/1.1 200 any reason at all\r\n\r\n").starts_with("200 OK until close"))
+        .and(reply_head("HTTP/1.1 200x\r\n\r\n").starts_with("rejected"))
+        .and(reply_head("HTTP/1.1 200 \tx\r\n\r\n").starts_with("200 OK until close"))
+
+
+private pure func test_a_reply_that_is_not_http_1_is_an_invalid_start_line_that_names_neither_side() -> Bool:
+    start_line = Some(ResponseFault.InvalidMessage(InvalidStartLine))
+
+    text = "${ResponseFault.InvalidMessage(InvalidStartLine)}"
+
+    (reply_refusal("HTTP/2 200\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1 20 OK\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1 2000 OK\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1 099 Low\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1 600 High\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1  200 OK\r\n\r\n") == start_line)
+        .and(reply_refusal("<html>\r\n\r\n") == start_line)
+        .and(reply_refusal("http/1.1 200 OK\r\n\r\n") == start_line)
+        .and(reply_refusal("HTTP/1.1 200 OK\u{0}\r\n\r\n") == start_line)
+        .and(
+            (
+                reply_refusal("HTTP/2.0 200 OK\r\n\r\n")
+                == Some(ResponseFault.InvalidMessage(UnsupportedVersion))
+            )
+        )
+        .and(text.contains("start line"))
+        .and(
+            text
+                .contains("request line")
+                .not()
+        )
+        .and(
+            text
+                .contains("status line")
+                .not()
+        )
+
+
+private pure func test_every_response_fault_has_a_message_that_says_what_to_fix() -> Bool:
+    faults: List[ResponseFault] = [
+        ResponseFault.UnexpectedUpgrade,
+        ResponseFault.InvalidMessage(InvalidStartLine),
+        ResponseFault.InvalidMessage(UnsupportedVersion),
+        ResponseFault.InvalidMessage(BareLineEnd),
+        ResponseFault.InvalidMessage(InvalidChunk)
+    ]
+
+    var failures = ""
+
+    for fault in faults:
+        text = "${fault}"
+
+        if (text.length() < 20).or(text.contains("request")):
+            failures = "${failures} [${text}]"
+
+    failures == ""
+
+
+private pure func test_a_response_to_head_a_204_and_a_304_has_no_content_whatever_its_fields_say() -> Bool:
+    sized = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+    chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    huge = "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n"
+
+    (reply_shown(reply_for(HEAD, sized, DEFAULT_LIMITS)).starts_with("200 OK no content"))
+        .and(reply_shown(reply_for(HEAD, chunked, DEFAULT_LIMITS)).starts_with("200 OK no content"))
+        .and(reply_shown(reply_for(HEAD, huge, DEFAULT_LIMITS)).starts_with("200 OK no content"))
+        .and(
+            reply_shown(reply_for(HEAD, "HTTP/1.1 200 OK\r\n\r\n", DEFAULT_LIMITS)).starts_with(
+                "200 OK no content"
+            )
+        )
+        .and(reply_shown(reply_for(GET, sized, DEFAULT_LIMITS)).starts_with("200 OK length 1000"))
+        .and(reply_shown(reply_for(POST, sized, DEFAULT_LIMITS)).starts_with("200 OK length 1000"))
+        .and(
+            reply_head("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n").starts_with(
+                "204 No Content no content"
+            )
+        )
+        .and(reply_head("HTTP/1.1 204 No Content\r\n\r\n").starts_with("204 No Content no content"))
+        .and(
+            reply_head("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n").starts_with(
+                "304 Not Modified no content"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with(
+                "304 Not Modified no content"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n").starts_with(
+                "205 Reset Content length 0"
+            )
+        )
+
+
+private pure func test_a_response_with_both_lengths_or_repeated_ones_is_refused_as_a_request_is() -> Bool:
+    cases: List[(String, MessageFault)] = [
+        ("Content-Length: 4\r\nTransfer-Encoding: chunked\r\n", ConflictingLengths),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 4\r\n", ConflictingLengths),
+        ("Content-Length: 4\r\nContent-Length: 5\r\n", RepeatedContentLength),
+        ("Content-Length: 4\r\nContent-Length: 4\r\n", RepeatedContentLength),
+        ("Content-Length: 4, 5\r\n", InvalidContentLength),
+        ("Content-Length: +4\r\n", InvalidContentLength),
+        ("Content-Length: -1\r\n", InvalidContentLength),
+        ("Content-Length: 99999999999999999999\r\n", BodyTooLarge),
+        ("Content-Length: 1048577\r\n", BodyTooLarge),
+        ("Transfer-Encoding: gzip, chunked\r\n", UnsupportedTransferCoding),
+        ("Transfer-Encoding: gzip\r\n", InvalidTransferEncoding),
+        ("Transfer-Encoding: chunked, chunked\r\n", InvalidTransferEncoding)
+    ]
+
+    var failures = ""
+
+    for (lines, expected) in cases:
+        got = reply_refusal("HTTP/1.1 200 OK\r\n${lines}\r\n")
+
+        if got != Some(ResponseFault.InvalidMessage(expected)):
+            failures = "${failures} [${lines}]"
+
+    chunked_in_http_10 = reply_refusal("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+
+    (failures == "")
+        .and(chunked_in_http_10 == Some(ResponseFault.InvalidMessage(TransferEncodingInHttp10)))
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n").starts_with(
+                "200 OK length 1048576"
+            )
+        )
+
+
+private pure func test_interim_responses_are_skipped_and_the_final_one_is_read() -> Bool:
+    interim = "HTTP/1.1 100 Continue\r\n\r\n"
+    early = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+    final = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+
+    (reply_head("${interim}${final}ok") == "200 OK length 2 content-length=<2> used=${interim.byte_length() + final.byte_length()}")
+        .and(
+            reply_head("${interim}${early}${interim}${final}").starts_with(
+                "200 OK length 2 content-length=<2>"
+            )
+        )
+        .and(reply_head("${interim}HTTP/1.1 10").starts_with("incomplete"))
+        .and(reply_head(interim) == "incomplete")
+        .and(reply_head("${interim}${early}") == "incomplete")
+        .and(
+            reply_head("${early}${final}")
+                .contains("link")
+                .not()
+        )
+
+
+private pure func test_a_101_is_a_fault_and_never_a_head() -> Bool:
+    upgrade = Some(ResponseFault.UnexpectedUpgrade)
+
+    (reply_refusal(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    ) == upgrade)
+        .and(reply_refusal("HTTP/1.1 101 Switching Protocols\r\n\r\n") == upgrade)
+        .and(
+            (
+                reply_refusal(
+                    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 Switching Protocols\r\n\r\n"
+                )
+                == upgrade
+            )
+        )
+        .and(reply_head("HTTP/1.1 101 Switching Protocols\r\n").starts_with("incomplete"))
+        .and("${ResponseFault.UnexpectedUpgrade}".contains("101"))
+
+
+private pure func interim_flood(count: Int) -> String:
+    repeated_text("HTTP/1.1 102 Processing\r\n\r\n", count)
+
+
+private pure func test_a_flood_of_interim_responses_stops_at_one_header_section_limit() -> Bool:
+    interim = "HTTP/1.1 102 Processing\r\n\r\n"
+    final = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    exact = interim.byte_length() * 3 + final.byte_length()
+    at_limit: Limits = { DEFAULT_LIMITS | header_section_bytes = exact }
+    below_limit: Limits = { DEFAULT_LIMITS | header_section_bytes = exact - 1 }
+    flooded = Some(ResponseFault.InvalidMessage(HeaderSectionTooLarge))
+    three_then_final = "${interim_flood(3)}${final}"
+
+    reached = reply_for(GET, "${interim_flood(10_000)}${final}", DEFAULT_LIMITS)
+
+    (reply_shown(reply_for(GET, three_then_final, at_limit)).starts_with("200 OK length 0"))
+        .and(reply_fault(GET, three_then_final, below_limit) == flooded)
+        .and(reply_fault(GET, interim_flood(10_000), DEFAULT_LIMITS) == flooded)
+        .and(reply_shown(reached).starts_with("rejected"))
+        .and(reply_fault(GET, interim_flood(1_000), DEFAULT_LIMITS) == flooded)
+        .and(reply_shown(reply_for(GET, interim_flood(100), DEFAULT_LIMITS)) == "incomplete")
+        .and(
+            (
+                reply_fault(GET, interim_flood(10), { DEFAULT_LIMITS | header_section_bytes = 0 })
+                == flooded
+            )
+        )
+
+
+private pure func test_a_folded_line_in_a_reply_is_one_field_and_a_request_still_refuses_it() -> Bool:
+    folded = "HTTP/1.1 200 OK\r\nX-Long: one\r\n two\r\n\tthree\r\nContent-Length: 0\r\n\r\n"
+
+    (reply_head(folded) == "200 OK length 0 x-long=<one two three> content-length=<0> used=${folded.byte_length()}")
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nX: a\r\n \r\n b\r\n\r\n").starts_with(
+                "200 OK until close x=<a b>"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nX:\r\n a\r\n\r\n").starts_with(
+                "200 OK until close x=<a>"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nX: a\r\n   \r\n\r\n").starts_with(
+                "200 OK until close x=<a>"
+            )
+        )
+        .and(
+            reply_head("HTTP/1.1 200 OK\r\nX: a\r\n\r\n b").starts_with("200 OK until close x=<a>")
+        )
+        .and(
+            (
+                reply_refusal("HTTP/1.1 200 OK\r\n X: a\r\n\r\n")
+                == Some(ResponseFault.InvalidMessage(WhitespaceBeforeField))
+            )
+        )
+        .and(
+            (
+                reply_refusal("HTTP/1.1 200 OK\r\nX: a\r\n b\nY: c\r\n\r\n")
+                == Some(ResponseFault.InvalidMessage(BareLineEnd))
+            )
+        )
+        .and(
+            (
+                refusal_of("GET / HTTP/1.1\r\nHost: h\r\nX: a\r\n b\r\n\r\n")
+                == Some(InvalidMessage(FoldedLine))
+            )
+        )
+        .and(
+            (
+                refusal_of("GET / HTTP/1.1\r\n X: a\r\nHost: h\r\n\r\n")
+                == Some(InvalidMessage(WhitespaceBeforeField))
+            )
+        )
+
+
+private pure func test_a_reply_head_gives_the_same_result_one_byte_at_a_time() -> Bool:
+    text = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Long: one\r\n two\r\nContent-Length: 3\r\n\r\n"
+    flooded = interim_flood(3)
+    data = text.to_bytes()
+    whole = reply_shown(data.read_response_head(0, 0, GET, DEFAULT_LIMITS))
+    var agree = whole.starts_with("200 OK length 3")
+    var previous = 0
+
+    for size in 0..data.length():
+        prefix = data.slice(0, size)
+
+        hinted = reply_shown(prefix.read_response_head(0, previous, GET, DEFAULT_LIMITS))
+        plain = reply_shown(prefix.read_response_head(0, 0, GET, DEFAULT_LIMITS))
+
+        if (hinted != plain).or((hinted != "incomplete").and(hinted != whole)):
+            agree = False
+            break
+
+        if hinted == "incomplete":
+            previous = size
+
+    tight: Limits = { DEFAULT_LIMITS | header_section_bytes = 60 }
+
+    agree.and(
+        reply_shown(
+            flooded
+                .to_bytes()
+                .read_response_head(0, 0, GET, tight)
+        ).starts_with("rejected")
+    )
+
+
+private pure func test_a_reply_head_reads_from_an_offset_and_leaves_the_content() -> Bool:
+    head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    data = "xx${head}hello".to_bytes()
+
+    match data.read_response_head(2, 2, GET, DEFAULT_LIMITS):
+        Complete(parsed, used):
+            (used == head.byte_length())
+                .and(parsed.status == OK)
+                .and(
+                    (
+                        data
+                            .slice(2 + used, data.length())
+                            .to_text()
+                        == Some("hello")
+                    )
+                )
+        _:
+            False
+
+
+private pure func test_a_status_prints_as_its_status_line_and_succeeds_only_in_the_200s() -> Bool:
+    unknown = to_status(499)
+
+    ("${OK}" == "200 OK")
+        .and("${NOT_FOUND}" == "404 Not Found")
+        .and("${INTERNAL_SERVER_ERROR}" == "500 Internal Server Error")
+        .and(unknown.map(pure func(status: Status) -> String: "${status}") == Some("499"))
+        .and(is_success(OK))
+        .and(is_success(NO_CONTENT))
+        .and(is_success(PARTIAL_CONTENT))
+        .and(is_success(MOVED_PERMANENTLY).not())
+        .and(is_success(NOT_MODIFIED).not())
+        .and(is_success(NOT_FOUND).not())
+        .and(is_success(INTERNAL_SERVER_ERROR).not())
+
+
+private pure func test_fields_are_made_together_and_found_by_name_without_regard_to_case() -> Bool:
+    made = to_fields([
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer abc"),
+        ("X-Dup", "1"),
+        ("x-dup", "2")
+    ])
+
+    found = match made:
+        Some(fields):
+            "${fields.find_field("content-type").get_or("-")}|${fields.find_field("AUTHORIZATION").get_or("-")}|${fields.find_field("x-dup").get_or("-")}|${fields.find_field("missing").get_or("-")}|${fields.length()}"
+        None:
+            "none"
+
+    (found == "application/json|Bearer abc|1|-|4")
+        .and(to_fields([]) == Some([]))
+        .and(to_fields([("a", "b"), ("bad name", "c")]) == None)
+        .and(to_fields([("a", "b\r\nx: y")]) == None)
+        .and(to_fields([("a", "b"), ("c", " d")]) == None)
+        .and(find_field([], "x") == None)
+
+
+private pure func test_to_method_makes_tokens_and_refuses_connect_and_anything_with_a_line_end() -> Bool:
+    names = ["GET", "get", "M-SEARCH", "PROPFIND", "x.y_z~1"]
+
+    refused = [
+        "",
+        "CONNECT",
+        "GET ",
+        "GET /",
+        "GE T",
+        "GET\r\nHost: evil",
+        "GET\n",
+        "G\u{0}T",
+        "GÉT",
+        "GET:"
+    ]
+
+    var failures = ""
+
+    for name in names:
+        if to_method(name).map(pure func(method: Method) -> String: method.name) != Some(name):
+            failures = "${failures} [${name}]"
+
+    for name in refused:
+        if to_method(name).is_some():
+            failures = "${failures} [${name}]"
+
+    (failures == "")
+        .and("${GET}" == "GET")
+        .and(to_method("GET") == Some(GET))
+        .and(to_method("POST") == Some(POST))
+        .and(to_method("get") != Some(GET))
+
+
+-- What `write_request` writes for a URL text.
+private pure func request_text(
+    method: Method,
+    url_text: String,
+    fields: List[Field],
+    body: String
+) -> String:
+    match url_text.to_url():
+        Ok(url):
+            write_request(method, url, fields, body.to_bytes())
+                .map(text_of)
+                .get_or("refused")
+        Err(_):
+            "bad url"
+
+
+private pure func fields_made(pairs: List[(String, String)]) -> List[Field]:
+    to_fields(pairs).get_or([])
+
+
+private pure func test_a_request_is_written_in_origin_form_with_host_and_close() -> Bool:
+    plain = "GET /a/b?c=d HTTP/1.1\r\nhost: example.com\r\nuser-agent: blorp\r\nconnection: close\r\n\r\n"
+
+    (request_text(GET, "http://example.com/a/b?c=d", [], "") == plain)
+        .and(request_text(GET, "http://example.com", [], "").starts_with("GET / HTTP/1.1\r\n"))
+        .and(
+            request_text(GET, "http://example.com?x=1", [], "").starts_with(
+                "GET /?x=1 HTTP/1.1\r\n"
+            )
+        )
+        .and(
+            (
+                request_text(GET, "http://example.com/p#frag", [], "")
+                == "GET /p HTTP/1.1\r\nhost: example.com\r\nuser-agent: blorp\r\nconnection: close\r\n\r\n"
+            )
+        )
+        .and(
+            request_text(GET, "http://example.com:8080/", [], "").contains(
+                "host: example.com:8080\r\n"
+            )
+        )
+        .and(request_text(GET, "http://example.com:80/", [], "").contains("host: example.com\r\n"))
+        .and(
+            request_text(GET, "https://example.com:443/", [], "").contains("host: example.com\r\n")
+        )
+        .and(
+            request_text(GET, "https://example.com:80/", [], "").contains(
+                "host: example.com:80\r\n"
+            )
+        )
+        .and(
+            request_text(GET, "http://example.com:443/", [], "").contains(
+                "host: example.com:443\r\n"
+            )
+        )
+        .and(request_text(GET, "http://[::1]:8080/x", [], "").contains("host: [::1]:8080\r\n"))
+        .and(
+            request_text(GET, "http://a/%0d%0aX:%20y", [], "").starts_with(
+                "GET /%0D%0AX:%20y HTTP/1.1\r\nhost: a\r\n"
+            )
+        )
+
+
+private pure func test_a_request_with_content_says_its_length_and_a_post_without_says_zero() -> Bool:
+    json = fields_made([("Content-Type", "application/json")])
+
+    (request_text(POST, "http://h/o", json, "{}") == "POST /o HTTP/1.1\r\nhost: h\r\nuser-agent: blorp\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+        .and(
+            request_text(POST, "http://h/o", [], "").contains(
+                "content-length: 0\r\nconnection: close\r\n\r\n"
+            )
+        )
+        .and(request_text(PUT, "http://h/o", [], "").contains("content-length: 0\r\n"))
+        .and(request_text(PATCH, "http://h/o", [], "").contains("content-length: 0\r\n"))
+        .and(
+            request_text(GET, "http://h/o", [], "")
+                .contains("content-length")
+                .not()
+        )
+        .and(
+            request_text(DELETE, "http://h/o", [], "")
+                .contains("content-length")
+                .not()
+        )
+        .and(request_text(GET, "http://h/o", [], "x").contains("content-length: 1\r\n"))
+        .and(request_text(HEAD, "http://h/o", [], "").starts_with("HEAD /o HTTP/1.1\r\n"))
+        .and(request_text(OPTIONS, "http://h/o", [], "").starts_with("OPTIONS /o HTTP/1.1\r\n"))
+
+
+private pure func test_a_request_owns_its_framing_fields_and_keeps_the_callers_others_in_order() -> Bool:
+    fields = fields_made([
+        ("Accept", "*/*"),
+        ("x-first", "1"),
+        ("User-Agent", "mine"),
+        ("Host", "evil.example"),
+        ("x-second", "2")
+    ])
+
+    text = request_text(GET, "http://h/", fields, "")
+
+    -- Fields read from a request can name what the writer owns, even though `to_field`
+    -- refuses most of them.
+    copied = "POST / HTTP/1.1\r\nHost: other\r\nContent-Length: 3\r\nConnection: keep-alive\r\nX-Keep: 1\r\n\r\n"
+
+    forwarded = match (
+        copied
+            .to_bytes()
+            .read_request_head(0, 0, False, DEFAULT_LIMITS)
+    ):
+        Complete(head, _): request_text(POST, "http://h/", head.fields, "")
+        _: "unread"
+
+    (text == "GET / HTTP/1.1\r\nhost: h\r\naccept: */*\r\nx-first: 1\r\nuser-agent: mine\r\nx-second: 2\r\nconnection: close\r\n\r\n")
+        .and(
+            text
+                .contains("user-agent: blorp")
+                .not()
+        )
+        .and(
+            (
+                forwarded
+                == "POST / HTTP/1.1\r\nhost: h\r\nuser-agent: blorp\r\nx-keep: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+        )
+
+
+private pure func test_a_request_is_refused_for_a_url_that_is_not_http_with_a_host_and_no_user_info() -> Bool:
+    refused = [
+        "mailto:a@b",
+        "http:///x",
+        "http:/x",
+        "file:///etc/passwd",
+        "ftp://h/x",
+        "data:text/plain,hi",
+        "http://user:secret@example.com/",
+        "http://user@example.com/",
+        "https://user@example.com/"
+    ]
+
+    var failures = ""
+
+    for text in refused:
+        if request_text(GET, text, [], "") != "refused":
+            failures = "${failures} [${text}]"
+
+    (failures == "")
+        .and(request_text(GET, "http://h/#frag", [], "") != "refused")
+        .and(request_text(GET, "https://h/", [], "") != "refused")
+
+
+private pure func test_a_status_below_200_does_not_exist_so_success_is_only_the_200s() -> Bool:
+    (to_status(199) == None)
+        .and(to_status(100) == None)
+        .and(to_status(200).map(is_success) == Some(True))
+        .and(to_status(299).map(is_success) == Some(True))
+        .and(to_status(300).map(is_success) == Some(False))
+        .and(to_status(599).map(is_success) == Some(False))
+        .and(
+            reply_head("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n").starts_with(
+                "200 OK"
+            )
+        )
+
+
+-- The lines a request holds: the count of CRLFs, which a second line would raise.
+private pure func crlf_count(text: String) -> Int:
+    (
+        text
+            .split("\r\n")
+            .length()
+        - 1
+    )
+
+
+private pure func test_no_caller_argument_can_add_a_line_to_a_request() -> Bool:
+    attacks = ["GET\r\nX-Injected: 1", "GET /x HTTP/1.1\r\nX-Injected: 1\r\n\r\nGET", "GET\n"]
+
+    var accepted = 0
+
+    for attack in attacks:
+        if to_method(attack).is_some():
+            accepted = accepted + 1
+
+    url_attacks = [
+        "http://h/a\r\nX-Injected: 1",
+        "http://h/a b",
+        "http://h/?q=1\r\nX-Injected: 1",
+        "http://h\r\nX-Injected: 1/",
+        "http://h/\u{85}",
+        "http://h/\u{2028}x"
+    ]
+
+    for attack in url_attacks:
+        if (
+            attack
+                .to_url()
+                .is_ok()
+        ):
+            accepted = accepted + 1
+
+    field_attacks = [
+        ("x", "a\r\nX-Injected: 1"),
+        ("x", "a\nX-Injected: 1"),
+        ("x", "a\rX-Injected: 1"),
+        ("x\r\nX-Injected", "1"),
+        ("x: y\r\nz", "1"),
+        ("x", "a\u{0}b")
+    ]
+
+    for (name, value) in field_attacks:
+        if to_field(name, value).is_some():
+            accepted = accepted + 1
+
+    -- Percent-escapes stay text, so they add no line either.
+    escaped = request_text(
+        GET,
+        "http://h/a%0D%0AX-Injected:%201?q=%0D%0A",
+        fields_made([("x", "%0D%0A")]),
+        ""
+    )
+
+    (accepted == 0)
+        .and(crlf_count(escaped) == 6)
+        .and(
+            escaped
+                .contains("\r\nX-Injected")
+                .not()
+        )
+
+
+private pure func test_a_written_request_is_read_back_by_the_request_reader() -> Bool:
+    sent = request_text(
+        POST,
+        "http://example.com:8080/up?x=1",
+        fields_made([("Accept", "*/*")]),
+        "hello"
+    )
+
+    match (
+        sent
+            .to_bytes()
+            .read_request_head(0, 0, False, DEFAULT_LIMITS)
+    ):
+        Complete(head, used):
+            (head.method == POST)
+                .and("${head.target}" == "http://example.com:8080/up?x=1")
+                .and(head.get_field("host") == Some("example.com:8080"))
+                .and(head.get_field("accept") == Some("*/*"))
+                .and(head.get_field("connection") == Some("close"))
+                .and(head.framing == Length(5))
+                .and(head.persistent.not())
+                .and(sent.byte_length() - used == 5)
+        _:
+            False
+
+
+private pure func test_a_head_that_ends_one_exchange_is_the_whole_of_what_was_written() -> Bool:
+    wire = "${request_text(GET, "http://h/", [], "")}"
+
+    (wire.ends_with("\r\n\r\n")).and(crlf_count(wire) == 5)
 
 
 TESTS: TestSuite = {
@@ -2997,6 +3794,91 @@ TESTS: TestSuite = {
         (
             "an early final answer to Expect continue closes the connection",
             test_an_early_final_answer_to_expect_continue_closes_the_connection
+        ),
+        (
+            "a reply head reads its status, fields and framing",
+            test_a_reply_head_reads_its_status_fields_and_framing
+        ),
+        (
+            "a status line may leave out an empty reason with or without its space",
+            test_a_status_line_may_leave_out_an_empty_reason_with_or_without_its_space
+        ),
+        (
+            "a reply that is not HTTP/1 is an invalid start line that names neither side",
+            test_a_reply_that_is_not_http_1_is_an_invalid_start_line_that_names_neither_side
+        ),
+        (
+            "every response fault has a message that says what to fix",
+            test_every_response_fault_has_a_message_that_says_what_to_fix
+        ),
+        (
+            "a response to HEAD, a 204 and a 304 has no content whatever its fields say",
+            test_a_response_to_head_a_204_and_a_304_has_no_content_whatever_its_fields_say
+        ),
+        (
+            "a response with both lengths or repeated ones is refused as a request is",
+            test_a_response_with_both_lengths_or_repeated_ones_is_refused_as_a_request_is
+        ),
+        (
+            "interim responses are skipped and the final one is read",
+            test_interim_responses_are_skipped_and_the_final_one_is_read
+        ),
+        ("a 101 is a fault and never a head", test_a_101_is_a_fault_and_never_a_head),
+        (
+            "a flood of interim responses stops at one header section limit",
+            test_a_flood_of_interim_responses_stops_at_one_header_section_limit
+        ),
+        (
+            "a folded line in a reply is one field and a request still refuses it",
+            test_a_folded_line_in_a_reply_is_one_field_and_a_request_still_refuses_it
+        ),
+        (
+            "a reply head gives the same result one byte at a time",
+            test_a_reply_head_gives_the_same_result_one_byte_at_a_time
+        ),
+        (
+            "a reply head reads from an offset and leaves the content",
+            test_a_reply_head_reads_from_an_offset_and_leaves_the_content
+        ),
+        (
+            "a status prints as its status line and succeeds only in the 200s",
+            test_a_status_prints_as_its_status_line_and_succeeds_only_in_the_200s
+        ),
+        (
+            "fields are made together and found by name without regard to case",
+            test_fields_are_made_together_and_found_by_name_without_regard_to_case
+        ),
+        (
+            "to_method makes tokens and refuses CONNECT and anything with a line end",
+            test_to_method_makes_tokens_and_refuses_connect_and_anything_with_a_line_end
+        ),
+        (
+            "a request is written in origin form with host and close",
+            test_a_request_is_written_in_origin_form_with_host_and_close
+        ),
+        (
+            "a request with content says its length and a POST without says zero",
+            test_a_request_with_content_says_its_length_and_a_post_without_says_zero
+        ),
+        (
+            "a request owns its framing fields and keeps the caller's others in order",
+            test_a_request_owns_its_framing_fields_and_keeps_the_callers_others_in_order
+        ),
+        (
+            "no caller argument can add a line to a request",
+            test_no_caller_argument_can_add_a_line_to_a_request
+        ),
+        (
+            "a written request is read back by the request reader",
+            test_a_written_request_is_read_back_by_the_request_reader
+        ),
+        (
+            "a request is refused for a URL that is not http with a host and no user info",
+            test_a_request_is_refused_for_a_url_that_is_not_http_with_a_host_and_no_user_info
+        ),
+        (
+            "a status below 200 does not exist, so success is only the 200s",
+            test_a_status_below_200_does_not_exist_so_success_is_only_the_200s
         )
     ]
 }

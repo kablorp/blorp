@@ -2950,7 +2950,9 @@ The [`network/http` module](standard_library/README.md#http-requests) reads
 RFC 9112 HTTP/1.1 requests from the bytes a connection has delivered, a part at
 a time, with a rejection and a status for each fault, and writes the response as
 bytes, with the framing, `connection` and `date` fields the RFCs make easy to get
-wrong.
+wrong. A client's half writes a request (`write_request`, with a checked `Method`)
+and reads the head of the reply (`read_response_head`, with its own `ResponseFault`),
+skipping interim responses and reading a folded line as one field.
 The [`network/tcp` module](standard_library/README.md#tcp) connects to TCP ports
 and listens on them in scopes that close the socket, and sends and receives `Bytes`
 with a timeout on every wait; its scopes need `Network`.

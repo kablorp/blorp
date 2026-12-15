@@ -14,6 +14,7 @@ import:
         Limits,
         DEFAULT_LIMITS,
         ReadOutcome(Complete, Incomplete, Rejected),
+        MessageFault,
         Rejection,
         RequestHead,
         Response,
@@ -101,10 +102,10 @@ private union Next:
 
 
 -- What `receive_until_read` found.
-private union Reading[t]:
+private union Reading[t, f]:
     -- The value, the bytes received, and where the bytes after the value start.
     Read(t, Bytes, Int)
-    Refused(Rejection)
+    Refused(f)
     -- The elapsed time reached the deadline before the value was whole.
     DeadlinePassed
     -- The peer finished before the request was whole.
@@ -176,7 +177,11 @@ private func serve_head(
     received: Bytes,
     deadline: Duration
 ) -> Next:
-    head_step = pure func(bytes: Bytes, start: Int, previous: Int) -> ReadOutcome[RequestHead]:
+    head_step = pure func(
+        bytes: Bytes,
+        start: Int,
+        previous: Int
+    ) -> ReadOutcome[RequestHead, Rejection]:
         read_request_head(bytes, start, previous, False, settings.limits)
 
     match receive_until_read(connection, received, 0, deadline, head_step):
@@ -237,11 +242,11 @@ private func read_body(
     received: Bytes,
     start: Int,
     deadline: Duration
-) -> Result[Reading[Bytes], ConnectionError]:
+) -> Result[Reading[Bytes, Rejection], ConnectionError]:
     var body = from_list([])
     var buffer = received
     var offset = start
-    var finished: Option[Result[Reading[Bytes], ConnectionError]] = None
+    var finished: Option[Result[Reading[Bytes, Rejection], ConnectionError]] = None
 
     while finished.is_none():
         content_read = body.length()
@@ -250,7 +255,7 @@ private func read_body(
             bytes: Bytes,
             part_start: Int,
             previous: Int
-        ) -> ReadOutcome[BodyPart]:
+        ) -> ReadOutcome[BodyPart, MessageFault]:
             read_body_part(bytes, part_start, head.framing, content_read, limits)
 
         match receive_until_read(connection, buffer, offset, deadline, part_step):
@@ -260,8 +265,8 @@ private func read_body(
                 offset = next_offset
             Ok(Read(End(_), grown, next_offset)):
                 finished = Some(Ok(Read(body, grown, next_offset)))
-            Ok(Refused(rejection)):
-                finished = Some(Ok(Refused(rejection)))
+            Ok(Refused(message)):
+                finished = Some(Ok(Refused(Rejection.InvalidMessage(message))))
             Ok(DeadlinePassed):
                 finished = Some(Ok(DeadlinePassed))
             Ok(CutOff):
@@ -321,11 +326,11 @@ private func receive_until_read(
     received: Bytes,
     start: Int,
     deadline: Duration,
-    step: pure (Bytes, Int, Int) -> ReadOutcome[t]
-) -> Result[Reading[t], ConnectionError]:
+    step: pure (Bytes, Int, Int) -> ReadOutcome[t, f]
+) -> Result[Reading[t, f], ConnectionError]:
     var buffer = received
     var previous = start
-    var finished: Option[Result[Reading[t], ConnectionError]] = None
+    var finished: Option[Result[Reading[t, f], ConnectionError]] = None
 
     while finished.is_none():
         match step(buffer, start, previous):

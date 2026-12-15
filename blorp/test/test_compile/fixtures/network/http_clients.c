@@ -296,7 +296,7 @@ static void malformed_check(void) {
     expect_reply(&reader, "malformed", "HTTP/1.1 400 Bad Request", "");
     expect_close(&reader, "malformed");
     close_client(client);
-    expect_report("malformed", "rejected: invalid request line");
+    expect_report("malformed", "rejected: the first line is not a valid HTTP/1.1 start line");
     printf("malformed: a malformed request line was answered 400, the connection closed, and the server reported it\n");
 }
 

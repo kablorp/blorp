@@ -536,6 +536,15 @@ done.
     create, the capture diagnostic, and the free-port tests, which wait for
     5k's designation of `serve` (NW4 (a)); and the rest of N5, the date.
 
+- **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
+  - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It
+    covers `network/dns`, the client half of `network/http`, and
+    `network/http_client`'s `send` and `get`.
+  - **Next:** landings 1 to 3, which are independent: the HTTP reader and
+    writer, name lookup, and `own`'s copy of a `var` that a loop carries. The
+    client follows them, then HTTPS on macOS through Secure Transport (HC1,
+    [`HTTPS_PLAN.md`](HTTPS_PLAN.md)).
+
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.
   - **Status:** approved by Keith on 2026-12-02, B1 to B6 as recommended:
