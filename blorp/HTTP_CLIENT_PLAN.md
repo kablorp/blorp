@@ -548,9 +548,14 @@ never holds a bad one. Its `None` does not say which pair was bad.
   64 KiB, .NET's default too. The worst found for a hostile server to send is
   interim responses with a few short fields each, arriving one by one, since
   each is read again at every later one: about 1.8 s at `-O2` and 14 s at `-O0`.
-  At 256 KiB that would be 26 s at `-O2`. Trailer fields stay at 16 KiB, since
-  they are read again at every arrival: short ones, a byte at a time, already
-  cost 7.4 s at `-O2`.
+  At 256 KiB that would be 26 s at `-O2`. Trailer fields stay at 16 KiB.
+- **Trailer fields were read again at every arrival** until 2026-12-16: 16 KiB of
+  short ones, a byte at a time, cost 7.4 s at `-O2`. The server reads requests with
+  the same step, so eight connections that sent 2 kB a second between them kept its
+  core busy, and another client's median wait rose from 0.3 to 12 ms.
+  `read_body_part` now takes the head step's hint and parses them once, in 3 ms,
+  and the same attack leaves that wait at 0.3 ms. A size line of 1,000 bytes of
+  extensions is still checked at every arrival, for 8 to 20 µs each.
 - **Waiting:** 24 stalled requests, 8 at a time, took 90 s, not 720 s. A
   cancelled `send` ended 10 ms after its 300 ms `first:` timeout.
 - **Memory:** a 10 MiB body peaked at 17 to 44 MB of heap. The chunked one's

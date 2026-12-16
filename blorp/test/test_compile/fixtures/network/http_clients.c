@@ -8,6 +8,8 @@
  *   continue      `Expect: 100-continue` is answered `100 Continue` before the content is sent, and then the echo;
  *   too large     a content length over the server's limit is answered 413, with no 100, and the connection closes;
  *   one byte      content sent a byte per write is echoed whole;
+ *   trailers      chunked content and its trailer fields, sent a byte per write, are read to their end, and so is
+ *                 the next request on that connection;
  *   malformed     a malformed request line is answered 400, the connection closes, and the server reports the rejection;
  *   idle          a connection that sends nothing is closed, with no response;
  *   clean close   clients that close after one reply leave the server serving the next;
@@ -288,6 +290,26 @@ static void one_byte_check(void) {
     printf("one byte: content sent a byte per write was echoed whole\n");
 }
 
+static void trailers_check(void) {
+    static const char sent[] = "5\r\nhello\r\n0\r\nA: b\r\nC: d\r\n\r\n";
+    const int client = connected();
+    const int no_delay = 1;
+    if (setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof no_delay) != 0) fail("TCP_NODELAY");
+    struct reader reader;
+    start_reading(&reader, client);
+    send_text(client, "POST / HTTP/1.1\r\n" HOST_LINE "Transfer-Encoding: chunked\r\n\r\n");
+    const struct timespec pause = {0, BYTE_PAUSE_NANOSECONDS};
+    for (size_t at = 0; at < sizeof sent - 1; at++) {
+        send_all(client, sent + at, 1);
+        nanosleep(&pause, NULL);
+    }
+    expect_reply(&reader, "trailers", OK_STATUS, "hello");
+    send_text(client, GET_REQUEST);
+    expect_reply(&reader, "trailers, next request", OK_STATUS, ANSWER);
+    close_client(client);
+    printf("trailers: chunked content and trailers sent a byte per write were read to their end\n");
+}
+
 static void malformed_check(void) {
     const int client = connected();
     struct reader reader;
@@ -410,6 +432,7 @@ int main(int argc, char **argv) {
     continue_check();
     too_large_check();
     one_byte_check();
+    trailers_check();
     malformed_check();
     idle_check();
     clean_close_check();

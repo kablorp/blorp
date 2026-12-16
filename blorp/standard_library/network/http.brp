@@ -151,7 +151,8 @@ union BodyPart:
 How far the reader may go. The body step checks each limit as bytes arrive. The head
 step checks them when its full parse runs: when the header section ends, when a bare
 CR or LF arrives, or when the head passes its bound, so a head cannot grow past the
-limits without an answer. A limit below 0 acts as 0.
+limits without an answer. A trailer section is parsed at the same three. A limit below
+0 acts as 0.
 ---
 record Limits {
     -- Longer is 501 (section 3).
@@ -1447,8 +1448,8 @@ private pure func has_line_event(received: Bytes, start: Int, scan_start: Int) -
     found
 
 
--- Whether a head step must parse now (`first` is its clamped start): the head is past
--- `bound_bytes`, or the bytes from three before the hint hold what could settle it.
+-- Whether a step must now parse the head, or the last chunk, that begins at `first`: it
+-- is past `bound_bytes`, or the bytes from three before the hint hold what could settle it.
 private pure func is_parse_due(
     received: Bytes,
     first: Int,
@@ -1698,6 +1699,7 @@ private pure func trailer_part(
 private pure func chunked_part(
     received: Bytes,
     start: Int,
+    previously_received: Int,
     content_read: Int,
     limits: Limits
 ) -> Result[(BodyPart, Int), Halt]:
@@ -1709,7 +1711,18 @@ private pure func chunked_part(
     data_start ?= received.chunk_line_end(size_end, line_until)
 
     if size == 0:
-        received.trailer_part(data_start, limits.header_section_bytes.max(0))
+        section_bytes = limits.header_section_bytes.max(0)
+
+        -- The scan begins at the size line, whose CRLF begins the CRLF CRLF that ends a
+        -- section with no fields.
+        if received.is_parse_due(
+            start,
+            previously_received,
+            offset_after(data_start - start, section_bytes)
+        ):
+            received.trailer_part(data_start, section_bytes)
+        else:
+            Err(MoreBytes)
     else:
         received.chunk_data_part(data_start, size)
 
@@ -1739,10 +1752,17 @@ but a part's own content. `content_read` is how many content bytes the earlier p
 held, for `body_bytes`. A request with no content gives `End` at once with 0 bytes
 used, so a server always reads until `End`. Bytes after `End` belong to the next
 request.
+
+`previously_received` is as for `read_request_head`: the length `received` had at the
+previous call for this part that gave `Incomplete`, and `start` on the part's first
+call. Only the last chunk uses it, to parse its trailer fields once, when their section
+ends, holds a bare CR or LF, or passes `header_section_bytes`. Their faults are reported
+then.
 ---
 pure func read_body_part(
     received: Bytes,
     start: Int,
+    previously_received: Int,
     framing: Framing,
     content_read: Int,
     limits: Limits
@@ -1750,9 +1770,15 @@ pure func read_body_part(
     first = start.max(0)
 
     match framing:
-        NoBody: Complete(End([]), 0)
-        Length(size): length_part(received, first, size, content_read)
-        Chunked: outcome_of(chunked_part(received, first, content_read, limits), first)
+        NoBody:
+            Complete(End([]), 0)
+        Length(size):
+            length_part(received, first, size, content_read)
+        Chunked:
+            outcome_of(
+                chunked_part(received, first, previously_received, content_read, limits),
+                first
+            )
 
 
 ---

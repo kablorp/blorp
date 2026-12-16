@@ -1620,7 +1620,8 @@ pure func describe_arrivals(chunks: List[Bytes]) -> Option[String]:
 
 
 -- The whole content of a request whose bytes after the head, which ended at `start`,
--- have all arrived. The buffer is never sliced: each part is read at an offset.
+-- have all arrived. The buffer is never sliced: each part is read at an offset. Each is
+-- read once, so it is always the part's first call, whose hint is its own start.
 pure func content_of(head: RequestHead, received: Bytes, start: Int) -> Option[Bytes]:
     var content = "".to_bytes()
     var offset = start
@@ -1628,7 +1629,7 @@ pure func content_of(head: RequestHead, received: Bytes, start: Int) -> Option[B
     var reading = True
 
     while reading:
-        match received.read_body_part(offset, head.framing, content.length(), DEFAULT_LIMITS):
+        match received.read_body_part(offset, offset, head.framing, content.length(), DEFAULT_LIMITS):
             Complete(Content(part), used):
                 content = content + part
                 offset = offset + used
@@ -1656,7 +1657,8 @@ rest of a buffer per part is quadratic in the body; with a thousand-byte chunks,
 pipelined requests, offsets are the way.) A server calls a step again, with more
 bytes, after `Incomplete`. Feeding a message one byte at a time gives `Incomplete`
 until the result the whole message gives. The body step reports a fault at the byte
-that makes it certain, and each limit at the first byte past it.
+that makes it certain, and each limit at the first byte past it, except in the fields
+after a chunked body, whose faults wait as a head's do (below).
 
 The head step reads a head from its start whenever it parses, so it takes a hint,
 `previously_received`: the length `received` had at the previous call for this request
@@ -1676,10 +1678,16 @@ is always correct, only slower (a 16 KiB head fed a byte at a time costs about 3
 CPU with it and about 0.1 s with the true length), and a wrong hint can only delay the
 answer until the section ends or the bound is passed.
 
+The body step takes the same hint, reset to `start` for each part, for the fields that
+may follow a chunked body's last chunk. They are parsed, and their faults reported, when
+a bare CR or LF arrives, when their section ends, or when it passes
+`header_section_bytes`. Pass the true length here too: with `start`, each call scans the
+section again from its first byte.
+
 | Function | Result |
 | --- | --- |
 | `received.read_request_head(start, previously_received, secured, limits)` | `ReadOutcome[RequestHead, Rejection]`: the request line and the header section, read from `start`; `previously_received` is the hint above; `secured` says whether the connection used TLS, which only the server knows, and makes the target URI `https` |
-| `received.read_body_part(start, framing, content_read, limits)` | `ReadOutcome[BodyPart, MessageFault]`, read from `start`: the next `Content(bytes)`, a whole chunk or a whole `Content-Length` body, or `End(trailer fields)`; `content_read` is the content bytes the earlier parts held; a request with no content gives `End` at once with 0 bytes used |
+| `received.read_body_part(start, previously_received, framing, content_read, limits)` | `ReadOutcome[BodyPart, MessageFault]`, read from `start`, with the hint above: the next `Content(bytes)`, a whole chunk or a whole `Content-Length` body, or `End(trailer fields)`; `content_read` is the content bytes the earlier parts held; a request with no content gives `End` at once with 0 bytes used |
 | `head.is_server_wide()` | `Bool`, a function of the target: `OPTIONS *`, or `OPTIONS` with an absolute-form target whose path is empty, which is the one case where the target's path is empty |
 | `head.get_field(name)` | `Option[String]`: the first value of a field, its name matched without regard to ASCII case |
 | `head.get_field_values(name)` | `List[String]`: every value, in order |
@@ -1753,13 +1761,13 @@ each trailer section), `body_bytes` (413; 0 allows no content) and
 CR; 1,024 by default). `DEFAULT_LIMITS` allows a request line of 8,000 bytes, a 16
 KiB header section and 1 MiB of content; change one limit with
 `{ DEFAULT_LIMITS | body_bytes = 10_000_000 }`, and pass the same limits to both
-steps. The body step checks a limit as bytes arrive; the head step, when its parse
-runs (above). A limit below 0 acts as 0. A chunk size is its value, so leading
-zeros are any number within `chunk_line_bytes`, as in `Content-Length`. A bare CR
-or LF outside the content is `BareLineEnd`, in the chunked body as in the head.
-Trailer fields never govern framing, and a server must not merge `Content-Length`,
-`Transfer-Encoding` or `Host` from them into the head (RFC 9110, section 6.5.1);
-the reader returns them as read.
+steps. The body step checks a limit as bytes arrive; the head step, and the body step
+for a trailer section, when the parse runs (above). A limit below 0 acts as 0. A chunk
+size is its value, so leading zeros are any number within `chunk_line_bytes`, as in
+`Content-Length`. A bare CR or LF outside the content is `BareLineEnd`, in the chunked
+body as in the head. Trailer fields never govern framing, and a server must not merge
+`Content-Length`, `Transfer-Encoding` or `Host` from them into the head (RFC 9110,
+section 6.5.1); the reader returns them as read.
 
 #### Writing a response
 
@@ -1822,7 +1830,7 @@ pure func answer_after_head(received: Bytes, head: RequestHead, start: Int) -> O
     var reading = True
 
     while reading:
-        match received.read_body_part(offset, head.framing, content_read, DEFAULT_LIMITS):
+        match received.read_body_part(offset, offset, head.framing, content_read, DEFAULT_LIMITS):
             Complete(Content(part), used):
                 offset = offset + used
                 content_read = content_read + part.length()
