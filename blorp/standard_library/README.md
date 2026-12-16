@@ -399,6 +399,11 @@ position and its last value. Checking calls these functions of this module by
 identity, so no other `set` can stand in, and a literal costs what those calls
 cost.
 
+`debug.to_string` shows a Dict as the literal that builds it, such as
+`{"a" => 1, "b" => 2}`, or `{}` when empty: the live entries in insertion order,
+each key and value as `debug.to_string` shows it. The compiler calls this
+module's private `debug_text` for it, found as a literal's functions are.
+
 | Function | Contract |
 | --- | --- |
 | `empty[k: Hashable]() -> Dict[k, v]` | No entries. |

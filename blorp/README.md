@@ -2448,8 +2448,10 @@ The prelude also provides the `debug` module alias without an import:
 
 - `debug.to_string(value: t) -> String` is pure and formats any value into a
   readable debug String (`Void`, numbers, quoted/escaped `String`, `List`,
-  tuples, records, unions, and `<function>` for callables). It works in both
-  dev and `--release` builds and in compile-time constants.
+  tuples, records, unions, and `<function>` for callables). A `Dict` shows as
+  its literal, `{"a" => 1, "b" => 2}`, in insertion order, and an empty one as
+  `{}`. It works in both dev and `--release` builds and in compile-time
+  constants.
 - `debug.log(value: t) -> t` is pure, writes `value` to stderr (Strings as
   is; other types via `debug.to_string`) and returns `value` unchanged so it can
   be placed inline or on its own statement line. Arguments to `debug.log` must

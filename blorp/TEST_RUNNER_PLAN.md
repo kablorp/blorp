@@ -1006,6 +1006,23 @@ is written when its turn comes, from the sources of that day.
   (2026-12-18): the C and allocations are unchanged, and boxing the span to move
   the figure would bend the design to the layout. `src/` gained 312 lines and
   lost 69, so 243 net, under the figure of 300.
+- **Before landing 13** (done), `debug.to_string`, and so a failed `assert`,
+  shows a `Dict` as its literal, `{"a" => 1}`, not its hash table. `dict.brp`'s
+  private `debug_text` writes it. Checking finds it with the functions a Dict
+  literal calls, and reaches its body from any `debug.log` or `debug.to_string`,
+  since a generic call may be given a Dict. Every compile reads the function:
+  the terminal fixture measures 140,162 allocations, under its ceiling of 144,300
+  since `list.slice` (on `08df46169` it needed 144,522).
+  Cost (`self-compile-cost 6e5fe2113 0a26c204e --rounds 3 --fixed-input
+  candidate`, Apple M4, macOS; the candidate needs its own library, and the
+  landing commit has the same `src/`): on fixed input, identical C, +608
+  allocations (+0.0031%, the body of `debug_text`, which the compiler's own
+  `debug.to_string` in `assemble.brp` now reaches), the same peak heap and
+  +0.097% instructions (-0.28% on `9ddec4651`, so noise); on own source, +0.036%
+  allocations, +0.020% peak heap and -0.042% instructions. Keith accepted these
+  allocations (2026-12-18): skipping the body where no Dict can reach a debug
+  call would take a walk of field types only to move this figure. `src/` gained
+  83 lines and lost 26, so 57 net.
 
 **Landing 13 in more detail.**
 
@@ -1105,9 +1122,6 @@ digest ignore the C and watch the code-change test fail.
   looks like Ctrl-C. Such tests belong in a directory of their own.
 - **Ctrl-Z.** The limit counts time while the program is stopped, so a test
   continued after the limit is ended at once.
-- **Comparing dictionaries.** `debug.to_string` on a `Dict` prints its internal
-  table, which makes a failed comparison hard to read. The fix belongs to the
-  library, as its own change before landing 13.
 - **Work nearby.** `MANIFEST_PERMISSIONS_PLAN.md` plans a module
   `_test_output.brp` for runner output. Whichever plan lands second uses the
   first one's module. T5c, the loader's pure core, shares no code with this plan
