@@ -1,0 +1,529 @@
+-- An X.509 version 3 certificate (RFC 5280, section 4), read for what judging a server
+-- needs. Every reader gives None for a certificate that is not strict DER, breaks a rule
+-- of section 4 that judging relies on, or has a critical extension that is not read here.
+-- Nothing else is looked at: the serial number, policies, key identifiers, where to ask
+-- about revocation, and proofs of public logging.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None), Void
+    _der:
+        BIT_STRING,
+        BOOLEAN,
+        Element,
+        GENERALIZED_TIME,
+        INTEGER,
+        OCTET_STRING,
+        SEQUENCE,
+        UTC_TIME,
+        all_of,
+        boolean_in,
+        content_of,
+        elements_in,
+        encoding,
+        identifier_in,
+        is_integer,
+        named_bits_in,
+        number_in,
+        require,
+        small_number_in,
+        whole,
+        whole_bits_in
+    bytes: Bytes
+    hex: Bytes methods
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    time: Instant, date, instant_at, offset_minutes, time_of_day
+    uint8: UInt8 methods
+    ./_certificate_names:
+        Constraints,
+        GeneralName(DirectoryName),
+        NO_CONSTRAINTS,
+        alternative_name,
+        constraint_base,
+        directory_parts,
+        is_unconstrained
+    ./_public_keys: PublicKey, Scheme, to_public_key, to_scheme
+
+
+private_create record Certificate {
+    der: Bytes,
+    -- What the issuer signed, and how. None for a scheme that is not supported, as old
+    -- roots have.
+    signed: Bytes,
+    scheme: Option[Scheme],
+    signature: Bytes,
+    -- What the names' sequences hold, which is compared byte for byte.
+    issuer: Bytes,
+    subject: Bytes,
+    -- The subject again, for constraints on it.
+    subject_name: GeneralName,
+    not_before: Instant,
+    not_after: Instant,
+    key_algorithm: Bytes,
+    key_bits: Bytes,
+    extensions: Extensions
+}
+
+
+record Extensions {
+    names: List[GeneralName],
+    is_authority: Bool,
+    -- The most authorities that may follow this one.
+    path_length: Option[Int],
+    -- Named bits, the first the highest of 16, or None if any use is allowed.
+    key_usage: Option[Int],
+    -- The identifiers of what it may be used for, or None for anything.
+    purposes: Option[List[String]],
+    constraints: Constraints
+}
+
+
+private NO_EXTENSIONS: Extensions = {
+    names = [],
+    is_authority = False,
+    path_length = None,
+    key_usage = None,
+    purposes = None,
+    constraints = NO_CONSTRAINTS
+}
+
+
+private VERSION: Int = 0xA0
+private VERSION_3: Int = 2
+private ISSUER_UNIQUE_ID: Int = 0x81
+private SUBJECT_UNIQUE_ID: Int = 0x82
+private EXTENSIONS: Int = 0xA3
+
+private DIGITAL_SIGNATURE: Int = 0x8000
+private KEY_CERT_SIGN: Int = 0x0400
+
+
+pure func public_key(certificate: Certificate) -> Option[PublicKey]:
+    to_public_key(certificate.key_algorithm, certificate.key_bits)
+
+
+private pure func may_use_key_for(certificate: Certificate, use: Int) -> Bool:
+    certificate.extensions.key_usage
+        .map(pure func(allowed: Int) -> Bool: allowed.bit_and(use) != 0)
+        .get_or(True)
+
+
+private SERVER_AUTHENTICATION: String = "2b06010505070301"
+private ANY_PURPOSE: String = "551d2500"
+
+
+private pure func has_purpose(certificate: Certificate, accepted: List[String]) -> Bool:
+    match certificate.extensions.purposes:
+        Some(purposes): purposes.any(pure func(purpose: String) -> Bool: accepted.contains(purpose))
+        None: True
+
+
+-- Whether the certificate may sign a TLS 1.3 handshake as a server (RFC 8446, section
+-- 4.4.2.2). Any purpose at all is not enough: the CA/Browser Forum forbids it, and macOS
+-- and OpenSSL refuse it.
+pure func may_serve(certificate: Certificate) -> Bool:
+    certificate
+        .has_purpose([SERVER_AUTHENTICATION])
+        .and(certificate.may_use_key_for(DIGITAL_SIGNATURE))
+
+
+-- Whether the certificate may sign those of web servers, with this many authorities
+-- between.
+pure func may_issue(certificate: Certificate, authorities_below: Int) -> Bool:
+    certificate.extensions.is_authority
+        .and(certificate.has_purpose([SERVER_AUTHENTICATION, ANY_PURPOSE]))
+        .and(certificate.may_use_key_for(KEY_CERT_SIGN))
+        .and(authorities_below <= certificate.extensions.path_length.get_or(authorities_below))
+
+
+private record Parts {
+    signed: Element,
+    algorithm: Element,
+    signature: Element,
+    -- The signed part's fields after its version.
+    fields: List[Element]
+}
+
+
+private pure func parts_of(der: Bytes) -> Option[Parts]:
+    outer ?= whole(der)
+    parts ?= elements_in(der, outer, SEQUENCE)
+    _ ?= require(parts.length() == 3)
+    signed ?= parts.get(0)
+    algorithm ?= parts.get(1)
+    signature ?= parts.get(2)
+    fields ?= elements_in(der, signed, SEQUENCE)
+    version ?= fields.get(0)
+    numbers ?= elements_in(der, version, VERSION)
+    _ ?= require(numbers.length() == 1)
+    number ?= numbers.get(0)
+    value ?= small_number_in(der, number, INTEGER)
+    _ ?= require(value == VERSION_3)
+    Some({ signed = signed, algorithm = algorithm, signature = signature, fields = fields.drop(1) })
+
+
+-- The subject alone, for finding an issuer among many.
+pure func subject_of(der: Bytes) -> Option[Bytes]:
+    parts ?= parts_of(der)
+    subject ?= parts.fields.get(4)
+    content_of(der, subject, SEQUENCE)
+
+
+pure func to_certificate(der: Bytes) -> Option[Certificate]:
+    parts ?= parts_of(der)
+    serial ?= parts.fields.get(0)
+    algorithm ?= parts.fields.get(1)
+    issuer ?= parts.fields.get(2)
+    validity ?= parts.fields.get(3)
+    subject ?= parts.fields.get(4)
+    key ?= parts.fields.get(5)
+    _ ?= require(is_integer(der, serial))
+    -- The signed copy of the algorithm must be the one used (section 4.1.1.2).
+    _ ?= require(encoding(der, algorithm) == encoding(der, parts.algorithm))
+    signature ?= whole_bits_in(der, parts.signature)
+    _ ?= elements_in(der, issuer, SEQUENCE)
+    issuer_content ?= content_of(der, issuer, SEQUENCE)
+    subject_content ?= content_of(der, subject, SEQUENCE)
+    subject_parts ?= directory_parts(der, subject)
+    times ?= elements_in(der, validity, SEQUENCE)
+    _ ?= require(times.length() == 2)
+    first ?= times.get(0)
+    last ?= times.get(1)
+    not_before ?= time_in(der, first)
+    not_after ?= time_in(der, last)
+    key_parts ?= elements_in(der, key, SEQUENCE)
+    _ ?= require(key_parts.length() == 2)
+    key_algorithm ?= key_parts.get(0)
+    bits ?= key_parts.get(1)
+    key_bits ?= whole_bits_in(der, bits)
+    extensions ?= extensions_in(der, parts.fields.drop(6))
+    -- Only an authority has anyone to constrain (section 4.2.1.10).
+    _ ?= require(extensions.is_authority.or(is_unconstrained(extensions.constraints)))
+
+    Some({
+        der = der,
+        signed = encoding(der, parts.signed),
+        scheme = to_scheme(encoding(der, algorithm)),
+        signature = signature,
+        issuer = issuer_content,
+        subject = subject_content,
+        subject_name = DirectoryName(subject_parts),
+        not_before = not_before,
+        not_after = not_after,
+        key_algorithm = encoding(der, key_algorithm),
+        key_bits = key_bits,
+        extensions = extensions
+    })
+
+
+-- YYMMDDHHMMSSZ, whose years are 1950 to 2049, or YYYYMMDDHHMMSSZ. Section 4.1.2.5 keeps
+-- the second for later years, but a root in use writes earlier ones so.
+private pure func time_in(der: Bytes, element: Element) -> Option[Instant]:
+    year_digits = if element.tag == UTC_TIME:
+        2
+    else:
+        4
+
+    text ?= content_of(der, element, element.tag)
+    _ ?= require((element.tag == UTC_TIME).or(element.tag == GENERALIZED_TIME))
+    _ ?= require((text.length() == year_digits + 11).and(text.get_or(year_digits + 10, 0) == 90))
+    written ?= digits_at(text, 0, year_digits)
+    month ?= digits_at(text, year_digits, 2)
+    day ?= digits_at(text, year_digits + 2, 2)
+    hour ?= digits_at(text, year_digits + 4, 2)
+    minute ?= digits_at(text, year_digits + 6, 2)
+    second ?= digits_at(text, year_digits + 8, 2)
+
+    year = if year_digits == 4:
+        written
+    else if written < 50:
+        2000 + written
+    else:
+        1900 + written
+
+    on ?= date(year, month, day)
+    at ?= time_of_day(hour, minute, second, 0)
+    utc ?= offset_minutes(0)
+    Some(instant_at(on, at, utc))
+
+
+private pure func digits_at(text: Bytes, start: Int, count: Int) -> Option[Int]:
+    var value = 0
+    var sound = True
+
+    for index in start..start + count:
+        digit = (
+            text
+                .get_or(index, 0)
+                .to_int()
+            - 48
+        )
+
+        sound = sound.and(digit.is_between(0, 9))
+        value = value * 10 + digit
+
+    if sound:
+        Some(value)
+    else:
+        None
+
+
+private pure func without_first(fields: List[Element], tag: Int) -> List[Element]:
+    match fields:
+        [field, ..._]:
+            if field.tag == tag:
+                fields.drop(1)
+            else:
+                fields
+        []:
+            fields
+
+
+-- The extensions, after the two unique ids that an old certificate may have.
+private pure func extensions_in(der: Bytes, fields: List[Element]) -> Option[Extensions]:
+    match (
+        fields
+            .without_first(ISSUER_UNIQUE_ID)
+            .without_first(SUBJECT_UNIQUE_ID)
+    ):
+        []: Some(NO_EXTENSIONS)
+        [field]: listed_extensions(der, field)
+        _: None
+
+
+-- Each is compared with those before it, and a server's certificate is read before anyone
+-- has vouched for it. Real ones have about ten.
+private MOST_EXTENSIONS: Int = 64
+
+
+private pure func listed_extensions(der: Bytes, field: Element) -> Option[Extensions]:
+    lists ?= elements_in(der, field, EXTENSIONS)
+    _ ?= require(lists.length() == 1)
+    listed ?= lists.get(0)
+    entries ?= elements_in(der, listed, SEQUENCE)
+
+    _ ?= require(
+        entries
+            .length()
+            .is_between(1, MOST_EXTENSIONS)
+    )
+
+    var found: Option[Extensions] = Some(NO_EXTENSIONS)
+    var seen: List[String] = []
+
+    for entry in entries:
+        match extension_at(der, entry):
+            Some(one):
+                if seen.contains(one.name):
+                    -- None may come twice (section 4.2).
+                    found = None
+                else:
+                    seen = seen.append(one.name)
+
+                    found = found.and_then(
+                        pure func(before: Extensions) -> Option[Extensions]: with_extension(
+                            before,
+                            der,
+                            one
+                        )
+                    )
+            None:
+                found = None
+
+    found
+
+
+private record Extension {
+    -- The identifier's bytes in hex.
+    name: String,
+    is_critical: Bool,
+    value: Bytes
+}
+
+
+private pure func extension_at(der: Bytes, entry: Element) -> Option[Extension]:
+    parts ?= elements_in(der, entry, SEQUENCE)
+    identifier ?= parts.get(0)
+    flag ?= parts.get(1)
+    holder ?= parts.last()
+    has_flag = flag.tag == BOOLEAN
+
+    expected = if has_flag:
+        3
+    else:
+        2
+
+    _ ?= require(parts.length() == expected)
+
+    is_critical ?= if has_flag:
+        boolean_in(der, flag)
+    else:
+        Some(False)
+
+    name ?= identifier_in(der, identifier)
+    value ?= content_of(der, holder, OCTET_STRING)
+    Some({ name = name, is_critical = is_critical, value = value })
+
+
+private pure func with_extension(
+    before: Extensions,
+    der: Bytes,
+    one: Extension
+) -> Option[Extensions]:
+    inner = whole(one.value)
+
+    match one.name:
+        "551d0f":
+            inner
+                .and_then(
+                    pure func(element: Element) -> Option[Int]: named_bits_in(one.value, element)
+                )
+                .map(pure func(bits: Int) -> Extensions: { before | key_usage = Some(bits) })
+        "551d11":
+            inner
+                .and_then(
+                    pure func(element: Element) -> Option[List[GeneralName]]: names_in(
+                        one.value,
+                        element,
+                        SEQUENCE,
+                        alternative_name
+                    )
+                )
+                .map(pure func(names: List[GeneralName]) -> Extensions: { before | names = names })
+        "551d13":
+            inner.and_then(
+                pure func(element: Element) -> Option[Extensions]: with_authority(
+                    before,
+                    one.value,
+                    element
+                )
+            )
+        "551d1e":
+            inner
+                .and_then(
+                    pure func(element: Element) -> Option[Constraints]: constraints_in(
+                        one.value,
+                        element
+                    )
+                )
+                .map(
+                    pure func(constraints: Constraints) -> Extensions: { before |
+                        constraints = constraints
+                    }
+                )
+        "551d25":
+            inner
+                .and_then(
+                    pure func(element: Element) -> Option[List[String]]: purposes_in(
+                        one.value,
+                        element
+                    )
+                )
+                .map(
+                    pure func(purposes: List[String]) -> Extensions: { before |
+                        purposes = Some(purposes)
+                    }
+                )
+        _:
+            if one.is_critical:
+                None
+            else:
+                Some(before)
+
+
+-- A list of names, which may not be empty.
+private pure func names_in(
+    value: Bytes,
+    element: Element,
+    tag: Int,
+    read: pure (Bytes, Element) -> Option[GeneralName]
+) -> Option[List[GeneralName]]:
+    entries ?= elements_in(value, element, tag)
+
+    _ ?= require(
+        entries
+            .is_empty()
+            .not()
+    )
+
+    all_of(entries.map(pure func(entry: Element) -> Option[GeneralName]: read(value, entry)))
+
+
+-- BasicConstraints (section 4.2.1.9). A path length is only for an authority.
+private pure func with_authority(
+    before: Extensions,
+    value: Bytes,
+    element: Element
+) -> Option[Extensions]:
+    parts ?= elements_in(value, element, SEQUENCE)
+
+    match parts:
+        []:
+            Some(before)
+        [flag]:
+            boolean_in(value, flag).map(
+                pure func(is_authority: Bool) -> Extensions: { before |
+                    is_authority = is_authority
+                }
+            )
+        [flag, limit]:
+            if boolean_in(value, flag) == Some(True):
+                small_number_in(value, limit, INTEGER).map(
+                    pure func(length: Int) -> Extensions: { before |
+                        is_authority = True,
+                        path_length = Some(length)
+                    }
+                )
+            else:
+                None
+        _:
+            None
+
+
+private PERMITTED: Int = 0xA0
+private EXCLUDED: Int = 0xA1
+
+
+private pure func constraints_in(value: Bytes, element: Element) -> Option[Constraints]:
+    parts ?= elements_in(value, element, SEQUENCE)
+    tags = parts.map(pure func(part: Element) -> Int: part.tag)
+
+    _ ?= require(
+        (tags == [PERMITTED])
+            .or(tags == [EXCLUDED])
+            .or(tags == [PERMITTED, EXCLUDED])
+    )
+
+    permitted ?= subtrees_in(value, parts, PERMITTED)
+    excluded ?= subtrees_in(value, parts, EXCLUDED)
+    Some({ permitted = permitted, excluded = excluded })
+
+
+private pure func subtrees_in(
+    value: Bytes,
+    parts: List[Element],
+    tag: Int
+) -> Option[List[GeneralName]]:
+    match parts.find(pure func(part: Element) -> Bool: part.tag == tag):
+        Some(part): names_in(value, part, tag, subtree)
+        None: Some([])
+
+
+-- A GeneralSubtree has a base alone: section 4.2.1.10 rules out its other two fields.
+private pure func subtree(value: Bytes, element: Element) -> Option[GeneralName]:
+    parts ?= elements_in(value, element, SEQUENCE)
+    _ ?= require(parts.length() == 1)
+    base ?= parts.get(0)
+    constraint_base(value, base)
+
+
+private pure func purposes_in(value: Bytes, element: Element) -> Option[List[String]]:
+    entries ?= elements_in(value, element, SEQUENCE)
+
+    _ ?= require(
+        entries
+            .is_empty()
+            .not()
+    )
+
+    all_of(entries.map(pure func(entry: Element) -> Option[String]: identifier_in(value, entry)))

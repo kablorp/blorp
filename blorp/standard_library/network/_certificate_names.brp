@@ -1,0 +1,459 @@
+-- The names that a certificate is for, and what its issuers allow: matching a host (RFC
+-- 9525) and name constraints (RFC 5280, section 4.2.1.10). A constraint that cannot be
+-- read for certain is refused with its certificate, since passing over it would let in a
+-- name that it excludes.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None)
+    _der:
+        Element,
+        IA5_STRING,
+        PRINTABLE_STRING,
+        SEQUENCE,
+        SET,
+        UTF8_STRING,
+        all_of,
+        content_of,
+        elements_in,
+        identifier_in,
+        require
+    bytes: Bytes, from_list, String methods
+    hex: Bytes methods
+    int64: Int methods
+    list: List methods
+    network/ip_address: IpAddress, to_ip_address
+    option: Option methods
+    string: String methods
+    uint8: UInt8 methods
+
+
+-- The tags of the kinds of GeneralName (section 4.2.1.6).
+private DNS_NAME: Int = 0x82
+private DIRECTORY_NAME: Int = 0xA4
+private IP_ADDRESS: Int = 0x87
+-- Another kind, a mail address, X.400, EDI party, URI and registered id.
+private UNREAD_KINDS: List[Int] = [0xA0, 0x81, 0xA3, 0xA5, 0x86, 0x88]
+
+
+union GeneralName:
+    -- In lowercase.
+    DnsName(Bytes)
+    -- 4 or 16 bytes, and in a constraint as many again for its mask.
+    Address(Bytes)
+    -- Its parts in order, in a form that is equal when section 7.1 says that the parts
+    -- are. None for a part that cannot be compared so.
+    DirectoryName(List[Option[String]])
+    -- A kind that no web server needs, by its tag.
+    Unread(Int)
+
+
+-- One certificate's name constraints.
+record Constraints {
+    permitted: List[GeneralName],
+    excluded: List[GeneralName]
+}
+
+
+NO_CONSTRAINTS: Constraints = { permitted = [], excluded = [] }
+
+
+pure func is_unconstrained(constraints: Constraints) -> Bool:
+    constraints.permitted
+        .is_empty()
+        .and(constraints.excluded.is_empty())
+
+
+private ASTERISK: UInt8 = 42
+private HYPHEN: UInt8 = 45
+private DOT: UInt8 = 46
+private UNDERSCORE: UInt8 = 95
+private DOT_ALONE: Bytes = from_list([DOT])
+private SPACE: UInt8 = 32
+private TILDE: UInt8 = 126
+
+
+-- `text` in lowercase, or None if a byte is not ASCII.
+private pure func lowercase(text: Bytes) -> Option[Bytes]:
+    values = text.to_list()
+
+    if values.any(pure func(byte: UInt8) -> Bool: byte >= 128):
+        None
+    else:
+        Some(
+            from_list(
+                values.map(pure func(byte: UInt8) -> UInt8:
+                    if (byte >= 65).and(byte <= 90):
+                        byte + 32
+                    else:
+                        byte
+                )
+            )
+        )
+
+
+private pure func is_digit(byte: UInt8) -> Bool:
+    (byte >= 48).and(byte <= 57)
+
+
+-- Whether a name in lowercase is letters, digits, hyphens and underscores, in labels with
+-- one dot between.
+private pure func is_plain(name: Bytes) -> Bool:
+    name
+        .split(DOT_ALONE)
+        .all(
+            pure func(label: Bytes) -> Bool: (label.length() > 0).and(
+                label
+                    .to_list()
+                    .all(is_label_byte)
+            )
+        )
+
+
+private pure func is_label_byte(byte: UInt8) -> Bool:
+    is_digit(byte)
+        .or((byte >= 97).and(byte <= 122))
+        .or(byte == HYPHEN)
+        .or(byte == UNDERSCORE)
+
+
+-- A GeneralName, or None for a tag that is not one's.
+private pure func general_name(data: Bytes, element: Element) -> Option[GeneralName]:
+    raw ?= content_of(data, element, element.tag)
+
+    if element.tag == DNS_NAME:
+        lowercase(raw).map(pure func(name: Bytes) -> GeneralName: DnsName(name))
+    else if element.tag == IP_ADDRESS:
+        Some(Address(raw))
+    else if element.tag == DIRECTORY_NAME:
+        tagged_directory(data, element)
+    else if UNREAD_KINDS.contains(element.tag):
+        Some(Unread(element.tag))
+    else:
+        None
+
+
+private pure func tagged_directory(data: Bytes, element: Element) -> Option[GeneralName]:
+    inner ?= elements_in(data, element, DIRECTORY_NAME)
+    _ ?= require(inner.length() == 1)
+    name ?= inner.get(0)
+    parts ?= directory_parts(data, name)
+    Some(DirectoryName(parts))
+
+
+-- The parts of a Name, such as a certificate's subject, as a DirectoryName holds them.
+-- None if it is not a Name.
+pure func directory_parts(data: Bytes, name: Element) -> Option[List[Option[String]]]:
+    parts ?= elements_in(data, name, SEQUENCE)
+    all_of(parts.map(pure func(part: Element) -> Option[Option[String]]: part_in(data, part)))
+
+
+-- A part with several attributes, which hardly any name has, counts as one that cannot be
+-- compared.
+private pure func part_in(data: Bytes, part: Element) -> Option[Option[String]]:
+    attributes ?= elements_in(data, part, SET)
+    _ ?= require(attributes.length() > 0)
+
+    read ?= all_of(
+        attributes.map(pure func(one: Element) -> Option[Option[String]]: attribute_in(data, one))
+    )
+
+    match read:
+        [one]: Some(one)
+        _: Some(None)
+
+
+private pure func attribute_in(data: Bytes, attribute: Element) -> Option[Option[String]]:
+    pair ?= elements_in(data, attribute, SEQUENCE)
+    _ ?= require(pair.length() == 2)
+    kind_element ?= pair.get(0)
+    value ?= pair.get(1)
+    kind ?= identifier_in(data, kind_element)
+    Some(comparable_text(data, value).map(pure func(text: String) -> String: "${kind} ${text}"))
+
+
+-- The text in lowercase, with no space at its ends and single ones inside. Only ASCII is
+-- compared: the rest needs RFC 4518's tables.
+private pure func comparable_text(data: Bytes, value: Element) -> Option[String]:
+    _ ?= require([UTF8_STRING, PRINTABLE_STRING, IA5_STRING].contains(value.tag))
+    raw ?= content_of(data, value, value.tag)
+
+    _ ?= require(
+        raw
+            .to_list()
+            .all(pure func(byte: UInt8) -> Bool: (byte >= SPACE).and(byte <= TILDE))
+    )
+
+    lowered ?= lowercase(raw)
+    text ?= lowered.to_text()
+
+    Some(
+        text
+            .split(" ")
+            .filter(pure func(word: String) -> Bool: word != "")
+            .join(" ")
+    )
+
+
+-- The start of an IPv4 address that is written as an IPv6 one. Such an address would slip
+-- past constraints on the IPv4 one, so it is refused.
+private MAPPED_START: Bytes = from_list([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255])
+
+
+private pure func is_address(content: Bytes) -> Bool:
+    [4, 16]
+        .contains(content.length())
+        .and(
+            content
+                .starts_with(MAPPED_START)
+                .not()
+        )
+
+
+-- A name that a certificate is for. An address has 4 or 16 bytes.
+pure func alternative_name(data: Bytes, element: Element) -> Option[GeneralName]:
+    name ?= general_name(data, element)
+
+    match name:
+        Address(address):
+            if is_address(address):
+                Some(name)
+            else:
+                None
+        _:
+            Some(name)
+
+
+-- The base of a constraint. An address has its mask after it, and a DNS name may start
+-- with a dot.
+pure func constraint_base(data: Bytes, element: Element) -> Option[GeneralName]:
+    name ?= general_name(data, element)
+
+    sound = match name:
+        DnsName(base):
+            base
+                .is_empty()
+                .or(is_plain(without_first_dot(base)))
+        Address(range):
+            is_address(range.slice(0, range.length() / 2)).and(range.length() % 2 == 0)
+        DirectoryName(parts):
+            parts.all(pure func(part: Option[String]) -> Bool: part.is_some())
+        Unread(_):
+            True
+
+    if sound:
+        Some(name)
+    else:
+        None
+
+
+private pure func without_first_dot(base: Bytes) -> Bytes:
+    if base.get_or(0, 0) == DOT:
+        base.slice(1, base.length())
+    else:
+        base
+
+
+-- The name without its first label and the dot after it, or None for a name with one
+-- label.
+private pure func parent(name: Bytes) -> Option[Bytes]:
+    at ?= name.index_of_byte(DOT, 0)
+    Some(name.slice(at + 1, name.length()))
+
+
+private pure func is_wildcard(name: Bytes) -> Bool:
+    (name.get_or(0, 0) == ASTERISK).and(name.get_or(1, 0) == DOT)
+
+
+-- Whether a constraint on DNS names covers `name`: the base itself and every name below
+-- it, or only those below it for a base that starts with a dot. The RFC gives such a base
+-- no meaning, but real authorities use it.
+private pure func is_below(name: Bytes, base: Bytes) -> Bool:
+    start = name.length() - base.length()
+
+    base
+        .is_empty()
+        .or(name == base)
+        .or(
+            (start > 0)
+                .and(name.occurs_at(base, start))
+                .and((name.get_or(start - 1, 0) == DOT).or(base.get_or(0, 0) == DOT))
+        )
+
+
+private pure func is_within(address: Bytes, range: Bytes) -> Bool:
+    size = address.length()
+    var same = range.length() == size * 2
+
+    for index in 0..size:
+        mask = range.get_or(size + index, 0)
+
+        same = same.and(
+            (
+                address
+                    .get_or(index, 0)
+                    .bit_and(mask)
+                == range
+                    .get_or(index, 0)
+                    .bit_and(mask)
+            )
+        )
+
+    same
+
+
+private pure func is_same_kind(name: GeneralName, base: GeneralName) -> Bool:
+    match (name, base):
+        (DnsName(_), DnsName(_)): True
+        (Address(_), Address(_)): True
+        (DirectoryName(_), DirectoryName(_)): True
+        (Unread(one), Unread(other)): one == other
+        _: False
+
+
+-- Whether every name that `name` stands for is in the constraint, for certain.
+private pure func is_covered(name: GeneralName, base: GeneralName) -> Bool:
+    match (name, base):
+        (DnsName(one), DnsName(limit)): is_below(one, limit)
+        (Address(one), Address(range)): is_within(one, range)
+        (DirectoryName(parts), DirectoryName(first)): parts.starts_with(first)
+        _: False
+
+
+-- Whether a name that `name` stands for may be in the constraint. `*.good.test` stands
+-- for `a.good.test`, an excluded `.a.good.test` may mean `a.good.test` too, and a part of
+-- a name that cannot be compared may be any.
+private pure func is_touched(name: GeneralName, base: GeneralName) -> Bool:
+    match (name, base):
+        (DnsName(one), DnsName(limit)):
+            top = without_first_dot(limit)
+            is_below(one, top).or(is_wildcard(one).and(parent(one) == parent(top)))
+        (Address(one), Address(range)):
+            is_within(one, range)
+        (DirectoryName(parts), DirectoryName(first)):
+            (first.length() <= parts.length()).and(
+                first
+                    .zip(parts)
+                    .all(
+                        pure func(pair: (Option[String], Option[String])) -> Bool: pair[1]
+                            .is_none()
+                            .or(pair[1] == pair[0])
+                    )
+            )
+        _:
+            True
+
+
+-- Whether the constraints let a certificate below have this name: within a permitted
+-- base, if any is of its kind, and clear of every excluded one.
+pure func allows(constraints: Constraints, name: GeneralName) -> Bool:
+    same_kind = pure func(base: GeneralName) -> Bool: is_same_kind(name, base)
+    permitted = constraints.permitted.filter(same_kind)
+
+    permitted
+        .is_empty()
+        .or(permitted.any(pure func(base: GeneralName) -> Bool: is_covered(name, base)))
+        .and(
+            constraints.excluded
+                .filter(same_kind)
+                .any(pure func(base: GeneralName) -> Bool: is_touched(name, base))
+                .not()
+        )
+
+
+-- What a client asked for.
+union Host:
+    -- In lowercase, with no last dot.
+    private Named(Bytes)
+    private Addressed(IpAddress)
+    -- Neither a name nor an address, so no certificate is for it.
+    private Neither
+
+
+pure func to_host(text: String) -> Host:
+    match text.to_ip_address():
+        Some(address):
+            Addressed(address)
+        None:
+            match lowercase(without_last_dot(text.to_bytes())):
+                Some(name):
+                    if is_plain(name).and(ends_in_number(name).not()):
+                        Named(name)
+                    else:
+                        Neither
+                None:
+                    Neither
+
+
+private pure func without_last_dot(name: Bytes) -> Bytes:
+    last = name.length() - 1
+
+    if name.get_or(last, 0) == DOT:
+        name.slice(0, last)
+    else:
+        name
+
+
+-- Whether the last label is a number, as in `192.0.519`. The system's lookup may take
+-- such a host for an address, so it must not match as a name.
+private pure func ends_in_number(name: Bytes) -> Bool:
+    match (
+        name
+            .split(DOT_ALONE)
+            .last()
+    ):
+        Some(label):
+            if label.starts_with(HEX_START):
+                label
+                    .slice(2, label.length())
+                    .to_list()
+                    .all(is_hex_digit)
+            else:
+                label
+                    .to_list()
+                    .all(is_digit)
+        None:
+            False
+
+
+private HEX_START: Bytes = from_list([48, 120])
+
+
+private pure func is_hex_digit(byte: UInt8) -> Bool:
+    is_digit(byte).or((byte >= 97).and(byte <= 102))
+
+
+-- The address in a certificate's 4 or 16 bytes.
+private pure func to_address(content: Bytes) -> Option[IpAddress]:
+    var parts: List[String] = []
+
+    if content.length() == 4:
+        for byte in content.to_list():
+            parts = parts.append("${byte}")
+
+        parts
+            .join(".")
+            .to_ip_address()
+    else:
+        for index in 0..8:
+            parts = parts.append(
+                content
+                    .slice(index * 2, index * 2 + 2)
+                    .to_hex()
+            )
+
+        parts
+            .join(":")
+            .to_ip_address()
+
+
+-- Whether a certificate for `names` is for this host (RFC 9525, section 6). A wildcard is
+-- a whole first label, and stands for one label. The subject's common name is never read.
+pure func is_for(names: List[GeneralName], host: Host) -> Bool:
+    names.any(pure func(name: GeneralName) -> Bool:
+        match (name, host):
+            (DnsName(one), Named(wanted)):
+                (one == wanted).or(is_wildcard(one).and(parent(one) == parent(wanted)))
+            (Address(one), Addressed(wanted)):
+                to_address(one) == Some(wanted)
+            _:
+                False
+    )

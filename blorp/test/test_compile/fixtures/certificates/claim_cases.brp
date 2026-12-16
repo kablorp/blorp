@@ -1,0 +1,145 @@
+-- What servers claim, from the files that claims.py and changes.py in scripts/certificates
+-- make; claims_file.py there describes their lines. No program can import these modules of
+-- the library, so the suite compiles this one as part of a copy of it.
+import:
+    _base: Int, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
+    base64: to_base64
+    bytes: Bytes, from_list, String methods
+    dict: Dict, get_or, set
+    hex: String methods
+    int64: Int methods
+    list: List methods, repeat
+    network/_certificate_names: to_host
+    network/_certificate_paths:
+        Refusal(Expired, Forged, Untrusted, Unusable, WrongName),
+        judge_claim
+    network/_roots: Root, to_roots
+    network/_tls_handshake: Claim
+    option: Option methods
+    result: Result methods
+    string: String methods
+    time: from_unix_seconds
+
+
+private NOTHING: Bytes = from_list([])
+
+
+private pure func number(text: String) -> Int:
+    text
+        .parse_int()
+        .get_or(0)
+
+
+-- Hex, or hex*count for one byte many times.
+private pure func inserted(text: String) -> Bytes:
+    parts = text.split("*")
+
+    piece = parts
+        .get_or(0, "")
+        .from_hex()
+        .get_or(NOTHING)
+
+    if parts.length() == 1:
+        piece
+    else:
+        from_list(repeat(piece.get_or(0, 0), number(parts.get_or(1, ""))))
+
+
+-- `base` after edits in order of place: where each starts, how many bytes it takes away, and
+-- what it puts there.
+private pure func edited(base: Bytes, edits: String) -> Bytes:
+    var made = NOTHING
+    var done = 0
+
+    for edit in edits.split(","):
+        parts = edit.split(":")
+        start = number(parts.get_or(0, ""))
+        made = made + base.slice(done, start) + inserted(parts.get_or(2, ""))
+        done = start + number(parts.get_or(1, ""))
+
+    made + base.slice(done, base.length())
+
+
+private pure func to_pem(der: Bytes) -> String:
+    "-----BEGIN CERTIFICATE-----\n${to_base64(der)}\n-----END CERTIFICATE-----\n"
+
+
+-- A claim's fields after its answer: host, seconds, roots, chain and proof.
+private pure func judged(known: Dict[String, Bytes], fields: List[String]) -> String:
+    bytes_of = pure func(name: String) -> Bytes: known.get_or(name, NOTHING)
+    roots = fields.get_or(2, "")
+
+    bundle = if roots.starts_with("text:"):
+        bytes_of(roots.replace("text:", ""))
+    else:
+        roots
+            .split(",")
+            .map(pure func(name: String) -> String: to_pem(bytes_of(name)))
+            .join("")
+            .to_bytes()
+
+    proof = fields
+        .get_or(4, "")
+        .split(":")
+
+    claim: Claim = {
+        chain = fields
+            .get_or(3, "")
+            .split(",")
+            .map(bytes_of),
+        proof = {
+            scheme = number(proof.get_or(0, "")),
+            signed = bytes_of(proof.get_or(1, "")),
+            signature = bytes_of(proof.get_or(2, ""))
+        }
+    }
+
+    match judge_claim(
+        claim,
+        to_host(fields.get_or(0, "")),
+        to_roots(bundle),
+        from_unix_seconds(number(fields.get_or(1, "")))
+    ):
+        Ok(_):
+            "accepted"
+        Err(Expired):
+            "expired"
+        Err(WrongName):
+            "wrong-name"
+        Err(Untrusted):
+            "untrusted"
+        Err(Unusable):
+            "unusable"
+        Err(Forged):
+            -- The last thing that is looked at, so all else was right.
+            if proof == ["-"]:
+                "accepted"
+            else:
+                "forged"
+
+
+private pure func is_answer(expected: String, given: String) -> Bool:
+    (expected == given).or((expected == "refused").and(given != "accepted"))
+
+
+-- How many claims `text` has, and the notes of those that are judged otherwise than it says,
+-- each with the answer it got.
+pure func mistaken_claims(text: String) -> (Int, List[String]):
+    var known: Dict[String, Bytes] = {}
+    var count = 0
+    var wrong: List[String] = []
+
+    for line in text.lines():
+        match line.split(" "):
+            ["let", name, base, edits]:
+                known = known.set(name, edited(known.get_or(base, NOTHING), edits))
+            ["claim", expected, ...fields]:
+                count = count + 1
+                given = judged(known, fields)
+
+                if is_answer(expected, given).not():
+                    wrong = wrong.append("${fields.get_or(5, "")} ${given}")
+            _:
+                wrong = wrong.append("unread: ${line}")
+
+    (count, wrong)

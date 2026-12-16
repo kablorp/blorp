@@ -53,6 +53,7 @@ def identifier(dotted):
 
 NULL = b"\5\0"
 TRUE = b"\1\1\xff"
+FALSE = b"\1\1\0"
 
 
 # What a signature is called: how it was padded or made, and its hash.

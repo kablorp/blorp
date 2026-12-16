@@ -45,6 +45,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/_reading` | the receive loops that `http_server` and `http_client` share | internal, mixed | `Clock` (it reads a lent connection) |
 | `network/_public_keys` | a certificate's public key, and whether a signature in a certificate or a handshake is its | internal, pure | none |
+| `network/_certificates` | an X.509 certificate read from DER, and whether it may serve or issue | internal, pure | none |
+| `network/_certificate_names` | the names that a certificate is for, name constraints, and whether they match a host | internal, pure | none |
+| `network/_certificate_paths` | whether a server is the host it says, by a way from its certificate to a root: `judge_claim` | internal, pure | none |
+| `network/_roots` | the trusted roots in a file of PEM certificates | internal, pure | none |
 | `network/_tls` | a TLS session over a lent connection, for `http_client`, with the platform's randomness and its judgement of the server | internal, mixed | `Network`, `Clock` |
 | `network/_tls_messages` | RFC 8446's handshake messages: the client's two, written, and a reader for each of the server's | internal, pure | none |
 | `network/_tls_records` | TLS 1.3's key schedule and records, sealed and opened | internal, pure | none |

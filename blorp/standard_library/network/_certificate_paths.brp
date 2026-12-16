@@ -1,0 +1,295 @@
+-- The way from a server's certificate to a root (RFC 5280, section 6), and what it makes
+-- of the server.
+--
+-- The server chooses its certificates, so the search is bounded, and a way is checked
+-- from its root down: no key is used before a trusted key has signed for it.
+import:
+    _base: Int, List, Bool(True, False), Option(Some, None), Result(Ok, Err), Void
+    bytes: Bytes
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    time: Instant
+    ./_certificate_names: GeneralName, Host, allows, is_for
+    ./_certificates: Certificate, may_issue, may_serve, public_key, to_certificate
+    ./_public_keys: PublicKey, Scheme, proves, signs
+    ./_roots: Root
+    ./_tls_handshake: Claim
+
+
+-- Why a server is not who a client asked for. When several hold, it is the first of these.
+fixed union Refusal:
+    -- The server's certificate cannot be read, or is not for a web server.
+    Unusable
+    -- No way leads from it to a root.
+    Untrusted
+    -- Every way that does is out of date.
+    Expired
+    WrongName
+    -- The handshake's signature is not by the certificate's key.
+    Forged
+
+
+-- How much a server can make the search do. Real servers send 1 to 5 certificates, with 1
+-- or 2 authorities between theirs and the root.
+private MOST_CERTIFICATES: Int = 16
+private MOST_AUTHORITIES: Int = 6
+private MOST_CLIMBS: Int = 64
+-- A use of a key is one step, and so is each whole BYTES_IN_A_STEP that the signature
+-- covers.
+private MOST_SIGNATURE_STEPS: Int = 12
+private BYTES_IN_A_STEP: Int = 16_384
+-- One name against one constraint.
+private MOST_NAME_CHECKS: Int = 20_000
+
+
+private record Search {
+    climbs: Int,
+    signature_steps: Int,
+    name_checks: Int,
+    -- Whether some way was right but for its dates, and whether one was right.
+    is_late: Bool,
+    is_found: Bool
+}
+
+
+-- What a search looks in.
+private record Ground {
+    others: List[Certificate],
+    roots: List[Root],
+    now: Instant
+}
+
+
+-- Whether the server is `host`, or why not. Ok alone means yes, so a slip in a caller
+-- refuses.
+pure func judge_claim(
+    claim: Claim,
+    host: Host,
+    roots: List[Root],
+    now: Instant
+) -> Result[Void, Refusal]:
+    leaf ?= claim.chain
+        .get(0)
+        .and_then(to_certificate)
+        .to_result(Refusal.Unusable)
+
+    key ?= leaf
+        .public_key()
+        .to_result(Refusal.Unusable)
+
+    _ ?= accept_if(leaf.may_serve(), Unusable)
+
+    ground: Ground = {
+        others = read_others(claim.chain.slice(1, MOST_CERTIFICATES)),
+        roots = roots,
+        now = now
+    }
+
+    _ ?= find_root(leaf, ground)
+    _ ?= accept_if(leaf.extensions.names.is_for(host), WrongName)
+
+    key
+        .proves(claim.proof.scheme, claim.proof.signed, claim.proof.signature)
+        .to_result(Refusal.Forged)
+
+
+private pure func accept_if(holds: Bool, refusal: Refusal) -> Result[Void, Refusal]:
+    if holds:
+        Ok(void)
+    else:
+        Err(refusal)
+
+
+-- A certificate that cannot be read is passed over, as if it was not sent.
+private pure func read_others(chain: List[Bytes]) -> List[Certificate]:
+    var others: List[Certificate] = []
+
+    for der in chain:
+        match to_certificate(der):
+            Some(one): others = others.append(one)
+            None: void
+
+    others
+
+
+private pure func is_in_time(one: Certificate, now: Instant) -> Bool:
+    (now >= one.not_before).and(now <= one.not_after)
+
+
+-- Whether some way leads from the server's certificate to a root.
+private pure func find_root(leaf: Certificate, ground: Ground) -> Result[Void, Refusal]:
+    start: Search = {
+        climbs = MOST_CLIMBS,
+        signature_steps = MOST_SIGNATURE_STEPS,
+        name_checks = MOST_NAME_CHECKS,
+        is_late = False,
+        is_found = False
+    }
+
+    -- A certificate that is itself a root needs no other, as a developer's own server
+    -- has.
+    ended = if ground.roots.any(pure func(root: Root) -> Bool: root.der == leaf.der):
+        if is_in_time(leaf, ground.now):
+            { start | is_found = True }
+        else:
+            { start | is_late = True }
+    else:
+        climbed(start, ground, [leaf])
+
+    if ended.is_found:
+        Ok(void)
+    else if ended.is_late:
+        Err(Expired)
+    else:
+        Err(Untrusted)
+
+
+-- Tries each way on from the last of `way`, the server's certificate first: to a root, or
+-- to another certificate that the server sent. Names say only where to look: a signature
+-- decides.
+private pure func climbed(search: Search, ground: Ground, way: List[Certificate]) -> Search:
+    match way.last():
+        None:
+            search
+        Some(top):
+            var state = { search | climbs = search.climbs - 1 }
+
+            for root in ground.roots:
+                if (root.subject == top.issuer).and(state.is_found.not()):
+                    match to_certificate(root.der):
+                        Some(one): state = tried(state, way.append(one), ground.now)
+                        None: void
+
+            if way.length() <= MOST_AUTHORITIES:
+                for one in ground.others:
+                    if (
+                        (one.subject == top.issuer)
+                            .and(state.is_found.not())
+                            .and(state.climbs > 0)
+                            .and(
+                                way
+                                    .any(pure func(used: Certificate) -> Bool: used.der == one.der)
+                                    .not()
+                            )
+                    ):
+                        state = climbed(state, ground, way.append(one))
+
+            state
+
+
+-- What a whole way adds to the search: the cheap checks first, then the signatures from
+-- the root down, then the names.
+private pure func tried(search: Search, way: List[Certificate], now: Instant) -> Search:
+    if may_all_issue(way).not():
+        search
+    else:
+        signed = signed_down(search, way)
+
+        match signed:
+            (after, False):
+                after
+            (after, True):
+                named = named_down(after, way)
+
+                match named:
+                    (last, False):
+                        last
+                    (last, True):
+                        if way.all(pure func(one: Certificate) -> Bool: is_in_time(one, now)):
+                            { last | is_found = True }
+                        else:
+                            { last | is_late = True }
+
+
+private pure func is_self_issued(one: Certificate) -> Bool:
+    one.subject == one.issuer
+
+
+-- Whether each but the first may issue certificates, with the authorities that it has
+-- below it. One that issued itself is not counted (section 6.1.4).
+private pure func may_all_issue(way: List[Certificate]) -> Bool:
+    var below = 0
+    var sound = True
+
+    for one in way.drop(1):
+        sound = sound.and(one.may_issue(below))
+
+        if is_self_issued(one).not():
+            below = below + 1
+
+    sound
+
+
+private pure func signed_down(search: Search, way: List[Certificate]) -> (Search, Bool):
+    var left = search.signature_steps
+    var sound = True
+
+    for (lower, upper) in (
+        way
+            .zip(way.drop(1))
+            .reverse()
+    ):
+        -- `and` works out both its sides, so what is left is tested alone, before the
+        -- work.
+        if sound:
+            left = left - 1 - lower.signed.length() / BYTES_IN_A_STEP
+
+            if left >= 0:
+                sound = is_signed(lower, upper)
+            else:
+                sound = False
+
+    ({ search | signature_steps = left }, sound)
+
+
+private pure func is_signed(one: Certificate, issuer: Certificate) -> Bool:
+    match (one.scheme, issuer.public_key()):
+        (Some(scheme), Some(key)):
+            key
+                .signs(scheme, one.signed, one.signature)
+                .is_some()
+        _:
+            False
+
+
+-- The names that constraints apply to: the alternative names, and the subject unless it
+-- is empty.
+private pure func constrained_names(one: Certificate) -> List[GeneralName]:
+    if one.subject.is_empty():
+        one.extensions.names
+    else:
+        one.extensions.names.append(one.subject_name)
+
+
+-- Whether each certificate's names keep to the constraints of every one above it. An
+-- authority that issued itself is left out (section 6.1.3).
+private pure func named_down(search: Search, way: List[Certificate]) -> (Search, Bool):
+    var left = search.name_checks
+    var sound = True
+
+    for (index, upper) in way.enumerate():
+        constraints = upper.extensions.constraints
+        bases = constraints.permitted.length() + constraints.excluded.length()
+
+        for (place, lower) in (
+            way
+                .take(index)
+                .enumerate()
+        ):
+            if (
+                sound
+                    .and(bases > 0)
+                    .and((place == 0).or(is_self_issued(lower).not()))
+            ):
+                names = constrained_names(lower)
+                left = left - names.length() * bases
+
+                if left < 0:
+                    sound = False
+                else:
+                    sound = names.all(
+                        pure func(name: GeneralName) -> Bool: constraints.allows(name)
+                    )
+
+    ({ search | name_checks = left }, sound)

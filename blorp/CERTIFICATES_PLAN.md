@@ -28,23 +28,21 @@ A mistake here is silent, since a forged server looks like a good one.
 ### The judge is one pure function
 
 ```blorp
+-- Why a server is not who a client asked for. When several hold, it is the first of these.
 fixed union Refusal:
-    Refused(CertificateFault)
+    -- The server's certificate cannot be read, or is not for a web server.
+    Unusable
+    -- No way leads from it to a root.
+    Untrusted
+    -- Every way that does is out of date.
+    Expired
+    WrongName
     -- The handshake's signature is not by the certificate's key.
     Forged
 
 
--- What a server sent to show who it is.
-record Claim {
-    -- Its certificate, then any others, as DER.
-    chain: List[Bytes],
-    scheme: Int,
-    signed: Bytes,
-    signature: Bytes
-}
-
-
--- Whether the server is `host`, or why not. Ok alone means yes, so a slip in a caller refuses.
+-- Whether the server is `host`, or why not. Ok alone means yes, so a slip in a caller
+-- refuses.
 pure func judge_claim(
     claim: Claim,
     host: Host,
@@ -53,10 +51,10 @@ pure func judge_claim(
 ) -> Result[Void, Refusal]
 ```
 
-A test gives it any chain, root and date. Only `Ok` means yes, so a caller's slip with
-`?=` refuses. When several things are wrong, the answer is the first of `Unusable`,
-`Untrusted`, `Expired`, `WrongName` and `Forged`. `Forged` becomes `HandshakeFailed`,
-with the alert `decrypt_error`.
+`Claim` is stage 1's: the chain as DER, and the proof that the server signed.
+
+A test gives it any chain, root and date. `Forged` becomes `HandshakeFailed`, with the
+alert `decrypt_error`.
 
 **Constant time is not needed.** Every input is public: the certificates, roots, date,
 host (which the hello shows) and a hash of the handshake's messages, with no secret in
@@ -105,6 +103,8 @@ private pure func element_at(data: Bytes, at: Int, limit: Int) -> Option[Element
   write needless zero bits in their key usage, and one starts its constraints with a
   dot. Of the 121 in Mozilla's bundle of September 2026, one writes years before 2050 in
   four digits. A negative serial number is read too, as the RFC asks.
+- **A false that DER leaves out is read as if it was left out.** Go and OpenSSL take it
+  too, and it says the same as nothing.
 
 ### Signatures
 
@@ -299,6 +299,8 @@ func judge(by: Judge, claim: Claim, host: String, deadline: Duration) -> Result[
   curl do the same.
 - **Certificate transparency.** A certificate that an authority issued in secret is
   accepted, as we believe Go and curl do.
+- **Policies.** An authority whose certificate marks its policies critical is passed
+  over, as the RFC allows, though Go and OpenSSL take it. No site tried needs one.
 - **Roots trusted only up to a date.** Browsers refuse newer certificates from some
   roots. A bundle has no place for that date.
 
@@ -410,10 +412,15 @@ exchange (stage 3, which can use `_elliptic.brp` only after a constant-time revi
 
 ## Testing
 
-- **In `make test`:** digests and signatures made once by `openssl`; the 323 claims as
-  data with a fixed date; 795 of the changes that were signed again, one of each kind in
-  each field (7 s at `-O0`); a ceiling of allocations for each hostile chain. The
-  scripts stay in the repository, and the keys that they make are thrown away.
+- **In `make test`:** signatures that `openssl` judged; 340 claims, which hold the
+  trial's and try each bound at its edge; and 794 changes that were signed again, with
+  Go's answers but for 88 that are named. At `-O0` with sanitizers the claims take 54 s,
+  so the suite builds its program once more at `-O1`, where all of it takes 5 s.
+- **Hostile chains are timed by hand,** with `scripts/certificates/hostile.py`. A
+  ceiling of allocations for each would say nothing of the arithmetic, which is most of
+  their time.
+- **The scripts stay** in `scripts/certificates/`, and the keys that they make are
+  thrown away.
 - **End to end on Linux:** stage 1's `https` suite, with its bad certificates, and the bad
   bundles named below, not as root. The test build renames the bundle's path.
 - **Bites.** 48 breaks were tried on the trial, and named tests caught 47. Among them:
@@ -445,9 +452,9 @@ The other allows an ECDSA `r` or `s` of 0, which a later check refuses too.
 - [ ] On an idle M4, no hostile chain takes over 0.1 s at `-O2` or 2 s at `-O0`.
 - [ ] A fetch still needs only `Clock` and `Network`.
 - [ ] A program that does not fetch emits the same C as before.
-- [ ] Production lines: at most +3,200. Compiled: 2,789. Estimated: 80 of C for the
-  natives, 80 for the client and its messages, and 251 spare. The ceiling was 3,000
-  until the review's fixes added 232 lines.
+- [ ] Production lines: at most +3,200. Landings 1 to 3 have 2,870. Estimated: 80 of C
+  for the natives, 80 for the client and its messages, and 170 spare. The ceiling was
+  3,000 until the review's fixes added 232 lines.
 
 ## Decisions
 
@@ -482,7 +489,7 @@ nothing from stage 1.
 | --- | --- | --- | --- |
 | 1 | SHA-384 and SHA-512 | 363 | judged alone |
 | 2 | The DER reader, RSA and ECDSA verification; Wycheproof | 1,137 | pure, and nothing uses it yet |
-| 3 | Certificates, names and the way to a root; x509-limbo | 1,443 | the part to review hardest |
+| 3 | Certificates, names and the way to a root; x509-limbo | 1,370 | the part to review hardest |
 | 4 | Roots, the date and the client | about 160 | `https` works on Linux; after stage 1 |
 
 Landings 2 and 3 each ask for their download (T5). Until landing 4, Linux stays
@@ -498,6 +505,11 @@ One for security, with a recheck. Each finding is fixed and has a test:
 - **Cost:** the bounds ignored what a signature costs. A chain took up to 3.9 s at
   `-O0`.
 - **Tests:** four breaks went unseen, and no change had been signed again.
+
+A second, of landing 3 as built, judged 44,500 random chains with Go and a model of RFC
+5280, and 27,000 changes of one byte. Nothing was accepted that should not be. It found
+a written-out false refused, and four rules of constraints that no test held, which now
+have claims.
 
 The reviewer agrees with C1 to C4's recommendations. C1's messages still need a review
 for ergonomics.
