@@ -1,0 +1,327 @@
+-- SHA-384 and SHA-512 (FIPS 180-4), for the signatures of certificates. A word is 64 bits,
+-- which an Int holds, and a sum wraps as the standard asks. Internal, and not API.
+import:
+    _base: Int, UInt8, List, Bool
+    _sha_blocks: majority
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+SHA384_BYTES: Int = 48
+SHA512_BYTES: Int = 64
+private BLOCK_BYTES: Int = 128
+private BLOCK_WORDS: Int = 16
+private WORD_BYTES: Int = 8
+private WORD_BITS: Int = 64
+private BYTE_BITS: Int = 8
+private ROUNDS: Int = 80
+-- The bit after the message (FIPS 180-4, 5.1.2).
+private END_MARKER: UInt8 = 128
+-- The message's length in bits fills a block's last 16 bytes.
+private LENGTH_BYTES: Int = 16
+
+
+-- The first 64 bits of the fractional parts of the square roots of the first eight primes
+-- (FIPS 180-4, 5.3.5).
+private INITIAL_512: List[Int] = [
+    0x6a09_e667_f3bc_c908,
+    0xbb67_ae85_84ca_a73b,
+    0x3c6e_f372_fe94_f82b,
+    0xa54f_f53a_5f1d_36f1,
+    0x510e_527f_ade6_82d1,
+    0x9b05_688c_2b3e_6c1f,
+    0x1f83_d9ab_fb41_bd6b,
+    0x5be0_cd19_137e_2179
+]
+
+
+-- The same of the ninth to the sixteenth prime (FIPS 180-4, 5.3.4).
+private INITIAL_384: List[Int] = [
+    0xcbbb_9d5d_c105_9ed8,
+    0x629a_292a_367c_d507,
+    0x9159_015a_3070_dd17,
+    0x152f_ecd8_f70e_5939,
+    0x6733_2667_ffc0_0b31,
+    0x8eb4_4a87_6858_1511,
+    0xdb0c_2e0d_64f9_8fa7,
+    0x47b5_481d_befa_4fa4
+]
+
+
+-- The first 64 bits of the fractional parts of the cube roots of the first 80 primes
+-- (FIPS 180-4, 4.2.3).
+private ROUND_CONSTANTS: List[Int] = [
+    0x428a_2f98_d728_ae22,
+    0x7137_4491_23ef_65cd,
+    0xb5c0_fbcf_ec4d_3b2f,
+    0xe9b5_dba5_8189_dbbc,
+    0x3956_c25b_f348_b538,
+    0x59f1_11f1_b605_d019,
+    0x923f_82a4_af19_4f9b,
+    0xab1c_5ed5_da6d_8118,
+    0xd807_aa98_a303_0242,
+    0x1283_5b01_4570_6fbe,
+    0x2431_85be_4ee4_b28c,
+    0x550c_7dc3_d5ff_b4e2,
+    0x72be_5d74_f27b_896f,
+    0x80de_b1fe_3b16_96b1,
+    0x9bdc_06a7_25c7_1235,
+    0xc19b_f174_cf69_2694,
+    0xe49b_69c1_9ef1_4ad2,
+    0xefbe_4786_384f_25e3,
+    0x0fc1_9dc6_8b8c_d5b5,
+    0x240c_a1cc_77ac_9c65,
+    0x2de9_2c6f_592b_0275,
+    0x4a74_84aa_6ea6_e483,
+    0x5cb0_a9dc_bd41_fbd4,
+    0x76f9_88da_8311_53b5,
+    0x983e_5152_ee66_dfab,
+    0xa831_c66d_2db4_3210,
+    0xb003_27c8_98fb_213f,
+    0xbf59_7fc7_beef_0ee4,
+    0xc6e0_0bf3_3da8_8fc2,
+    0xd5a7_9147_930a_a725,
+    0x06ca_6351_e003_826f,
+    0x1429_2967_0a0e_6e70,
+    0x27b7_0a85_46d2_2ffc,
+    0x2e1b_2138_5c26_c926,
+    0x4d2c_6dfc_5ac4_2aed,
+    0x5338_0d13_9d95_b3df,
+    0x650a_7354_8baf_63de,
+    0x766a_0abb_3c77_b2a8,
+    0x81c2_c92e_47ed_aee6,
+    0x9272_2c85_1482_353b,
+    0xa2bf_e8a1_4cf1_0364,
+    0xa81a_664b_bc42_3001,
+    0xc24b_8b70_d0f8_9791,
+    0xc76c_51a3_0654_be30,
+    0xd192_e819_d6ef_5218,
+    0xd699_0624_5565_a910,
+    0xf40e_3585_5771_202a,
+    0x106a_a070_32bb_d1b8,
+    0x19a4_c116_b8d2_d0c8,
+    0x1e37_6c08_5141_ab53,
+    0x2748_774c_df8e_eb99,
+    0x34b0_bcb5_e19b_48a8,
+    0x391c_0cb3_c5c9_5a63,
+    0x4ed8_aa4a_e341_8acb,
+    0x5b9c_ca4f_7763_e373,
+    0x682e_6ff3_d6b2_b8a3,
+    0x748f_82ee_5def_b2fc,
+    0x78a5_636f_4317_2f60,
+    0x84c8_7814_a1f0_ab72,
+    0x8cc7_0208_1a64_39ec,
+    0x90be_fffa_2363_1e28,
+    0xa450_6ceb_de82_bde9,
+    0xbef9_a3f7_b2c6_7915,
+    0xc671_78f2_e372_532b,
+    0xca27_3ece_ea26_619c,
+    0xd186_b8c7_21c0_c207,
+    0xeada_7dd6_cde0_eb1e,
+    0xf57d_4f7f_ee6e_d178,
+    0x06f0_67aa_7217_6fba,
+    0x0a63_7dc5_a2c8_98a6,
+    0x113f_9804_bef9_0dae,
+    0x1b71_0b35_131c_471b,
+    0x28db_77f5_2304_7d84,
+    0x32ca_ab7b_40c7_2493,
+    0x3c9e_be0a_15c9_bebc,
+    0x431d_67c4_9c10_0d4c,
+    0x4cc5_d4be_cb3e_42b6,
+    0x597f_299c_fc65_7e2a,
+    0x5fcb_6fab_3ad6_faec,
+    0x6c44_198c_4a47_5817
+]
+
+
+-- `word` turned right by `count` bits, for `count` from 1 to 63.
+private pure func rotate_right(word: Int, count: Int) -> Int:
+    word
+        .shift_right(count)
+        .bit_or(word.shift_left(WORD_BITS - count))
+
+
+-- FIPS 180-4, 4.1.3, equations 4.8 and 4.10 to 4.13, with the standard's counts. Its 4.9
+-- is `majority`.
+private pure func choice(x: Int, y: Int, z: Int) -> Int:
+    x
+        .bit_and(y)
+        .bit_xor(
+            x
+                .bit_not()
+                .bit_and(z)
+        )
+
+
+private pure func big_sigma_zero(word: Int) -> Int:
+    word
+        .rotate_right(28)
+        .bit_xor(word.rotate_right(34))
+        .bit_xor(word.rotate_right(39))
+
+
+private pure func big_sigma_one(word: Int) -> Int:
+    word
+        .rotate_right(14)
+        .bit_xor(word.rotate_right(18))
+        .bit_xor(word.rotate_right(41))
+
+
+private pure func small_sigma_zero(word: Int) -> Int:
+    word
+        .rotate_right(1)
+        .bit_xor(word.rotate_right(8))
+        .bit_xor(word.shift_right(7))
+
+
+private pure func small_sigma_one(word: Int) -> Int:
+    word
+        .rotate_right(19)
+        .bit_xor(word.rotate_right(61))
+        .bit_xor(word.shift_right(6))
+
+
+-- The big-endian word in the eight bytes from `offset`.
+private pure func word_at(values: List[UInt8], offset: Int) -> Int:
+    var word = 0
+
+    for index in offset..offset + WORD_BYTES:
+        word = word
+            .shift_left(BYTE_BITS)
+            .bit_or(
+                values
+                    .get_or(index, 0)
+                    .to_int()
+            )
+
+    word
+
+
+-- The words' bytes, each word big-endian.
+pure func word_bytes(words: List[Int]) -> Bytes:
+    var values: List[UInt8] = []
+
+    for word in words:
+        for place in 1..WORD_BYTES + 1:
+            values = values.append(
+                word
+                    .shift_right((WORD_BYTES - place) * BYTE_BITS)
+                    .wrapped_to_uint8()
+            )
+
+    from_list(values)
+
+
+-- FIPS 180-4, 6.4.2, step 1: the block's 16 words, then 64 more, each from the words 2, 7,
+-- 15 and 16 before it.
+private pure func message_schedule(values: List[UInt8], offset: Int) -> List[Int]:
+    var schedule: List[Int] = repeat(0, ROUNDS)
+
+    for index in 0..BLOCK_WORDS:
+        schedule = schedule.set(index, values.word_at(offset + index * WORD_BYTES))
+
+    for index in BLOCK_WORDS..ROUNDS:
+        schedule = schedule.set(
+            index,
+            (
+                small_sigma_one(schedule.get_or(index - 2, 0))
+                + schedule.get_or(index - 7, 0)
+                + small_sigma_zero(schedule.get_or(index - 15, 0))
+                + schedule.get_or(index - 16, 0)
+            )
+        )
+
+    schedule
+
+
+-- The hash value after one block, the 16 words from `offset` in `values` (FIPS 180-4,
+-- 6.4.2, steps 2 to 4).
+private pure func compress(state: List[Int], values: List[UInt8], offset: Int) -> List[Int]:
+    schedule = message_schedule(values, offset)
+
+    -- a to h are FIPS 180-4's working variables.
+    var a = state.get_or(0, 0)
+    var b = state.get_or(1, 0)
+    var c = state.get_or(2, 0)
+    var d = state.get_or(3, 0)
+    var e = state.get_or(4, 0)
+    var f = state.get_or(5, 0)
+    var g = state.get_or(6, 0)
+    var h = state.get_or(7, 0)
+
+    for index in 0..ROUNDS:
+        first = (
+            h
+            + big_sigma_one(e)
+            + choice(e, f, g)
+            + ROUND_CONSTANTS.get_or(index, 0)
+            + schedule.get_or(index, 0)
+        )
+
+        second = big_sigma_zero(a) + majority(a, b, c)
+
+        h = g
+        g = f
+        f = e
+        e = d + first
+        d = c
+        c = b
+        b = a
+        a = first + second
+
+    [
+        state.get_or(0, 0) + a,
+        state.get_or(1, 0) + b,
+        state.get_or(2, 0) + c,
+        state.get_or(3, 0) + d,
+        state.get_or(4, 0) + e,
+        state.get_or(5, 0) + f,
+        state.get_or(6, 0) + g,
+        state.get_or(7, 0) + h
+    ]
+
+
+-- The message's bytes past its whole blocks, then the padding: the end marker, zeros, and
+-- the message's length in bits, big-endian. One block, or two when the rest leaves no room
+-- for the length.
+private pure func last_blocks(values: List[UInt8]) -> List[UInt8]:
+    count = values.length()
+
+    var tail = values
+        .slice(count - count % BLOCK_BYTES, count)
+        .append(END_MARKER)
+
+    while tail.length() % BLOCK_BYTES != BLOCK_BYTES - LENGTH_BYTES:
+        tail = tail.append(0)
+
+    -- A length in bits fits the second word, so the first is zero.
+    tail.concat(word_bytes([0, count * BYTE_BITS]).to_list())
+
+
+private pure func digest(data: Bytes, initial: List[Int]) -> Bytes:
+    -- Whole blocks are read in place; only the last one or two, which hold the padding,
+    -- are built.
+    values = data.to_list()
+    var state = initial
+
+    for block in 0..values.length() / BLOCK_BYTES:
+        state = state.compress(values, block * BLOCK_BYTES)
+
+    tail = values.last_blocks()
+
+    for block in 0..tail.length() / BLOCK_BYTES:
+        state = state.compress(tail, block * BLOCK_BYTES)
+
+    word_bytes(state)
+
+
+pure func sha384(data: Bytes) -> Bytes:
+    data
+        .digest(INITIAL_384)
+        .slice(0, SHA384_BYTES)
+
+
+pure func sha512(data: Bytes) -> Bytes:
+    data.digest(INITIAL_512)

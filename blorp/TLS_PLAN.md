@@ -42,9 +42,10 @@ and 3 get a brief and a review of their own.
 1. **The protocol in Blorp, on macOS.** macOS still judges the server's
    certificate, and the signature that proves the server holds its key, through
    `SecTrust` and `SecKey`. These are current and not part of Secure Transport.
-2. **Certificates in Blorp:** X.509, RSA and ECDSA verification and the system's
-   roots. This brings Linux. macOS should probably keep asking `SecTrust`, which
-   knows the certificates that a user or company added.
+2. **Certificates in Blorp** ([`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md)): X.509,
+   RSA and ECDSA verification and the system's roots. This brings Linux. macOS should
+   probably keep asking `SecTrust`, which knows the certificates that a user or company
+   added.
 3. **AES-128-GCM and P-256 key exchange,** which RFC 8446, section 9.1, requires
    of every implementation.
 
