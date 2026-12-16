@@ -53,6 +53,7 @@ import:
         DesignatedOption,
         RuntimeOperation
     ../../syntax/syntax as syntax:
+        BitwiseOperation(BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight),
         Diagnostic,
         DiagnosticKind(ProgramProblem, CompilerFault),
         FloatConversion(WidenToFloat, NarrowToFloat32),
@@ -60,6 +61,7 @@ import:
         FloatFormat(Float64Format, Float32Format),
         LiteralPattern(ExactBytes, ExactInt),
         Span,
+        bitwise_integer_format,
         compiler_span,
         internal_error,
         parsed_runtime_operation_label
@@ -817,6 +819,38 @@ private pure func converted(
             mismatched(span)
 
 
+-- A shift's count is an Int in either format.
+private pure func bitwise(
+    operands: List[ConstantValue],
+    format: IntegerFormat,
+    operation: BitwiseOperation,
+    span: Span
+) -> Applied:
+    match (operation, operands):
+        (BitAnd, [Int64Constant(left), Int64Constant(right)]):
+            Int64Constant(left.bit_and(right)).in_format(format, Int64Format, span)
+        (BitOr, [Int64Constant(left), Int64Constant(right)]):
+            Int64Constant(left.bit_or(right)).in_format(format, Int64Format, span)
+        (BitXor, [Int64Constant(left), Int64Constant(right)]):
+            Int64Constant(left.bit_xor(right)).in_format(format, Int64Format, span)
+        (ShiftLeft, [Int64Constant(value), Int64Constant(count)]):
+            Int64Constant(value.shift_left(count)).in_format(format, Int64Format, span)
+        (ShiftRight, [Int64Constant(value), Int64Constant(count)]):
+            Int64Constant(value.shift_right(count)).in_format(format, Int64Format, span)
+        (BitAnd, [UInt8Constant(left), UInt8Constant(right)]):
+            UInt8Constant(left.bit_and(right)).in_format(format, UInt8Format, span)
+        (BitOr, [UInt8Constant(left), UInt8Constant(right)]):
+            UInt8Constant(left.bit_or(right)).in_format(format, UInt8Format, span)
+        (BitXor, [UInt8Constant(left), UInt8Constant(right)]):
+            UInt8Constant(left.bit_xor(right)).in_format(format, UInt8Format, span)
+        (ShiftLeft, [UInt8Constant(value), Int64Constant(count)]):
+            UInt8Constant(value.shift_left(count)).in_format(format, UInt8Format, span)
+        (ShiftRight, [UInt8Constant(value), Int64Constant(count)]):
+            UInt8Constant(value.shift_right(count)).in_format(format, UInt8Format, span)
+        _:
+            mismatched(span)
+
+
 private pure func string_length(
     operands: List[ConstantValue],
     measure: pure (String) -> Int,
@@ -920,10 +954,12 @@ private pure func apply_operation(
                     AppliedValue(Float32Constant(value.to_float32()))
                 _:
                     mismatched(span)
-        -- Bitwise, libm functions, FloatToInt, and raw Float bit reinterpretation
-        -- (which would expose host-dependent NaN sign bits under CTFE_PLAN.md K5)
-        -- remain unhosted in constant evaluation.
-        builtins.IntegerBitwise(_, _) | builtins.FloatUnary(_, _) | builtins.FloatBinary(_, _) | builtins.FloatToInt(_) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
+        builtins.IntegerBitwise(format, kind):
+            operands.bitwise(format.bitwise_integer_format(), kind, span)
+        -- libm functions, FloatToInt, and raw Float bit reinterpretation (which would
+        -- expose host-dependent NaN sign bits under CTFE_PLAN.md K5) remain unhosted in
+        -- constant evaluation.
+        builtins.FloatUnary(_, _) | builtins.FloatBinary(_, _) | builtins.FloatToInt(_) | builtins.FloatToBits(_) | builtins.FloatFromBits(_):
             operation.not_hosted(span)
         builtins.StringByteLength:
             operands.string_length(byte_length, span)
@@ -2252,20 +2288,12 @@ private pure func unhosted_label(
     operation: RuntimeOperation[VariantInstanceId, TypeRef]
 ) -> Option[String]:
     parsed: Option[syntax.ParsedRuntimeOperation] = match operation:
-        builtins.IntegerBitwise(format, bitwise):
-            Some(syntax.IntegerBitwiseBuiltin(format, bitwise))
-        builtins.FloatUnary(format, function):
-            Some(syntax.FloatUnaryBuiltin(format, function))
-        builtins.FloatBinary(format, function):
-            Some(syntax.FloatBinaryBuiltin(format, function))
-        builtins.FloatToInt(format):
-            Some(syntax.FloatToIntBuiltin(format))
-        builtins.FloatToBits(format):
-            Some(syntax.FloatToBitsBuiltin(format))
-        builtins.FloatFromBits(format):
-            Some(syntax.FloatFromBitsBuiltin(format))
-        _:
-            None
+        builtins.FloatUnary(format, function): Some(syntax.FloatUnaryBuiltin(format, function))
+        builtins.FloatBinary(format, function): Some(syntax.FloatBinaryBuiltin(format, function))
+        builtins.FloatToInt(format): Some(syntax.FloatToIntBuiltin(format))
+        builtins.FloatToBits(format): Some(syntax.FloatToBitsBuiltin(format))
+        builtins.FloatFromBits(format): Some(syntax.FloatFromBitsBuiltin(format))
+        _: None
 
     match parsed:
         Some(labelled): labelled.parsed_runtime_operation_label()
@@ -2358,7 +2386,7 @@ private pure func problem_diagnostic(
                         rendered(
                             span,
                             "`${label}` is not yet available while compiling a constant",
-                            "the compiler that built this one predates it, so a constant can use it from the next release; compute this value in `main` and pass it where it is needed"
+                            "compute this value in `main` and pass it where it is needed"
                         )
                     )
                 None:

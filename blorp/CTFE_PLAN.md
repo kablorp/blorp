@@ -965,9 +965,9 @@ fixed-input C differs, since compiler source gained the operation's arms.
 identical (`c94d03743c2b3294`), allocations -0.0084% (1,212 fewer, since the
 seed now writes compiler-source constants as static data), peak heap
 unchanged, fixed-input instructions -0.11% (own source -0.04%). The fixpoint,
-the bootstrap test and `make -C blorp test` pass on it. The five operations L3
-left unhosted can now be delegated; that is its own change, and the libm
-functions among them wait for Keith's decision on host dependence.
+the bootstrap test and `make -C blorp test` pass on it. Of the five operations L3
+left unhosted, the bit operations are delegated since 2026-12-15, and the libm
+functions wait for Keith's decision on host dependence.
 
 **K5b landed on 2026-11-29 as 8f83834c6,** at -16 production and -19 test
 lines. Its fixed-input row uses K5b's own source as the input, because K5b
