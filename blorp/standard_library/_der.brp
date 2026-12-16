@@ -1,0 +1,284 @@
+-- A strict reader of DER (X.690), for certificates and signatures. An Element says where
+-- a value is in its data, so reading copies nothing. Every reader gives None for what DER
+-- does not allow: a length that is indefinite, longer than it need be or past the end, a
+-- tag of more than one byte, and a number, a bit string or a Boolean that is not written
+-- in its one form. No length may be 2^24 or more.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None), Void
+    bytes: Bytes
+    hex: Bytes methods
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    uint8: UInt8 methods
+
+
+BOOLEAN: Int = 0x01
+INTEGER: Int = 0x02
+BIT_STRING: Int = 0x03
+OCTET_STRING: Int = 0x04
+OBJECT_IDENTIFIER: Int = 0x06
+UTF8_STRING: Int = 0x0C
+PRINTABLE_STRING: Int = 0x13
+IA5_STRING: Int = 0x16
+UTC_TIME: Int = 0x17
+GENERALIZED_TIME: Int = 0x18
+SEQUENCE: Int = 0x30
+SET: Int = 0x31
+
+private HIGH_TAG: Int = 0x1F
+private LONG_LENGTH: Int = 0x80
+private MOST_LENGTH_BYTES: Int = 3
+
+
+fixed record Element {
+    tag: Int,
+    -- Where the tag is, where the content starts, and where both end.
+    start: Int,
+    content: Int,
+    end: Int
+}
+
+
+-- None unless it holds, so that a reader can end there with `?=`.
+pure func require(holds: Bool) -> Option[Void]:
+    if holds:
+        Some(void)
+    else:
+        None
+
+
+-- The values, or None if one is missing.
+pure func all_of(items: List[Option[t]]) -> Option[List[t]]:
+    var found: List[t] = []
+    var sound = True
+
+    for item in items:
+        match item:
+            Some(value): found = found.append(value)
+            None: sound = False
+
+    if sound:
+        Some(found)
+    else:
+        None
+
+
+private pure func byte_at(data: Bytes, at: Int) -> Int:
+    data
+        .get_or(at, 0)
+        .to_int()
+
+
+-- The element at `at`, which must end by `limit`. `limit` is at most the data's length.
+private pure func element_at(data: Bytes, at: Int, limit: Int) -> Option[Element]:
+    tag = byte_at(data, at)
+    first = byte_at(data, at + 1)
+
+    sized = if first < LONG_LENGTH:
+        Some((first, at + 2))
+    else:
+        long_length(data, at + 2, first - LONG_LENGTH)
+
+    lengths ?= sized
+    (length, content) = lengths
+
+    if (
+        (tag.bit_and(HIGH_TAG) == HIGH_TAG)
+            .or(content > limit)
+            .or(length > limit - content)
+    ):
+        None
+    else:
+        Some({ tag = tag, start = at, content = content, end = content + length })
+
+
+-- A length in `count` bytes, which must need them all, and where it ends.
+private pure func long_length(data: Bytes, at: Int, count: Int) -> Option[(Int, Int)]:
+    if (count == 0).or(count > MOST_LENGTH_BYTES):
+        None
+    else:
+        var length = 0
+
+        for index in at..at + count:
+            length = length * 256 + byte_at(data, index)
+
+        fewest = if count == 1:
+            LONG_LENGTH
+        else:
+            1.shift_left((count - 1) * 8)
+
+        if length < fewest:
+            None
+        else:
+            Some((length, at + count))
+
+
+-- The elements that fill the data from `start` to `end`.
+private pure func elements_between(data: Bytes, start: Int, end: Int) -> Option[List[Element]]:
+    var found: List[Element] = []
+    var next = start
+    var sound = True
+
+    while sound.and(next < end):
+        match element_at(data, next, end):
+            Some(element):
+                found = found.append(element)
+                next = element.end
+            None:
+                sound = False
+
+    if sound:
+        Some(found)
+    else:
+        None
+
+
+-- The one element that is the whole of `data`.
+pure func whole(data: Bytes) -> Option[Element]:
+    element ?= element_at(data, 0, data.length())
+
+    if element.end == data.length():
+        Some(element)
+    else:
+        None
+
+
+-- What fills `element`, if it has this tag.
+pure func elements_in(data: Bytes, element: Element, tag: Int) -> Option[List[Element]]:
+    if element.tag == tag:
+        elements_between(data, element.content, element.end)
+    else:
+        None
+
+
+-- The element with its tag and length.
+pure func encoding(data: Bytes, element: Element) -> Bytes:
+    data.slice(element.start, element.end)
+
+
+pure func content_of(data: Bytes, element: Element, tag: Int) -> Option[Bytes]:
+    if element.tag == tag:
+        Some(data.slice(element.content, element.end))
+    else:
+        None
+
+
+-- An object identifier's bytes in hex. Each of its numbers is 7 bits to a byte, the last
+-- below 0x80, in as few bytes as hold it.
+pure func identifier_in(data: Bytes, element: Element) -> Option[String]:
+    var starts = True
+    var sound = (element.tag == OBJECT_IDENTIFIER).and(element.end > element.content)
+
+    for index in element.content..element.end:
+        sound = sound.and((starts.and(byte_at(data, index) == 0x80)).not())
+        starts = byte_at(data, index) < 0x80
+
+    if sound.and(starts):
+        Some(
+            data
+                .slice(element.content, element.end)
+                .to_hex()
+        )
+    else:
+        None
+
+
+-- A whole number's bytes, the highest first and not zero, so none at all for 0. A
+-- negative number is None.
+pure func number_in(data: Bytes, element: Element, tag: Int) -> Option[Bytes]:
+    length = element.end - element.content
+    first = byte_at(data, element.content)
+
+    if (
+        (element.tag != tag)
+            .or(length == 0)
+            .or(first >= 0x80)
+    ):
+        None
+    else if first > 0:
+        Some(data.slice(element.content, element.end))
+    else if length == 1:
+        Some(data.slice(0, 0))
+    else if byte_at(data, element.content + 1) < 0x80:
+        -- A leading zero is there only to keep the number from being negative.
+        None
+    else:
+        Some(data.slice(element.content + 1, element.end))
+
+
+-- Whether it is an integer, of either sign, in as few bytes as hold it.
+pure func is_integer(data: Bytes, element: Element) -> Bool:
+    length = element.end - element.content
+    first = byte_at(data, element.content)
+    -- The first byte may not only repeat the sign that the second one has.
+    is_second_negative = byte_at(data, element.content + 1) >= 0x80
+
+    is_needless = ((first == 0).and(is_second_negative.not())).or(
+        (first == 0xFF).and(is_second_negative)
+    )
+
+    (element.tag == INTEGER)
+        .and(length > 0)
+        .and((length == 1).or(is_needless.not()))
+
+
+-- A number below 2^24, such as a path length.
+pure func small_number_in(data: Bytes, element: Element, tag: Int) -> Option[Int]:
+    digits ?= number_in(data, element, tag)
+
+    if digits.length() > 3:
+        None
+    else:
+        Some(
+            digits
+                .to_list()
+                .fold(0, pure func(value: Int, digit: UInt8) -> Int: value * 256 + digit.to_int())
+        )
+
+
+-- A Boolean that is true. DER leaves out a value that is the default, and every Boolean
+-- that a certificate's reader needs is false by default, so a false one is refused.
+pure func is_true(data: Bytes, element: Element) -> Bool:
+    (element.tag == BOOLEAN)
+        .and(element.end == element.content + 1)
+        .and(byte_at(data, element.content) == 0xFF)
+
+
+-- A bit string of whole bytes, as keys and signatures are.
+pure func whole_bits_in(data: Bytes, element: Element) -> Option[Bytes]:
+    if (
+        (element.tag == BIT_STRING)
+            .and(element.end > element.content)
+            .and(byte_at(data, element.content) == 0)
+    ):
+        Some(data.slice(element.content + 1, element.end))
+    else:
+        None
+
+
+-- A list of named bits, of which none is named past the 16th: the first bit is the
+-- highest of 16. DER leaves out the zeros at the end of such a list, but two trusted
+-- roots (Trustwave's of 2017) keep them, so they are let through.
+pure func named_bits_in(data: Bytes, element: Element) -> Option[Int]:
+    unused = byte_at(data, element.content)
+    length = element.end - element.content - 1
+    last = byte_at(data, element.end - 1)
+
+    if (
+        (element.tag != BIT_STRING)
+            .or(length < 1)
+            .or(length > 2)
+            .or(unused > 7)
+    ):
+        None
+    else if last.bit_and(1.shift_left(unused) - 1) != 0:
+        None
+    else if length == 1:
+        Some(last.shift_left(8))
+    else:
+        Some(
+            byte_at(data, element.content + 1)
+                .shift_left(8)
+                .bit_or(last)
+        )

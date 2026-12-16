@@ -18,6 +18,10 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `_sha_blocks` | what `sha1` and `sha256` share: blocks, words, padding and a constant-time comparison, which the ciphers use too | internal, pure | none |
 | `_sha512` | FIPS 180-4 SHA-384 and SHA-512, for certificates | internal, pure | none |
 | `_digests` | `Hash`, the hash that a signature names, and `hashed` | internal, pure | none |
+| `_big_numbers` | arithmetic modulo a large odd number, for public numbers only: it is not constant-time | internal, pure | none |
+| `_der` | a strict reader of DER, the encoding of certificates and signatures | internal, pure | none |
+| `_rsa` | RFC 8017 RSA signatures, PKCS #1 v1.5 and PSS, checked and not made | internal, pure | none |
+| `_elliptic` | FIPS 186-5 ECDSA signatures over P-256 and P-384, checked and not made | internal, pure | none |
 | `_bytes32` | `Bytes32`, exactly 32 bytes that may be secret, compared in constant time | internal, pure | none |
 | `_chacha20_poly1305` | RFC 8439 ChaCha20-Poly1305: `seal` and `open`, with the nonce made from a record's number as TLS 1.3 makes it | internal, pure | none |
 | `_x25519` | RFC 7748 X25519: `share` and `shared_secret` | internal, pure | none |
@@ -40,6 +44,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/ip_address` | IPv4 and IPv6 addresses (`IpAddress`, `to_ip_address`) read and written as RFC 4291 and RFC 5952 text | pure | none |
 | `media_type` | RFC 9110 media types (`MediaType`, `MediaTypeError`, `to_media_type`) and a table of the types in common use by file extension | pure | none |
 | `network/_reading` | the receive loops that `http_server` and `http_client` share | internal, mixed | `Clock` (it reads a lent connection) |
+| `network/_public_keys` | a certificate's public key, and whether a signature in a certificate or a handshake is its | internal, pure | none |
 | `network/_tls` | a TLS session over a lent connection, for `http_client`, with the platform's randomness and its judgement of the server | internal, mixed | `Network`, `Clock` |
 | `network/_tls_messages` | RFC 8446's handshake messages: the client's two, written, and a reader for each of the server's | internal, pure | none |
 | `network/_tls_records` | TLS 1.3's key schedule and records, sealed and opened | internal, pure | none |

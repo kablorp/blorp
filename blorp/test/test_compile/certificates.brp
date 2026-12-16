@@ -1,21 +1,30 @@
 -- End-to-end checks of what judges a server's certificate where the system does not. No
 -- program can import the library's internal modules, so each case copies the library, adds
 -- a module of its own from fixtures/certificates, and compiles a program against the copy.
+--
+-- The data files are from scripts/certificates, and each line has the answer that Blorp must
+-- give: p256.txt, p384.txt and rsa.txt are signatures that openssl judged.
 import:
     test: TestSuite
     ../driver/harness:
         CCompiler,
+        COMPILATION_TIMEOUT_MS,
         CompileCeiling,
         CompileInput(SingleSource),
         NativeRun,
         StrictReport(BalancedAtAnyCount),
+        isolated,
         library_with,
         once,
         reported,
+        run_expecting,
+        strict_leak_check,
         verify_program
 
 
 private FIXTURES: String = "blorp/test/test_compile/fixtures/certificates"
+-- For the longest data file, with sanitizers, on an emulated machine.
+private FILE_TIMEOUT_MS: Int = 120000
 
 
 -- The compile's measured cost, 167087, plus 15%.
@@ -53,6 +62,106 @@ private func verify_digests(
     })
 
 
+-- The compile's measured cost, 945319, plus 15%.
+private CERTIFICATES_CEILING: CompileCeiling = { allocations = 1087117 }
+
+
+private READING_STDOUT: String =
+    |
+    |>> Reading signatures Tests
+    |  [PASS] one whole element is read
+    |  [PASS] lengths that DER forbids are refused
+    |  [PASS] what fills a sequence
+    |  [PASS] whole numbers
+    |  [PASS] integers of either sign
+    |  [PASS] booleans, identifiers and bits
+    |  [PASS] numbers of every size to 528 bits
+    |  [PASS] what is no modulus or residue
+    |  [PASS] one over a number
+    |  [PASS] a point is a key only on its curve and in its length
+    |
+    |All 10 tests passed
+    |
+
+
+-- What certificates.brp is to say of each data file: what kind of line it has, and how many.
+private FILES: List[(String, String, Int)] = [
+    ("p256", "signatures", 54),
+    ("p384", "signatures", 54),
+    ("rsa", "signatures", 122)
+]
+
+
+private func check_file(binary: String, file: (String, String, Int)) -> Result[Void, String]:
+    (name, kind, count) = file
+    run ?= isolated(binary, [kind, "${FIXTURES}/${name}.txt"])
+
+    ran ?= run_expecting(name, { run | environment = strict_leak_check() }, FILE_TIMEOUT_MS, 0)
+
+    if ran.stdout == "${count} ${kind}; wrong: []\n":
+        Ok(void)
+    else:
+        Err("${name}.txt: ${ran.stdout}")
+
+
+private func check_files(binary: String) -> Result[Void, String]:
+    var outcome: Result[Void, String] = Ok(void)
+
+    for file in FILES:
+        match outcome:
+            Ok(_): outcome = check_file(binary, file)
+            Err(_): void
+
+    outcome
+
+
+-- certificates.brp at -O1, from the C that `verify_program` left. At the -O0 of other
+-- fixtures the data files take over a minute.
+private func build_optimized(c_compiler: CCompiler, generated: String) -> Result[String, String]:
+    binary = generated + "_optimized"
+
+    build ?= isolated(c_compiler.path, [
+        "-std=c11",
+        "-w",
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-DBLORP_MEMORY_DIAGNOSTICS=1",
+        c_compiler.stack_probe,
+        generated + ".c",
+        "-lm",
+        "-lpthread",
+        "-o",
+        binary
+    ])
+
+    _ ?= run_expecting("certificates.c at -O1", build, COMPILATION_TIMEOUT_MS, 0)
+    Ok(binary)
+
+
+private func verify_certificates(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    library ?= library_with(work_directory + "/certificates_library", [
+        FIXTURES + "/signature_cases.brp"
+    ])
+
+    _ ?= verify_program(compiler, c_compiler, work_directory, {
+        name = "certificates",
+        input = SingleSource(FIXTURES + "/certificates.brp"),
+        library_root = library,
+        ceiling = CERTIFICATES_CEILING,
+        runs = once(0, READING_STDOUT, 0).map(pure func(run: NativeRun) -> NativeRun:
+            { run | report = BalancedAtAnyCount }
+        )
+    })
+
+    binary ?= build_optimized(c_compiler, work_directory + "/certificates")
+    check_files(binary)
+
+
 pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String) -> TestSuite:
     {
         description = "Blorp certificates",
@@ -60,6 +169,10 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
             (
                 "SHA-384 and SHA-512 against the standard and Python",
                 func(): reported(verify_digests(compiler, c_compiler, work_directory))
+            ),
+            (
+                "DER, large numbers, and signatures against openssl",
+                func(): reported(verify_certificates(compiler, c_compiler, work_directory))
             )
         ]
     }

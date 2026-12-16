@@ -1,0 +1,551 @@
+-- Cases for what reads a signature and checks it: the DER reader, the large numbers, and
+-- signatures from the files beside this one. No program can import these modules of the
+-- library, so the suite compiles this one as part of a copy of it.
+import:
+    _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
+    _big_numbers:
+        Modulus,
+        Residue,
+        inverse,
+        minus,
+        plus,
+        raised,
+        times,
+        to_bytes,
+        to_modulus,
+        to_residue,
+        to_wrapped_residue,
+        zero
+    _der:
+        BIT_STRING,
+        BOOLEAN,
+        Element,
+        INTEGER,
+        OBJECT_IDENTIFIER,
+        OCTET_STRING,
+        SEQUENCE,
+        elements_in,
+        encoding,
+        identifier_in,
+        is_integer,
+        is_true,
+        named_bits_in,
+        number_in,
+        small_number_in,
+        whole,
+        whole_bits_in
+    _sha512: sha512
+    bytes: Bytes, from_list, String methods
+    hex: Bytes methods, String methods
+    int64: Int methods
+    list: List methods
+    network/_public_keys: PublicKey, Scheme, proves, signs, to_public_key, to_scheme
+    option: Option methods
+    result: Result methods
+    string: String methods
+    test: TestSuite
+    uint8: UInt8 methods
+
+
+private pure func unhex(text: String) -> Bytes:
+    text
+        .from_hex()
+        .get_or(from_list([]))
+
+
+-- The reader
+
+private pure func is_whole(text: String) -> Bool:
+    unhex(text)
+        .whole()
+        .is_some()
+
+
+private pure func test_one_whole_element_is_read() -> Bool:
+    long = "30820100" + repeated("05", 256)
+
+    ["0500", "0403616263", "30030201ff", "308180" + repeated("05", 128), long].all(is_whole)
+
+
+private pure func repeated(text: String, count: Int) -> String:
+    var made = ""
+
+    for _ in 0..count:
+        made = made + text
+
+    made
+
+
+private pure func test_lengths_that_der_forbids_are_refused() -> Bool:
+    refused = [
+        -- Nothing, a tag alone, and a length that stops short.
+        "",
+        "30",
+        "3081",
+        "308201",
+        -- Past the end, and short of it.
+        "300105ff",
+        "0401",
+        "040100ff",
+        -- Indefinite.
+        "30800000",
+        -- In more bytes than it needs.
+        "30810105",
+        "3081" + "7f" + repeated("05", 127),
+        "308200ff" + repeated("05", 255),
+        -- In more bytes than any certificate needs.
+        "308401000000",
+        "30ff",
+        -- A tag of two bytes.
+        "1f0100",
+        "bf1f00"
+    ]
+
+    refused
+        .any(is_whole)
+        .not()
+
+
+private pure func elements_of(text: String) -> Option[List[String]]:
+    data = unhex(text)
+    outer ?= data.whole()
+    inner ?= data.elements_in(outer, SEQUENCE)
+
+    Some(
+        inner.map(
+            pure func(one: Element) -> String: data
+                .encoding(one)
+                .to_hex()
+        )
+    )
+
+
+private pure func test_what_fills_a_sequence() -> Bool:
+    (elements_of("3000") == Some([]))
+        .and(elements_of("30070500040261620500").is_none())
+        .and(elements_of("3008050004026162") == None)
+        .and(elements_of("3006050004026162") == Some(["0500", "04026162"]))
+        .and(elements_of("3106050004026162") == None)
+        .and(elements_of("30030403aa") == None)
+
+
+-- What `read` makes of the one element in `text`.
+private pure func reading(text: String, read: pure (Bytes, Element) -> Option[String]) -> String:
+    data = unhex(text)
+
+    data
+        .whole()
+        .and_then(pure func(element: Element) -> Option[String]: read(data, element))
+        .get_or("none")
+
+
+private pure func number_of(text: String) -> String:
+    reading(
+        text,
+        pure func(data: Bytes, element: Element) -> Option[String]: data
+            .number_in(element, INTEGER)
+            .map(pure func(digits: Bytes) -> String: digits.to_hex())
+    )
+
+
+private pure func small_number_of(text: String) -> String:
+    reading(
+        text,
+        pure func(data: Bytes, element: Element) -> Option[String]: data
+            .small_number_in(element, INTEGER)
+            .map(pure func(value: Int) -> String: value.to_string())
+    )
+
+
+private pure func test_whole_numbers() -> Bool:
+    (["020100", "02017f", "02020080", "0203010001"].map(number_of) == ["", "7f", "80", "010001"])
+        .and(
+            ["0200", "0201ff", "02020001", "0202007f", "040101"].all(pure func(one: String) -> Bool:
+                number_of(one) == "none"
+            )
+        )
+        .and(
+            (
+                ["020100", "0203010001", "020400ffffff", "020401000000"].map(small_number_of)
+                == ["0", "65537", "16777215", "none"]
+            )
+        )
+
+
+private pure func is_integer_sound(text: String) -> Bool:
+    data = unhex(text)
+
+    match data.whole():
+        Some(element): data.is_integer(element)
+        None: False
+
+
+private pure func test_integers_of_either_sign() -> Bool:
+    ["020100", "0201ff", "0202ff7f", "02020080"]
+        .all(is_integer_sound)
+        .and(
+            ["0200", "0202ff80", "0202007f", "040100"]
+                .any(is_integer_sound)
+                .not()
+        )
+
+
+private pure func boolean_of(text: String) -> String:
+    reading(
+        text,
+        pure func(data: Bytes, element: Element) -> Option[String]: Some(
+            data
+                .is_true(element)
+                .to_string()
+        )
+    )
+
+
+private pure func identifier_of(text: String) -> String:
+    reading(text, identifier_in)
+
+
+private pure func bits_of(text: String) -> String:
+    reading(
+        text,
+        pure func(data: Bytes, element: Element) -> Option[String]: data
+            .whole_bits_in(element)
+            .map(pure func(held: Bytes) -> String: held.to_hex())
+    )
+
+
+private pure func named_bits_of(text: String) -> String:
+    reading(
+        text,
+        pure func(data: Bytes, element: Element) -> Option[String]: data
+            .named_bits_in(element)
+            .map(pure func(held: Int) -> String: held.to_string())
+    )
+
+
+private pure func test_booleans_identifiers_and_bits() -> Bool:
+    (["0101ff", "010100", "010101", "0100", "0102ffff", "0201ff"].map(boolean_of) == [
+        "True",
+        "False",
+        "False",
+        "False",
+        "False",
+        "False"
+    ])
+        .and(
+            (
+                ["0603551d0f", "06022a8648", "0600", "060280550f", "0603558001", "0403551d0f"].map(
+                    identifier_of
+                )
+                == ["551d0f", "none", "none", "none", "none", "none"]
+            )
+        )
+        .and(
+            (
+                ["030200aa", "030100", "030201aa", "0300", "040200aa"].map(bits_of)
+                == ["aa", "", "none", "none", "none"]
+            )
+        )
+        .and(
+            (
+                [
+                    "03020780",
+                    "030205a0",
+                    "0303070180",
+                    "030206c1",
+                    "030208ff",
+                    "030100",
+                    "0304000102ff"
+                ].map(named_bits_of)
+                == ["32768", "40960", "384", "none", "none", "none", "none"]
+            )
+        )
+
+
+-- Large numbers
+
+-- The first `count` bytes that SHA-512 makes of `label`, which Python can make too.
+private pure func made_bytes(label: String, count: Int) -> Bytes:
+    var made = from_list([])
+    var block = 0
+
+    while made.length() < count:
+        made = made + sha512("${label} ${block}".to_bytes())
+        block = block + 1
+
+    made.slice(0, count)
+
+
+-- An odd modulus of `count` whole bytes: any one, one near the top, or one near the bottom.
+private pure func made_modulus(shape: Int, count: Int) -> Bytes:
+    made = made_bytes("modulus ${shape} ${count}", count).to_list()
+
+    values: List[UInt8] = match shape:
+        0:
+            made.set(
+                0,
+                made
+                    .get_or(0, 0)
+                    .bit_or(128)
+            )
+        1:
+            made.map(pure func(_: UInt8) -> UInt8: 255)
+        2:
+            made.set(0, 3)
+        _:
+            made
+                .map(pure func(_: UInt8) -> UInt8: 0)
+                .set(0, 128)
+
+    from_list(
+        values.set(
+            count - 1,
+            values
+                .get_or(count - 1, 0)
+                .bit_or(1)
+        )
+    )
+
+
+-- Every answer about two numbers, one after the other.
+private pure func answers(modulus: Modulus, left: Residue, right: Residue) -> Bytes:
+    [
+        modulus.times(left, right),
+        modulus.plus(left, right),
+        modulus.minus(left, right),
+        modulus.raised(left, from_list([1, 0, 1]))
+    ].fold(
+        from_list([]),
+        pure func(made: Bytes, one: Residue) -> Bytes: made + modulus.to_bytes(one)
+    )
+
+
+private pure func answers_modulo(shape: Int, count: Int) -> Option[Bytes]:
+    modulus ?= made_modulus(shape, count).to_modulus()
+    left ?= modulus.to_wrapped_residue(made_bytes("left ${shape} ${count}", count))
+    right ?= modulus.to_wrapped_residue(made_bytes("right ${shape} ${count}", count))
+    greatest = modulus.minus(modulus.zero(), modulus.one)
+
+    Some(
+        (
+            modulus.answers(left, right)
+            + modulus.answers(left, greatest)
+            + modulus.answers(greatest, greatest)
+            + modulus.answers(modulus.zero(), right)
+            + modulus.answers(modulus.one, left)
+        )
+    )
+
+
+-- Python's integers gave the same answers for the same numbers, by
+-- scripts/certificates/numbers.py.
+private pure func test_numbers_of_every_size() -> Bool:
+    var made = from_list([])
+
+    for count in 1..67:
+        for shape in 0..4:
+            made = made + answers_modulo(shape, count).get_or(from_list([]))
+
+    (
+        made
+            .sha512()
+            .to_hex()
+        == NUMBERS_DIGEST
+    )
+
+
+private NUMBERS_DIGEST: String = "5959fe077d1964ce49207d01e38e8cde26877ff861fb14dccc20fe7239e7d8c3c2c5affdb6fb4031642ba223f0000f9ef0fc5875bd6fbe874192213058f7ab16"
+
+
+private pure func is_modulus(text: String) -> Bool:
+    unhex(text)
+        .to_modulus()
+        .is_some()
+
+
+private pure func below_255(text: String) -> Option[Residue]:
+    modulus ?= unhex("ff").to_modulus()
+    modulus.to_residue(unhex(text))
+
+
+private pure func test_what_is_no_modulus_or_residue() -> Bool:
+    ["03", "ff", "010001"]
+        .all(is_modulus)
+        .and(
+            ["", "00", "01", "02", "0100", "0003", "0000000000000011"]
+                .any(is_modulus)
+                .not()
+        )
+        .and(below_255("fe").is_some())
+        .and(below_255("ff").is_none())
+        .and(below_255("0100000000").is_none())
+
+
+private pure func is_undone(text: String) -> Option[Bool]:
+    -- 2^61 - 1, a prime.
+    modulus ?= unhex("1fffffffffffffff").to_modulus()
+    number ?= modulus.to_residue(unhex(text))
+    Some(modulus.times(number, modulus.inverse(number)) == modulus.one)
+
+
+private pure func test_one_over_a_number() -> Bool:
+    ["01", "02", "1ffffffffffffffe", "0123456789abcdef"].all(
+        pure func(text: String) -> Bool: is_undone(text) == Some(True)
+    )
+
+
+-- P-256's base point, as a key is written, after `first` and with `middle` before its y.
+private pure func key_bits(first: String, middle: String, last: String) -> Bytes:
+    unhex(
+        [
+            first,
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            middle,
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51",
+            last
+        ].join("")
+    )
+
+
+private pure func is_key(bits: Bytes) -> Bool:
+    unhex("301306072a8648ce3d020106082a8648ce3d030107")
+        .to_public_key(bits)
+        .is_some()
+
+
+private pure func test_a_point_is_a_key_only_on_its_curve_and_in_its_length() -> Bool:
+    key_bits("04", "", "f5")
+        .is_key()
+        .and(
+            key_bits("04", "", "f4")
+                .is_key()
+                .not()
+        )
+        .and(
+            key_bits("04", "00", "f5")
+                .is_key()
+                .not()
+        )
+        .and(
+            key_bits("04", "", "")
+                .is_key()
+                .not()
+        )
+        .and(
+            key_bits("", "", "f5")
+                .is_key()
+                .not()
+        )
+
+
+CASES: TestSuite = {
+    description = "Reading signatures",
+    tests = [
+        ("one whole element is read", test_one_whole_element_is_read),
+        ("lengths that DER forbids are refused", test_lengths_that_der_forbids_are_refused),
+        ("what fills a sequence", test_what_fills_a_sequence),
+        ("whole numbers", test_whole_numbers),
+        ("integers of either sign", test_integers_of_either_sign),
+        ("booleans, identifiers and bits", test_booleans_identifiers_and_bits),
+        ("numbers of every size to 528 bits", test_numbers_of_every_size),
+        ("what is no modulus or residue", test_what_is_no_modulus_or_residue),
+        ("one over a number", test_one_over_a_number),
+        (
+            "a point is a key only on its curve and in its length",
+            test_a_point_is_a_key_only_on_its_curve_and_in_its_length
+        )
+    ]
+}
+
+
+-- Signatures from a file
+
+-- One line of it: a key and a signature, as a certificate writes them.
+private record Signature {
+    key: Bytes,
+    algorithm: String,
+    message: Bytes,
+    signature: Bytes
+}
+
+
+private pure func checked(key: PublicKey, one: Signature) -> Option[Void]:
+    match one.algorithm.from_hex():
+        Ok(name):
+            to_scheme(name).and_then(
+                pure func(scheme: Scheme) -> Option[Void]: key.signs(
+                    scheme,
+                    one.message,
+                    one.signature
+                )
+            )
+        Err(_):
+            -- tls and a scheme's number, in four digits.
+            number = unhex(one.algorithm.replace("tls", "")).to_list()
+
+            high = number
+                .get_or(0, 0)
+                .to_int()
+
+            key.proves(
+                (
+                    high * 256
+                    + number
+                        .get_or(1, 0)
+                        .to_int()
+                ),
+                one.message,
+                one.signature
+            )
+
+
+private pure func verdict(one: Signature) -> Option[Void]:
+    outer ?= one.key.whole()
+    parts ?= one.key.elements_in(outer, SEQUENCE)
+    algorithm ?= parts.get(0)
+    held ?= parts.get(1)
+    bits ?= one.key.whole_bits_in(held)
+    key ?= to_public_key(one.key.encoding(algorithm), bits)
+
+    key.checked(one)
+
+
+private pure func is_right(one: Signature) -> Bool:
+    verdict(one).is_some()
+
+
+-- A line's fields, where = stands for the line before's.
+private pure func filled(fields: List[String], before: List[String]) -> List[String]:
+    var full: List[String] = []
+
+    for (place, field) in fields.enumerate():
+        if field == "=":
+            full = full.append(before.get_or(place, ""))
+        else:
+            full = full.append(field)
+
+    full
+
+
+-- How many signatures `text` has, and the notes of those that Blorp answers otherwise than
+-- it says.
+pure func mistaken_signatures(text: String) -> (Int, List[String]):
+    var count = 0
+    var wrong: List[String] = []
+    var fields: List[String] = []
+
+    for line in text.lines():
+        count = count + 1
+        fields = filled(line.split(" "), fields)
+
+        answer = is_right({
+            key = unhex(fields.get_or(1, "")),
+            algorithm = fields.get_or(2, ""),
+            message = unhex(fields.get_or(3, "")),
+            signature = unhex(fields.get_or(4, ""))
+        })
+
+        if answer != (fields.get_or(0, "") == "accepted"):
+            wrong = wrong.append(fields.get_or(5, ""))
+
+    (count, wrong)

@@ -1,0 +1,335 @@
+-- Arithmetic modulo a large odd number, for checking signatures. A number is a List of
+-- 30-bit limbs, the lowest first, as many as its modulus has, so a product of two limbs
+-- and all that is added to it fit an Int.
+--
+-- Products are Montgomery's: `product` gives left * right / R, where R is 2^30 to the
+-- number of limbs. A `Residue` is a number held as number * R, so a product of residues
+-- is a residue. Nothing here is constant-time: every number is from a certificate or a
+-- signature, which are public.
+import:
+    _base: Int, UInt8, List, Bool(True, False), Option(Some, None), Equatable
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods, repeat
+    uint8: UInt8 methods
+
+
+private LIMB_BITS: Int = 30
+private LIMB_MASK: Int = 0x3FFF_FFFF
+private BYTE_BITS: Int = 8
+
+
+-- A number modulo some modulus, times R.
+union Residue:
+    private Held(List[Int])
+
+
+private_create record Modulus {
+    limbs: List[Int],
+    -- -1 / modulus, modulo 2^30.
+    negated_inverse: Int,
+    one: Residue,
+    -- R * R, which turns a number into a residue.
+    square: List[Int],
+    -- The modulus itself, big-endian, and its length in bits and in bytes.
+    digits: Bytes,
+    bits: Int,
+    width: Int
+}
+
+
+private pure func held(residue: Residue) -> List[Int]:
+    match residue:
+        Held(limbs): limbs
+
+
+implements Equatable for Residue:
+    pure func equals(left: Self, right: Self) -> Bool:
+        left.held() == right.held()
+
+
+-- The limbs of big-endian `data`, and at least `count` of them.
+private pure func limbs_of(data: Bytes, count: Int) -> List[Int]:
+    values = data.to_list()
+    var limbs: List[Int] = []
+    var waiting = 0
+    var bits = 0
+
+    for index in 1..values.length() + 1:
+        waiting = waiting.bit_or(
+            values
+                .get_or(values.length() - index, 0)
+                .to_int()
+                .shift_left(bits)
+        )
+
+        bits = bits + BYTE_BITS
+
+        if bits >= LIMB_BITS:
+            limbs = limbs.append(waiting.bit_and(LIMB_MASK))
+            waiting = waiting.shift_right(LIMB_BITS)
+            bits = bits - LIMB_BITS
+
+    if waiting > 0:
+        limbs = limbs.append(waiting)
+
+    while limbs.length() < count:
+        limbs = limbs.append(0)
+
+    limbs
+
+
+-- Whether `left` is at least `right`, which has no more limbs than `left`.
+private pure func reaches(left: List[Int], right: List[Int]) -> Bool:
+    var index = left.length() - 1
+
+    while (index > 0).and(left.get_or(index, 0) == right.get_or(index, 0)):
+        index = index - 1
+
+    left.get_or(index, 0) >= right.get_or(index, 0)
+
+
+-- left - right and 0, or where that is below zero, left - right + R and 1.
+private pure func difference(left: List[Int], right: List[Int]) -> (List[Int], Int):
+    var result = left
+    var borrow = 0
+
+    for index in 0..right.length():
+        limb = left.get_or(index, 0) - right.get_or(index, 0) - borrow
+        result = result.set(index, limb.bit_and(LIMB_MASK))
+        borrow = limb.shift_right(63)
+
+    (result, borrow)
+
+
+-- The number `limbs` + `over` * R, which is below twice the modulus, less the modulus if
+-- it reaches it.
+private pure func reduced(limbs: List[Int], over: Int, modulus: List[Int]) -> List[Int]:
+    if (over > 0).or(reaches(limbs, modulus)):
+        difference(limbs, modulus)[0]
+    else:
+        limbs
+
+
+-- left + right, and 1 if that reached R.
+private pure func total(left: List[Int], right: List[Int]) -> (List[Int], Int):
+    var result = left
+    var carry = 0
+
+    for index in 0..right.length():
+        limb = left.get_or(index, 0) + right.get_or(index, 0) + carry
+        result = result.set(index, limb.bit_and(LIMB_MASK))
+        carry = limb.shift_right(LIMB_BITS)
+
+    (result, carry)
+
+
+private pure func sum(left: List[Int], right: List[Int], modulus: List[Int]) -> List[Int]:
+    (limbs, over) = total(left, right)
+    reduced(limbs, over, modulus)
+
+
+-- left * right / R, for two numbers of which one is below the modulus and the other below
+-- R.
+private pure func product(
+    left: List[Int],
+    right: List[Int],
+    modulus: List[Int],
+    negated_inverse: Int
+) -> List[Int]:
+    count = modulus.length()
+    var result = repeat(0, count)
+    var over = 0
+
+    for digit in left:
+        lowest = result.get_or(0, 0) + digit * right.get_or(0, 0)
+        -- As many of the modulus as make the lowest limb zero, so that it can be dropped.
+        added = (lowest.bit_and(LIMB_MASK) * negated_inverse).bit_and(LIMB_MASK)
+        var carry = (lowest + added * modulus.get_or(0, 0)).shift_right(LIMB_BITS)
+
+        for column in 1..count:
+            limb = (
+                result.get_or(column, 0)
+                + digit * right.get_or(column, 0)
+                + added * modulus.get_or(column, 0)
+                + carry
+            )
+
+            result = result.set(column - 1, limb.bit_and(LIMB_MASK))
+            carry = limb.shift_right(LIMB_BITS)
+
+        result = result.set(count - 1, (over + carry).bit_and(LIMB_MASK))
+        over = (over + carry).shift_right(LIMB_BITS)
+
+    reduced(result, over, modulus)
+
+
+-- None for a number that is even, below 3, or written with a zero byte first, which would
+-- leave it a limb that does nothing.
+pure func to_modulus(data: Bytes) -> Option[Modulus]:
+    limbs = limbs_of(data, 1)
+    count = limbs.length()
+    lowest = limbs.get_or(0, 0)
+
+    if (
+        (lowest % 2 == 0)
+            .or((count == 1).and(lowest < 3))
+            .or(data.get_or(0, 0) == 0)
+    ):
+        None
+    else:
+        -- Each round doubles how many low bits of the inverse are right, from the 3 that
+        -- an odd number starts with.
+        var inverted = lowest
+
+        for _ in 0..4:
+            inverted = (inverted * (2 - lowest * inverted)).bit_and(LIMB_MASK)
+
+        negated_inverse = (0 - inverted).bit_and(LIMB_MASK)
+
+        -- R, by doubling the highest power of 2 that is below the modulus.
+        var highest = 0
+
+        while (
+            limbs
+                .get_or(count - 1, 0)
+                .shift_right(highest + 1)
+            > 0
+        ):
+            highest = highest + 1
+
+        var one = repeat(0, count).set(count - 1, 1.shift_left(highest))
+
+        for _ in highest..LIMB_BITS:
+            one = sum(one, one, limbs)
+
+        -- R * R is the residue of R, which is 2 to the power 30 * count: by squaring and
+        -- doubling, from that number's highest bit down.
+        var square = sum(one, one, limbs)
+        var place = 0
+
+        while (LIMB_BITS * count).shift_right(place + 1) > 0:
+            place = place + 1
+
+        while place > 0:
+            place = place - 1
+            square = product(square, square, limbs, negated_inverse)
+
+            if (LIMB_BITS * count).shift_right(place) % 2 == 1:
+                square = sum(square, square, limbs)
+
+        bits = (count - 1) * LIMB_BITS + highest + 1
+
+        Some({
+            limbs = limbs,
+            negated_inverse = negated_inverse,
+            one = Held(one),
+            square = square,
+            digits = data,
+            bits = bits,
+            width = (bits + BYTE_BITS - 1) / BYTE_BITS
+        })
+
+
+-- What the big-endian number in `data` is modulo the modulus, or None if it has more
+-- limbs.
+pure func to_wrapped_residue(modulus: Modulus, data: Bytes) -> Option[Residue]:
+    limbs = limbs_of(data, modulus.limbs.length())
+
+    if limbs.length() > modulus.limbs.length():
+        None
+    else:
+        Some(Held(product(limbs, modulus.square, modulus.limbs, modulus.negated_inverse)))
+
+
+-- The big-endian number in `data`, or None unless it is below the modulus.
+pure func to_residue(modulus: Modulus, data: Bytes) -> Option[Residue]:
+    if reaches(limbs_of(data, modulus.limbs.length()), modulus.limbs):
+        None
+    else:
+        to_wrapped_residue(modulus, data)
+
+
+-- The number itself, in as many big-endian bytes as the modulus has.
+pure func to_bytes(modulus: Modulus, residue: Residue) -> Bytes:
+    unit = repeat(0, modulus.limbs.length()).set(0, 1)
+    limbs = product(residue.held(), unit, modulus.limbs, modulus.negated_inverse)
+    empty: UInt8 = 0
+    var values = repeat(empty, modulus.width)
+    var waiting = 0
+    var bits = 0
+    var next = 0
+
+    for place in 1..modulus.width + 1:
+        if bits < BYTE_BITS:
+            waiting = waiting.bit_or(
+                limbs
+                    .get_or(next, 0)
+                    .shift_left(bits)
+            )
+
+            bits = bits + LIMB_BITS
+            next = next + 1
+
+        values = values.set(modulus.width - place, waiting.wrapped_to_uint8())
+        waiting = waiting.shift_right(BYTE_BITS)
+        bits = bits - BYTE_BITS
+
+    from_list(values)
+
+
+pure func times(modulus: Modulus, left: Residue, right: Residue) -> Residue:
+    Held(product(left.held(), right.held(), modulus.limbs, modulus.negated_inverse))
+
+
+pure func plus(modulus: Modulus, left: Residue, right: Residue) -> Residue:
+    Held(sum(left.held(), right.held(), modulus.limbs))
+
+
+pure func minus(modulus: Modulus, left: Residue, right: Residue) -> Residue:
+    (limbs, below) = difference(left.held(), right.held())
+
+    if below > 0:
+        Held(total(limbs, modulus.limbs)[0])
+    else:
+        Held(limbs)
+
+
+pure func zero(modulus: Modulus) -> Residue:
+    Held(repeat(0, modulus.limbs.length()))
+
+
+pure func is_zero(residue: Residue) -> Bool:
+    residue
+        .held()
+        .all(pure func(limb: Int) -> Bool: limb == 0)
+
+
+-- `base` to the power of the big-endian number in `exponent`.
+pure func raised(modulus: Modulus, base: Residue, exponent: Bytes) -> Residue:
+    values = exponent.to_list()
+    var result = modulus.one
+    var begun = False
+
+    for index in 0..values.length() * BYTE_BITS:
+        if begun:
+            result = times(modulus, result, result)
+
+        if (
+            values
+                .get_or(index / BYTE_BITS, 0)
+                .to_int()
+                .shift_right(7 - index % BYTE_BITS)
+                % 2
+            == 1
+        ):
+            result = times(modulus, result, base)
+            begun = True
+
+    result
+
+
+-- 1 / residue, where the modulus is prime: the residue to the power modulus - 2 (Fermat).
+pure func inverse(modulus: Modulus, residue: Residue) -> Residue:
+    two = plus(modulus, modulus.one, modulus.one)
+    raised(modulus, residue, to_bytes(modulus, minus(modulus, zero(modulus), two)))

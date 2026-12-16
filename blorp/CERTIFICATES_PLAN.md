@@ -131,8 +131,8 @@ pure func signed_by_pkcs1(key: RsaKey, hash: Hash, digest: Bytes, signature: Byt
     )
 ```
 
-Large numbers are lists of 30-bit limbs with Montgomery's product. The curves' numbers
-are functions until a seed rotation lets a constant shift a `UInt8`.
+Large numbers are lists of 30-bit limbs with Montgomery's product. The curves are
+constants, for which the compiler learned to compute bit operations in them.
 
 ### The way to a root
 
@@ -413,7 +413,7 @@ exchange (stage 3, which can use `_elliptic.brp` only after a constant-time revi
 - **In `make test`:** digests and signatures made once by `openssl`; the 323 claims as
   data with a fixed date; 795 of the changes that were signed again, one of each kind in
   each field (7 s at `-O0`); a ceiling of allocations for each hostile chain. The
-  scripts and their throwaway keys stay in the repository.
+  scripts stay in the repository, and the keys that they make are thrown away.
 - **End to end on Linux:** stage 1's `https` suite, with its bad certificates, and the bad
   bundles named below, not as root. The test build renames the bundle's path.
 - **Bites.** 48 breaks were tried on the trial, and named tests caught 47. Among them:
@@ -480,8 +480,8 @@ nothing from stage 1.
 
 | # | Landing | Lines | Why here |
 | --- | --- | --- | --- |
-| 1 | SHA-384 and SHA-512 | 321 | judged alone |
-| 2 | The DER reader, RSA and ECDSA verification; Wycheproof | 1,025 | pure, and nothing uses it yet |
+| 1 | SHA-384 and SHA-512 | 363 | judged alone |
+| 2 | The DER reader, RSA and ECDSA verification; Wycheproof | 1,137 | pure, and nothing uses it yet |
 | 3 | Certificates, names and the way to a root; x509-limbo | 1,443 | the part to review hardest |
 | 4 | Roots, the date and the client | about 160 | `https` works on Linux; after stage 1 |
 

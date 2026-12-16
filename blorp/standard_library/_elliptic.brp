@@ -1,0 +1,262 @@
+-- ECDSA signatures over P-256 and P-384 (FIPS 186-5). Every input is public, so nothing
+-- here is constant-time.
+import:
+    _base: Int, UInt8, String, List, Bool(True, False), Option(Some, None), Result, Void
+    _big_numbers:
+        Modulus,
+        Residue,
+        inverse,
+        is_zero,
+        minus,
+        plus,
+        times,
+        to_bytes,
+        to_modulus,
+        to_residue,
+        to_wrapped_residue,
+        zero
+    _der: INTEGER, SEQUENCE, elements_in, number_in, require, whole
+    bytes: Bytes
+    hex: String methods
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    result: Result methods
+    uint8: UInt8 methods
+
+
+-- A point of a curve as x / z^2 and y / z^3. Where z is 0 it is the point at infinity.
+private_create record Point {
+    x: Residue,
+    y: Residue,
+    z: Residue
+}
+
+
+-- y^2 = x^3 - 3x + b over a prime field, with a base point of prime order.
+private_create record Curve {
+    field: Modulus,
+    order: Modulus,
+    b: Residue,
+    base: Point
+}
+
+
+-- A point on the curve that is not the point at infinity.
+private_create record EllipticKey {
+    curve: Curve,
+    point: Point
+}
+
+
+private pure func curve(
+    field: String,
+    order: String,
+    b: String,
+    x: String,
+    y: String
+) -> Option[Curve]:
+    modulus_of = pure func(number: String) -> Option[Modulus]: number
+        .from_hex()
+        .to_option()
+        .and_then(to_modulus)
+
+    field_modulus ?= modulus_of(field)
+    order_modulus ?= modulus_of(order)
+
+    residue_of = pure func(number: String) -> Option[Residue]: number
+        .from_hex()
+        .to_option()
+        .and_then(pure func(data: Bytes) -> Option[Residue]: field_modulus.to_residue(data))
+
+    b_residue ?= residue_of(b)
+    base_x ?= residue_of(x)
+    base_y ?= residue_of(y)
+
+    Some({
+        field = field_modulus,
+        order = order_modulus,
+        b = b_residue,
+        base = { x = base_x, y = base_y, z = field_modulus.one }
+    })
+
+
+-- The field, the order, b, and the base point's x and y (SP 800-186, section 3.2.1). Each
+-- curve is None only if its numbers were wrong, which a test would show.
+P256: Option[Curve] = curve(
+    "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+    "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+    "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+)
+
+
+P384: Option[Curve] = curve(
+    "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+    "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+    "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+)
+
+
+private UNCOMPRESSED: UInt8 = 4
+
+
+-- A key as a certificate writes it: x and y, uncompressed (RFC 5480, section 2.2). The
+-- curve's points all have its prime order, so being on the curve is enough.
+pure func to_elliptic_key(on: Curve, data: Bytes) -> Option[EllipticKey]:
+    f = on.field
+    _ ?= require((data.length() == 1 + 2 * f.width).and(data.get_or(0, 0) == UNCOMPRESSED))
+    x ?= f.to_residue(data.slice(1, 1 + f.width))
+    y ?= f.to_residue(data.slice(1 + f.width, data.length()))
+    three = f.plus(f.plus(f.one, f.one), f.one)
+    right = f.plus(f.times(x, f.minus(f.times(x, x), three)), on.b)
+    _ ?= require(f.times(y, y) == right)
+    Some({ curve = on, point = { x = x, y = y, z = f.one } })
+
+
+-- The Explicit-Formulas Database's dbl-2001-b, for a curve whose a is -3.
+private pure func doubled(f: Modulus, p: Point) -> Point:
+    delta = f.times(p.z, p.z)
+    gamma = f.times(p.y, p.y)
+    beta = f.times(p.x, gamma)
+    slope = f.times(f.minus(p.x, delta), f.plus(p.x, delta))
+    alpha = f.plus(f.plus(slope, slope), slope)
+    beta_2 = f.plus(beta, beta)
+    beta_4 = f.plus(beta_2, beta_2)
+    x = f.minus(f.times(alpha, alpha), f.plus(beta_4, beta_4))
+    both = f.plus(p.y, p.z)
+    square = f.times(gamma, gamma)
+    square_2 = f.plus(square, square)
+    square_4 = f.plus(square_2, square_2)
+
+    {
+        x = x,
+        y = f.minus(f.times(alpha, f.minus(beta_4, x)), f.plus(square_4, square_4)),
+        z = f.minus(f.minus(f.times(both, both), gamma), delta)
+    }
+
+
+private pure func sum(f: Modulus, p: Point, q: Point) -> Point:
+    if p.z.is_zero():
+        q
+    else if q.z.is_zero():
+        p
+    else:
+        p_square = f.times(p.z, p.z)
+        q_square = f.times(q.z, q.z)
+        x1 = f.times(p.x, q_square)
+        y1 = f.times(p.y, f.times(q.z, q_square))
+        across = f.minus(f.times(q.x, p_square), x1)
+        up = f.minus(f.times(q.y, f.times(p.z, p_square)), y1)
+
+        if (
+            across
+                .is_zero()
+                .and(up.is_zero())
+        ):
+            -- One point twice, where the formula below gives z as 0.
+            doubled(f, p)
+        else:
+            -- Where only `across` is 0 the points are opposite, and z is rightly 0.
+            square = f.times(across, across)
+            cube = f.times(across, square)
+            middle = f.times(x1, square)
+            x = f.minus(f.minus(f.times(up, up), cube), f.plus(middle, middle))
+
+            {
+                x = x,
+                y = f.minus(f.times(up, f.minus(middle, x)), f.times(y1, cube)),
+                z = f.times(f.times(p.z, q.z), across)
+            }
+
+
+private pure func two_bits(digits: Bytes, place: Int) -> Int:
+    digits
+        .get_or(place / 4, 0)
+        .to_int()
+        .shift_right(6 - place % 4 * 2)
+        .bit_and(3)
+
+
+-- u * base + v * point, taking two bits of each at a time from a table of the 16 sums.
+private pure func combined(key: EllipticKey, u: Bytes, v: Bytes) -> Point:
+    f = key.curve.field
+    nothing: Point = { x = f.one, y = f.one, z = f.zero() }
+    var table: List[Point] = [nothing]
+
+    for index in 1..16:
+        next = if index < 4:
+            sum(f, table.get_or(index - 1, nothing), key.point)
+        else:
+            sum(f, table.get_or(index - 4, nothing), key.curve.base)
+
+        table = table.append(next)
+
+    var result = nothing
+
+    for place in 0..u.length() * 4:
+        result = doubled(f, doubled(f, result))
+        result = sum(f, result, table.get_or(two_bits(u, place) * 4 + two_bits(v, place), nothing))
+
+    result
+
+
+-- FIPS 186-5, section 6.4.2: Some when `signature`, a DER sequence of r and s, is the
+-- key's for this digest.
+pure func signed_by(key: EllipticKey, digest: Bytes, signature: Bytes) -> Option[Void]:
+    outer ?= whole(signature)
+    parts ?= elements_in(signature, outer, SEQUENCE)
+    _ ?= require(parts.length() == 2)
+    r_element ?= parts.get(0)
+    s_element ?= parts.get(1)
+    r_digits ?= number_in(signature, r_element, INTEGER)
+    s_digits ?= number_in(signature, s_element, INTEGER)
+    n = key.curve.order
+    r ?= n.to_residue(r_digits)
+    s ?= n.to_residue(s_digits)
+
+    _ ?= require(
+        r
+            .is_zero()
+            .or(s.is_zero())
+            .not()
+    )
+
+    -- The digest's first bits, as many as the order has.
+    e ?= n.to_wrapped_residue(digest.slice(0, n.width))
+    w = n.inverse(s)
+    found = combined(key, n.to_bytes(n.times(e, w)), n.to_bytes(n.times(r, w)))
+
+    _ ?= require(
+        found.z
+            .is_zero()
+            .not()
+    )
+
+    require(is_at(key.curve, found, r_digits))
+
+
+-- Whether the point's x is r modulo the order. It is below the field's size, so it is r,
+-- or r and the order once more. Comparing x with r * z^2 saves a division.
+private pure func is_at(on: Curve, point: Point, r: Bytes) -> Bool:
+    f = on.field
+    square = f.times(point.z, point.z)
+
+    match (f.to_residue(r), f.to_residue(on.order.digits)):
+        (Some(near), Some(order)):
+            room = f.to_bytes(f.minus(f.zero(), order))
+            far = f.plus(near, order)
+
+            (point.x == f.times(near, square)).or(
+                (
+                    f
+                        .to_bytes(near)
+                        .to_list()
+                    < room.to_list()
+                ).and(point.x == f.times(far, square))
+            )
+        _:
+            False
