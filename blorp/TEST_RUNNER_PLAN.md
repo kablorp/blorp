@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Landings 1 to 4 are done. Landing 5 is next.
+([Decisions](#decisions)). Landings 1 to 5 are done. Landing 6 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -182,9 +182,11 @@ Any other type is an error. A `Result` with another payload is rejected because
 The optional second part is a `String`, evaluated only on failure.
 
 A failure shows the source text, both sides, and a `where` line with the locals
-that the condition names. Values are written by `debug.to_string`, and each is
-cut at 200 characters. A local that is a whole side is not repeated. Resources
-and scoped functions are left out, since `debug.to_string` cannot take them.
+that the condition names. Values are written by `debug.to_string`. A local is cut
+at 200 characters. The sides are not cut, because what differs may be anywhere in
+them. A local that is a whole side is not repeated. Functions are left out, since
+there is nothing to show, and so are resources, since `debug.to_string` cannot take
+them.
 
 **Where it is allowed.** In a test body, in a `test func` that returns
 `Result[_, TestFailure]`, and in any statement nested in them. It is rejected
@@ -366,8 +368,7 @@ that makes them true, 6 for `?=` and 10 for `test func`.
 | `assert (a, b)` | `assert` takes a Bool, not a tuple | write `assert a, b`, without parentheses |
 | `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | compare it with `==`, or write `assert parse(x).is_ok()`*, or take its value with `n ?= parse(x)`* |
 | `assert total`, an `Int` or another type | `assert` takes a Bool | compare the value, as in `assert total == 3` |
-| `assert` in a lambda, a `concurrent:` task, a `first:` branch, or an `if` or `match` used as a value | `assert` cannot end the test from here | return the value, and assert it in the test |
-| `assert` in a nested statement, until landing 5 | `assert` works only directly in a test for now | collect the values, and assert them after the loop or branch |
+| `assert` in a lambda, a `concurrent:` task, a `first:` branch, or a block used as a value | `assert` cannot end the test from a function value, a task or a block that gives a value | assert the result after it, in the test |
 | `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]` |
 | `?=` in a loop in a test | as today | move the body to a `test func` that returns `Result[Void, TestFailure]`, and `assert` its result |
 | `assert` in an ordinary function | `assert` belongs in a test | move it into a `test` in a file whose name ends in .test.brp*, or declare it `test func`* |
@@ -756,6 +757,19 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, +0.0016% allocations, the same peak heap and -0.05%
   instructions; on own source, +1.2% allocations, +0.2% peak heap and +1.3%
   instructions. `src/` gained 1,643 lines and lost 245, so 1,398 net.
+- **Landing 5** (done) needed no change after `check`. A test body cannot hold a
+  resource yet, only a lambda or a helper can, so the rule that the `where` line
+  leaves resources out comes with `test func` in landing 10. The last statement of
+  a permission or mock block now goes through the same path as the others, which
+  replaced a second copy of it.
+  Since `e88c66bce`, a loop hands out only the `var`s read after it. The checker
+  writes some reads itself, of the recorded failure and of the locals in the
+  `where` line, so it notes them. One that it missed would be a compiler error,
+  not a lost failure.
+  Cost (`self-compile-cost 571435523 e3669bc67 --rounds 5`, Apple M4, macOS): on
+  fixed input, identical C, the same allocations and peak heap, and -0.01%
+  instructions; on own source, +0.37% allocations, +0.41% peak heap and +0.32%
+  instructions. `src/` gained 684 lines and lost 260, so 424 net.
 - **Landing 8** also adds `SIGALRM` to the signals on which a program restores
   the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
   and unblocks `SIGALRM` before use, in case a parent ignored it.
@@ -830,12 +844,12 @@ programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them:
 | 2 | Pass, fail, leak, crash, compile error, missing `cc` and failing `cc` each give their status; nothing is left under the temporary directory; a clean run prints no leak line |
 | 3 | The whole suite passes with identical C |
 | 4 | `assert` first, middle and last, and inside a top-level `allow` and `mock`; a failure inside `mock` restores the real function; each side evaluated once; `UInt8` and `[]` beside a literal; an unused value on the last line, and in a lambda; `for test in tests`; `testing` without an import, and the error for reusing its name; formatting twice changes nothing |
-| 5 | `assert` in `if`, `match`, `for`, `while` with `continue`, and loops inside them; in an `allow` and a `mock` inside a loop, with the real function restored after a failure; in the last `if` of a body; each rejected position, also with a loop in between; a resource and a scoped function in a condition |
+| 5 | `assert` in `if`, `match`, `for`, `while` with `continue`, and loops inside them; in an `allow` and a `mock` inside a loop, with the real function restored after a failure; in the last `if` of a body; each rejected position, also with a loop in between; the locals of a condition, each once, cut, and as they were before the message ran |
 | 6 | Each error type; `Result` and `Option`; an annotation that decides nothing and one that the right side needed; a helper's own location is kept; inside `mock` and `allow`; annotated `?=` in ordinary functions is unchanged |
 | 7 | A directory that fails to compile does not stop the others; a filter that matches nothing exits 1; a file path runs that file alone |
 | 8 | A stack overflow, a pure endless loop and a blocked read are each named; tests before them are counted and those after are "not run"; the next directory runs; the terminal is restored; a report that cannot be written gives 3 and blames no test |
 | 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is replaced, so the run after links nothing; Ctrl-C during the first launch ends the run |
-| 10 | A production call, function value and constant are each rejected; a production method with the same name still works; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server |
+| 10 | A production call, function value and constant are each rejected; a production method with the same name still works; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server; a resource and a scoped function in a condition are left out of the `where` line |
 | 11 | Each kind of private declaration opens, through each row of the table under [Private access](#private-access); each closed case has a failing program, with `ResourceMatchedOutsideModule`'s message for a `match` on a resource union |
 | 12 | The existing LSP suites, with a test file open |
 | 13 | For each directory, the same number of cases before and after, and one broken case that fails in both |
@@ -872,6 +886,13 @@ Watch mode, coverage, benchmarks, fuzzing, snapshot files, tests inside ordinary
 and moving the e2e driver onto `blorp test`.
 
 ## Later
+
+**The variables of a loop in a failure.** The `where` line shows the locals that
+the condition names. After `got = tax(cents, rate)` in a loop, `assert got == want`
+names neither `cents` nor `rate`, so the failure does not say which case it was
+unless the message does. Showing the variables of every loop around the `assert`
+would say it, and would make other failures longer. Decide it from real tests,
+once suites have moved (landing 13).
 
 **Parallel pure tests.** `pure test` says which tests may run together, so T5b
 needs no `PureTest` or `ImpureTest` type. But T5b's spike measured about 1 s

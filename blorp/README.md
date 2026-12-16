@@ -2756,12 +2756,17 @@ any module does:
 
 ```blorp
 import:
-    ./prices: bill, discounted, send_invoice
+    ./prices: bill, discounted, send_invoice, tax
 
 
 pure test "a discount never goes below zero":
     assert discounted(5, 10) == 0
     assert discounted(20, 10) == 10, "ten off twenty"
+
+
+pure test "tax is rounded to the nearest cent":
+    for (cents, rate, want) in [(1000, 8, 80), (250, 9, 23)]:
+        assert tax(cents, rate) == want
 
 
 test "every customer gets an invoice":
@@ -2776,8 +2781,13 @@ blorp test prices.test.brp
 ```
 >> prices.test.brp
   [PASS] a discount never goes below zero
+  [FAIL] tax is rounded to the nearest cent
+         prices.test.brp:12:9: assert tax(cents, rate) == want
+         left:  22
+         right: 23
+         where: cents = 250, rate = 9
   [FAIL] every customer gets an invoice
-         prices.test.brp:12:9: assert bill(["ada", "grace"]) == 3
+         prices.test.brp:17:9: assert bill(["ada", "grace"]) == 3
          left:  2
          right: 3
 ```
@@ -2788,17 +2798,27 @@ other test of the file has. Tests run in the order they are written, and one tha
 fails does not stop the next. A test passes when its body reaches the end, and
 fails at its first failed `assert`.
 
-`assert condition` or `assert condition, message` stands on a line of its own,
-directly in a test or in an `allow`, `disallow` or `mock` block that the test
-opens. Inside an `if`, a `match` or a loop it is not supported yet: collect the
-values, and assert them afterwards. A condition is one of two things:
+`assert condition` or `assert condition, message` stands on a line of its own, at
+any depth in a test: in a loop, an `if`, a `match`, or an `allow`, `disallow` or
+`mock` block. It is refused where it could not end the test: in a function value,
+in a `concurrent:` task, and in a block whose value something takes, as in
+`x = if ready:`. Assert the result after it instead. Only an `allow`, `disallow`
+or `mock` block directly in the test may both give a value and hold an `assert`.
+
+A condition is one of two things:
 
 - A `Bool`. A failed comparison shows both sides, each evaluated once. Another
-  condition shows only its source, so write one `assert` for each thing you check
+  condition has no sides to show, so write one `assert` for each thing you check
   and not `assert (a == 1).and(b == 2)`.
 - A check from `testing`, which every test file has without an import, as every
   file has `debug`: `assert testing.expect_close(total, 0.3, 0.001)`. The checks
   are in the [standard library README](standard_library/README.md#testing).
+
+A failure also shows, after `where:`, the locals that the condition names, such as
+`cents` and `rate` above. A long one is cut, and one that is a whole side is not
+repeated. After `got = tax(cents, rate)`, the condition `got == want` names neither
+`cents` nor `rate`, so write the call in the `assert`, or name the case in the
+message.
 
 The message is a `String`, evaluated only when the condition fails. `_ ?= check`
 also ends a test, with the check's own failure, shown at the first line of the

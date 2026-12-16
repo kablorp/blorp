@@ -2687,8 +2687,8 @@ pure test "doubles are even":
 ```
 
 `TestFailure { message, detail, location }` is what a failed check holds. `detail`
-is the lines below the message, and `assert` fills `location` in when the failure
-first passes through one.
+is the lines below the message. `assert` adds its `where:` line to `detail`, and
+fills `location` in when the failure first passes through one.
 
 ### Test registration
 
