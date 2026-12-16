@@ -87,9 +87,11 @@ C and leaves an existing output file as it was. Programs that use Float need
 `-lm`, and programs that use `print`, `print_error`, console, process,
 terminal, filesystem, audio or concurrency natives need `-lpthread`. When
 linking `blorp compile` output manually for a program that uses audio, also
-pass `-framework AudioToolbox` on macOS (or `-ldl` on older Linux); `blorp run`
-and `blorp test` pass platform link flags automatically. `BLORP_CC` selects
-the C compiler `make` uses (default `clang`).
+pass `-framework AudioToolbox` on macOS (or `-ldl` on older Linux). One that
+imports `network/http_client` needs `-framework Security -framework CoreFoundation`
+on macOS, even if it only fetches plain `http`. The C's first lines name the
+frameworks it needs, and `blorp run` and `blorp test` pass them automatically.
+`BLORP_CC` selects the C compiler `make` uses (default `clang`).
 
 ```sh
 make -C blorp test             # build the test compiler, run components and e2e
@@ -1754,7 +1756,7 @@ start no child in a task that is already cancelled):
 | Non-regular file reads in `files/read` (`read_text`, `read_bytes`, `fold_lines`, `read_chunk` on pipes, FIFOs, terminals, character devices, sockets) | End at the cut without adding a cancellation error, dropping any cut-off trailing UTF-8 character at the cut: `read_text` returns `Ok` of the whole characters read so far, `read_bytes` returns `Ok` of the bytes read so far, `fold_lines` folds the completed lines plus any unfinished line and stops, and `read_chunk` returns `Ok(None)`. |
 | `time.sleep`, `time.sleep_until` | Wake immediately and return `Void`. |
 | `network/dns.lookup` | Fails with `LookupError.Cancelled`. The system's lookup goes on in its own thread, which gives its place back when it ends. |
-| `network/http_client.send` | Its lookup, connect and receive end with `HttpError.Cancelled`: at once when nothing is arriving, and by the timeout at the latest while bytes keep coming, since bytes already buffered are read first. Its request's send is not cancellable and runs to its timeout. |
+| `network/http_client.send` | Its lookup, connect, certificate check and receive end with `HttpError.Cancelled`: at once when nothing is arriving, and by the timeout at the latest while bytes keep coming, since bytes already buffered are read first. Its request's send is not cancellable and runs to its timeout. |
 | `network/tcp.with_connection`, `network/tcp.receive` | `with_connection` fails with `ConnectError.Cancelled` (passed to `on_error`) if connecting must wait; `receive` returns `Ok(Received.Cancelled)` when nothing is buffered (`Chunk` and `EndOfInput` already buffered are delivered first). |
 | Other blocking natives (`print`, `print_error`, `console/output` writes and `flush`, regular-file reads, file writes and directory operations, `network/tcp.send`, `network/tcp.discard_input`, terminal scope entry/leave, `audio` waits) | Not cancellable: each runs to completion (or its own timeout, for `send` and `discard_input`). |
 
@@ -2958,7 +2960,8 @@ skipping interim responses and reading a folded line as one field.
 The [`network/http_client` module](standard_library/README.md#http-clients) fetches
 over HTTP/1.1: `get`, `send` and `send_following` return the whole response, follow
 redirects without carrying secrets to another origin, and keep one deadline from
-lookup to last byte; `https` is not supported yet.
+lookup to last byte. `https` is TLS 1.3 written in Blorp: it works on macOS only so
+far, and has had no outside audit.
 The [`network/dns` module](standard_library/README.md#names) turns a name into
 addresses through the system's resolver, within a timeout and a cancel; it needs `Network`.
 The [`network/tcp` module](standard_library/README.md#tcp) connects to TCP ports

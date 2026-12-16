@@ -1,0 +1,432 @@
+-- The client's side of HTTPS (TLS_PLAN.md), for http_client alone: it moves a TLS
+-- session's bytes over a connection, and asks the platform for randomness and for its
+-- judgement of the server. _tls_handshake.brp is the protocol, and
+-- src/common/codegen/runtime/tls.brp the platform's half, which is macOS's only.
+--
+-- Two records sealed with one key and number let anyone forge more, and a value can be
+-- copied. So a session's sending keys never leave `with_answer`, and `shake_hands`
+-- draws its randomness itself and takes each step of a handshake once.
+import:
+    _base: Int, UInt8, String, Void, List, Bool, Option(Some, None), Result(Ok, Err)
+    _bytes32: Bytes32, bytes32
+    _native_errors: fault
+    binary: append_uint8, append_uint16_be
+    bytes: Bytes, from_list, to_list
+    int64: Int methods
+    list: List methods
+    network/ip_address: to_ip_address
+    network/tcp as tcp: Connection, ConnectionError, Received
+    option: Option methods
+    order: min
+    result: Result methods
+    string: String methods
+    time: Duration, elapsed, to_nanoseconds
+    ./_tls_handshake:
+        Arrival(Data, Ended, NeedsInput, Ruined),
+        Claim,
+        Entropy,
+        Failure(Alerted, Broke),
+        Incoming,
+        Progress(Agreed, Failed, Judging, Waiting),
+        Session,
+        abandoned,
+        arrived,
+        begin,
+        farewell,
+        given,
+        judged,
+        next_data
+    ./_tls_messages:
+        Alert(
+            BadCertificate,
+            CertificateExpired,
+            CertificateRevoked,
+            CertificateUnknown,
+            DecryptError,
+            InternalError,
+            UnknownCa
+        ),
+        number
+    ./_tls_records: ALERT, APPLICATION_DATA, Direction, sealed_records
+
+
+---
+Why a session could not open, or could not go on. Each is final.
+---
+union TlsError:
+    -- The platform has no TLS that this module uses.
+    NoTls
+    -- Nothing in common, a server that broke the rules of a handshake or gave up, or one
+    -- that does not hold its certificate's key.
+    HandshakeFailed
+    -- The server's certificate was refused, with the platform's code for why, which
+    -- http_client reads as its CertificateFault: programs cannot match on a union of
+    -- this module.
+    CertificateRefused(Int)
+    -- The server broke TLS after the handshake, and is owed this alert.
+    ServerBroke(Alert)
+    -- The server gave up, or the connection ended, without saying that nothing follows.
+    Closed
+    TimedOut
+    Cancelled
+    OutOfResources
+    OtherOs(Int)
+
+
+-- The runtime's codes (BLORP_TLS_* in the C side). The last five are certificates', and
+-- any other is one that was refused for a reason of macOS's own.
+private NO_TLS_CODE: Int = 1
+private TIMED_OUT_CODE: Int = 2
+private CANCELLED_CODE: Int = 3
+private OUT_OF_RESOURCES_CODE: Int = 4
+private UNPROVEN_CODE: Int = 5
+EXPIRED_CODE: Int = 6
+WRONG_NAME_CODE: Int = 7
+REVOKED_CODE: Int = 8
+UNTRUSTED_CODE: Int = 9
+UNUSABLE_CODE: Int = 10
+
+
+private func native_available() -> Result[Void, Int]:
+    builtin("tls.available", Network)
+
+
+private func native_random(count: Int) -> Result[List[UInt8], Int]:
+    builtin("tls.random", Network)
+
+
+private func native_judge(
+    host: String,
+    chain: List[UInt8],
+    scheme: Int,
+    signature: List[UInt8],
+    content: List[UInt8],
+    nanoseconds: Int
+) -> Result[Void, Int]:
+    builtin("tls.judge", Network)
+
+
+-- Public for http_client's decode_https_error, through which a test binds it to literal
+-- codes.
+pure func decode_tls_error(code: Int) -> TlsError:
+    if code == NO_TLS_CODE:
+        NoTls
+    else if code == TIMED_OUT_CODE:
+        TlsError.TimedOut
+    else if code == CANCELLED_CODE:
+        TlsError.Cancelled
+    else if code == OUT_OF_RESOURCES_CODE:
+        TlsError.OutOfResources
+    else if code == UNPROVEN_CODE:
+        HandshakeFailed
+    else:
+        CertificateRefused(code)
+
+
+-- The alert that a refusal owes the server (RFC 8446, section 6.2).
+private pure func alert_of(code: Int) -> Alert:
+    if code == UNPROVEN_CODE:
+        DecryptError
+    else if code == EXPIRED_CODE:
+        CertificateExpired
+    else if code == REVOKED_CODE:
+        CertificateRevoked
+    else if code == UNTRUSTED_CODE:
+        UnknownCa
+    else if code == UNUSABLE_CODE:
+        BadCertificate
+    else:
+        match decode_tls_error(code):
+            CertificateRefused(_): CertificateUnknown
+            -- There was no judgement.
+            _: InternalError
+
+
+private pure func connection_failure(error: ConnectionError) -> TlsError:
+    match error:
+        ConnectionError.Reset: TlsError.Closed
+        ConnectionError.TimedOut: TlsError.TimedOut
+        ConnectionError.OutOfResources: TlsError.OutOfResources
+        ConnectionError.OtherOs(code): TlsError.OtherOs(code)
+
+
+---
+Whether this platform has what a session needs: asked before a lookup, so that where it
+has not, nothing is looked up.
+---
+func available() -> Result[Void, TlsError]:
+    native_available().map_err(decode_tls_error)
+
+
+---
+Shakes hands over `connection` with the server that claims to be `host`, has the platform
+judge it, sends the whole of `request`, all before the elapsed time reaches `deadline`,
+and runs `body` with what the server has sent so far. Then it sends the last message: the
+alert that `body` failed with, or the closing one that a client owes (RFC 9112, section
+9.8).
+
+`host` is the text whose addresses the connection goes to. A server may answer and close
+before it has read the request, so `body` runs even when the request was cut off.
+---
+func with_answer(
+    connection: Connection,
+    host: String,
+    request: Bytes,
+    deadline: Duration,
+    body: scoped (Incoming) -> Result[t, TlsError]
+) -> Result[t, TlsError]:
+    session ?= shake_hands(connection, host.without_final_dot(), deadline)
+    keys ?= send_request(session, connection, request, deadline)
+    outcome = body(session.incoming)
+
+    last = match outcome:
+        Err(ServerBroke(alert)): sealed_alert(keys, alert)
+        Err(TlsError.Closed): from_list([])
+        _: farewell(keys)
+
+    send_last(connection, last, deadline)
+    outcome
+
+
+-- The dot that may end a full name is neither sent nor checked.
+private pure func without_final_dot(host: String) -> String:
+    if host.ends_with("."):
+        host.slice(0, host.length() - 1)
+    else:
+        host
+
+
+private func shake_hands(
+    connection: Connection,
+    host: String,
+    deadline: Duration
+) -> Result[Session, TlsError]:
+    entropy ?= drawn_entropy()
+
+    -- An address is not sent as a name (RFC 6066, section 3).
+    name = if (
+        host
+            .to_ip_address()
+            .is_none()
+    ):
+        Some(host)
+    else:
+        None
+
+    var progress = begin(name, entropy)
+    var outcome: Option[Result[Session, TlsError]] = None
+
+    while outcome.is_none():
+        match progress:
+            Waiting(handshake, output):
+                match exchanged(connection, output, deadline):
+                    Ok(data): progress = given(handshake, data)
+                    Err(error): outcome = Some(Err(handshake_failure(error)))
+            Judging(unjudged, claim):
+                match judge(host, claim, deadline):
+                    Ok(_):
+                        progress = judged(unjudged)
+                    Err(code):
+                        send_last(connection, abandoned(unjudged, alert_of(code)), deadline)
+                        outcome = Some(Err(decode_tls_error(code)))
+            Agreed(session, output):
+                outcome = Some(
+                    send_output(connection, output, deadline)
+                        .map(pure func(_: Void) -> Session: session)
+                        .map_err(handshake_failure)
+                )
+            Failed(_, output):
+                send_last(connection, output, deadline)
+                outcome = Some(Err(HandshakeFailed))
+
+    match outcome:
+        Some(answer): answer
+        None: fault("shake_hands' loop ended without an outcome, which only one ends")
+
+
+-- A server that closes during the handshake has ended it. After a timeout or a cancel the
+-- client closes with no alert: it has sent nothing that being cut short could change.
+private pure func handshake_failure(error: TlsError) -> TlsError:
+    match error:
+        TlsError.Closed: HandshakeFailed
+        _: error
+
+
+private KEY_BYTES: Int = 32
+
+
+private func drawn_entropy() -> Result[Entropy, TlsError]:
+    secret ?= drawn_key()
+    random ?= drawn_key()
+    session_id ?= drawn_key()
+    Ok({ secret = secret, random = random, session_id = session_id })
+
+
+private func drawn_key() -> Result[Bytes32, TlsError]:
+    drawn ?= native_random(KEY_BYTES).map_err(decode_tls_error)
+
+    match bytes32(from_list(drawn)):
+        Some(key): Ok(key)
+        None: fault("tls.random gave another number of bytes than it was asked for")
+
+
+-- The platform's judgement: nothing, or its code for why not.
+private func judge(host: String, claim: Claim, deadline: Duration) -> Result[Void, Int]:
+    chain = claim.chain.fold(
+        from_list([]),
+        pure func(all: Bytes, certificate: Bytes) -> Bytes: all.with_sized(certificate)
+    )
+
+    native_judge(
+        host,
+        chain.to_list(),
+        claim.proof.scheme,
+        claim.proof.signature.to_list(),
+        claim.proof.signed.to_list(),
+        (deadline - elapsed()).to_nanoseconds()
+    )
+
+
+-- `part` after its length in three bytes, as the C side reads a chain.
+private pure func with_sized(all: Bytes, part: Bytes) -> Bytes:
+    count = part.length()
+
+    (
+        all
+            .append_uint8(count.shift_right(16))
+            .append_uint16_be(count.bit_and(0xFFFF))
+        + part
+    )
+
+
+private func send_output(
+    connection: Connection,
+    output: Bytes,
+    deadline: Duration
+) -> Result[Void, TlsError]:
+    if output.is_empty():
+        Ok(void)
+    else:
+        tcp.send(connection, output, deadline - elapsed()).map_err(connection_failure)
+
+
+-- The last bytes that a session sends, whose caller closes the connection next. A server
+-- that has gone needs no last word, so a failure is not told.
+private func send_last(connection: Connection, data: Bytes, deadline: Duration) -> Void:
+    -- Bound because only a Void call can stand alone.
+    sent = send_output(connection, data, deadline)
+    void
+
+
+private func exchanged(
+    connection: Connection,
+    output: Bytes,
+    deadline: Duration
+) -> Result[Bytes, TlsError]:
+    _ ?= send_output(connection, output, deadline)
+    next_bytes(connection, deadline)
+
+
+-- The server's next bytes. The deadline is read first: a receive gives bytes that are
+-- there even with no time left, so a server that keeps sending would otherwise never be
+-- left.
+private func next_bytes(connection: Connection, deadline: Duration) -> Result[Bytes, TlsError]:
+    left = deadline - elapsed()
+
+    if left.to_nanoseconds() == 0:
+        Err(TlsError.TimedOut)
+    else:
+        match tcp.receive(connection, left):
+            Ok(Received.Chunk(data)): Ok(data)
+            -- Only the server's closing message is an end: anyone on the path can close a
+            -- connection.
+            Ok(Received.EndOfInput): Err(TlsError.Closed)
+            Ok(Received.NothingYet): Err(TlsError.TimedOut)
+            Ok(Received.Cancelled): Err(TlsError.Cancelled)
+            Err(error): Err(connection_failure(error))
+
+
+-- A slice is sealed and sent before the next, so a large request is never held twice.
+private SLICE_BYTES: Int = 65_536
+
+
+-- Sends the request, and gives the keys for what the client still owes. A server that
+-- closed before it had read everything may have answered, so that is not told here. The
+-- deadline is read before each slice: a send with no time left still sends what there is
+-- room for, so a large request to a server that keeps reading would pass it.
+private func send_request(
+    session: Session,
+    connection: Connection,
+    request: Bytes,
+    deadline: Duration
+) -> Result[Direction, TlsError]:
+    var keys = session.client
+    var sent = 0
+    var outcome: Result[Void, TlsError] = Ok(void)
+
+    while (
+        outcome
+            .is_ok()
+            .and(sent < request.length())
+    ):
+        end = (sent + SLICE_BYTES).min(request.length())
+        (next, sealed) = sealed_records(keys, APPLICATION_DATA, request.slice(sent, end))
+
+        outcome = if elapsed() < deadline:
+            send_output(connection, sealed, deadline)
+        else:
+            Err(TlsError.TimedOut)
+
+        keys = next
+        sent = end
+
+    match outcome:
+        Ok(_): Ok(keys)
+        Err(TlsError.Closed): Ok(keys)
+        Err(error): Err(error)
+
+
+private FATAL: Int = 2
+
+
+private pure func sealed_alert(keys: Direction, alert: Alert) -> Bytes:
+    content = from_list([])
+        .append_uint8(FATAL)
+        .append_uint8(number(alert))
+
+    sealed_records(keys, ALERT, content)[1]
+
+
+---
+The server's next data after `incoming`, within `timeout` however many arrivals a record
+takes, and what is left after it. Unlike `tcp.receive`, it fails when the time runs out
+or the task is cancelled. It sends nothing: `with_answer` sends the alert of a
+`ServerBroke`.
+---
+func receive(
+    incoming: Incoming,
+    connection: Connection,
+    timeout: Duration
+) -> Result[(Incoming, Received), TlsError]:
+    deadline = elapsed() + timeout
+    var state = incoming
+    var outcome: Option[Result[(Incoming, Received), TlsError]] = None
+
+    while outcome.is_none():
+        match next_data(state):
+            Data(next, content):
+                outcome = Some(Ok((next, Received.Chunk(content))))
+            Ended:
+                outcome = Some(Ok((state, Received.EndOfInput)))
+            Ruined(Broke(alert)):
+                outcome = Some(Err(ServerBroke(alert)))
+            Ruined(Alerted(_)):
+                outcome = Some(Err(TlsError.Closed))
+            NeedsInput(next):
+                match next_bytes(connection, deadline):
+                    Ok(data): state = next.arrived(data)
+                    Err(error): outcome = Some(Err(error))
+
+    match outcome:
+        Some(answer): answer
+        None: fault("receive's loop ended without an outcome, which only one ends")

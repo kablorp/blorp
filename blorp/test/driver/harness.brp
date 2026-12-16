@@ -14,7 +14,9 @@ import:
         find_program
     time: milliseconds
     ../../src/common/cli/usage: EXIT_REJECTED
+    ../../src/common/codegen/links: LinkRequirements, host_system, library_arguments
     ../../src/common/codegen/runtime/audio: AUDIO_LINK_HEADER
+    ../../src/common/codegen/runtime/tls: TLS_LINK_HEADER
     ./binary_cache: binary_cache_root, cached_binary, claim_program_name, prepare_binary_cache
     ./file_access: make_directories, read_file, write_file, kind_of, path_of
     ./reports: positive_allocations, within_ceiling, without_peak_heap
@@ -233,7 +235,8 @@ private LIBRARY_FLAGS: List[String] = ["-lm", "-lpthread"]
 
 -- A C program on an e2e case's far side, such as a peer, or a driver that
 -- starts the program and signals it: `source` built as `name` in
--- `work_directory`, at -O2 with the warnings a program's C is held to.
+-- `work_directory`, at -O2 with the warnings a program's C is held to. It links
+-- what its first line names, as a program's C does.
 func build_c_side(
     c_compiler: CCompiler,
     work_directory: String,
@@ -241,7 +244,15 @@ func build_c_side(
     name: String
 ) -> Result[String, String]:
     executable = work_directory + "/" + name
-    build ?= isolated(c_compiler.path, STRICT_C_FLAGS.concat(["-O2", source, "-o", executable]))
+    libraries ?= required_libraries(source)
+
+    build ?= isolated(
+        c_compiler.path,
+        STRICT_C_FLAGS
+            .concat(["-O2", source, "-o", executable])
+            .concat(libraries)
+    )
+
     _ ?= run_expecting("${name}'s build", build, COMPILATION_TIMEOUT_MS, 0)
     Ok(executable)
 
@@ -252,41 +263,55 @@ private pure func mode_definition(mode: NativeMode) -> String:
         StrictNative: "-DBLORP_MEMORY_DIAGNOSTICS=1"
 
 
-func platform_audio_link_flags() -> Result[List[String], String]:
-    uname ?= find_program("uname").map_err(pure func(error) -> String: "uname: ${error}")
-    invocation ?= isolated("${uname}", ["-s"])
-    ran ?= run_expecting("uname -s", invocation, COMPILATION_TIMEOUT_MS, 0)
-
-    if ran.stdout.starts_with("Darwin"):
-        Ok(["-framework", "AudioToolbox"])
-    else if ran.stdout.starts_with("Linux"):
-        Ok(["-ldl"])
-    else:
-        Ok([])
+-- What generated C says it needs, in its first lines: the emitter writes one for each
+-- of the program's LinkRequirements, in this order.
+private pure func stated_requirements(generated: String) -> LinkRequirements:
+    {
+        audio = generated.starts_with(AUDIO_LINK_HEADER),
+        tls = generated
+            .starts_with(TLS_LINK_HEADER)
+            .or(generated.starts_with(AUDIO_LINK_HEADER + TLS_LINK_HEADER))
+    }
 
 
--- The C file at `source` linked to `output` as `mode`'s binary.
+-- What the generated C at `source` needs linked on this host, as `blorp run` links it.
+func required_libraries(source: String) -> Result[List[String], String]:
+    generated ?= read_file(source)
+    Ok(library_arguments(host_system(), stated_requirements(generated)))
+
+
+func platform_audio_link_flags() -> List[String]:
+    library_arguments(host_system(), { audio = True, tls = False })
+
+
+-- The C file at `source` linked to `output` as `mode`'s binary, with each of
+-- `headers` read before it.
 private func link_fixture(
     c_compiler: CCompiler,
+    headers: List[String],
     source: String,
     output: String,
     mode: NativeMode
 ) -> Result[Void, String]:
-    generated ?= read_file(source)
-
-    extra_links ?= if generated.starts_with(AUDIO_LINK_HEADER):
-        platform_audio_link_flags()
-    else:
-        Ok([])
+    libraries ?= required_libraries(source)
 
     link ?= isolated(
         c_compiler.path,
         COMPILE_FLAGS
             .append(c_compiler.stack_probe)
             .append(mode_definition(mode))
+            .concat(
+                headers.fold(
+                    [],
+                    pure func(flags: List[String], header: String) -> List[String]: flags.concat([
+                        "-include",
+                        header
+                    ])
+                )
+            )
             .concat([source, "-o", output])
             .concat(LIBRARY_FLAGS)
-            .concat(extra_links)
+            .concat(libraries)
     )
 
     linked ?= run_expecting(output + ".link", link, COMPILATION_TIMEOUT_MS, 0)
@@ -595,6 +620,33 @@ func build_program(
     work_directory: String,
     program: Program
 ) -> Result[ProgramBinaries, String]:
+    build_program_behind([], compiler, c_compiler, work_directory, program)
+
+
+-- The contents of every file at `paths`, one after the other.
+private func texts_of(paths: List[String]) -> Result[String, String]:
+    var joined: Result[String, String] = Ok("")
+
+    for path in paths:
+        match joined:
+            Ok(before):
+                joined = read_file(path).map(pure func(text: String) -> String: before + text)
+            Err(_):
+                void
+
+    joined
+
+
+-- As `build_program`, with each of `headers` read before the program's C: a
+-- test's stand-in for a call of the system's. A header that another includes is
+-- named as well, so that a change to it links again.
+func build_program_behind(
+    headers: List[String],
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String,
+    program: Program
+) -> Result[ProgramBinaries, String]:
     root ?= binary_cache_root()
     _ ?= claim_program_name(root, program.name)
     prefix = work_directory + "/" + program.name
@@ -608,19 +660,31 @@ func build_program(
 
     _ ?= within_ceiling("compile allocations", allocations, program.ceiling.allocations)
 
-    source ?= read_file(prefix + ".c")
+    source ?= texts_of(headers.append(prefix + ".c"))
     binaries ?= program_binaries(program.name)
 
     _ ?= cached_binary(
         binaries.normal,
         source,
-        func(output: String): link_fixture(c_compiler, prefix + ".c", output, NormalNative)
+        func(output: String): link_fixture(
+            c_compiler,
+            headers,
+            prefix + ".c",
+            output,
+            NormalNative
+        )
     )
 
     _ ?= cached_binary(
         binaries.strict,
         source,
-        func(output: String): link_fixture(c_compiler, prefix + ".c", output, StrictNative)
+        func(output: String): link_fixture(
+            c_compiler,
+            headers,
+            prefix + ".c",
+            output,
+            StrictNative
+        )
     )
 
     Ok(binaries)
@@ -633,7 +697,12 @@ func verify_program(
     program: Program
 ) -> Result[Void, String]:
     binaries ?= build_program(compiler, c_compiler, work_directory, program)
-    run_all(binaries, program.runs, run_fixture)
+    run_program(binaries, program.runs)
+
+
+-- Each run on both binaries, until one fails.
+func run_program(binaries: ProgramBinaries, runs: List[NativeRun]) -> Result[Void, String]:
+    run_all(binaries, runs, run_fixture)
 
 
 -- The ways to declare a program's runs. `once` is a program with one run and

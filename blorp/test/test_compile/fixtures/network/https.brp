@@ -1,0 +1,376 @@
+-- network/http_client's https e2e program (test/test_compile/https.brp). Its first
+-- argument is what to do, and the rest are URLs or the ports of tls_peer.c's servers, in
+-- its order. Each case prints a line: what the client got, or its error's text.
+import:
+    bytes: Bytes, String methods
+    console/output: print
+    files/list: list_directory
+    first: First(Finished, Timeout)
+    int64: Int methods
+    list: List methods, repeat
+    network/http: Field, GET, POST, to_fields
+    network/http_client as http: HttpError, HttpRequest, HttpResponse, http_request
+    option: Option methods
+    path: to_path
+    string: String methods
+    time: Duration, elapsed, milliseconds, seconds, sleep
+    url: Url, to_url
+
+
+-- Long enough for a busy machine, so that a case which meets it has hung.
+private PATIENCE: Duration = seconds(20)
+-- How long a fetch that must be left at its deadline is given, and how late it may end:
+-- less than tls_peer.c's servers wait and trusting.h's slow judging takes, which a fetch
+-- that ignored its deadline would meet.
+private SHORT: Duration = milliseconds(400)
+private LATEST: Duration = milliseconds(2500)
+
+-- Bodies longer than this are reported by length alone.
+private LONGEST_PREVIEW: Int = 80
+
+
+record Ports {
+    plain: String,
+    trusted: String,
+    loopback6: String,
+    wrong_name: String,
+    expired: String,
+    stranger: String,
+    slow: String,
+    dripped: String,
+    silent: String,
+    rsa: String,
+    chained: String,
+    enciphers: String,
+    thief: String,
+    breaks: String
+}
+
+
+private pure func ports_of(arguments: List[String]) -> Option[Ports]:
+    match arguments:
+        [plain, trusted, loopback6, wrong_name, expired, stranger, slow, dripped, silent, rsa, chained, enciphers, thief, breaks]:
+            Some({
+                plain = plain,
+                trusted = trusted,
+                loopback6 = loopback6,
+                wrong_name = wrong_name,
+                expired = expired,
+                stranger = stranger,
+                slow = slow,
+                dripped = dripped,
+                silent = silent,
+                rsa = rsa,
+                chained = chained,
+                enciphers = enciphers,
+                thief = thief,
+                breaks = breaks
+            })
+        _:
+            None
+
+
+private pure func shown(result: Result[HttpResponse, HttpError]) -> String:
+    match result:
+        Ok(response): "${response.status}, ${preview(response.body)}"
+        Err(error): "failed: ${error}"
+
+
+private pure func preview(body: Bytes) -> String:
+    if body.length() > LONGEST_PREVIEW:
+        "${body.length()} bytes"
+    else:
+        body
+            .to_text()
+            .get_or("not text")
+
+
+private func fetched(text: String, timeout: Duration) -> Result[HttpResponse, HttpError]:
+    match text.to_url():
+        Ok(url): http.send({ http_request(GET, url) | timeout = timeout })
+        Err(_): Err(HttpError.InvalidUrl)
+
+
+-- `count` digits, which /count reads in their order.
+private pure func digits(count: Int) -> Bytes:
+    repeat("0123456789", count / 10)
+        .join("")
+        .to_bytes()
+
+
+private func report(label: String, text: String) -> Void:
+    print("${label}: ${shown(fetched(text, PATIENCE))}")
+
+
+-- A fetch that must end at its deadline, however much the server sends.
+private func report_deadline(label: String, text: String) -> Void:
+    report_timed(label, func(): fetched(text, SHORT))
+
+
+-- An upload that must end at its deadline, however little of it the server reads.
+private func report_upload_deadline(label: String, text: String, count: Int) -> Void:
+    match text.to_url():
+        Ok(url):
+            request: HttpRequest = { http_request(POST, url) |
+                body = digits(count),
+                timeout = SHORT
+            }
+
+            report_timed(label, func(): http.send(request))
+        Err(_):
+            print("${label}: not a URL")
+
+
+private func report_timed(
+    label: String,
+    attempt: scoped () -> Result[HttpResponse, HttpError]
+) -> Void:
+    started = elapsed()
+    outcome = attempt()
+    took = elapsed() - started
+
+    when = if took < SHORT:
+        "early"
+    else if took < LATEST:
+        "on time"
+    else:
+        "late"
+
+    print("${label}: ${shown(outcome)}, ${when}")
+
+
+private func report_following(label: String, text: String) -> Void:
+    secrets = to_fields([
+        ("authorization", "Bearer secret"),
+        ("cookie", "session=secret"),
+        ("accept", "text/html")
+    ])
+
+    match text.to_url():
+        Ok(url):
+            request: HttpRequest = { http_request(GET, url) |
+                fields = secrets.get_or([]),
+                timeout = PATIENCE
+            }
+
+            print("${label}: ${shown(http.send_following(request, 10))}")
+        Err(_):
+            print("${label}: not a URL")
+
+
+-- A fetch that is cancelled while it waits for more. It prints what it got itself, since
+-- `first:` drops what a cancelled branch returns, and a cancel does not reach a print.
+private func report_cancelled(label: String, text: String) -> Void:
+    ended = first:
+        sleep(SHORT)
+        report(label, text)
+
+    if ended != Finished(void):
+        print("${label}: no branch finished")
+
+
+private func report_post(label: String, text: String, count: Int) -> Void:
+    match text.to_url():
+        Ok(url):
+            request: HttpRequest = { http_request(POST, url) |
+                body = digits(count),
+                timeout = PATIENCE
+            }
+
+            print("${label}: ${shown(http.send_following(request, 10))}")
+        Err(_):
+            print("${label}: not a URL")
+
+
+private func run_cases(ports: Ports) -> Void:
+    trusted = "https://localhost:${ports.trusted}"
+
+    report("content-length", "${trusted}/length")
+    report("until the closing message", "${trusted}/until-close")
+    report("closed without the closing message", "${trusted}/cut")
+    report("the closing message that a client owes", "${trusted}/last-word")
+    report("a record altered on its way", "${trusted}/altered")
+    report("a server that gives up", "${trusted}/gives-up")
+    report("a name is sent", "${trusted}/name")
+    report("a name in upper case", "https://LOCALHOST:${ports.trusted}/name")
+    report("a name with a trailing dot", "https://localhost.:${ports.trusted}/name")
+    report("a name with two", "https://localhost..:${ports.trusted}/name")
+    report("an address is not sent as a name", "https://127.0.0.1:${ports.trusted}/name")
+    report("an IPv6 address in brackets", "https://[::1]:${ports.loopback6}/name")
+    report("an address in octal", "https://127.0.0.010:${ports.trusted}/name")
+    report("a bracket that holds no address", "https://[v1.localhost]:${ports.trusted}/name")
+
+    report("another host's certificate", "https://localhost:${ports.wrong_name}/length")
+    report("another address's certificate", "https://127.0.0.1:${ports.wrong_name}/length")
+    report("an expired certificate", "https://localhost:${ports.expired}/length")
+    report("a certificate of an unknown root", "https://localhost:${ports.stranger}/length")
+    report("an RSA key", "https://localhost:${ports.rsa}/length")
+    report("a certificate for the name, at the address", "https://127.0.0.1:${ports.rsa}/length")
+    report("a chain with more than it needs", "https://localhost:${ports.chained}/length")
+    report("a key that may not sign", "https://localhost:${ports.enciphers}/length")
+    report("a certificate without its key", "https://localhost:${ports.thief}/length")
+    report("a handshake that ends wrong", "https://localhost:${ports.breaks}/length")
+    report("a server without TLS", "https://localhost:${ports.plain}/length")
+    report_deadline("no answer to the handshake", "https://localhost:${ports.silent}/length")
+
+    report_deadline(
+        "a handshake sent a byte at a time",
+        "https://localhost:${ports.dripped}/length"
+    )
+
+    report_deadline("a judging that takes too long", "https://localhost:${ports.slow}/length")
+    report_deadline("a record sent a byte at a time", "${trusted}/drip")
+    report_deadline("alerts faster than they are read", "${trusted}/flood")
+    report_upload_deadline("a request that is never read", "${trusted}/unread", 8_000_000)
+    report_upload_deadline("a request that is read slowly", "${trusted}/slowly", 8_000_000)
+    -- At -O0 it takes over three times the deadline to seal.
+    report_upload_deadline("a request that is read at once", "${trusted}/count", 8_000_000)
+    report_cancelled("cancelled in content that ends at the close", "${trusted}/held")
+
+    report_following("http to https", "http://localhost:${ports.plain}/to-https")
+    report_following("https to the same origin", "${trusted}/same")
+    report_following("https to another origin", "${trusted}/elsewhere")
+    report_following("https to http is not followed", "${trusted}/to-http")
+    report_following("http to a refused certificate", "http://localhost:${ports.plain}/to-refused")
+    report_following("https to a refused certificate", "${trusted}/to-refused")
+    report_post("a POST sent on to a refused certificate", "${trusted}/post-to-refused", 20)
+
+    report_post("a request of several slices", "${trusted}/count", 200_000)
+    report_post("answered before its content was read", "${trusted}/early", 2_000_000)
+    report_post("answered with a length, then reset", "${trusted}/reset-413", 8_000_000)
+    report_post("answered until close, then reset", "${trusted}/reset-until-close", 8_000_000)
+    report_post("closed in the middle of the request", "${trusted}/stop", 8_000_000)
+
+
+-- ---- many at once ----------------------------------------------------------------------
+
+private FETCHES: Int = 200
+-- Less than trusting.h's slow judging, and long enough for most handshakes to reach it.
+private LEFT_DURING_THE_JUDGING: Duration = milliseconds(2000)
+-- The abandoned judgings end, and the pool's helpers retire, within this.
+private SETTLE_STEPS: Int = 100
+private SETTLE_STEP: Duration = milliseconds(100)
+
+
+-- What a fetch of the load is meant to meet, and what it says when it does.
+private union Meets:
+    OwnAnswer
+    RefusedCertificate
+    CancelledInItsJudging
+    DeadlineInItsJudging
+
+
+private pure func meets(index: Int) -> Meets:
+    match index % 5:
+        2: RefusedCertificate
+        3: CancelledInItsJudging
+        4: DeadlineInItsJudging
+        _: OwnAnswer
+
+
+-- "" when the fetch met what it should, or what it met instead.
+private func fetch_one(ports: Ports, index: Int) -> String:
+    match meets(index):
+        OwnAnswer:
+            number = "fetch-${index}"
+            answer = shown(fetched("https://localhost:${ports.trusted}/number/${number}", PATIENCE))
+            told_unless(answer == "200 OK, ${number}", index, answer)
+        RefusedCertificate:
+            port = [ports.wrong_name, ports.expired, ports.stranger]
+                .get(index % 3)
+                .get_or("")
+
+            outcome = fetched("https://localhost:${port}/length", PATIENCE)
+
+            refused = match outcome:
+                Err(HttpError.CertificateRefused(_)): True
+                _: False
+
+            told_unless(refused, index, shown(outcome))
+        CancelledInItsJudging:
+            outcome = first:
+                give_up()
+                shown(fetched("https://localhost:${ports.slow}/length", PATIENCE))
+
+            told_unless(outcome == Finished("gave up"), index, "the fetch was not cancelled")
+        DeadlineInItsJudging:
+            outcome = fetched("https://localhost:${ports.slow}/length", LEFT_DURING_THE_JUDGING)
+
+            left_in_time = match outcome:
+                Err(HttpError.TimedOut): True
+                _: False
+
+            told_unless(left_in_time, index, shown(outcome))
+
+
+private func give_up() -> String:
+    sleep(LEFT_DURING_THE_JUDGING)
+    "gave up"
+
+
+private pure func told_unless(right: Bool, index: Int, met: String) -> String:
+    if right:
+        ""
+    else:
+        "fetch ${index} met ${met}"
+
+
+-- The descriptors this process holds. The listing's own is among them each time.
+private func open_descriptors() -> Int:
+    match "/dev/fd".to_path():
+        Ok(path):
+            match list_directory(path):
+                Ok(entries): entries.length()
+                Err(_): -1
+        Err(_):
+            -1
+
+
+private func run_load(ports: Ports) -> Void:
+    -- macOS keeps two sockets of its own for a process's lookups, from the first on. This
+    -- fetch is without TLS, so that a descriptor of a session's still counts.
+    report("looked up once", "http://localhost:${ports.plain}/length")
+    before = open_descriptors()
+    started = elapsed()
+
+    wrong = repeat(0, FETCHES)
+        .enumerate()
+        .map(pure func(pair: (Int, Int)) -> Int: pair[0])
+        .concurrently(FETCHES)
+        .map(func(index: Int) -> String: fetch_one(ports, index))
+        .filter(pure func(told: String) -> Bool: told != "")
+
+    together = elapsed() - started < seconds(15)
+    var left = open_descriptors()
+
+    for step in 0..SETTLE_STEPS:
+        if left != before:
+            sleep(SETTLE_STEP)
+            left = open_descriptors()
+
+    print("${FETCHES} fetches at once, ${wrong.length()} of them wrong ${wrong.join("; ")}")
+    print("all at once: ${together}; descriptors left open: ${left - before}")
+
+
+func main(arguments: List[String]) -> Int:
+    allow Clock, Console, FileRead, Network:
+        rest = arguments.drop(2)
+
+        match (arguments.get(1), ports_of(rest)):
+            (Some("cases"), Some(ports)):
+                run_cases(ports)
+                0
+            (Some("load"), Some(ports)):
+                run_load(ports)
+                0
+            (Some("own-trust"), Some(ports)):
+                report("by name", "https://localhost:${ports.trusted}/length")
+                report("by address", "https://127.0.0.1:${ports.trusted}/length")
+                0
+            (Some("fetch"), _):
+                for text in rest:
+                    print(shown(fetched(text, PATIENCE)))
+
+                0
+            _:
+                2

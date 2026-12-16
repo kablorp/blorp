@@ -90,7 +90,7 @@ import:
         LiteralPattern(ExactBytes, ExactInt),
         Span,
         compiler_span,
-        SystemOperation(ClockElapsed, DnsLookup, TerminationWait),
+        SystemOperation(ClockElapsed, DnsLookup, TerminationWait, TlsJudge),
         AudioDirectOperation(AudioPushFrames),
         AudioOperation(OpenOutput, IsConnected, WaitOutput, DirectAudio)
     ../../utils/results: translated_list
@@ -112,6 +112,7 @@ import:
             FunctionConstant
         ),
         constant_values
+    ../links: LinkRequirements
     ../lower/lower as lower: ValueId, LoopTarget
     ../own/own as own:
         OwnedArgument(UnmanagedArgument, BorrowedArgument, ConsumedArgument),
@@ -235,6 +236,7 @@ import:
         THREAD_SIMULATION_RUNTIME,
         THREAD_STACK_RUNTIME,
         THREAD_START_RUNTIME
+    ../runtime/tls: TLS_LINK_HEADER
     ../specialize/specialize as specialized:
         CallTarget(
             UserFunction,
@@ -5038,7 +5040,8 @@ private fixed record RuntimeRequirements {
     fibers: Bool,
     clock_origin: Bool,
     termination_handler: Bool,
-    name_lookup: Bool,
+    own_threads: Bool,
+    secure_sessions: Bool,
     range_splitter: Bool,
     simulates: Bool,
     accepts_connections: Bool,
@@ -5102,7 +5105,8 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
             ),
         clock_origin = False,
         termination_handler = False,
-        name_lookup = False,
+        own_threads = False,
+        secure_sessions = False,
         range_splitter = inventory.pool_jobs.any(pure func(job: PoolJob) -> Bool:
             match job:
                 MapJob(_) | FilterJob(_, _): True
@@ -5207,7 +5211,14 @@ private pure func runtime_requirements(inventory: ProgramInventory) -> RuntimeRe
                 requirements = { requirements | string_types = True, termination_handler = True }
             -- A lookup starts a thread of its own, with the runtime's stack rule.
             SystemCall(DnsLookup, _):
-                requirements = { requirements | string_types = True, name_lookup = True }
+                requirements = { requirements | string_types = True, own_threads = True }
+            -- So does a TLS session's certificate check.
+            SystemCall(TlsJudge, _):
+                requirements = { requirements |
+                    string_types = True,
+                    own_threads = True,
+                    secure_sessions = True
+                }
             -- Shared system helpers name String storage even when the selected
             -- operation has only Int or byte-list parameters and results.
             SystemCall(_, _):
@@ -6548,7 +6559,7 @@ private pure func program_finish_definition(list_types: Bool) -> String:
 
 record EmittedProgram {
     c_source: String,
-    uses_audio: Bool
+    links: LinkRequirements
 }
 
 
@@ -6615,12 +6626,20 @@ pure func emit_program(
         .or(requirements.string_error_output)
         .or(requirements.audio_output)
 
-    var fragments: List[String] = if requirements.audio_output:
-        [AUDIO_LINK_HEADER, PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
-    else if needs_posix:
-        [PROCESS_POSIX_PRELUDE, MEMORY_RUNTIME, prelude]
-    else:
-        [MEMORY_RUNTIME, prelude]
+    var fragments: List[String] = []
+
+    if requirements.audio_output:
+        fragments = fragments.append(AUDIO_LINK_HEADER)
+
+    if requirements.secure_sessions:
+        fragments = fragments.append(TLS_LINK_HEADER)
+
+    if needs_posix:
+        fragments = fragments.append(PROCESS_POSIX_PRELUDE)
+
+    fragments = fragments
+        .append(MEMORY_RUNTIME)
+        .append(prelude)
 
     needs_allocation_headers: Bool = match (
         lists
@@ -6644,12 +6663,12 @@ pure func emit_program(
     -- One stack rule and pause for the pool's threads and the fibers.
     if requirements.thread_pool.or(requirements.fibers):
         fragments = fragments.append(THREAD_RUNTIME)
-    else if requirements.name_lookup:
+    else if requirements.own_threads:
         -- Only the stack rule, without the pause that nothing here spins with.
         fragments = fragments.append(THREAD_STACK_RUNTIME)
 
-    -- The blocking pool's helpers and a lookup's thread start the same way.
-    if requirements.fibers.or(requirements.name_lookup):
+    -- The blocking pool's helpers and such a thread start the same way.
+    if requirements.fibers.or(requirements.own_threads):
         fragments = fragments.append(THREAD_START_RUNTIME)
 
     -- blorp_simulate raises the depth that a simulating program's joins test.
@@ -7065,4 +7084,7 @@ pure func emit_program(
                         SuccessfulExit:
                             "${prefix}(void)${name}(blorp_arguments);blorp_list_drop_${suffix}(blorp_arguments);return blorp_program_finish(0);}\n"
 
-            Ok({ c_source = wrapper, uses_audio = requirements.audio_output })
+            Ok({
+                c_source = wrapper,
+                links = { audio = requirements.audio_output, tls = requirements.secure_sessions }
+            })

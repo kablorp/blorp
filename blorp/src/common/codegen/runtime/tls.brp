@@ -1,0 +1,278 @@
+-- The C half of network/_tls.brp (TLS_PLAN.md): what a TLS client asks of its platform,
+-- which is randomness and a judge of the server. Everything else is Blorp's.
+--
+-- A native reports a failure as an Int code that the module decodes: a kind it names has
+-- the positive code below, and a certificate refused for any other reason keeps
+-- Security's own number, which is negative.
+
+
+import:
+    ./list: list_root_allocation
+
+
+-- What a program with HTTPS links on macOS, as audio.brp's.
+TLS_LINK_HEADER: String = "/* blorp-link-macos: -framework Security -framework CoreFoundation */\n"
+
+
+-- The codes that a judging's job fails it with, as a lookup's (dns.brp): OutOfResources
+-- when no helper could start it, and Cancelled when a cancel withdrew it before a helper
+-- took it.
+TLS_NOT_STARTED: String = "BLORP_TLS_OUT_OF_RESOURCES"
+TLS_WITHDRAWN: String = "BLORP_TLS_CANCELLED"
+
+
+-- After the fs helpers, whose codes it uses, the process helpers, whose fork lock and
+-- private descriptors its pipe takes, the clock's deadline and the readable wait, and
+-- the thread's start. Only a program that fetches emits it, and on macOS it then links
+-- Security and CoreFoundation. On another platform `available` fails, so the rest is
+-- never reached.
+--
+-- Security asks a system service that takes no timeout and could stall. So the judging
+-- runs as a lookup does (dns_lookup_runtime): a detached thread and its waiter share a
+-- record that the last to leave frees, and the thread leaves before it closes the pipe,
+-- so a waiter that the close wakes may read the verdict.
+pure func tls_runtime(byte_list_type: String) -> String:
+    |
+    |enum {
+    |BLORP_TLS_UNAVAILABLE=1,BLORP_TLS_TIMED_OUT=2,BLORP_TLS_CANCELLED=3,BLORP_TLS_OUT_OF_RESOURCES=4,
+    |/* The server has not shown that it holds the certificate's key. */
+    |BLORP_TLS_UNPROVEN=5,
+    |/* Why a certificate was refused. */
+    |BLORP_TLS_EXPIRED=6,BLORP_TLS_WRONG_NAME=7,BLORP_TLS_REVOKED=8,BLORP_TLS_UNTRUSTED=9,BLORP_TLS_UNUSABLE=10
+    |};
+    |#if defined(__APPLE__)
+    |#include <CoreFoundation/CoreFoundation.h>
+    |#include <Security/SecCertificate.h>
+    |#include <Security/SecCertificateOIDs.h>
+    |#include <Security/SecItem.h>
+    |#include <Security/SecKey.h>
+    |#include <Security/SecPolicy.h>
+    |#include <Security/SecTrust.h>
+    |#include <stdatomic.h>
+    |#include <sys/random.h>
+    |enum {BLORP_TLS_JUDGINGS_MOST=256};
+    |uint8_t blorp_tls_available(int64_t *error){
+    |(void)error;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |/* `count` bytes from the operating system, at most the 256 that getentropy gives. */
+    |uint8_t blorp_tls_random(int64_t count,${byte_list_type} *bytes,int64_t *error){
+    |${list_root_allocation(byte_list_type, "result", "(size_t)count")}
+    |if(getentropy(result->values,(size_t)count)!=0){
+    |(void)fprintf(stderr,"blorp: tls runtime defect: no randomness: %s\n",strerror(errno));
+    |abort();
+    |}
+    |(void)error;
+    |result->length=count;
+    |*bytes=result;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |/* What the server claims. Its parts are copies, since the waiter may leave before the thread has read them. */
+    |struct blorp_tls_judging{
+    |    atomic_int holders;    /* the thread and its waiter; the last to leave frees it */
+    |    int finished;          /* the write end of the waiter's pipe */
+    |    int64_t verdict;       /* 0 or the code of a refusal, valid only once the thread has left */
+    |    int64_t scheme;        /* how the server signed (RFC 8446, section 4.2.3) */
+    |    CFStringRef host;
+    |    CFDataRef chain;       /* each certificate after its length in three bytes, the server's own first */
+    |    CFDataRef content,signature;
+    |};
+    |/* Judgings whose thread is still inside Security, abandoned ones included, so a service that stalls cannot pile up
+    |   threads. */
+    |static atomic_int blorp_tls_judging_now;
+    |static void blorp_tls_release(CFTypeRef object){
+    |if(object!=NULL)CFRelease(object);
+    |}
+    |static void blorp_tls_leave(struct blorp_tls_judging *judging){
+    |if(atomic_fetch_sub_explicit(&judging->holders,1,memory_order_acq_rel)!=1)return;
+    |blorp_tls_release(judging->host);
+    |blorp_tls_release(judging->chain);
+    |blorp_tls_release(judging->content);
+    |blorp_tls_release(judging->signature);
+    |free(judging);
+    |}
+    |/* The chain's certificates, or NULL when one of them cannot be read. */
+    |static CFArrayRef blorp_tls_certificates(CFDataRef chain){
+    |CFMutableArrayRef certificates=CFArrayCreateMutable(NULL,0,&kCFTypeArrayCallBacks);
+    |const UInt8 *bytes=CFDataGetBytePtr(chain);
+    |CFIndex left=CFDataGetLength(chain);
+    |while(left>0){
+    |const CFIndex length=left<3?left:(CFIndex)bytes[0]<<16|(CFIndex)bytes[1]<<8|bytes[2];
+    |CFDataRef data=length>left-3?NULL:CFDataCreate(NULL,bytes+3,length);
+    |SecCertificateRef certificate=data==NULL?NULL:SecCertificateCreateWithData(NULL,data);
+    |blorp_tls_release(data);
+    |if(certificate==NULL){CFRelease(certificates);return NULL;}
+    |CFArrayAppendValue(certificates,certificate);
+    |CFRelease(certificate);
+    |bytes+=3+length;
+    |left-=3+length;
+    |}
+    |return certificates;
+    |}
+    |/* Security's reason for a refusal, as a code. */
+    |static int64_t blorp_tls_refusal(CFErrorRef error){
+    |const CFIndex reason=error==NULL?0:CFErrorGetCode(error);
+    |switch(reason){
+    |case errSecCertificateExpired:case errSecCertificateNotValidYet:return BLORP_TLS_EXPIRED;
+    |case errSecHostNameMismatch:return BLORP_TLS_WRONG_NAME;
+    |case errSecCertificateRevoked:return BLORP_TLS_REVOKED;
+    |/* The second is a chain with an issuer missing. */
+    |case errSecNotTrusted:case errSecCreateChainFailed:return BLORP_TLS_UNTRUSTED;
+    |default:return reason<0?reason:errSecInternalError;
+    |}
+    |}
+    |/* Whether the certificate's key may sign a handshake (RFC 8446, section 4.4.2.2): its key usage says so, or it has none.
+    |   Security accepts a server's certificate whose usage leaves that out. It gives 0 for a certificate that has none, and
+    |   also for a usage that is not critical and allows nothing, which so passes: RFC 5280, section 4.2.1.3, forbids an
+    |   authority to issue one. */
+    |static int blorp_tls_may_sign(SecCertificateRef certificate){
+    |const void *wanted=kSecOIDKeyUsage;
+    |CFArrayRef keys=CFArrayCreate(NULL,&wanted,1,&kCFTypeArrayCallBacks);
+    |CFDictionaryRef values=SecCertificateCopyValues(certificate,keys,NULL);
+    |CFRelease(keys);
+    |if(values==NULL)return 0;
+    |int may=0;
+    |CFDictionaryRef usage=CFDictionaryGetValue(values,kSecOIDKeyUsage);
+    |CFNumberRef number=usage==NULL?NULL:CFDictionaryGetValue(usage,kSecPropertyKeyValue);
+    |if(number!=NULL){
+    |int64_t bits=0;
+    |may=CFGetTypeID(number)==CFNumberGetTypeID()&&CFNumberGetValue(number,kCFNumberSInt64Type,&bits)
+    |    &&(bits==kSecKeyUsageUnspecified||(bits&kSecKeyUsageDigitalSignature)!=0);
+    |}
+    |CFRelease(values);
+    |return may;
+    |}
+    |/* Whether the holder of `key` signed the content by the claim's scheme. The scheme names the key's type and, for ECDSA, its
+    |   curve, which SecKeyVerifySignature does not compare. */
+    |static int blorp_tls_is_proven(SecKeyRef key,const struct blorp_tls_judging *judging){
+    |SecKeyAlgorithm algorithm=NULL;
+    |int64_t curve_bits=0;
+    |switch(judging->scheme){
+    |case 0x0403:algorithm=kSecKeyAlgorithmECDSASignatureMessageX962SHA256;curve_bits=256;break;
+    |case 0x0503:algorithm=kSecKeyAlgorithmECDSASignatureMessageX962SHA384;curve_bits=384;break;
+    |case 0x0804:algorithm=kSecKeyAlgorithmRSASignatureMessagePSSSHA256;break;
+    |case 0x0805:algorithm=kSecKeyAlgorithmRSASignatureMessagePSSSHA384;break;
+    |case 0x0806:algorithm=kSecKeyAlgorithmRSASignatureMessagePSSSHA512;break;
+    |default:return 0;
+    |}
+    |CFDictionaryRef attributes=SecKeyCopyAttributes(key);
+    |if(attributes==NULL)return 0;
+    |CFStringRef type=CFDictionaryGetValue(attributes,kSecAttrKeyType);
+    |CFNumberRef size=CFDictionaryGetValue(attributes,kSecAttrKeySizeInBits);
+    |int64_t bits=0;
+    |const int fits=type!=NULL&&size!=NULL&&CFNumberGetValue(size,kCFNumberSInt64Type,&bits)&&(curve_bits==0?CFEqual(type,kSecAttrKeyTypeRSA):CFEqual(type,kSecAttrKeyTypeECSECPrimeRandom)&&bits==curve_bits);
+    |CFRelease(attributes);
+    |return fits&&SecKeyVerifySignature(key,algorithm,judging->content,judging->signature,NULL);
+    |}
+    |/* Judges the chain by what this machine trusts, for the claim's host, which may be an address. A policy with no name
+    |   checks none, so a host that cannot be one is refused. It never fetches: a fetch would be a wait with no deadline, and
+    |   would tell a third party what the program visits. The proof is checked with the key of the trust that passed. */
+    |static int64_t blorp_tls_verdict(const struct blorp_tls_judging *judging){
+    |if(judging->host==NULL)return BLORP_TLS_WRONG_NAME;
+    |CFArrayRef certificates=blorp_tls_certificates(judging->chain);
+    |SecPolicyRef policy=SecPolicyCreateSSL(true,judging->host);
+    |SecTrustRef trust=NULL;
+    |CFErrorRef error=NULL;
+    |int64_t verdict=BLORP_TLS_UNUSABLE;
+    |if(certificates!=NULL&&CFArrayGetCount(certificates)>0&&policy!=NULL
+    |    &&SecTrustCreateWithCertificates(certificates,policy,&trust)==errSecSuccess
+    |    &&SecTrustSetNetworkFetchAllowed(trust,false)==errSecSuccess){
+    |if(!SecTrustEvaluateWithError(trust,&error)){
+    |verdict=blorp_tls_refusal(error);
+    |}else if(blorp_tls_may_sign((SecCertificateRef)(uintptr_t)CFArrayGetValueAtIndex(certificates,0))){
+    |SecKeyRef key=SecTrustCopyKey(trust);
+    |verdict=key!=NULL&&blorp_tls_is_proven(key,judging)?0:BLORP_TLS_UNPROVEN;
+    |blorp_tls_release(key);
+    |}
+    |}
+    |blorp_tls_release(error);
+    |blorp_tls_release(trust);
+    |blorp_tls_release(policy);
+    |blorp_tls_release(certificates);
+    |return verdict;
+    |}
+    |static void *blorp_tls_judging_run(void *argument){
+    |struct blorp_tls_judging *const judging=argument;
+    |judging->verdict=blorp_tls_verdict(judging);
+    |atomic_fetch_sub_explicit(&blorp_tls_judging_now,1,memory_order_relaxed);
+    |const int finished=judging->finished;
+    |blorp_tls_leave(judging);
+    |(void)close(finished);
+    |return NULL;
+    |}
+    |static CFDataRef blorp_tls_copied(const ${byte_list_type} bytes){
+    |return CFDataCreate(NULL,bytes->values,(CFIndex)bytes->length);
+    |}
+    |/* Starts the judging of a claim: its record, with the pipe's read end in `readable`; or NULL, with nothing left behind,
+    |   when it cannot start. */
+    |static struct blorp_tls_judging *blorp_tls_judging_start(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int *readable){
+    |int ends[2]={-1,-1};
+    |struct blorp_tls_judging *judging=NULL;
+    |const int placed=atomic_fetch_add_explicit(&blorp_tls_judging_now,1,memory_order_relaxed)<BLORP_TLS_JUDGINGS_MOST;
+    |if(placed&&blorp_process_pipe(ends)==0)judging=calloc(1,sizeof *judging);
+    |if(judging!=NULL){
+    |atomic_init(&judging->holders,1);
+    |judging->finished=ends[1];
+    |judging->scheme=scheme;
+    |judging->host=memchr(host->bytes,0,(size_t)host->length)!=NULL?NULL:CFStringCreateWithBytes(NULL,(const UInt8 *)host->bytes,(CFIndex)host->length,kCFStringEncodingASCII,false);
+    |judging->chain=blorp_tls_copied(chain);
+    |judging->signature=blorp_tls_copied(signature);
+    |judging->content=blorp_tls_copied(content);
+    |const int copied=judging->chain!=NULL&&judging->signature!=NULL&&judging->content!=NULL;
+    |const char *step;
+    |atomic_fetch_add_explicit(&judging->holders,1,memory_order_relaxed);
+    |if(copied&&blorp_thread_start(blorp_tls_judging_run,judging,&step)==0){
+    |*readable=ends[0];
+    |return judging;
+    |}
+    |atomic_fetch_sub_explicit(&judging->holders,1,memory_order_relaxed);
+    |blorp_tls_leave(judging);
+    |}
+    |(void)blorp_process_close(&ends[0]);
+    |(void)blorp_process_close(&ends[1]);
+    |atomic_fetch_sub_explicit(&blorp_tls_judging_now,1,memory_order_relaxed);
+    |return NULL;
+    |}
+    |/* Judges the server that claims to be `host`: nothing when its certificate and its proof pass, or the code of why not. */
+    |uint8_t blorp_tls_judge_body(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error,int cancel){
+    |const int64_t deadline=blorp_clock_deadline(nanoseconds);
+    |int readable=-1;
+    |struct blorp_tls_judging *const judging=blorp_tls_judging_start(host,chain,scheme,signature,content,&readable);
+    |if(judging==NULL){*error=BLORP_TLS_OUT_OF_RESOURCES;return BLORP_FS_FAILED;}
+    |const enum blorp_readiness readiness=blorp_wait_readable(readable,cancel,-1,&deadline);
+    |(void)blorp_process_close(&readable);
+    |/* The system could not watch the pipe. WOKEN needs a wake descriptor, which this wait has none of. */
+    |int64_t verdict=BLORP_TLS_OUT_OF_RESOURCES;
+    |switch(readiness){
+    |case BLORP_READINESS_READY:
+    |if(atomic_load_explicit(&judging->holders,memory_order_acquire)!=1){
+    |(void)fprintf(stderr,"blorp: tls runtime defect: a judging's pipe closed before its thread left the record\n");
+    |abort();
+    |}
+    |verdict=judging->verdict;
+    |break;
+    |case BLORP_READINESS_CANCELLED:verdict=BLORP_TLS_CANCELLED;break;
+    |case BLORP_READINESS_TIMED_OUT:verdict=BLORP_TLS_TIMED_OUT;break;
+    |case BLORP_READINESS_UNKNOWN:case BLORP_READINESS_WOKEN:break;
+    |}
+    |blorp_tls_leave(judging);
+    |if(verdict==0)return BLORP_FS_SUCCEEDED;
+    |*error=verdict;
+    |return BLORP_FS_FAILED;
+    |}
+    |#else
+    |uint8_t blorp_tls_available(int64_t *error){
+    |*error=BLORP_TLS_UNAVAILABLE;
+    |return BLORP_FS_FAILED;
+    |}
+    |static uint8_t blorp_tls_no_platform(void){
+    |(void)fprintf(stderr,"blorp: tls runtime defect: a session on a platform that has none\n");
+    |abort();
+    |}
+    |uint8_t blorp_tls_random(int64_t count,${byte_list_type} *bytes,int64_t *error){(void)count;(void)bytes;(void)error;return blorp_tls_no_platform();}
+    |uint8_t blorp_tls_judge_body(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error,int cancel){(void)host;(void)chain;(void)scheme;(void)signature;(void)content;(void)nanoseconds;(void)error;(void)cancel;return blorp_tls_no_platform();}
+    |#endif
+    |uint8_t blorp_tls_judge(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error){
+    |return blorp_tls_judge_body(host,chain,scheme,signature,content,nanoseconds,error,-1);
+    |}
+    |

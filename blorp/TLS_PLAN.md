@@ -1,10 +1,10 @@
 # TLS 1.3 in Blorp
 
-Status: approved, 2026-12-15 (T1 to T5, each (a)). Nothing has landed. A security
-review found a blocker, and the plan has its fix and the others ("Review"). It
-replaces [`HTTPS_PLAN.md`](HTTPS_PLAN.md), the version for macOS that HC1 (b)
-approved, which is built and will not land. Stage 2, for Linux, comes next and gets
-its own plan.
+Status: approved, 2026-12-15 (T1 to T5, each (a)). Stage 1 is built, in four landings
+("Results by landing"). A security review found a blocker, and the plan has its fix
+and the others ("Review"). It replaces the version for macOS that HC1 (b) approved,
+through Secure Transport, which was built and did not land. Stage 2, for Linux, comes
+next and gets its own plan.
 
 ## Problem
 
@@ -183,7 +183,7 @@ func receive_until_read(
 
 One native takes the chain, the host, the signature's scheme, the signature and
 the signed content. It answers with nothing or a fault. It keeps the rules that
-the review of `HTTPS_PLAN.md` settled:
+the review of the version on hold settled:
 
 - It makes the trust from the chain with `SecTrustCreateWithCertificates`, under
   `SecPolicyCreateSSL(true, name)`. A host that cannot be a name is refused, since
@@ -196,7 +196,9 @@ the review of `HTTPS_PLAN.md` settled:
   the scheme, since `SecKeyIsAlgorithmSupported` accepts a P-384 key for P-256.
 - **New:** a certificate whose key usage leaves out `digitalSignature` is refused
   (section 4.4.2.2). `SecTrust` accepts one. `SecCertificateCopyValues`
-  gives the usage, and 0 when there is none.
+  gives the usage, and 0 when there is none. It also gives 0 for a usage that allows
+  nothing and is not critical, so that one passes. RFC 5280 forbids it; stage 2's own
+  reader refuses it.
 
 Each refusal owes the alert that section 6.2 names, and a bad signature owes
 `decrypt_error`.
@@ -363,10 +365,11 @@ HTTP/2, resumption, pinning, and ciphers for programs to use.
 - [ ] TLS-Anvil's good handshakes succeed, and its client tests for TLS 1.3 pass. A
   failure may stand only where the plan leaves the feature out or the RFC allows
   the behaviour, and Keith accepts each.
-- [ ] By hand: at least 26 of the 29 sites fetch. `nginx.org` has no TLS 1.3,
+- [x] By hand: at least 26 of the 29 sites fetch. `nginx.org` has no TLS 1.3,
   `info.cern.ch` is `Expired`, and `neverssl.com` replies only sometimes.
-- [ ] Each bad certificate in `HTTPS_PLAN.md`'s table gives its own
-  `CertificateFault`, from a local server.
+- [ ] An expired or early certificate, one for another host, one from an unknown or
+  missing issuer and one whose key may not sign each gives its own
+  `CertificateFault`.
 - [ ] A program that does not fetch emits the same C as before, except for the three
   integer helpers. `self-compile-cost --stage2` shows no rise from them.
 - [ ] Production lines: at most +3,850, without the README. It was +3,600, an estimate
@@ -413,6 +416,16 @@ image is 352 MB and for amd64 only. (b) Only our own tests. **Recommended: (a).*
    costs time. Its review found no way to `Agreed` without `judged`, and six faults,
    now fixed: among them, a hello full of extensions of chosen kinds took 11 s at
    `-O0`, so a message may have 64.
+4. **Judging and the client.** 1,064 lines, so 3,795 in all.
+   - Of 61 breakages of the judging, 58 fail a named check, and macOS refuses the other 3
+     by itself. Of 40 of the client's module, 38 fail one; the others need a revoked
+     certificate and a platform without TLS.
+   - The judging's suite found that a certificate with no key usage was refused.
+   - 26 of the 29 sites fetch, and the other three fail as expected.
+   - `self-compile-cost bab6de2e9 5777a91c1 --rounds 3 --stage2`, M4: allocations
+     unchanged, stage-2 retired instructions -0.054%, the seed's +0.048%, the same C.
+   - A small fetching program: 1.18 to 2.20 MB of C, `blorp compile` 0.06 to 0.11 s,
+     `cc -O2` 0.90 to 1.77 s, and the program 278 to 468 KB.
 
 ## Release strategy
 
@@ -429,17 +442,19 @@ Until landing 4, `https` stays `HttpsUnavailable`, so each can be backed out alo
 
 ## Review
 
-Security, twice on 2026-12-15, with its own server and attacks. The first look found
-1 blocker and 7 should-fixes, and the second 3 should-fixes. All are taken, in the
-trial as well as here.
+Security, twice on 2026-12-15, with its own server and attacks: 1 blocker and 10
+should-fixes, all taken.
 - **The blocker:** an old copy of a session could seal a second record under one
   nonce, and the review forged a record with it. The first fix still failed across
-  two connections, so `with_answer` now keeps the keys. That form came after the
-  second look. It passes the same attacks, and landing 4's review judges it.
+  two connections, so `with_answer` now keeps the keys. The reviews of landings 3
+  and 4 found no way round it.
 - **The rest:** quadratic work, twice; a retry's cookie that overflowed a record; key
   usage and curves that macOS does not compare; a TLS-Anvil run that could not fail;
   gaps in the constant-time check; and an early answer that was lost.
-- **Not checked:** the public suites, GCC, x86, and the judging thread.
+- **Landing 4's review,** with its own breakages and 4,500 exits during a judging, found
+  no blocker: no way past the judge, no key and number used twice, no fault in the thread.
+  Its one should-fix was the empty key usage ("Judging the server, in stage 1").
+- **Not checked:** the public suites, revoked certificates, and other versions of macOS.
 
 ## Handback
 

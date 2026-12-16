@@ -1,8 +1,10 @@
 -- The receive loops that `http_server` and `http_client` share: a value read from
 -- a connection's bytes, and a message's content read part by part. They take the
--- fault as a parameter, since a request's faults and a response's differ.
+-- fault as a parameter, since a request's faults and a response's differ. They take the
+-- receive too, with a state that each receive gives the next: over TLS that is what it
+-- has received and the keys that open it (_tls.brp), and a plain connection's is Void.
 import:
-    _base: Int, Bool(True, False), Option(Some, None), Result(Ok, Err)
+    _base: Int, Void, Bool(True, False), Option(Some, None), Result(Ok, Err)
     _native_errors: fault
     bytes: Bytes, from_list
     network/http:
@@ -12,7 +14,8 @@ import:
         MessageFault,
         ReadOutcome(Complete, Incomplete, Rejected),
         read_body_part
-    network/tcp: Connection, ConnectionError, Received, receive
+    network/tcp as tcp: Connection, ConnectionError, Received
+    result: Result methods
     time: Duration, elapsed, to_nanoseconds
 
 
@@ -30,21 +33,36 @@ union Reading[t, f]:
 
 
 ---
+`tcp.receive` as the loops below take it.
+---
+func receive_plainly(
+    connection: Connection,
+    timeout: Duration
+) -> Result[(Void, Received), ConnectionError]:
+    tcp.receive(connection, timeout).map(
+        pure func(received: Received) -> (Void, Received): (void, received)
+    )
+
+
+---
 Receives into `received` until `step` completes or refuses the value that
 begins at `start`, or until the elapsed time reaches `deadline`. It tries `step`
 on the bytes it has before it receives. `step` gets the bytes, `start`, and the
-length `received` had at its previous call, as `read_request_head` takes them.
+length `received` had at its previous call, as `read_request_head` takes them. `receive`
+gets `source` and what is left until `deadline`, and gives the source of the next.
 ---
 func receive_until_read(
-    connection: Connection,
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
     received: Bytes,
     start: Int,
     deadline: Duration,
     step: pure (Bytes, Int, Int) -> ReadOutcome[t, f]
-) -> Result[Reading[t, f], ConnectionError]:
+) -> Result[(s, Reading[t, f]), e]:
+    var state = source
     var buffer = received
     var previous = start
-    var finished: Option[Result[Reading[t, f], ConnectionError]] = None
+    var finished: Option[Result[Reading[t, f], e]] = None
 
     while finished.is_none():
         match step(buffer, start, previous):
@@ -59,16 +77,23 @@ func receive_until_read(
                 if left.to_nanoseconds() == 0:
                     finished = Some(Ok(DeadlinePassed))
                 else:
-                    match receive(connection, left):
-                        Ok(Received.Chunk(data)): buffer = buffer + data
-                        Ok(Received.NothingYet): finished = Some(Ok(DeadlinePassed))
-                        Ok(Received.EndOfInput): finished = Some(Ok(CutOff(buffer)))
-                        Ok(Received.Cancelled): finished = Some(Ok(Reading.Cancelled))
-                        Err(failure): finished = Some(Err(failure))
+                    match receive(state, left):
+                        Ok((next, arrival)):
+                            state = next
+
+                            match arrival:
+                                Received.Chunk(data): buffer = buffer + data
+                                Received.NothingYet: finished = Some(Ok(DeadlinePassed))
+                                Received.EndOfInput: finished = Some(Ok(CutOff(buffer)))
+                                Received.Cancelled: finished = Some(Ok(Reading.Cancelled))
+                        Err(failure):
+                            finished = Some(Err(failure))
 
     match finished:
-        Some(outcome):
-            outcome
+        Some(Ok(reading)):
+            Ok((state, reading))
+        Some(Err(failure)):
+            Err(failure)
         None:
             fault(
                 "receive_until_read's loop ended with finished unset, which only a set finished ends"
@@ -89,18 +114,20 @@ on: the buffer is then extended in place, where a loop that ends on a flag copie
 at every part.
 ---
 func read_body(
-    connection: Connection,
+    receive: scoped (s, Duration) -> Result[(s, Received), e],
+    source: s,
     framing: Framing,
     received: Bytes,
     start: Int,
     deadline: Duration,
     limits: Limits,
     fault_of: pure (MessageFault) -> f
-) -> Result[Reading[Bytes, f], ConnectionError]:
+) -> Result[(s, Reading[Bytes, f]), e]:
+    var state = source
     var body = from_list([])
     var buffer = received
     var offset = start
-    var outcome: Option[Result[Reading[Bytes, f], ConnectionError]] = None
+    var outcome: Option[Result[(s, Reading[Bytes, f]), e]] = None
 
     while True:
         content_read = body.length()
@@ -112,8 +139,9 @@ func read_body(
         ) -> ReadOutcome[BodyPart, MessageFault]:
             read_body_part(bytes, part_start, framing, content_read, limits)
 
-        match receive_until_read(connection, buffer, offset, deadline, part_step):
-            Ok(Read(Content(data), grown, next_offset)):
+        match receive_until_read(receive, state, buffer, offset, deadline, part_step):
+            Ok((next, Read(Content(data), grown, next_offset))):
+                state = next
                 body = body + data
 
                 if next_offset > BUFFER_TRIM_BYTES:
@@ -124,20 +152,20 @@ func read_body(
                 else:
                     buffer = grown
                     offset = next_offset
-            Ok(Read(End(_), grown, next_offset)):
-                outcome = Some(Ok(Read(body, grown, next_offset)))
+            Ok((next, Read(End(_), grown, next_offset))):
+                outcome = Some(Ok((next, Read(body, grown, next_offset))))
                 break
-            Ok(Refused(message)):
-                outcome = Some(Ok(Refused(fault_of(message))))
+            Ok((next, Refused(message))):
+                outcome = Some(Ok((next, Refused(fault_of(message)))))
                 break
-            Ok(DeadlinePassed):
-                outcome = Some(Ok(DeadlinePassed))
+            Ok((next, DeadlinePassed)):
+                outcome = Some(Ok((next, DeadlinePassed)))
                 break
-            Ok(CutOff(arrived)):
-                outcome = Some(Ok(CutOff(arrived)))
+            Ok((next, CutOff(arrived))):
+                outcome = Some(Ok((next, CutOff(arrived))))
                 break
-            Ok(Reading.Cancelled):
-                outcome = Some(Ok(Reading.Cancelled))
+            Ok((next, Reading.Cancelled)):
+                outcome = Some(Ok((next, Reading.Cancelled)))
                 break
             Err(failure):
                 outcome = Some(Err(failure))

@@ -6,9 +6,11 @@
  *   system_job_test run CASE inplace|job DIR  prints the case's result, which must be the same in both modes, in a DIR
  *                                             of its own; on a fiber each case runs at least one job on a helper
  *   system_job_test scheduler_calls           checks sleep's and elapsed()'s calls, which ask their task's scheduler
- *   system_job_test start_failures            checks that each tcp call on a fiber reports a helper that cannot start
+ *   system_job_test start_failures            checks that each tcp call and a judging of a server on a fiber report a
+ *                                             helper that cannot start
  *   system_job_test withdrawn_connect         checks that a connect a cancel withdraws fails with Cancelled
  *   system_job_test withdrawn_receive         checks that a receive whose wait a cancel withdraws reports Cancelled
+ *   system_job_test withdrawn_judging         checks that a judging of a server a cancel withdraws fails with Cancelled
  *   system_job_test cancelled_send            checks that a cancel does not reach a send, which completes
  *   system_job_test admission_wait_cancelled  checks that console reads a cancel stops waiting for admission take nothing
  *   system_job_test withdrawn_read_line, withdrawn_read_exact, withdrawn_read_input
@@ -560,7 +562,9 @@ static int scheduler_calls(void) {
 
 /* ---- network jobs that cannot start (NETWORKING_PLAN.md, section 6) ------------------------------------------------ */
 
-/* With no helper able to start, each tcp call that would wait on one fails with OutOfResources and the program goes on;
+/* The judging of a claim with no parts: a call whose job never runs does not look at them. */
+#define JUDGE_NOTHING(error) blorp_tls_judge_call(NULL, NULL, 0, NULL, NULL, SECOND, error)
+/* With no helper able to start, each call that would wait on one fails with OutOfResources and the program goes on;
  * once one can, the next call runs. Its connection is made in place, before any helper exists, so no idle helper
  * takes the jobs. */
 static void network_jobs_without_helpers(void *argument) {
@@ -579,6 +583,8 @@ static void network_jobs_without_helpers(void *argument) {
     assert(!blorp_tcp_discard_input_call(connection, SECOND, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
     error = 0;
     assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_OUT_OF_RESOURCES);
+    error = 0;
+    assert(!JUDGE_NOTHING(&error) && error == BLORP_TLS_OUT_OF_RESOURCES);
     atomic_store(&fail_starts, 0);
     assert(atomic_load(&helpers_started) == 0);
     assert(!blorp_tcp_receive_call(connection, QUIET_NANOSECONDS, &reply, &error) && error == BLORP_TCP_NOTHING_YET);
@@ -631,6 +637,13 @@ static void withdrawn_receive(void *argument) {
     assert(!blorp_tcp_receive_call(connection, SECOND, &reply, &error) && error == BLORP_TCP_RECEIVE_CANCELLED);
     assert(blorp_tcp_close(connection, &error) && blorp_tcp_close(listener, &error) && close(peer) == 0);
     blorp_string_release(loopback);
+}
+static void withdrawn_judging(void *argument) {
+    (void)argument;
+    int64_t error = 0;
+    atomic_store(&cancel_at_start, 1);
+    assert(!JUDGE_NOTHING(&error) && error == BLORP_TLS_CANCELLED);
+    assert(atomic_load(&handed_cancel) == BLORP_CANCEL_WITHDRAWN);
 }
 static void withdrawn_read_text(void *argument) {
     (void)argument;
@@ -1047,6 +1060,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "start_failures") == 0) return on_a_fiber(network_jobs_without_helpers);
     if (argc == 2 && strcmp(argv[1], "withdrawn_connect") == 0) return on_a_fiber(withdrawn_connect);
     if (argc == 2 && strcmp(argv[1], "withdrawn_receive") == 0) return on_a_fiber(withdrawn_receive);
+    if (argc == 2 && strcmp(argv[1], "withdrawn_judging") == 0) return on_a_fiber(withdrawn_judging);
     if (argc == 2 && strcmp(argv[1], "withdrawn_read_text") == 0) return on_a_fiber(withdrawn_read_text);
     if (argc == 2 && strcmp(argv[1], "withdrawn_read_bytes") == 0) return on_a_fiber(withdrawn_read_bytes);
     if (argc == 2 && strcmp(argv[1], "withdrawn_read_chunk") == 0) return on_a_fiber(withdrawn_read_chunk);
