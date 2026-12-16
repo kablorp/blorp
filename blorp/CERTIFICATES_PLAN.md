@@ -1,9 +1,8 @@
 # Certificates in Blorp
 
-Status: approved, 2026-12-15, with C1 to C4 each (a). Nothing has landed. This
-is stage 2 of [`TLS_PLAN.md`](TLS_PLAN.md), and it brings `https` to Linux. A trial
-of all of it is compiled and tested ("Evidence"). It has had one security review, and
-what that found is fixed ("Review").
+Status: approved, 2026-12-15, with C1 to C4 each (a), and built ("Results"). The public
+suites have not run. This is stage 2 of [`TLS_PLAN.md`](TLS_PLAN.md), and it brings
+`https` to Linux.
 
 ## Problem
 
@@ -233,6 +232,8 @@ ROOT_FILES: List[String] = [
 
 - **Read by line.** A marker is a whole line, with at most spaces after it, so a root
   that its owner commented out is gone. A new `BEGIN` drops a block that was cut off.
+- **Bounded.** A file over 8 MiB is passed over, since an allocation that fails ends the
+  program. A real one is under half a megabyte.
 - **Read once for each `https` connection,** since Blorp has no global state. It costs
   1.6 ms at `-O2`. A root is read in full only when a certificate names it.
 - **With no bundle the fetch stops before it connects,** with `NoRoots`. This will be
@@ -248,7 +249,7 @@ rotation.
 ### macOS keeps `SecTrust`
 
 It knows what a user or a company added to the keychain, what Apple has withdrawn, and
-some revocations. `/etc/ssl/cert.pem` has none of that.
+a few revocations ("Results"). `/etc/ssl/cert.pem` has none of that.
 
 ```blorp
 -- Who decides on this machine whether a server is who it says.
@@ -262,19 +263,20 @@ union Judge:
 -- None when the machine has no roots. Asked for before a connection is made, so that
 -- then nothing is sent.
 func judge_here() -> Option[Judge]:
-    if native_system_judges():
+    if native_system_judges().is_ok():
         Some(System)
     else:
-        match native_system_roots():
-            Ok(file):
-                roots = to_roots(file)
+        our_judge()
 
-                if roots.is_empty():
-                    None
-                else:
-                    Some(Ours(roots))
-            Err(_):
-                None
+
+private func our_judge() -> Option[Judge]:
+    file ?= native_system_roots().to_option()
+    roots = to_roots(from_list(file))
+
+    if roots.is_empty():
+        None
+    else:
+        Some(Ours(roots))
 
 
 -- Whether the server is `host`, or why not.
@@ -287,8 +289,8 @@ func judge(by: Judge, claim: Claim, host: String, deadline: Duration) -> Result[
 ```
 
 - **`native_system_judges` is stage 1's `tls.available`, renamed `tls.system_judges`:**
-  a `Bool` fixed at compile time, and true on macOS alone. So no error's number can
-  choose `System`, and every failure to read the roots is `NoRoots`.
+  fixed at compile time, and `Ok` on macOS alone. A native's result has no `Bool`, so an
+  error can only choose Blorp, and every failure to read the roots is `NoRoots`.
 - **A wrong `System` believes nobody.** On Linux `judge_by_system` calls stage 1's
   `blorp_tls_judge`, which stops the program there.
 
@@ -319,7 +321,7 @@ readable in it. It is no `CertificateFault`, since no certificate was refused. A
 prints the line below, and the README lists the places that are tried:
 
 ```text
-that server was sent nothing: this machine has no list of certificate authorities to check it by; install the ca-certificates package, then try again
+this machine has no list of certificate authorities to check an https server by, so that server was sent nothing; install the ca-certificates package, then try again
 ```
 
 ## Evidence
@@ -401,14 +403,14 @@ exchange (stage 3, which can use `_elliptic.brp` only after a constant-time revi
 
 - **A wrong "accept" is silent.** The answers are three other verifiers, the suites, the
   bites, and a README that says nobody outside has audited it.
-- **A wrong "refuse" breaks a real site.** Only 16 were tried, nine by the reviewer. No
-  certificate of theirs breaks a rule above. Of the roots in both bundles one is lost:
+- **A wrong "refuse" breaks a real site.** Only the trial's 16 and stage 1's 29 were
+  tried. No certificate of theirs breaks a rule above. Of the roots in both bundles one is lost:
   e-Szigno's of 2023, whose key is P-521.
 - **Judging holds its carrier.** Other fibers on it wait for 1 to 10 ms at `-O2`, and
   up to a quarter of a second under `blorp run`. A call can pass its deadline by the
   worst case above.
-- **Not tried:** the bundle's locations, which the local images lack; x86; and judging
-  inside a concurrent fiber.
+- **One thread runs every fiber,** so 120 judgings at once take their sum: 16 s at `-O0`
+  with ASan, and under half a second at `-O2`.
 
 ## Testing
 
@@ -421,8 +423,10 @@ exchange (stage 3, which can use `_elliptic.brp` only after a constant-time revi
   their time.
 - **The scripts stay** in `scripts/certificates/`, and the keys that they make are
   thrown away.
-- **End to end on Linux:** stage 1's `https` suite, with its bad certificates, and the bad
-  bundles named below, not as root. The test build renames the bundle's path.
+- **End to end on Linux:** stage 1's `https` suite, with its bad certificates, and 13
+  machines with good, bad, huge and missing bundles. The test build opens its own in their
+  place. The test server makes its own keys, certificates and signatures, since stage 1's
+  asked macOS for them.
 - **Bites.** 48 breaks were tried on the trial, and named tests caught 47. Among them:
 
 | Break | Caught by |
@@ -441,20 +445,40 @@ The other allows an ECDSA `r` or `s` of 0, which a later check refuses too.
 - [ ] `make -C blorp test` passes with the suites above, under ASan and with
   `BLORP_LEAK_CHECK=strict`, and every bite fails its named test.
 - [ ] Wycheproof and x509-limbo pass, with committed result files.
-- [ ] `blorp run` of a program that calls `http.get("https://example.com/")` prints
+- [x] `blorp run` of a program that calls `http.get("https://example.com/")` prints
   status 200 in an Ubuntu container with `ca-certificates`, on arm64 and amd64.
-- [ ] On Linux with no bundle, an unreadable one, or a directory in its place, it prints
+- [x] On Linux with no bundle, an unreadable one, or a directory in its place, it prints
   `NoRoots`' message and sends nothing.
-- [ ] By hand, on Linux: at least 26 of stage 1's 29 sites fetch, and `info.cern.ch` is
+- [x] By hand, on Linux: at least 26 of stage 1's 29 sites fetch, and `info.cern.ch` is
   `Expired`.
-- [ ] Each bad certificate of stage 1's `https` suite gives its own fault on Linux,
+- [x] Each bad certificate of stage 1's `https` suite gives its own fault on Linux,
   from a local server. The revoked one is accepted, and the README says so.
-- [ ] On an idle M4, no hostile chain takes over 0.1 s at `-O2` or 2 s at `-O0`.
-- [ ] A fetch still needs only `Clock` and `Network`.
-- [ ] A program that does not fetch emits the same C as before.
-- [ ] Production lines: at most +3,200. Landings 1 to 3 have 2,870. Estimated: 80 of C
-  for the natives, 80 for the client and its messages, and 170 spare. The ceiling was
-  3,000 until the review's fixes added 232 lines.
+- [x] On an idle M4, no hostile chain takes over 0.1 s at `-O2` or 2 s at `-O0`.
+- [x] A fetch still needs only `Clock` and `Network`.
+- [x] A program that does not fetch emits the same C as before.
+- [x] Production lines: at most +3,200. The four landings have 3,055, and the compiler's
+  bit operations in constants, which the plan did not foresee, 28. The ceiling was
+  3,000 until the first review's fixes added 232 lines.
+
+## Results
+
+2026-12-16, of landing 4's build.
+
+| Check | macOS | Ubuntu, arm64 | Ubuntu, amd64 (emulated) |
+| --- | --- | --- | --- |
+| the `https`, `network` and runtime `tls` suites | pass | pass, GCC and Clang | pass, GCC, with the rest of CI's job |
+| 29 real sites | 27 fetch | 25 fetch, and 1 more on a second try | 26 fetch |
+
+- **The sites that fail do so on macOS too:** `info.cern.ch` is `Expired`, `nginx.org` has
+  no TLS 1.3, and `neverssl.com` closes on curl as well. Cloudflare's sends 18.6 KB of
+  fields about once in 40 times, past the client's 16 KB.
+- **The slowest hostile chain** takes 46 ms at `-O2` and 1.18 s at `-O0`.
+- **Found in stage 1 by Linux's larger buffers:** a large upload to a server that kept
+  reading passed its deadline. It is fixed there, with a case that fails on both.
+- **Revoked certificates:** three real sites that show one were fetched on Linux, and on
+  macOS too, so neither can be relied on to refuse one.
+- **A server of one's own** is trusted through `update-ca-certificates`, as the README
+  says, and a certificate that its key signs is not.
 
 ## Decisions
 
@@ -489,8 +513,8 @@ nothing from stage 1.
 | --- | --- | --- | --- |
 | 1 | SHA-384 and SHA-512 | 363 | judged alone |
 | 2 | The DER reader, RSA and ECDSA verification; Wycheproof | 1,137 | pure, and nothing uses it yet |
-| 3 | Certificates, names and the way to a root; x509-limbo | 1,370 | the part to review hardest |
-| 4 | Roots, the date and the client | about 160 | `https` works on Linux; after stage 1 |
+| 3 | Certificates, names and the way to a root; x509-limbo | 1,375 | the part to review hardest |
+| 4 | Roots, the date and the client | 180 | `https` works on Linux; after stage 1 |
 
 Landings 2 and 3 each ask for their download (T5). Until landing 4, Linux stays
 `HttpsUnavailable`.
@@ -511,8 +535,9 @@ A second, of landing 3 as built, judged 44,500 random chains with Go and a model
 a written-out false refused, and four rules of constraints that no test held, which now
 have claims.
 
-The reviewer agrees with C1 to C4's recommendations. C1's messages still need a review
-for ergonomics.
+A third, of landing 4, found that a file of roots too large for memory would end the
+program, so one over 8 MiB is passed over. A review for ergonomics put the cause first
+in `NoRoots`' message, and the commands for each system in the README.
 
 ## Handback
 

@@ -54,24 +54,30 @@ struct named_case {
 };
 enum { CASE_ALARM_SECONDS = 240 };
 
+static void randomness_is_given(void);
+
 #ifndef __APPLE__
 
 #include "tls_runtime.c"
 
-/* On a platform that cannot judge a server, asking whether it can is the one call that is made, and it fails. */
-static void nothing_is_judged(void) {
+/* Where the system judges no server, the runtime says so, and then Blorp does. */
+static void the_system_does_not_judge(void) {
     /* The judging uses these two, and here there is none. A program has the lookup and the sockets, which use them too. */
     (void)blorp_thread_start;
     (void)blorp_wait_readable;
     int64_t error = 0;
-    require(blorp_tls_available(&error) == BLORP_FS_FAILED && error == BLORP_TLS_UNAVAILABLE);
+    require(blorp_tls_system_judges(&error) == BLORP_FS_FAILED);
 }
-static const struct named_case CASES[] = {{"nothing_is_judged", nothing_is_judged}};
+static const struct named_case CASES[] = {
+    {"the_system_does_not_judge", the_system_does_not_judge}, {"randomness_is_given", randomness_is_given}};
 static void wait_for_threads(void) {}
+static void everything_given_back(void) {}
 
 #else
 
 #include "tls_certificates.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 
@@ -347,13 +353,44 @@ static struct claim claim_of(const char *host, const struct tls_certificate *cer
     show(&claim, certificate);
     return claim;
 }
+/* The public half of `key`, with its kind (RFC 3279, section 2.3, and RFC 5480, section 2.1). */
+static struct tls_bytes public_key_of(SecKeyRef key) {
+    static const unsigned char P256[] = {0x06, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7};
+    static const unsigned char P384[] = {0x06, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 0x06, 5, 0x2b, 0x81, 4, 0, 34};
+    static const unsigned char RSA[] = {0x06, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1, 0x05, 0};
+    struct tls_bytes info = {0};
+    SecKeyRef public = SecKeyCopyPublicKey(key);
+    CFDataRef data = SecKeyCopyExternalRepresentation(public, NULL);
+    CFDictionaryRef attributes = SecKeyCopyAttributes(public);
+    require(data != NULL && attributes != NULL);
+    if (CFEqual(CFDictionaryGetValue(attributes, kSecAttrKeyType), kSecAttrKeyTypeRSA)) tls_put(&info, RSA, sizeof RSA);
+    else if (CFDataGetLength(data) == TLS_POINT_BYTES) tls_put(&info, P256, sizeof P256);
+    else tls_put(&info, P384, sizeof P384);
+    der_wrap(&info, 0, DER_SEQUENCE);
+    const size_t bits = info.length;
+    tls_put_number(&info, 0, 1); /* no unused bits */
+    tls_put(&info, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+    der_wrap(&info, bits, DER_BITS);
+    der_wrap(&info, 0, DER_SEQUENCE);
+    CFRelease(attributes);
+    CFRelease(data);
+    CFRelease(public);
+    return info;
+}
 /* As a server with another key claims, signed by `algorithm` and said to be by `scheme`. */
 static struct claim claim_by(SecKeyRef key, SecKeyAlgorithm algorithm, int64_t scheme) {
+    struct tls_bytes public_key = public_key_of(key);
     struct tls_certificate certificate = GOOD;
-    certificate.other_key = key;
+    certificate.other_key = &public_key;
     struct claim claim = claim_of("good.test", &certificate);
+    tls_free(&public_key);
     claim.signature.length = 0;
-    tls_put_signature_by(&claim.signature, key, algorithm, CONTENT, sizeof CONTENT);
+    CFDataRef content = CFDataCreate(NULL, (const UInt8 *)CONTENT, sizeof CONTENT);
+    CFDataRef signature = SecKeyCreateSignature(key, algorithm, content, NULL);
+    require(signature != NULL);
+    tls_put(&claim.signature, CFDataGetBytePtr(signature), (size_t)CFDataGetLength(signature));
+    CFRelease(signature);
+    CFRelease(content);
     claim.scheme = scheme;
     return claim;
 }
@@ -554,8 +591,8 @@ static void each_call_is_tested(void) {
 /* A signature counts only by the certificate's own key, over the same content, and with the kind of key and the curve that
  * its scheme names. Security alone would take a P-256 key's signature with SHA-384. */
 static void each_signature(void) {
-    SecKeyRef p256 = tls_key(TLS_SERVER_KEY, TLS_KEY_BYTES, kSecAttrKeyClassPrivate);
-    SecKeyRef p384 = random_key(kSecAttrKeyTypeECSECPrimeRandom, 384), rsa = random_key(kSecAttrKeyTypeRSA, 2048);
+    SecKeyRef p256 = random_key(kSecAttrKeyTypeECSECPrimeRandom, 256), p384 = random_key(kSecAttrKeyTypeECSECPrimeRandom, 384);
+    SecKeyRef rsa = random_key(kSecAttrKeyTypeRSA, 2048);
     const struct {
         SecKeyRef key;
         SecKeyAlgorithm algorithm;
@@ -605,28 +642,6 @@ static void each_signature(void) {
     CFRelease(p256);
     everything_given_back();
 }
-static void randomness_is_given(void) {
-    enum { MOST = 256, TIMES = 100 };
-    static unsigned char seen[TIMES][32];
-    for (int time_ = 0; time_ < TIMES; time_++) {
-        probe_bytes bytes = NULL;
-        int64_t error = 0;
-        require(blorp_tls_random(32, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 32);
-        memcpy(seen[time_], bytes->values, 32);
-        blorp_list_drop_0_b(bytes);
-        for (int before = 0; before < time_; before++) require(memcmp(seen[before], seen[time_], 32) != 0);
-    }
-    probe_bytes bytes = NULL;
-    int64_t error = 0;
-    require(blorp_tls_random(MOST, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == MOST);
-    size_t zeros = 0;
-    for (int index = 0; index < MOST; index++) zeros += bytes->values[index] == 0;
-    require(zeros < MOST / 8);
-    blorp_list_drop_0_b(bytes);
-    require(blorp_tls_available(&error) == BLORP_FS_SUCCEEDED);
-    everything_given_back();
-}
-
 /* ---- the cases: the judging's thread and its waiter ------------------------------------------------------------------ */
 
 /* A trust service that never answers ends its judging at the deadline, not before it and within the slack after it. The
@@ -806,6 +821,27 @@ static void prepare(void) {
 
 #endif
 
+static void randomness_is_given(void) {
+    enum { MOST = 256, TIMES = 100 };
+    static unsigned char seen[TIMES][32];
+    for (int time_ = 0; time_ < TIMES; time_++) {
+        probe_bytes bytes = NULL;
+        int64_t error = 0;
+        require(blorp_tls_random(32, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == 32);
+        memcpy(seen[time_], bytes->values, 32);
+        blorp_list_drop_0_b(bytes);
+        for (int before = 0; before < time_; before++) require(memcmp(seen[before], seen[time_], 32) != 0);
+    }
+    probe_bytes bytes = NULL;
+    int64_t error = 0;
+    require(blorp_tls_random(MOST, &bytes, &error) == BLORP_FS_SUCCEEDED && bytes->length == MOST);
+    size_t zeros = 0;
+    for (int index = 0; index < MOST; index++) zeros += bytes->values[index] == 0;
+    require(zeros < MOST / 8);
+    blorp_list_drop_0_b(bytes);
+    everything_given_back();
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: tls_test CASE\n");
@@ -816,6 +852,8 @@ int main(int argc, char **argv) {
     case_thread = pthread_self();
     prepare();
     /* One whole judging first: the system starts threads of its own, and opens descriptors, at its first. */
+    int64_t error = 0;
+    require(blorp_tls_system_judges(&error) == BLORP_FS_SUCCEEDED);
     require(verdict(claim_of("good.test", &GOOD)) == 0);
     threads_at_start = thread_count() + SYSTEM_THREADS;
     descriptors_at_start = open_descriptors();

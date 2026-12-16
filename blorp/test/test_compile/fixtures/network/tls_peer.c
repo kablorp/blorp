@@ -1,5 +1,4 @@
-/* blorp-link-macos: -framework Security -framework CoreFoundation */
-/* The server of the https e2e cases (test/test_compile/https.brp), for macOS. It listens on loopback ports that the system
+/* The server of the https e2e cases (test/test_compile/https.brp). It listens on loopback ports that the system
  * chooses, one for each kind of server, starts the client with them as its last arguments, and serves every connection at
  * once until the client has exited and each connection has been read to its end. Then it prints what each port saw: for a
  * port where no handshake finished, the bytes of a request that reached it, which must be none, and the last alert that a
@@ -7,6 +6,7 @@
  *
  *   tls_peer CLIENT [ARGUMENTS...]
  */
+#define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #include "../../../test_common/test_codegen/test_runtime/fixtures/tls_server.h"
 #include <errno.h>
@@ -56,7 +56,7 @@ static const struct tls_certificate CERTIFICATES[PORTS] = {
     [SLOW] = {"slow", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
     [DRIPPED] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
     [SILENT] = {"trusted", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
-    /* For the name alone, not the address. Its key is made when it is first needed. */
+    /* For the name alone, not the address. */
     [RSA] = {"rsa", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, {"localhost"}, -1, 90},
     [CHAINED] = {"chained", "an authority", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, 0, 0, LOCAL_NAMES, -1, 90},
     [ENCIPHERS] = {"enciphers", "test root", TLS_SERVER_KEY, TLS_AUTHORITY_KEY, NULL, TLS_ENCIPHERS, 0, LOCAL_NAMES, -1, 90},
@@ -113,24 +113,14 @@ static void listen_on(int port) {
     ports[port].number = ntohs(port == LOOPBACK6 ? v6.sin6_port : v4.sin_port);
 }
 
-static SecKeyRef new_rsa_key(void) {
-    const int bits = 2048;
-    CFNumberRef size = CFNumberCreate(NULL, kCFNumberIntType, &bits);
-    const void *names[] = {kSecAttrKeyType, kSecAttrKeySizeInBits}, *values[] = {kSecAttrKeyTypeRSA, size};
-    CFDictionaryRef attributes = CFDictionaryCreate(NULL, names, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    SecKeyRef key = SecKeyCreateRandomKey(attributes, NULL);
-    if (key == NULL) fail("SecKeyCreateRandomKey");
-    CFRelease(attributes);
-    CFRelease(size);
-    return key;
-}
 /* What the server at `port` shows, and how it goes wrong. */
 static void set_up(struct tls_server *server, int port) {
     struct tls_certificate certificate = CERTIFICATES[port];
     if (port == RSA) {
-        static SecKeyRef key;
-        if (key == NULL) key = new_rsa_key();
-        certificate.other_key = server->rsa_key = key;
+        static struct tls_bytes key;
+        if (key.length == 0) tls_put_rsa_key(&key);
+        certificate.other_key = &key;
+        server->signs_with_rsa = 1;
     }
     tls_server_show(server, &certificate);
     server->is_thief = port == THIEF;

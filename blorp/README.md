@@ -2960,8 +2960,7 @@ skipping interim responses and reading a folded line as one field.
 The [`network/http_client` module](standard_library/README.md#http-clients) fetches
 over HTTP/1.1: `get`, `send` and `send_following` return the whole response, follow
 redirects without carrying secrets to another origin, and keep one deadline from
-lookup to last byte. `https` is TLS 1.3 written in Blorp: it works on macOS only so
-far, and has had no outside audit.
+lookup to last byte. `https` is TLS 1.3 written in Blorp, and has had no outside audit.
 The [`network/dns` module](standard_library/README.md#names) turns a name into
 addresses through the system's resolver, within a timeout and a cancel; it needs `Network`.
 The [`network/tcp` module](standard_library/README.md#tcp) connects to TCP ports

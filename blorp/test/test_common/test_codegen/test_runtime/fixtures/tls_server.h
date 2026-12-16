@@ -1,4 +1,4 @@
-/* A TLS 1.3 server in memory, for macOS: the peer that https's tests talk to (TLS_PLAN.md, "Testing"). It moves bytes
+/* A TLS 1.3 server in memory: the peer that https's tests talk to (TLS_PLAN.md, "Testing"). It moves bytes
  * between two buffers and knows no socket.
  *
  * It is written here, and is not the system's server or OpenSSL, because a test has to be a hostile server: it makes
@@ -8,7 +8,6 @@
 #ifndef BLORP_TEST_TLS_SERVER_H
 #define BLORP_TEST_TLS_SERVER_H
 #include "tls_certificates.h"
-#include <CommonCrypto/CommonCrypto.h>
 
 /* ---- bytes that came ------------------------------------------------------------------------------------------------- */
 
@@ -193,11 +192,93 @@ static void tls_x25519(unsigned char result[32], const unsigned char private[32]
     for (int bit = 0; bit < 255; bit++) result[bit / 8] |= (unsigned char)((least[bit / TLS_LIMB_BITS] >> (bit % TLS_LIMB_BITS) & 1) << (bit % 8));
 }
 
+/* ---- an RSA key of 2,048 bits, and its signature --------------------------------------------------------------------- */
+
+enum { TLS_RSA_BYTES = 256, TLS_RSA_WORDS = TLS_RSA_BYTES / 4 };
+static const char TLS_RSA_MODULUS[] =
+    "dbcab9f61a2d8683f9ae4761ded4ba6c43b130e84cf0d4a1128f8271739cfea406009027d5716b9caf2de82394414d96ec72743e"
+    "7df8bca4f6d63b8836433220c48f58f0b18e6fcfa4756db8d3a91a986cb9f6cdf8820c974a8eda8ed3292625a65b252d6a09aa70"
+    "c12f072f0258dcc6890a5a160b3a459a05d9ff41a411c08274b7a3c9a5dc7c04473fa39bac8bedee98593de864564bd303dad5b8"
+    "113602e4a37c7547c83d7876ebbc765d05cfe7ab3e8cc25617376ccf3836c15a38d51f1090d0b611b4d281b0cbf20c8e1d419cbb"
+    "11776721e77caf81f287cc2a67525503df255d5ee9c6027d6567b5d0c98ebd184ad59ba6a2811dcaed98f40dfa4adf69";
+static const char TLS_RSA_PRIVATE[] =
+    "084b4c8c75152ff8f1be8206d756f9807da6f580a4aba7687b27f37d16c6ef448f0ded22b5af29a7906447f8f4bea8a00804f32e"
+    "4b086c8d009c19c3c48171663368b1eb6655e8d20203a4ebf73fcfc73dfe200a4a8514d6ce3b5913cff3e2f2c385f7bf909b7405"
+    "3c830aef3b1451a383d7224a67eacf66d62ef16f1f93046bcdf6a3685139247c6d403b09a341e0f4d9b35bd8af6b2356ce8179b6"
+    "3bb512bb3af99c467d801be0aaf3010c167426e58e696e010e856b2856e2c153eb795fd702808deb7ac01942f95ec5ffa2339cc3"
+    "1648589eb1a874600f3dc9a6e460c4b866c32e8a8021b1cb2437533f463a657f93af7ff4c7c9196cbc855a906cae60e1";
+static void tls_rsa_number(tls_large number, const char hex[2 * TLS_RSA_BYTES + 1]) {
+    memset(number, 0, sizeof(tls_large));
+    for (int digit = 0; digit < 2 * TLS_RSA_BYTES; digit++)
+        number[TLS_RSA_WORDS - 1 - digit / 8] = number[TLS_RSA_WORDS - 1 - digit / 8] << 4 | (uint32_t)(hex[digit] <= '9' ? hex[digit] - '0' : hex[digit] - 'a' + 10);
+}
+/* The public half, with its kind, as a certificate has it (RFC 3279, section 2.3.1). */
+static void tls_put_rsa_key(struct tls_bytes *to) {
+    static const unsigned char RSA[] = {0x30, 13, 0x06, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1, 0x05, 0}, EXPONENT[] = {1, 0, 1};
+    unsigned char bytes[TLS_RSA_BYTES];
+    tls_large modulus;
+    tls_rsa_number(modulus, TLS_RSA_MODULUS);
+    tls_from_large(bytes, modulus, TLS_RSA_WORDS);
+    const size_t all = to->length;
+    tls_put(to, RSA, sizeof RSA);
+    const size_t bits = to->length;
+    der_integer(to, bytes, sizeof bytes);
+    der_integer(to, EXPONENT, sizeof EXPONENT);
+    der_wrap(to, bits, DER_SEQUENCE);
+    const unsigned char no_unused_bits = 0;
+    tls_put_before(to, bits, &no_unused_bits, 1);
+    der_wrap(to, bits, DER_BITS);
+    der_wrap(to, all, DER_SEQUENCE);
+}
+/* Appends RSA-PSS's signature of `count` bytes at `data`, with SHA-256 and a salt of zeros (RFC 8017, sections 8.1.1 and
+ * 9.1.1). */
+static void tls_put_rsa_signature(struct tls_bytes *to, const void *data, size_t count) {
+    enum { MASKED = TLS_RSA_BYTES - TLS_HASH_BYTES - 1 };
+    unsigned char block[TLS_RSA_BYTES] = {0}, salted[8 + 2 * TLS_HASH_BYTES] = {0}, mask[TLS_HASH_BYTES];
+    unsigned char *const hash = block + MASKED;
+    tls_sha256(data, count, salted + 8);
+    tls_sha256(salted, sizeof salted, hash);
+    block[MASKED - TLS_HASH_BYTES - 1] = 1;
+    for (int at = 0; at < MASKED; at++) {
+        if (at % TLS_HASH_BYTES == 0) {
+            unsigned char seed[TLS_HASH_BYTES + 4] = {0};
+            memcpy(seed, hash, TLS_HASH_BYTES);
+            seed[sizeof seed - 1] = (unsigned char)(at / TLS_HASH_BYTES);
+            tls_sha256(seed, sizeof seed, mask);
+        }
+        block[at] ^= mask[at % TLS_HASH_BYTES];
+    }
+    block[0] &= 0x7f;
+    block[TLS_RSA_BYTES - 1] = 0xbc;
+
+    /* 2^2048 and 2^4096 modulo the modulus, by doubling 1. */
+    tls_large modulus, private, power = {1}, one, squared, base;
+    tls_rsa_number(modulus, TLS_RSA_MODULUS);
+    tls_rsa_number(private, TLS_RSA_PRIVATE);
+    for (int bit = 0; bit < 2 * 8 * TLS_RSA_BYTES; bit++) {
+        if (bit == 8 * TLS_RSA_BYTES) memcpy(one, power, sizeof one);
+        for (int word = TLS_RSA_WORDS; word > 0; word--) power[word] = power[word] << 1 | power[word - 1] >> 31;
+        power[0] <<= 1;
+        tls_reduce(power, modulus, TLS_RSA_WORDS);
+    }
+    memcpy(squared, power, sizeof squared);
+    tls_to_large(base, block, TLS_RSA_WORDS);
+    tls_times(base, base, squared, modulus, TLS_RSA_WORDS);
+    memcpy(power, one, sizeof power);
+    for (int bit = 8 * TLS_RSA_BYTES - 1; bit >= 0; bit--) {
+        tls_times(power, power, power, modulus, TLS_RSA_WORDS);
+        if (private[bit / 32] >> (bit % 32) & 1) tls_times(power, power, base, modulus, TLS_RSA_WORDS);
+    }
+    tls_times(power, power, (const tls_large){1}, modulus, TLS_RSA_WORDS);
+    tls_from_large(block, power, TLS_RSA_WORDS);
+    tls_put(to, block, sizeof block);
+}
+
 /* ---- the server ----------------------------------------------------------------------------------------------------- */
 
 enum { TLS_CHANGE_CIPHER = 20, TLS_ALERT = 21, TLS_HANDSHAKE = 22, TLS_DATA = 23 };
 enum { TLS_VERSION_IN_RECORDS = 0x0303, TLS_VERSION_1_3 = 0x0304, TLS_CHACHA20_POLY1305 = 0x1303, TLS_X25519 = 0x1d };
-enum { TLS_HASH_BYTES = 32, TLS_RECORD_HEADER = 5, TLS_RECORD_MOST = 1 << 14 };
+enum { TLS_RECORD_HEADER = 5, TLS_RECORD_MOST = 1 << 14 };
 /* What one side seals with. */
 struct tls_keys {
     unsigned char secret[TLS_HASH_BYTES], key[32], iv[12];
@@ -206,7 +287,7 @@ struct tls_keys {
 struct tls_server {
     /* Set before the client's first bytes. */
     struct tls_bytes chain;      /* what it shows: a Certificate's entries */
-    SecKeyRef rsa_key;           /* signs in its P-256 key's stead, or NULL */
+    int signs_with_rsa;          /* by TLS_RSA_PRIVATE, in its P-256 key's stead */
     int is_thief;                /* signs with a key that is not its certificate's */
     int breaks_finished;         /* its Finished is wrong by a bit */
 
@@ -236,8 +317,20 @@ static void tls_server_show(struct tls_server *server, const struct tls_certific
     tls_put_length(&server->chain, mark, 3);
     tls_put_number(&server->chain, 0, 2); /* no extensions */
 }
+/* HMAC with SHA-256 (RFC 2104), by a key of one hash. */
 static void tls_hmac(const unsigned char key[TLS_HASH_BYTES], const void *data, size_t length, unsigned char result[TLS_HASH_BYTES]) {
-    CCHmac(kCCHmacAlgSHA256, key, TLS_HASH_BYTES, data, length, result);
+    enum { BLOCK = 64 };
+    unsigned char outer[BLOCK + TLS_HASH_BYTES];
+    struct tls_bytes inner = {0};
+    for (int byte = 0; byte < BLOCK; byte++) {
+        const unsigned char of_key = byte < TLS_HASH_BYTES ? key[byte] : 0;
+        tls_put_number(&inner, of_key ^ 0x36, 1);
+        outer[byte] = of_key ^ 0x5c;
+    }
+    tls_put(&inner, data, length);
+    tls_sha256(inner.data, inner.length, outer + BLOCK);
+    tls_sha256(outer, sizeof outer, result);
+    tls_free(&inner);
 }
 /* HKDF-Expand-Label (RFC 8446, section 7.1), for at most one hash. */
 static void tls_expand(const unsigned char secret[TLS_HASH_BYTES], const char *label, const unsigned char *context, size_t context_length,
@@ -256,7 +349,7 @@ static void tls_expand(const unsigned char secret[TLS_HASH_BYTES], const char *l
     tls_free(&info);
 }
 static void tls_hash(const struct tls_bytes *bytes, unsigned char result[TLS_HASH_BYTES]) {
-    CC_SHA256(bytes->data, (CC_LONG)bytes->length, result);
+    tls_sha256(bytes->data, bytes->length, result);
 }
 static void tls_keys_from(struct tls_keys *keys, const unsigned char secret[TLS_HASH_BYTES], const char *label, const unsigned char hash[TLS_HASH_BYTES]) {
     tls_expand(secret, label, hash, TLS_HASH_BYTES, keys->secret, TLS_HASH_BYTES);
@@ -317,7 +410,7 @@ static void tls_server_derive(struct tls_server *server, const unsigned char sha
     static const unsigned char ZEROS[TLS_HASH_BYTES];
     unsigned char early[TLS_HASH_BYTES], derived[TLS_HASH_BYTES], handshake[TLS_HASH_BYTES], digest[TLS_HASH_BYTES];
     unsigned char empty[TLS_HASH_BYTES];
-    CC_SHA256("", 0, empty);
+    tls_sha256("", 0, empty);
     tls_hmac(ZEROS, ZEROS, sizeof ZEROS, early);
     tls_expand(early, "derived", empty, sizeof empty, derived, sizeof derived);
     tls_hmac(derived, shared, 32, handshake);
@@ -407,11 +500,10 @@ static void tls_server_hello(struct tls_server *server, const unsigned char *bod
     tls_hash(&server->transcript, digest);
     tls_put(&signed_bytes, digest, sizeof digest);
     message.length = 0;
-    if (server->rsa_key != NULL)
-        tls_put_signature_by(&message, server->rsa_key, kSecKeyAlgorithmRSASignatureMessagePSSSHA256, signed_bytes.data, signed_bytes.length);
+    if (server->signs_with_rsa) tls_put_rsa_signature(&message, signed_bytes.data, signed_bytes.length);
     else tls_put_signature(&message, server->is_thief ? TLS_AUTHORITY_KEY : TLS_SERVER_KEY, signed_bytes.data, signed_bytes.length);
     tls_put_length(&message, 0, 2);
-    tls_put_before(&message, 0, server->rsa_key != NULL ? "\10\4" : "\4\3", 2); /* RSA-PSS or P-256's ECDSA, with SHA-256 */
+    tls_put_before(&message, 0, server->signs_with_rsa ? "\10\4" : "\4\3", 2); /* RSA-PSS or P-256's ECDSA, with SHA-256 */
     tls_server_message(server, 15, &message);
     tls_free(&signed_bytes);
 

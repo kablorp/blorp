@@ -1,10 +1,12 @@
-/* Put before the https e2e program's C (test/test_compile/https.brp), it lets the test's own root judge, which is in no
+/* Put before the https e2e program's C (test/test_compile/https.brp) on macOS, it lets the test's own root judge, which is in no
  * keychain and which no trust setting knows: the judging that the program makes is the one it always makes, with one root
  * more. It also slows the judging of the certificate named "slow", and prints, when the process ends, how many others there
  * were: a judging's thread that has not ended changes that line. Of the slow ones it tells only whether there were any, since a
  * fetch that gives up may do so before its judging starts, and on a busy machine some do. */
 #define _DARWIN_C_SOURCE
 #include "../../../test_common/test_codegen/test_runtime/fixtures/tls_certificates.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>

@@ -54,7 +54,7 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `network/_tls_records` | TLS 1.3's key schedule and records, sealed and opened | internal, pure | none |
 | `network/_tls_handshake` | a client's TLS 1.3 session as a value: the server's bytes go in; bytes to send, a claim to judge, or data come out | internal, pure | none |
 | `network/http` | RFC 9112 HTTP/1.1 requests read from `Bytes` (`read_request_head`, `read_body_part`, `RequestHead`, `Rejection`, `Limits`) and responses written to `Bytes` (`write_response`, `write_rejection`, `Status`, `to_field`), and for a client, requests written (`write_request`, `Method`) and a reply's head read (`read_response_head`, `ResponseFault`); an explicit import, not in the prelude | pure | none |
-| `network/http_client` | an HTTP/1.1 client: `get`, `send` and `send_following`, with redirects, one deadline and, on macOS, `https`; an explicit import, not in the prelude | mixed: the fetches; the requests, responses and errors are pure | `Network`, `Clock` |
+| `network/http_client` | an HTTP/1.1 client: `get`, `send` and `send_following`, with redirects, one deadline and `https`; an explicit import, not in the prelude | mixed: the fetches; the requests, responses and errors are pure | `Network`, `Clock` |
 | `network/dns` | names to addresses through the system's resolver (`lookup`, `LookupError`), given up at a timeout or a cancel; an explicit import, not in the prelude | mixed: `lookup`; the error is pure | `Network` |
 | `network/tcp` | TCP connections and listeners, lent by scopes that close them (`with_connection`, `with_listener`, `with_listener_on_any_port`), servers that run a handler on each connection (`serve`, `serve_at`), and the bytes sent and received on them; an explicit import, not in the prelude | mixed: the scopes, servers and the operations on a lent socket; the errors are pure | `Network` (the scopes and `serve_at`), none (`serve`, `receive`, `send`, `finish_sending`, `discard_input`, `local_port`, `peer_address`, `peer_port` use a lent `Connection` or `Listener`); a server also needs what its handler needs |
 | `wav` | RIFF/WAVE audio decoding and encoding (`WavAudio`, `WavError`); an explicit import, not in the prelude | pure | none |
@@ -2138,11 +2138,34 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
 - **Bodies** are read whole: by length, chunked, or until the server closes. More
   than `max_body_bytes` is `ResponseTooLarge`; a hostile server cannot make the client
   hold more. The client never asks for compression.
-- **`https` works on macOS only so far.** Elsewhere an `https` URL, or a redirect to
-  one, is `HttpsUnavailable` before any lookup. It is TLS 1.3, written in Blorp, and
-  macOS judges the server's certificate. **No one outside the project has audited it.**
+- **`https` is TLS 1.3, written in Blorp. No one outside the project has audited it.**
   Until someone has, do not use it for passwords, payments or anything else whose
   exposure would cost you. Plain `http` does not use it.
+- **On macOS the system judges the server's certificate. On Linux Blorp does,** by the
+  list of root certificate authorities that the machine keeps. Without one, an `https`
+  URL, or a redirect to one, is `NoRoots` before any lookup. Images for containers often
+  leave it out, so install it:
+
+  ```sh
+  apt-get install ca-certificates         # Debian, Ubuntu
+  apk add ca-certificates                 # Alpine
+  dnf install ca-certificates             # Fedora, RHEL
+  zypper install ca-certificates-mozilla  # openSUSE
+  ```
+
+  The list is the first of these files that can be read, and `SSL_CERT_FILE` is not:
+
+  ```text
+  /etc/ssl/certs/ca-certificates.crt
+  /etc/pki/tls/certs/ca-bundle.crt
+  /etc/ssl/ca-bundle.pem
+  /etc/pki/tls/cacert.pem
+  /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+  /etc/ssl/cert.pem
+  ```
+- **A revoked certificate may be accepted** until it expires, and whoever stole its key
+  can pose as that server until then. Linux never checks, as Go and curl do not, and
+  macOS refuses only those that it has heard of.
 - **Linking.** On macOS a program that imports this module needs
   `-framework Security -framework CoreFoundation`, even if it only fetches plain
   `http`. `blorp run` passes them.
@@ -2157,9 +2180,10 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   a `POST` may have been acted on. `Expired` can also mean that this machine's clock is
   wrong, and `Untrusted` that the server leaves out an intermediate certificate, which a
   browser fetches and Blorp does not. No setting skips the check.
-- **A local server with a certificate of your own** needs your macOS account to trust it.
-  The first command makes one that macOS accepts: it must name the host, be for a server,
-  and last at most 825 days. The second changes the machine, for your other programs too:
+- **A local server with a certificate of your own** needs the machine to trust it. On
+  macOS the first command makes one that is accepted: it must name the host, be for a
+  server, and last at most 825 days. The second has your account trust it, in your other
+  programs too:
 
   ```sh
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout local.key -out local.pem \
@@ -2171,12 +2195,29 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
   certificate. Keep `-s`: a certificate like this one can often sign others, and without
   `-s` whoever holds its key could pose as any site to those programs.
   `security remove-trusted-cert local.pem` ends the trust.
+
+  On Debian or Ubuntu, with `ca-certificates` installed:
+
+  ```sh
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout local.key -out local.pem \
+      -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+      -addext extendedKeyUsage=serverAuth -addext basicConstraints=critical,CA:FALSE
+  sudo cp local.pem /usr/local/share/ca-certificates/local.crt
+  sudo update-ca-certificates
+  ```
+
+  Every program on the machine then trusts it, but with `CA:FALSE` only for its own
+  names: without that, whoever holds `local.key` could pose as any site. To end the
+  trust, run `sudo rm /usr/local/share/ca-certificates/local.crt` and
+  `sudo update-ca-certificates --fresh`.
 - **Waiting.** A cancelled task's lookup, connect, certificate check and receive end with
   `Cancelled`: at once when nothing is arriving, and by the timeout at the latest
   while bytes keep coming, since bytes already buffered are read first. A send does not, since `tcp.send` cannot be cancelled, so a stalled
   upload holds its task until the timeout. The request is written whole before the
   response is read, so a server that answers at length without reading can stall
-  both until the timeout.
+  both until the timeout. On Linux the certificate check is Blorp's own work, not a
+  wait: it takes 1 to 10 ms at `-O2`, and up to a quarter of a second under `blorp run`,
+  and other tasks wait meanwhile.
 - **Permissions.** A fetch needs `Network` and `Clock`. A program's tests need
   neither: `mock http.send = answered:` replaces the exchange, and `get` and
   `send_following` go through it. A mock sees the URL's host, not the address it

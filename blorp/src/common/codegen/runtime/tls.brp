@@ -1,5 +1,6 @@
--- The C half of network/_tls.brp (TLS_PLAN.md): what a TLS client asks of its platform,
--- which is randomness and a judge of the server. Everything else is Blorp's.
+-- The C half of network/_tls.brp (TLS_PLAN.md, CERTIFICATES_PLAN.md): what a TLS client
+-- asks of its platform, which is randomness and, on macOS, a judge of the server. Where
+-- the system has no judge, Blorp is one, and asks for the roots that the system keeps.
 --
 -- A native reports a failure as an Int code that the module decodes: a kind it names has
 -- the positive code below, and a certificate refused for any other reason keeps
@@ -21,11 +22,43 @@ TLS_NOT_STARTED: String = "BLORP_TLS_OUT_OF_RESOURCES"
 TLS_WITHDRAWN: String = "BLORP_TLS_CANCELLED"
 
 
+private pure func quoted(paths: List[String]) -> String:
+    paths
+        .map(pure func(path: String) -> String: "\"${path}\"")
+        .join(",")
+
+
+-- Where a system keeps the roots that it trusts: Go's list. The first that can be read is
+-- the one.
+private ROOT_FILES: List[String] = [
+    -- Debian, Ubuntu, Alpine and Gentoo.
+    "/etc/ssl/certs/ca-certificates.crt",
+    -- Fedora and RHEL.
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    -- openSUSE.
+    "/etc/ssl/ca-bundle.pem",
+    -- OpenELEC.
+    "/etc/pki/tls/cacert.pem",
+    -- RHEL 7 and later.
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    -- Alpine.
+    "/etc/ssl/cert.pem"
+]
+
+
+-- Far over any system's list, which is under half a megabyte. A larger file is passed
+-- over as one that cannot be read, since an allocation that fails ends the program.
+private ROOT_FILE_BYTES_MOST: Int = 8_388_608
+
+
 -- After the fs helpers, whose codes it uses, the process helpers, whose fork lock and
 -- private descriptors its pipe takes, the clock's deadline and the readable wait, and
 -- the thread's start. Only a program that fetches emits it, and on macOS it then links
--- Security and CoreFoundation. On another platform `available` fails, so the rest is
--- never reached.
+-- Security and CoreFoundation.
+--
+-- The roots' paths are fixed here, and the native takes none, so that a program which
+-- may use the network cannot read another file with it. The two natives that answer yes
+-- or no say no with the code 0, which nothing reads.
 --
 -- Security asks a system service that takes no timeout and could stall. So the judging
 -- runs as a lookup does (dns_lookup_runtime): a detached thread and its waiter share a
@@ -34,27 +67,13 @@ TLS_WITHDRAWN: String = "BLORP_TLS_CANCELLED"
 pure func tls_runtime(byte_list_type: String) -> String:
     |
     |enum {
-    |BLORP_TLS_UNAVAILABLE=1,BLORP_TLS_TIMED_OUT=2,BLORP_TLS_CANCELLED=3,BLORP_TLS_OUT_OF_RESOURCES=4,
+    |BLORP_TLS_TIMED_OUT=1,BLORP_TLS_CANCELLED=2,BLORP_TLS_OUT_OF_RESOURCES=3,
     |/* The server has not shown that it holds the certificate's key. */
-    |BLORP_TLS_UNPROVEN=5,
+    |BLORP_TLS_UNPROVEN=4,
     |/* Why a certificate was refused. */
-    |BLORP_TLS_EXPIRED=6,BLORP_TLS_WRONG_NAME=7,BLORP_TLS_REVOKED=8,BLORP_TLS_UNTRUSTED=9,BLORP_TLS_UNUSABLE=10
+    |BLORP_TLS_EXPIRED=5,BLORP_TLS_WRONG_NAME=6,BLORP_TLS_REVOKED=7,BLORP_TLS_UNTRUSTED=8,BLORP_TLS_UNUSABLE=9
     |};
-    |#if defined(__APPLE__)
-    |#include <CoreFoundation/CoreFoundation.h>
-    |#include <Security/SecCertificate.h>
-    |#include <Security/SecCertificateOIDs.h>
-    |#include <Security/SecItem.h>
-    |#include <Security/SecKey.h>
-    |#include <Security/SecPolicy.h>
-    |#include <Security/SecTrust.h>
-    |#include <stdatomic.h>
     |#include <sys/random.h>
-    |enum {BLORP_TLS_JUDGINGS_MOST=256};
-    |uint8_t blorp_tls_available(int64_t *error){
-    |(void)error;
-    |return BLORP_FS_SUCCEEDED;
-    |}
     |/* `count` bytes from the operating system, at most the 256 that getentropy gives. */
     |uint8_t blorp_tls_random(int64_t count,${byte_list_type} *bytes,int64_t *error){
     |${list_root_allocation(byte_list_type, "result", "(size_t)count")}
@@ -65,6 +84,50 @@ pure func tls_runtime(byte_list_type: String) -> String:
     |(void)error;
     |result->length=count;
     |*bytes=result;
+    |return BLORP_FS_SUCCEEDED;
+    |}
+    |static const char *const BLORP_TLS_ROOT_FILES[]={${quoted(ROOT_FILES)}};
+    |/* The whole of `descriptor`'s file, or NULL: only a regular file is read, so that nothing else can hold the program up. */
+    |static ${byte_list_type} blorp_tls_file(int descriptor){
+    |struct stat status;
+    |if(fstat(descriptor,&status)!=0||!S_ISREG(status.st_mode)||status.st_size>${ROOT_FILE_BYTES_MOST})return NULL;
+    |const size_t size=(size_t)status.st_size;
+    |${list_root_allocation(byte_list_type, "result", "size")}
+    |size_t used=0;
+    |while(used<size){
+    |ssize_t received;
+    |BLORP_FS_RETRY(received,read(descriptor,result->values+used,size-used));
+    |if(received<0){blorp_memory_release(result);return NULL;}
+    |if(received==0)break;
+    |used+=(size_t)received;
+    |}
+    |result->length=(int64_t)used;
+    |return result;
+    |}
+    |uint8_t blorp_tls_system_roots(${byte_list_type} *bytes,int64_t *error){
+    |for(size_t index=0;index<sizeof BLORP_TLS_ROOT_FILES/sizeof *BLORP_TLS_ROOT_FILES;index++){
+    |int descriptor;
+    |BLORP_FS_RETRY(descriptor,open(BLORP_TLS_ROOT_FILES[index],O_RDONLY|O_NONBLOCK|O_CLOEXEC));
+    |if(descriptor<0)continue;
+    |${byte_list_type} file=blorp_tls_file(descriptor);
+    |(void)close(descriptor);
+    |if(file!=NULL){*bytes=file;return BLORP_FS_SUCCEEDED;}
+    |}
+    |*error=0;
+    |return BLORP_FS_FAILED;
+    |}
+    |#if defined(__APPLE__)
+    |#include <CoreFoundation/CoreFoundation.h>
+    |#include <Security/SecCertificate.h>
+    |#include <Security/SecCertificateOIDs.h>
+    |#include <Security/SecItem.h>
+    |#include <Security/SecKey.h>
+    |#include <Security/SecPolicy.h>
+    |#include <Security/SecTrust.h>
+    |#include <stdatomic.h>
+    |enum {BLORP_TLS_JUDGINGS_MOST=256};
+    |uint8_t blorp_tls_system_judges(int64_t *error){
+    |(void)error;
     |return BLORP_FS_SUCCEEDED;
     |}
     |/* What the server claims. Its parts are copies, since the waiter may leave before the thread has read them. */
@@ -261,16 +324,15 @@ pure func tls_runtime(byte_list_type: String) -> String:
     |return BLORP_FS_FAILED;
     |}
     |#else
-    |uint8_t blorp_tls_available(int64_t *error){
-    |*error=BLORP_TLS_UNAVAILABLE;
+    |uint8_t blorp_tls_system_judges(int64_t *error){
+    |*error=0;
     |return BLORP_FS_FAILED;
     |}
-    |static uint8_t blorp_tls_no_platform(void){
-    |(void)fprintf(stderr,"blorp: tls runtime defect: a session on a platform that has none\n");
+    |uint8_t blorp_tls_judge_body(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error,int cancel){
+    |(void)host;(void)chain;(void)scheme;(void)signature;(void)content;(void)nanoseconds;(void)error;(void)cancel;
+    |(void)fprintf(stderr,"blorp: tls runtime defect: the system was asked to judge where it does not\n");
     |abort();
     |}
-    |uint8_t blorp_tls_random(int64_t count,${byte_list_type} *bytes,int64_t *error){(void)count;(void)bytes;(void)error;return blorp_tls_no_platform();}
-    |uint8_t blorp_tls_judge_body(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error,int cancel){(void)host;(void)chain;(void)scheme;(void)signature;(void)content;(void)nanoseconds;(void)error;(void)cancel;return blorp_tls_no_platform();}
     |#endif
     |uint8_t blorp_tls_judge(const struct blorp_string *host,${byte_list_type} chain,int64_t scheme,${byte_list_type} signature,${byte_list_type} content,int64_t nanoseconds,int64_t *error){
     |return blorp_tls_judge_body(host,chain,scheme,signature,content,nanoseconds,error,-1);

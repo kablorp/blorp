@@ -1,7 +1,6 @@
 -- An HTTP/1.1 client: `send` makes one whole exchange, and `get` and `send_following`
 -- follow redirects by calling it again. Import it as `network/http_client as http`.
--- `https` is TLS 1.3, and works on macOS only so far: elsewhere it is
--- `HttpsUnavailable` (TLS_PLAN.md).
+-- `https` is TLS 1.3 (TLS_PLAN.md).
 import:
     _base:
         Int,
@@ -23,6 +22,7 @@ import:
         receive_until_read
     network/_tls as tls:
         EXPIRED_CODE,
+        Judge,
         REVOKED_CODE,
         TlsError,
         UNTRUSTED_CODE,
@@ -97,8 +97,9 @@ union HttpError:
     -- Not an `http` or `https` URL with a host and no user info, or its host is not
     -- a name or an address.
     InvalidUrl
-    -- An `https` URL on a platform where Blorp has no TLS yet: only macOS has it.
-    HttpsUnavailable
+    -- An `https` URL on a machine with no list of root certificate authorities, or none
+    -- that can be read. That server was sent nothing.
+    NoRoots
     -- A server's certificate was refused, and that server was sent no request. After a
     -- redirect, the servers before it had theirs.
     CertificateRefused(CertificateFault)
@@ -125,13 +126,14 @@ union HttpError:
 
 ---
 Why a server's certificate was refused. No setting accepts it: a server whose own
-certificate is right for its users has it added to their machines' keychains.
+certificate is right for its users has it added to what their machines trust.
 ---
 fixed union CertificateFault:
     -- It has expired, or is not valid yet.
     Expired
     -- It is for another host.
     WrongName
+    -- Only macOS finds this, and not for every revoked certificate.
     Revoked
     -- No path leads to a root that this machine trusts.
     Untrusted
@@ -151,7 +153,7 @@ implements Stringable for CertificateFault:
             Revoked:
                 "its issuer has revoked it; do not trust this server"
             Untrusted:
-                "no authority that this machine trusts has signed it; for a server of your own, see https in the standard library's README; otherwise the server may leave out an intermediate certificate, or something on the network may pose as it"
+                "no authority that this machine trusts has signed it; for a server of your own, see https in the standard library's README; otherwise the server may leave out an intermediate certificate, this machine's list of authorities may be old, or something on the network may pose as it"
             Unusable:
                 "it cannot be read, or may not be used for TLS; try another network, then tell the site's owner"
             OtherCertificateFault(number):
@@ -178,8 +180,8 @@ implements Stringable for HttpError:
         match value:
             InvalidUrl:
                 "the URL, or a redirect from it, is not an http or https URL with a host and no user info, such as https://example.com/"
-            HttpsUnavailable:
-                "the URL, or a redirect from it, needs https, which works only on macOS so far"
+            NoRoots:
+                "this machine has no list of certificate authorities to check an https server by, so that server was sent nothing; install the ca-certificates package, then try again"
             HttpError.CertificateRefused(refusal):
                 "the server's certificate was refused, and that server was sent no request: ${refusal}"
             HttpError.HandshakeFailed:
@@ -432,7 +434,7 @@ func send(request: HttpRequest) -> Result[HttpResponse, HttpError]:
         )
 
 
--- Asks first whether there is TLS here, so that where there is none, nothing is looked
+-- Asks first who can judge the server here, so that where nobody can, nothing is looked
 -- up. The lookup gets the very text that the certificate is checked for, but for a
 -- final dot, which the check drops.
 private func reach_securely(
@@ -442,7 +444,7 @@ private func reach_securely(
     url: Url,
     deadline: Duration
 ) -> Result[HttpResponse, HttpError]:
-    _ ?= tls.available().map_err(tls_failure)
+    judge ?= tls.judge_here().to_result(HttpError.NoRoots)
 
     reach(
         host,
@@ -450,6 +452,7 @@ private func reach_securely(
         deadline,
         func(connection: Connection) -> Result[HttpResponse, HttpError]: exchange_securely(
             connection,
+            judge,
             host,
             outgoing,
             url,
@@ -589,8 +592,6 @@ pure func decode_https_error(code: Int) -> HttpError:
 
 private pure func tls_failure(error: TlsError) -> HttpError:
     match error:
-        TlsError.NoTls:
-            HttpsUnavailable
         TlsError.HandshakeFailed:
             HttpError.HandshakeFailed
         TlsError.CertificateRefused(code):
@@ -647,6 +648,7 @@ private func receive_from(
 
 private func exchange_securely(
     connection: Connection,
+    judge: Judge,
     host: String,
     outgoing: Outgoing,
     url: Url,
@@ -654,6 +656,7 @@ private func exchange_securely(
 ) -> Result[HttpResponse, HttpError]:
     tls.with_answer(
         connection,
+        judge,
         host,
         outgoing.written,
         deadline,

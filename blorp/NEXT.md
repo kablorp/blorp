@@ -550,11 +550,12 @@ done.
     variables read after it"); and landing 4, `network/_reading` and `network/http_client`:
     `send`, `get`, `send_following` and `redirected`, with the README's section
     and an e2e fixture (`fixtures/network/http_client.brp`). Its loops leave by
-    `break`: 15 MiB then 2,000 one-byte chunks cost 0.05 s of CPU. Then `https` on macOS:
+    `break`: 15 MiB then 2,000 one-byte chunks cost 0.05 s of CPU. Then `https`:
     stage 1 of [`TLS_PLAN.md`](TLS_PLAN.md), TLS 1.3 in Blorp, with macOS as the judge
-    of certificates.
-  - **Next:** stage 2, certificates in Blorp, which brings `https` to Linux; then
-    stage 3, AES and P-256. Left from landing 4: `MANIFEST_PERMISSIONS_PLAN.md`'s
+    of certificates; and stage 2, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md), with
+    Blorp as the judge on Linux.
+  - **Next:** stage 2's public suites (Wycheproof, x509-limbo); then stage 3, AES and
+    P-256. Left from landing 4: `MANIFEST_PERMISSIONS_PLAN.md`'s
     four corrections, whichever of the two lands second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library

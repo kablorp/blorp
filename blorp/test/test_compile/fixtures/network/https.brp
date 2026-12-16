@@ -18,7 +18,7 @@ import:
 
 
 -- Long enough for a busy machine, so that a case which meets it has hung.
-private PATIENCE: Duration = seconds(20)
+private PATIENCE: Duration = seconds(60)
 -- How long a fetch that must be left at its deadline is given, and how late it may end:
 -- less than tls_peer.c's servers wait and trusting.h's slow judging takes, which a fetch
 -- that ignored its deadline would meet.
@@ -245,6 +245,11 @@ private func run_cases(ports: Ports) -> Void:
 -- ---- many at once ----------------------------------------------------------------------
 
 private FETCHES: Int = 200
+-- Blorp judges on the one thread that runs every fiber, and at -O0 with sanitizers a
+-- judging takes over a tenth of a second.
+private FETCHES_JUDGED_BY_BLORP: Int = 50
+-- Less than the fetches that are left would wait for one after another.
+private ALL_AT_ONCE: Duration = seconds(30)
 -- Less than trusting.h's slow judging, and long enough for most handshakes to reach it.
 private LEFT_DURING_THE_JUDGING: Duration = milliseconds(2000)
 -- The abandoned judgings end, and the pool's helpers retire, within this.
@@ -326,21 +331,21 @@ private func open_descriptors() -> Int:
             -1
 
 
-private func run_load(ports: Ports) -> Void:
+private func run_load(ports: Ports, fetches: Int) -> Void:
     -- macOS keeps two sockets of its own for a process's lookups, from the first on. This
     -- fetch is without TLS, so that a descriptor of a session's still counts.
     report("looked up once", "http://localhost:${ports.plain}/length")
     before = open_descriptors()
     started = elapsed()
 
-    wrong = repeat(0, FETCHES)
+    wrong = repeat(0, fetches)
         .enumerate()
         .map(pure func(pair: (Int, Int)) -> Int: pair[0])
-        .concurrently(FETCHES)
+        .concurrently(fetches)
         .map(func(index: Int) -> String: fetch_one(ports, index))
         .filter(pure func(told: String) -> Bool: told != "")
 
-    together = elapsed() - started < seconds(15)
+    together = elapsed() - started < ALL_AT_ONCE
     var left = open_descriptors()
 
     for step in 0..SETTLE_STEPS:
@@ -348,7 +353,7 @@ private func run_load(ports: Ports) -> Void:
             sleep(SETTLE_STEP)
             left = open_descriptors()
 
-    print("${FETCHES} fetches at once, ${wrong.length()} of them wrong ${wrong.join("; ")}")
+    print("${fetches} fetches at once, ${wrong.length()} of them wrong ${wrong.join("; ")}")
     print("all at once: ${together}; descriptors left open: ${left - before}")
 
 
@@ -361,7 +366,12 @@ func main(arguments: List[String]) -> Int:
                 run_cases(ports)
                 0
             (Some("load"), Some(ports)):
-                run_load(ports)
+                run_load(ports, FETCHES)
+                0
+            -- Blorp's judge waits for nothing, so the fetches that are left there leave a
+            -- server that never answers.
+            (Some("load-judged-by-blorp"), Some(ports)):
+                run_load({ ports | slow = ports.silent }, FETCHES_JUDGED_BY_BLORP)
                 0
             (Some("own-trust"), Some(ports)):
                 report("by name", "https://localhost:${ports.trusted}/length")

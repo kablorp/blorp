@@ -1,7 +1,7 @@
 -- The client's side of HTTPS (TLS_PLAN.md), for http_client alone: it moves a TLS
--- session's bytes over a connection, and asks the platform for randomness and for its
--- judgement of the server. _tls_handshake.brp is the protocol, and
--- src/common/codegen/runtime/tls.brp the platform's half, which is macOS's only.
+-- session's bytes over a connection, and has the server judged: by macOS there, and by
+-- _certificate_paths.brp everywhere else (CERTIFICATES_PLAN.md). _tls_handshake.brp is
+-- the protocol, and src/common/codegen/runtime/tls.brp the platform's half.
 --
 -- Two records sealed with one key and number let anyone forge more, and a value can be
 -- copied. So a session's sending keys never leave `with_answer`, and `shake_hands`
@@ -20,7 +20,10 @@ import:
     order: min
     result: Result methods
     string: String methods
-    time: Duration, elapsed, to_nanoseconds
+    time: Duration, Instant, elapsed, from_unix_seconds, to_nanoseconds
+    ./_certificate_names: to_host
+    ./_certificate_paths: Refusal(Unusable, Untrusted, Expired, WrongName, Forged), judge_claim
+    ./_roots: Root, to_roots
     ./_tls_handshake:
         Arrival(Data, Ended, NeedsInput, Ruined),
         Claim,
@@ -54,12 +57,10 @@ import:
 Why a session could not open, or could not go on. Each is final.
 ---
 union TlsError:
-    -- The platform has no TLS that this module uses.
-    NoTls
     -- Nothing in common, a server that broke the rules of a handshake or gave up, or one
     -- that does not hold its certificate's key.
     HandshakeFailed
-    -- The server's certificate was refused, with the platform's code for why, which
+    -- The server's certificate was refused, with one of the codes below for why, which
     -- http_client reads as its CertificateFault: programs cannot match on a union of
     -- this module.
     CertificateRefused(Int)
@@ -73,26 +74,36 @@ union TlsError:
     OtherOs(Int)
 
 
--- The runtime's codes (BLORP_TLS_* in the C side). The last five are certificates', and
--- any other is one that was refused for a reason of macOS's own.
-private NO_TLS_CODE: Int = 1
-private TIMED_OUT_CODE: Int = 2
-private CANCELLED_CODE: Int = 3
-private OUT_OF_RESOURCES_CODE: Int = 4
-private UNPROVEN_CODE: Int = 5
-EXPIRED_CODE: Int = 6
-WRONG_NAME_CODE: Int = 7
-REVOKED_CODE: Int = 8
-UNTRUSTED_CODE: Int = 9
-UNUSABLE_CODE: Int = 10
-
-
-private func native_available() -> Result[Void, Int]:
-    builtin("tls.available", Network)
+-- Why there is no judgement, or a bad one: the runtime's codes (BLORP_TLS_* in the C
+-- side), which Blorp's own judge gives too. The last five are certificates', and any
+-- other is one that was refused for a reason of macOS's own.
+private TIMED_OUT_CODE: Int = 1
+private CANCELLED_CODE: Int = 2
+private OUT_OF_RESOURCES_CODE: Int = 3
+private UNPROVEN_CODE: Int = 4
+EXPIRED_CODE: Int = 5
+WRONG_NAME_CODE: Int = 6
+REVOKED_CODE: Int = 7
+UNTRUSTED_CODE: Int = 8
+UNUSABLE_CODE: Int = 9
 
 
 private func native_random(count: Int) -> Result[List[UInt8], Int]:
     builtin("tls.random", Network)
+
+
+private func native_system_judges() -> Result[Void, Int]:
+    builtin("tls.system_judges", Network)
+
+
+private func native_system_roots() -> Result[List[UInt8], Int]:
+    builtin("tls.system_roots", Network)
+
+
+-- It is not in `time`, which the compiler imports: a native there has to wait for a seed
+-- that knows it.
+private func native_unix_seconds() -> Result[Int, Int]:
+    builtin("clock.unix_seconds", Clock)
 
 
 private func native_judge(
@@ -109,9 +120,7 @@ private func native_judge(
 -- Public for http_client's decode_https_error, through which a test binds it to literal
 -- codes.
 pure func decode_tls_error(code: Int) -> TlsError:
-    if code == NO_TLS_CODE:
-        NoTls
-    else if code == TIMED_OUT_CODE:
+    if code == TIMED_OUT_CODE:
         TlsError.TimedOut
     else if code == CANCELLED_CODE:
         TlsError.Cancelled
@@ -151,31 +160,56 @@ private pure func connection_failure(error: ConnectionError) -> TlsError:
 
 
 ---
-Whether this platform has what a session needs: asked before a lookup, so that where it
-has not, nothing is looked up.
+Who decides on this machine whether a server is who it says.
 ---
-func available() -> Result[Void, TlsError]:
-    native_available().map_err(decode_tls_error)
+union Judge:
+    -- macOS. It knows which roots a user or a company has added, which Apple has
+    -- withdrawn, and some certificates that were revoked.
+    System
+    -- Blorp, with the roots that the machine trusts: at least one.
+    private Ours(List[Root])
 
 
 ---
-Shakes hands over `connection` with the server that claims to be `host`, has the platform
-judge it, sends the whole of `request`, all before the elapsed time reaches `deadline`,
-and runs `body` with what the server has sent so far. Then it sends the last message: the
-alert that `body` failed with, or the closing one that a client owes (RFC 9112, section
-9.8).
+This machine's judge, or None when it has no list of roots that can be read. Ask before a
+lookup, so that then nothing is sent.
+---
+func judge_here() -> Option[Judge]:
+    if native_system_judges().is_ok():
+        Some(System)
+    else:
+        our_judge()
+
+
+private func our_judge() -> Option[Judge]:
+    file ?= native_system_roots().to_option()
+    roots = to_roots(from_list(file))
+
+    if roots.is_empty():
+        None
+    else:
+        Some(Ours(roots))
+
+
+---
+Shakes hands over `connection` with the server that claims to be `host`, has `judge`
+decide whether it is, sends the whole of `request`, all before the elapsed time reaches
+`deadline`, and runs `body` with what the server has sent so far. Then it sends the last
+message: the alert that `body` failed with, or the closing one that a client owes (RFC
+9112, section 9.8).
 
 `host` is the text whose addresses the connection goes to. A server may answer and close
 before it has read the request, so `body` runs even when the request was cut off.
 ---
 func with_answer(
     connection: Connection,
+    judge: Judge,
     host: String,
     request: Bytes,
     deadline: Duration,
     body: scoped (Incoming) -> Result[t, TlsError]
 ) -> Result[t, TlsError]:
-    session ?= shake_hands(connection, host.without_final_dot(), deadline)
+    session ?= shake_hands(connection, judge, host.without_final_dot(), deadline)
     keys ?= send_request(session, connection, request, deadline)
     outcome = body(session.incoming)
 
@@ -198,6 +232,7 @@ private pure func without_final_dot(host: String) -> String:
 
 private func shake_hands(
     connection: Connection,
+    judge: Judge,
     host: String,
     deadline: Duration
 ) -> Result[Session, TlsError]:
@@ -223,7 +258,7 @@ private func shake_hands(
                     Ok(data): progress = given(handshake, data)
                     Err(error): outcome = Some(Err(handshake_failure(error)))
             Judging(unjudged, claim):
-                match judge(host, claim, deadline):
+                match judge.verdict(claim, host, deadline):
                     Ok(_):
                         progress = judged(unjudged)
                     Err(code):
@@ -270,8 +305,50 @@ private func drawn_key() -> Result[Bytes32, TlsError]:
         None: fault("tls.random gave another number of bytes than it was asked for")
 
 
--- The platform's judgement: nothing, or its code for why not.
-private func judge(host: String, claim: Claim, deadline: Duration) -> Result[Void, Int]:
+-- Whether the server is `host`, or the code for why not.
+private func verdict(
+    judge: Judge,
+    claim: Claim,
+    host: String,
+    deadline: Duration
+) -> Result[Void, Int]:
+    match judge:
+        System: system_verdict(claim, host, deadline)
+        Ours(roots): our_verdict(roots, claim, host, deadline)
+
+
+-- Nothing can interrupt a pure function, so the judging may end late, and a connection
+-- sends what it has room for even with no time left. So the time is asked again.
+private func our_verdict(
+    roots: List[Root],
+    claim: Claim,
+    host: String,
+    deadline: Duration
+) -> Result[Void, Int]:
+    _ ?= judge_claim(claim, to_host(host), roots, now()).map_err(code_of)
+
+    if elapsed() < deadline:
+        Ok(void)
+    else:
+        Err(TIMED_OUT_CODE)
+
+
+private func now() -> Instant:
+    match native_unix_seconds():
+        Ok(count): from_unix_seconds(count)
+        Err(_): fault("the runtime could not read the date, which never fails")
+
+
+private pure func code_of(refusal: Refusal) -> Int:
+    match refusal:
+        Unusable: UNUSABLE_CODE
+        Untrusted: UNTRUSTED_CODE
+        Expired: EXPIRED_CODE
+        WrongName: WRONG_NAME_CODE
+        Forged: UNPROVEN_CODE
+
+
+private func system_verdict(claim: Claim, host: String, deadline: Duration) -> Result[Void, Int]:
     chain = claim.chain.fold(
         from_list([]),
         pure func(all: Bytes, certificate: Bytes) -> Bytes: all.with_sized(certificate)
