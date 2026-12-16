@@ -344,7 +344,7 @@ union ConstantTable:
 ```
 
 **`UInt8` in compiler source.** The `UInt8` arms use `UInt8` in compiler
-source, as `src/lsp/positions.brp:32` already does. The bootstrap-subset
+source, as `src/common/syntax/positions.brp:32` already does. The bootstrap-subset
 sentence in `AGENTS.md:10-12` predates `UInt8` and is reported as stale.
 
 ### Primitives: delegated
