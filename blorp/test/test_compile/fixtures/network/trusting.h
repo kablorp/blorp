@@ -12,8 +12,9 @@
 #include <stdbool.h>
 #include <unistd.h>
 
-/* Longer than a fetch of the slow server waits, so each is left during its judging. */
-enum { SLOW_JUDGING_MILLISECONDS = 3000, THREADS_END_MILLISECONDS = 10000 };
+/* Longer than a fetch of the slow server waits, so each is left during its judging, by enough for a busy machine that stalls
+ * the program: a fetch cancelled after its judging has ended may send its request, since a send is never cancelled. */
+enum { SLOW_JUDGING_MILLISECONDS = 6000, THREADS_END_MILLISECONDS = 10000 };
 
 static atomic_int slow_judgings, judging_threads_started, judging_threads_ended;
 static _Thread_local int judges;
