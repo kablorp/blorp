@@ -1,0 +1,595 @@
+-- TLS 1.3's handshake messages (RFC 8446, section 4): the two that a client writes, and
+-- a reader for each that it receives. A reader takes a whole message's body and gives
+-- what the client needs of it, or the alert that the server is owed. Internal to TLS,
+-- and not API. A bare section number is RFC 8446's, in all of `_tls`'s modules.
+import:
+    _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
+    _bytes32: BYTES, Bytes32, bytes32
+    binary: append_uint8, append_uint16_be, uint16_be_at, uint8_at
+    bytes: Bytes, from_list, String methods
+    dict: Dict, empty
+    int64: Int methods
+    list: List methods, repeat
+    option: Option methods
+    result: Result methods
+    sha256: Sha256Digest, sha256
+
+
+CLIENT_HELLO: Int = 1
+SERVER_HELLO: Int = 2
+NEW_SESSION_TICKET: Int = 4
+ENCRYPTED_EXTENSIONS: Int = 8
+CERTIFICATE: Int = 11
+CERTIFICATE_REQUEST: Int = 13
+CERTIFICATE_VERIFY: Int = 15
+FINISHED: Int = 20
+KEY_UPDATE: Int = 24
+private MESSAGE_HASH: Int = 254
+
+private SERVER_NAME: Int = 0
+private SUPPORTED_GROUPS: Int = 10
+private SIGNATURE_ALGORITHMS: Int = 13
+private ALPN: Int = 16
+private SUPPORTED_VERSIONS: Int = 43
+private COOKIE: Int = 44
+private KEY_SHARE: Int = 51
+
+private X25519: Int = 0x001D
+private CHACHA20_POLY1305_SHA256: Int = 0x1303
+private TLS_1_2: Int = 0x0303
+private TLS_1_3: Int = 0x0304
+private HOST_NAME: Int = 0
+private HTTP_1_1: String = "http/1.1"
+
+
+-- Why a client ends a session, each with the alert it sends (RFC 8446, section 6).
+fixed union Alert:
+    UnexpectedMessage
+    BadRecordMac
+    RecordOverflow
+    IllegalParameter
+    DecodeError
+    DecryptError
+    ProtocolVersion
+    MissingExtension
+    UnsupportedExtension
+
+
+pure func number(alert: Alert) -> Int:
+    match alert:
+        UnexpectedMessage: 10
+        BadRecordMac: 20
+        RecordOverflow: 22
+        IllegalParameter: 47
+        DecodeError: 50
+        DecryptError: 51
+        ProtocolVersion: 70
+        MissingExtension: 109
+        UnsupportedExtension: 110
+
+
+pure func require(holds: Bool, otherwise: Alert) -> Result[Void, Alert]:
+    if holds:
+        Ok(void)
+    else:
+        Err(otherwise)
+
+
+EMPTY: Bytes = from_list([])
+
+
+private pure func sized8(content: Bytes) -> Bytes:
+    EMPTY.append_uint8(content.length()) + content
+
+
+private pure func sized16(content: Bytes) -> Bytes:
+    EMPTY.append_uint16_be(content.length()) + content
+
+
+private pure func numbers(values: List[Int]) -> Bytes:
+    values.fold(
+        EMPTY,
+        pure func(written: Bytes, value: Int) -> Bytes: written.append_uint16_be(value)
+    )
+
+
+private pure func extension(kind: Int, content: Bytes) -> Bytes:
+    numbers([kind]) + sized16(content)
+
+
+pure func message(kind: Int, body: Bytes) -> Bytes:
+    (
+        EMPTY
+            .append_uint8(kind)
+            .append_uint8(
+                body
+                    .length()
+                    .shift_right(16)
+            )
+            .append_uint16_be(
+                body
+                    .length()
+                    .bit_and(0xFFFF)
+            )
+        + body
+    )
+
+
+-- What a server may sign its handshake with: ECDSA with P-256 and P-384, and RSA-PSS.
+private HANDSHAKE_SIGNATURES: List[Int] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806]
+-- RSA PKCS #1, which only a certificate may be signed with.
+private CERTIFICATE_SIGNATURES: List[Int] = [0x0401, 0x0501, 0x0601]
+
+
+-- What a client's hello says that is its own: kept, since a retried hello repeats it.
+record Offer {
+    -- None for an address, which is never sent as a name (RFC 6066, section 3).
+    name: Option[String],
+    random: Bytes32,
+    session_id: Bytes32,
+    share: Bytes
+}
+
+
+pure func client_hello(offer: Offer, cookie: Option[Bytes]) -> Bytes:
+    name = match offer.name:
+        Some(text):
+            extension(
+                SERVER_NAME,
+                sized16(EMPTY.append_uint8(HOST_NAME) + sized16(text.to_bytes()))
+            )
+        None:
+            EMPTY
+
+    returned = match cookie:
+        Some(content): extension(COOKIE, sized16(content))
+        None: EMPTY
+
+    extensions = (
+        name
+        + extension(SUPPORTED_GROUPS, sized16(numbers([X25519])))
+        + extension(
+            SIGNATURE_ALGORITHMS,
+            sized16(numbers(HANDSHAKE_SIGNATURES.concat(CERTIFICATE_SIGNATURES)))
+        )
+        + extension(ALPN, sized16(sized8(HTTP_1_1.to_bytes())))
+        + extension(SUPPORTED_VERSIONS, sized8(numbers([TLS_1_3])))
+        + extension(KEY_SHARE, sized16(numbers([X25519]) + sized16(offer.share)))
+        + returned
+    )
+
+    message(
+        CLIENT_HELLO,
+        (
+            numbers([TLS_1_2])
+            + offer.random.to_bytes()
+            + sized8(offer.session_id.to_bytes())
+            + sized16(numbers([CHACHA20_POLY1305_SHA256]))
+            + sized8(EMPTY.append_uint8(0))
+            + sized16(extensions)
+        )
+    )
+
+
+-- The answer of a client that has no certificate (RFC 8446, section 4.4.2): a
+-- Certificate message of 4 bytes, which say no context and an empty list.
+NO_CERTIFICATE: Bytes = from_list([11, 0, 0, 4, 0, 0, 0, 0])
+
+
+-- The transcript after a retry starts with the first hello's hash (RFC 8446, section
+-- 4.4.1).
+pure func retried_transcript(first_hello: Bytes) -> Bytes:
+    message(MESSAGE_HASH, sha256(first_hello).to_bytes())
+
+
+-- The content whose length is the `width` bytes at `at`, and where it ends.
+private pure func sized_at(data: Bytes, at: Int, width: Int) -> Result[(Bytes, Int), Alert]:
+    start = at + width
+    var length = 0
+
+    for index in at..start:
+        length = (
+            length * 256
+            + data
+                .uint8_at(index)
+                .get_or(0)
+        )
+
+    if start + length > data.length():
+        Err(DecodeError)
+    else:
+        Ok((data.slice(start, start + length), start + length))
+
+
+private pure func number16_at(data: Bytes, at: Int) -> Result[Int, Alert]:
+    data
+        .uint16_be_at(at)
+        .to_result(Alert.DecodeError)
+
+
+private record Extension {
+    kind: Int,
+    content: Bytes
+}
+
+
+private pure func extension_at(data: Bytes, at: Int) -> Result[(Extension, Int), Alert]:
+    kind ?= number16_at(data, at)
+    content ?= sized_at(data, at + 2, 2)
+    Ok(({ kind = kind, content = content[0] }, content[1]))
+
+
+-- The extensions of the list at `at`, which must end its message.
+private pure func extensions_at(data: Bytes, at: Int) -> Result[Dict[Int, Bytes], Alert]:
+    listed ?= sized_at(data, at, 2)
+    _ ?= require(listed[1] == data.length(), DecodeError)
+    read_extensions(listed[0])
+
+
+-- Every kind that has a number here is below this (RFC 8446, section 4.2), and no server
+-- sends more than a few. A server chooses the kinds, so it could make each of many cost
+-- a search through all the others.
+private MOST_EXTENSIONS: Int = 64
+
+
+-- The extensions in `listed`, by kind. None may come twice (section 4.2).
+private pure func read_extensions(listed: Bytes) -> Result[Dict[Int, Bytes], Alert]:
+    var found: Dict[Int, Bytes] = empty()
+    var fault: Option[Alert] = None
+    var next = 0
+
+    while (
+        fault
+            .is_none()
+            .and(next < listed.length())
+    ):
+        match extension_at(listed, next):
+            Err(alert):
+                fault = Some(alert)
+            Ok((one, end)):
+                next = end
+
+                if (
+                    found
+                        .contains(one.kind)
+                        .or(found.length() == MOST_EXTENSIONS)
+                ):
+                    fault = Some(IllegalParameter)
+                else:
+                    found = found.set(one.kind, one.content)
+
+    match fault:
+        Some(alert): Err(alert)
+        None: Ok(found)
+
+
+private KNOWN: List[Int] = [
+    SERVER_NAME,
+    SUPPORTED_GROUPS,
+    SIGNATURE_ALGORITHMS,
+    ALPN,
+    SUPPORTED_VERSIONS,
+    COOKIE,
+    KEY_SHARE
+]
+
+
+-- The kinds that are not for this message. One that the client knows is refused
+-- wherever it is misplaced.
+private pure func others(
+    extensions: Dict[Int, Bytes],
+    allowed: List[Int]
+) -> Result[List[Int], Alert]:
+    found = extensions
+        .keys()
+        .filter(
+            pure func(kind: Int) -> Bool: allowed
+                .contains(kind)
+                .not()
+        )
+
+    _ ?= require(
+        found
+            .any(pure func(kind: Int) -> Bool: KNOWN.contains(kind))
+            .not(),
+        IllegalParameter
+    )
+
+    Ok(found)
+
+
+-- An answer may hold only what the hello offered (section 4.2).
+private pure func only(extensions: Dict[Int, Bytes], allowed: List[Int]) -> Result[Void, Alert]:
+    unasked ?= others(extensions, allowed)
+    require(unasked.is_empty(), UnsupportedExtension)
+
+
+-- Whether `content` is a list of at least one 16-bit number.
+private pure func read_numbers(content: Bytes) -> Result[Void, Alert]:
+    listed ?= sized_at(content, 0, 2)
+    count = listed[0].length()
+
+    require(
+        (listed[1] == content.length())
+            .and(count > 0)
+            .and(count % 2 == 0),
+        DecodeError
+    )
+
+
+union ServerAnswer:
+    -- The server's X25519 share.
+    Hello(Bytes32)
+    -- The server asks for the hello again, with this cookie.
+    Retry(Bytes)
+
+
+-- After a ServerHello's version, its random and its session id (section 4.1.3).
+private RANDOM_AT: Int = 2
+private SESSION_ID_AT: Int = RANDOM_AT + BYTES
+
+
+-- A ServerHello whose random is this text's SHA-256 is a HelloRetryRequest.
+private RETRY: Bytes = "HelloRetryRequest".to_bytes()
+
+
+-- How the random ends in the hello of a server that speaks TLS 1.3 and was made to
+-- answer with an older version (section 4.1.3).
+private DOWNGRADE: Bytes = "DOWNGRD".to_bytes()
+private DOWNGRADE_AT: Int = SESSION_ID_AT - 8
+
+
+-- What a server is owed whose answer is not TLS 1.3's.
+private pure func older_version(body: Bytes) -> Alert:
+    if body.slice(DOWNGRADE_AT, SESSION_ID_AT - 1) == DOWNGRADE:
+        IllegalParameter
+    else:
+        ProtocolVersion
+
+
+-- A server may ask for the hello again only once (section 4.1.4).
+pure func read_server_hello(
+    body: Bytes,
+    offer: Offer,
+    retried: Bool
+) -> Result[ServerAnswer, Alert]:
+    session ?= sized_at(body, SESSION_ID_AT, 1)
+    suite ?= number16_at(body, session[1])
+
+    compression ?= body
+        .uint8_at(session[1] + 2)
+        .to_result(Alert.DecodeError)
+
+    -- A server of an older version may send no extensions at all.
+    _ ?= require(session[1] + 3 < body.length(), older_version(body))
+    extensions ?= extensions_at(body, session[1] + 3)
+
+    version ?= extensions
+        .get(SUPPORTED_VERSIONS)
+        .to_result(older_version(body))
+
+    _ ?= require(version.length() == 2, DecodeError)
+    _ ?= require(version == numbers([TLS_1_3]), IllegalParameter)
+
+    _ ?= require(session[0] == offer.session_id.to_bytes(), IllegalParameter)
+    _ ?= require(suite == CHACHA20_POLY1305_SHA256, IllegalParameter)
+    _ ?= require(compression == 0, IllegalParameter)
+
+    if body.slice(RANDOM_AT, SESSION_ID_AT) != sha256(RETRY).to_bytes():
+        read_share(extensions)
+    else if retried:
+        Err(UnexpectedMessage)
+    else:
+        read_retry(extensions)
+
+
+private pure func read_share(extensions: Dict[Int, Bytes]) -> Result[ServerAnswer, Alert]:
+    _ ?= only(extensions, [SUPPORTED_VERSIONS, KEY_SHARE])
+
+    content ?= extensions
+        .get(KEY_SHARE)
+        .to_result(Alert.MissingExtension)
+
+    group ?= number16_at(content, 0)
+    share ?= sized_at(content, 2, 2)
+    _ ?= require(share[1] == content.length(), DecodeError)
+    _ ?= require(group == X25519, IllegalParameter)
+
+    bytes32(share[0])
+        .map(Hello)
+        .to_result(Alert.IllegalParameter)
+
+
+-- What fits in a hello beside the rest, whose extensions share one 16-bit length.
+private MOST_COOKIE_BYTES: Int = 64_000
+
+
+-- With one group and one suite on offer, only a cookie can make the next hello differ,
+-- and a retry that changes nothing is refused (section 4.1.4).
+private pure func read_retry(extensions: Dict[Int, Bytes]) -> Result[ServerAnswer, Alert]:
+    _ ?= only(extensions, [SUPPORTED_VERSIONS, KEY_SHARE, COOKIE])
+
+    _ ?= require(
+        extensions
+            .get(KEY_SHARE)
+            .is_none(),
+        IllegalParameter
+    )
+
+    content ?= extensions
+        .get(COOKIE)
+        .to_result(Alert.IllegalParameter)
+
+    cookie ?= sized_at(content, 0, 2)
+
+    _ ?= require(
+        (cookie[1] == content.length()).and(
+            cookie[0]
+                .is_empty()
+                .not()
+        ),
+        DecodeError
+    )
+
+    _ ?= require(cookie[0].length() <= MOST_COOKIE_BYTES, IllegalParameter)
+    Ok(Retry(cookie[0]))
+
+
+-- `named` is whether the hello named the server.
+pure func read_encrypted_extensions(body: Bytes, named: Bool) -> Result[Void, Alert]:
+    extensions ?= extensions_at(body, 0)
+    _ ?= only(extensions, [SERVER_NAME, SUPPORTED_GROUPS, ALPN])
+
+    _ ?= require(
+        named.or(
+            extensions
+                .contains(SERVER_NAME)
+                .not()
+        ),
+        UnsupportedExtension
+    )
+
+    _ ?= require(
+        extensions
+            .get_or(SERVER_NAME, EMPTY)
+            .is_empty(),
+        DecodeError
+    )
+
+    _ ?= extensions
+        .get(SUPPORTED_GROUPS)
+        .map(read_numbers)
+        .get_or(Ok(void))
+
+    match extensions.get(ALPN):
+        None: Ok(void)
+        Some(chosen): require(chosen == sized16(sized8(HTTP_1_1.to_bytes())), IllegalParameter)
+
+
+pure func read_certificate_request(body: Bytes) -> Result[Void, Alert]:
+    context ?= sized_at(body, 0, 1)
+    _ ?= require(context[0].is_empty(), IllegalParameter)
+    extensions ?= extensions_at(body, context[1])
+    -- A request may hold kinds that the client does not know, which it passes over
+    -- (section 4.3.2).
+    _ ?= others(extensions, [SIGNATURE_ALGORITHMS])
+
+    schemes ?= extensions
+        .get(SIGNATURE_ALGORITHMS)
+        .to_result(Alert.MissingExtension)
+
+    read_numbers(schemes)
+
+
+private pure func certificate_at(data: Bytes, at: Int) -> Result[(Bytes, Int), Alert]:
+    certificate ?= sized_at(data, at, 3)
+
+    _ ?= require(
+        certificate[0]
+            .is_empty()
+            .not(),
+        DecodeError
+    )
+
+    listed ?= sized_at(data, certificate[1], 2)
+    extensions ?= read_extensions(listed[0])
+    -- The hello asks for no stapled status and no timestamps.
+    _ ?= only(extensions, [])
+    Ok((certificate[0], listed[1]))
+
+
+-- The chain as DER, the server's own certificate first. Never empty.
+pure func read_certificates(body: Bytes) -> Result[List[Bytes], Alert]:
+    context ?= sized_at(body, 0, 1)
+    _ ?= require(context[0].is_empty(), IllegalParameter)
+    listed ?= sized_at(body, context[1], 3)
+
+    _ ?= require(
+        (listed[1] == body.length()).and(
+            listed[0]
+                .is_empty()
+                .not()
+        ),
+        DecodeError
+    )
+
+    var chain: List[Bytes] = []
+    var fault: Option[Alert] = None
+    var next = 0
+
+    while (
+        fault
+            .is_none()
+            .and(next < listed[0].length())
+    ):
+        match certificate_at(listed[0], next):
+            Err(alert):
+                fault = Some(alert)
+            Ok((certificate, end)):
+                chain = chain.append(certificate)
+                next = end
+
+    match fault:
+        Some(alert): Err(alert)
+        None: Ok(chain)
+
+
+-- What a server signed to show that the certificate is its own.
+record Proof {
+    scheme: Int,
+    signature: Bytes,
+    signed: Bytes
+}
+
+
+pure func read_certificate_verify(body: Bytes, transcript_hash: Bytes) -> Result[Proof, Alert]:
+    scheme ?= number16_at(body, 0)
+    signature ?= sized_at(body, 2, 2)
+    _ ?= require(signature[1] == body.length(), DecodeError)
+    _ ?= require(HANDSHAKE_SIGNATURES.contains(scheme), IllegalParameter)
+
+    Ok({
+        scheme = scheme,
+        signature = signature[0],
+        signed = (
+            from_list(repeat(0x20, 64))
+            + "TLS 1.3, server CertificateVerify".to_bytes()
+            + EMPTY.append_uint8(0)
+            + transcript_hash
+        )
+    })
+
+
+-- Whether a KeyUpdate is well formed. Either value changes the server's keys alone: a
+-- client that has sent its request sends no more data, and only data must wait for an
+-- answer (section 4.6.3).
+pure func read_key_update(body: Bytes) -> Result[Void, Alert]:
+    _ ?= require(body.length() == 1, DecodeError)
+
+    require(
+        (
+            body
+                .uint8_at(0)
+                .get_or(2)
+            <= 1
+        ),
+        IllegalParameter
+    )
+
+
+-- Whether a NewSessionTicket is well formed. This client resumes no session, so nothing
+-- of it is kept.
+pure func read_ticket(body: Bytes) -> Result[Void, Alert]:
+    nonce ?= sized_at(body, 8, 1)
+    ticket ?= sized_at(body, nonce[1], 2)
+
+    _ ?= require(
+        ticket[0]
+            .is_empty()
+            .not(),
+        DecodeError
+    )
+
+    extensions ?= extensions_at(body, ticket[1])
+    _ ?= others(extensions, [])
+    Ok(void)

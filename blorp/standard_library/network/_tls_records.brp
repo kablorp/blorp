@@ -1,0 +1,330 @@
+-- TLS 1.3's key schedule and records (RFC 8446, sections 5 and 7), as pure functions.
+-- Internal to TLS, and not API.
+import:
+    _base: Int, UInt8, String, Bool, List, Option(None, Some), Result(Err, Ok), Void
+    _bytes32: BYTES, Bytes32, from_digest
+    _chacha20_poly1305: Iv, open, seal, to_iv
+    binary: append_uint16_be, append_uint8, uint16_be_at, uint8_at
+    bytes: Bytes, from_list, String methods
+    int64: Int methods
+    list: List methods, repeat
+    option: Option methods
+    order: min
+    sha256: Sha256Digest, hmac_sha256, sha256
+    uint8: UInt8 methods
+    ./_tls_messages: Alert(BadRecordMac, RecordOverflow, UnexpectedMessage), EMPTY, require
+
+
+private pure func hmac(key: Bytes32, data: Bytes) -> Bytes32:
+    key
+        .to_bytes()
+        .hmac_sha256(data)
+        .from_digest()
+
+
+-- HKDF-Expand-Label (section 7.1), whose answer is the first `count` bytes of this. One
+-- hash is the most that TLS with SHA-256 asks for.
+pure func expand_label(secret: Bytes32, label: String, context: Bytes, count: Int) -> Bytes32:
+    name = "tls13 ${label}".to_bytes()
+
+    info = (
+        EMPTY
+            .append_uint16_be(count)
+            .append_uint8(name.length())
+        + name
+        + EMPTY.append_uint8(context.length())
+        + context
+    )
+
+    hmac(secret, info.append_uint8(1))
+
+
+-- The secret that `label` names, for the messages so far.
+private pure func derive(secret: Bytes32, label: String, transcript: Bytes) -> Bytes32:
+    expand_label(secret, label, sha256(transcript).to_bytes(), BYTES)
+
+
+private IV_BYTES: Int = 12
+
+
+-- One side's keys for a stretch of records, and how many records they have covered.
+record Direction {
+    secret: Bytes32,
+    key: Bytes32,
+    iv: Iv,
+    sequence: Int
+}
+
+
+private pure func direction(secret: Bytes32) -> Direction:
+    {
+        secret = secret,
+        key = expand_label(secret, "key", EMPTY, BYTES),
+        iv = expand_label(secret, "iv", EMPTY, IV_BYTES).to_iv(),
+        sequence = 0
+    }
+
+
+-- The keys after a KeyUpdate (section 7.2).
+pure func updated(keys: Direction) -> Direction:
+    direction(expand_label(keys.secret, "traffic upd", EMPTY, BYTES))
+
+
+-- What a Finished message holds, by the side that has `keys` (section 4.4.4).
+pure func finished(keys: Direction, transcript: Bytes) -> Bytes32:
+    hmac(expand_label(keys.secret, "finished", EMPTY, BYTES), sha256(transcript).to_bytes())
+
+
+private ZEROS: Bytes = from_list(repeat(0, BYTES))
+
+
+-- Both sides' keys for the handshake, and the secret that their keys for data come from.
+record HandshakeKeys {
+    client: Direction,
+    server: Direction,
+    next: Bytes32
+}
+
+
+-- `transcript` ends with the server's hello.
+pure func handshake_keys(shared: Bytes, transcript: Bytes) -> HandshakeKeys:
+    -- With no key agreed before this session, its secrets start from zeros.
+    early = from_digest(ZEROS.hmac_sha256(ZEROS))
+    handshake = hmac(derive(early, "derived", EMPTY), shared)
+
+    {
+        client = direction(derive(handshake, "c hs traffic", transcript)),
+        server = direction(derive(handshake, "s hs traffic", transcript)),
+        next = derive(handshake, "derived", EMPTY)
+    }
+
+
+record DataKeys {
+    client: Direction,
+    server: Direction
+}
+
+
+-- `transcript` ends with the server's Finished.
+pure func data_keys(handshake: HandshakeKeys, transcript: Bytes) -> DataKeys:
+    master = hmac(handshake.next, ZEROS)
+
+    {
+        client = direction(derive(master, "c ap traffic", transcript)),
+        server = direction(derive(master, "s ap traffic", transcript))
+    }
+
+
+CHANGE_CIPHER_SPEC: Int = 20
+ALERT: Int = 21
+HANDSHAKE: Int = 22
+APPLICATION_DATA: Int = 23
+private HEADER_BYTES: Int = 5
+private TAG_BYTES: Int = 16
+private MOST_PLAIN_BYTES: Int = 16_384
+private MOST_SEALED_BYTES: Int = 16_640
+
+
+-- `content` in as many records as it takes, at least one.
+private pure func pieces(content: Bytes) -> List[Bytes]:
+    var made = [content.slice(0, MOST_PLAIN_BYTES.min(content.length()))]
+    var at = MOST_PLAIN_BYTES
+
+    while at < content.length():
+        made = made.append(content.slice(at, (at + MOST_PLAIN_BYTES).min(content.length())))
+        at = at + MOST_PLAIN_BYTES
+
+    made
+
+
+private pure func record_header(kind: Int, count: Int) -> Bytes:
+    EMPTY
+        .append_uint8(kind)
+        .append_uint16_be(0x0303)
+        .append_uint16_be(count)
+
+
+pure func plain_records(kind: Int, content: Bytes) -> Bytes:
+    content
+        .pieces()
+        .fold(EMPTY, pure func(written: Bytes, piece: Bytes) -> Bytes:
+            written + record_header(kind, piece.length()) + piece
+        )
+
+
+-- `content` sealed, and the keys for what follows.
+pure func sealed_records(keys: Direction, kind: Int, content: Bytes) -> (Direction, Bytes):
+    content
+        .pieces()
+        .fold(
+            (keys, EMPTY),
+            pure func(before: (Direction, Bytes), piece: Bytes) -> (Direction, Bytes):
+                (next, written) = before
+                inner = piece.append_uint8(kind)
+                start = record_header(APPLICATION_DATA, inner.length() + TAG_BYTES)
+
+                (
+                    { next | sequence = next.sequence + 1 },
+                    written + start + seal(next.key, next.iv, next.sequence, start, inner)
+                )
+        )
+
+
+-- Bytes that are read from the front. Reading moves `at` and copies nothing, so many
+-- small pieces cost no more than a few large ones.
+record Unread {
+    bytes: Bytes,
+    at: Int
+}
+
+
+NOTHING_UNREAD: Unread = { bytes = EMPTY, at = 0 }
+
+
+pure func remaining(unread: Unread) -> Int:
+    unread.bytes.length() - unread.at
+
+
+pure func front(unread: Unread, count: Int) -> Bytes:
+    unread.bytes.slice(unread.at, unread.at + count)
+
+
+pure func past(unread: Unread, count: Int) -> Unread:
+    { unread | at = unread.at + count }
+
+
+-- With nothing read, `bytes` itself: each small arrival would otherwise copy all that
+-- came before it.
+pure func rest(unread: Unread) -> Bytes:
+    if unread.at == 0:
+        unread.bytes
+    else:
+        unread.bytes.slice(unread.at, unread.bytes.length())
+
+
+-- A whole record as it came, and what follows it.
+record Framed {
+    kind: Int,
+    header: Bytes,
+    content: Bytes,
+    later: Unread
+}
+
+
+-- The first record of `received`, or None while it is cut.
+pure func first_record(received: Unread) -> Result[Option[Framed], Alert]:
+    count ?= whole_record(received)
+
+    framed: Option[Framed] = if count == 0:
+        None
+    else:
+        Some({
+            kind = received.bytes
+                .uint8_at(received.at)
+                .get_or(0),
+            header = received.front(HEADER_BYTES),
+            content = received
+                .past(HEADER_BYTES)
+                .front(count - HEADER_BYTES),
+            later = received.past(count)
+        })
+
+    Ok(framed)
+
+
+-- The length of the first record, or 0 while it is cut.
+private pure func whole_record(received: Unread) -> Result[Int, Alert]:
+    if received.remaining() < HEADER_BYTES:
+        Ok(0)
+    else:
+        kind = received.bytes
+            .uint8_at(received.at)
+            .get_or(0)
+
+        count = received.bytes
+            .uint16_be_at(received.at + 3)
+            .get_or(0)
+
+        if (kind < CHANGE_CIPHER_SPEC).or(kind > APPLICATION_DATA):
+            Err(UnexpectedMessage)
+        else if count > MOST_SEALED_BYTES:
+            Err(RecordOverflow)
+        else if received.remaining() < HEADER_BYTES + count:
+            Ok(0)
+        else:
+            Ok(HEADER_BYTES + count)
+
+
+private ONE_BYTE_OF_ONE: Bytes = from_list([1])
+
+
+record Record {
+    kind: Int,
+    content: Bytes
+}
+
+
+-- Reads a record that is not sealed.
+pure func open_plainly(framed: Framed) -> Result[Record, Alert]:
+    content = framed.content
+    _ ?= require(content.length() <= MOST_PLAIN_BYTES, RecordOverflow)
+
+    _ ?= require(
+        (framed.kind != CHANGE_CIPHER_SPEC).or(content == ONE_BYTE_OF_ONE),
+        UnexpectedMessage
+    )
+
+    _ ?= require(
+        content
+            .is_empty()
+            .not(),
+        UnexpectedMessage
+    )
+
+    Ok({ kind = framed.kind, content = content })
+
+
+-- Opens a sealed record, and gives the keys for the next.
+pure func open_sealed(keys: Direction, framed: Framed) -> Result[(Direction, Record), Alert]:
+    _ ?= require(framed.kind == APPLICATION_DATA, UnexpectedMessage)
+
+    inner ?= open(keys.key, keys.iv, keys.sequence, framed.header, framed.content).to_result(
+        Alert.BadRecordMac
+    )
+
+    _ ?= require(inner.length() <= MOST_PLAIN_BYTES + 1, RecordOverflow)
+    one = without_padding(inner)
+
+    _ ?= require(
+        (one.kind == ALERT)
+            .or(one.kind == HANDSHAKE)
+            .or(one.kind == APPLICATION_DATA),
+        UnexpectedMessage
+    )
+
+    _ ?= require(
+        (one.kind == APPLICATION_DATA).or(
+            one.content
+                .is_empty()
+                .not()
+        ),
+        UnexpectedMessage
+    )
+
+    Ok(({ keys | sequence = keys.sequence + 1 }, one))
+
+
+-- A record's kind is its last byte that is not zero; the zeros after it are padding.
+-- All zeros has kind 0, which is none.
+private pure func without_padding(inner: Bytes) -> Record:
+    var end = inner.length()
+
+    while (end > 0).and(inner.get_or(end - 1, 1) == 0):
+        end = end - 1
+
+    {
+        kind = inner
+            .get_or(end - 1, 0)
+            .to_int(),
+        content = inner.slice(0, end - 1)
+    }

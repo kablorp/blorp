@@ -1,0 +1,1926 @@
+-- Cases for the protocol inside the library, which no program can import. The suite
+-- compiles this module as part of a copy of the library. A server written here as values
+-- sends each message wrong in turn, and each case names the alert that it is owed. That
+-- server shares the library's key schedule, so a mistake there could cancel itself out:
+-- the recordings, which other programs made, settle that.
+import:
+    _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
+    _bytes32: Bytes32, bytes32
+    _chacha20_poly1305: seal
+    _x25519: share, shared_secret
+    binary: append_uint16_be, append_uint8
+    bytes: Bytes, from_list, String methods
+    hex: String methods
+    int64: Int methods
+    list: List methods, repeat
+    network/_tls_handshake:
+        Arrival(Data, Ended, NeedsInput, Ruined),
+        Claim,
+        Entropy,
+        Failure(Alerted, Broke),
+        Handshake,
+        Incoming,
+        Progress(Agreed, Failed, Judging, Waiting),
+        Session,
+        Unjudged,
+        abandoned,
+        arrived,
+        begin,
+        farewell,
+        given,
+        judged,
+        next_data
+    network/_tls_messages:
+        CERTIFICATE,
+        CERTIFICATE_REQUEST,
+        CERTIFICATE_VERIFY,
+        CLIENT_HELLO,
+        EMPTY,
+        ENCRYPTED_EXTENSIONS,
+        FINISHED,
+        KEY_UPDATE,
+        NEW_SESSION_TICKET,
+        SERVER_HELLO,
+        message,
+        number,
+        retried_transcript
+    network/_tls_records:
+        ALERT,
+        APPLICATION_DATA,
+        CHANGE_CIPHER_SPEC,
+        Direction,
+        HANDSHAKE,
+        HandshakeKeys,
+        Unread,
+        data_keys,
+        expand_label,
+        finished,
+        first_record,
+        handshake_keys,
+        open_sealed,
+        plain_records,
+        sealed_records,
+        updated
+    option: Option methods
+    order: min
+    result: Result methods
+    sha256: Sha256Digest, sha256
+    string: String methods
+    tls_recordings:
+        OPENSSL_ANSWER,
+        RFC_CLIENT_DATA_SECRET,
+        RFC_CLIENT_FINISHED,
+        RFC_CLIENT_HELLO,
+        RFC_CLIENT_SECRET,
+        RFC_FLIGHT,
+        RFC_SERVER_DATA_SECRET,
+        RFC_SERVER_FINISHED,
+        RFC_SERVER_HELLO,
+        RFC_SERVER_IV,
+        RFC_SERVER_KEY,
+        RFC_SERVER_SECRET,
+        RFC_SHARED,
+        RFC_RETRIED_CLIENT_SECRET,
+        RFC_RETRIED_FIRST_HELLO,
+        RFC_RETRIED_REQUEST,
+        RFC_RETRIED_SECOND_HELLO,
+        RFC_RETRIED_SERVER_HELLO,
+        RFC_RETRIED_SHARED
+    uint8: UInt8 methods
+
+
+-- Writing what a server says.
+private pure func sized8(content: Bytes) -> Bytes:
+    EMPTY.append_uint8(content.length()) + content
+
+
+private pure func sized16(content: Bytes) -> Bytes:
+    EMPTY.append_uint16_be(content.length()) + content
+
+
+private pure func sized24(content: Bytes) -> Bytes:
+    count = content.length()
+
+    (
+        EMPTY
+            .append_uint8(count / 65_536)
+            .append_uint16_be(count % 65_536)
+        + content
+    )
+
+
+private pure func number16(value: Int) -> Bytes:
+    EMPTY.append_uint16_be(value)
+
+
+private pure func joined(parts: List[Bytes]) -> Bytes:
+    parts.fold(EMPTY, pure func(all: Bytes, part: Bytes) -> Bytes: all + part)
+
+
+private pure func extension(kind: Int, content: Bytes) -> Bytes:
+    number16(kind) + sized16(content)
+
+
+private pure func extensions(listed: List[Bytes]) -> Bytes:
+    sized16(joined(listed))
+
+
+private pure func cut(data: Bytes, count: Int) -> Bytes:
+    data.slice(0, count)
+
+
+private pure func with_changed_byte(data: Bytes, place: Int, change: UInt8) -> Bytes:
+    changed = data
+        .get_or(place, 0)
+        .bit_xor(change)
+
+    (
+        data
+            .slice(0, place)
+            .append_byte(changed)
+        + data.slice(place + 1, data.length())
+    )
+
+
+private pure func key(byte: UInt8) -> Result[Bytes32, String]:
+    bytes32(from_list(repeat(byte, 32))).to_result("a key is 32 bytes")
+
+
+private SERVER_NAME: Int = 0
+private MAX_FRAGMENT_LENGTH: Int = 1
+private SUPPORTED_GROUPS: Int = 10
+private SIGNATURE_ALGORITHMS: Int = 13
+private ALPN: Int = 16
+private EARLY_DATA: Int = 42
+private SUPPORTED_VERSIONS: Int = 43
+private COOKIE: Int = 44
+private KEY_SHARE: Int = 51
+private UNKNOWN_EXTENSION: Int = 0x1234
+
+
+-- What the client offers, each of which belongs in some messages alone.
+private OFFERED: List[Int] = [
+    SERVER_NAME,
+    SUPPORTED_GROUPS,
+    SIGNATURE_ALGORITHMS,
+    ALPN,
+    SUPPORTED_VERSIONS,
+    COOKIE,
+    KEY_SHARE
+]
+
+
+private X25519: Int = 0x001D
+private P256: Int = 0x0017
+
+
+private pure func version_1_3() -> Bytes:
+    extension(SUPPORTED_VERSIONS, number16(0x0304))
+
+
+private pure func share_of(group: Int, content: Bytes) -> Bytes:
+    extension(KEY_SHARE, number16(group) + sized16(content))
+
+
+-- A server's hello, one part of which a case may change.
+private record Hello {
+    random: Bytes,
+    session_id: Bytes,
+    suite: Int,
+    compression: Int,
+    -- Everything after the compression method.
+    rest: Bytes
+}
+
+
+private pure func body_of(hello: Hello) -> Bytes:
+    (
+        number16(0x0303)
+        + hello.random
+        + sized8(hello.session_id)
+        + number16(hello.suite)
+        + EMPTY.append_uint8(hello.compression)
+        + hello.rest
+    )
+
+
+private pure func said(hello: Hello) -> Bytes:
+    plain_records(HANDSHAKE, message(SERVER_HELLO, body_of(hello)))
+
+
+-- What the cases start from. Values copy, so a case goes on from the middle of a session
+-- that another case went on from too.
+private record Start {
+    -- The client once it has sent its hello, and once it has the server's.
+    greeted: Handshake,
+    agreed: Handshake,
+    -- The transcript before the server's hello.
+    greeting: Bytes,
+    shared: Bytes,
+    honest: Hello,
+    keys: HandshakeKeys
+}
+
+
+private pure func waiting(progress: Progress) -> Result[(Handshake, Bytes), String]:
+    match progress:
+        Waiting(handshake, sent): Ok((handshake, sent))
+        _: Err("the client did not wait")
+
+
+private RECORD_HEADER_BYTES: Int = 5
+
+
+private pure func started() -> Result[Start, String]:
+    started_with(Some("localhost"))
+
+
+-- The entropy that OPENSSL_ANSWER was recorded with.
+private pure func started_with(name: Option[String]) -> Result[Start, String]:
+    secret ?= key(0x42)
+    random ?= key(0x43)
+    session_id ?= key(0x44)
+    server_secret ?= key(0x45)
+
+    begun ?= waiting(begin(name, { secret = secret, random = random, session_id = session_id }))
+
+    (greeted, sent) = begun
+    _ ?= check(sent.starts_with(from_list([22, 3, 3])), "a plain record's kind and version")
+    client_hello = sent.slice(RECORD_HEADER_BYTES, sent.length())
+    theirs ?= bytes32(share(secret)).to_result("a share is 32 bytes")
+    shared ?= shared_secret(server_secret, theirs).to_result("the two shares agree")
+
+    honest: Hello = {
+        random = from_list(repeat(0x46, 32)),
+        session_id = session_id.to_bytes(),
+        suite = 0x1303,
+        compression = 0,
+        rest = extensions([version_1_3(), share_of(X25519, share(server_secret))])
+    }
+
+    agreed ?= waiting(given(greeted, said(honest)))
+
+    Ok({
+        greeted = greeted,
+        agreed = agreed[0],
+        greeting = client_hello,
+        shared = shared,
+        honest = honest,
+        keys = handshake_keys(shared, client_hello + message(SERVER_HELLO, body_of(honest)))
+    })
+
+
+private pure func transcript_to(start: Start, messages: List[Bytes]) -> Bytes:
+    start.greeting + message(SERVER_HELLO, body_of(start.honest)) + joined(messages)
+
+
+-- The honest server's messages after its hello.
+private pure func extensions_message(listed: List[Bytes]) -> Bytes:
+    message(ENCRYPTED_EXTENSIONS, extensions(listed))
+
+
+private pure func certificate_entry(certificate: Bytes) -> Bytes:
+    sized24(certificate) + sized16(EMPTY)
+
+
+private pure func certificate_message(entries: Bytes) -> Bytes:
+    message(CERTIFICATE, sized8(EMPTY) + sized24(entries))
+
+
+private ECDSA_P256: Int = 0x0403
+
+
+private pure func proof_message(scheme: Int, signature: Bytes) -> Bytes:
+    message(CERTIFICATE_VERIFY, number16(scheme) + sized16(signature))
+
+
+private pure func honest_messages() -> List[Bytes]:
+    [
+        extensions_message([]),
+        certificate_message(
+            (
+                certificate_entry("the server's".to_bytes())
+                + certificate_entry("its issuer's".to_bytes())
+            )
+        ),
+        proof_message(ECDSA_P256, "a signature".to_bytes())
+    ]
+
+
+private pure func finished_message(start: Start, messages: List[Bytes]) -> Bytes:
+    message(FINISHED, finished(start.keys.server, transcript_to(start, messages)).to_bytes())
+
+
+private pure func with_finished(start: Start, messages: List[Bytes]) -> List[Bytes]:
+    messages.append(finished_message(start, messages))
+
+
+-- `contents` in a record each, under `keys`.
+private pure func sealed_each(
+    keys: Direction,
+    kind: Int,
+    contents: List[Bytes]
+) -> (Direction, Bytes):
+    contents.fold(
+        (keys, EMPTY),
+        pure func(before: (Direction, Bytes), content: Bytes) -> (Direction, Bytes):
+            (next, sealed) = sealed_records(before[0], kind, content)
+            (next, before[1] + sealed)
+    )
+
+
+private pure func flight(start: Start, messages: List[Bytes]) -> Bytes:
+    sealed_each(start.keys.server, HANDSHAKE, messages)[1]
+
+
+-- A record whose sealed content is exactly `inner`: the content, its kind and the padding.
+private pure func raw_record(keys: Direction, inner: Bytes) -> Bytes:
+    header = from_list([23, 3, 3]).append_uint16_be(inner.length() + 16)
+    header + seal(keys.key, keys.iv, keys.sequence, header, inner)
+
+
+-- The client at the end of `data`, which comes in pieces of `size` bytes. Its claim is
+-- accepted unread.
+private pure func played(client: Handshake, data: Bytes, size: Int) -> Progress:
+    var progress: Progress = Waiting(client, EMPTY)
+    var at = 0
+    var ended = False
+
+    while ended.not():
+        match progress:
+            Waiting(handshake, _):
+                if at >= data.length():
+                    ended = True
+                else:
+                    progress = given(handshake, data.slice(at, (at + size).min(data.length())))
+                    at = at + size
+            Judging(unjudged, _):
+                progress = judged(unjudged)
+            _:
+                ended = True
+
+    progress
+
+
+private WHOLE: Int = 1_000_000
+
+
+private pure func failure_name(failure: Failure) -> String:
+    match failure:
+        Broke(alert): "alert ${alert.number()}"
+        Alerted(code): "told ${code}"
+
+
+private pure func ending(progress: Progress) -> String:
+    match progress:
+        Waiting(_, _): "waits"
+        Judging(_, _): "judges"
+        Agreed(_, _): "agrees"
+        Failed(failure, _): failure_name(failure)
+
+
+-- What a server sends, and how the client ends.
+private record Case {
+    name: String,
+    sent: Bytes,
+    ends: String
+}
+
+
+private pure func case(name: String, sent: Bytes, ends: String) -> Case:
+    { name = name, sent = sent, ends = ends }
+
+
+private pure func wrong_endings(client: Handshake, cases: List[Case]) -> List[String]:
+    var wrong: List[String] = []
+
+    for one in cases:
+        ended = played(client, one.sent, WHOLE).ending()
+
+        if ended != one.ends:
+            wrong = wrong.append("${one.name}: expected ${one.ends}, got ${ended}")
+
+    wrong
+
+
+private pure func all_right(wrong: List[String]) -> Result[Void, String]:
+    if wrong.is_empty():
+        Ok(void)
+    else:
+        Err(wrong.join("\n"))
+
+
+private pure func check(holds: Bool, otherwise: String) -> Result[Void, String]:
+    if holds:
+        Ok(void)
+    else:
+        Err(otherwise)
+
+
+-- The messages, in and out of order.
+private pure func request_message(context: Bytes, listed: List[Bytes]) -> Bytes:
+    message(CERTIFICATE_REQUEST, sized8(context) + extensions(listed))
+
+
+private pure func schemes_extension() -> Bytes:
+    extension(SIGNATURE_ALGORITHMS, sized16(number16(ECDSA_P256)))
+
+
+private pure func honest_request() -> Bytes:
+    request_message(EMPTY, [schemes_extension()])
+
+
+private pure func inserted(messages: List[Bytes], at: Int, one: Bytes) -> List[Bytes]:
+    messages
+        .slice(0, at)
+        .append(one)
+        .concat(messages.slice(at, messages.length()))
+
+
+private pure func without(messages: List[Bytes], at: Int) -> List[Bytes]:
+    messages
+        .slice(0, at)
+        .concat(messages.slice(at + 1, messages.length()))
+
+
+private pure func order() -> Result[Void, String]:
+    start ?= started()
+    honest = start.with_finished(honest_messages())
+    var cases = [case("in order", start.flight(honest), "agrees")]
+
+    for at in 0..honest.length():
+        one = honest.get_or(at, EMPTY)
+        missing = honest.without(at)
+
+        -- Nothing comes after a missing Finished.
+        ends = if at == 3:
+            "waits"
+        else:
+            "alert 10"
+
+        cases = cases.append(case("message ${at} missing", start.flight(missing), ends))
+
+        if at < 3:
+            swapped = missing.inserted(at + 1, one)
+
+            cases = cases
+                .append(
+                    case("message ${at} twice", start.flight(honest.inserted(at, one)), "alert 10")
+                )
+                .append(case("message ${at} after the next", start.flight(swapped), "alert 10"))
+
+        for kind in [0, CLIENT_HELLO, SERVER_HELLO, NEW_SESSION_TICKET, 5, KEY_UPDATE, 99, 254]:
+            early = start.flight(honest.inserted(at, message(kind, EMPTY)))
+            cases = cases.append(case("kind ${kind} before message ${at}", early, "alert 10"))
+
+        asked = honest_messages().inserted(at, honest_request())
+
+        -- A server may ask for the client's certificate only before it sends its own.
+        ends_asked = if at == 1:
+            "agrees"
+        else:
+            "alert 10"
+
+        cases = cases.append(
+            case(
+                "a request before message ${at}",
+                start.flight(start.with_finished(asked)),
+                ends_asked
+            )
+        )
+
+    asked_twice = honest_messages()
+        .inserted(1, honest_request())
+        .inserted(1, honest_request())
+
+    all_right(
+        start.agreed.wrong_endings(
+            cases.append(
+                case("two requests", start.flight(start.with_finished(asked_twice)), "alert 10")
+            )
+        )
+    )
+
+
+-- How records carry the messages.
+private pure func pieces_of(data: Bytes, size: Int) -> List[Bytes]:
+    var parts: List[Bytes] = []
+    var at = 0
+
+    while at < data.length():
+        parts = parts.append(data.slice(at, (at + size).min(data.length())))
+        at = at + size
+
+    parts
+
+
+private CHANGE: Bytes = from_list([1])
+private MOST_PLAIN: Int = 16_384
+
+
+private pure func records_after_hello() -> Result[Void, String]:
+    start ?= started()
+    keys = start.keys.server
+    honest = start.with_finished(honest_messages())
+    all = joined(honest)
+    all_sealed = start.flight(honest)
+    first = extensions_message([])
+    (after_first, first_sealed) = sealed_records(keys, HANDSHAKE, first)
+    (after_half, half_sealed) = sealed_records(keys, HANDSHAKE, cut(first, 3))
+    padded = raw_record(keys, (all.append_uint8(HANDSHAKE)) + from_list(repeat(0, 500)))
+
+    all_right(
+        start.agreed.wrong_endings([
+            case("all in one record", start.flight([all]), "agrees"),
+            case("a byte to each record", start.flight(pieces_of(all, 1)), "agrees"),
+            case("seven bytes to each record", start.flight(pieces_of(all, 7)), "agrees"),
+            case("padding", padded, "agrees"),
+            case(
+                "a change of cipher first",
+                plain_records(CHANGE_CIPHER_SPEC, CHANGE) + all_sealed,
+                "agrees"
+            ),
+            case(
+                "a change of cipher between messages",
+                (
+                    first_sealed
+                    + plain_records(CHANGE_CIPHER_SPEC, CHANGE)
+                    + sealed_each(after_first, HANDSHAKE, honest.without(0))[1]
+                ),
+                "agrees"
+            ),
+            case(
+                "a change of cipher of 2",
+                plain_records(CHANGE_CIPHER_SPEC, from_list([2])),
+                "alert 10"
+            ),
+            case(
+                "a change of cipher of two bytes",
+                plain_records(CHANGE_CIPHER_SPEC, from_list([1, 1])),
+                "alert 10"
+            ),
+            case(
+                "a sealed change of cipher",
+                sealed_records(keys, CHANGE_CIPHER_SPEC, CHANGE)[1],
+                "alert 10"
+            ),
+            case("data", sealed_records(keys, APPLICATION_DATA, all)[1], "alert 10"),
+            case("a record of no bytes", sealed_records(keys, HANDSHAKE, EMPTY)[1], "alert 10"),
+            case(
+                "a sealed record of an unknown kind",
+                sealed_records(keys, 24, all)[1],
+                "alert 10"
+            ),
+            case(
+                "a record of padding alone",
+                raw_record(keys, from_list(repeat(0, 40))),
+                "alert 10"
+            ),
+            case("a record of nothing", raw_record(keys, EMPTY), "alert 10"),
+            case("a message that is not sealed", plain_records(HANDSHAKE, all), "alert 10"),
+            case("a record of an unknown kind", from_list([24, 3, 3, 0, 1, 0]), "alert 10"),
+            case("a header of kind 19 alone", from_list([19, 3, 3, 0, 1]), "alert 10"),
+            case(
+                "a sealed record too short for a tag",
+                from_list([23, 3, 3, 0, 3, 1, 2, 3]),
+                "alert 20"
+            ),
+            case("a record as long as may be", from_list([23, 3, 3, 0x41, 0x00]), "waits"),
+            case("a record that says it is longer", from_list([23, 3, 3, 0x41, 0x01]), "alert 22"),
+            case(
+                "a record that holds more than may be",
+                raw_record(keys, from_list(repeat(22, MOST_PLAIN + 2))),
+                "alert 22"
+            ),
+            case("a changed record", with_changed_byte(all_sealed, 9, 1), "alert 20"),
+            case("a changed length in a header", with_changed_byte(first_sealed, 4, 1), "alert 20"),
+            case("a record again", first_sealed + first_sealed, "alert 20"),
+            case("a record left out", sealed_each(after_first, HANDSHAKE, honest)[1], "alert 20"),
+            case("an alert", sealed_records(keys, ALERT, from_list([2, 40]))[1], "told 40"),
+            case(
+                "an alert said to be a warning",
+                sealed_records(keys, ALERT, from_list([1, 40]))[1],
+                "told 40"
+            ),
+            case(
+                "an alert of one byte",
+                sealed_records(keys, ALERT, from_list([2]))[1],
+                "alert 50"
+            ),
+            case(
+                "an alert of three bytes",
+                sealed_records(keys, ALERT, from_list([2, 40, 0]))[1],
+                "alert 50"
+            ),
+            case(
+                "an alert inside a message",
+                half_sealed + sealed_records(after_half, ALERT, from_list([2, 40]))[1],
+                "alert 10"
+            ),
+            case(
+                "an alert that is not sealed",
+                plain_records(ALERT, from_list([2, 40])),
+                "alert 10"
+            )
+        ])
+    )
+
+
+private pure func records_before_hello() -> Result[Void, String]:
+    start ?= started()
+    hello = message(SERVER_HELLO, body_of(start.honest))
+    rest = start.flight(start.with_finished(honest_messages()))
+
+    bytewise = joined(
+        pieces_of(hello, 1).map(pure func(byte: Bytes) -> Bytes: plain_records(HANDSHAKE, byte))
+    )
+
+    all_right(
+        start.greeted.wrong_endings([
+            case("in order", said(start.honest) + rest, "agrees"),
+            case("a byte to each record", bytewise + rest, "agrees"),
+            case(
+                "a change of cipher first",
+                plain_records(CHANGE_CIPHER_SPEC, CHANGE) + said(start.honest) + rest,
+                "agrees"
+            ),
+            case(
+                "a message joined to the hello",
+                plain_records(HANDSHAKE, hello + extensions_message([])),
+                "alert 10"
+            ),
+            case(
+                "part of one joined to the hello",
+                plain_records(HANDSHAKE, hello + from_list([8])),
+                "alert 10"
+            ),
+            case(
+                "another message first",
+                plain_records(HANDSHAKE, extensions_message([])),
+                "alert 10"
+            ),
+            case("data", plain_records(APPLICATION_DATA, hello), "alert 10"),
+            case("a record of no bytes", plain_records(HANDSHAKE, EMPTY), "alert 10"),
+            case("an alert", plain_records(ALERT, from_list([2, 40])), "told 40"),
+            case("a web page", "HTTP/1.1 400 Bad Request\r\n\r\n".to_bytes(), "alert 10"),
+            case("a plain record as long as may be", from_list([22, 3, 3, 0x40, 0x00]), "waits"),
+            case(
+                "a plain record that is longer",
+                from_list([22, 3, 3, 0x40, 0x01]) + from_list(repeat(2, MOST_PLAIN + 1)),
+                "alert 22"
+            ),
+            case(
+                "an alert said to be a warning",
+                plain_records(ALERT, from_list([1, 40])),
+                "told 40"
+            )
+        ])
+    )
+
+
+-- A server's whole handshake has a bound, however it arrives.
+private pure func longest_handshake() -> Result[Void, String]:
+    start ?= started()
+    endless = from_list([SERVER_HELLO.wrapped_to_uint8(), 3, 0, 0]) + from_list(repeat(0, 140_000))
+    sent = plain_records(HANDSHAKE, endless)
+    var wrong: List[String] = []
+
+    for size in [WHOLE, 10_000]:
+        for (count, ends) in [(131_072, "waits"), (131_073, "alert 22")]:
+            ended = played(start.greeted, cut(sent, count), size).ending()
+
+            if ended != ends:
+                wrong = wrong.append("${count} bytes by ${size}: expected ${ends}, got ${ended}")
+
+    all_right(wrong)
+
+
+-- The random of a server that speaks TLS 1.3 but answers with an older version (RFC
+-- 8446, section 4.1.3).
+private pure func downgraded(version: UInt8) -> Bytes:
+    from_list(repeat(0x46, 24)) + "DOWNGRD".to_bytes() + from_list([version])
+
+
+private pure func retry_random() -> Bytes:
+    sha256("HelloRetryRequest".to_bytes()).to_bytes()
+
+
+-- A hello with each of its parts wrong.
+private pure func hello_parts() -> Result[Void, String]:
+    start ?= started()
+    honest = start.honest
+    share_bytes = from_list(repeat(9, 32))
+    ours = share_of(X25519, share_bytes)
+    version = version_1_3()
+    with = pure func(listed: List[Bytes]) -> Bytes: said({ honest | rest = extensions(listed) })
+
+    all_right(
+        start.greeted.wrong_endings([
+            case(
+                "another session id",
+                said({ honest | session_id = from_list(repeat(1, 32)) }),
+                "alert 47"
+            ),
+            case("no session id", said({ honest | session_id = EMPTY }), "alert 47"),
+            case("a suite not offered", said({ honest | suite = 0x1301 }), "alert 47"),
+            case("compression", said({ honest | compression = 1 }), "alert 47"),
+            case("TLS 1.2, with no extensions", said({ honest | rest = EMPTY }), "alert 70"),
+            case("TLS 1.2, with extensions", with([extension(0xFF01, from_list([0]))]), "alert 70"),
+            case(
+                "a version not offered",
+                with([extension(SUPPORTED_VERSIONS, number16(0x0303)), ours]),
+                "alert 47"
+            ),
+            case(
+                "a version of one byte",
+                with([extension(SUPPORTED_VERSIONS, from_list([3])), ours]),
+                "alert 50"
+            ),
+            case(
+                "a list of versions",
+                with([extension(SUPPORTED_VERSIONS, sized8(number16(0x0304))), ours]),
+                "alert 50"
+            ),
+            case("no share", with([version]), "alert 109"),
+            case(
+                "a share for a group not offered",
+                with([version, share_of(P256, share_bytes)]),
+                "alert 47"
+            ),
+            case(
+                "a share of 31 bytes",
+                with([version, share_of(X25519, cut(share_bytes, 31))]),
+                "alert 47"
+            ),
+            case(
+                "a share of 33 bytes",
+                with([version, share_of(X25519, share_bytes.append_byte(0))]),
+                "alert 47"
+            ),
+            case(
+                "a share cut short",
+                with([
+                    version,
+                    extension(KEY_SHARE, cut(number16(X25519) + sized16(share_bytes), 20))
+                ]),
+                "alert 50"
+            ),
+            case(
+                "bytes after the share",
+                with([
+                    version,
+                    extension(KEY_SHARE, number16(X25519) + sized16(share_bytes) + from_list([0]))
+                ]),
+                "alert 50"
+            ),
+            case(
+                "a share that fixes the secret",
+                with([version, share_of(X25519, from_list(repeat(0, 32)))]),
+                "alert 47"
+            ),
+            case("the share twice", with([version, ours, ours]), "alert 47"),
+            case("the version twice", with([version, version, ours]), "alert 47"),
+            case(
+                "an extension not asked for",
+                with([version, ours, extension(UNKNOWN_EXTENSION, EMPTY)]),
+                "alert 110"
+            ),
+            case(
+                "a protocol in the hello",
+                with([version, ours, extension(ALPN, EMPTY)]),
+                "alert 47"
+            ),
+            case(
+                "a cookie in the hello",
+                with([version, ours, extension(COOKIE, sized16(CHANGE))]),
+                "alert 47"
+            ),
+            case(
+                "bytes after the extensions",
+                said({ honest | rest = extensions([version, ours]) + CHANGE }),
+                "alert 50"
+            ),
+            case(
+                "extensions that end early",
+                said({ honest | rest = extensions([cut(ours, 20)]) }),
+                "alert 50"
+            ),
+            case(
+                "TLS 1.2, from a server made to choose it",
+                said({ honest | random = downgraded(1), rest = EMPTY }),
+                "alert 47"
+            ),
+            case(
+                "TLS 1.1, from a server made to choose it",
+                said(
+                    { honest |
+                        random = downgraded(0),
+                        rest = extensions([extension(0xFF01, from_list([0]))])
+                    }
+                ),
+                "alert 47"
+            ),
+            case(
+                "a random that is nearly a retry's",
+                said({ honest | random = with_changed_byte(retry_random(), 31, 1) }),
+                "waits"
+            ),
+            case("a hello again", said(honest) + said(honest), "alert 10")
+        ])
+    )
+
+
+-- A message cut at each length, with its own length made to fit.
+private pure func every_cut(
+    name: String,
+    body: Bytes,
+    wrapped: pure (Bytes) -> Bytes
+) -> List[Case]:
+    var cases: List[Case] = []
+
+    for count in 0..body.length():
+        cases = cases.append(
+            case("${name} cut to ${count} bytes", wrapped(cut(body, count)), "alert 50")
+        )
+
+    cases
+
+
+private pure func cuts() -> Result[Void, String]:
+    start ?= started()
+    hello = body_of(start.honest)
+    before_extensions = hello.length() - start.honest.rest.length()
+
+    -- A hello with no extensions is an older version's.
+    hellos = every_cut("a hello", hello, pure func(body: Bytes) -> Bytes:
+        plain_records(HANDSHAKE, message(SERVER_HELLO, body))
+    ).map(pure func(one: Case) -> Case:
+        if one.name == "a hello cut to ${before_extensions} bytes":
+            { one | ends = "alert 70" }
+        else:
+            one
+    )
+
+    honest = honest_messages()
+    listed = extension(ALPN, sized16(sized8("http/1.1".to_bytes())))
+    naming = extension(SERVER_NAME, EMPTY)
+
+    extension_cuts = every_cut(
+        "extensions",
+        extensions([listed, naming]),
+        pure func(body: Bytes) -> Bytes:
+            start.flight([message(ENCRYPTED_EXTENSIONS, body)])
+    )
+
+    certificate_cuts = every_cut(
+        "a certificate",
+        honest
+            .get_or(1, EMPTY)
+            .slice(4, 60),
+        pure func(body: Bytes) -> Bytes: start.flight(
+            honest
+                .slice(0, 1)
+                .append(message(CERTIFICATE, body))
+        )
+    )
+
+    proof_cuts = every_cut(
+        "a proof",
+        honest
+            .get_or(2, EMPTY)
+            .slice(4, 19),
+        pure func(body: Bytes) -> Bytes: start.flight(
+            honest
+                .slice(0, 2)
+                .append(message(CERTIFICATE_VERIFY, body))
+        )
+    )
+
+    finished_cuts = every_cut(
+        "a Finished",
+        from_list(repeat(7, 32)),
+        pure func(body: Bytes) -> Bytes:
+            start.flight(honest.append(message(FINISHED, body)))
+    )
+
+    all_right(
+        start.greeted
+            .wrong_endings(hellos)
+            .concat(start.agreed.wrong_endings(extension_cuts))
+            .concat(start.agreed.wrong_endings(certificate_cuts))
+            .concat(start.agreed.wrong_endings(proof_cuts))
+            .concat(start.agreed.wrong_endings(finished_cuts))
+    )
+
+
+private pure func retried(start: Start, listed: List[Bytes]) -> Bytes:
+    said({ start.honest | random = retry_random(), rest = extensions(listed) })
+
+
+private pure func retries() -> Result[Void, String]:
+    start ?= started()
+    version = version_1_3()
+    cookie = extension(COOKIE, sized16("a cookie".to_bytes()))
+    again = start.retried([version, cookie])
+    asked_again ?= waiting(given(start.greeted, again))
+    (waiting_again, sent) = asked_again
+    change = plain_records(CHANGE_CIPHER_SPEC, CHANGE)
+    hello = sent.slice(change.length() + RECORD_HEADER_BYTES, sent.length())
+
+    -- The first hello with the cookie after its extensions, and its three lengths made to fit.
+    first = start.greeting
+    before_lengths = 4 + 2 + 32 + 33 + 4 + 2
+    old = first.slice(before_lengths + 2, first.length())
+    expected = message(CLIENT_HELLO, first.slice(4, before_lengths) + sized16(old + cookie))
+    _ ?= check(sent.starts_with(change), "a retried hello follows a change of cipher")
+    _ ?= check(hello == expected, "a retried hello differs by its cookie alone")
+
+    _ ?= all_right(
+        start.greeted.wrong_endings([
+            case("a retry that changes nothing", start.retried([version]), "alert 47"),
+            case(
+                "a retry for a group not offered",
+                start.retried([version, extension(KEY_SHARE, number16(P256))]),
+                "alert 47"
+            ),
+            case(
+                "a retry for the group sent",
+                start.retried([version, cookie, extension(KEY_SHARE, number16(X25519))]),
+                "alert 47"
+            ),
+            case(
+                "an empty cookie",
+                start.retried([version, extension(COOKIE, sized16(EMPTY))]),
+                "alert 50"
+            ),
+            case(
+                "bytes after the cookie",
+                start.retried([version, extension(COOKIE, sized16(CHANGE) + CHANGE)]),
+                "alert 50"
+            ),
+            case(
+                "a cookie too long for a hello",
+                start.retried([version, extension(COOKIE, sized16(from_list(repeat(1, 64_001))))]),
+                "alert 47"
+            ),
+            case(
+                "a retry with an extension not asked for",
+                start.retried([version, cookie, extension(UNKNOWN_EXTENSION, EMPTY)]),
+                "alert 110"
+            ),
+            case("a retry with no version", start.retried([cookie]), "alert 70")
+        ])
+    )
+
+    -- The first hello stands in the transcript as its hash (section 4.4.1).
+    greeting = (
+        message(254, sha256(first).to_bytes())
+        + again.slice(RECORD_HEADER_BYTES, again.length())
+        + hello
+    )
+
+    hello_after = message(SERVER_HELLO, body_of(start.honest))
+
+    later: Start = { start |
+        greeting = greeting,
+        keys = handshake_keys(start.shared, greeting + hello_after)
+    }
+
+    -- A server sends a change of cipher after its retry, and part of it may come with that.
+    whole = (
+        again
+        + change
+        + said(start.honest)
+        + later.flight(later.with_finished(honest_messages()))
+    )
+
+    in_parts = played(start.greeted, whole, again.length() + 3).ending()
+    _ ?= check(in_parts == "agrees", "a retry that comes with more: ${in_parts}")
+
+    all_right(
+        waiting_again.wrong_endings([
+            case("a second retry", again, "alert 10"),
+            case("a second retry that changes nothing", start.retried([version]), "alert 10"),
+            case(
+                "a second retry, for a group not offered",
+                start.retried([version, extension(KEY_SHARE, number16(P256))]),
+                "alert 10"
+            ),
+            case(
+                "a handshake after the retry",
+                said(start.honest) + later.flight(later.with_finished(honest_messages())),
+                "agrees"
+            ),
+            case(
+                "one that leaves the retry out",
+                said(start.honest) + start.flight(start.with_finished(honest_messages())),
+                "alert 20"
+            )
+        ])
+    )
+
+
+-- Extensions of `count` kinds that the client does not know.
+private pure func strangers(count: Int) -> List[Bytes]:
+    var listed: List[Bytes] = []
+
+    for kind in 256..(256 + count):
+        listed = listed.append(extension(kind, EMPTY))
+
+    listed
+
+
+-- What each of the server's other messages may hold.
+private pure func message_contents() -> Result[Void, String]:
+    start ?= started()
+    honest = honest_messages()
+    entry = certificate_entry("the server's".to_bytes())
+    scheme_list = pure func(content: Bytes) -> Bytes: extension(SIGNATURE_ALGORITHMS, content)
+    protocol = pure func(content: Bytes) -> Bytes: extension(ALPN, sized16(content))
+    http = sized8("http/1.1".to_bytes())
+
+    replaced = pure func(at: Int, one: Bytes) -> Bytes:
+        start.flight(
+            start.with_finished(
+                honest
+                    .without(at)
+                    .inserted(at, one)
+            )
+        )
+
+    extended = pure func(listed: List[Bytes]) -> Bytes: replaced(0, extensions_message(listed))
+
+    requested = pure func(one: Bytes) -> Bytes: start.flight(
+        start.with_finished(honest.inserted(1, one))
+    )
+
+    -- An entry whose extensions are `content`.
+    certified = pure func(content: Bytes) -> Bytes: replaced(
+        1,
+        certificate_message(sized24(CHANGE) + sized16(content))
+    )
+
+    misplaced = OFFERED
+        .filter(pure func(kind: Int) -> Bool: kind != SIGNATURE_ALGORITHMS)
+        .map(
+            pure func(kind: Int) -> Case: case(
+                "a request with extension ${kind}",
+                requested(request_message(EMPTY, [schemes_extension(), extension(kind, EMPTY)])),
+                "alert 47"
+            )
+        )
+        .concat(
+            OFFERED.map(
+                pure func(kind: Int) -> Case: case(
+                    "a certificate with extension ${kind}",
+                    certified(extension(kind, EMPTY)),
+                    "alert 47"
+                )
+            )
+        )
+
+    crowded = pure func(count: Int) -> Bytes: requested(
+        request_message(EMPTY, strangers(count).append(schemes_extension()))
+    )
+
+    all_right(
+        start.agreed.wrong_endings(
+            misplaced.concat([
+                case("as many extensions as may be", crowded(63), "agrees"),
+                case("one extension more", crowded(64), "alert 47"),
+                case(
+                    "a certificate over 64 KiB",
+                    replaced(
+                        1,
+                        certificate_message(certificate_entry(from_list(repeat(7, 70_000))))
+                    ),
+                    "agrees"
+                ),
+                case(
+                    "half an extension of a certificate",
+                    certified(from_list([0, 5, 0])),
+                    "alert 50"
+                ),
+                case("the name taken", extended([extension(SERVER_NAME, EMPTY)]), "agrees"),
+                case("a name sent back", extended([extension(SERVER_NAME, CHANGE)]), "alert 50"),
+                case("the protocol taken", extended([protocol(http)]), "agrees"),
+                case("another protocol", extended([protocol(sized8("h2".to_bytes()))]), "alert 47"),
+                case("two protocols", extended([protocol(http + http)]), "alert 47"),
+                case("no protocol in the list", extended([protocol(EMPTY)]), "alert 47"),
+                case(
+                    "the server's groups",
+                    extended([extension(SUPPORTED_GROUPS, sized16(number16(P256)))]),
+                    "agrees"
+                ),
+                case(
+                    "no groups in the list",
+                    extended([extension(SUPPORTED_GROUPS, sized16(EMPTY))]),
+                    "alert 50"
+                ),
+                case(
+                    "bytes after the groups",
+                    extended([extension(SUPPORTED_GROUPS, sized16(number16(P256)) + CHANGE)]),
+                    "alert 50"
+                ),
+                case(
+                    "half a group",
+                    extended([extension(SUPPORTED_GROUPS, sized16(CHANGE))]),
+                    "alert 50"
+                ),
+                case(
+                    "a share among the extensions",
+                    extended([share_of(X25519, EMPTY)]),
+                    "alert 47"
+                ),
+                case("a version among the extensions", extended([version_1_3()]), "alert 47"),
+                case("schemes among the extensions", extended([schemes_extension()]), "alert 47"),
+                case("early data taken", extended([extension(EARLY_DATA, EMPTY)]), "alert 110"),
+                case(
+                    "a shorter record taken",
+                    extended([extension(MAX_FRAGMENT_LENGTH, CHANGE)]),
+                    "alert 110"
+                ),
+                case("an extension twice", extended([protocol(http), protocol(http)]), "alert 47"),
+                case(
+                    "bytes after the extensions",
+                    replaced(0, message(ENCRYPTED_EXTENSIONS, extensions([]) + CHANGE)),
+                    "alert 50"
+                ),
+                case(
+                    "a request with a context",
+                    requested(request_message(CHANGE, [schemes_extension()])),
+                    "alert 47"
+                ),
+                case(
+                    "a request with no schemes",
+                    requested(request_message(EMPTY, [])),
+                    "alert 109"
+                ),
+                case(
+                    "a request with an empty list of schemes",
+                    requested(request_message(EMPTY, [scheme_list(sized16(EMPTY))])),
+                    "alert 50"
+                ),
+                case(
+                    "a request with half a scheme",
+                    requested(request_message(EMPTY, [scheme_list(sized16(CHANGE))])),
+                    "alert 50"
+                ),
+                case(
+                    "a request with more that is not known",
+                    requested(
+                        request_message(EMPTY, [
+                            schemes_extension(),
+                            extension(UNKNOWN_EXTENSION, CHANGE)
+                        ])
+                    ),
+                    "agrees"
+                ),
+                case("one certificate", replaced(1, certificate_message(entry)), "agrees"),
+                case("no certificates", replaced(1, certificate_message(EMPTY)), "alert 50"),
+                case(
+                    "a certificate of no bytes",
+                    replaced(1, certificate_message(certificate_entry(EMPTY))),
+                    "alert 50"
+                ),
+                case(
+                    "a certificate with a context",
+                    replaced(1, message(CERTIFICATE, sized8(CHANGE) + sized24(entry))),
+                    "alert 47"
+                ),
+                case("a stapled status", certified(extension(5, CHANGE)), "alert 110"),
+                case(
+                    "bytes after the certificates",
+                    replaced(1, message(CERTIFICATE, sized8(EMPTY) + sized24(entry) + CHANGE)),
+                    "alert 50"
+                ),
+                case("an RSA-PSS proof", replaced(2, proof_message(0x0804, CHANGE)), "agrees"),
+                case("a PKCS #1 proof", replaced(2, proof_message(0x0401, CHANGE)), "alert 47"),
+                case("an Ed25519 proof", replaced(2, proof_message(0x0807, CHANGE)), "alert 47"),
+                case("a SHA-1 proof", replaced(2, proof_message(0x0203, CHANGE)), "alert 47"),
+                case(
+                    "bytes after the proof",
+                    replaced(
+                        2,
+                        message(
+                            CERTIFICATE_VERIFY,
+                            number16(ECDSA_P256) + sized16(CHANGE) + CHANGE
+                        )
+                    ),
+                    "alert 50"
+                )
+            ])
+        )
+    )
+
+
+-- What the platform is asked to judge.
+private pure func claims() -> Result[Void, String]:
+    start ?= started()
+    honest = honest_messages()
+
+    claim: Claim ?= match given(start.agreed, start.flight(honest)):
+        Judging(_, asked): Ok(asked)
+        _: Err("a proof is judged before the Finished comes")
+
+    covered = sha256(transcript_to(start, honest.slice(0, 2))).to_bytes()
+
+    _ ?= check(
+        claim.chain == ["the server's".to_bytes(), "its issuer's".to_bytes()],
+        "the chain is what the server sent, in its order"
+    )
+
+    _ ?= check(
+        (claim.proof.scheme == ECDSA_P256).and(claim.proof.signature == "a signature".to_bytes()),
+        "the proof is what the server sent"
+    )
+
+    -- RFC 8446, section 4.4.3.
+    check(
+        (
+            claim.proof.signed
+            == from_list(repeat(0x20, 64)) + "TLS 1.3, server CertificateVerify".to_bytes() + from_list(
+                [0]
+            ) + covered
+        ),
+        "the signed content covers the messages before the proof"
+    )
+
+
+-- The records in `sent`, sealed under `keys`: each one's kind and content, up to the first
+-- that does not open.
+private pure func opened(keys: Direction, sent: Bytes) -> List[(Int, Bytes)]:
+    var next = keys
+    var unread: Unread = { bytes = sent, at = 0 }
+    var found: List[(Int, Bytes)] = []
+    var ended = False
+
+    while ended.not():
+        match first_record(unread):
+            Ok(Some(framed)):
+                match open_sealed(next, framed):
+                    Ok((after, one)):
+                        next = after
+                        unread = framed.later
+                        found = found.append((one.kind, one.content))
+                    Err(_):
+                        ended = True
+            _:
+                ended = True
+
+    found
+
+
+-- Each alert goes out under the keys that the server has by then.
+private pure func alerts() -> Result[Void, String]:
+    start ?= started()
+    honest = honest_messages()
+    client = start.keys.client
+    unknown = message(99, EMPTY)
+
+    early: Bytes ?= match given(start.greeted, plain_records(HANDSHAKE, unknown)):
+        Failed(_, sent): Ok(sent)
+        _: Err("an unknown message is refused")
+
+    _ ?= check(early == from_list([21, 3, 3, 0, 2, 2, 10]), "an alert before the hello is plain")
+    var wrong: List[String] = []
+
+    for count in 0..4:
+        match played(
+            start.agreed,
+            start.flight(
+                honest
+                    .slice(0, count)
+                    .append(unknown)
+            ),
+            WHOLE
+        ):
+            Failed(_, sent):
+                if opened(client, sent) != [(ALERT, from_list([2, 10]))]:
+                    wrong = wrong.append("the alert after ${count} messages is not sealed")
+            _:
+                wrong = wrong.append("an unknown message after ${count} is let through")
+
+    _ ?= all_right(wrong)
+
+    answered: Bytes ?= match given(
+        start.agreed,
+        sealed_records(start.keys.server, ALERT, from_list([2, 40]))[1]
+    ):
+        Failed(_, sent): Ok(sent)
+        _: Err("an alert ends the handshake")
+
+    _ ?= check(answered.is_empty(), "an alert is not answered")
+
+    unjudged: Unjudged ?= match given(start.agreed, start.flight(honest)):
+        Judging(held, _): Ok(held)
+        _: Err("a proof is judged")
+
+    all_right(
+        [42, 48]
+            .filter(
+                pure func(code: Int) -> Bool: (
+                    opened(client, abandoned(unjudged, code))
+                    != [(ALERT, from_list([2]).append_uint8(code))]
+                )
+            )
+            .map(pure func(code: Int) -> String: "a refused claim does not send alert ${code}")
+    )
+
+
+-- Only the right Finished is taken.
+private pure func wrong_finishes() -> Result[Void, String]:
+    start ?= started()
+    honest = honest_messages()
+    right = start.finished_message(honest)
+    var cases: List[Case] = []
+
+    for place in 4..36:
+        changed = with_changed_byte(
+            right,
+            place,
+            1
+                .shift_left(place % 8)
+                .wrapped_to_uint8()
+        )
+
+        cases = cases.append(
+            case("byte ${place} changed", start.flight(honest.append(changed)), "alert 51")
+        )
+
+    ours = message(FINISHED, finished(start.keys.client, transcript_to(start, honest)).to_bytes())
+
+    all_right(
+        start.agreed.wrong_endings(
+            cases.concat([
+                case("the client's own", start.flight(honest.append(ours)), "alert 51"),
+                case(
+                    "one that covers less",
+                    start.flight(honest.append(start.finished_message(honest.slice(0, 2)))),
+                    "alert 51"
+                ),
+                case(
+                    "a byte too many",
+                    start.flight(honest.append(message(FINISHED, right.slice(4, 36) + CHANGE))),
+                    "alert 50"
+                ),
+                case(
+                    "a message joined to it",
+                    start.flight(honest.append(right + message(NEW_SESSION_TICKET, EMPTY))),
+                    "alert 10"
+                )
+            ])
+        )
+    )
+
+
+private pure func agreed_session(
+    start: Start,
+    messages: List[Bytes]
+) -> Result[(Session, Bytes), String]:
+    match played(start.agreed, start.flight(start.with_finished(messages)), WHOLE):
+        Agreed(session, sent): Ok((session, sent))
+        _: Err("an honest handshake agrees")
+
+
+-- What the client answers the server's Finished with.
+private pure func last_flight(messages: List[Bytes], certificate: Bytes) -> Result[Void, String]:
+    start ?= started()
+    agreed ?= start.agreed_session(messages)
+    transcript = transcript_to(start, start.with_finished(messages))
+
+    last = (
+        certificate
+        + message(FINISHED, finished(start.keys.client, transcript + certificate).to_bytes())
+    )
+
+    change = plain_records(CHANGE_CIPHER_SPEC, CHANGE)
+    data = data_keys(start.keys, transcript)
+
+    _ ?= check(agreed[0].client == data.client, "the client seals with its own keys for data")
+    _ ?= check(agreed[0].incoming.keys == data.server, "and opens with the server's")
+
+    check(
+        agreed[1] == change + sealed_records(start.keys.client, HANDSHAKE, last)[1],
+        "the client's last messages cover all before them"
+    )
+
+
+private pure func answers() -> Result[Void, String]:
+    _ ?= last_flight(honest_messages(), EMPTY)
+
+    -- Asked for a certificate, the client says that it has none.
+    last_flight(
+        honest_messages().inserted(1, honest_request()),
+        message(CERTIFICATE, from_list([0, 0, 0, 0]))
+    )
+
+
+-- The data after the handshake.
+private union Act:
+    -- A record of this kind and content.
+    Sends(Int, Bytes)
+    -- A record with zeros after its kind.
+    Pads(Bytes)
+    -- The server takes its next keys.
+    Renews
+
+
+private pure func acted(keys: Direction, acts: List[Act]) -> Bytes:
+    acts.fold((keys, EMPTY), pure func(before: (Direction, Bytes), act: Act) -> (Direction, Bytes):
+        (current, written) = before
+
+        match act:
+            Sends(kind, content):
+                (next, sealed) = sealed_records(current, kind, content)
+                (next, written + sealed)
+            Pads(content):
+                inner = content.append_uint8(APPLICATION_DATA) + from_list(repeat(0, 99))
+
+                (
+                    { current | sequence = current.sequence + 1 },
+                    written + raw_record(current, inner)
+                )
+            Renews:
+                (updated(current), written)
+    )[1]
+
+
+-- What a reader of `data`, in pieces of `size` bytes, gets: each piece of data, then how it ends.
+private pure func heard(incoming: Incoming, data: Bytes, size: Int) -> String:
+    var state = incoming
+    var at = 0
+    var events: List[String] = []
+    var ended = False
+
+    while ended.not():
+        match next_data(state):
+            Data(next, content):
+                state = next
+
+                events = events.append(
+                    content
+                        .to_text()
+                        .get_or("?")
+                )
+            NeedsInput(next):
+                if at >= data.length():
+                    events = events.append("waits")
+                    ended = True
+                else:
+                    state = next.arrived(data.slice(at, (at + size).min(data.length())))
+                    at = at + size
+            Ended:
+                events = events.append("ends")
+                ended = True
+            Ruined(failure):
+                events = events.append(failure_name(failure))
+                ended = True
+
+    events.join(" ")
+
+
+private pure func ticket(nonce: Bytes, content: Bytes, listed: List[Bytes]) -> Bytes:
+    message(
+        NEW_SESSION_TICKET,
+        from_list(repeat(0, 8)) + sized8(nonce) + sized16(content) + extensions(listed)
+    )
+
+
+-- A ticket whose message is `count` bytes long.
+private pure func long_ticket(count: Int) -> Bytes:
+    around = ticket(CHANGE, EMPTY, []).length()
+    ticket(CHANGE, from_list(repeat(1, count - around)), [])
+
+
+private pure func update(asked: Int) -> Bytes:
+    message(KEY_UPDATE, EMPTY.append_uint8(asked))
+
+
+private record Reading {
+    name: String,
+    acts: List[Act],
+    hears: String
+}
+
+
+private pure func reading(name: String, acts: List[Act], hears: String) -> Reading:
+    { name = name, acts = acts, hears = hears }
+
+
+private CLOSES: Act = Sends(ALERT, from_list([1, 0]))
+
+
+private pure func readings() -> Result[Void, String]:
+    start ?= started()
+    agreed ?= start.agreed_session(honest_messages())
+    session = agreed[0]
+    server = data_keys(start.keys, transcript_to(start, start.with_finished(honest_messages()))).server
+    hi = Act.Sends(APPLICATION_DATA, "hi".to_bytes())
+    good = ticket(CHANGE, "a ticket".to_bytes(), [extension(EARLY_DATA, from_list([0, 0, 0, 1]))])
+    told = pure func(content: Bytes) -> Act: Sends(HANDSHAKE, content)
+    longest = long_ticket(16_384)
+
+    all = [
+        reading("data", [hi, hi, CLOSES], "hi hi ends"),
+        reading("no closing message", [hi], "hi waits"),
+        reading("padded data", [Pads("hi".to_bytes()), CLOSES], "hi ends"),
+        reading("a record of no data", [Sends(APPLICATION_DATA, EMPTY), hi], "hi waits"),
+        reading("a ticket", [told(good), hi], "hi waits"),
+        reading("three tickets in one record", [told(good + good + good), hi], "hi waits"),
+        reading(
+            "a ticket in two records",
+            [told(cut(good, 9)), told(good.slice(9, good.length())), hi],
+            "hi waits"
+        ),
+        reading(
+            "a ticket cut in its header",
+            [told(cut(good, 2)), told(good.slice(2, good.length())), hi],
+            "hi waits"
+        ),
+        reading("data inside a ticket", [told(cut(good, 9)), hi], "alert 10"),
+        reading("an end inside a ticket", [told(cut(good, 9)), CLOSES], "alert 10"),
+        reading("a ticket of no bytes", [told(ticket(CHANGE, EMPTY, []))], "alert 50"),
+        reading(
+            "a ticket with bytes after it",
+            [told(message(NEW_SESSION_TICKET, good.slice(4, good.length()) + CHANGE))],
+            "alert 50"
+        ),
+        reading(
+            "a ticket with an extension twice",
+            [told(ticket(CHANGE, CHANGE, [extension(1, EMPTY), extension(1, EMPTY)]))],
+            "alert 47"
+        ),
+        reading(
+            "a ticket as long as may be, in two records",
+            [told(cut(longest, 9)), told(longest.slice(9, longest.length())), hi],
+            "hi waits"
+        ),
+        reading("a byte more", [told(cut(long_ticket(16_385), 100))], "alert 47"),
+        reading("new keys", [hi, told(update(0)), Renews, hi, CLOSES], "hi hi ends"),
+        reading("new keys, and the client's asked for", [told(update(1)), Renews, hi], "hi waits"),
+        reading(
+            "new keys twice",
+            [told(update(0)), Renews, told(update(0)), Renews, hi],
+            "hi waits"
+        ),
+        reading("old keys after new ones", [told(update(0)), hi], "alert 20"),
+        reading("an update of another kind", [told(update(2))], "alert 47"),
+        reading("an update of no bytes", [told(message(KEY_UPDATE, EMPTY))], "alert 50"),
+        reading(
+            "an update of two bytes",
+            [told(message(KEY_UPDATE, from_list([0, 0])))],
+            "alert 50"
+        ),
+        reading("a ticket joined to an update", [told(update(0) + good)], "alert 10"),
+        reading("part of one joined to an update", [told(update(0) + CHANGE)], "alert 10"),
+        reading("a ticket before an update", [told(good + update(0)), Renews, hi], "hi waits"),
+        reading("a Finished", [told(message(FINISHED, from_list(repeat(0, 32))))], "alert 10"),
+        reading("a request for a certificate", [told(honest_request())], "alert 10"),
+        reading("a handshake record of no bytes", [Sends(HANDSHAKE, EMPTY)], "alert 10"),
+        reading("a sealed change of cipher", [Sends(CHANGE_CIPHER_SPEC, CHANGE)], "alert 10"),
+        reading("a cancel, then an end", [Sends(ALERT, from_list([1, 90])), hi, CLOSES], "hi ends"),
+        reading("a fatal alert", [hi, Sends(ALERT, from_list([2, 80]))], "hi told 80"),
+        reading("an alert said to be a warning", [Sends(ALERT, from_list([1, 80]))], "told 80"),
+        reading("an alert of one byte", [Sends(ALERT, from_list([2]))], "alert 50")
+    ]
+
+    var wrong: List[String] = []
+
+    for one in all:
+        data = acted(server, one.acts)
+
+        for size in [WHOLE, 1]:
+            heard_now = heard(session.incoming, data, size)
+
+            if heard_now != one.hears:
+                wrong = wrong.append(
+                    "${one.name}, by ${size}: expected ${one.hears}, got ${heard_now}"
+                )
+
+    -- A record that is not sealed does not open.
+    for (kind, ends) in [(CHANGE_CIPHER_SPEC, "alert 10"), (APPLICATION_DATA, "alert 20")]:
+        plain = heard(session.incoming, plain_records(kind, from_list(repeat(1, 40))), WHOLE)
+
+        if plain != ends:
+            wrong = wrong.append("a record of kind ${kind} that is not sealed: ${plain}")
+
+    for kind in OFFERED:
+        misplaced = told(ticket(CHANGE, CHANGE, [extension(kind, EMPTY)]))
+        refused = heard(session.incoming, acted(server, [misplaced]), WHOLE)
+
+        if refused != "alert 47":
+            wrong = wrong.append("a ticket with extension ${kind}: ${refused}")
+
+    all_right(wrong)
+
+
+-- A server may send data in the same bytes as its Finished.
+private pure func data_with_the_finished() -> Result[Void, String]:
+    start ?= started()
+    messages = start.with_finished(honest_messages())
+    server = data_keys(start.keys, transcript_to(start, messages)).server
+    data = acted(server, [Sends(APPLICATION_DATA, "hi".to_bytes()), CLOSES])
+
+    for_both: String ?= match played(start.agreed, start.flight(messages) + data, WHOLE):
+        Agreed(session, _): Ok(heard(session.incoming, EMPTY, WHOLE))
+        _: Err("an honest handshake agrees")
+
+    check(for_both == "hi ends", "the data that came with the Finished: ${for_both}")
+
+
+-- A long content is cut into records, and each has a number of its own.
+private pure func sealing() -> Result[Void, String]:
+    start ?= started()
+    agreed ?= start.agreed_session(honest_messages())
+    client = agreed[0].client
+    long = from_list(repeat(65, 40_000))
+    (next, sealed) = sealed_records(client, APPLICATION_DATA, long)
+
+    -- Two full records and what is left.
+    pieces = [MOST_PLAIN, MOST_PLAIN, 40_000 - 2 * MOST_PLAIN].map(
+        pure func(count: Int) -> (Int, Bytes): (APPLICATION_DATA, from_list(repeat(65, count)))
+    )
+
+    _ ?= check(
+        sealed.starts_with(from_list([23, 3, 3, 0x40, 0x11])),
+        "a sealed record says that it is data, and its length"
+    )
+
+    _ ?= check(
+        opened(client, sealed + farewell(next)) == pieces.append((ALERT, from_list([1, 0]))),
+        "each record opens in its turn"
+    )
+
+    check(next.sequence == client.sequence + 3, "each record takes a number")
+
+
+-- A great deal, in the smallest pieces that a server can send. No deadline can interrupt
+-- the protocol, so its work must stay in proportion to the bytes: if each record or each
+-- arrival copied what is held, these five would run into the suite's time limit.
+private pure func with_certificates(entries: Bytes) -> List[Bytes]:
+    honest_messages()
+        .without(1)
+        .inserted(1, certificate_message(entries))
+
+
+private pure func one_certificate(count: Int) -> Bytes:
+    certificate_entry(from_list(repeat(7, count)))
+
+
+private pure func long_handshake_in_bytes() -> Result[Void, String]:
+    start ?= started()
+    sent = start.flight(start.with_finished(with_certificates(one_certificate(120_000))))
+    check(played(start.agreed, sent, 1).ending() == "agrees", "does not agree")
+
+
+private pure func handshake_in_small_records() -> Result[Void, String]:
+    start ?= started()
+
+    sent = start.flight(
+        pieces_of(joined(start.with_finished(with_certificates(one_certificate(5_000)))), 1)
+    )
+
+    check(played(start.agreed, sent, WHOLE).ending() == "agrees", "does not agree")
+
+
+private pure func many_certificates() -> Result[Void, String]:
+    start ?= started()
+    entries = joined(repeat(certificate_entry(CHANGE), 5_000))
+    sent = start.flight(start.with_finished(with_certificates(entries)))
+    check(played(start.agreed, sent, WHOLE).ending() == "agrees", "does not agree")
+
+
+-- What a client that agreed hears after `sent`, which its server sealed.
+private pure func heard_after(sent: pure (Direction) -> Bytes) -> Result[String, String]:
+    start ?= started()
+    agreed ?= start.agreed_session(honest_messages())
+    transcript = transcript_to(start, start.with_finished(honest_messages()))
+    Ok(heard(agreed[0].incoming, sent(data_keys(start.keys, transcript).server), WHOLE))
+
+
+private pure func many_tickets() -> Result[Void, String]:
+    outcome ?= heard_after(
+        pure func(server: Direction) -> Bytes: sealed_records(
+            server,
+            HANDSHAKE,
+            joined(repeat(ticket(CHANGE, CHANGE, []), 40_000))
+        )[1]
+    )
+
+    check(outcome == "waits", outcome)
+
+
+private pure func data_in_small_records() -> Result[Void, String]:
+    outcome ?= heard_after(
+        pure func(server: Direction) -> Bytes: sealed_each(
+            server,
+            APPLICATION_DATA,
+            repeat("a".to_bytes(), 6_000)
+        )[1]
+    )
+
+    check(
+        (
+            outcome
+            == repeat("a", 6_000)
+                .append("waits")
+                .join(" ")
+        ),
+        "not every byte is heard"
+    )
+
+
+private UPDATED_CLIENT_DATA_SECRET: String = "fcdfcc72725aaee48bf64e4fd8b749cdbdbab39d90da0b26e2245ca6ea167207"
+
+
+-- An ordinary session's secrets, as its messages give them.
+private pure func rfc_8448_secrets() -> Result[Void, String]:
+    shared ?= RFC_SHARED
+        .from_hex()
+        .map_err(pure func(_) -> String: "hex")
+
+    unhex = pure func(text: String) -> Bytes:
+        text
+            .from_hex()
+            .get_or(EMPTY)
+
+    hellos = unhex(RFC_CLIENT_HELLO) + unhex(RFC_SERVER_HELLO)
+    keys = handshake_keys(shared, hellos)
+    flight_bytes = unhex(RFC_FLIGHT)
+    server_finished = unhex(RFC_SERVER_FINISHED)
+    through_finished = hellos + flight_bytes + message(FINISHED, server_finished)
+    data = data_keys(keys, through_finished)
+
+    _ ?= check(
+        keys.client.secret.to_bytes() == unhex(RFC_CLIENT_SECRET),
+        "the client's handshake secret"
+    )
+
+    _ ?= check(
+        keys.server.secret.to_bytes() == unhex(RFC_SERVER_SECRET),
+        "the server's handshake secret"
+    )
+
+    _ ?= check(
+        (
+            cut(expand_label(keys.server.secret, "iv", EMPTY, 12).to_bytes(), 12)
+            == unhex(RFC_SERVER_IV)
+        ),
+        "the server's iv"
+    )
+
+    -- That session's key is for AES-128.
+    _ ?= check(
+        (
+            cut(expand_label(keys.server.secret, "key", EMPTY, 16).to_bytes(), 16)
+            == unhex(RFC_SERVER_KEY)
+        ),
+        "the server's key"
+    )
+
+    _ ?= check(
+        finished(keys.server, hellos + flight_bytes).to_bytes() == server_finished,
+        "the server's Finished"
+    )
+
+    _ ?= check(
+        finished(keys.client, through_finished).to_bytes() == unhex(RFC_CLIENT_FINISHED),
+        "the client's Finished"
+    )
+
+    _ ?= check(
+        data.client.secret.to_bytes() == unhex(RFC_CLIENT_DATA_SECRET),
+        "the client's secret for data"
+    )
+
+    _ ?= check(
+        data.server.secret.to_bytes() == unhex(RFC_SERVER_DATA_SECRET),
+        "the server's secret for data"
+    )
+
+    -- The RFC records no update, so Python worked this one out (RFC 8446, section 7.2).
+    check(
+        updated(data.client).secret.to_bytes() == unhex(UPDATED_CLIENT_DATA_SECRET),
+        "the client's next secret for data"
+    )
+
+
+-- The secret that a retried session's messages give.
+private pure func rfc_8448_retry() -> Result[Void, String]:
+    unhex = pure func(text: String) -> Bytes:
+        text
+            .from_hex()
+            .get_or(EMPTY)
+
+    transcript = (
+        retried_transcript(unhex(RFC_RETRIED_FIRST_HELLO))
+        + unhex(RFC_RETRIED_REQUEST)
+        + unhex(RFC_RETRIED_SECOND_HELLO)
+        + unhex(RFC_RETRIED_SERVER_HELLO)
+    )
+
+    check(
+        (
+            handshake_keys(unhex(RFC_RETRIED_SHARED), transcript).client.secret.to_bytes()
+            == unhex(RFC_RETRIED_CLIENT_SECRET)
+        ),
+        "the client's handshake secret"
+    )
+
+
+-- OpenSSL's side of a handshake, whole, in small pieces, cut anywhere and changed
+-- anywhere.
+private pure func openssl_answer() -> Result[Void, String]:
+    start ?= started()
+
+    answer ?= OPENSSL_ANSWER
+        .from_hex()
+        .map_err(pure func(_) -> String: "hex")
+
+    hello_end = 127
+    greeted ?= waiting(given(start.greeted, cut(answer, hello_end)))
+    after_hello = greeted[0]
+    rest = answer.slice(hello_end, answer.length())
+    var wrong: List[String] = []
+
+    for size in [WHOLE, 100, 1]:
+        ended = played(start.greeted, answer, size).ending()
+
+        if ended != "agrees":
+            wrong = wrong.append("in pieces of ${size}: ${ended}")
+
+    for count in 0..hello_end:
+        if played(start.greeted, cut(answer, count), WHOLE).ending() != "waits":
+            wrong = wrong.append("the hello cut to ${count}")
+
+    for count in 0..rest.length():
+        if played(after_hello, cut(rest, count), WHOLE).ending() != "waits":
+            wrong = wrong.append("the rest cut to ${count}")
+
+    for place in 0..answer.length():
+        change = 1
+            .shift_left(place % 8)
+            .wrapped_to_uint8()
+
+        ended = if place < hello_end:
+            played(start.greeted, with_changed_byte(answer, place, change), WHOLE).ending()
+        else:
+            played(after_hello, with_changed_byte(rest, place - hello_end, change), WHOLE).ending()
+
+        -- The version in the header of a record that is not sealed is not read (section 5.1).
+        ignored = [1, 2, hello_end + 1, hello_end + 2].contains(place)
+
+        if (ended == "agrees") != ignored:
+            wrong = wrong.append("byte ${place} changed: ${ended}")
+
+    all_right(wrong)
+
+
+-- A client that names no server, as for an address, sends no name and is owed none.
+private pure func unnamed_server() -> Result[Void, String]:
+    named ?= started()
+    unnamed ?= started_with(None)
+    taken = [extensions_message([extension(SERVER_NAME, EMPTY)])]
+
+    -- The extension: its kind, two lengths, the name's kind and its length, and the name.
+    _ ?= check(
+        named.greeting.length() - unnamed.greeting.length() == 4 + 2 + 3 + 9,
+        "a server with no name is sent one"
+    )
+
+    all_right(
+        unnamed.agreed.wrong_endings([
+            case("a handshake", unnamed.flight(unnamed.with_finished(honest_messages())), "agrees"),
+            case("a name taken that was not sent", unnamed.flight(taken), "alert 110")
+        ])
+    )
+
+
+-- Each check, and what it finds wrong.
+CHECKS: List[(String, pure () -> Result[Void, String])] = [
+    ("messages out of order", order),
+    ("records after the hello", records_after_hello),
+    ("records before the hello", records_before_hello),
+    ("the longest handshake", longest_handshake),
+    ("a hello's parts", hello_parts),
+    ("each message cut short", cuts),
+    ("a retried hello", retries),
+    ("what each message holds", message_contents),
+    ("what the platform judges", claims),
+    ("the client's alerts", alerts),
+    ("a wrong Finished", wrong_finishes),
+    ("the client's last messages", answers),
+    ("data, tickets and new keys", readings),
+    ("data that comes with the Finished", data_with_the_finished),
+    ("long data is cut into records", sealing),
+    ("a long handshake, a byte at a time", long_handshake_in_bytes),
+    ("a handshake with a byte to each record", handshake_in_small_records),
+    ("5,000 certificates", many_certificates),
+    ("40,000 tickets", many_tickets),
+    ("data with a byte to each record", data_in_small_records),
+    ("RFC 8448's secrets", rfc_8448_secrets),
+    ("RFC 8448's secret after a retry", rfc_8448_retry),
+    ("OpenSSL's answer, cut and changed", openssl_answer),
+    ("a server that is not named", unnamed_server)
+]

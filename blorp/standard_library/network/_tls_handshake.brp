@@ -1,0 +1,697 @@
+-- A client's TLS 1.3 session as a value (RFC 8446): bytes from the server go in, and
+-- bytes to send, a question or a session come out. It reaches no network and no clock,
+-- so a test plays any server by giving it bytes. Internal to TLS, and not API.
+import:
+    _base: Int, UInt8, String, Bool(False, True), List, Option(None, Some), Result(Err, Ok), Void
+    _bytes32: Bytes32, bytes32
+    _x25519: share, shared_secret
+    binary: append_uint8, uint16_be_at, uint8_at
+    bytes: Bytes, from_list
+    int64: Int methods
+    list: List methods
+    option: Option methods
+    result: Result methods
+    sha256: Sha256Digest, sha256
+    ./_tls_messages:
+        Alert(DecodeError, DecryptError, IllegalParameter, RecordOverflow, UnexpectedMessage),
+        CERTIFICATE,
+        CERTIFICATE_REQUEST,
+        CERTIFICATE_VERIFY,
+        EMPTY,
+        ENCRYPTED_EXTENSIONS,
+        FINISHED,
+        KEY_UPDATE,
+        NEW_SESSION_TICKET,
+        NO_CERTIFICATE,
+        Offer,
+        Proof,
+        SERVER_HELLO,
+        ServerAnswer(Hello, Retry),
+        client_hello,
+        message,
+        number,
+        read_certificate_request,
+        read_certificate_verify,
+        read_certificates,
+        read_encrypted_extensions,
+        read_key_update,
+        read_server_hello,
+        read_ticket,
+        require,
+        retried_transcript
+    ./_tls_records:
+        ALERT,
+        CHANGE_CIPHER_SPEC,
+        Direction,
+        Framed,
+        HANDSHAKE,
+        HandshakeKeys,
+        NOTHING_UNREAD,
+        Record,
+        Unread,
+        data_keys,
+        finished,
+        first_record,
+        handshake_keys,
+        open_plainly,
+        open_sealed,
+        plain_records,
+        remaining,
+        rest,
+        sealed_records,
+        updated
+
+
+-- What the certificate and the proof of its key claim, for the platform to judge.
+record Claim {
+    -- The chain as DER, the server's own certificate first.
+    chain: List[Bytes],
+    proof: Proof
+}
+
+
+record Sent {
+    offer: Offer,
+    secret: Bytes32,
+    retried: Bool
+}
+
+
+-- What the next message must be, with only what reading it needs.
+union Stage:
+    AwaitingHello(Sent)
+    -- Whether the hello named the server.
+    AwaitingExtensions(HandshakeKeys, Bool)
+    -- Whether the server has asked for a certificate of the client's.
+    AwaitingCertificate(HandshakeKeys, Bool)
+    AwaitingProof(HandshakeKeys, Bool, List[Bytes])
+    AwaitingFinished(HandshakeKeys, Bool)
+
+
+-- What the server has sent and is not read yet: whole and cut records, and the messages
+-- that were in records already opened. The server has no keys before its hello.
+record HandshakeIncoming {
+    keys: Option[Direction],
+    received: Unread,
+    messages: Unread
+}
+
+
+-- Each value goes on once. Two ways on from one, such as a Finished and an alert, would
+-- seal two contents with one key and one number, which gives both away.
+private_create record Handshake {
+    stage: Stage,
+    incoming: HandshakeIncoming,
+    -- Every handshake message so far.
+    transcript: Bytes,
+    -- How many bytes the server has sent.
+    taken: Int
+}
+
+
+-- A handshake whose claim has not been judged. Only `judged` lets it go on, and it too
+-- goes on once: to `judged` or to `abandoned`.
+union Unjudged:
+    private Held(Handshake)
+
+
+-- As a handshake's, after it: only a finished one makes this, so nothing that is not
+-- sealed can pass for data.
+private_create record Incoming {
+    keys: Direction,
+    received: Unread,
+    messages: Unread
+}
+
+
+pure func arrived(incoming: Incoming, data: Bytes) -> Incoming:
+    { incoming | received = { bytes = incoming.received.rest() + data, at = 0 } }
+
+
+-- A finished handshake: both sides' keys for data.
+private_create record Session {
+    client: Direction,
+    incoming: Incoming
+}
+
+
+-- Why a session failed.
+union Failure:
+    -- The server broke TLS, and is owed this alert.
+    Broke(Alert)
+    -- The server's own fatal alert, by its number.
+    Alerted(Int)
+
+
+union Progress:
+    -- Give `handshake` more of the server's bytes, after these are sent.
+    Waiting(Handshake, Bytes)
+    Judging(Unjudged, Claim)
+    -- The session, after these bytes are sent.
+    Agreed(Session, Bytes)
+    -- Why, after this alert is sent, if any.
+    Failed(Failure, Bytes)
+
+
+-- A server's whole handshake. It bounds the memory and the work that a server can ask
+-- for before it is trusted.
+private MOST_HANDSHAKE_BYTES: Int = 131_072
+
+
+-- What one session draws. Each must come from the operating system and be used once.
+record Entropy {
+    secret: Bytes32,
+    random: Bytes32,
+    session_id: Bytes32
+}
+
+
+-- Starts a session: the hello to send. `name` is the server's, or None for an address,
+-- which is never sent as a name.
+pure func begin(name: Option[String], entropy: Entropy) -> Progress:
+    offer: Offer = {
+        name = name,
+        random = entropy.random,
+        session_id = entropy.session_id,
+        share = share(entropy.secret)
+    }
+
+    hello = client_hello(offer, None)
+
+    Waiting(
+        {
+            stage = AwaitingHello({ offer = offer, secret = entropy.secret, retried = False }),
+            incoming = { keys = None, received = NOTHING_UNREAD, messages = NOTHING_UNREAD },
+            transcript = hello,
+            taken = 0
+        },
+        plain_records(HANDSHAKE, hello)
+    )
+
+
+-- Reads the server's next bytes, as far as they go.
+pure func given(handshake: Handshake, data: Bytes) -> Progress:
+    taken = handshake.taken + data.length()
+
+    if taken > MOST_HANDSHAKE_BYTES:
+        failed(handshake, Broke(RecordOverflow))
+    else:
+        advance({ handshake | taken = taken, incoming = handshake.incoming.with_more(data) })
+
+
+-- Joined here, and in `arrived`, not by a function of `Unread`'s: that would only borrow
+-- the bytes, so each arrival would copy all that came before it.
+private pure func with_more(incoming: HandshakeIncoming, data: Bytes) -> HandshakeIncoming:
+    { incoming | received = { bytes = incoming.received.rest() + data, at = 0 } }
+
+
+-- Goes on once the platform has accepted the claim.
+pure func judged(unjudged: Unjudged) -> Progress:
+    match unjudged:
+        Held(handshake): advance(handshake)
+
+
+-- Ends a handshake for a reason of the client's, such as a refused certificate, whose
+-- alert has this number.
+pure func abandoned(unjudged: Unjudged, alert_number: Int) -> Bytes:
+    match unjudged:
+        Held(handshake): alert_record(handshake, alert_number)
+
+
+-- One message and what follows it, until something outside is needed.
+private pure func advance(handshake: Handshake) -> Progress:
+    var state = handshake
+    var outcome: Option[Progress] = None
+
+    while outcome.is_none():
+        match next_message(state.incoming):
+            Whole(incoming, one):
+                match take({ state | incoming = incoming }, one):
+                    Ok(Waiting(next, sent)):
+                        if sent.is_empty():
+                            state = next
+                        else:
+                            outcome = Some(Waiting(next, sent))
+                    Ok(other):
+                        outcome = Some(other)
+                    Err(alert):
+                        outcome = Some(failed(state, Broke(alert)))
+            Part(incoming):
+                outcome = Some(Waiting({ state | incoming = incoming }, EMPTY))
+            Spoiled(failure):
+                outcome = Some(failed(state, failure))
+
+    match outcome:
+        Some(progress): progress
+        None: Waiting(state, EMPTY)
+
+
+private pure func failed(handshake: Handshake, failure: Failure) -> Progress:
+    match failure:
+        Broke(alert): Failed(failure, alert_record(handshake, alert.number()))
+        Alerted(_): Failed(failure, EMPTY)
+
+
+private FATAL: UInt8 = 2
+
+
+-- The alert, under the client's keys once the server knows them.
+private pure func alert_record(handshake: Handshake, alert_number: Int) -> Bytes:
+    content = from_list([FATAL]).append_uint8(alert_number)
+
+    match handshake.stage.agreed_keys():
+        Some(keys): sealed_records(keys.client, ALERT, content)[1]
+        None: plain_records(ALERT, content)
+
+
+private pure func agreed_keys(stage: Stage) -> Option[HandshakeKeys]:
+    match stage:
+        AwaitingHello(_): None
+        AwaitingExtensions(agreed, _): Some(agreed)
+        AwaitingCertificate(agreed, _): Some(agreed)
+        AwaitingProof(agreed, _, _): Some(agreed)
+        AwaitingFinished(agreed, _): Some(agreed)
+
+
+-- A handshake message: its kind, its body, and all of its bytes.
+private record Message {
+    kind: Int,
+    body: Bytes,
+    whole: Bytes
+}
+
+
+private union NextMessage:
+    Whole(HandshakeIncoming, Message)
+    Part(HandshakeIncoming)
+    Spoiled(Failure)
+
+
+private MESSAGE_HEADER_BYTES: Int = 4
+
+
+-- `messages` is a variable of its own, so that a message in many small records is
+-- joined in place.
+private pure func next_message(incoming: HandshakeIncoming) -> NextMessage:
+    var state = incoming
+    var messages = incoming.messages.rest()
+    var outcome: Option[NextMessage] = None
+
+    while outcome.is_none():
+        end = message_end(messages, 0)
+
+        if messages.length() >= end:
+            whole = messages.slice(0, end)
+
+            outcome = Some(
+                Whole({ state | messages = { bytes = messages, at = end } }, {
+                    kind = whole
+                        .uint8_at(0)
+                        .get_or(0),
+                    body = whole.slice(MESSAGE_HEADER_BYTES, end),
+                    whole = whole
+                })
+            )
+        else:
+            match next_record(state):
+                Ok(Some((next, one))):
+                    state = next
+
+                    if one.kind == HANDSHAKE:
+                        messages = messages + one.content
+                    else if (one.kind == ALERT).and(messages.is_empty()):
+                        outcome = Some(Spoiled(alert_failure(one.content)))
+                    else if one.kind != CHANGE_CIPHER_SPEC:
+                        outcome = Some(Spoiled(Broke(UnexpectedMessage)))
+                Ok(None):
+                    outcome = Some(Part({ state | messages = { bytes = messages, at = 0 } }))
+                Err(alert):
+                    outcome = Some(Spoiled(Broke(alert)))
+
+    match outcome:
+        Some(found): found
+        None: Part(state)
+
+
+private pure func next_record(
+    incoming: HandshakeIncoming
+) -> Result[Option[(HandshakeIncoming, Record)], Alert]:
+    first ?= first_record(incoming.received)
+
+    match first:
+        Some(framed): open_record({ incoming | received = framed.later }, framed).map(Some)
+        None: Ok(None)
+
+
+-- A change of cipher is never sealed, and takes no number (section 5).
+private pure func open_record(
+    incoming: HandshakeIncoming,
+    framed: Framed
+) -> Result[(HandshakeIncoming, Record), Alert]:
+    sealed_with: Option[Direction] = if framed.kind == CHANGE_CIPHER_SPEC:
+        None
+    else:
+        incoming.keys
+
+    match sealed_with:
+        Some(keys):
+            open_sealed(keys, framed).map(
+                pure func(opened: (Direction, Record)) -> (HandshakeIncoming, Record): (
+                    { incoming | keys = Some(opened[0]) },
+                    opened[1]
+                )
+            )
+        None:
+            open_plainly(framed).map(
+                pure func(one: Record) -> (HandshakeIncoming, Record): (incoming, one)
+            )
+
+
+-- Where the message at `at` ends, or its header while that is cut.
+private pure func message_end(messages: Bytes, at: Int) -> Int:
+    if messages.length() < at + MESSAGE_HEADER_BYTES:
+        at + MESSAGE_HEADER_BYTES
+    else:
+        high = messages
+            .uint8_at(at + 1)
+            .get_or(0)
+
+        low = messages
+            .uint16_be_at(at + 2)
+            .get_or(0)
+
+        at + MESSAGE_HEADER_BYTES + high * 65_536 + low
+
+
+private pure func alert_failure(content: Bytes) -> Failure:
+    if content.length() == 2:
+        Alerted(
+            content
+                .uint8_at(1)
+                .get_or(0)
+        )
+    else:
+        Broke(DecodeError)
+
+
+-- The one place that decides which message may come next.
+private pure func take(handshake: Handshake, one: Message) -> Result[Progress, Alert]:
+    match handshake.stage:
+        AwaitingHello(sent): take_hello(handshake, sent, one)
+        AwaitingExtensions(agreed, named): take_extensions(handshake, agreed, named, one)
+        AwaitingCertificate(agreed, asked): take_certificate(handshake, agreed, asked, one)
+        AwaitingProof(agreed, asked, chain): take_proof(handshake, agreed, asked, chain, one)
+        AwaitingFinished(agreed, asked): take_finished(handshake, agreed, asked, one)
+
+
+private pure func moved(handshake: Handshake, one: Message, stage: Stage) -> Handshake:
+    { handshake | stage = stage, transcript = handshake.transcript + one.whole }
+
+
+private pure func take_hello(
+    handshake: Handshake,
+    sent: Sent,
+    one: Message
+) -> Result[Progress, Alert]:
+    _ ?= require(one.kind == SERVER_HELLO, UnexpectedMessage)
+    answer ?= read_server_hello(one.body, sent.offer, sent.retried)
+    -- Keys change here, and no message may reach across the change (section 5.1).
+    _ ?= require(handshake.incoming.messages.remaining() == 0, UnexpectedMessage)
+
+    match answer:
+        Hello(theirs): agree(handshake, sent, one, theirs)
+        Retry(cookie): retry(handshake, sent, one, cookie)
+
+
+private pure func agree(
+    handshake: Handshake,
+    sent: Sent,
+    one: Message,
+    theirs: Bytes32
+) -> Result[Progress, Alert]:
+    shared ?= shared_secret(sent.secret, theirs).to_result(Alert.IllegalParameter)
+    agreed = handshake_keys(shared, handshake.transcript + one.whole)
+    next = moved(handshake, one, AwaitingExtensions(agreed, sent.offer.name.is_some()))
+    Ok(Waiting({ next | incoming = { next.incoming | keys = Some(agreed.server) } }, EMPTY))
+
+
+private pure func retry(
+    handshake: Handshake,
+    sent: Sent,
+    one: Message,
+    cookie: Bytes
+) -> Result[Progress, Alert]:
+    hello = client_hello(sent.offer, Some(cookie))
+
+    next: Handshake = { handshake |
+        stage = AwaitingHello({ sent | retried = True }),
+        transcript = retried_transcript(handshake.transcript) + one.whole + hello
+    }
+
+    Ok(
+        Waiting(
+            next,
+            plain_records(CHANGE_CIPHER_SPEC, from_list([1])) + plain_records(HANDSHAKE, hello)
+        )
+    )
+
+
+private pure func take_extensions(
+    handshake: Handshake,
+    agreed: HandshakeKeys,
+    named: Bool,
+    one: Message
+) -> Result[Progress, Alert]:
+    _ ?= require(one.kind == ENCRYPTED_EXTENSIONS, UnexpectedMessage)
+    _ ?= read_encrypted_extensions(one.body, named)
+    Ok(Waiting(moved(handshake, one, AwaitingCertificate(agreed, False)), EMPTY))
+
+
+private pure func take_certificate(
+    handshake: Handshake,
+    agreed: HandshakeKeys,
+    asked: Bool,
+    one: Message
+) -> Result[Progress, Alert]:
+    if (one.kind == CERTIFICATE_REQUEST).and(asked.not()):
+        read_certificate_request(one.body).map(
+            pure func(_: Void) -> Progress: Waiting(
+                moved(handshake, one, AwaitingCertificate(agreed, True)),
+                EMPTY
+            )
+        )
+    else if one.kind == CERTIFICATE:
+        read_certificates(one.body).map(pure func(chain: List[Bytes]) -> Progress:
+            Waiting(moved(handshake, one, AwaitingProof(agreed, asked, chain)), EMPTY)
+        )
+    else:
+        Err(UnexpectedMessage)
+
+
+private pure func take_proof(
+    handshake: Handshake,
+    agreed: HandshakeKeys,
+    asked: Bool,
+    chain: List[Bytes],
+    one: Message
+) -> Result[Progress, Alert]:
+    _ ?= require(one.kind == CERTIFICATE_VERIFY, UnexpectedMessage)
+    proof ?= read_certificate_verify(one.body, sha256(handshake.transcript).to_bytes())
+
+    Ok(
+        Judging(Held(moved(handshake, one, AwaitingFinished(agreed, asked))), {
+            chain = chain,
+            proof = proof
+        })
+    )
+
+
+private pure func take_finished(
+    handshake: Handshake,
+    agreed: HandshakeKeys,
+    asked: Bool,
+    one: Message
+) -> Result[Progress, Alert]:
+    _ ?= require(one.kind == FINISHED, UnexpectedMessage)
+    theirs ?= bytes32(one.body).to_result(Alert.DecodeError)
+    _ ?= require(theirs == finished(agreed.server, handshake.transcript), DecryptError)
+    _ ?= require(handshake.incoming.messages.remaining() == 0, UnexpectedMessage)
+    transcript = handshake.transcript + one.whole
+    data = data_keys(agreed, transcript)
+
+    certificate = if asked:
+        NO_CERTIFICATE
+    else:
+        EMPTY
+
+    ours = finished(agreed.client, transcript + certificate)
+    ending = certificate + message(FINISHED, ours.to_bytes())
+
+    Ok(
+        Agreed(
+            {
+                client = data.client,
+                incoming = {
+                    keys = data.server,
+                    received = handshake.incoming.received,
+                    messages = NOTHING_UNREAD
+                }
+            },
+            (
+                plain_records(CHANGE_CIPHER_SPEC, from_list([1]))
+                + sealed_records(agreed.client, HANDSHAKE, ending)[1]
+            )
+        )
+    )
+
+
+union Arrival:
+    -- At least one byte of data.
+    Data(Incoming, Bytes)
+    NeedsInput(Incoming)
+    -- The server's closing message: nothing follows.
+    Ended
+    Ruined(Failure)
+
+
+private CLOSE_NOTIFY: Int = 0
+private USER_CANCELED: Int = 90
+
+
+-- The data of the first record that has any, passing over what a server may send among
+-- it.
+pure func next_data(incoming: Incoming) -> Arrival:
+    var state = incoming
+    var messages = incoming.messages.rest()
+    var outcome: Option[Arrival] = None
+
+    while outcome.is_none():
+        match next_data_record(state):
+            Ok(None):
+                outcome = Some(NeedsInput({ state | messages = { bytes = messages, at = 0 } }))
+            Err(alert):
+                outcome = Some(Ruined(Broke(alert)))
+            Ok(Some((next, one))):
+                state = next
+
+                if one.kind == HANDSHAKE:
+                    messages = messages + one.content
+
+                    if messages.length() >= message_end(messages, 0):
+                        match after_handshake({ next | messages = { bytes = messages, at = 0 } }):
+                            Ok(later):
+                                state = later
+                                messages = later.messages.rest()
+                            Err(alert):
+                                outcome = Some(Ruined(Broke(alert)))
+
+                    if message_end(messages, 0) > MOST_LATER_BYTES:
+                        outcome = Some(Ruined(Broke(IllegalParameter)))
+                else if (
+                    messages
+                        .is_empty()
+                        .not()
+                ):
+                    -- Nothing may split a message.
+                    outcome = Some(Ruined(Broke(UnexpectedMessage)))
+                else if one.kind == ALERT:
+                    outcome = ending_of(alert_failure(one.content))
+                else if (
+                    one.content
+                        .is_empty()
+                        .not()
+                ):
+                    outcome = Some(Data({ state | messages = NOTHING_UNREAD }, one.content))
+
+    match outcome:
+        Some(arrival): arrival
+        None: NeedsInput(state)
+
+
+-- Every record is sealed by now: a change of cipher may come only before the server's
+-- Finished.
+private pure func next_data_record(incoming: Incoming) -> Result[Option[(Incoming, Record)], Alert]:
+    first ?= first_record(incoming.received)
+
+    match first:
+        Some(framed):
+            open_sealed(incoming.keys, framed).map(
+                pure func(opened: (Direction, Record)) -> Option[(Incoming, Record)]:
+                    Some(({ incoming | keys = opened[0], received = framed.later }, opened[1]))
+            )
+        None:
+            Ok(None)
+
+
+private pure func ending_of(failure: Failure) -> Option[Arrival]:
+    match failure:
+        Alerted(code):
+            if code == CLOSE_NOTIFY:
+                Some(Ended)
+            else if code == USER_CANCELED:
+                None
+            else:
+                Some(Ruined(failure))
+        Broke(_):
+            Some(Ruined(failure))
+
+
+-- The longest message among the data. A server picks its tickets' length, and few are
+-- over 2 KiB.
+private MOST_LATER_BYTES: Int = 16_384
+
+
+-- Reads each whole message among the data: a ticket is for resuming, which this client
+-- does not do, and an update changes the server's keys.
+private pure func after_handshake(incoming: Incoming) -> Result[Incoming, Alert]:
+    var state = incoming
+    var fault: Option[Alert] = None
+
+    while (
+        fault
+            .is_none()
+            .and(
+                (
+                    state.messages.bytes.length()
+                    >= message_end(state.messages.bytes, state.messages.at)
+                )
+            )
+    ):
+        match take_later(state):
+            Ok(later): state = later
+            Err(alert): fault = Some(alert)
+
+    match fault:
+        Some(alert): Err(alert)
+        None: Ok(state)
+
+
+private pure func take_later(incoming: Incoming) -> Result[Incoming, Alert]:
+    at = incoming.messages.at
+    messages = incoming.messages.bytes
+    end = message_end(messages, at)
+
+    kind = messages
+        .uint8_at(at)
+        .get_or(0)
+
+    body = messages.slice(at + MESSAGE_HEADER_BYTES, end)
+    later: Incoming = { incoming | messages = { bytes = messages, at = end } }
+
+    if kind == NEW_SESSION_TICKET:
+        read_ticket(body).map(pure func(_: Void) -> Incoming: later)
+    else if kind == KEY_UPDATE:
+        update_keys(later, body)
+    else:
+        Err(UnexpectedMessage)
+
+
+private pure func update_keys(incoming: Incoming, body: Bytes) -> Result[Incoming, Alert]:
+    _ ?= read_key_update(body)
+    _ ?= require(incoming.messages.remaining() == 0, UnexpectedMessage)
+    Ok({ incoming | keys = updated(incoming.keys) })
+
+
+-- The closing message, which a client owes before it closes (section 6.1).
+pure func farewell(client: Direction) -> Bytes:
+    sealed_records(client, ALERT, from_list([1, 0]))[1]
