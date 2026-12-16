@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Landings 1 and 2 are done; landing 3 is next.
+([Decisions](#decisions)). Landings 1 to 3 are done; landing 4 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -608,10 +608,11 @@ pure func is_user_code(role: ModuleKind) -> Bool:
 ```
 
 A match without `_` fails to compile until it handles a new role. An `==`
-comparison and a match with `_` do not. Both kinds exist: the comparisons in
-`check.brp`, `bodies.brp` and `assemble.brp`, the `_` in `seal_program`, and the
-`UserModule` defaults in `permissions.brp`. Landing 3 changes them first, with no
-change in behavior. `DoctestModule` arrives with doctests.
+comparison and a match with `_` do not, so landing 3 made the five that mean "the
+user's own source" ask this helper: two each in `check.brp` and `bodies.brp`, and
+the one in `seal_program`. `is_readonly_module` is now its opposite. The
+`UserModule` defaults in `permissions.brp` stay: they are read only where the real
+role is. `DoctestModule` arrives with doctests.
 
 The parsed declaration (`src/common/syntax/syntax.brp`). It has its own list in
 the module, so no existing union grows:
@@ -714,6 +715,14 @@ is written when its turn comes, from the sources of that day.
   200, which set off the growth audit. It found the option reader written twice,
   now shared, and nothing else to cut. The ceiling became 300: the estimate left
   out the command's help text and the exit statuses each with its own message.
+- **Landing 3** (done) was checked by giving roots a stand-in role in a scratch
+  build. All 1,163 `.brp` files then gave the same C, messages and status as
+  without it; with the old checks, 1,098 did not. Undoing any one of the five
+  fails a suite or changes a result.
+  Cost (`self-compile-cost c5adfe631 5526b49f6 --rounds 5`, Apple M4, macOS):
+  identical C, allocations and peak heap on fixed input, and +0.01% on every
+  measure of own source or less. `src/` gained 31 lines and lost 18, against an
+  estimate of 80.
 - **Landing 4** rejects an `assert` in a nested statement until landing 5, with a
   message, and says nothing of `test func` in its helps until landing 10. A
   failure that has no location yet shows the test's own. It must already keep
