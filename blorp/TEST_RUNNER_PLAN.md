@@ -2,8 +2,9 @@
 
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
-Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Landings 1 to 5 are done. Landing 6 is next.
+Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 on 2026-12-16
+([Decisions](#decisions)). Landings 1 to 6 are done. Landing 10 is next, since K7
+puts `?=` in it.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -149,7 +150,7 @@ func`, the last line has the same rule as the others. So has the last line of a
 `Void` lambda written inside one.
 
 A test passes when its body reaches the end. It fails at its first failed
-`assert` or `?=`.
+`assert`.
 
 ### `assert`
 
@@ -199,7 +200,7 @@ A block produces a value when something takes it: a binding, an argument, or the
 end of a `test func` that returns one. The last `if` or `match` of a test body is
 a statement (K5), so it may hold an `assert`. An `allow`, `disallow` or `mock` used
 as a statement is never the reason to reject one, at any depth. Directly in the
-body, so may be one that holds the last value, as for `?=` today.
+body, so may be one that holds the last value, as for `?=` in a function.
 
 **Format.** A condition too long for the line is wrapped in parentheses, as a
 binding's value is, and the message follows the closing one. A string is never
@@ -214,29 +215,50 @@ assert (
 ), "only the three March orders are overdue"
 ```
 
-### `?=` in a test
+### `?=` in a `test func`
 
-In a test body, and in a `test func` that returns `Result[_, TestFailure]`,
-`x ?= value` accepts any `Result` or `Option` (D4). On `Err(e)` it fails the test
-with the location and `debug.to_string(e)`; on `None`, with the location. An
-`Err` that already holds a `TestFailure` keeps its message and gets a location if
-it has none.
+A plain `test` cannot use `?=` (K7): a test has no result for it to return. The
+parser refuses it at every depth. The message is the same in the body, a branch
+and a loop; a lambda, a `concurrent:` task and a value in a loop keep the message
+they have everywhere. A test compares the whole value, uses `match`, or asserts a
+helper.
 
-Elsewhere `?=` keeps today's rule, where the error types must match. It stays
-forbidden in loops and branches (`COST_QUIRKS_PLAN.md`).
+In a `test func` that returns `Result[_, TestFailure]`, `x ?= value` accepts any
+`Result` or `Option`. Where there is no value the helper returns a failure. It
+shows the location, the statement as written, `value: None` or `value: Err(...)`
+with `debug.to_string` of the error, and a `where` line with the locals that the
+right side names. An `Err` that already holds a `TestFailure` is shown as `assert`
+shows it: its own message, then the right side and the `where` line, at its own
+location if it has one.
+
+```blorp
+pure test func expect_order(text: String) -> Result[Order, TestFailure]:
+    order ?= parse_order(text)
+    assert order.quantity > 0
+    Ok(order)
+```
+
+Elsewhere `?=` keeps today's rule, where the error types must match. That includes
+a `test func` that returns anything else, and an ordinary function in a test file.
+It stays forbidden in loops and branches (`COST_QUIRKS_PLAN.md`).
+
+The code was built for a plain `test` before K7, as `5efa67784` on the local branch
+`claude/propagation-in-tests`: 117 net lines in `src/`, reviewed and measured. It
+moves here with its tests.
 
 **Inference.** Today the function's return type supplies the error type, so
 `propagation_expectation` can build a full expected type from an annotation. That
-stays as it is for ordinary functions. In a test neither the error type nor the
-choice of `Result` or `Option` is known first. So there the checker resolves the
-right side with no expectation, chooses `Result` or `Option` from its type, and
-then checks the annotation against the payload. When the right side needed the
-annotation, as in `items: List[Int] ?= decode(text)`, the error's help is to bind
-it first: `decoded: Result[List[Int], DecodeError] = decode(text)`. For a test,
-the choice moves from `resolve_scoped_propagation`, which makes it before
-entering a `mock` or `allow`, to `finish_propagation`.
+stays as it is for ordinary functions. In such a `test func` neither the error
+type nor the choice of `Result` or `Option` is known first. So there the checker
+resolves the right side with no expectation, chooses `Result` or `Option` from its
+type, and then checks the annotation against the payload. When the right side
+needed the annotation, as in `items: List[Int] ?= decode(text)`, the error's help is
+to bind it first: `decoded: Result[List[Int], DecodeError] = decode(text)`. There
+the choice moves from `resolve_scoped_propagation`, which makes it before entering a
+`mock` or `allow`, to `finish_propagation`.
 
-The README teaches `assert` for checks and `?=` for taking a value out.
+The README teaches `assert` for checks, and a `test func` with `?=` for taking a
+value out.
 
 ### The `testing` module
 
@@ -341,8 +363,8 @@ run by `blorp test` (D7).
 
 Before landing 4, `test adds:` said "start with func main() -> Int:", and
 importing a test file said "import paths omit file extensions". These are the new
-words. A help names only what exists: words in *italics* are added by the landing
-that makes them true, 6 for `?=` and 10 for `test func`.
+words. A help names only what exists: words in *italics* come with `test func`, in
+landing 10.
 
 | Written | Error | Help |
 | --- | --- | --- |
@@ -361,16 +383,17 @@ that makes them true, 6 for `?=` and 10 for `test func`.
 | a function, alias or local called `testing` | testing is available in every test file | give it another name |
 | an unused `Bool` | this Bool is not checked, so the test would pass either way | write `assert` before it |
 | an unused check, `Result[Void, TestFailure]` | this Result is not checked | write `assert` before it |
-| another unused `Result` | this Result is not checked | compare it with `==` in an `assert`, or assert its `.is_ok()`*, or take its value with `x ?= ...`* |
+| another unused `Result` | this Result is not checked | compare it with `==` in an `assert`, or assert its `.is_ok()`; in a `test func`, *or take its value with `x ?= ...`* |
 | another unused value, in a test | this value is not used | write an `assert` about it, or bind it with name = expression |
 | `assert x = 3` | `=` gives a name to a value | write `==` to compare |
 | `assert a == 1 and b == 2` | `and` is a method | write two asserts |
 | `assert (a, b)` | `assert` takes a Bool, not a tuple | write `assert a, b`, without parentheses |
-| `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | compare it with `==`, or write `assert parse(x).is_ok()`*, or take its value with `n ?= parse(x)`* |
+| `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | compare it with `==`, or write `assert parse(x).is_ok()`; in a `test func`, *or take its value with `n ?= parse(x)`* |
 | `assert total`, an `Int` or another type | `assert` takes a Bool | compare the value, as in `assert total == 3` |
 | `assert` in a lambda, a `concurrent:` task, a `first:` branch, or a block used as a value | `assert` cannot end the test from a function value, a task or a block that gives a value | assert the result after it, in the test |
 | `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]` |
-| `?=` in a loop in a test | as today | move the body to a `test func` that returns `Result[Void, TestFailure]`, and `assert` its result |
+| `x ?= parse(text)` in a test, a branch or a loop | a test cannot use `?=` | compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`*, or take it out in a `test func`* |
+| `_ ?= check` in a test, a branch or a loop | a test cannot use `?=` | write `assert` in place of `_ ?=` |
 | `assert` in an ordinary function | `assert` belongs in a test | move it into a `test` in a file whose name ends in .test.brp*, or declare it `test func`* |
 | `mock` in an ordinary function, from landing 10 | `mock` belongs in a test | declare it `test func` |
 | `order.round_half()`, a private method | `round_half` is private to `./billing` | import it by name |
@@ -691,11 +714,11 @@ is written when its turn comes, from the sources of that day.
 | 3 | Role checks ask `is_user_code`; identical C | – | 80 |
 | 4 | Test files, `test`, `pure test`, `testing`, and `assert` directly in a body | 2, 3 | 1,500 |
 | 5 | `assert` in nested statements, and the `where` line | 4 | 450 |
-| 6 | `?=` for any `Result` or `Option` in a test | 4 | 500 |
+| 6 | `?=` is refused in a `test` (K7) | 4 | 50 |
 | 7 | Discovery, one program for each directory, `--filter`, `--list`, `--exclude` | 4 | 350 |
 | 8 | Reports: totals, crashes, the time limit | 7 | 250 |
 | 9 | Kept programs (`.blorp-cache`) | 8 | 200 |
-| 10 | `test func`, and `mock` by place | 4 | 600 |
+| 10 | `test func`, `?=` for any `Result` or `Option` in one, and `mock` by place | 4, 6 | 750 |
 | 11 | Private access from test files | 4 | 400 |
 | 12 | Language server: completion, tokens and outline in test files | 4 | 300 |
 | 13 | Blorp's own suites move to test files; `TESTS` and `test.brp` are removed | 5 to 11 | fewer |
@@ -739,8 +762,7 @@ is written when its turn comes, from the sources of that day.
   measure of own source or less. `src/` gained 31 lines and lost 18, against an
   estimate of 80.
 - **Landing 4** (done) rejects an `assert` in a nested statement until landing 5,
-  with a message, and says nothing of `test func` in its helps until landing 10. A
-  failure that has no location yet, such as one from `?=`, shows the test's own.
+  with a message, and says nothing of `test func` in its helps until landing 10.
   The language server analyses an open test file, and shows its made-up function
   names nowhere; landing 12 adds the conveniences. A condition on several lines is
   shown on one.
@@ -770,6 +792,17 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, the same allocations and peak heap, and -0.01%
   instructions; on own source, +0.37% allocations, +0.41% peak heap and +0.32%
   instructions. `src/` gained 684 lines and lost 260, so 424 net.
+- **Landing 6** (done) was first built as `?=` for any `Result` or `Option` in a
+  `test`, until K7. Since landing 4 a test had taken the `Result` of a check from
+  `testing` with `?=`, which is refused now. Only an `assert` ends a test, so a
+  failure always has its location, and `run_tests` no longer gets a place for each
+  test to fall back on.
+  Cost (`self-compile-cost 7a5f4bf4c aaf1fc751 --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, the same allocations and peak heap, and +0.04%
+  instructions; on own source, the same allocations to 0.01%, +0.01% peak heap and
+  +0.01% instructions. `src/` gained 44 lines and lost 28, so 16 net.
+- **Landing 10** comes before 7. Its figure was 600; the `?=` code adds the 117
+  lines it took, and some for asking what the helper returns.
 - **Landing 8** also adds `SIGALRM` to the signals on which a program restores
   the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
   and unblocks `SIGALRM` before use, in case a parent ignored it.
@@ -845,7 +878,8 @@ programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them:
 | 3 | The whole suite passes with identical C |
 | 4 | `assert` first, middle and last, and inside a top-level `allow` and `mock`; a failure inside `mock` restores the real function; each side evaluated once; `UInt8` and `[]` beside a literal; an unused value on the last line, and in a lambda; `for test in tests`; `testing` without an import, and the error for reusing its name; formatting twice changes nothing |
 | 5 | `assert` in `if`, `match`, `for`, `while` with `continue`, and loops inside them; in an `allow` and a `mock` inside a loop, with the real function restored after a failure; in the last `if` of a body; each rejected position, also with a loop in between; the locals of a condition, each once, cut, and as they were before the message ran |
-| 6 | Each error type; `Result` and `Option`; an annotation that decides nothing and one that the right side needed; a helper's own location is kept; inside `mock` and `allow`; annotated `?=` in ordinary functions is unchanged |
+| 6 | `?=` in a test is refused in its body, in an `allow` or `mock`, in a branch and in a loop; a function beside it keeps `?=`, and a loop in it keeps `break` |
+| 10, `?=` | Each error type; `Result` and `Option`; an annotation that decides nothing and one that the right side needed; a helper's own location is kept; inside `mock` and `allow`; annotated `?=` in ordinary functions is unchanged |
 | 7 | A directory that fails to compile does not stop the others; a filter that matches nothing exits 1; a file path runs that file alone |
 | 8 | A stack overflow, a pure endless loop and a blocked read are each named; tests before them are counted and those after are "not run"; the next directory runs; the terminal is restored; a report that cannot be written gives 3 and blames no test |
 | 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is replaced, so the run after links nothing; Ctrl-C during the first launch ends the run |
@@ -931,7 +965,7 @@ It should come with a measurement from a project that needs it.
 | D1 | `test` is a contextual word |
 | D2 | The library module is `testing`; `test.brp` retires after the migration |
 | D3 | `[private] [pure] test func`, in any user module |
-| D4 | Failures are values; `?=` takes any `Result` or `Option` in a test; `assert`; a small `testing` |
+| D4 | Failures are values; `?=` takes any `Result` or `Option` in a test (K7: only in a `test func`); `assert`; a small `testing` |
 | D5 | `testing` is available in test files and doctests without an import |
 | D6 | Test files may use `private` and `private_create` items of user modules |
 | D7 | A doctest receives its module and the public declaration that follows |
@@ -963,6 +997,13 @@ approved K2 to K6 as proposed.
 - **K6. Pure tests do not run in parallel yet.** D8 expected it inside the test
   program. This waits for T5c, as D12 of `TEST_SPEED_PLAN.md` already says, and
   then uses `pure test` in place of D13's `PureTest` and `ImpureTest`.
+
+**Settled by Keith, 2026-12-16.**
+
+- **K7. `?=` works in a `test func`, not in a plain `test`.** D4 gave it to both.
+  Keith: "?= should only work in test functions; not a plain `test`." So `?=` always
+  returns from the function it stands in. The cost: a test that needs a value out of
+  a `Result` uses `match` or a helper.
 
 Two smaller changes to D3's details are not confirmed yet, and landing 10 needs
 them: the second check against production use sits at the end of `check`, not in

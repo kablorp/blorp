@@ -2676,12 +2676,12 @@ pure test "a third":
 - `expect_close(actual, expected, tolerance)` passes when two `Float` values differ
   by at most `tolerance`. NaN is close to nothing.
 - `expect_none(option)` shows the value that was there.
-- `expect_err(result)` gives the error, as in `error ?= testing.expect_err(parsed)`,
-  and ends the test when there is none.
+- `expect_err(result)` gives the error, or fails when there is none.
 - `fail(message)` fails.
 
 A function that makes checks of its own returns `Result[Void, TestFailure]`, and a
-test asserts its result:
+test asserts its result. Such a function can use `?=`, which a test cannot, as in
+`error ?= testing.expect_err(parsed)`:
 
 ```blorp
 import:

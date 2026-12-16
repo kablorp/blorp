@@ -302,10 +302,13 @@ import:
 -- rejects it. Loop bodies admit loop controls; value blocks inside loops
 -- admit none. Lambdas reject `?=` and need their own loop for loop control.
 -- A concurrent task, and every block inside it but a loop's, admits neither,
--- since both would leave the task. Each block restores its caller's context
--- when it ends.
+-- since both would leave the task. A test and its loops reject `?=` at every
+-- depth, since a test has no result for it to return. Each block restores its
+-- caller's context when it ends.
 private fixed union StatementContext:
     FunctionBody
+    TestBody
+    TestLoop
     FunctionBlock
     NestedValue
     InsideLambda
@@ -2960,17 +2963,28 @@ private pure func consume_base_operand(
 -- preserving loop-control and lambda restrictions already in effect.
 private pure func as_function_block(state: ParserState) -> ParserState:
     match state.context:
-        FunctionBody: state.with_context(FunctionBlock)
-        FunctionBlock | NestedValue | InsideLambda | LoopBody | ValueInLoop | ConcurrentTask: state
+        FunctionBody:
+            state.with_context(FunctionBlock)
+        TestBody | TestLoop | FunctionBlock | NestedValue | InsideLambda | LoopBody | ValueInLoop | ConcurrentTask:
+            state
+
+
+-- A loop admits loop controls, and one in a test still tells its errors apart.
+private pure func as_loop_body(state: ParserState) -> ParserState:
+    match state.context:
+        TestBody | TestLoop:
+            state.with_context(TestLoop)
+        FunctionBody | FunctionBlock | NestedValue | InsideLambda | LoopBody | ValueInLoop | ConcurrentTask:
+            state.with_context(LoopBody)
 
 
 -- An `if`, `match`, `allow`, or `disallow` operand is a value wherever its
 -- line stands: in a loop its blocks admit no loop control (owner rule).
 private pure func as_value_position(state: ParserState) -> ParserState:
     match state.context:
-        LoopBody:
+        LoopBody | TestLoop:
             state.with_context(ValueInLoop)
-        FunctionBody | FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask:
+        FunctionBody | TestBody | FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask:
             state
 
 
@@ -2978,8 +2992,8 @@ private pure func as_value_position(state: ParserState) -> ParserState:
 private pure func as_nested_value(state: ParserState) -> ParserState:
     match state.context:
         FunctionBody: state.with_context(NestedValue)
-        LoopBody: state.with_context(ValueInLoop)
-        FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask: state
+        LoopBody | TestLoop: state.with_context(ValueInLoop)
+        TestBody | FunctionBlock | NestedValue | InsideLambda | ValueInLoop | ConcurrentTask: state
 
 
 private pure func at_permission_block(state: ParserState) -> Bool:
@@ -3226,7 +3240,7 @@ private pure func consume_permission_list(
 
 
 -- `start` is at `allow` or `disallow`: `<kw> Perm, ...:\n<INDENT>block<DEDENT>`.
--- Preserves `FunctionBody` (so top-level `allow`/`disallow` admit `?=`); callers
+-- Preserves the context (so top-level `allow`/`disallow` admit `?=`); callers
 -- in nested value positions enter via `as_nested_value` or `as_value_position`.
 private pure func consume_permission_block(start: ParserState) -> Result[ParsedValue, Diagnostic]:
     keyword = start.parser_span()
@@ -3628,7 +3642,7 @@ private pure func finish_mock_block(
     })
 
 
--- Preserves `FunctionBody` (so top-level `mock` admits `?=`); callers in
+-- Preserves the context (so top-level `mock` admits `?=`); callers in
 -- nested value positions enter via `as_nested_value` or `as_value_position`.
 private pure func consume_mock_block(start: ParserState) -> Result[ParsedValue, Diagnostic]:
     keyword = start.parser_span()
@@ -5415,6 +5429,14 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
                         Ok(StatementForm(PropagatingBinding(propagation), value.next))
                     Err(error):
                         Err(error)
+            TestBody | TestLoop:
+                help = match target.binder:
+                    NamedBinder(_):
+                        "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`"
+                    DiscardBinder(_):
+                        "write `assert` in place of `_ ?=`"
+
+                Err(expected_syntax(annotation.next, "a test cannot use `?=`", help))
             InsideLambda:
                 Err(
                     expected_syntax(
@@ -6137,7 +6159,7 @@ private pure func consume_while(state: ParserState) -> Result[LineForm, Diagnost
         .consume_header_value()
 
     body ?= condition.next
-        .with_context(LoopBody)
+        .as_loop_body()
         .with_header(False)
         .consume_header_block("expected `:` after while condition")
 
@@ -6168,7 +6190,7 @@ private pure func consume_for(state: ParserState) -> Result[LineForm, Diagnostic
     iterable ?= in_word.consume_header_value()
 
     body ?= iterable.next
-        .with_context(LoopBody)
+        .as_loop_body()
         .with_header(False)
         .consume_header_block("expected `:` after for loop iterable")
 
@@ -6264,9 +6286,9 @@ private pure func consume_loop_control(
         ContinueControl: "continue"
 
     _: Void ?= match state.context:
-        LoopBody:
+        LoopBody | TestLoop:
             Ok(void)
-        FunctionBody | FunctionBlock | NestedValue | InsideLambda:
+        FunctionBody | TestBody | FunctionBlock | NestedValue | InsideLambda:
             Err(
                 expected_syntax(
                     state,
@@ -9276,7 +9298,7 @@ private pure func consume_test(
 
     body ?= named
         .shifted(1)
-        .with_context(FunctionBody)
+        .with_context(TestBody)
         .consume_header_block("expected `:` after the test's description")
 
     Ok({

@@ -1339,8 +1339,9 @@ may differ), and in an `Option`-returning function it binds the `Some` payload
 and returns `None` (the payload types may differ). An annotation names the
 unwrapped payload type, and `_ ?= expression` discards it. `?=` is allowed only
 among a function body's own top-level statements: not in an `if` or `match`
-block, a loop or a lambda, and not with `var` or in `@tail_recursive` functions;
-match in place, or move the nested block into its own function.
+block, a loop, a lambda or a [test](#tests), and not with `var` or in
+`@tail_recursive` functions; match in place, or move the nested block into its own
+function.
 
 ### Lambdas and callable values
 
@@ -2820,10 +2821,13 @@ repeated. After `got = tax(cents, rate)`, the condition `got == want` names neit
 `cents` nor `rate`, so write the call in the `assert`, or name the case in the
 message.
 
-The message is a `String`, evaluated only when the condition fails. `_ ?= check`
-also ends a test, with the check's own failure, shown at the first line of the
-test. It takes no other `Result` or `Option` in a test yet: compare that with `==`,
-or assert its `.is_ok()` or `.is_some()`.
+The message is a `String`, evaluated only when the condition fails.
+
+A test cannot use `?=`, at any depth, since it has no result for `?=` to return.
+Compare the whole value, as in `assert parse_int(text) == Some(3)`, assert its
+`.is_ok()` or `.is_some()`, or use `match`. An ordinary function beside the tests can
+use `?=`, so steps that need it go in one that returns `Result[Void, TestFailure]`,
+and a test asserts its result ([testing](standard_library/README.md#testing)).
 
 A value that a test computes and drops is an error, on its last line and in a
 function value too, since `total == 3` without `assert` would pass either way. In
