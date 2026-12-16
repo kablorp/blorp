@@ -543,6 +543,14 @@ never holds a bad one. Its `None` does not say which pair was bad.
   fell through from `::1` to `127.0.0.1`.
 - **Strict reading holds up.** It read all 28 replies recorded from
   well-known sites. The largest head was 5.3 kB, against a 16 KiB limit.
+  That limit proved too low on 2026-12-16: about 1 in 40 replies from
+  `www.cloudflare.com` had an 18.6 kB head. The client now reads heads of up to
+  64 KiB, .NET's default too. The worst found for a hostile server to send is
+  interim responses with a few short fields each, arriving one by one, since
+  each is read again at every later one: about 1.8 s at `-O2` and 14 s at `-O0`.
+  At 256 KiB that would be 26 s at `-O2`. Trailer fields stay at 16 KiB, since
+  they are read again at every arrival: short ones, a byte at a time, already
+  cost 7.4 s at `-O2`.
 - **Waiting:** 24 stalled requests, 8 at a time, took 90 s, not 720 s. A
   cancelled `send` ended 10 ms after its 300 ms `first:` timeout.
 - **Memory:** a 10 MiB body peaked at 17 to 44 MB of heap. The chunked one's

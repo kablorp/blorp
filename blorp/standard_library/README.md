@@ -2138,6 +2138,9 @@ Make `fields` once with `to_fields([("content-type", "application/json")])`, whi
 - **Bodies** are read whole: by length, chunked, or until the server closes. More
   than `max_body_bytes` is `ResponseTooLarge`; a hostile server cannot make the client
   hold more. The client never asks for compression.
+- **Headers** may take 64 KiB, with the status line and any interim responses, and the
+  fields after a chunked body 16 KiB. More is `InvalidResponse`. Neither limit can be
+  changed.
 - **`https` is TLS 1.3, written in Blorp. No one outside the project has audited it.**
   Until someone has, do not use it for passwords, payments or anything else whose
   exposure would cost you. Plain `http` does not use it.

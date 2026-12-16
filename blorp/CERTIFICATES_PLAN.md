@@ -475,7 +475,7 @@ The other allows an ECDSA `r` or `s` of 0, which a later check refuses too.
 
 - **The sites that fail do so on macOS too:** `info.cern.ch` is `Expired`, `nginx.org` has
   no TLS 1.3, and `neverssl.com` closes on curl as well. Cloudflare's sends 18.6 KB of
-  fields about once in 40 times, past the client's 16 KB.
+  fields about once in 40 times, past the client's 16 KiB limit of that day, since raised.
 - **The slowest hostile chain** takes 46 ms at `-O2` and 1.18 s at `-O0`.
 - **Found in stage 1 by Linux's larger buffers:** a large upload to a server that kept
   reading passed its deadline. It is fixed there, with a case that fails on both.
