@@ -1,0 +1,57 @@
+#!/bin/bash
+# Judge Blorp's TLS client with two public test suites (blorp/TLS_PLAN.md, "Test suites").
+#
+# Usage: blorp/scripts/tls-suites/run wycheproof VECTORS
+#        blorp/scripts/tls-suites/run anvil [STRENGTH]
+#
+# wycheproof   every vector for TLS's ciphers, from the four files in the folder VECTORS
+# anvil        TLS-Anvil's tests of a TLS 1.3 client, with each combination of STRENGTH
+#              parameters (default 2, which takes about half an hour)
+#
+# Neither suite is in this repository, and nothing here downloads one: README.md has the
+# pinned versions, how to get them, and the last results. Run both by hand before a release
+# and after a change to the client's TLS. Needs `make -C blorp compiler`, Python 3, macOS
+# and, for anvil, Docker. Everything stays on this machine's loopback.
+#
+# Exits 0 when every failure is one that README.md explains.
+set -euo pipefail
+export LC_ALL=C
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+BLORP=$(cd "$HERE/../.." && pwd)
+OUT=$BLORP/../build/tls-suites
+STRICT="-std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+die() { echo "error: tls-suites: $*" >&2; exit 2; }
+
+# compile NAME LIBRARY [C compiler arguments...] -- this folder's NAME.brp as OUT/NAME
+compile() {
+    local name=$1 library=$2; shift 2
+    "$BLORP/build/blorp" compile "$HERE/$name.brp" --library-root "$library" -o "$OUT/$name.c"
+    # Unquoted: STRICT is several arguments.
+    cc $STRICT "$@" -o "$OUT/$name" "$OUT/$name.c" -lm -lpthread
+}
+
+[ "$(uname -s)" = Darwin ] || die "the client's TLS is macOS's only"
+[ -x "$BLORP/build/blorp" ] || die "no compiler: run make -C blorp compiler"
+mkdir -p "$OUT"
+
+case ${1:-} in
+    wycheproof)
+        [ $# -eq 2 ] && [ -d "$2" ] || { usage; exit 2; }
+        # The ciphers are internal to the library, so the program is part of a copy.
+        rsync -a --delete "$BLORP/standard_library/" "$OUT/library/"
+        cp "$HERE/wycheproof.brp" "$OUT/library/"
+        compile wycheproof_main "$OUT/library"
+        BLORP_LEAK_CHECK=strict python3 -I "$HERE/wycheproof.py" "$OUT/wycheproof_main" "$2"
+        ;;
+    anvil)
+        [ $# -le 2 ] || { usage; exit 2; }
+        compile anvil_client "$BLORP/standard_library" -include "$HERE/trusting_anvil.h" \
+            -framework Security -framework CoreFoundation
+        python3 -I "$HERE/anvil.py" "$OUT/anvil_client" "$OUT/anvil" "${2:-2}"
+        ;;
+    --help|-h) usage ;;
+    *) usage; exit 2 ;;
+esac

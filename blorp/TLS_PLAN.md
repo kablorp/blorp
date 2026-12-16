@@ -294,9 +294,9 @@ Our own tests would repeat our own misreadings, so other people's judge each sta
 | x509-limbo, with BetterTLS | certificate chains, names and constraints | 2 |
 
 - **They run from a pinned download outside the repository,** by hand and before a
-  release, not in `make test`. The result file lists each test that does not
-  apply or fails, with its reason. An unexplained failure blocks the landing.
-- **They run on a small program whose judge trusts the suite's own root.** The real
+  release, not in `make test`. `scripts/tls-suites/README.md` lists each test that does
+  not apply or fails, with its reason. An unexplained failure blocks the landing.
+- **They run on a small program whose judge trusts the suite's own server.** The real
   judge would refuse every case, and each "must refuse" test would pass for the
   wrong reason.
 
@@ -361,7 +361,7 @@ HTTP/2, resumption, pinning, and ciphers for programs to use.
   bite fails.
 - [ ] The constant-time check gives one hash for 64 secrets at `-O0` and `-O2`, and
   catches each plant at both.
-- [ ] Wycheproof's vectors for ChaCha20-Poly1305, X25519, HKDF and HMAC pass.
+- [x] Wycheproof's vectors for ChaCha20-Poly1305, X25519, HKDF and HMAC pass.
 - [ ] TLS-Anvil's good handshakes succeed, and its client tests for TLS 1.3 pass. A
   failure may stand only where the plan leaves the feature out or the RFC allows
   the behaviour, and Keith accepts each.
@@ -424,6 +424,9 @@ image is 352 MB and for amd64 only. (b) Only our own tests. **Recommended: (a).*
    - 26 of the 29 sites fetch, and the other three fail as expected.
    - `self-compile-cost bab6de2e9 5777a91c1 --rounds 3 --stage2`, M4: allocations
      unchanged, stage-2 retired instructions -0.054%, the seed's +0.048%, the same C.
+   - The public suites (`scripts/tls-suites/README.md`): all 1,094 of Wycheproof's vectors
+     that apply, and 97 of TLS-Anvil's 103 tests. Two want stage 3, two want an answer
+     that the RFC does not, and two are the suite's faults.
    - A small fetching program: 1.18 to 2.20 MB of C, `blorp compile` 0.06 to 0.11 s,
      `cc -O2` 0.90 to 1.77 s, and the program 278 to 468 KB.
 
@@ -454,7 +457,7 @@ should-fixes, all taken.
 - **Landing 4's review,** with its own breakages and 4,500 exits during a judging, found
   no blocker: no way past the judge, no key and number used twice, no fault in the thread.
   Its one should-fix was the empty key usage ("Judging the server, in stage 1").
-- **Not checked:** the public suites, revoked certificates, and other versions of macOS.
+- **Not checked:** revoked certificates, and other versions of macOS.
 
 ## Handback
 

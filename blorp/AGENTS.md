@@ -300,6 +300,9 @@ other documents point here.
 - `bash blorp/test/test_bootstrap/test_bootstrap.sh` runs when the change
   touches `scripts/blorp-compiler-bootstrap`, `blorp/Makefile` or
   `blorp/bootstrap.env`.
+- `blorp/scripts/tls-suites/run` judges the client's TLS with two public suites,
+  after a change to it and before a release. They are downloads, so they run
+  by hand ([its README](scripts/tls-suites/README.md)).
 - A docs-only change needs link and path checks and `git diff --check`, not a
   compiled gate.
 

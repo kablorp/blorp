@@ -1,0 +1,123 @@
+-- Works out the answers to the public Wycheproof vectors that wycheproof.py writes as
+-- lines, and judges none of them: that script does. The suite compiles it as part of a
+-- copy of the library, since no program can import the ciphers.
+import:
+    _base: Int, String, Bool, List, Option(None, Some), Result(Err, Ok)
+    _bytes32: Bytes32, bytes32
+    _chacha20_poly1305: Iv, open, seal, to_iv
+    _x25519: shared_secret
+    binary: append_uint8
+    bytes: Bytes, from_list, String methods
+    hex: Bytes methods, String methods
+    int64: Int methods
+    list: List methods, repeat
+    option: Option methods
+    sha256: Sha256Digest, hmac_sha256, verify_hmac_sha256
+    string: String methods
+
+
+private pure func unhex(text: String) -> Bytes:
+    match text.from_hex():
+        Ok(data): data
+        Err(_): from_list([])
+
+
+private pure func key_of(text: String) -> Option[Bytes32]:
+    bytes32(unhex(text))
+
+
+private pure func shown(data: Option[Bytes]) -> String:
+    match data:
+        Some(value): "some:" + value.to_hex()
+        None: "none"
+
+
+private pure func aead(
+    key: String,
+    nonce: String,
+    extra: String,
+    plain: String,
+    sealed: String
+) -> String:
+    match (key_of(key), key_of(nonce + repeat("00", 20).join(""))):
+        (Some(cipher_key), Some(padded)):
+            iv = padded.to_iv()
+            made = seal(cipher_key, iv, 0, unhex(extra), unhex(plain)).to_hex()
+            made + " " + shown(open(cipher_key, iv, 0, unhex(extra), unhex(sealed)))
+        _:
+            "unrepresentable"
+
+
+private pure func exchange(secret: String, other: String) -> String:
+    match (key_of(secret), key_of(other)):
+        (Some(ours), Some(theirs)): shown(shared_secret(ours, theirs))
+        _: "unrepresentable"
+
+
+private pure func mac(key: String, message: String, tag: String) -> String:
+    verdict = if unhex(key).verify_hmac_sha256(unhex(message), unhex(tag)):
+        "accepted"
+    else:
+        "refused"
+
+    (
+        unhex(key)
+            .hmac_sha256(unhex(message))
+            .to_bytes()
+            .to_hex()
+        + " "
+        + verdict
+    )
+
+
+private HASH_BYTES: Int = 32
+
+
+-- RFC 5869 over the library's HMAC. The library itself has only the form that TLS uses.
+private pure func expanded(salt: String, secret: String, info: String, count: Int) -> String:
+    if count > 255 * HASH_BYTES:
+        "refused"
+    else:
+        extracted = unhex(salt)
+            .hmac_sha256(unhex(secret))
+            .to_bytes()
+
+        var made = from_list([])
+        var last = from_list([])
+        var block = 1
+
+        while made.length() < count:
+            last = extracted
+                .hmac_sha256(last + unhex(info).append_uint8(block))
+                .to_bytes()
+
+            made = made + last
+            block = block + 1
+
+        made
+            .slice(0, count)
+            .to_hex()
+
+
+pure func answer(line: String) -> String:
+    match line.split(","):
+        ["aead", id, key, nonce, extra, plain, sealed]:
+            "aead ${id} " + aead(key, nonce, extra, plain, sealed)
+        ["x25519", id, secret, other]:
+            "x25519 ${id} " + exchange(secret, other)
+        ["hmac", id, key, message, tag]:
+            "hmac ${id} " + mac(key, message, tag)
+        ["hkdf", id, salt, secret, info, count]:
+            (
+                "hkdf ${id} "
+                + expanded(
+                    salt,
+                    secret,
+                    info,
+                    count
+                        .parse_int()
+                        .get_or(0)
+                )
+            )
+        _:
+            "unread"
