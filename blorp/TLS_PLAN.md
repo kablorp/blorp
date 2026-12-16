@@ -1,10 +1,10 @@
 # TLS 1.3 in Blorp
 
-Status: approved, 2026-12-15 (T1 to T5, each (a)). Stage 1 is built, in four landings
+Status: approved, 2026-12-15 (T1 to T5, each (a)). Stage 1 landed on 2026-12-16
 ("Results by landing"). A security review found a blocker, and the plan has its fix
 and the others ("Review"). It replaces the version for macOS that HC1 (b) approved,
-through Secure Transport, which was built and did not land. Stage 2, for Linux, comes
-next and gets its own plan.
+through Secure Transport, which was built and did not land. Stage 2, for Linux, landed
+with it and has its own plan, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md).
 
 ## Problem
 
@@ -293,6 +293,7 @@ Our own tests would repeat our own misreadings, so other people's judge each sta
 | TLS-Anvil | RFC 8446's rules for a client, from a hostile server | 1 |
 | BoringSSL's runner | broken handshakes of every kind; needs a small adapter program | 3 |
 | x509-limbo, with BetterTLS | certificate chains, names and constraints | 2 |
+| NIST's path validation suite | the same, from before the web's rules | 2 |
 
 - **They run from a pinned download outside the repository,** by hand and before a
   release, not in `make test`. `scripts/tls-suites/README.md` lists each test that does
@@ -358,28 +359,28 @@ HTTP/2, resumption, pinning, and ciphers for programs to use.
 
 ## Acceptance criteria for stage 1
 
-- [ ] The suites above pass, under ASan, with `BLORP_LEAK_CHECK=strict`, and every
-  bite fails.
-- [ ] The constant-time check gives one hash for 64 secrets at `-O0` and `-O2`, and
+- [x] The suites above pass, under ASan, with `BLORP_LEAK_CHECK=strict`, and every
+  bite fails, but for those that "Results by landing" explains.
+- [x] The constant-time check gives one hash for 64 secrets at `-O0` and `-O2`, and
   catches each plant at both.
 - [x] Wycheproof's vectors for ChaCha20-Poly1305, X25519, HKDF and HMAC pass.
-- [ ] TLS-Anvil's good handshakes succeed, and its client tests for TLS 1.3 pass. A
+- [x] TLS-Anvil's good handshakes succeed, and its client tests for TLS 1.3 pass. A
   failure may stand only where the plan leaves the feature out or the RFC allows
-  the behaviour, and Keith accepts each.
+  the behaviour, and Keith accepts each. Keith accepted the six on 2026-12-16.
 - [x] By hand: at least 26 of the 29 sites fetch. `nginx.org` has no TLS 1.3,
   `info.cern.ch` is `Expired`, and `neverssl.com` replies only sometimes.
-- [ ] An expired or early certificate, one for another host, one from an unknown or
+- [x] An expired or early certificate, one for another host, one from an unknown or
   missing issuer and one whose key may not sign each gives its own
   `CertificateFault`.
-- [ ] A program that does not fetch emits the same C as before, except for the three
+- [x] A program that does not fetch emits the same C as before, except for the three
   integer helpers. `self-compile-cost --stage2` shows no rise from them.
-- [ ] Production lines: at most +3,850, without the README. It was +3,600, an estimate
+- [x] Production lines: at most +3,850, without the README. It was +3,600, an estimate
   from the trial. The coordinator raised it on 2026-12-15, once all of it compiled, at
   3,781: the ciphers 1,104, the protocol 1,627, `_tls.brp` 426, the judging and its
   thread 296, and the wiring 328. The protocol grew by 106 for its review's findings,
   and `_tls.brp` by 191 for its errors, the alert of each refusal and its comments.
-- [ ] The README says what the client offers, that it is macOS only, and that it
-  has had no outside audit.
+- [x] The README says what the client offers, on which systems, and that it has had no
+  outside audit.
 
 ## Decisions
 

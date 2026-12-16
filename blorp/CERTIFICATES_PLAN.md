@@ -1,7 +1,7 @@
 # Certificates in Blorp
 
-Status: approved, 2026-12-15, with C1 to C4 each (a), and built ("Results"). The public
-suites have not run. This is stage 2 of [`TLS_PLAN.md`](TLS_PLAN.md), and it brings
+Status: approved, 2026-12-15, with C1 to C4 each (a). It landed on 2026-12-16
+("Results"). This is stage 2 of [`TLS_PLAN.md`](TLS_PLAN.md), and it brings
 `https` to Linux.
 
 ## Problem
@@ -371,21 +371,25 @@ of binary.
 
 ## Public test suites
 
-Both run as TLS_PLAN's do, by hand and before a release. Neither was downloaded: this
-comes from Go's runners.
+They run as TLS_PLAN's do, by hand and before a release. `scripts/tls-suites/README.md`
+has how, and the results, and beside it two files name every chain where Blorp differs,
+with the reason.
 
-- **Wycheproof,** for landing 2: its ECDSA, RSA and RSA-PSS vectors for our curves,
-  sizes and hashes. **A pass:** every `valid` one is accepted and every `invalid` one
-  refused. An `acceptable` one may go either way and is listed.
-- **x509-limbo, with BetterTLS,** for landing 3: a script turns each case into one line
-  for a small program around `judge_claim`, with the case's own roots and date. **A
-  pass:** the answer is the expected one, or the case is in a file with its reason,
-  which the security reviewer agrees to if Blorp is the laxer.
-- **We expect these differences** from reading Go's list, and have not tried them: key
-  identifiers, negative serial numbers, common names, wildcards of public suffixes,
-  constraints that start with a dot, names not critical beside an empty subject, and a
-  server's certificate that is also an authority.
-- **NIST's suite,** from Go's source, the same way.
+| Suite | Same answer | Bad ones accepted |
+| --- | --- | --- |
+| Wycheproof's ECDSA, RSA and RSA-PSS vectors | 6,804 of 6,804 | none |
+| x509-limbo, with BetterTLS | 9,725 of 9,797 chains | 58 |
+| NIST's, from Go's source | 76 of 95 chains | 6 |
+
+- **The 64 accepted:** 20 need revocation lists (C4), 2 a setting that Blorp lacks, and 1
+  has a mail address that is not allowed. The other 41 break a rule for who issues a
+  certificate, such as key identifiers, not for who reads it. Go and openssl both refuse
+  one of the 64, the mail address. A security review agreed to each.
+- **`*.com` is accepted for `example.com`,** as Go does and openssl does not. A public
+  authority needs proof that all of `.com` is the applicant's, and to know `*.co.uk` too
+  takes a list that changes weekly.
+- **Nine good chains are past the limits on a search:** eight send 35 certificates, and one
+  a mesh of six. Each is accepted with the limits raised.
 
 ## Scope and non-goals
 
@@ -442,9 +446,9 @@ The other allows an ECDSA `r` or `s` of 0, which a later check refuses too.
 
 ## Acceptance criteria
 
-- [ ] `make -C blorp test` passes with the suites above, under ASan and with
-  `BLORP_LEAK_CHECK=strict`, and every bite fails its named test.
-- [ ] Wycheproof and x509-limbo pass, with committed result files.
+- [x] `make -C blorp test` passes with the suites above, under ASan and with
+  `BLORP_LEAK_CHECK=strict`, and every bite but the one above fails its named test.
+- [x] Wycheproof and x509-limbo pass, with committed result files.
 - [x] `blorp run` of a program that calls `http.get("https://example.com/")` prints
   status 200 in an Ubuntu container with `ca-certificates`, on arm64 and amd64.
 - [x] On Linux with no bundle, an unreadable one, or a directory in its place, it prints

@@ -1,17 +1,23 @@
 #!/bin/bash
-# Judge Blorp's TLS client with two public test suites (blorp/TLS_PLAN.md, "Test suites").
+# Judge Blorp's TLS client with four public test suites (blorp/TLS_PLAN.md, "Test suites", and
+# blorp/CERTIFICATES_PLAN.md, "Public test suites").
 #
 # Usage: blorp/scripts/tls-suites/run wycheproof VECTORS
+#        blorp/scripts/tls-suites/run limbo FILE
+#        blorp/scripts/tls-suites/run nist FOLDER
 #        blorp/scripts/tls-suites/run anvil [STRENGTH]
 #
-# wycheproof   every vector for TLS's ciphers, from the four files in the folder VECTORS
+# wycheproof   every vector for TLS's ciphers and for the signatures of certificates, from
+#              the files in the folder VECTORS
+# limbo        every chain of a server's certificates in x509-limbo's FILE, with BetterTLS's
+# nist         NIST's path validation suite in FOLDER, but for revocation and policies
 # anvil        TLS-Anvil's tests of a TLS 1.3 client, with each combination of STRENGTH
 #              parameters (default 2, which takes about half an hour)
 #
-# Neither suite is in this repository, and nothing here downloads one: README.md has the
-# pinned versions, how to get them, and the last results. Run both by hand before a release
-# and after a change to the client's TLS. Needs `make -C blorp compiler`, Python 3, macOS
-# and, for anvil, Docker. Everything stays on this machine's loopback.
+# No suite is in this repository, and nothing here downloads one: README.md has the pinned
+# versions, how to get them, and the last results. Run all by hand before a release and
+# after a change to the client's TLS. Needs `make -C blorp compiler`, Python 3.11 and, for
+# anvil, macOS and Docker. Everything stays on this machine's loopback.
 #
 # Exits 0 when every failure is one that README.md explains.
 set -euo pipefail
@@ -20,35 +26,66 @@ export LC_ALL=C
 HERE=$(cd "$(dirname "$0")" && pwd)
 BLORP=$(cd "$HERE/../.." && pwd)
 OUT=$BLORP/../build/tls-suites
+CERTIFICATES=$BLORP/test/test_compile/fixtures/certificates
 STRICT="-std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+# Without this a program ignores BLORP_LEAK_CHECK.
+LEAKS=-DBLORP_MEMORY_DIAGNOSTICS=1
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 die() { echo "error: tls-suites: $*" >&2; exit 2; }
 
-# compile NAME LIBRARY [C compiler arguments...] -- this folder's NAME.brp as OUT/NAME
+# compile SOURCE LIBRARY [C compiler arguments...] -- SOURCE, a path with no .brp, as a program
+# in OUT
 compile() {
-    local name=$1 library=$2; shift 2
-    "$BLORP/build/blorp" compile "$HERE/$name.brp" --library-root "$library" -o "$OUT/$name.c"
+    local source=$1 library=$2 made=$OUT/${1##*/}; shift 2
+    "$BLORP/build/blorp" compile "$source.brp" --library-root "$library" -o "$made.c"
     # Unquoted: STRICT is several arguments.
-    cc $STRICT "$@" -o "$OUT/$name" "$OUT/$name.c" -lm -lpthread
+    cc $STRICT "$@" -o "$made" "$made.c" -lm -lpthread
 }
 
-[ "$(uname -s)" = Darwin ] || die "the client's TLS is macOS's only"
+# Ciphers and certificates are internal to the library, so the modules that try them, the
+# arguments, are part of a copy. What an earlier run left there, nothing imports.
+copy_library() {
+    mkdir -p "$OUT/library"
+    cp -R "$BLORP/standard_library/." "$OUT/library/"
+    cp "$@" "$OUT/library/"
+}
+
+# The certificates suite's own program, which answers for every line of a file.
+compile_judge() {
+    copy_library "$CERTIFICATES/claim_cases.brp" "$CERTIFICATES/signature_cases.brp"
+    compile "$CERTIFICATES/certificates" "$OUT/library" $LEAKS
+}
+
+# judge SCRIPT ARGUMENTS... -- a program that leaks writes why to stderr, and fails for it
+judge() {
+    local script=$1; shift
+    BLORP_LEAK_CHECK=quiet python3 -I "$HERE/$script" "$@"
+}
+
 [ -x "$BLORP/build/blorp" ] || die "no compiler: run make -C blorp compiler"
 mkdir -p "$OUT"
 
 case ${1:-} in
     wycheproof)
         [ $# -eq 2 ] && [ -d "$2" ] || { usage; exit 2; }
-        # The ciphers are internal to the library, so the program is part of a copy.
-        rsync -a --delete "$BLORP/standard_library/" "$OUT/library/"
-        cp "$HERE/wycheproof.brp" "$OUT/library/"
-        compile wycheproof_main "$OUT/library"
-        BLORP_LEAK_CHECK=strict python3 -I "$HERE/wycheproof.py" "$OUT/wycheproof_main" "$2"
+        copy_library "$HERE/wycheproof.brp"
+        compile "$HERE/wycheproof_main" "$OUT/library" $LEAKS
+        compile_judge
+        wrong=0
+        judge wycheproof.py "$OUT/wycheproof_main" "$2" || wrong=1
+        judge signatures.py "$OUT/certificates" "$2" || wrong=1
+        exit "$wrong"
+        ;;
+    limbo|nist)
+        [ $# -eq 2 ] && [ -e "$2" ] || { usage; exit 2; }
+        compile_judge
+        judge chains.py "$OUT/certificates" "$1" "$2"
         ;;
     anvil)
         [ $# -le 2 ] || { usage; exit 2; }
-        compile anvil_client "$BLORP/standard_library" -include "$HERE/trusting_anvil.h" \
+        [ "$(uname -s)" = Darwin ] || die "trusting_anvil.h is for macOS alone"
+        compile "$HERE/anvil_client" "$BLORP/standard_library" -include "$HERE/trusting_anvil.h" \
             -framework Security -framework CoreFoundation
         python3 -I "$HERE/anvil.py" "$OUT/anvil_client" "$OUT/anvil" "${2:-2}"
         ;;

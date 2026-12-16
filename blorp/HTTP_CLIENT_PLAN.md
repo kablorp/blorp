@@ -2,7 +2,7 @@
 
 Status: approved by Keith, 2026-12-14, with HC1 to HC6 as recommended
 ("Decisions"). Written against `main` (`14f4f86c3`). Landings 1 to 4
-landed on 2026-12-15. Landing 5, HTTPS through Secure Transport, was dropped for
+landed on 2026-12-16. Landing 5, HTTPS through Secure Transport, was dropped for
 TLS 1.3 in Blorp ([`TLS_PLAN.md`](TLS_PLAN.md)).
 One soundness and one ergonomics review found no blockers; their fixes are in
 ("Reviews").
@@ -624,22 +624,22 @@ make -C blorp test-target-e2e TARGET_E2E_SUITES="network"
 
 ## Acceptance criteria
 
-- [ ] `links.brp` above prints one line per URL against `http_server`.
-- [ ] `2130706433`, `0x7f.1`, `127.1` and a name holding a NUL are
+- [x] `links.brp` above prints one line per URL against `http_server`.
+- [x] `2130706433`, `0x7f.1`, `127.1` and a name holding a NUL are
   `InvalidName`, with no lookup made.
-- [ ] A lookup whose resolver never returns ends within 50 ms of its timeout,
+- [x] A lookup whose resolver never returns ends within 50 ms of its timeout,
   and of a cancel, in an ordinary build on both platforms. The same suite is
   clean under `make -C blorp test-runtime-tsan`, with no time limit.
-- [ ] A program that runs a long-lived child during a lookup still gets the
+- [x] A program that runs a long-lived child during a lookup still gets the
   lookup's answer when it comes.
-- [ ] A `POST` reaches a server once when the server closes without
+- [x] A `POST` reaches a server once when the server closes without
   answering.
-- [ ] A redirect to another origin carries no `authorization`, `cookie` or
+- [x] A redirect to another origin carries no `authorization`, `cookie` or
   `x-api-key`.
-- [ ] After landing 3, a 15 MiB chunk and then 2,000 chunks that arrive
-  alone cost under 0.5 s of CPU (3.8 s today).
-- [ ] The mocked test above passes with only `Console` allowed.
-- [ ] `scripts/ci --host mac-studio --job linux-amd64-gcc` passes for
+- [x] After landing 3, a 15 MiB chunk and then 2,000 chunks that arrive
+  alone cost under 0.5 s of CPU (3.8 s before, 0.05 s now).
+- [x] The mocked test above passes with only `Console` allowed.
+- [x] `scripts/ci --host mac-studio --job linux-amd64-gcc` passes for
   landings 2 and 4.
 
 ## Reviews

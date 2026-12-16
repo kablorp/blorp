@@ -543,7 +543,7 @@ done.
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It
     covers `network/dns`, the client half of `network/http`, and
     `network/http_client`'s `send`, `get` and `send_following`.
-  - **Done** (all 2026-12-15): landing 1, the HTTP reply reader and request writer ("Add the client
+  - **Done** (all 2026-12-16): landing 1, the HTTP reply reader and request writer ("Add the client
     half of network/http"); landing 2, `network/dns` and its native ("Add
     network/dns: names to addresses through the system resolver"); landing 3, the
     compiler's copy of a `var` that a loop carries ("Hand out of a loop only the
@@ -554,8 +554,7 @@ done.
     stage 1 of [`TLS_PLAN.md`](TLS_PLAN.md), TLS 1.3 in Blorp, with macOS as the judge
     of certificates; and stage 2, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md), with
     Blorp as the judge on Linux.
-  - **Next:** stage 2's public suites (Wycheproof, x509-limbo); then stage 3, AES and
-    P-256. Left from landing 4: `MANIFEST_PERMISSIONS_PLAN.md`'s
+  - **Next:** stage 3, AES and P-256. Left from landing 4: `MANIFEST_PERMISSIONS_PLAN.md`'s
     four corrections, whichever of the two lands second.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
