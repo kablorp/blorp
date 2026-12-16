@@ -1,0 +1,216 @@
+---
+Parsing of `test`, `pure test` and `assert`: their shapes, `test` as an
+ordinary name, and each rejection with its message, help and span.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/syntax/parse: module_contents
+    ../../../../src/common/syntax/syntax:
+        ParsedStatement(AssertStatement),
+        ParsedTest,
+        Purity(Impure, Pure)
+    ./parse_rejection: parse_rejects, parsed
+
+
+private pure func parsed_tests(source: String) -> List[ParsedTest]:
+    match parsed(source):
+        Ok(module): module.module_contents().tests
+        Err(_): []
+
+
+-- Whether each assert of `test` has a message, in order.
+private pure func messages(test: ParsedTest) -> List[Bool]:
+    var found: List[Bool] = []
+
+    for statement in test.body.statements:
+        match statement:
+            AssertStatement(asserted): found = found.append(asserted.message.is_some())
+            _: void
+
+    found
+
+
+private pure func test_tests_keep_their_purity_description_and_asserts() -> Bool:
+    source: String =
+        |test "adds \"two\" numbers":
+        |    x = 1
+        |    assert x == 1, "why"
+        |    assert x == 1
+        |
+        |pure test "subtracts":
+        |    assert True
+        |
+
+    match parsed_tests(source):
+        [first, second]:
+            (first.description == "adds \"two\" numbers")
+                .and(first.purity == Impure)
+                .and(first.messages() == [True, False])
+                .and(second.description == "subtracts")
+                .and(second.purity == Pure)
+                .and(second.messages() == [False])
+        _:
+            False
+
+
+-- An assert's span runs from the keyword to the end of what it was given.
+private pure func test_an_assert_ends_with_its_message_or_condition() -> Bool:
+    source = "test \"a\":\n    assert True, \"why\"\n    assert (True)\n"
+
+    written = match parsed_tests(source):
+        [only]:
+            only.body.statements.map(pure func(statement: ParsedStatement) -> Option[String]:
+                match statement:
+                    AssertStatement(asserted):
+                        source.byte_slice(asserted.span.start, asserted.span.end)
+                    _:
+                        None
+            )
+        _:
+            []
+
+    written == [Some("assert True, \"why\""), Some("assert (True)")]
+
+
+private pure func test_test_is_an_ordinary_name_elsewhere() -> Bool:
+    source: String =
+        |import:
+        |    test: TestSuite
+        |
+        |pure func test(test: Int) -> Int:
+        |    test
+        |
+        |pure func total(tests: List[Int]) -> Int:
+        |    var sum = 0
+        |    for test in tests:
+        |        sum = sum + test.test()
+        |    sum
+        |
+
+    match parsed(source):
+        Ok(module):
+            module
+                .module_contents().tests
+                .is_empty()
+        Err(_):
+            False
+
+
+private pure func test_a_constant_called_test_keeps_the_naming_error() -> Bool:
+    parse_rejects(
+        "[[test]]: Int = 5\n",
+        "a constant is written in UPPER_SNAKE_CASE",
+        "write `TEST`"
+    )
+
+
+private pure func rejects_description(marked: String, help: String) -> Bool:
+    parse_rejects(marked, "a test is named by a string", help)
+
+
+private pure func test_a_test_needs_a_string_as_its_name() -> Bool:
+    rejects_description("test [[adds]]:\n    assert True\n", "write test \"adds\":")
+        .and(rejects_description("test[[(]]adds):\n    assert True\n", "write test \"adds\":"))
+        .and(rejects_description("test[[(]]\"adds\"):\n    assert True\n", "write test \"adds\":"))
+        .and(
+            rejects_description("test[[:]]\n    assert True\n", "write test \"adds two numbers\":")
+        )
+        .and(
+            rejects_description("pure test [[3]]:\n    void\n", "write test \"adds two numbers\":")
+        )
+
+
+private pure func test_a_description_is_plain_text() -> Bool:
+    message = "a test needs a description"
+    help = "say what it shows"
+
+    parse_rejects("test [[\"\"]]:\n    assert True\n", message, help).and(
+        parse_rejects("test [[\"  \"]]:\n    assert True\n", message, help)
+    )
+
+
+private pure func test_a_test_cannot_be_private() -> Bool:
+    message = "a test cannot be `private`"
+    help = "remove `private`: nothing can call a test"
+
+    parse_rejects("[[private]] test \"a\":\n    assert True\n", message, help).and(
+        parse_rejects("[[private]] pure test \"a\":\n    assert True\n", message, help)
+    )
+
+
+private pure func rejects_assert(marked: String, message: String, help: String) -> Bool:
+    parse_rejects("test \"a\":\n    ${marked}\n", message, help)
+
+
+private pure func test_a_mistake_from_another_language_is_named() -> Bool:
+    rejects_assert("assert x [[=]] 3", "`=` gives a name to a value", "write `==` to compare")
+        .and(rejects_assert("assert a [[and]] b", "`and` is a method", "write two asserts"))
+        .and(rejects_assert("assert a [[or]] b", "`or` is a method", "write `assert (a).or(b)`"))
+        .and(
+            rejects_assert(
+                "assert [[(a, \"why\")]]",
+                "`assert` takes a Bool, not a tuple",
+                "write `assert condition, message`, without parentheses"
+            )
+        )
+
+
+private LINE_HELP: String = "write `assert condition` or `assert condition, message` on a line of its own"
+
+
+private pure func test_an_assert_stands_on_a_line_of_its_own() -> Bool:
+    rejects_assert("assert a [[\"why\"]]", "expected a newline after the assert", LINE_HELP).and(
+        rejects_assert(
+            "x = [[assert]] a",
+            "`assert` is a statement and has no value",
+            "write it on a line of its own"
+        )
+    )
+
+
+private pure func test_an_unfinished_assert_names_what_is_missing() -> Bool:
+    parse_rejects("test \"a\":\n    assert[[\n]]", "expected a condition after `assert`", LINE_HELP).and(
+        parse_rejects(
+            "test \"a\":\n    assert b,[[\n]]",
+            "expected a message after the comma",
+            LINE_HELP
+        )
+    )
+
+
+private pure func test_a_test_file_cannot_be_imported() -> Bool:
+    parse_rejects(
+        "import:\n    ./billing[[.]]test: total\n",
+        "a test file cannot be imported",
+        "move what you share to an ordinary .brp file"
+    )
+
+
+TESTS: TestSuite = {
+    description = "Parsing tests and asserts",
+    tests = [
+        (
+            "tests keep their purity, description and asserts",
+            test_tests_keep_their_purity_description_and_asserts
+        ),
+        (
+            "an assert ends with its message or condition",
+            test_an_assert_ends_with_its_message_or_condition
+        ),
+        ("test is an ordinary name elsewhere", test_test_is_an_ordinary_name_elsewhere),
+        (
+            "a constant called test keeps the naming error",
+            test_a_constant_called_test_keeps_the_naming_error
+        ),
+        ("a test needs a string as its name", test_a_test_needs_a_string_as_its_name),
+        ("a description is plain text", test_a_description_is_plain_text),
+        ("a test cannot be private", test_a_test_cannot_be_private),
+        ("a mistake from another language is named", test_a_mistake_from_another_language_is_named),
+        ("an assert stands on a line of its own", test_an_assert_stands_on_a_line_of_its_own),
+        (
+            "an unfinished assert names what is missing",
+            test_an_unfinished_assert_names_what_is_missing
+        ),
+        ("a test file cannot be imported", test_a_test_file_cannot_be_imported)
+    ]
+}

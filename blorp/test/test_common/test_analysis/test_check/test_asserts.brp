@@ -1,0 +1,361 @@
+---
+Checking `assert` and the values a test drops: each rejection with its message,
+help and place, and what stays accepted. `test_main/cli.brp` runs tests.
+---
+import:
+    test: TestSuite
+    ../../../../src/common/analysis/check/check: check
+    ../../../../src/common/analysis/check/render: render_failure
+    ../../../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        PackagesSource(EmbeddedPackages)
+    ../../../../src/common/cli/report: render_diagnostics
+    ../../../../src/common/syntax/syntax: singleton_diagnostic
+    ../../../support/mock_fs: empty_fs, load_test_program_in_fs, with_file
+
+
+private TEST_FILE: String = "billing.test.brp"
+
+private ACCEPTED: String = ""
+
+
+-- What `blorp test` reports about a file with `source`, without its directory.
+private func reported(path: String, source: String) -> String:
+    fs = empty_fs().with_file(path, source)
+
+    match fs.load_test_program_in_fs(path, [], EmbeddedLibrary, EmbeddedPackages):
+        Err(failure):
+            failure.sources.render_diagnostics(failure.diagnostic.singleton_diagnostic())
+        Ok(loaded):
+            match loaded.program.check():
+                Ok(_): ACCEPTED
+                Err(failure): loaded.sources.render_diagnostics(failure.render_failure())
+
+
+private func accepts(source: String) -> Bool:
+    report = TEST_FILE.reported(source)
+
+    if report != ACCEPTED:
+        allow Console:
+            print_error(report)
+
+    report == ACCEPTED
+
+
+-- `source` is rejected at `place` with this message and help, and no note.
+private func rejects(source: String, place: String, message: String, help: String) -> Bool:
+    report = TEST_FILE.reported(source)
+    expected = "${TEST_FILE}:${place}: error: ${message}\nhelp: ${help}"
+
+    if report != expected:
+        allow Console:
+            print_error(report)
+
+    report == expected
+
+
+-- `body` indented as the body of one test, whose first line is line 2.
+private pure func in_test(body: String) -> String:
+    "test \"a\":\n    ${body.replace("\n", "\n    ")}\n"
+
+
+private func test_an_assert_takes_a_bool_or_a_result_of_a_check() -> Bool:
+    accepts(in_test("assert 1 == 1\nassert [1].is_empty(), \"why\"\nassert True"))
+        .and(
+            accepts(
+                in_test(
+                    "assert testing.expect_equal(1, 1)\nassert testing.expect_equal(\"a\", \"a\")"
+                )
+            )
+        )
+        .and(
+            rejects(
+                in_test("assert 3"),
+                "2:12",
+                "`assert` takes a Bool",
+                "compare the value, as in `assert total == 3`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("assert Some(3)"),
+                "2:12",
+                "`assert` takes a Bool",
+                "compare the value, as in `assert total == 3`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("parsed: Result[Int, String] = Ok(1)\nassert parsed"),
+                "3:12",
+                "`assert` takes a Bool",
+                "compare it with `==`, or write `assert parsed.is_ok()`"
+            )
+        )
+
+
+-- A literal beside a typed value takes its type, as in any comparison.
+private func test_each_side_gives_the_other_its_type() -> Bool:
+    accepts(
+        in_test(
+            "byte: UInt8 = 7\nassert byte == 7\nassert 7 == byte\nnames: List[String] = []\nassert names == []\nassert [] == names"
+        )
+    )
+
+
+private func test_a_message_is_a_string() -> Bool:
+    rejects(
+        in_test("assert 1 == 1, 3"),
+        "2:20",
+        "expression does not match the expected type",
+        "use an expression of type String here"
+    )
+
+
+private func test_an_assert_may_stand_in_a_block_that_the_test_opens() -> Bool:
+    accepts(
+        (
+            "func send() -> Int:\n    1\n\n"
+            + in_test(
+                "mock send = pure func() -> Int: 2:\n    assert send() == 2\nallow Console:\n    assert send() == 1"
+            )
+        )
+    )
+
+
+private NESTED: String = "`assert` works only directly in a test for now"
+private NESTED_HELP: String = "collect the values, and assert them after the loop or branch"
+
+
+private func test_a_nested_assert_is_not_supported_yet() -> Bool:
+    rejects(in_test("for x in [1]:\n    assert x == 1"), "3:9", NESTED, NESTED_HELP)
+        .and(rejects(in_test("if True:\n    assert True"), "3:9", NESTED, NESTED_HELP))
+        .and(rejects(in_test("match 1:\n    _:\n        assert True"), "4:13", NESTED, NESTED_HELP))
+
+
+private func test_an_assert_cannot_end_the_test_from_a_function_value() -> Bool:
+    rejects(
+        in_test(
+            "xs = [1].map(pure func(x: Int) -> Int:\n    assert x == 1\n    x\n)\nassert xs == [1]"
+        ),
+        "3:9",
+        "`assert` cannot end the test from here",
+        "return the value, and assert it in the test"
+    )
+
+
+private OUTSIDE: String = "`assert` belongs in a test"
+private OUTSIDE_HELP: String = "move it into a `test` in a file whose name ends in .test.brp"
+
+
+private func test_an_assert_outside_a_test_says_where_it_belongs() -> Bool:
+    rejects(
+        (
+            "pure func checked(n: Int) -> Int:\n    assert n == 1\n    n\n\n"
+            + in_test("assert checked(1) == 1")
+        ),
+        "2:5",
+        OUTSIDE,
+        OUTSIDE_HELP
+    ).and(
+        rejects(
+            (
+                "ONE: Int = if True:\n    assert True\n    1\nelse:\n    2\n\n"
+                + in_test("assert ONE == 1")
+            ),
+            "2:5",
+            OUTSIDE,
+            OUTSIDE_HELP
+        )
+    )
+
+
+private UNUSED_BOOL: String = "this Bool is not checked, so the test would pass either way"
+private WRITE_ASSERT: String = "write `assert` before it"
+
+
+private EACH: String =
+    |pure func each(items: List[Int], run: pure (Int) -> Void) -> Void:
+    |    for item in items:
+    |        run(item)
+    |
+    |    void
+    |
+    |
+
+
+private func test_a_dropped_bool_is_an_error() -> Bool:
+    rejects(in_test("1 == 2\nassert True"), "2:5", UNUSED_BOOL, WRITE_ASSERT)
+        .and(rejects(in_test("assert True\n1 == 2"), "3:5", UNUSED_BOOL, WRITE_ASSERT))
+        .and(rejects(in_test("if True:\n    1 == 2"), "3:9", UNUSED_BOOL, WRITE_ASSERT))
+        .and(
+            rejects(
+                in_test("match Some(1):\n    Some(x): x == 2\n    None: void"),
+                "3:18",
+                UNUSED_BOOL,
+                WRITE_ASSERT
+            )
+        )
+
+
+-- Outside a test a Void function value may end in a value that nobody reads.
+private func test_a_bool_dropped_by_a_function_value_is_an_error() -> Bool:
+    one_line = "each([1], pure func(x): x == 2)"
+    block = "each([1], pure func(x):\n    y = x\n    y == 2\n)"
+
+    rejects(EACH + in_test(one_line), "8:29", UNUSED_BOOL, WRITE_ASSERT)
+        .and(rejects(EACH + in_test(block), "10:9", UNUSED_BOOL, WRITE_ASSERT))
+        .and(
+            accepts(
+                "${EACH}pure func outside() -> Void:\n    ${one_line}\n\n" + in_test("outside()")
+            )
+        )
+
+
+private func test_other_dropped_values_have_their_own_messages() -> Bool:
+    rejects(
+        in_test("testing.expect_equal(1, 2)"),
+        "2:5",
+        "this Result is not checked",
+        WRITE_ASSERT
+    )
+        .and(
+            rejects(
+                (
+                    "private pure func parsed() -> Result[Int, String]:\n    Ok(1)\n\n"
+                    + in_test("parsed()")
+                ),
+                "5:5",
+                "this Result is not checked",
+                "compare it with `==` in an `assert`, or assert its `.is_ok()`"
+            )
+        )
+        .and(
+            rejects(
+                in_test("1 + 2"),
+                "2:5",
+                "this value is not used",
+                "write an `assert` about it, or bind it with name = expression"
+            )
+        )
+
+
+private func test_a_dropped_debug_log_stays_legal() -> Bool:
+    accepts(EACH + in_test("debug.log(1)\neach([1], pure func(x): debug.log(x))\nassert True"))
+
+
+private func test_testing_is_in_scope_and_its_name_is_taken() -> Bool:
+    message = "testing is available in every test file"
+    uses = in_test("assert True")
+
+    rejects(
+        "pure func testing() -> Int:\n    1\n\n" + uses,
+        "1:11",
+        message,
+        "give this function another name"
+    )
+        .and(
+            rejects(
+                in_test("testing = 1\nassert testing == 1"),
+                "2:5",
+                "`testing` is available in every test file, so a binding cannot use it",
+                "choose a different name for this binding"
+            )
+        )
+        .and(accepts("import:\n    testing: TestFailure\n\n" + uses))
+
+
+private func test_a_test_belongs_in_a_test_file_under_its_own_name() -> Bool:
+    moved = "billing.brp".reported(in_test("assert True"))
+    repeated = TEST_FILE.reported(in_test("assert True") + "\n" + in_test("assert True"))
+
+    (moved == "billing.brp:1:1: error: a test belongs in a test file\nhelp: move it to billing.test.brp").and(
+        (
+            repeated
+            == "${TEST_FILE}:4:6: error: this file already has a test named \"a\"\nhelp: give each test its own description\n${TEST_FILE}:1:6: note: previous declaration or import here"
+        )
+    )
+
+
+private func test_a_test_file_needs_a_test() -> Bool:
+    rejects(
+        "pure func one() -> Int:\n    1\n",
+        "3:1",
+        "this test file has no tests",
+        "write one, such as test \"adds two numbers\":"
+    )
+
+
+private func test_a_test_file_cannot_declare_a_suite() -> Bool:
+    rejects(
+        in_test("assert True") + "\n\nprivate TESTS: Int = 1\n",
+        "5:9",
+        "a test file cannot declare TESTS",
+        "write each of its cases as a test"
+    )
+
+
+private func test_a_test_starts_without_permissions() -> Bool:
+    rejects(
+        "import:\n    console/output: print\n\n" + in_test("print(\"x\")"),
+        "5:5",
+        "`print` requires permission `Console`, which is not allowed here",
+        "wrap this call in `allow Console:`"
+    )
+
+
+private func test_a_pure_test_calls_only_pure_functions() -> Bool:
+    rejects(
+        "func now() -> Int:\n    1\n\npure test \"a\":\n    assert now() == 1\n",
+        "5:12",
+        "pure functions cannot call impure functions",
+        "mark the callee pure, or remove pure from the caller (and from the trait method it implements, if the trait is yours)"
+    )
+
+
+TESTS: TestSuite = {
+    description = "Checking tests and asserts",
+    tests = [
+        ("a test file cannot declare a suite", test_a_test_file_cannot_declare_a_suite),
+        (
+            "an assert takes a Bool or a Result of a check",
+            test_an_assert_takes_a_bool_or_a_result_of_a_check
+        ),
+        ("each side gives the other its type", test_each_side_gives_the_other_its_type),
+        ("a message is a String", test_a_message_is_a_string),
+        (
+            "an assert may stand in a block that the test opens",
+            test_an_assert_may_stand_in_a_block_that_the_test_opens
+        ),
+        ("a nested assert is not supported yet", test_a_nested_assert_is_not_supported_yet),
+        (
+            "an assert cannot end the test from a function value",
+            test_an_assert_cannot_end_the_test_from_a_function_value
+        ),
+        (
+            "an assert outside a test says where it belongs",
+            test_an_assert_outside_a_test_says_where_it_belongs
+        ),
+        ("a dropped Bool is an error", test_a_dropped_bool_is_an_error),
+        (
+            "a Bool dropped by a function value is an error",
+            test_a_bool_dropped_by_a_function_value_is_an_error
+        ),
+        (
+            "other dropped values have their own messages",
+            test_other_dropped_values_have_their_own_messages
+        ),
+        ("a dropped debug.log stays legal", test_a_dropped_debug_log_stays_legal),
+        (
+            "testing is in scope and its name is taken",
+            test_testing_is_in_scope_and_its_name_is_taken
+        ),
+        (
+            "a test belongs in a test file, under its own name",
+            test_a_test_belongs_in_a_test_file_under_its_own_name
+        ),
+        ("a test file needs a test", test_a_test_file_needs_a_test),
+        ("a test starts without permissions", test_a_test_starts_without_permissions),
+        ("a pure test calls only pure functions", test_a_pure_test_calls_only_pure_functions)
+    ]
+}

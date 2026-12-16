@@ -59,14 +59,14 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
-`blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] SUITE.brp [SUITE.brp ...]`
-compiles the suites ([Tests](#tests)) into one program, links it as `blorp run`
+`blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] FILE.test.brp [FILE.test.brp ...]`
+compiles the test files ([Tests](#tests)) into one program, links it as `blorp run`
 does but with memory diagnostics, and runs every test on the terminal. The status
 is 0 when every test passed, and 1 when one failed or crashed, when the program
 leaked memory, or for a compile error. A crash ends the run: `blorp` names the
 signal, and the test that crashed is the first without a result line. Ctrl-C ends
 `blorp` by SIGINT, and Ctrl-\ gives 131. Bad usage is 2, a C compiler that cannot
-start is 3, and C that fails to compile or link, or a status that no suite gives,
+start is 3, and C that fails to compile or link, or a status that no test run gives,
 is 4, a fault in `blorp`.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
@@ -253,7 +253,7 @@ Identifiers are ASCII letters, digits and `_`, not starting with a digit.
 [`grammar.ebnf`](grammar.ebnf) lists the reserved words; declaring one reports
 "`match` is a reserved keyword and cannot be used as a name". `fixed`,
 `methods`, `tail_recursive`, `concurrent`, `first`, `timeout`, `private_create`,
-`and`, `or` and `not` are ordinary names. `concurrent` and `first` head blocks
+`test`, `and`, `or` and `not` are ordinary names. `concurrent` and `first` head blocks
 only before `:` and a line end; `timeout(...)` directly inside `first:` is
 its deadline clause.
 
@@ -2747,6 +2747,70 @@ is also scoped, so it can capture a Writer while normalizing text lines.
 
 ### Tests
 
+A file whose name ends in `.test.brp` holds tests. It imports what it tests, as
+any module does:
+
+```blorp
+import:
+    ./prices: bill, discounted, send_invoice
+
+
+pure test "a discount never goes below zero":
+    assert discounted(5, 10) == 0
+    assert discounted(20, 10) == 10, "ten off twenty"
+
+
+test "every customer gets an invoice":
+    mock send_invoice = pure func(_): 1:
+        assert bill(["ada", "grace"]) == 3
+```
+
+```sh
+blorp test prices.test.brp
+```
+
+```
+>> prices.test.brp
+  [PASS] a discount never goes below zero
+  [FAIL] every customer gets an invoice
+         prices.test.brp:12:9: assert bill(["ada", "grace"]) == 3
+         left:  2
+         right: 3
+```
+
+`pure test` calls pure functions only, as a `pure func` does. Write `test` for a
+test that needs `allow` or `mock`. Each has a description, a plain string that no
+other test of the file has. Tests run in the order they are written, and one that
+fails does not stop the next. A test passes when its body reaches the end, and
+fails at its first failed `assert`.
+
+`assert condition` or `assert condition, message` stands on a line of its own,
+directly in a test or in an `allow`, `disallow` or `mock` block that the test
+opens. Inside an `if`, a `match` or a loop it is not supported yet: collect the
+values, and assert them afterwards. A condition is one of two things:
+
+- A `Bool`. A failed comparison shows both sides, each evaluated once. Another
+  condition shows only its source, so write one `assert` for each thing you check
+  and not `assert (a == 1).and(b == 2)`.
+- A check from `testing`, which every test file has without an import, as every
+  file has `debug`: `assert testing.expect_close(total, 0.3, 0.001)`. The checks
+  are in the [standard library README](standard_library/README.md#testing).
+
+The message is a `String`, evaluated only when the condition fails. `_ ?= check`
+also ends a test, with the check's own failure, shown at the first line of the
+test. It takes no other `Result` or `Option` in a test yet: compare that with `==`,
+or assert its `.is_ok()` or `.is_some()`.
+
+A value that a test computes and drops is an error, on its last line and in a
+function value too, since `total == 3` without `assert` would pass either way. In
+a test file nothing else can be called `testing`. No module can import a test
+file, and `blorp run` and `blorp compile` refuse one.
+
+#### Suites
+
+The compiler's own tests still use the older form, a file of any other name that
+declares a `TESTS: TestSuite` constant:
+
 ```blorp
 import:
     test: TestSuite
@@ -2758,10 +2822,10 @@ TESTS: TestSuite = {
 }
 ```
 
-A test file declares a `TESTS: TestSuite` constant whose entries are named
+Its entries are named
 callbacks returning `Bool`, or lambdas that capture nothing; a `TESTS`
 function and an imported `TESTS` are rejected. A lowercase `tests` constant is a naming error that
-says to write `TESTS`. Run one or more suite files as one program:
+says to write `TESTS`. Run one or more suite files, and test files beside them, as one program:
 
 ```sh
 blorp/build/blorp test blorp/test/test_common/test_utils/test_text.brp [MORE_SUITES.brp ...]
@@ -2778,8 +2842,9 @@ only once, and a `private TESTS` constant is accepted only in the first file.
 
 ### Mocking functions in tests (`mock`)
 
-Test suites, under `blorp test` or `blorp compile --test-suite`, can temporarily replace
-functions and trait methods inside a scoped `mock` block:
+A `test`, and an impure function of a suite, can temporarily replace functions and
+trait methods inside a scoped `mock` block. It needs `blorp test` or
+`blorp compile --test-suite`:
 
 ```blorp
 mock files.read_text = fake_read, http.send = fake_send:
@@ -3040,8 +3105,8 @@ first-party package is shown at the start of the open file, led by the file's
 path below its root.
 Modules that import the open file are not part of its program, so their errors
 show only when they are opened themselves. For `mock` blocks, LSP treats an open
-file as a test build when it declares a public or `private TESTS: TestSuite`
-constant; a standalone shared test-helper module without its own `TESTS`
+file as a test build when its name ends in `.test.brp`, or when it declares a
+public or `private TESTS: TestSuite` constant; a standalone shared test-helper module without its own `TESTS`
 constant is analyzed as an application root when opened on its own, though it
 checks cleanly when imported by a test suite file.
 The server ends with status 0 after `shutdown` then `exit`, and 1 for an

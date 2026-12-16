@@ -215,9 +215,9 @@ done.
   - **Next:** `blorp test`, with first-class tests:
     [`TEST_RUNNER_PLAN.md`](TEST_RUNNER_PLAN.md). Keith settled its decisions on
     2026-12-14 and 2026-12-15. Landings 1, Ctrl-C while `blorp run` links, and
-    2, `blorp test FILE...` for today's suites, and 3, role checks through
-    `is_user_code`, are done; landing 4, `test` and `assert`, is next and starts
-    with a spike.
+    2, `blorp test FILE...` for today's suites, 3, role checks through
+    `is_user_code`, and 4, test files with `test` and `assert`, are done; landing
+    5, `assert` in nested statements, is next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

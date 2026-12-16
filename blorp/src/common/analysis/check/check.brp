@@ -7,7 +7,7 @@ the first error.
 ---
 import:
     bool: and, or, not
-    ../../syntax/names: NameTable, name_id, name_spelling
+    ../../syntax/names: NameTable, is_synthesized_name, name_id, name_spelling
     ../../syntax/source:
         ModuleId,
         ModuleKind(LibraryModule),
@@ -71,14 +71,15 @@ import:
         TypeHead(UnionHead),
         ParsedProgram methods,
         resolved_names
-    ./bodies: erase_permission_scopes, resolve_functions
+    ./bodies: TestBodies, erase_permission_scopes, resolve_functions
     ./callable_types: nominal_callable_facts
+    ./callables: DesignatedTesting
     ./completion_facts: CompletionFacts
     ./constants: constant_annotations, constant_headers
     ./declarations: validate_declarations, CheckedDeclarations
     ./errors:
         BuiltinError(BuiltinTypesRejected),
-        SignatureError(MissingMain),
+        SignatureError(MissingMain, TestFileNeedsRunner),
         CheckError,
         CheckErrorKind(CompletionHoleReached),
         CheckErrors,
@@ -514,6 +515,39 @@ private pure func race_safe_resource_functions(parsed: ParsedContents) -> List[F
         functions
 
 
+-- The type and functions of testing.brp that asserts use. They are private, so
+-- no test file can reach them, and their names are looked up only when
+-- testing.brp is loaded.
+private pure func designate_testing(
+    functions: List[AcceptedFunction],
+    home: ModuleId,
+    parsed: ParsedContents
+) -> Result[DesignatedTesting, CheckError]:
+    function_named = pure func(spelling: String) -> Result[AcceptedFunction, CheckError]:
+        name = parsed.names.name_id(spelling)
+
+        functions
+            .find(
+                pure func(row: AcceptedFunction): (row.declaration.module == home).and(
+                    Some(row.declaration.function_name.id) == name
+                )
+            )
+            .to_result(checker_invariant(parsed.end, InvalidDesignatedModule(home)))
+
+    passed ?= function_named("passed")
+    comparison ?= function_named("comparison_failure")
+    condition ?= function_named("condition_failure")
+    located ?= function_named("located_failure")
+
+    Ok({
+        failure = condition.signature.return_type.value_type,
+        passed = passed.id,
+        comparison_failure = comparison.id,
+        condition_failure = condition.id,
+        located_failure = located.id
+    })
+
+
 -- Semantic LSP test-file detection: checks the root module's constant headers
 -- for a `TESTS` declaration (public or private, matching `assemble.brp`) whose
 -- resolved nominal record is stdlib `test.TestSuite` (never a filename rule).
@@ -691,10 +725,28 @@ private pure func analyze_program(
         TestSuiteBuild:
             TestSuiteBuild
         ApplicationBuild:
-            if options.allow_root_test_suite.and(root_declares_test_suite(parsed, headers)):
+            holds_suite = options.allow_root_test_suite.and(
+                root_declares_test_suite(parsed, headers)
+            )
+
+            if holds_suite.or(parsed.tests.is_some()):
                 TestSuiteBuild
             else:
                 ApplicationBuild
+
+    test_bodies: Option[TestBodies] ?= match parsed.tests:
+        None:
+            Ok(None)
+        Some(tests):
+            signatures.functions
+                .designate_testing(tests.testing, parsed)
+                .map(
+                    pure func(calls: DesignatedTesting) -> Option[TestBodies]: Some({
+                        calls = calls,
+                        tests = tests
+                    })
+                )
+                .map_err(fail_signed)
 
     functions ?= signatures.functions
         .resolve_functions(
@@ -715,6 +767,7 @@ private pure func analyze_program(
             foundation.designated.option,
             foundation.race,
             parsed.first_home,
+            test_bodies,
             parsed.race_safe_resource_functions(),
             entrypoint_id,
             synthesized_entry,
@@ -1009,7 +1062,9 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
                     contents.names
                         .name_spelling(row.declaration.function_name.id)
                         .and_then(pure func(name: String) -> Option[FunctionHover]:
-                            if checked.signature.purity == Pure:
+                            if name.is_synthesized_name():
+                                None
+                            else if checked.signature.purity == Pure:
                                 Some(PureFunctionHover(name))
                             else:
                                 match checked.elaboration:
@@ -1035,6 +1090,19 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
 -- The seven checked facts move into the program, so no two values hold them,
 -- beside the parsed program they were checked from.
 pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
+    parsed = program.parsed_contents()
+
+    -- Only the entry that assembly writes can run tests, even beside a `main`.
+    _: Void ?= if (
+        parsed.tests
+            .is_some()
+            .and(parsed.synthesized_entry.not())
+    ):
+        start = { parsed.end | start = 0, end = 0 }
+        Err(failed(program, signature_error(start, TestFileNeedsRunner), [], [], None))
+    else:
+        Ok(void)
+
     analysis ?= program.analyze_program({
         whole_library = False,
         collect_uses = False,

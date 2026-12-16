@@ -5717,6 +5717,44 @@ private pure func check_debug_log_target(
         Ok(ImpureTarget(None)): Err(call_error(call.span, DebugLogImpureCallable))
 
 
+-- Direct `debug.log(...)` calls are allowed in statement positions even though
+-- `debug.log[T](value: T) -> T` returns `T` (DEBUG_PLAN.md, D1a).
+pure func is_debug_log_call(value: CheckedExpr, signatures: List[AcceptedFunction]) -> Bool:
+    match value.form:
+        InvokeFunction(call):
+            match call.target:
+                UserFunction(id, _): id.is_debug_log_function(signatures)
+                _: False
+        _:
+            False
+
+
+-- The error for a value that a test computes and drops, since that is a check
+-- that nobody makes. None outside a test, and for a value with nothing to drop.
+pure func unused_in_test(context: ResolutionContext, value: CheckedExpr) -> Option[CheckError]:
+    designated = context.designated
+
+    test ?= context.test
+
+    if (value.value_type == VoidType).or(value.is_debug_log_call(context.signatures)):
+        None
+    else:
+        kind: errors.UnusedTestValue = match value.value_type:
+            NominalType(UnionAggregate(owner), arguments):
+                if owner == designated.boolean.true_variant.variant_owner():
+                    errors.UnusedBool
+                else if owner != designated.result.ok.variant_owner():
+                    errors.UnusedOther
+                else if arguments == [VoidType, test.calls.failure]:
+                    errors.UnusedCheck
+                else:
+                    errors.UnusedResult
+            _:
+                errors.UnusedOther
+
+        Some(errors.statement_error(value.span, errors.UnusedInTest(kind)))
+
+
 private pure func validate_debug_log_expr(
     expr: CheckedExpr,
     inside_debug_log: Bool,
@@ -6869,6 +6907,10 @@ private pure func freeze_lambdas(
                                                 LiteralVoid:
                                                     void
                                                 _:
+                                                    failure = admission.context.unused_in_test(
+                                                        frozen
+                                                    )
+
                                                     published = { row |
                                                         statements = [DiscardExpression(frozen)],
                                                         body = CheckedValueBody(

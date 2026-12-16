@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14 and K1 to K6 on 2026-12-15
-([Decisions](#decisions)). Landings 1 to 3 are done; landing 4 is next.
+([Decisions](#decisions)). Landings 1 to 4 are done. Landing 5 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -93,7 +93,7 @@ macOS. The programs are in the main checkout's
 | Fact | Evidence |
 | --- | --- |
 | `assert` needs no change after `check` | Its translation, written by hand, compiles and runs today in pure and impure bodies, nested loops, `match`, `mock`, `allow`, `concurrent:` and generic helpers, with no leak (`assert_loop.brp`, `hybrid.brp`, and the soundness review's programs) |
-| A long test is not a problem | 1,000 `?=` in one function: 0.22 s in `blorp`, 0.38 s in Apple clang at `-O0`. 2,500 compile; 3,000 overflow the compiler's stack. GCC was not tried. |
+| A long test is not a problem | 1,000 `?=` in one function: 0.22 s in `blorp`, 0.38 s in Apple clang at `-O0`. 2,500 compile; 3,000 overflow the compiler's stack. The same holds for `assert`: 2,000 compile and 3,000 do not. GCC was not tried. |
 | `alarm` stops a test that never yields | A pure endless loop ends with `SIGALRM`, status 142 (`hang.brp`) |
 | The emitted C changes only when the program does | Editing a comment gives the same bytes. In a test file a moved line does not, because failure messages hold line numbers. |
 | Linking, not compiling, is the cost of a small run | One-test suite: compile 11–14 ms, link 67–69 ms, first run 185–189 ms, later runs 2–6 ms (`steps.py`) |
@@ -337,28 +337,41 @@ run by `blorp test` (D7).
 
 ### Error messages
 
-Today `test adds:` says "start with func main() -> Int:", and importing a test
-file says "import paths omit file extensions". These are the new words:
+Before landing 4, `test adds:` said "start with func main() -> Int:", and
+importing a test file said "import paths omit file extensions". These are the new
+words. A help names only what exists: words in *italics* are added by the landing
+that makes them true, 6 for `?=` and 10 for `test func`.
 
 | Written | Error | Help |
 | --- | --- | --- |
-| `test adds:`, `test("adds"):`, `test 'adds':` | a test is named by a string | write `test "adds":` |
+| `test adds:`, `test("adds"):` | a test is named by a string | write `test "adds":` |
+| `test 'adds':` | as today, from the lexer: Char literals hold one character | as today, and: or text between double quotes |
 | `test "":` | a test needs a description | say what it shows |
-| a second `test "adds":` | this file already has a test named "adds" | the first one is on line 12 |
+| `assert` alone, `assert a,` | expected a condition after `assert`, expected a message after the comma | write `assert condition` or `assert condition, message` on a line of its own |
+| a second `test "adds":` | this file already has a test named "adds" | give each test its own description (a note shows the first) |
 | `private test`, `@tail_recursive` | a test cannot be `private` | remove `private`: nothing can call a test |
 | `test` in `billing.brp` | a test belongs in a test file | move it to `billing.test.brp` |
-| `import: ./billing.test: x` | a test file cannot be imported | move what you share to an ordinary `.brp` file, as a `test func` |
+| `import: ./billing.test: x` | a test file cannot be imported | move what you share to an ordinary `.brp` file*, as a `test func`* |
+| a test file without a test | this test file has no tests | write one, such as `test "adds two numbers":` |
+| `TESTS` in a test file | a test file cannot declare TESTS | write each of its cases as a test |
+| `blorp run` or `blorp compile` on a test file | this is a test file | run its tests with `blorp test` |
+| `blorp test billing.brp`, without `TESTS` | this file has no tests | write them in `billing.test.brp`, or declare `TESTS` |
+| a function, alias or local called `testing` | testing is available in every test file | give it another name |
 | an unused `Bool` | this Bool is not checked, so the test would pass either way | write `assert` before it |
-| an unused `Result` | this Result is not checked | write `assert` before it, or take its value with `x ?= ...` |
+| an unused check, `Result[Void, TestFailure]` | this Result is not checked | write `assert` before it |
+| another unused `Result` | this Result is not checked | compare it with `==` in an `assert`, or assert its `.is_ok()`*, or take its value with `x ?= ...`* |
+| another unused value, in a test | this value is not used | write an `assert` about it, or bind it with name = expression |
 | `assert x = 3` | `=` gives a name to a value | write `==` to compare |
 | `assert a == 1 and b == 2` | `and` is a method | write two asserts |
 | `assert (a, b)` | `assert` takes a Bool, not a tuple | write `assert a, b`, without parentheses |
-| `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | write `assert parse(x).is_ok()`, or take its value with `n ?= parse(x)` |
+| `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | compare it with `==`, or write `assert parse(x).is_ok()`*, or take its value with `n ?= parse(x)`* |
+| `assert total`, an `Int` or another type | `assert` takes a Bool | compare the value, as in `assert total == 3` |
 | `assert` in a lambda, a `concurrent:` task, a `first:` branch, or an `if` or `match` used as a value | `assert` cannot end the test from here | return the value, and assert it in the test |
 | `assert` in a nested statement, until landing 5 | `assert` works only directly in a test for now | collect the values, and assert them after the loop or branch |
 | `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]` |
 | `?=` in a loop in a test | as today | move the body to a `test func` that returns `Result[Void, TestFailure]`, and `assert` its result |
-| `assert` or `mock` in an ordinary function | `assert` belongs in a test | declare it `test func` |
+| `assert` in an ordinary function | `assert` belongs in a test | move it into a `test` in a file whose name ends in .test.brp*, or declare it `test func`* |
+| `mock` in an ordinary function, from landing 10 | `mock` belongs in a test | declare it `test func` |
 | `order.round_half()`, a private method | `round_half` is private to `./billing` | import it by name |
 
 ## How `assert` is checked
@@ -624,14 +637,15 @@ record ParsedTest {
     purity: Purity,
     description: String,
     description_span: Span,
-    body: ParsedBlock,
-    span: Span
+    body: ParsedBlock
 }
 ```
 
-Assembly turns each test into a private function that returns `Result[Void,
+Assembly turns each test into a function that returns `Result[Void,
 TestFailure]` and whose name no source can spell, as it does for today's entry.
-From specialization on, a test is an ordinary function.
+From specialization on, a test is an ordinary function. `check_permissions` treats
+each one as it treats `main`, as a place that starts with no permissions, so a
+missing `allow` is reported at the test's own call and not at the runner's.
 
 The predicate for private access, and one of its callers
 (`check/constructors.brp`). A `ModuleId` does not carry its role, so the contexts
@@ -674,8 +688,8 @@ is written when its turn comes, from the sources of that day.
 | 1 | `blorp run`: Ctrl-C during the link stops the C compiler and removes its files | – | 50 |
 | 2 | `blorp test FILE...` for today's `TESTS` suites, sharing the C compiler code, with the quiet leak check | 1 | 200 |
 | 3 | Role checks ask `is_user_code`; identical C | – | 80 |
-| 4 | Test files, `test`, `pure test`, `testing`, and `assert` directly in a body | 2, 3 | 1,200 |
-| 5 | `assert` in nested statements, and the `where` line | 4 | 400 |
+| 4 | Test files, `test`, `pure test`, `testing`, and `assert` directly in a body | 2, 3 | 1,500 |
+| 5 | `assert` in nested statements, and the `where` line | 4 | 450 |
 | 6 | `?=` for any `Result` or `Option` in a test | 4 | 500 |
 | 7 | Discovery, one program for each directory, `--filter`, `--list`, `--exclude` | 4 | 350 |
 | 8 | Reports: totals, crashes, the time limit | 7 | 250 |
@@ -723,11 +737,25 @@ is written when its turn comes, from the sources of that day.
   identical C, allocations and peak heap on fixed input, and +0.01% on every
   measure of own source or less. `src/` gained 31 lines and lost 18, against an
   estimate of 80.
-- **Landing 4** rejects an `assert` in a nested statement until landing 5, with a
-  message, and says nothing of `test func` in its helps until landing 10. A
-  failure that has no location yet shows the test's own. It must already keep
-  the language server correct for an open test file. Landing 12 adds the
-  conveniences.
+- **Landing 4** (done) rejects an `assert` in a nested statement until landing 5,
+  with a message, and says nothing of `test func` in its helps until landing 10. A
+  failure that has no location yet, such as one from `?=`, shows the test's own.
+  The language server analyses an open test file, and shows its made-up function
+  names nowhere; landing 12 adds the conveniences. A condition on several lines is
+  shown on one.
+  Left for later: in a test file, a first line from another language, such as
+  `def test_x():`, still gets the help "start with func main() -> Int:", because
+  the parser does not know the role of the file it reads. A comment inside a
+  condition on several lines is shown with it.
+  Adding tests to the assembly is a step of its own, only for a module that has
+  some, and nothing is looked up for each function unless `testing` is loaded. An
+  `assert` finds its line in a table, not by counting from the start of the file.
+  A first commit, with no change in behavior, moved `positions.brp` from
+  `src/lsp/` to `src/common/syntax/`.
+  Cost (`self-compile-cost bae344d34 89470f57c --rounds 5`, Apple M4, macOS): on
+  fixed input, identical C, +0.0016% allocations, the same peak heap and -0.05%
+  instructions; on own source, +1.2% allocations, +0.2% peak heap and +1.3%
+  instructions. `src/` gained 1,643 lines and lost 245, so 1,398 net.
 - **Landing 8** also adds `SIGALRM` to the signals on which a program restores
   the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
   and unblocks `SIGALRM` before use, in case a parent ignored it.
@@ -755,15 +783,30 @@ is written when its turn comes, from the sources of that day.
 
 ### Ceilings
 
-The line figures above come from comparing with other landings, not from compiled
-code, so each is a trigger for a growth audit (`AGENTS.md`). They may be far too
-low: `mock` was estimated at 2,500 lines and needed 5,700.
+The line figures of landings 6 to 14 come from comparing with other landings, not
+from compiled code, so each is a trigger for a growth audit (`AGENTS.md`). They may
+be far too low: `mock` was estimated at 2,500 lines and needed 5,700.
 
-Landing 4 therefore starts with a spike of at most three hours on a branch that
-never lands. It implements `test` and `assert` in the checker for the cases in
-`assert_loop.brp` and `hybrid.brp`. Its line count sets the ceilings of landings
-4 and 5. If it passes 1,600 lines, or needs a change after `check`, stop and
-report.
+Landings 4 and 5 have ceilings from a trial build (2026-12-15, on a local branch
+that never lands). It runs `assert_loop.brp` and `hybrid.brp` written with real
+`test` and `assert`, and it needed no change after `check`. `src/` gained 1,594
+lines and lost 93, so 1,501 net, of which about 280 are for nested asserts:
+
+| Landing | Estimate | In the trial, net | Not in the trial, estimated | Ceiling, net |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1,200 | 1,220 | 200 | 1,500 |
+| 5 | 400 | 280 | 100 | 450 |
+
+The trial leaves out of landing 4 the rows of [Error messages](#error-messages)
+for unused values, `private` and `@tail_recursive` tests, `assert x = 3`, `and`,
+tuples and imports of test files; paths as the command line wrote them; the
+location of a failure that has none; a line table; and the filter that keeps the
+made-up names out of completion. It leaves out of landing 5 the `where` line and
+the 200-character cut.
+
+Cost (`self-compile-cost bae344d34 7490cd1b3 --rounds 5`, Apple M4, macOS): on
+fixed input, identical C, +0.023% allocations, +0.001% peak heap and +0.03%
+instructions; on own source, +1.34%, +0.44% and +1.46%.
 
 For every landing:
 

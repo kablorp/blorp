@@ -117,6 +117,7 @@ import:
             AllowKeyword,
             DisallowKeyword,
             MockKeyword,
+            AssertKeyword,
             ForeignKeyword,
             ResourceKeyword,
             ScopedKeyword,
@@ -209,8 +210,11 @@ import:
             ForLoop,
             Break,
             Continue,
-            ConcurrentBlock
+            ConcurrentBlock,
+            AssertStatement
         ),
+        ParsedAssert,
+        ParsedTest,
         ParsedUnion,
         UnionKind(OrdinaryUnion, FixedUnion, ResourceUnion),
         ParsedVariant,
@@ -414,6 +418,7 @@ record ParsedModuleContents {
     unions: List[ParsedUnion],
     records: List[ParsedRecord],
     constants: List[ParsedConstant],
+    tests: List[ParsedTest],
     -- The function whose body holds the completion hole: only a probe's root
     -- has one, and checking reaches it first.
     completion_function: Option[WrittenName],
@@ -514,6 +519,15 @@ private pure func parser_span(state: ParserState) -> Span:
     match state.current_token():
         Some(token): token.span
         None: state.input.lexed.end
+
+
+-- The token at the parser position as the source writes it.
+private pure func written_token(state: ParserState) -> String:
+    span = state.parser_span()
+
+    state.input.lexed.source_text
+        .byte_slice(span.start, span.end)
+        .get_or("")
 
 
 -- `=>` belongs only between a Dict entry's key and value, so wherever else
@@ -2092,6 +2106,14 @@ private pure func consume_base(start: ParserState, token: Token) -> Result[Parse
             Err(statement_as_value(start, "`break` is a statement and has no value"))
         KeywordToken(ContinueKeyword):
             Err(statement_as_value(start, "`continue` is a statement and has no value"))
+        KeywordToken(AssertKeyword):
+            Err(
+                expected_syntax(
+                    start,
+                    "`assert` is a statement and has no value",
+                    "write it on a line of its own"
+                )
+            )
         -- In any value position: a dangling `else` line, or `x = else`.
         KeywordToken(ElseKeyword):
             Err(
@@ -5769,10 +5791,87 @@ private pure func consume_line_form(state: ParserState) -> Result[LineForm, Diag
                     state.consume_while()
                 else if state.at_for():
                     state.consume_for()
+                else if state.at_keyword(AssertKeyword):
+                    state.consume_assert()
                 else:
                     match variant_binding_equals(state):
                         Some(head): Err(state.reject_variant_binding(head))
                         None: state.consume_loop_control_or_value_line()
+
+
+private ASSERT_LINE_HELP: String = "write `assert condition` or `assert condition, message` on a line of its own"
+
+
+-- `state` is at `assert`. Whether a test can end here is the checker's decision,
+-- so the formatter reads an assert anywhere.
+private pure func consume_assert(state: ParserState) -> Result[LineForm, Diagnostic]:
+    keyword = state.parser_span()
+
+    condition ?= state
+        .shifted(1)
+        .asserted("expected a condition after `assert`")
+
+    _: Void ?= match (condition.body.base, condition.body.applications):
+        (TupleExpression(_), []):
+            Err(
+                diagnostic(
+                    condition.body.span,
+                    "`assert` takes a Bool, not a tuple",
+                    "write `assert condition, message`, without parentheses"
+                )
+            )
+        _:
+            Ok(void)
+
+    message: Option[ParsedValue] ?= if condition.next.at_comma():
+        condition.next
+            .shifted(1)
+            .asserted("expected a message after the comma")
+            .map(Some)
+    else:
+        Ok(None)
+
+    last = message.get_or(condition)
+
+    next ?= last
+        .end_value("expected a newline after the assert", ASSERT_LINE_HELP)
+        .map_err(
+            pure func(error: Diagnostic) -> Diagnostic: last.next
+                .mistaken_assert()
+                .get_or(error)
+        )
+
+    Ok(
+        StatementForm(
+            AssertStatement({
+                condition = condition.body,
+                message = message.map(pure func(value: ParsedValue) -> ValueExpression: value.body),
+                span = { keyword | end = last.body.span.end }
+            }),
+            next
+        )
+    )
+
+
+-- The value of an assert that starts at `state`, or `missing` when the line ends.
+private pure func asserted(state: ParserState, missing: String) -> Result[ParsedValue, Diagnostic]:
+    if state.at_newline():
+        Err(expected_syntax(state, missing, ASSERT_LINE_HELP))
+    else:
+        state.consume_value()
+
+
+-- What follows a condition in another language, with Blorp's way to write it.
+private pure func mistaken_assert(state: ParserState) -> Option[Diagnostic]:
+    span = state.parser_span()
+
+    if state.at_equals():
+        Some(diagnostic(span, "`=` gives a name to a value", "write `==` to compare"))
+    else:
+        match state.written_token():
+            "and": Some(diagnostic(span, "`and` is a method", "write two asserts"))
+            "or": Some(diagnostic(span, "`or` is a method", "write `assert (a).or(b)`"))
+            _: None
 
 
 private pure func consume_loop_control_or_value_line(
@@ -7051,6 +7150,11 @@ private pure func consume_annotation_target(
         keyword
             .at_pure()
             .or(keyword.at_func())
+            .and(
+                keyword
+                    .at_test()
+                    .not()
+            )
     ):
         Ok({ span = Some(span), next = next_line })
     else:
@@ -8809,11 +8913,31 @@ private pure func consume_module_alias(state: ParserState) -> Result[ParsedAlias
                 Err(error)
 
 
+-- Whether `state`, after a path's last part, is at `.test`, as TEST_FILE_SUFFIX
+-- begins.
+private pure func at_test_file_extension(state: ParserState) -> Bool:
+    state
+        .at_dot()
+        .and(
+            state
+                .shifted(1)
+                .at_word(state.recognized_words().test_word)
+        )
+
+
 -- A row is `path: selections`, `path as alias`, or `path as alias: selections`.
 private pure func consume_import_row(start: ParserState) -> Result[ImportResult, Diagnostic]:
     path ?= start.consume_module_path()
 
-    _: Void ?= if path.next.at_dot():
+    _: Void ?= if path.next.at_test_file_extension():
+        Err(
+            expected_syntax(
+                path.next,
+                "a test file cannot be imported",
+                "move what you share to an ordinary .brp file"
+            )
+        )
+    else if path.next.at_dot():
         Err(
             expected_syntax(
                 path.next,
@@ -8926,6 +9050,7 @@ private union Declaration:
     UnionDeclaration(ParsedUnion)
     RecordDeclaration(ParsedRecord)
     ConstantDeclaration(ParsedConstant)
+    TestDeclaration(ParsedTest, Option[WrittenName])
 
 
 private record ParsedConstantResult {
@@ -9048,6 +9173,8 @@ private pure func consume_declaration(
                 )
             Err(error):
                 Err(error)
+    else if state.at_test():
+        state.consume_test(module)
     else if state.at_at_sign():
         state.consume_annotated_function(module)
     else if state.at_private_create():
@@ -9056,6 +9183,120 @@ private pure func consume_declaration(
         state.consume_private_declaration(module)
     else:
         state.consume_visible_declaration(module, Public)
+
+
+-- Whether `state` is at `test` or `pure test`. `test: Int = 5` stays a constant,
+-- which then reports its lower-case name, but `test:` alone is an unnamed test.
+private pure func at_test(state: ParserState) -> Bool:
+    word = if state.at_pure():
+        state.shifted(1)
+    else:
+        state
+
+    after = word.shifted(1)
+
+    annotated = after
+        .at_colon()
+        .and(
+            after
+                .shifted(1)
+                .at_newline()
+                .not()
+        )
+
+    word
+        .at_word(state.recognized_words().test_word)
+        .and(annotated.not())
+
+
+-- `state` is where a test's description belongs. The help shows the name that
+-- was written there without quotes, or in parentheses.
+private pure func unnamed_test(state: ParserState) -> Diagnostic:
+    inside = if state.at_left_paren():
+        state.shifted(1)
+    else:
+        state
+
+    written = inside.written_token()
+
+    shown = if inside.at_identifier():
+        "\"${written}\""
+    else if written.starts_with("\""):
+        written
+    else:
+        "\"adds two numbers\""
+
+    expected_syntax(state, "a test is named by a string", "write test ${shown}:")
+
+
+private pure func test_description(state: ParserState) -> Result[String, Diagnostic]:
+    span = state.parser_span()
+
+    match state.current_token():
+        Some(token):
+            match token.kind:
+                QuotedString(raw):
+                    if (
+                        raw
+                            .trim()
+                            .is_empty()
+                    ):
+                        Err(diagnostic(span, "a test needs a description", "say what it shows"))
+                    else:
+                        raw.string_value(span)
+                StringStart(_):
+                    Err(
+                        diagnostic(
+                            span,
+                            "a test's description cannot hold `$\{...}`",
+                            "write the description as plain text"
+                        )
+                    )
+                _:
+                    Err(state.unnamed_test())
+        None:
+            Err(state.unnamed_test())
+
+
+-- `state` is at `test` or `pure test`: a description and an indented body.
+private pure func consume_test(
+    state: ParserState,
+    module: ModuleId
+) -> Result[DeclarationResult, Diagnostic]:
+    start = state.parser_span()
+
+    (purity, named) = if state.at_pure():
+        (Purity.Pure, state.shifted(2))
+    else:
+        (Purity.Impure, state.shifted(1))
+
+    description_span = named.parser_span()
+
+    description ?= named.test_description()
+
+    body ?= named
+        .shifted(1)
+        .with_context(FunctionBody)
+        .consume_header_block("expected `:` after the test's description")
+
+    Ok({
+        declaration = TestDeclaration(
+            {
+                start = start,
+                module = module,
+                purity = purity,
+                description = description,
+                description_span = description_span,
+                body = body.block
+            },
+            -- Where the name stands identifies the test's function.
+            state.holding_hole(body.next, {
+                id = state.recognized_words().test_word,
+                span = description_span
+            })
+        ),
+        next = body.next.with_context(state.context)
+    })
 
 
 -- `state` is at `private`.
@@ -9075,6 +9316,14 @@ private pure func consume_private_declaration(
             )
     ):
         Err(record_marks_conflict(after))
+    else if after.at_test():
+        Err(
+            diagnostic(
+                state.parser_span(),
+                "a test cannot be `private`",
+                "remove `private`: nothing can call a test"
+            )
+        )
     else:
         after.consume_visible_declaration(module, Private(state.parser_span()))
 
@@ -9301,6 +9550,7 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
     var unions: List[ParsedUnion] = []
     var records: List[ParsedRecord] = []
     var constants: List[ParsedConstant] = []
+    var tests: List[ParsedTest] = []
     var completion_function: Option[WrittenName] = None
     -- Whether a declaration other than an import block has been read.
     var declared: Bool = False
@@ -9359,6 +9609,12 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
                             ConstantDeclaration(declaration):
                                 constants = constants.append(declaration)
                                 declared = True
+                            TestDeclaration(declaration, owner):
+                                if owner.is_some():
+                                    completion_function = owner
+
+                                tests = tests.append(declaration)
+                                declared = True
 
                         Ok(parsed.next)
                     Err(error):
@@ -9380,6 +9636,7 @@ pure func parse_module(input: LexedProgram, module: ModuleId) -> Result[ParsedMo
             unions = unions,
             records = records,
             constants = constants,
+            tests = tests,
             completion_function = completion_function,
             end = input.end
         })

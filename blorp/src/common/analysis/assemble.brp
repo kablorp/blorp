@@ -1,4 +1,5 @@
 import:
+    bool: or
     list: find, repeat
     path: to_path
     ../syntax/names: NameId, NameTable, PROGRAM_NAMES
@@ -9,6 +10,7 @@ import:
         ParsedModule,
         ParsedModuleContents
     ../syntax/permissions: Permission(Console)
+    ../syntax/positions: LineIndex, PositionEncoding(Utf32), line_index, position_of
     ../syntax/source:
         ModuleId,
         ModuleKind(
@@ -19,9 +21,11 @@ import:
             InternalLibraryModule,
             PackageModule,
             InternalPackageModule,
-            UserModule
+            UserModule,
+            TestModule
         ),
         ModuleStem,
+        TEST_FILE_SUFFIX,
         file_stem,
         is_package_module,
         is_user_code,
@@ -33,9 +37,13 @@ import:
             LambdaExpression,
             ListExpression,
             NameExpression,
+            DirectApplication,
             PermissionExpression,
             QualifiedApplication,
-            QualifiedName
+            QualifiedName,
+            StringExpression,
+            TupleExpression,
+            VoidExpression
         ),
         LambdaBody(BlockBody),
         ParsedBinder(NamedBinder),
@@ -45,14 +53,17 @@ import:
         ParsedFunction,
         ParsedRecord,
         ParsedUnion,
+        ParsedBlock,
+        ParsedTest,
         ParsedTrait,
         ParsedFunctionGroup(FreeFunction, ImplementationGroup),
+        ParsedStatement(ExpressionStatement),
         PermissionScopeKind(AllowScope),
         Purity(Impure),
         Span,
-        TypeSyntax(QualifiedType),
+        TypeSyntax(AppliedType, AtomicType, QualifiedType),
         ValueExpression,
-        Visibility(Private),
+        Visibility(Private, Public),
         WrittenName,
         compiler_span,
         diagnostic,
@@ -105,6 +116,40 @@ record ParsedModuleRow {
 }
 
 
+-- A test file and its tests, in order.
+record TestFile {
+    module: ModuleId,
+    -- As the command line wrote it, for the positions that failures show.
+    path: String,
+    lines: LineIndex,
+    tests: List[FileTest]
+}
+
+
+-- A test, and the function that assembly made of it.
+record FileTest {
+    function: WrittenName,
+    description: String,
+    start: Span
+}
+
+
+-- The tests of a program that has test files.
+record ProgramTests {
+    -- The exact configured testing.brp.
+    testing: ModuleId,
+    files: List[TestFile],
+    -- The function of every test in `files`.
+    functions: List[FunctionId]
+}
+
+
+-- Where `offset` is in a test file, as diagnostics show a place.
+pure func written_place(file: TestFile, offset: Int) -> String:
+    position = file.lines.position_of(offset, Utf32)
+    "${file.path}:${position.line + 1}:${position.character + 1}"
+
+
 -- Whether the program is compiled as a normal application or a `--test-suite`.
 -- A named two-tag union avoids boolean-argument blindness across loading and checking.
 fixed union CompilationMode:
@@ -136,6 +181,7 @@ record ParsedContents {
     -- The function whose body holds a probe's completion hole, which checking
     -- reaches first. Compilation has none.
     completion_body: Option[FunctionId],
+    tests: Option[ProgramTests],
     end: Span
 }
 
@@ -146,6 +192,9 @@ private record ProgramBuilder {
     compilation_mode: CompilationMode,
     synthesized_entry: Bool,
     first_home: Option[ModuleId],
+    -- The exact configured testing.brp, which a program with test files loads.
+    testing_home: Option[ModuleId],
+    test_files: List[TestFile],
     terminal_home: Option[ModuleId],
     keys_home: Option[ModuleId],
     builtin_types: List[ParsedBuiltinDeclaration],
@@ -181,6 +230,8 @@ EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
     compilation_mode = ApplicationBuild,
     synthesized_entry = False,
     first_home = None,
+    testing_home = None,
+    test_files = [],
     terminal_home = None,
     keys_home = None,
     builtin_types = [],
@@ -240,6 +291,17 @@ pure func designate_first_home(
     Ok(ParsedAssembly.Underlying({ builder | first_home = Some(id) }))
 
 
+pure func designate_testing_home(
+    assembly: ParsedAssembly,
+    module: ModuleId
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    id ?= builder.modules.library_module_id(module, "testing")
+    Ok(ParsedAssembly.Underlying({ builder | testing_home = Some(id) }))
+
+
 pure func designate_race_resource_homes(
     assembly: ParsedAssembly,
     terminal: Option[ModuleId],
@@ -271,30 +333,256 @@ pure func designate_race_resource_homes(
                 )
 
 
+private pure func written_value(base: ExpressionBase, span: Span) -> ValueExpression:
+    { base = base, base_span = span, applications = [], parentheses = [], span = span }
+
+
+-- A test belongs in a test file, where its description names it alone.
+private pure func rejected_test(
+    tests: List[ParsedTest],
+    role: ModuleKind,
+    stem: ModuleStem
+) -> Option[Diagnostic]:
+    var seen: Dict[String, Span] = {}
+    var failure: Option[Diagnostic] = None
+
+    for test in tests:
+        match (role, seen.get(test.description)):
+            (TestModule, None):
+                seen = seen.set(test.description, test.description_span)
+            (TestModule, Some(first)):
+                failure = Some(
+                    { diagnostic(
+                        test.description_span,
+                        "this file already has a test named \"${test.description}\"",
+                        "give each test its own description"
+                    ) |
+                        note = Some(PreviousDeclaration(first))
+                    }
+                )
+            _:
+                failure = Some(
+                    diagnostic(
+                        test.start,
+                        "a test belongs in a test file",
+                        "move it to ${stem.stem_text()}${TEST_FILE_SUFFIX}"
+                    )
+                )
+
+        if failure.is_some():
+            break
+
+    failure
+
+
+-- Adds the tests of `parsed`, the module appended last. Each becomes a function
+-- that returns `Result[Void, TestFailure]`, so that an assert ends it as `?=`
+-- does, under a name no source can spell. It is public because the entry, which
+-- belongs to the first root, refers to it. A module without tests needs no call.
+pure func append_tests(
+    assembly: ParsedAssembly,
+    parsed: ParsedModule,
+    path: String,
+    text: String
+) -> Result[ParsedAssembly, Diagnostic]:
+    builder = match assembly:
+        ParsedAssembly.Underlying(builder): builder
+
+    contents = parsed.module_contents()
+
+    row: ParsedModuleRow ?= builder.modules
+        .get(contents.module.module_number())
+        .to_result(source_bundle_error("tests need the module that holds them"))
+
+    _: Void ?= match contents.tests.rejected_test(row.role, row.stem):
+        Some(error): Err(error)
+        None: Ok(void)
+
+    internal = compiler_span()
+    words = builder.names.foundation_words()
+
+    var spellings = ["TestFailure"]
+
+    for position in 0..contents.tests.length():
+        spellings = spellings.append("<test ${position}>")
+
+    interned = builder.names.intern_names(spellings)
+
+    ids: (NameId, List[NameId]) ?= match interned.ids:
+        [first, ...others]: Ok((first, others))
+        []: Err(source_bundle_error("the names of the tests are missing"))
+
+    (failure_word, function_names) = ids
+
+    return_type: TypeSyntax = AppliedType(
+        { id = words.result_word, span = internal },
+        [
+            AtomicType({ id = builder.names.contextual_words().void_word, span = internal }),
+            QualifiedType(
+                {
+                    module = { id = words.testing_word, span = internal },
+                    name = { id = failure_word, span = internal }
+                },
+                [],
+                internal
+            )
+        ],
+        internal
+    )
+
+    passed = DirectApplication({ id = words.ok_word, span = internal }, [
+        VoidExpression.written_value(internal)
+    ]).written_value(internal)
+
+    var functions = builder.functions
+    var tests: List[FileTest] = []
+
+    for (test, name) in contents.tests.zip(function_names):
+        function: WrittenName = { id = name, span = test.description_span }
+
+        functions = functions.append(
+            FreeFunction({
+                start = test.start,
+                module = test.module,
+                visibility = Public,
+                tail_annotation = None,
+                purity = test.purity,
+                function_name = function,
+                type_parameters = [],
+                parameters = [],
+                return_type = return_type,
+                statements = test.body.test_statements(),
+                body = ParsedValueBody(passed)
+            })
+        )
+
+        tests = tests.append({
+            function = function,
+            description = test.description,
+            start = test.start
+        })
+
+    file: TestFile = {
+        module = contents.module,
+        path = path,
+        lines = text.line_index(),
+        tests = tests
+    }
+
+    Ok(
+        ParsedAssembly.Underlying(
+            { builder |
+                names = interned.names,
+                functions = functions,
+                test_files = builder.test_files.append(file)
+            }
+        )
+    )
+
+
+-- A test's body has no value, so its last line is a statement like the others.
+private pure func test_statements(body: ParsedBlock) -> List[ParsedStatement]:
+    match body.value:
+        Some(last): body.statements.append(ExpressionStatement(last))
+        None: body.statements
+
+
+private pure func test_functions(
+    rows: List[FunctionRow],
+    files: List[TestFile]
+) -> List[FunctionId]:
+    var found: List[FunctionId] = []
+
+    for file in files:
+        names = file.tests.map(pure func(test: FileTest) -> WrittenName: test.function)
+
+        for row in rows:
+            if row.declaration.module == file.module:
+                if names.contains(row.declaration.function_name):
+                    found = found.append(row.id)
+
+    found
+
+
 private SUITE_DECLARATION: String = "TESTS: TestSuite = { description = ..., tests = [...] }"
 
 
--- Discovery accepts only a `TESTS` constant the root itself declares. Assembly
--- holds every module's declarations, so an imported name or no declaration is
--- rejected here, before the entry names the suite. A function cannot be named
--- `TESTS`: the parser gives functions lower_snake_case names.
-private pure func suite_discovery_failure(
-    constants: List[ParsedConstant],
+-- What the entry runs for one root: `run_suite_with` on its suite, or
+-- `run_tests` on a test file's path and its tests, each with its description
+-- and place. `named` is how the entry refers to a declaration of that root.
+private record RootRun {
+    runner: NameId,
+    operands: List[ValueExpression]
+}
+
+
+-- A suite is a `TESTS` constant that the root itself declares. Assembly holds
+-- every module's declarations, so an imported name or no declaration is rejected
+-- here, before the entry names the suite. A function cannot be named `TESTS`: the
+-- parser gives functions lower_snake_case names.
+private pure func root_run(
+    builder: ProgramBuilder,
     row: ParsedModuleRow,
-    suite: NameId
-) -> Option[Diagnostic]:
-    if constants.any(
+    suite: NameId,
+    suite_runner: NameId,
+    test_runner: NameId,
+    named: pure (WrittenName) -> ExpressionBase
+) -> Result[RootRun, Diagnostic]:
+    end = row.end
+
+    test_file = builder.test_files.find(pure func(file): file.module == row.module)
+
+    suite_constant = builder.constants.find(
         pure func(constant): (constant.module == row.module).and(constant.name.id == suite)
-    ):
-        None
-    else:
-        Some(
-            diagnostic(
-                row.end,
-                "test suite file declares no TESTS constant",
-                "declare ${SUITE_DECLARATION} in this file"
+    )
+
+    match (test_file, suite_constant):
+        (Some(_), Some(constant)):
+            Err(
+                diagnostic(
+                    constant.name.span,
+                    "a test file cannot declare TESTS",
+                    "write each of its cases as a test"
+                )
             )
-        )
+        (Some(file), None):
+            tests = file.tests.map(
+                pure func(test: FileTest) -> ValueExpression: TupleExpression([
+                    StringExpression(test.description).written_value(end),
+                    StringExpression(file.written_place(test.start.start)).written_value(end),
+                    named(test.function).written_value(end)
+                ]).written_value(end)
+            )
+
+            if tests.is_empty():
+                Err(
+                    diagnostic(
+                        end,
+                        "this test file has no tests",
+                        "write one, such as test \"adds two numbers\":"
+                    )
+                )
+            else:
+                Ok({
+                    runner = test_runner,
+                    operands = [
+                        StringExpression(file.path).written_value(end),
+                        ListExpression(tests).written_value(end)
+                    ]
+                })
+        (None, Some(_)):
+            Ok({
+                runner = suite_runner,
+                operands = [named({ id = suite, span = end }).written_value(end)]
+            })
+        (None, None):
+            Err(
+                diagnostic(
+                    end,
+                    "this file has no tests",
+                    "write them in ${row.stem.stem_text()}${TEST_FILE_SUFFIX}, or declare ${SUITE_DECLARATION} here"
+                )
+            )
 
 
 -- The root's alias for a module it already imports, so one import names that
@@ -315,21 +603,12 @@ private pure func entry_alias(
 -- start default-deny while suite output runs inside `allow Console:`.
 private pure func suite_run(
     library: WrittenName,
-    runner: NameId,
+    run: RootRun,
     write_line: NameId,
     line_param: NameId,
-    suite: ExpressionBase,
     end: Span,
     internal: Span
 ) -> ValueExpression:
-    operand: ValueExpression = {
-        base = suite,
-        base_span = end,
-        applications = [],
-        parentheses = [],
-        span = end
-    }
-
     line_ref: ValueExpression = {
         base = NameExpression({ id = line_param, span = internal }),
         base_span = internal,
@@ -380,10 +659,10 @@ private pure func suite_run(
     }
 
     {
-        base = QualifiedApplication({ module = library, name = { id = runner, span = end } }, [
-            operand,
-            writer
-        ]),
+        base = QualifiedApplication(
+            { module = library, name = { id = run.runner, span = end } },
+            run.operands.append(writer)
+        ),
         base_span = end,
         applications = [],
         parentheses = [],
@@ -435,11 +714,12 @@ pure func prepare_test_entry(
         "suites_exit_status",
         "Int",
         "<test types>",
-        "_base"
+        "_base",
+        "run_tests"
     ])
 
     match words.ids:
-        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name]:
+        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name, test_runner_id]:
             internal: Span = compiler_span()
             library_alias = root.imports.entry_alias(library, { id = alias_id, span = internal })
             types_alias = root.imports.entry_alias(types, { id = types_alias_id, span = internal })
@@ -463,23 +743,28 @@ pure func prepare_test_entry(
 
             -- List elements are evaluated in source order, so the suites run
             -- and print in command-line order, the root's own first.
-            var runs: List[ValueExpression] = [
-                suite_run(
-                    library_alias,
-                    runner_id,
-                    write_line_id,
-                    line_param_id,
-                    NameExpression({ id = suite_id, span = root.end }),
-                    root.end,
-                    internal
-                )
-            ]
+            var runs: List[ValueExpression] = []
+            var failure: Option[Diagnostic] = None
 
-            var failure: Option[Diagnostic] = suite_discovery_failure(
-                builder.constants,
+            match builder.root_run(
                 root,
-                suite_id
-            )
+                suite_id,
+                runner_id,
+                test_runner_id,
+                pure func(name: WrittenName) -> ExpressionBase: NameExpression(name)
+            ):
+                Ok(run):
+                    runs = [
+                        library_alias.suite_run(
+                            run,
+                            write_line_id,
+                            line_param_id,
+                            root.end,
+                            internal
+                        )
+                    ]
+                Err(error):
+                    failure = Some(error)
 
             var names = words.names
 
@@ -489,9 +774,6 @@ pure func prepare_test_entry(
 
                 match (builder.modules.get(module.module_number()), interned.ids):
                     (Some(row), [suite_alias_id]):
-                        if failure.is_none():
-                            failure = suite_discovery_failure(builder.constants, row, suite_id)
-
                         suite_alias = root.imports.entry_alias(module, {
                             id = suite_alias_id,
                             span = internal
@@ -505,20 +787,29 @@ pure func prepare_test_entry(
                             span = internal
                         })
 
-                        runs = runs.append(
-                            suite_run(
-                                library_alias,
-                                runner_id,
-                                write_line_id,
-                                line_param_id,
-                                QualifiedName({
-                                    module = suite_alias,
-                                    name = { id = suite_id, span = row.end }
-                                }),
-                                row.end,
-                                internal
-                            )
-                        )
+                        match builder.root_run(
+                            row,
+                            suite_id,
+                            runner_id,
+                            test_runner_id,
+                            pure func(name: WrittenName) -> ExpressionBase: QualifiedName({
+                                module = suite_alias,
+                                name = name
+                            })
+                        ):
+                            Ok(run):
+                                runs = runs.append(
+                                    library_alias.suite_run(
+                                        run,
+                                        write_line_id,
+                                        line_param_id,
+                                        row.end,
+                                        internal
+                                    )
+                                )
+                            Err(error):
+                                if failure.is_none():
+                                    failure = Some(error)
                     _:
                         if failure.is_none():
                             failure = Some(
@@ -742,6 +1033,8 @@ pure func append_module(
             compilation_mode = builder.compilation_mode,
             synthesized_entry = builder.synthesized_entry,
             first_home = builder.first_home,
+            testing_home = builder.testing_home,
+            test_files = builder.test_files,
             terminal_home = builder.terminal_home,
             keys_home = builder.keys_home,
             builtin_types = builtin_types,
@@ -886,7 +1179,7 @@ private pure func implicit_sources(
 
     for row in rows:
         source: ImplicitSource = match row.role:
-            UserModule | PackageModule | InternalPackageModule:
+            UserModule | TestModule | PackageModule | InternalPackageModule:
                 PreludeSource
             LibraryModule | InternalLibraryModule:
                 if members.contains(row.module):
@@ -907,7 +1200,8 @@ private pure func implicit_sources(
 private pure func ordered_rows(
     rows: List[ParsedModuleRow],
     sources: List[ImplicitSource],
-    foundation: FoundationModules
+    foundation: FoundationModules,
+    testing_home: Option[ModuleId]
 ) -> Result[List[ParsedModuleRow], SealFailure]:
     var edges_by_module: List[List[ModuleEdge]] = []
 
@@ -918,6 +1212,11 @@ private pure func ordered_rows(
             PreludeSource: [ImplicitEdge(foundation.prelude)]
             MethodsSource: [ImplicitEdge(foundation.methods)]
             NoSource: []
+
+        -- A test file has `testing` in scope, which its source need not import.
+        match (row.role, testing_home):
+            (TestModule, Some(home)): edges = edges.append(ImplicitEdge(home))
+            _: void
 
         for request in row.imports:
             edges = edges.append(ImportEdge(request))
@@ -1007,7 +1306,7 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
 
     -- Walking from each module in load order reports the first cycle
     -- deterministically, at the import that closes it.
-    ordered ?= builder.modules.ordered_rows(sources, foundation)
+    ordered ?= builder.modules.ordered_rows(sources, foundation, builder.testing_home)
 
     declarations = issue_inventory(
         builder.functions,
@@ -1022,13 +1321,34 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
     holder: Option[Option[FunctionRow]] = builder.completion_function.map(
         pure func(name: WrittenName) -> Option[FunctionRow]: declarations
             .inventory_functions()
-            .find(pure func(row: FunctionRow) -> Bool: row.declaration.function_name == name)
+            .find(
+                pure func(row: FunctionRow) -> Bool: (
+                    row.declaration.function_name.span
+                    == name.span
+                )
+            )
     )
 
     completion_body: Option[FunctionId] ?= match holder:
         Some(Some(row)): Ok(Some(row.id))
         Some(None): Err(MalformedBundle(source_bundle_error("the completion hole has no function")))
         None: Ok(None)
+
+    tests: Option[ProgramTests] ?= match (builder.testing_home, builder.test_files):
+        (None, []):
+            Ok(None)
+        (None, _):
+            Err(MalformedBundle(source_bundle_error("test files need testing.brp")))
+        (Some(testing), files):
+            Ok(
+                Some({
+                    testing = testing,
+                    files = files,
+                    functions = declarations
+                        .inventory_functions()
+                        .test_functions(files)
+                })
+            )
 
     Ok(
         ParsedProgram.Underlying({
@@ -1046,6 +1366,7 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
             implicit_sources = sources,
             declarations = declarations,
             completion_body = completion_body,
+            tests = tests,
             end = root.end
         })
     )

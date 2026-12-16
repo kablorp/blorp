@@ -48,6 +48,7 @@ import:
         ParsedMockBinding,
         ParsedMockBlock,
         ParsedRecordField,
+        ParsedAssert,
         PermissionScopeKind(AllowScope, DisallowScope),
         statement_end,
         statement_start,
@@ -60,7 +61,8 @@ import:
             ForLoop,
             Break,
             Continue,
-            ConcurrentBlock
+            ConcurrentBlock,
+            AssertStatement
         ),
         PostfixOperation(ReceiverInvocation, FieldAccess, TupleIndex, CompletionMemberHole),
         ReceiverApplication,
@@ -1620,17 +1622,19 @@ private pure func else_position(source: SourceView, branch_start: Int) -> Int:
             branch_start
 
 
--- A block header's value and the `:` that ends the header. After a value
--- whose last line ends a block, such as a `match` condition, the `:` takes a
--- line of its own at the header's indentation.
-private pure func emit_header_value(
+-- A value whose last line also holds what follows it, in `reserve` columns: the
+-- `:` of a block header, or the message of an assert. After a value whose last
+-- line ends a block, such as a `match` condition, that takes a line of its own at
+-- the statement's indentation.
+private pure func emit_value_before(
     printer: Printer,
     value: ValueExpression,
     placement: Placement,
-    indent: Int
+    indent: Int,
+    reserve: Int
 ) -> Printer:
     if value.breaks_outside_brackets(placement):
-        -- The header's line cannot hold a broken chain, so parentheses
+        -- The line of what follows cannot hold a broken chain, so parentheses
         -- carry it; written ones that wrapped the whole value were dropped.
         enclosed: ValueExpression = { value | parentheses = value.kept_parentheses(placement) }
 
@@ -1644,22 +1648,28 @@ private pure func emit_header_value(
         -- that adds its own pair, one operand per line, so it needs no
         -- second one from here.
         if and(enclosed.is_operator_chain(), enclosed.parentheses.is_empty()):
-            printer
-                .emit_parenthesized_chain(enclosed, indent, closer)
-                .text(":")
+            printer.emit_parenthesized_chain(enclosed, indent, closer)
         else:
-            printer
-                .emit_enclosed_value(enclosed, indent, closer)
-                .text(":")
+            printer.emit_enclosed_value(enclosed, indent, closer)
     else:
-        written_value = printer.emit_value(value, placement, HeaderLine, indent, 1)
+        written_value = printer.emit_value(value, placement, HeaderLine, indent, reserve)
 
         if printer.source.ends_line(value, placement):
-            written_value
-                .newline_without_blank(indent)
-                .text(":")
+            written_value.newline_without_blank(indent)
         else:
-            written_value.text(":")
+            written_value
+
+
+-- A block header's value and the `:` that ends the header.
+private pure func emit_header_value(
+    printer: Printer,
+    value: ValueExpression,
+    placement: Placement,
+    indent: Int
+) -> Printer:
+    printer
+        .emit_value_before(value, placement, indent, 1)
+        .text(":")
 
 
 pure func emit_permission_block(
@@ -2009,7 +2019,23 @@ private pure func statement_text(
                 ExpressionStatement(value): source.value_text(value, PartValue)
                 Break(_): Ok("break")
                 Continue(_): Ok("continue")
+                AssertStatement(asserted): source.assert_text(asserted)
                 _: Err(HoldsBlock)
+
+
+private pure func assert_text(
+    source: SourceView,
+    asserted: ParsedAssert
+) -> Result[String, NoFlatForm]:
+    condition ?= source.value_text(asserted.condition, WholeValue)
+
+    match asserted.message:
+        None:
+            Ok("assert ${condition}")
+        Some(message):
+            source
+                .value_text(message, WholeValue)
+                .map(pure func(shown: String) -> String: "assert ${condition}, ${shown}")
 
 
 -- Where the `=` or `?=` before a binding's value starts.
@@ -2100,5 +2126,26 @@ pure func emit_statement(printer: Printer, statement: ParsedStatement, indent: I
                             { statements = block.tasks, value = None, span = body },
                             indent + 1
                         )
+                AssertStatement(asserted):
+                    keyword = printer.text("assert ")
+
+                    match asserted.message:
+                        None:
+                            keyword.emit_value(
+                                asserted.condition,
+                                WholeValue,
+                                StatementLine,
+                                indent,
+                                0
+                            )
+                        Some(message):
+                            reserve = match source.value_text(message, WholeValue):
+                                Ok(shown): ", ${shown}".display_width()
+                                Err(_): ",".display_width()
+
+                            keyword
+                                .emit_value_before(asserted.condition, WholeValue, indent, reserve)
+                                .text(", ")
+                                .emit_value(message, WholeValue, StatementLine, indent, 0)
                 _:
                     printer

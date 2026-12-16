@@ -45,7 +45,8 @@ line names a root module or folder, its topic, and whether it is pure, mixed
 | `first` | `First(Finished, Timeout)`, the result of `first:`; `cancelled`; and `simulate` for reproducible concurrent tests | impure: `cancelled`, `simulate` | none (a race's deadline needs `Clock`, and work needs its own permissions; the natives have the `scheduler` authority) |
 | `random` | pseudo-random numbers | mixed: `random_seed`, `random_generator`, `random_below` and `random_float` read the OS | `Random` |
 | `time` | `Duration`, the calendar (`Instant`, civil dates, RFC 3339) and the monotonic clock | mixed: `elapsed`, `sleep` and `sleep_until` | `Clock` |
-| `test` | `TestSuite` and its runner | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with` | `Console` (`run_suite_with`: none) |
+| `test` | `TestSuite`, and the runners of suites and test files | mixed: `run_suite`, `run_suite_result`, `write_test_line`, `run_suite_with`, `run_tests` | `Console` (`run_suite_with`, `run_tests`: none) |
+| `testing` | checks for `assert` (`expect_equal`, `expect_close`, `expect_none`, `expect_err`, `fail`) and the `TestFailure` they return; in scope as `testing` in every test file | pure | none |
 | `console/` | the standard streams: `output`, `read_line`, `read_exact` | impure, with pure error rendering | `Console` |
 | `files/` | the file system, one module per operation | mixed: each operation is impure, its errors are pure | `FileRead` (`read`, `entry`, `list`; `read_chunk` uses lent `Reader`), `FileWrite` (`write`, `create_directory`, `remove_file`, `remove_directory`, `remove_tree`, `rename`, `temporary_directory`; `write_all` uses lent `Writer`) |
 | `environment` | the current directory | mixed: `get_current_directory` | `Environment` |
@@ -2306,6 +2307,43 @@ namespace of names. `ArgumentError` is a `Stringable` union
 `DuplicateOption(String)`, `InvalidValue(option, text, expects)`,
 `MissingPositional(String)`, `UnexpectedPositional(String)`).
 
+### testing
+
+A file whose name ends in `.test.brp` has `testing` in scope without an import.
+Each check returns a `Result`, so that `assert` ends the test with its failure:
+
+```blorp
+pure test "a third":
+    assert testing.expect_close(1.0 / 3.0, 0.333, 0.001)
+```
+
+- `expect_equal(actual, expected)` shows both values when they differ. Write
+  `assert actual == expected` instead where the source already says which is which.
+- `expect_close(actual, expected, tolerance)` passes when two `Float` values differ
+  by at most `tolerance`. NaN is close to nothing.
+- `expect_none(option)` shows the value that was there.
+- `expect_err(result)` gives the error, as in `error ?= testing.expect_err(parsed)`,
+  and ends the test when there is none.
+- `fail(message)` fails.
+
+A function that makes checks of its own returns `Result[Void, TestFailure]`, and a
+test asserts its result:
+
+```blorp
+import:
+    testing: TestFailure
+
+private pure func expect_even(n: Int) -> Result[Void, TestFailure]:
+    testing.expect_equal(n % 2, 0)
+
+pure test "doubles are even":
+    assert expect_even(2 * 3), "twice three"
+```
+
+`TestFailure { message, detail, location }` is what a failed check holds. `detail`
+is the lines below the message, and `assert` fills `location` in when the failure
+first passes through one.
+
 ### Test registration
 
 `test: TestSuite` holds `description: String` and
@@ -2321,7 +2359,8 @@ pass. `run_suite_with(suite, write_line)` requires no permissions of its own and
 returns `TestCounts { passed, failed }`; `run_suite_result` and `run_suite`
 require `Console` and print via `write_test_line`, which flushes each line, so
 a test that crashes leaves the results before it;
-`suites_exit_status` returns 0 when no suite failed and 1 otherwise. See the
+`suites_exit_status` returns 0 when no suite failed and 1 otherwise. The entry of
+a test file passes its tests to `run_tests` instead. See the
 [text suite](../test/test_common/test_utils/test_text.brp).
 
 ## Process execution

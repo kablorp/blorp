@@ -1,0 +1,208 @@
+---
+The language server on an open test file: it analyses, its tests are in no list
+of names or hover, and completion works inside one.
+---
+import:
+    test: TestSuite
+    ../../src/common/analysis/check/check:
+        Analysis,
+        FunctionHover(ImpureFunctionHover, PureFunctionHover, UnreachedImpureHover),
+        analyze,
+        declarations,
+        function_hover
+    ../../src/common/analysis/check/name_uses: Referent(FunctionReferent)
+    ../../src/common/analysis/load/load:
+        LibrarySource(EmbeddedLibrary),
+        LoadedProgram,
+        PackagesSource(EmbeddedPackages),
+        SourceLoadFailure
+    ../../src/common/syntax/syntax: CompletionHole
+    ../../src/lsp/completion:
+        CompletionPlan(Answered, Probing),
+        Offered,
+        completion_plan,
+        probe_hole,
+        probe_outcome,
+        probed_completion
+    ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
+    ../support/text_search: find_text, replace_first
+
+
+private ROOT: String = "/work/billing.test.brp"
+
+private CURSOR: String = "¦"
+
+
+private TEXT: String =
+    |pure func double(n: Int) -> Int:
+    |    n * 2
+    |
+    |
+    |test "doubles":
+    |    two = double(1)
+    |    assert two == 2
+    |    ¦
+    |
+
+
+private func opened(
+    text: String,
+    hole: Option[CompletionHole]
+) -> Result[LoadedProgram, SourceLoadFailure]:
+    load_program_with_sources_in_fs(
+        empty_fs(),
+        ROOT,
+        EmbeddedLibrary,
+        EmbeddedPackages,
+        [{ path = ROOT, contents = text }],
+        hole
+    )
+
+
+private func analysis_of(text: String) -> Option[Analysis]:
+    match opened(text, None):
+        Ok(loaded):
+            loaded.program
+                .analyze()
+                .to_option()
+        Err(_):
+            None
+
+
+private func labels(marked: String, cached: Option[Analysis]) -> List[String]:
+    text = marked.replace_first(CURSOR, "")
+    offset = find_text(marked, CURSOR, 0).get_or(0)
+
+    items: List[Offered] = match text.completion_plan(offset, cached):
+        Answered(Some(done)):
+            done.items
+        Answered(None):
+            []
+        Probing(site):
+            probed = opened(text, Some(site.probe_hole()))
+            probed_completion(site, probe_outcome(probed), cached).items
+
+    items.map(pure func(item: Offered) -> String: item.label)
+
+
+private func test_a_test_file_analyses_without_a_main() -> Bool:
+    TEXT
+        .replace_first("    ${CURSOR}\n", "")
+        .analysis_of()
+        .is_some()
+
+
+private pure func shows_no_test(found: List[String]) -> Bool:
+    found
+        .any(pure func(label: String) -> Bool: label.starts_with("<"))
+        .not()
+
+
+private func test_completion_in_a_test_offers_names_and_not_tests() -> Bool:
+    found = TEXT.labels(None)
+
+    found
+        .contains("two")
+        .and(found.contains("double"))
+        .and(found.contains("testing"))
+        .and(found.contains("allow"))
+        .and(found.contains("mock"))
+        .and(found.shows_no_test())
+
+
+-- As in `main`, `print` follows a String only where `Console` is allowed.
+private func test_completion_in_a_test_follows_its_permissions() -> Bool:
+    denied = TEXT
+        .replace_first(CURSOR, "\"a\".${CURSOR}")
+        .labels(None)
+
+    allowed = TEXT
+        .replace_first(CURSOR, "allow Console:\n        \"a\".${CURSOR}")
+        .labels(None)
+
+    denied
+        .contains("length")
+        .and(
+            denied
+                .contains("print")
+                .not()
+        )
+        .and(allowed.contains("print"))
+
+
+-- With no probe to ask, the names come from the last analysis.
+private func test_completion_from_the_last_analysis_offers_no_test() -> Bool:
+    whole = TEXT.replace_first("    ${CURSOR}\n", "")
+    found = "${whole}    x: Int = \"\"\n    ${CURSOR}\n".labels(whole.analysis_of())
+
+    found
+        .contains("double")
+        .and(found.shows_no_test())
+
+
+private func test_completion_after_testing_offers_its_checks() -> Bool:
+    whole = TEXT.replace_first("    ${CURSOR}\n", "")
+
+    found = TEXT
+        .replace_first(CURSOR, "assert testing.${CURSOR}")
+        .labels(whole.analysis_of())
+
+    found
+        .contains("expect_equal")
+        .and(found.contains("fail"))
+        .and(
+            found
+                .contains("comparison_failure")
+                .not()
+        )
+
+
+-- The description is where a test's made-up name is declared.
+private func test_hovering_shows_functions_and_no_test() -> Bool:
+    whole = TEXT.replace_first("    ${CURSOR}\n", "")
+
+    match whole.analysis_of():
+        Some(analysis):
+            var shown: List[String] = []
+
+            for referent in analysis.declarations():
+                match referent:
+                    FunctionReferent(id):
+                        match analysis.function_hover(id):
+                            Some(PureFunctionHover(name)): shown = shown.append(name)
+                            Some(UnreachedImpureHover(name)): shown = shown.append(name)
+                            Some(ImpureFunctionHover(name, _)): shown = shown.append(name)
+                            None: void
+                    _:
+                        void
+
+            shown
+                .contains("double")
+                .and(shown.shows_no_test())
+        None:
+            False
+
+
+TESTS: TestSuite = {
+    description = "The language server on a test file",
+    tests = [
+        ("a test file analyses without a main", test_a_test_file_analyses_without_a_main),
+        (
+            "completion in a test offers names and not tests",
+            test_completion_in_a_test_offers_names_and_not_tests
+        ),
+        (
+            "completion in a test follows its permissions",
+            test_completion_in_a_test_follows_its_permissions
+        ),
+        (
+            "completion from the last analysis offers no test",
+            test_completion_from_the_last_analysis_offers_no_test
+        ),
+        (
+            "completion after testing offers its checks",
+            test_completion_after_testing_offers_its_checks
+        ),
+        ("hovering shows functions and no test", test_hovering_shows_functions_and_no_test)
+    ]
+}

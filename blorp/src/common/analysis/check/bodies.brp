@@ -8,6 +8,7 @@ import:
     list: repeat
     ../../syntax/names: NameId
     ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission, subtract_permissions
+    ../../syntax/positions: written_text
     ../../syntax/source: ModuleId, is_user_code
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
@@ -28,6 +29,7 @@ import:
             IfExpression,
             PermissionExpression,
             MockExpression,
+            ComparisonExpression,
             VoidExpression,
             RangeExpression,
             FloatExpression
@@ -86,14 +88,17 @@ import:
             ForLoop,
             Break,
             Continue,
-            ConcurrentBlock
+            ConcurrentBlock,
+            AssertStatement
         ),
+        ParsedAssert,
         Span,
         ValueExpression,
         WrittenName,
         Purity(Pure, Impure)
     ../../utils/results: translated_list
-    ../assemble: ParsedModuleRow
+    ../../utils/text: on_one_line
+    ../assemble: ParsedModuleRow, ProgramTests, written_place
     ../ids:
         DeclarationInventory,
         FunctionId,
@@ -143,6 +148,8 @@ import:
         offered_value
     ./callable_types: NominalCallableFacts, type_contains_impure_callable
     ./callables:
+        CheckedTest,
+        DesignatedTesting,
         ResolutionContext,
         accept_method_call,
         accepted_function,
@@ -256,6 +263,11 @@ import:
             NonVoidMatchArm,
             NonVoidStatement,
             PropagationNeedsReturn,
+            AssertOutsideTest,
+            AssertCannotEndTest,
+            AssertInNestedStatement,
+            AssertedResult,
+            AssertNeedsBool,
             PropagationNeedsResultValue,
             PropagationOptionInResult,
             PropagationNeedsOptionValue,
@@ -321,9 +333,11 @@ import:
         adopt_captures,
         capture_operands,
         check_value,
+        is_debug_log_call,
         lambda_captures,
         record_impure_call,
-        synthesize_value
+        synthesize_value,
+        unused_in_test
     ./model:
         BodyOwner(
             DeclaredBody,
@@ -397,6 +411,7 @@ import:
             InvokeFunction,
             LiteralInteger,
             LiteralFloat,
+            LiteralString,
             LiteralVoid,
             Match,
             PermissionScope,
@@ -445,6 +460,7 @@ import:
             ListType,
             NominalType,
             ParameterType,
+            StringType,
             TupleType
         ),
         TypeParameterOwner(FunctionDeclaration, TraitDeclaration),
@@ -488,10 +504,7 @@ import:
         with_literal,
         lookup_binding,
         CallableBinding
-    ./signatures:
-        AcceptedBody(BuiltinBody, MatchBody, ValueBody),
-        AcceptedFunction,
-        is_debug_log_function
+    ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction
     ./traits: TraitAvailability
     ./well_formed: prove_well_formed
 
@@ -2383,18 +2396,6 @@ private fixed union VoidPosition:
     ConcurrentTaskValue
 
 
--- Direct `debug.log(...)` calls are allowed in statement positions even though
--- `debug.log[T](value: T) -> T` returns `T` (DEBUG_PLAN.md, D1a).
-private pure func is_debug_log_call(value: CheckedExpr, signatures: List[AcceptedFunction]) -> Bool:
-    match value.form:
-        InvokeFunction(call):
-            match call.target:
-                UserFunction(id, _): id.is_debug_log_function(signatures)
-                _: False
-        _:
-            False
-
-
 private record NormalizedStatementValue {
     statements: List[CheckedStatement],
     value: CheckedExpr
@@ -2437,17 +2438,23 @@ private pure func statement_value(
     if (value.value.value_type == VoidType).or(value.value.is_debug_log_call(context.signatures)):
         Ok(value)
     else:
-        rejection: CheckError = match position:
-            ExpressionStatementValue:
-                statement_error(written.span, NonVoidStatement(value.value.value_type))
-            StatementMatchArmValue:
-                statement_error(written.span, NonVoidMatchArm(value.value.value_type))
-            IfThenWithoutElse(origin):
-                value_error(origin, MissingIfElse)
-            ConcurrentTaskValue:
+        rejection: CheckError = match (position, context.unused_in_test(value.value)):
+            (ConcurrentTaskValue, _):
                 concurrency_error(written.span, UnboundTaskValue)
+            (_, Some(unused)):
+                unused
+            (ExpressionStatementValue, None):
+                statement_error(written.span, NonVoidStatement(value.value.value_type))
+            (StatementMatchArmValue, None):
+                statement_error(written.span, NonVoidMatchArm(value.value.value_type))
+            (IfThenWithoutElse(origin), None):
+                value_error(origin, MissingIfElse)
 
         Err(rejection)
+
+
+private pure func union_type(variant: VariantId, arguments: List[TypeRef]) -> TypeRef:
+    NominalType(UnionAggregate(variant.variant_owner()), arguments)
 
 
 -- A bound or statement match. Its arms resolve as a tail match's do, except
@@ -2847,6 +2854,8 @@ private pure func resolve_statement(
             resolve_loop_control(ContinueSourceLoop(span), span, block, context)
         ConcurrentBlock(written):
             written.resolve_concurrent_block(block, context)
+        AssertStatement(written):
+            Err(statement_error(written.span, context.misplaced_assert()))
         ExpressionStatement(expression):
             match expression.bare_permission():
                 Some(permission_block):
@@ -3020,6 +3029,33 @@ private pure func resolve_if_branch(
     )
 
 
+-- The first arm when `condition` is True, and the second when it is False.
+private pure func boolean_selection(
+    condition: CheckedExpr,
+    span: Span,
+    context: ResolutionContext
+) -> Result[CheckedSelection, CheckError]:
+    patterns.union_selection(
+        [
+            {
+                arm = match_arm_id(0),
+                variant = context.designated.boolean.true_variant,
+                fields = [],
+                arguments = []
+            },
+            {
+                arm = match_arm_id(1),
+                variant = context.designated.boolean.false_variant,
+                fields = [],
+                arguments = []
+            }
+        ],
+        condition.value_type,
+        span,
+        context
+    )
+
+
 private pure func resolve_if(
     written: ParsedIf,
     block: ResolvedStatements,
@@ -3118,25 +3154,7 @@ private pure func resolve_if(
             .concat(other.block.reassigned)
     )
 
-    matched_selection ?= patterns.union_selection(
-        [
-            {
-                arm = match_arm_id(0),
-                variant = context.designated.boolean.true_variant,
-                fields = [],
-                arguments = []
-            },
-            {
-                arm = match_arm_id(1),
-                variant = context.designated.boolean.false_variant,
-                fields = [],
-                arguments = []
-            }
-        ],
-        condition.value.value_type,
-        written.span,
-        context
-    )
+    matched_selection ?= condition.value.boolean_selection(written.span, context)
 
     scopes = merge_scopes(condition.scopes, merge_scopes(selected.block.scopes, other.block.scopes))
 
@@ -4902,7 +4920,7 @@ private pure func value_has_propagation(written: ValueExpression) -> Bool:
 
 private pure func statement_has_propagation(statement: ParsedStatement) -> Bool:
     match statement:
-        PropagatingBinding(_): True
+        PropagatingBinding(_) | AssertStatement(_): True
         ExpressionStatement(value): value.value_has_propagation()
         BindingStatement(binding): binding.initializer.value_has_propagation()
         TupleBinding(_, initializer, _): initializer.value_has_propagation()
@@ -4975,6 +4993,284 @@ private pure func finish_propagating_function(
         uses = value.uses,
         scopes = value.scopes
     })
+
+
+-- Why an assert that is not directly in a test's body cannot end the test.
+private pure func misplaced_assert(context: ResolutionContext) -> StatementError:
+    match (context.test, context.caller.body):
+        (None, _): AssertOutsideTest
+        (Some(_), LambdaBody(_)): AssertCannotEndTest
+        (Some(_), _): AssertInNestedStatement
+
+
+-- `block` after `value`, which it does not evaluate.
+private pure func after_value(
+    block: ResolvedStatements,
+    value: ResolvedValue
+) -> ResolvedStatements:
+    { block |
+        lambdas = value.lambdas,
+        bindings = value.bindings,
+        reassigned = value.reassigned,
+        uses = block.uses.concat(value.uses),
+        scopes = merge_scopes(block.scopes, value.scopes)
+    }
+
+
+private record BoundValue {
+    block: ResolvedStatements,
+    value: CheckedExpr
+}
+
+
+-- Evaluates `value` here: reading it again does not, and a permission or mock
+-- scope that it opens ends here, not inside the expression that reads it.
+private pure func bind_value(block: ResolvedStatements, value: CheckedExpr) -> BoundValue:
+    id = binding_id(block.bindings.length())
+
+    {
+        block = { block |
+            bindings = block.bindings.append({
+                origin = BodyLocal,
+                mutable = False,
+                named = False,
+                value_type = value.value_type,
+                span = value.span
+            }),
+            statements = block.statements.append(InitializeBinding(id, value))
+        },
+        value = { value | form = ReadBinding(id) }
+    }
+
+
+-- An assert's condition as its source writes it, for a failure to show.
+private pure func written_condition(test: CheckedTest, written: ParsedAssert) -> String:
+    span = written.condition.span
+
+    test.file.lines
+        .written_text(span.start, span.end)
+        .on_one_line()
+
+
+-- What an assert checks: a Bool, after the statements that bind what a failure
+-- shows, and the function of testing.brp that makes a failure of that.
+private record AssertedValue {
+    block: ResolvedStatements,
+    holds: CheckedExpr,
+    shown: List[CheckedExpr],
+    failure: CallTarget
+}
+
+
+-- The sides of a comparison are checked together, so that each can give the
+-- other its type, and only then bound.
+private pure func asserted_value(
+    written: ParsedAssert,
+    condition: ResolvedValue,
+    start: ResolvedStatements,
+    test: CheckedTest,
+    context: ResolutionContext
+) -> Result[AssertedValue, CheckError]:
+    block = start.after_value(condition)
+    value = condition.value
+    span = written.condition.span
+    boolean_type = context.designated.boolean.true_variant.union_type([])
+    result = context.designated.result
+
+    if value.value_type == boolean_type:
+        match (written.condition.base, written.condition.applications, value.form):
+            (ComparisonExpression(_, _, _, _), [], InvokeFunction(call)):
+                match call.operands:
+                    [ValueOperand(left), ValueOperand(right)]:
+                        first = block.bind_value(left)
+                        second = first.block.bind_value(right)
+                        sides = [first.value, second.value]
+                        compared = { call | operands = sides.map(ValueOperand) }
+
+                        Ok({
+                            block = second.block,
+                            holds = { value | form = InvokeFunction(compared) },
+                            shown = sides,
+                            failure = UserFunction(test.calls.comparison_failure, [
+                                left.value_type
+                            ])
+                        })
+                    _:
+                        Err(checker_invariant(span, InvalidInferenceWorklist))
+            _:
+                bound = block.bind_value(value)
+
+                Ok({
+                    block = bound.block,
+                    holds = bound.value,
+                    shown = [],
+                    failure = UserFunction(test.calls.condition_failure, [])
+                })
+    else if value.value_type == result.ok.union_type([VoidType, test.calls.failure]):
+        bound = block.bind_value(value)
+
+        Ok({
+            block = bound.block,
+            holds = {
+                form = InvokeFunction({
+                    target = UserFunction(test.calls.passed, []),
+                    operands = [ValueOperand(bound.value)],
+                    span = span
+                }),
+                value_type = boolean_type,
+                span = span
+            },
+            shown = [bound.value],
+            failure = UserFunction(test.calls.located_failure, [])
+        })
+    else if (
+        value.value_type
+            .result_payloads(result)
+            .is_some()
+    ):
+        Err(statement_error(span, AssertedResult(test.written_condition(written))))
+    else:
+        Err(statement_error(span, AssertNeedsBool(value.value_type)))
+
+
+-- The written message as an `Option[String]`, evaluated at the end of `block`.
+private pure func told_message(
+    block: ResolvedStatements,
+    written: ParsedAssert,
+    context: ResolutionContext
+) -> Result[BoundValue, CheckError]:
+    option = context.designated.option
+
+    optional = pure func(form: CheckedForm) -> CheckedExpr:
+        { form = form, value_type = option.some.union_type([StringType]), span = written.span }
+
+    match written.message:
+        None:
+            Ok({ block = block, value = optional(ConstructVariant(option.none, [])) })
+        Some(shown):
+            block
+                .resolve_value(
+                    shown,
+                    CheckedAgainst(StringType, SourceAnnotation(shown.span)),
+                    context
+                )
+                .map(pure func(message: ResolvedValue) -> BoundValue:
+                    told = block
+                        .after_value(message)
+                        .bind_value(message.value)
+
+                    { told | value = optional(ConstructVariant(option.some, [told.value])) }
+                )
+
+
+-- `Ok(void)` when the value holds, and otherwise an `Err` with a failure made of
+-- what it shows, the condition as written, its place and the written message,
+-- which is evaluated only then.
+private pure func assert_result(
+    written: ParsedAssert,
+    asserted: AssertedValue,
+    test: CheckedTest,
+    context: ResolutionContext
+) -> Result[ResolvedValue, CheckError]:
+    span = written.span
+    result = context.designated.result
+    result_type = result.ok.union_type([VoidType, test.calls.failure])
+
+    expression = pure func(form: CheckedForm, value_type: TypeRef) -> CheckedExpr:
+        { form = form, value_type = value_type, span = span }
+
+    failing: ResolvedStatements = { asserted.block |
+        statements = [],
+        reassigned = [],
+        uses = [],
+        scopes = NO_SCOPES
+    }
+
+    told ?= failing.told_message(written, context)
+
+    operands = asserted.shown.concat([
+        expression(LiteralString(test.written_condition(written)), StringType),
+        expression(LiteralString(test.file.written_place(span.start)), StringType),
+        told.value
+    ])
+
+    failure = expression(
+        InvokeFunction({
+            target = asserted.failure,
+            operands = operands.map(ValueOperand),
+            span = span
+        }),
+        test.calls.failure
+    )
+
+    selection ?= asserted.holds.boolean_selection(span, context)
+
+    Ok(
+        { told.block.void_block_value(span) |
+            uses = told.block.uses,
+            scopes = told.block.scopes,
+            value = expression(
+                Match({
+                    scrutinee = asserted.holds,
+                    selection = selection,
+                    arms = [
+                        {
+                            id = match_arm_id(0),
+                            inputs = [],
+                            statements = [],
+                            value = expression(
+                                ConstructVariant(result.ok, [expression(LiteralVoid, VoidType)]),
+                                result_type
+                            )
+                        },
+                        {
+                            id = match_arm_id(1),
+                            inputs = [],
+                            statements = told.block.statements,
+                            value = expression(
+                                ConstructVariant(result.err, [failure]),
+                                result_type
+                            )
+                        }
+                    ],
+                    carried = asserted.block.carried_bindings(told.block.reassigned)
+                }),
+                result_type
+            )
+        }
+    )
+
+
+-- `assert c, m` continues as `_ ?= r` does, where `r` is an `Err` with the
+-- failure unless `c` holds.
+private pure func resolve_assert(
+    stream: ScopedStreamContext,
+    written: ParsedAssert,
+    next: StatementContinuation,
+    frames: List[ScopeContinuation],
+    start: ResolvedStatements
+) -> Result[ResolvedFunctionValue, CheckError]:
+    context = stream.context
+    test ?= context.test.to_result(statement_error(written.span, AssertOutsideTest))
+    condition ?= start.resolve_value(written.condition, UntypedValue, context)
+    asserted ?= written.asserted_value(condition, start, test, context)
+    checked ?= written.assert_result(asserted, test, context)
+
+    stream.finish_propagation(
+        {
+            binder = DiscardBinder(written.span),
+            annotation = None,
+            value = written.condition,
+            span = written.span
+        },
+        checked,
+        ResultPropagation(test.calls.failure),
+        asserted.block,
+        frames,
+        next.statements,
+        next.position,
+        next.tail
+    )
 
 
 -- Ordinary functions keep their existing tail-body form. Only a propagation
@@ -5620,6 +5916,13 @@ private pure func resolve_scoped_stream(
                         statements,
                         next_position,
                         tail,
+                        frames,
+                        block
+                    )
+                AssertStatement(written):
+                    stream.resolve_assert(
+                        written,
+                        { statements = statements, position = next_position, tail = tail },
                         frames,
                         block
                     )
@@ -6483,6 +6786,32 @@ private pure func race_in(
                     None
 
 
+-- The tests of a program, and what their asserts call.
+record TestBodies {
+    calls: DesignatedTesting,
+    tests: ProgramTests
+}
+
+
+private pure func checked_test(
+    tests: Option[TestBodies],
+    id: FunctionId,
+    module: ModuleId
+) -> Option[CheckedTest]:
+    match tests:
+        None:
+            None
+        Some(present):
+            match present.tests.files.find(pure func(file): file.module == module):
+                Some(file):
+                    if present.tests.functions.contains(id):
+                        Some({ calls = present.calls, file = file })
+                    else:
+                        None
+                None:
+                    None
+
+
 -- Every user body is elaborated, and with `whole_library` every library body
 -- too. Otherwise a library body is elaborated only when a constant, a
 -- structural-equality template or an elaborated body can reach it, or a
@@ -6511,6 +6840,7 @@ pure func resolve_functions(
     option: DesignatedOption[VariantId],
     race: Option[DesignatedRace[VariantId]],
     first_home: Option[ModuleId],
+    test_bodies: Option[TestBodies],
     race_safe_resources: List[FunctionId],
     entrypoint: Option[FunctionId],
     synthesized_entry: Option[FunctionId],
@@ -6615,6 +6945,7 @@ pure func resolve_functions(
                     designated = designated,
                     race = race.race_in(declaration.module, modules, first_home),
                     in_source_loop = False,
+                    test = None,
                     collect_uses = collect_uses,
                     completion_scope = const_completion_scope,
                     in_test_suite = False
@@ -6745,6 +7076,8 @@ pure func resolve_functions(
                     Some(receiver_scope):
                         id = accepted.id
 
+                        test = test_bodies.checked_test(id, accepted.body_types.module)
+
                         fn_completion_scope: CompletionPermissionScope = if for_completion.not():
                             NotCompletionProbe
                         else if accepted.signature.purity == Pure:
@@ -6757,7 +7090,7 @@ pure func resolve_functions(
                                 None: False
 
                             if in_user_module:
-                                UnscopedCompletionScope(entrypoint == Some(id))
+                                UnscopedCompletionScope((entrypoint == Some(id)).or(test.is_some()))
                             else:
                                 LibraryCompletionScope
 
@@ -6782,6 +7115,7 @@ pure func resolve_functions(
                             designated = designated,
                             race = race.race_in(accepted.body_types.module, modules, first_home),
                             in_source_loop = False,
+                            test = test,
                             collect_uses = collect_uses,
                             completion_scope = fn_completion_scope,
                             in_test_suite = in_test_suite
@@ -7232,7 +7566,13 @@ pure func resolve_lambda_block(
         span = block.span
     })
 
-    value ?= prefix.resolve_value(written, result.return_expectation(), context)
+    -- In a test a Void lambda's last line is a statement like the others, so a
+    -- check that nobody makes is an error there too.
+    expectation: ValueExpectation = match (result.return_expectation(), context.test):
+        (VoidTail, Some(_)): StatementValue
+        (expected, _): expected
+
+    value ?= prefix.resolve_value(written, expectation, context)
     scopes = merge_scopes(prefix.scopes, value.scopes)
 
     resolved: ResolvedBody = {
