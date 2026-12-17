@@ -1,6 +1,6 @@
 /* The driver of termination's e2e cases (test/test_compile/termination.brp), and of `blorp run`'s interrupted link
  * (test/test_main/cli.brp). It starts PROGRAM with its ARGUMENTs, in a process group of its own, with standard input
- * and output on pipes, its own standard error, no signal blocked, and SIGTERM and SIGINT at their defaults, whatever
+ * and output on pipes, its own standard error, no signal blocked, and SIGTERM, SIGINT and SIGQUIT at their defaults, whatever
  * this driver inherited. Then it takes each of STEPS, a comma-separated list that may be empty, in turn:
  *
  *   ignore  only first: the program starts with SIGINT ignored, as a shell starts a background job;
@@ -50,6 +50,7 @@ static void start_program(int ignore_interrupts, char **arguments) {
     sigset_t none;
     if (setpgid(0, 0) != 0 || sigemptyset(&none) != 0 || sigprocmask(SIG_SETMASK, &none, NULL) != 0) _exit(DRIVER_FAILED);
     if (signal(SIGTERM, SIG_DFL) == SIG_ERR || signal(SIGPIPE, SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
+    if (signal(SIGQUIT, SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
     if (signal(SIGINT, ignore_interrupts ? SIG_IGN : SIG_DFL) == SIG_ERR) _exit(DRIVER_FAILED);
     execv(arguments[0], arguments);
     _exit(DRIVER_FAILED);

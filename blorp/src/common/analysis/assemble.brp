@@ -51,6 +51,7 @@ import:
         ParsedBuiltinType,
         ParsedConstant,
         ParsedFunction,
+        ParsedParameter,
         ParsedRecord,
         ParsedUnion,
         ParsedBlock,
@@ -132,8 +133,11 @@ record TestSource {
 
 -- A test, and the function that assembly made of it.
 record FileTest {
+    -- Its position among the program's tests, which names it to the program.
+    number: Int,
     function: WrittenName,
-    description: String
+    description: String,
+    start: Span
 }
 
 
@@ -151,6 +155,35 @@ record ProgramTests {
 pure func written_place(source: TestSource, offset: Int) -> String:
     position = source.lines.position_of(offset, Utf32)
     "${source.path}:${position.line + 1}:${position.character + 1}"
+
+
+-- A test as a command line selects and shows it.
+record ListedTest {
+    number: Int,
+    path: String,
+    place: String,
+    description: String
+}
+
+
+-- Every test of the program, in the order it runs them.
+pure func listed_tests(program: ParsedProgram) -> List[ListedTest]:
+    var listed: List[ListedTest] = []
+
+    match program.parsed_contents().tests:
+        Some(tests):
+            for source in tests.sources:
+                for test in source.tests:
+                    listed = listed.append({
+                        number = test.number,
+                        path = source.path,
+                        place = source.written_place(test.start.start),
+                        description = test.description
+                    })
+        None:
+            void
+
+    listed
 
 
 -- Whether the program is compiled as a normal application or a `--test-suite`.
@@ -459,6 +492,10 @@ pure func append_tests(
 
     var functions = builder.functions
     var tests: List[FileTest] = []
+    var number: Int = 0
+
+    for source in builder.test_sources:
+        number = number + source.tests.length()
 
     for (test, name) in contents.tests.zip(function_names):
         function: WrittenName = { id = name, span = test.description_span }
@@ -480,7 +517,14 @@ pure func append_tests(
             })
         )
 
-        tests = tests.append({ function = function, description = test.description })
+        tests = tests.append({
+            number = number,
+            function = function,
+            description = test.description,
+            start = test.start
+        })
+
+        number = number + 1
 
     source: TestSource = {
         module = contents.module,
@@ -529,8 +573,8 @@ private SUITE_DECLARATION: String = "TESTS: TestSuite = { description = ..., tes
 
 
 -- What the entry runs for one root: `run_suite_with` on its suite, or
--- `run_tests` on a test file's path and its tests, each with its description.
--- `named` is how the entry refers to a declaration of that root.
+-- `run_tests` on a test file's path, its tests, each with its number and its
+-- description, and the program's arguments, which say which tests to run.
 private record RootRun {
     runner: NameId,
     operands: List[ValueExpression]
@@ -540,13 +584,15 @@ private record RootRun {
 -- A suite is a `TESTS` constant that the root itself declares. Assembly holds
 -- every module's declarations, so an imported name or no declaration is rejected
 -- here, before the entry names the suite. A function cannot be named `TESTS`: the
--- parser gives functions lower_snake_case names.
+-- parser gives functions lower_snake_case names. `named` is how the entry refers to
+-- a declaration of that root.
 private pure func root_run(
     builder: ProgramBuilder,
     row: ParsedModuleRow,
     suite: NameId,
     suite_runner: NameId,
     test_runner: NameId,
+    arguments: WrittenName,
     named: pure (WrittenName) -> ExpressionBase
 ) -> Result[RootRun, Diagnostic]:
     end = row.end
@@ -571,6 +617,7 @@ private pure func root_run(
         (Some(file), None):
             tests = file.tests.map(
                 pure func(test: FileTest) -> ValueExpression: TupleExpression([
+                    StringExpression("${test.number}").written_value(end),
                     StringExpression(test.description).written_value(end),
                     named(test.function).written_value(end)
                 ]).written_value(end)
@@ -589,7 +636,8 @@ private pure func root_run(
                     runner = test_runner,
                     operands = [
                         StringExpression(file.path).written_value(end),
-                        ListExpression(tests).written_value(end)
+                        ListExpression(tests).written_value(end),
+                        NameExpression(arguments).written_value(end)
                     ]
                 })
         (None, Some(_)):
@@ -737,14 +785,18 @@ pure func prepare_test_entry(
         "Int",
         "<test types>",
         "_base",
-        "run_tests"
+        "run_tests",
+        "<arguments>",
+        "List",
+        "String"
     ])
 
     match words.ids:
-        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name, test_runner_id]:
+        [entry_id, alias_id, suite_id, library_name, runner_id, write_line_id, line_param_id, status_id, integer_id, types_alias_id, types_name, test_runner_id, arguments_id, list_id, string_id]:
             internal: Span = COMPILER_SPAN
             library_alias = root.imports.entry_alias(library, { id = alias_id, span = internal })
             types_alias = root.imports.entry_alias(types, { id = types_alias_id, span = internal })
+            arguments: WrittenName = { id = arguments_id, span = internal }
 
             var named: List[ModuleImport] = [
                 {
@@ -773,6 +825,7 @@ pure func prepare_test_entry(
                 suite_id,
                 runner_id,
                 test_runner_id,
+                arguments,
                 pure func(name: WrittenName) -> ExpressionBase: NameExpression(name)
             ):
                 Ok(run):
@@ -814,6 +867,7 @@ pure func prepare_test_entry(
                             suite_id,
                             runner_id,
                             test_runner_id,
+                            arguments,
                             pure func(name: WrittenName) -> ExpressionBase: QualifiedName({
                                 module = suite_alias,
                                 name = name
@@ -879,6 +933,33 @@ pure func prepare_test_entry(
                 span = root.end
             }
 
+            -- Only tests are selected by number, so a program of suites takes none.
+            parameters: List[ParsedParameter] = if builder.test_sources.all(
+                pure func(source): source.tests.is_empty()
+            ):
+                []
+            else:
+                [
+                    {
+                        binder = NamedBinder(arguments),
+                        scoped_qualifier = None,
+                        type_name = QualifiedType(
+                            { module = types_alias, name = { id = list_id, span = internal } },
+                            [
+                                QualifiedType(
+                                    {
+                                        module = types_alias,
+                                        name = { id = string_id, span = internal }
+                                    },
+                                    [],
+                                    internal
+                                )
+                            ],
+                            internal
+                        )
+                    }
+                ]
+
             entry: ParsedFunction = {
                 start = internal,
                 module = ROOT_MODULE_ID,
@@ -888,7 +969,7 @@ pure func prepare_test_entry(
                 for_tests = False,
                 function_name = { id = entry_id, span = root.end },
                 type_parameters = [],
-                parameters = [],
+                parameters = parameters,
                 return_type = QualifiedType(
                     { module = types_alias, name = { id = integer_id, span = internal } },
                     [],

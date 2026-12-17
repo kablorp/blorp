@@ -2704,8 +2704,9 @@ is the lines below the message. `assert` and `?=` add their `where:` line to
 `test: TestSuite` holds `description: String` and
 `tests: List[(String, () -> Bool)]`. Declare a `TESTS: TestSuite` constant with
 named callback entries in each suite file itself; a `TESTS()` function or an
-imported `TESTS` is rejected. `blorp test` runs one or more such files: their
-program's entry passes each file's constant to `run_suite_with` (passing a line writer that
+imported `TESTS` is rejected. `blorp test` runs the files that it is given, those of
+one directory as one program, whose entry passes each file's constant to
+`run_suite_with` (passing a line writer that
 calls `write_test_line` inside `allow Console:`) in command-line order
 and returns `suites_exit_status` of the counts, so test callbacks start
 default-deny. Both pure and impure callbacks
@@ -2715,7 +2716,8 @@ returns `TestCounts { passed, failed }`; `run_suite_result` and `run_suite`
 require `Console` and print via `write_test_line`, which flushes each line, so
 a test that crashes leaves the results before it;
 `suites_exit_status` returns 0 when no suite failed and 1 otherwise. The entry of
-a test file passes its tests to `run_tests` instead. See the
+a test file passes its tests to `run_tests` instead, with the program's arguments:
+the numbers of the tests that `--filter` selected, or none for every test. See the
 [text suite](../test/test_common/test_utils/test_text.brp).
 
 ## Process execution

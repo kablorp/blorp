@@ -1,15 +1,15 @@
 ---
-The source files `blorp format` visits: the `.brp` files named on the command
-line or found by walking the directories it names, with `--exclude` applied.
-Paths are the normalized paths `format_command.brp` produced, and the walk keeps them
-normalized, so one file reached from two roots is visited once.
+The source files that a command visits: the `.brp` files named on its command line,
+and those that the command wants in the directories named there, with `--exclude`
+applied. `blorp format` and `blorp test` share it. Paths are normalized before the
+walk, which keeps them so, and one file reached from two roots is visited once.
 ---
 import:
     files/entry: EntryError, EntryKind(File, Directory, Symlink, Other), entry_kind
     files/list: ListError, list_directory
     path: Path, join, normalize, is_within, to_path
-    ../common/cli/usage: source_stem, error_message
-    ../common/utils/results: first_error
+    ../utils/results: first_error, translated_list
+    ./usage: EXIT_PATH, error_message, path_argument, source_stem
 
 
 -- Why a path could not be read.
@@ -43,6 +43,26 @@ record SourceWalk {
 }
 
 
+private CURRENT_DIRECTORY: String = "."
+
+
+pure func normalized_paths(written: List[String]) -> Result[List[Path], String]:
+    written.translated_list(
+        pure func(text: String): text
+            .path_argument()
+            .map(normalize)
+    )
+
+
+-- Where a walk starts: the paths written on the command line, or the current
+-- directory.
+pure func walk_roots(written: List[String]) -> Result[List[Path], String]:
+    if written.is_empty():
+        [CURRENT_DIRECTORY].normalized_paths()
+    else:
+        written.normalized_paths()
+
+
 -- Names that begin with a dot are hidden from a walk.
 private HIDDEN_PREFIX: String = "."
 
@@ -69,8 +89,8 @@ private pure func below_a_root(excluded_path: Path, roots: List[Path]) -> Result
     else:
         Err(
             error_message(
-                "the excluded path `${excluded_path}` is not inside any path being formatted",
-                "exclude a file or directory below one of the paths to format, or add a path that contains it"
+                "the excluded path `${excluded_path}` is not inside any path being searched",
+                "exclude a file or directory below one of those paths, or add a path that contains it"
             )
         )
 
@@ -102,7 +122,12 @@ private func existing_exclusions(
 
 -- Entries are visited in byte order of their names. Hidden entries, symbolic
 -- links and other special files are skipped, and so is anything excluded.
-private func visit_directory(directory: Path, excluded: List[Path], walk: SourceWalk) -> SourceWalk:
+private func visit_directory(
+    directory: Path,
+    excluded: List[Path],
+    wanted: pure (Path) -> Bool,
+    walk: SourceWalk
+) -> SourceWalk:
     match list_directory(directory):
         Err(error):
             walk.with_unreadable(directory, ListFailed(error))
@@ -128,14 +153,10 @@ private func visit_directory(directory: Path, excluded: List[Path], walk: Source
                         ):
                             match entry.kind:
                                 File:
-                                    if (
-                                        path
-                                            .source_stem()
-                                            .is_some()
-                                    ):
+                                    if wanted(path):
                                         found = found.with_file(path)
                                 Directory:
-                                    found = path.visit_directory(excluded, found)
+                                    found = path.visit_directory(excluded, wanted, found)
                                 Symlink | Other:
                                     void
                     Err(_):
@@ -147,7 +168,7 @@ private func visit_directory(directory: Path, excluded: List[Path], walk: Source
 private pure func not_a_source(path: Path) -> String:
     error_message(
         "`${path}` is not a .brp source file or a directory",
-        "pass .brp files and directories to blorp format"
+        "pass .brp files and directories"
     )
 
 
@@ -169,6 +190,7 @@ private pure func file_root(root: Path, walk: SourceWalk) -> Result[SourceWalk, 
 private func visit_root(
     root: Path,
     excluded: List[Path],
+    wanted: pure (Path) -> Bool,
     walk: SourceWalk
 ) -> Result[SourceWalk, String]:
     if root.is_excluded(excluded):
@@ -182,12 +204,12 @@ private func visit_root(
             Ok(Some(File)):
                 root.file_root(walk)
             Ok(Some(Directory)):
-                Ok(root.visit_directory(excluded, walk))
+                Ok(root.visit_directory(excluded, wanted, walk))
             Ok(Some(Other)):
                 Err(not_a_source(root))
             Ok(Some(Symlink)):
                 match list_directory(root):
-                    Ok(_): Ok(root.visit_directory(excluded, walk))
+                    Ok(_): Ok(root.visit_directory(excluded, wanted, walk))
                     Err(ListError.NotADirectory): root.file_root(walk)
                     Err(error): Ok(walk.with_unreadable(root, ListFailed(error)))
 
@@ -195,21 +217,45 @@ private func visit_root(
 private func visit_roots(
     roots: List[Path],
     excluded: List[Path],
+    wanted: pure (Path) -> Bool,
     walk: SourceWalk
 ) -> Result[SourceWalk, String]:
     match roots:
         []:
             Ok(walk)
         [root, ...rest]:
-            match root.visit_root(excluded, walk):
-                Ok(visited): rest.visit_roots(excluded, visited)
+            match root.visit_root(excluded, wanted, walk):
+                Ok(visited): rest.visit_roots(excluded, wanted, visited)
                 Err(message): Err(message)
 
 
 -- Every exclusion is checked before any file is visited, so a misspelt
--- --exclude rewrites nothing. The error is the usage message to print.
-func walk_sources(roots: List[Path], excluded: List[Path]) -> Result[SourceWalk, String]:
+-- --exclude rewrites nothing. `wanted` says which files of a directory to visit; a
+-- file that is itself a root only has to be a source. The error is the usage message
+-- to print.
+func walk_sources(
+    roots: List[Path],
+    excluded: List[Path],
+    wanted: pure (Path) -> Bool
+) -> Result[SourceWalk, String]:
     _: Void ?= excluded.first_error(pure func(path: Path): path.below_a_root(roots))
     start: SourceWalk = { files = [], unreadable = [] }
     checked ?= excluded.existing_exclusions(start)
-    roots.visit_roots(excluded, checked)
+    roots.visit_roots(excluded, wanted, checked)
+
+
+-- Names each path that could not be read, and returns the status they give.
+func report_unreadable(walk: SourceWalk) -> Int:
+    var status: Int = 0
+
+    for unreadable in walk.unreadable:
+        print_error(
+            error_message(
+                "could not read ${unreadable.path}: ${unreadable.reason}",
+                "check that the path exists and can be read"
+            )
+        )
+
+        status = EXIT_PATH
+
+    status

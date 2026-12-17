@@ -3,7 +3,7 @@
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
 Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 6 and 10 are done. Landing 7 is next.
+([Decisions](#decisions)). Landings 1 to 7 and 10 are done. Landing 8 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -482,8 +482,8 @@ Nesting the rest of the body inside each branch duplicates it in every arm.
 
 `blorp test` with no path walks the current directory, as `blorp format` walks
 its arguments: hidden entries are skipped, and `--exclude` leaves out a file or
-directory. The walk moves from `src/format/` to `src/common/cli/`, and both
-commands use it. A path that names a file runs that file alone.
+directory. The walk is in `src/common/cli/`, and both commands use it. A path that
+names a file runs that file alone.
 
 Each directory's test files make **one program**, in path order. This matches
 Blorp's driver (`group_sources` in `test/driver/selection.brp`). It bounds the
@@ -494,8 +494,9 @@ a time, in file order (K6).
 A directory that does not compile is reported, the others still run, and the
 command fails.
 
-The loaded program publishes its list of tests: file, position, description and
-purity. `--list` and `--filter` read that list, so neither needs a run.
+The loaded program publishes its list of tests: number, file, position and
+description. `--list` and `--filter` read that list, so neither needs a run. A
+directory where nothing matches is not checked or linked.
 
 ### The test program
 
@@ -614,7 +615,7 @@ blorp test [OPTION ...] [PATH ...]
 
 Failures and `--list` both begin with `FILE:LINE:COLUMN "DESCRIPTION"`, so tools
 can read them. `--filter '"adds"'`, with the quotes, selects one description
-exactly. A run where everything passes prints one line for each directory and the
+exactly, and a whole line of `--list` selects its test. A run where everything passes prints one line for each directory and the
 total.
 
 | Status | When |
@@ -813,6 +814,19 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, the same allocations and peak heap, and +0.04%
   instructions; on own source, the same allocations to 0.01%, +0.01% peak heap and
   +0.01% instructions. `src/` gained 44 lines and lost 28, so 16 net.
+- **Landing 7** (done) passes the program the numbers of the selected tests as its
+  arguments. Landing 8 puts the path of the report and the limit before those
+  numbers. Paths are shown
+  normalized, as `blorp format` shows them, and not as they were written. Named
+  files of several directories used to be one program, and are now one for each
+  directory. A missing C compiler, or a temporary directory that cannot be made,
+  ends the run at the first directory, since every other would fail the same way.
+  Until landing 13, `--filter` and `--list` refuse a file with a `TESTS` suite,
+  whose tests only its program knows.
+  Cost (`self-compile-cost 65f48af64 f8677b12f --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, the same allocations and peak heap, and -0.18%
+  instructions; on own source, +0.37% allocations, +0.27% peak heap and +0.43%
+  instructions. `src/` gained 541 lines and lost 213, so 328 net.
 - **Landing 10** (done) came before 7. Its figure was 600; the `?=` code added the
   117 lines it took, and some for asking what the helper returns. `testing.brp` is
   found where any module imports it, not only a test file, and a module with a
@@ -827,7 +841,9 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, +0.03% allocations, the same peak heap and +0.05%
   instructions; on own source, +0.48% allocations, +1.17% peak heap and +0.60%
   instructions. `src/` gained 1,044 lines and lost 526, so 518 net.
-- **Landing 8** also adds `SIGALRM` to the signals on which a program restores
+- **Landing 8** also says, for a directory that did not compile, that its tests did
+  not run: the compiler's message names only the broken file, and not the sound ones
+  beside it. It also adds `SIGALRM` to the signals on which a program restores
   the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
   and unblocks `SIGALRM` before use, in case a parent ignored it.
 

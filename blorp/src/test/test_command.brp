@@ -1,17 +1,27 @@
 ---
-`blorp test`: reads its options into a request, and runs the request: load the
-suites as one program, link it with memory diagnostics and run it on this
-terminal under the leak check.
+`blorp test`: reads its options into a request, and runs the request: find the test
+files, and for each directory that holds some load them as one program, link it with
+memory diagnostics and run it on this terminal under the leak check.
 ---
 import:
-    path: Path
+    path: Path, parent
     terminal: INTERRUPT_SIGNAL, RunExit(Exited, Signaled, Cancelled)
+    ../common/analysis/assemble: ListedTest, listed_tests
     ../common/analysis/load/load: LibrarySource, PackagesSource, chosen_sources, load_test_program
+    ../common/cli/source_walk:
+        SourceWalk,
+        normalized_paths,
+        report_unreadable,
+        walk_roots,
+        walk_sources
     ../common/cli/usage:
         EXIT_INTERNAL,
         EXIT_REJECTED,
+        EXIT_USAGE,
         error_message,
-        source_argument,
+        given_twice,
+        option_value,
+        single_option_value,
         unknown_option
     ../common/launch/launch:
         CommandFailure,
@@ -19,17 +29,22 @@ import:
         LaunchOptions,
         NO_LAUNCH_OPTIONS,
         REPORT_HELP,
-        RunOutcome(ExitWith, Interrupted),
-        launch_loaded,
+        RunOutcome(ExitWith, StopWith, Interrupted),
+        command_status,
+        launch_program,
         read_launch_options,
-        signal_status
-    ../common/utils/results: translated_list
+        report_load_failure,
+        signal_outcome
+    ../common/syntax/source: is_test_file
 
 
--- The suites, each a .brp path, run in command-line order, the first one first.
+-- `roots` and `excluded` are normalized; `roots` is never empty.
 record TestRequest {
-    first_suite: String,
-    later_suites: List[String],
+    roots: List[Path],
+    excluded: List[Path],
+    -- What a test's file and description must contain for the test to be selected.
+    filter: Option[String],
+    list_only: Bool,
     c_compiler: Option[Path],
     library: LibrarySource,
     packages: PackagesSource,
@@ -38,72 +53,112 @@ record TestRequest {
 
 
 TEST_HELP: String =
-    |usage: blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] FILE.test.brp [FILE.test.brp ...]
+    |usage: blorp test [OPTION ...] [PATH ...]
     |
-    |Compiles the test files and the modules they import into one program, links
-    |the C with the C compiler at -O0 (or -O2 with --release) in a temporary
-    |directory, runs every test on this terminal and removes the directory. The
-    |run also fails when the program leaks memory. A file with another name may
-    |declare its tests in a TESTS constant.
+    |Runs the tests of .test.brp files. Each PATH is a file or a directory, which is
+    |searched recursively; with no PATH it searches the current directory. While
+    |searching, names that begin with a dot and symbolic links are skipped.
+    |
+    |The test files of one directory and the modules they import become one program,
+    |linked in a temporary directory and run on this terminal. A directory that does
+    |not compile is reported, and the others still run. A run also fails when a
+    |program leaks memory. A named file with another name may declare its tests in a
+    |TESTS constant.
     |
     |options:
+    |  --filter TEXT             run only the tests whose FILE "DESCRIPTION" contains TEXT,
+    |                            in the same case, or the one whose --list line is TEXT
+    |  --list                    list the tests as FILE:LINE:COLUMN "DESCRIPTION" and
+    |                            run none
+    |  --exclude PATH            skip a file, or a directory and everything below it;
+    |                            repeat it for several paths
     |  --cc PATH                 the C compiler to link with (default: cc on PATH)
-    |  --release                 elide debug.log calls and link at -O2
+    |  --release                 elide debug.log calls and link at -O2, not -O0
     |  --library-root DIRECTORY  use this standard library directory instead of the one
     |                            built into blorp
     |  --packages-root DIRECTORY use this first-party packages directory instead of the
     |                            ones built into blorp
     |  -h, --help                show this help
     |
-    |exit status: 0 every test passed; 1 a test failed or crashed, memory leaked or
-    |the code needs fixing; 2 bad usage; 3 a path could not be read or written, or no
-    |C compiler was found; 4 a fault in blorp (report it). Ctrl-C ends blorp by that
-    |signal
+    |exit status: 0 every test passed; 1 a test failed or crashed, memory leaked, the
+    |code needs fixing or no test was selected; 2 bad usage; 3 a path could not be read
+    |or written, or no C compiler was found; 4 a fault in blorp (report it). With
+    |several directories it is the highest. Ctrl-C ends blorp by that signal
 
 
--- Options may stand before, between and after the suites, since a suite takes no
+private record TestOptions {
+    launch: LaunchOptions,
+    paths: List[String],
+    excluded: List[String],
+    filter: Option[String],
+    list_only: Bool
+}
+
+
+-- Options may stand before, between and after the paths, since a test takes no
 -- arguments of its own.
-private pure func read_test_words(
+private pure func read_test_options(
     words: List[String],
-    options: LaunchOptions,
-    suites: List[String]
-) -> Result[(LaunchOptions, List[String]), String]:
-    read ?= words.read_launch_options(options)
-    (later_options, following) = read
+    options: TestOptions
+) -> Result[TestOptions, String]:
+    read ?= words.read_launch_options(options.launch)
+    (launch, following) = read
 
     match following:
         []:
-            Ok((later_options, suites))
+            Ok({ options | launch = launch })
+        ["--exclude", ...later]:
+            option_value("--exclude", "PATH", later).and_then(
+                pure func(path: String): later
+                    .drop(1)
+                    .read_test_options(
+                        { options | launch = launch, excluded = options.excluded.append(path) }
+                    )
+            )
+        ["--filter", ...later]:
+            single_option_value("--filter", "TEXT", options.filter, later).and_then(
+                pure func(text: String): later
+                    .drop(1)
+                    .read_test_options({ options | launch = launch, filter = Some(text) })
+            )
+        ["--list", ...later]:
+            if options.list_only:
+                Err(given_twice("--list"))
+            else:
+                later.read_test_options({ options | launch = launch, list_only = True })
         [word, ...later]:
             if word.starts_with("-"):
                 Err(unknown_option(word, "test"))
             else:
-                later.read_test_words(later_options, suites.append(word))
+                later.read_test_options(
+                    { options | launch = launch, paths = options.paths.append(word) }
+                )
 
 
 pure func parse_test(words: List[String]) -> Result[TestRequest, String]:
-    read ?= words.read_test_words(NO_LAUNCH_OPTIONS, [])
-    (options, written) = read
-    suites ?= written.translated_list(source_argument)
-    (library, packages) = chosen_sources(options.library_root, options.packages_root)
+    options ?= words.read_test_options({
+        launch = NO_LAUNCH_OPTIONS,
+        paths = [],
+        excluded = [],
+        filter = None,
+        list_only = False
+    })
 
-    match suites:
-        []:
-            Err(
-                error_message(
-                    "blorp test needs at least one test file",
-                    "run blorp test FILE.test.brp, or blorp help test"
-                )
-            )
-        [first, ...later]:
-            Ok({
-                first_suite = first,
-                later_suites = later,
-                c_compiler = options.c_compiler,
-                library = library,
-                packages = packages,
-                release = options.release
-            })
+    roots ?= options.paths.walk_roots()
+    excluded ?= options.excluded.normalized_paths()
+    launch = options.launch
+    (library, packages) = chosen_sources(launch.library_root, launch.packages_root)
+
+    Ok({
+        roots = roots,
+        excluded = excluded,
+        filter = options.filter,
+        list_only = options.list_only,
+        c_compiler = launch.c_compiler,
+        library = library,
+        packages = packages,
+        release = launch.release
+    })
 
 
 -- How a test program exits: `suites_exit_status` in standard_library/test.brp
@@ -116,24 +171,19 @@ private FAILED_STATUS: Int = 1
 private LEAKED_STATUS: Int = 99
 
 
--- SIGQUIT, which Ctrl-\ sends.
-private QUIT_SIGNAL: Int = 3
-
-
--- A signal ended the program that no key sends.
-private pure func crashed(signal: Int) -> CommandFailure:
+private pure func crashed(signal: Int, directory: Path) -> CommandFailure:
     {
-        status = EXIT_REJECTED,
+        outcome = ExitWith(EXIT_REJECTED),
         message = error_message(
-            "the tests crashed: signal ${signal}",
+            "the tests in ${directory} crashed: signal ${signal}",
             "look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
         )
     }
 
 
--- What blorp does once the test program has ended. The program has already
--- written which tests failed, or what leaked.
-pure func test_outcome(exit: RunExit) -> Result[RunOutcome, CommandFailure]:
+-- What blorp does once the test program of `directory` has ended. The program has
+-- already written which tests failed, or what leaked.
+pure func test_outcome(exit: RunExit, directory: Path) -> Result[RunOutcome, CommandFailure]:
     match exit:
         Exited(status):
             if status == PASSED_STATUS:
@@ -142,44 +192,183 @@ pure func test_outcome(exit: RunExit) -> Result[RunOutcome, CommandFailure]:
                 Ok(ExitWith(EXIT_REJECTED))
             else if status == LEAKED_STATUS:
                 Err({
-                    status = EXIT_REJECTED,
+                    outcome = ExitWith(EXIT_REJECTED),
                     message = error_message(
-                        "the tests leaked memory",
+                        "the tests in ${directory} leaked memory",
                         "Blorp code should not be able to leak; report this with the suite"
                     )
                 })
             else:
                 Err({
-                    status = EXIT_INTERNAL,
+                    outcome = ExitWith(EXIT_INTERNAL),
                     message = error_message(
-                        "the test program ended with status ${status}",
+                        "the test program of ${directory} ended with status ${status}",
                         REPORT_HELP
                     )
                 })
         Signaled(signal):
             if signal == INTERRUPT_SIGNAL:
                 Ok(Interrupted)
-            else if signal == QUIT_SIGNAL:
-                Ok(ExitWith(signal.signal_status()))
             else:
-                Err(crashed(signal))
+                match signal.signal_outcome(EXIT_REJECTED):
+                    StopWith(status): Ok(StopWith(status))
+                    _: Err(crashed(signal, directory))
         -- `blorp test` starts no task, so Cancelled is unreachable here.
         Cancelled:
-            Err(crashed(KILL_SIGNAL))
+            Err(crashed(KILL_SIGNAL, directory))
 
 
+-- The test files of one directory, which become one program.
+private record DirectoryTests {
+    directory: Path,
+    first: String,
+    later: List[String]
+}
+
+
+-- Directories come in the order of their first file, and each keeps the order of its
+-- files.
+private pure func by_directory(files: List[Path]) -> List[DirectoryTests]:
+    var directories: Dict[Path, DirectoryTests] = {}
+
+    for file in files:
+        directory = file.parent()
+
+        tests: DirectoryTests = match directories.get(directory):
+            Some(found): { found | later = found.later.append("${file}") }
+            None: { directory = directory, first = "${file}", later = [] }
+
+        directories = directories.set(directory, tests)
+
+    directories.values()
+
+
+-- As --list shows a test. The description is as source writes it, so that a line break
+-- in it ends no line.
+private pure func list_line(test: ListedTest) -> String:
+    "${test.place} ${debug.to_string(test.description)}"
+
+
+-- A whole line of --list selects its test. Part of one does not, since a number would
+-- then match positions.
+private pure func is_selected(test: ListedTest, filter: Option[String]) -> Bool:
+    match filter:
+        Some(text):
+            "${test.path} \"${test.description}\""
+                .contains(text)
+                .or(test.list_line() == text)
+        None:
+            True
+
+
+-- None when the filter selects none of the directory's tests.
+private func test_directory(request: TestRequest, tests: DirectoryTests) -> Option[RunOutcome]:
+    match tests.first.load_test_program(tests.later, request.library, request.packages):
+        Err(failure):
+            Some(ExitWith(failure.report_load_failure()))
+        Ok(program):
+            selected = program.program
+                .listed_tests()
+                .filter(pure func(test): test.is_selected(request.filter))
+
+            if (
+                selected
+                    .is_empty()
+                    .and(request.filter.is_some())
+            ):
+                None
+            else if request.list_only:
+                for test in selected:
+                    print(test.list_line())
+
+                Some(ExitWith(0))
+            else:
+                numbers = match request.filter:
+                    Some(_): selected.map(pure func(test) -> String: "${test.number}")
+                    None: []
+
+                ended = program.launch_program(
+                    {
+                        command_word = "test",
+                        c_compiler = request.c_compiler,
+                        release = request.release,
+                        memory_diagnostics = True,
+                        arguments = numbers,
+                        -- Not strict, which writes its report even when nothing leaked.
+                        environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
+                    },
+                    pure func(exit: RunExit) -> Result[RunOutcome, CommandFailure]: exit.test_outcome(
+                        tests.directory
+                    )
+                )
+
+                Some(ended)
+
+
+-- The files to test, or the usage message to print. A suite names its tests in an
+-- ordinary constant, whose value only its program knows, so none can be selected.
+private func found_files(request: TestRequest) -> Result[SourceWalk, String]:
+    walk ?= request.roots.walk_sources(request.excluded, is_test_file)
+
+    suite = walk.files.find(
+        pure func(file): file
+            .is_test_file()
+            .not()
+    )
+
+    match (request.list_only.or(request.filter.is_some()), suite):
+        (True, Some(file)):
+            Err(
+                error_message(
+                    "--filter and --list cannot see the tests of ${file}",
+                    "they read `test` declarations in .test.brp files; run a TESTS suite without them"
+                )
+            )
+        _:
+            Ok(walk)
+
+
+private pure func nothing_selected(request: TestRequest, walk: SourceWalk) -> String:
+    match (walk.files, request.filter):
+        ([_, ..._], Some(text)):
+            error_message(
+                "no test matches `${text}`",
+                "list the tests with blorp test --list, and give part of a file name or description, in the same case"
+            )
+        _:
+            searched = request.roots.map(pure func(root) -> String: "${root}")
+
+            error_message(
+                "found no test files in ${searched.join(", ")}",
+                "a test file's name ends in .test.brp, as in prices.test.brp; write one, or pass another path"
+            )
+
+
+-- Every directory is tested, whatever happens to the others. The status is the most
+-- severe one any of them had.
 func test_request(request: TestRequest) -> Int:
-    request.first_suite
-        .load_test_program(request.later_suites, request.library, request.packages)
-        .launch_loaded(
-            {
-                command_word = "test",
-                c_compiler = request.c_compiler,
-                release = request.release,
-                memory_diagnostics = True,
-                arguments = [],
-                -- Not strict, which writes its report even when nothing leaked.
-                environment = { "BLORP_LEAK_CHECK" => Some("quiet") }
-            },
-            test_outcome
-        )
+    match request.found_files():
+        Err(usage):
+            print_error(usage)
+            EXIT_USAGE
+        Ok(walk):
+            var status: Int = walk.report_unreadable()
+            var selected: Bool = False
+
+            for tests in walk.files.by_directory():
+                match request.test_directory(tests):
+                    None:
+                        void
+                    Some(outcome):
+                        selected = True
+                        status = status.max(outcome.command_status())
+
+                        match outcome:
+                            ExitWith(_): void
+                            StopWith(_) | Interrupted: break
+
+            if selected.or(status != 0):
+                status
+            else:
+                print_error(request.nothing_selected(walk))
+                EXIT_REJECTED

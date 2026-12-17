@@ -4,20 +4,35 @@ means for blorp.
 ---
 import:
     bool: and
+    path: Path, to_path
     terminal: RunExit(Exited, Signaled, Cancelled)
     test: TestSuite
     ../../src/common/analysis/load/load:
         LibrarySource(EmbeddedLibrary, LibraryDirectory),
         PackagesSource(EmbeddedPackages, PackagesDirectory, NoPackages)
-    ../../src/common/cli/usage: path_argument
-    ../../src/common/launch/launch: RunOutcome(ExitWith, Interrupted)
-    ../../src/test/test_command: TestRequest, parse_test, test_outcome
+    ../../src/common/launch/launch: CommandFailure, RunOutcome(ExitWith, StopWith, Interrupted)
+    ../../src/test/test_command: parse_test, test_outcome
 
 
--- What `blorp test a.brp` asks for.
-private DEFAULTS: TestRequest = {
-    first_suite = "a.brp",
-    later_suites = [],
+-- What `blorp test` asks for, as `parse_test` reads it, with `roots` and `excluded` as
+-- they are written.
+private record Expected {
+    roots: List[String],
+    excluded: List[String],
+    filter: Option[String],
+    list_only: Bool,
+    c_compiler: Option[String],
+    library: LibrarySource,
+    packages: PackagesSource,
+    release: Bool
+}
+
+
+private DEFAULTS: Expected = {
+    roots = ["."],
+    excluded = [],
+    filter = None,
+    list_only = False,
     c_compiler = None,
     library = EmbeddedLibrary,
     packages = EmbeddedPackages,
@@ -25,74 +40,92 @@ private DEFAULTS: TestRequest = {
 }
 
 
-private pure func rejected(words: List[String], message: String, help: String) -> Bool:
-    words.parse_test() == Err("blorp: error: ${message}\nhelp: ${help}")
+private pure func written(paths: List[Path]) -> List[String]:
+    paths.map(pure func(path) -> String: "${path}")
 
 
-pure func test_one_suite_uses_the_embedded_library_and_a_found_compiler() -> Bool:
-    ["a.brp"].parse_test() == Ok(DEFAULTS)
-
-
-pure func test_suites_keep_their_order() -> Bool:
-    ["a.brp", "c.brp", "b.brp"].parse_test() == Ok({ DEFAULTS | later_suites = ["c.brp", "b.brp"] })
-
-
-pure func test_options_may_stand_before_between_and_after_the_suites() -> Bool:
-    match "gcc".path_argument():
-        Ok(gcc):
-            words = [
-                "--cc",
-                "gcc",
-                "a.brp",
-                "--library-root",
-                "lib",
-                "b.brp",
-                "--release",
-                "--packages-root",
-                "pkgs"
-            ]
-
-            expected: TestRequest = {
-                first_suite = "a.brp",
-                later_suites = ["b.brp"],
-                c_compiler = Some(gcc),
-                library = LibraryDirectory("lib"),
-                packages = PackagesDirectory("pkgs"),
-                release = True
-            }
-
-            words.parse_test() == Ok(expected)
+private pure func reads_as(words: List[String], expected: Expected) -> Bool:
+    match words.parse_test():
+        Ok(request):
+            (
+                {
+                    roots = request.roots.written(),
+                    excluded = request.excluded.written(),
+                    filter = request.filter,
+                    list_only = request.list_only,
+                    c_compiler = request.c_compiler.map(pure func(path) -> String: "${path}"),
+                    library = request.library,
+                    packages = request.packages,
+                    release = request.release
+                }
+                == expected
+            )
         Err(_):
             False
 
 
+private pure func rejected(words: List[String], message: String, help: String) -> Bool:
+    words.parse_test() == Err("blorp: error: ${message}\nhelp: ${help}")
+
+
+pure func test_no_path_searches_the_current_directory() -> Bool:
+    [].reads_as(DEFAULTS)
+
+
+pure func test_paths_keep_their_order_and_are_normalized() -> Bool:
+    ["c.test.brp", "./src/", "a/../b"].reads_as({ DEFAULTS | roots = ["c.test.brp", "src", "b"] })
+
+
+pure func test_options_may_stand_before_between_and_after_the_paths() -> Bool:
+    words = [
+        "--cc",
+        "gcc",
+        "src",
+        "--library-root",
+        "lib",
+        "--exclude",
+        "src/slow",
+        "--filter",
+        "adds",
+        "other",
+        "--release",
+        "--list",
+        "--exclude",
+        "./other/a.test.brp",
+        "--packages-root",
+        "pkgs"
+    ]
+
+    words.reads_as({
+        roots = ["src", "other"],
+        excluded = ["src/slow", "other/a.test.brp"],
+        filter = Some("adds"),
+        list_only = True,
+        c_compiler = Some("gcc"),
+        library = LibraryDirectory("lib"),
+        packages = PackagesDirectory("pkgs"),
+        release = True
+    })
+
+
 pure func test_a_library_root_alone_leaves_no_packages() -> Bool:
-    (
-        ["--library-root", "lib", "a.brp"].parse_test()
-        == Ok({ DEFAULTS | library = LibraryDirectory("lib"), packages = NoPackages })
+    ["--library-root", "lib"].reads_as(
+        { DEFAULTS | library = LibraryDirectory("lib"), packages = NoPackages }
     )
 
 
-pure func test_no_suite_is_a_usage_error() -> Bool:
+pure func test_a_value_after_an_equals_sign_is_explained() -> Bool:
     rejected(
-        ["--release"],
-        "blorp test needs at least one test file",
-        "run blorp test FILE.test.brp, or blorp help test"
-    )
-
-
-pure func test_every_suite_must_be_a_source_file() -> Bool:
-    rejected(
-        ["a.brp", "b.c"],
-        "`b.c` is not a .brp source file",
-        "name a file that ends in .brp and has a name before it, such as main.brp"
+        ["--filter=adds"],
+        "unknown option `--filter=adds` for blorp test",
+        "write a space, not `=`, before an option's value, or run blorp help test to list its options"
     )
 
 
 pure func test_an_unknown_option_is_named() -> Bool:
     rejected(
-        ["a.brp", "--filter", "adds"],
-        "unknown option `--filter` for blorp test",
+        ["src", "--verbose"],
+        "unknown option `--verbose` for blorp test",
         "run blorp help test to list its options"
     )
 
@@ -121,6 +154,17 @@ pure func test_each_option_is_given_once_and_with_its_value() -> Bool:
                 "give `--packages-root` once"
             )
         )
+        .and(rejected(["--filter"], "`--filter` needs a value", "write --filter TEXT"))
+        .and(rejected(["--exclude"], "`--exclude` needs a value", "write --exclude PATH"))
+        .and(rejected(["--exclude", ""], "a path cannot be empty", "write a nonempty path"))
+        .and(
+            rejected(
+                ["--filter", "a", "--filter", "b"],
+                "`--filter` was given twice",
+                "give `--filter` once"
+            )
+        )
+        .and(rejected(["--list", "--list"], "`--list` was given twice", "give `--list` once"))
         .and(
             rejected(
                 ["--release", "--release"],
@@ -130,37 +174,49 @@ pure func test_each_option_is_given_once_and_with_its_value() -> Bool:
         )
 
 
+private pure func outcome(exit: RunExit) -> Option[Result[RunOutcome, CommandFailure]]:
+    match "src/parse".to_path():
+        Ok(directory): Some(exit.test_outcome(directory))
+        Err(_): None
+
+
 pure func test_a_run_with_its_tests_reported_says_nothing_more() -> Bool:
-    (test_outcome(Exited(0)) == Ok(ExitWith(0))).and(test_outcome(Exited(1)) == Ok(ExitWith(1)))
+    (outcome(Exited(0)) == Some(Ok(ExitWith(0)))).and(outcome(Exited(1)) == Some(Ok(ExitWith(1))))
 
 
 pure func test_a_leak_fails_the_run() -> Bool:
     (
-        test_outcome(Exited(99))
-        == Err({
-            status = 1,
-            message = "blorp: error: the tests leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite"
-        })
+        outcome(Exited(99))
+        == Some(
+            Err({
+                outcome = ExitWith(1),
+                message = "blorp: error: the tests in src/parse leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite"
+            })
+        )
     )
 
 
 pure func test_any_other_status_is_a_fault_in_blorp() -> Bool:
     (
-        test_outcome(Exited(2))
-        == Err({
-            status = 4,
-            message = "blorp: error: the test program ended with status 2\nhelp: this is a fault in blorp; report it"
-        })
+        outcome(Exited(2))
+        == Some(
+            Err({
+                outcome = ExitWith(4),
+                message = "blorp: error: the test program of src/parse ended with status 2\nhelp: this is a fault in blorp; report it"
+            })
+        )
     )
 
 
 private pure func crash(signal: Int) -> Bool:
     (
-        test_outcome(Signaled(signal))
-        == Err({
-            status = 1,
-            message = "blorp: error: the tests crashed: signal ${signal}\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
-        })
+        outcome(Signaled(signal))
+        == Some(
+            Err({
+                outcome = ExitWith(1),
+                message = "blorp: error: the tests in src/parse crashed: signal ${signal}\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11"
+            })
+        )
     )
 
 
@@ -170,26 +226,28 @@ pure func test_a_crash_fails_the_run_and_names_the_signal() -> Bool:
 
 -- SIGINT is signal 2, and Ctrl-\ sends SIGQUIT, signal 3.
 pure func test_ctrl_c_and_ctrl_backslash_stop_the_run_and_are_no_crash() -> Bool:
-    (test_outcome(Signaled(2)) == Ok(Interrupted)).and(
-        test_outcome(Signaled(3)) == Ok(ExitWith(131))
+    (outcome(Signaled(2)) == Some(Ok(Interrupted))).and(
+        outcome(Signaled(3)) == Some(Ok(StopWith(131)))
     )
 
 
 TESTS: TestSuite = {
     description = "blorp test",
     tests = [
+        ("no path searches the current directory", test_no_path_searches_the_current_directory),
         (
-            "one suite uses the embedded library and a found compiler",
-            test_one_suite_uses_the_embedded_library_and_a_found_compiler
+            "paths keep their order and are normalized",
+            test_paths_keep_their_order_and_are_normalized
         ),
-        ("suites keep their order", test_suites_keep_their_order),
         (
-            "options may stand before, between and after the suites",
-            test_options_may_stand_before_between_and_after_the_suites
+            "options may stand before, between and after the paths",
+            test_options_may_stand_before_between_and_after_the_paths
         ),
         ("a library root alone leaves no packages", test_a_library_root_alone_leaves_no_packages),
-        ("no suite is a usage error", test_no_suite_is_a_usage_error),
-        ("every suite must be a source file", test_every_suite_must_be_a_source_file),
+        (
+            "a value after an equals sign is explained",
+            test_a_value_after_an_equals_sign_is_explained
+        ),
         ("an unknown option is named", test_an_unknown_option_is_named),
         (
             "each option is given once and with its value",

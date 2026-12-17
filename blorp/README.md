@@ -59,15 +59,18 @@ which ends `blorp` by SIGINT as well. A compile error gives the statuses
 compile or link is 4. The C compiler writes its errors straight to the terminal;
 its warnings about the generated C are off.
 
-`blorp test [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] FILE.test.brp [FILE.test.brp ...]`
-compiles the test files ([Tests](#tests)) into one program, links it as `blorp run`
-does but with memory diagnostics, and runs every test on the terminal. The status
-is 0 when every test passed, and 1 when one failed or crashed, when the program
-leaked memory, or for a compile error. A crash ends the run: `blorp` names the
-signal, and the test that crashed is the first without a result line. Ctrl-C ends
-`blorp` by SIGINT, and Ctrl-\ gives 131. Bad usage is 2, a C compiler that cannot
-start is 3, and C that fails to compile or link, or a status that no test run gives,
-is 4, a fault in `blorp`.
+`blorp test [--filter TEXT] [--list] [--exclude PATH]... [--cc PATH] [--release] [--library-root DIRECTORY] [--packages-root DIRECTORY] [PATH ...]`
+runs the tests of the `.test.brp` files that it is given or finds
+([Choosing tests](#choosing-tests)). The test files of one directory become one
+program, linked as `blorp run` links one but with memory diagnostics. A directory
+that does not compile is reported, and the others still run. The status is 0 when
+every test passed, and 1 when one failed or crashed, when a program leaked memory,
+for a compile error, or when no test was selected. A crash ends its directory's run:
+`blorp` names the signal, and the test that crashed is the first without a result
+line. Bad usage is 2, a path that cannot be read or a C compiler that cannot start is
+3, and C that fails to compile or link, or a status that no test run gives, is 4, a
+fault in `blorp`. With several directories the status is the highest. Ctrl-C ends
+`blorp` by SIGINT, and Ctrl-\ gives 131; both leave out the directories that follow.
 
 `blorp help` and `blorp help COMMAND` print each command's options.
 `--library-root DIRECTORY` compiles against that directory's library instead of the
@@ -2794,6 +2797,25 @@ blorp test prices.test.brp
          right: 3
 ```
 
+#### Choosing tests
+
+```sh
+blorp test                           # every test file below the current directory
+blorp test src --exclude src/slow    # below src, but not below src/slow
+blorp test --filter "nearest cent"   # only the tests that match
+blorp test --list                    # show the tests, and run none
+```
+
+A search skips names that begin with a dot, and symbolic links. `--list` shows each
+test as `FILE:LINE:COLUMN "DESCRIPTION"`, and works with `--filter`.
+
+`--filter` takes part of a file name or description, in the same case. It matches the
+text `FILE "DESCRIPTION"`, so `--filter '"tax is rounded"'`, with the quotes, takes
+one whole description. A whole line copied from `--list` selects that test. A
+directory where no test matches is not checked or linked.
+
+#### Writing tests
+
 `pure test` calls pure functions only, as a `pure func` does. Write `test` for a
 test that needs `allow` or `mock`. Each has a description, a plain string that no
 other test of the file has. Tests run in the order they are written, and one that
@@ -2915,20 +2937,21 @@ TESTS: TestSuite = {
 Its entries are named
 callbacks returning `Bool`, or lambdas that capture nothing; a `TESTS`
 function and an imported `TESTS` are rejected. A lowercase `tests` constant is a naming error that
-says to write `TESTS`. Run one or more suite files, and test files beside them, as one program:
+says to write `TESTS`. No search finds such a file, and `--filter` and `--list` refuse
+one, so name each file to run:
 
 ```sh
 blorp/build/blorp test blorp/test/test_common/test_utils/test_text.brp [MORE_SUITES.brp ...]
 ```
 
-`blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c` writes that
-program's C and stops. The generated entry runs each file's suite with `run_suite_with` (printing suite
+`blorp compile --test-suite SUITE.brp [SUITE.brp ...] -o OUTPUT.c` writes the C of
+one program with all of them, and stops. The generated entry runs each file's suite with `run_suite_with` (printing suite
 output via `write_test_line` inside `allow Console:`) in command-line order and
 exits with `suites_exit_status`: 0 when no case failed, otherwise 1. Test
 callbacks start default-deny and enclose any impure operations they need in their
 own `allow` blocks. Callbacks may be pure or impure. They run in registration order
-and continue after a failure, and an empty suite passes. A path may appear
-only once, and a `private TESTS` constant is accepted only in the first file.
+and continue after a failure, and an empty suite passes. `--test-suite` takes a path
+only once, and a `private TESTS` constant is accepted only in a program's first file.
 
 ### Mocking functions in tests (`mock`)
 

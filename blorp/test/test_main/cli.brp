@@ -49,7 +49,7 @@ private OVERVIEW: String =
     |commands:
     |  compile  write the C for a program
     |  run      compile a program, link it and run it
-    |  test     compile test suites, link them and run their tests
+    |  test     find test files and run their tests
     |  format   put source files in the canonical layout
     |  lsp      serve the Language Server Protocol to an editor
     |  help     show this overview, or the help of one command
@@ -577,7 +577,7 @@ private func format_rejects_a_file_that_is_not_a_source(
     expect_output(
         output,
         "",
-        "blorp: error: `${path}` is not a .brp source file or a directory\nhelp: pass .brp files and directories to blorp format\n"
+        "blorp: error: `${path}` is not a .brp source file or a directory\nhelp: pass .brp files and directories\n"
     )
 
 
@@ -758,7 +758,7 @@ private func exclude_names_a_path_outside_the_roots(
     _ ?= expect_output(
         output,
         "",
-        "blorp: error: the excluded path `${outside}` is not inside any path being formatted\nhelp: exclude a file or directory below one of the paths to format, or add a path that contains it\n"
+        "blorp: error: the excluded path `${outside}` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
     )
 
     contents_are("${root}/a.brp", UNFORMATTED)
@@ -779,7 +779,7 @@ private func exclude_outside_the_default_root_is_a_usage_error(
     expect_output(
         output,
         "",
-        "blorp: error: the excluded path `../x` is not inside any path being formatted\nhelp: exclude a file or directory below one of the paths to format, or add a path that contains it\n"
+        "blorp: error: the excluded path `../x` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
     )
 
 
@@ -799,7 +799,7 @@ private func exclude_beyond_a_parent_root_is_a_usage_error(
     expect_output(
         output,
         "",
-        "blorp: error: the excluded path `../../x` is not inside any path being formatted\nhelp: exclude a file or directory below one of the paths to format, or add a path that contains it\n"
+        "blorp: error: the excluded path `../../x` is not inside any path being searched\nhelp: exclude a file or directory below one of those paths, or add a path that contains it\n"
     )
 
 
@@ -2564,17 +2564,17 @@ private func test_exits_1_when_a_test_fails(
     )
 
 
--- The file's path is shown as the command line wrote it, and a suite of today
--- runs beside it.
+-- The file's path is shown without its `./`, and a suite of today runs beside it.
 private func test_runs_the_tests_of_a_test_file(
     compiler: String,
     work_directory: String
 ) -> Result[Void, String]:
     prefix = "${work_directory}/cli_test_asserts"
-    file = "${work_directory}/./cli_test_asserts.test.brp"
+    file = prefix + ".test.brp"
     _ ?= written(file, ASSERTS)
     _ ?= written(prefix + "_suite.brp", SUITE_ONE)
-    output ?= run_tests(compiler, prefix, [file, prefix + "_suite.brp"], EXIT_REJECTED)
+    dotted = "${work_directory}/./cli_test_asserts.test.brp"
+    output ?= run_tests(compiler, prefix, [dotted, prefix + "_suite.brp"], EXIT_REJECTED)
     asserts = ASSERTS_OUTPUT.replace("FILE", file)
 
     expect_output(
@@ -2709,7 +2709,7 @@ private func test_names_the_signal_of_a_crash(
     expect_output(
         output,
         "\n>> deep Tests\n  [PASS] passes\n",
-        "blorp: error: the tests crashed: signal 11\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11\n"
+        "blorp: error: the tests in ${work_directory} crashed: signal 11\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11\n"
     )
 
 
@@ -2824,7 +2824,7 @@ private func test_fails_when_the_program_leaks(
     expect_output(
         output,
         "",
-        "checked: quiet\nblorp: error: the tests leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite\n"
+        "checked: quiet\nblorp: error: the tests in ${work_directory} leaked memory\nhelp: Blorp code should not be able to leak; report this with the suite\n"
     )
 
 
@@ -2842,8 +2842,301 @@ private func test_reports_a_status_no_suite_gives_as_a_fault_in_blorp(
     expect_output(
         output,
         "",
-        "blorp: error: the test program ended with status 7\nhelp: this is a fault in blorp; report it\n"
+        "blorp: error: the test program of ${work_directory} ended with status 7\nhelp: this is a fault in blorp; report it\n"
     )
+
+
+private ADDS: String = "test \"adds\":\n    assert 1 + 1 == 2\n"
+
+
+private ADDS_TWO_AND_THREE: String =
+    |pure test "adds two":
+    |    assert 1 + 1 == 2
+    |
+    |
+    |pure test "adds three":
+    |    assert 1 + 2 == 3
+    |
+
+
+-- Two directories with test files, among files that no search for tests opens.
+private func build_test_tree(root: String) -> Result[Void, String]:
+    _ ?= make_directories("${root}/.hidden")
+    _ ?= make_directories("${root}/sub")
+    _ ?= written("${root}/b.test.brp", ADDS_TWO_AND_THREE)
+    _ ?= written("${root}/a.test.brp", ADDS)
+    _ ?= written("${root}/a.brp", UNPARSABLE)
+    _ ?= written("${root}/.hidden/h.test.brp", UNPARSABLE)
+    written("${root}/sub/c.test.brp", ADDS)
+
+
+-- A C compiler that links, and adds a line to the file `PATH.links` beside itself.
+private func counting_c_compiler(prefix: String) -> Result[String, String]:
+    scripted_c_compiler(prefix, "echo linked >> \"$0.links\"\nexec cc \"$@\"\n")
+
+
+private func test_runs_each_directory_as_one_program(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_tree"
+    _ ?= build_test_tree(root)
+    counting ?= counting_c_compiler(root)
+    output ?= run_tests(compiler, root, ["--cc", counting, root, "${root}/a.test.brp"], 0)
+
+    _ ?= expect_output(
+        output,
+        "\n>> ${root}/a.test.brp\n  [PASS] adds\n\n>> ${root}/b.test.brp\n  [PASS] adds two\n  [PASS] adds three\n\n>> ${root}/sub/c.test.brp\n  [PASS] adds\n",
+        ""
+    )
+
+    contents_are(counting + ".links", "linked\nlinked\n")
+
+
+private func test_searches_the_current_directory(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_current"
+    _ ?= build_test_tree(root)
+
+    output ?= run(
+        "/bin/sh",
+        [
+            "-c",
+            "compiler=$(cd \"$(dirname \"$2\")\" && pwd)/$(basename \"$2\"); library=$(cd \"$3\" && pwd); cd \"$1\" && exec \"$compiler\" test --library-root \"$library\" --exclude sub",
+            "sh",
+            root,
+            compiler,
+            LIBRARY_ROOT
+        ],
+        root,
+        0
+    )
+
+    expect_output(
+        output,
+        "\n>> a.test.brp\n  [PASS] adds\n\n>> b.test.brp\n  [PASS] adds two\n  [PASS] adds three\n",
+        ""
+    )
+
+
+private func test_goes_on_after_a_directory_that_does_not_compile(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_broken_directory"
+    _ ?= make_directories("${root}/broken")
+    _ ?= make_directories("${root}/sound")
+    _ ?= written("${root}/broken/a.test.brp", UNPARSABLE)
+    _ ?= written("${root}/sound/b.test.brp", ADDS)
+    output ?= run_tests(compiler, root, [root], EXIT_REJECTED)
+
+    expect_output(
+        output,
+        "\n>> ${root}/sound/b.test.brp\n  [PASS] adds\n",
+        "${root}/broken/a.test.brp${UNPARSABLE_DIAGNOSTIC}"
+    )
+
+
+-- A test fails in the first directory, the second crashes, and the third passes.
+private func test_goes_on_after_a_failure_and_a_crash(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_failing_directories"
+    _ ?= make_directories("${root}/a")
+    _ ?= make_directories("${root}/b")
+    _ ?= make_directories("${root}/c")
+    _ ?= written("${root}/a/a.test.brp", "test \"fails\":\n    assert 1 == 2\n")
+    _ ?= written("${root}/b/b.brp", OVERFLOWING_SUITE)
+    _ ?= written("${root}/c/c.test.brp", ADDS)
+
+    output ?= run_tests(
+        compiler,
+        root,
+        ["${root}/a", "${root}/b/b.brp", "${root}/c"],
+        EXIT_REJECTED
+    )
+
+    expect_output(
+        output,
+        "\n>> ${root}/a/a.test.brp\n  [FAIL] fails\n         ${root}/a/a.test.brp:2:5: assert 1 == 2\n         left:  1\n         right: 2\n\n>> deep Tests\n  [PASS] passes\n\n>> ${root}/c/c.test.brp\n  [PASS] adds\n",
+        "blorp: error: the tests in ${root}/b crashed: signal 11\nhelp: look at the first test without a [PASS] or [FAIL] line; a stack overflow ends by signal 11\n"
+    )
+
+
+private func test_goes_on_after_a_path_that_is_not_there(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_missing"
+    file = prefix + ".test.brp"
+    _ ?= written(file, ADDS)
+    missing = prefix + "_other.test.brp"
+    output ?= run_tests(compiler, prefix, [missing, file], EXIT_PATH)
+
+    expect_output(
+        output,
+        "\n>> ${file}\n  [PASS] adds\n",
+        "blorp: error: could not read ${missing}: no such file\nhelp: check that the path exists and can be read\n"
+    )
+
+
+-- The text may be part of a description, with its quotes all of one, part of a file
+-- name, or a line of --list. Part of such a line is none of these.
+private func test_filter_runs_the_tests_it_matches(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_filter"
+    _ ?= build_test_tree(root)
+    counting ?= counting_c_compiler(root)
+
+    part ?= run_tests(compiler, root, ["--cc", counting, "--filter", "adds th", root], 0)
+    _ ?= expect_output(part, "\n>> ${root}/b.test.brp\n  [PASS] adds three\n", "")
+    _ ?= contents_are(counting + ".links", "linked\n")
+
+    whole ?= run_tests(compiler, root + "_whole", ["--filter", "\"adds\"", root], 0)
+
+    _ ?= expect_output(
+        whole,
+        "\n>> ${root}/a.test.brp\n  [PASS] adds\n\n>> ${root}/sub/c.test.brp\n  [PASS] adds\n",
+        ""
+    )
+
+    file ?= run_tests(compiler, root + "_file", ["--filter", "sub/c.test.brp", root], 0)
+    _ ?= expect_output(file, "\n>> ${root}/sub/c.test.brp\n  [PASS] adds\n", "")
+
+    listed = "${root}/b.test.brp:5:1 \"adds three\""
+    line ?= run_tests(compiler, root + "_line", ["--filter", listed, root], 0)
+    _ ?= expect_output(line, "\n>> ${root}/b.test.brp\n  [PASS] adds three\n", "")
+
+    position ?= run_tests(compiler, root + "_position", ["--filter", ":5:1", root], EXIT_REJECTED)
+    expect(position.stdout, "", "stdout")
+
+
+private func test_fails_when_it_selects_no_test(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_none"
+    _ ?= build_test_tree(root)
+    filtered ?= run_tests(compiler, root, ["--filter", "subtracts", root], EXIT_REJECTED)
+
+    _ ?= expect_output(
+        filtered,
+        "",
+        "blorp: error: no test matches `subtracts`\nhelp: list the tests with blorp test --list, and give part of a file name or description, in the same case\n"
+    )
+
+    empty ?= run_tests(compiler, root + "_empty", ["${root}/.hidden/..hidden"], EXIT_PATH)
+
+    _ ?= expect_output(
+        empty,
+        "",
+        "blorp: error: could not read ${root}/.hidden/..hidden: no such file\nhelp: check that the path exists and can be read\n"
+    )
+
+    _ ?= make_directories("${root}/empty")
+    _ ?= written("${root}/empty/a.brp", FORMATTED)
+    found ?= run_tests(compiler, root + "_found", ["${root}/empty"], EXIT_REJECTED)
+
+    expect_output(
+        found,
+        "",
+        "blorp: error: found no test files in ${root}/empty\nhelp: a test file's name ends in .test.brp, as in prices.test.brp; write one, or pass another path\n"
+    )
+
+
+-- The C compiler cannot run, and none is needed.
+private func test_list_shows_the_tests_and_runs_none(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_list"
+    _ ?= build_test_tree(root)
+    options = ["--cc", "/nonexistent/cc", "--list"]
+    all ?= run_tests(compiler, root, options.append(root), 0)
+
+    _ ?= expect_output(
+        all,
+        "${root}/a.test.brp:1:1 \"adds\"\n${root}/b.test.brp:1:1 \"adds two\"\n${root}/b.test.brp:5:1 \"adds three\"\n${root}/sub/c.test.brp:1:1 \"adds\"\n",
+        ""
+    )
+
+    some ?= run_tests(compiler, root + "_some", options.concat(["--filter", "three", root]), 0)
+    _ ?= expect_output(some, "${root}/b.test.brp:5:1 \"adds three\"\n", "")
+    odd = root + "_odd.test.brp"
+    _ ?= written(odd, "test \"two\\nlines\":\n    assert True\n")
+    quoted ?= run_tests(compiler, root + "_odd", ["--list", odd], 0)
+    expect_output(quoted, "${odd}:1:1 \"two\\nlines\"\n", "")
+
+
+private func test_selects_no_tests_in_a_suite(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    prefix = "${work_directory}/cli_test_select_suite"
+    _ ?= written(prefix + ".test.brp", ADDS)
+    _ ?= written(prefix + "_suite.brp", SUITE_ONE)
+
+    output ?= run_tests(
+        compiler,
+        prefix,
+        ["--list", prefix + ".test.brp", prefix + "_suite.brp"],
+        EXIT_USAGE
+    )
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: --filter and --list cannot see the tests of ${prefix}_suite.brp\nhelp: they read `test` declarations in .test.brp files; run a TESTS suite without them\n"
+    )
+
+
+private func test_stops_at_once_without_a_c_compiler(
+    compiler: String,
+    work_directory: String
+) -> Result[Void, String]:
+    root = "${work_directory}/cli_test_tree_no_compiler"
+    _ ?= build_test_tree(root)
+    output ?= run_tests(compiler, root, ["--cc", "/nonexistent/cc", root], EXIT_PATH)
+
+    expect_output(
+        output,
+        "",
+        "blorp: error: could not run the C compiler /nonexistent/cc: no such file\nhelp: install a C compiler, or name one with blorp test --cc PATH\n"
+    )
+
+
+-- Ctrl-\ sends SIGQUIT, which signals.c stops ignoring: the suites may run as the
+-- background jobs of a shell, which start with it ignored.
+private func test_quit_stops_the_directories_that_follow(
+    compiler: String,
+    c_compiler: CCompiler,
+    work_directory: String
+) -> Result[Void, String]:
+    name = "cli_test_quit"
+    root = "${work_directory}/${name}"
+    _ ?= build_test_tree(root)
+
+    substituting ?= substituting_c_compiler(
+        root,
+        "echo started >> '${root}.started'\nkill -s QUIT $$\n"
+    )
+
+    output ?= run_in_a_group_of_its_own(compiler, c_compiler, work_directory, name, [
+        "test",
+        "--library-root",
+        LIBRARY_ROOT,
+        "--cc",
+        substituting,
+        root
+    ])
+
+    _ ?= expect_output(output, "exit 131\n", "")
+    contents_are(root + ".started", "started\n")
 
 
 private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
@@ -2853,10 +3146,13 @@ private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
 ) -> Result[Void, String]:
     name = "cli_test_interrupted"
     prefix = "${work_directory}/${name}"
-    _ ?= written(prefix + ".brp", SUITE_ONE)
+    _ ?= build_test_tree(prefix)
 
     -- As the terminal does on Ctrl-C: to blorp's process group, which blorp leads.
-    substituting ?= substituting_c_compiler(prefix, "kill -s INT -- \"-$PPID\"\nexec sleep 30\n")
+    substituting ?= substituting_c_compiler(
+        prefix,
+        "echo started >> '${prefix}.started'\nkill -s INT -- \"-$PPID\"\nexec sleep 30\n"
+    )
 
     output ?= run_in_a_group_of_its_own(compiler, c_compiler, work_directory, name, [
         "test",
@@ -2864,10 +3160,11 @@ private func test_interrupted_ends_by_sigint_and_leaves_nothing_behind(
         LIBRARY_ROOT,
         "--cc",
         substituting,
-        prefix + ".brp"
+        prefix
     ])
 
     _ ?= expect_output(output, "signal 2\n", "")
+    _ ?= contents_are(prefix + ".started", "started\n")
     recorded ?= read_file(substituting + ".directory")
     directory_is_gone(recorded)
 
@@ -3411,6 +3708,62 @@ pure func suite(compiler: String, c_compiler: CCompiler, work_directory: String)
                 func(): reported(
                     test_reports_a_status_no_suite_gives_as_a_fault_in_blorp(
                         compiler,
+                        work_directory
+                    )
+                )
+            ),
+            (
+                "test runs each directory as one program",
+                func(): reported(test_runs_each_directory_as_one_program(compiler, work_directory))
+            ),
+            (
+                "test searches the current directory",
+                func(): reported(test_searches_the_current_directory(compiler, work_directory))
+            ),
+            (
+                "test goes on after a directory that does not compile",
+                func(): reported(
+                    test_goes_on_after_a_directory_that_does_not_compile(compiler, work_directory)
+                )
+            ),
+            (
+                "test goes on after a failure and a crash",
+                func(): reported(
+                    test_goes_on_after_a_failure_and_a_crash(compiler, work_directory)
+                )
+            ),
+            (
+                "test goes on after a path that is not there",
+                func(): reported(
+                    test_goes_on_after_a_path_that_is_not_there(compiler, work_directory)
+                )
+            ),
+            (
+                "test --filter runs the tests it matches",
+                func(): reported(test_filter_runs_the_tests_it_matches(compiler, work_directory))
+            ),
+            (
+                "test fails when it selects no test",
+                func(): reported(test_fails_when_it_selects_no_test(compiler, work_directory))
+            ),
+            (
+                "test --list shows the tests and runs none",
+                func(): reported(test_list_shows_the_tests_and_runs_none(compiler, work_directory))
+            ),
+            (
+                "test selects no tests in a suite",
+                func(): reported(test_selects_no_tests_in_a_suite(compiler, work_directory))
+            ),
+            (
+                "test stops at once without a C compiler",
+                func(): reported(test_stops_at_once_without_a_c_compiler(compiler, work_directory))
+            ),
+            (
+                "test stops at Ctrl-backslash",
+                func(): reported(
+                    test_quit_stops_the_directories_that_follow(
+                        compiler,
+                        c_compiler,
                         work_directory
                     )
                 )
