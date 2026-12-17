@@ -1773,9 +1773,9 @@ section 6.5.1); the reader returns them as read.
 an HTTP/1.1 response to the request an `Exchange` describes: the request's head, whether
 its content was read (`body_read`), and whether the server is closing (`closing`). The
 server sends the bytes, and closes the connection when `keeps_connection(exchange)`
-is False. `now` is the current time, or None: the library has no wall clock yet, so
-a server passes None until it has one, and then no `date` is written (RFC 9110,
-section 6.6.1: a server without a clock must not).
+is False. `now` is the current time, written as the `date` field, or None for a
+server without a clock, which must not write one (RFC 9110, section 6.6.1).
+`http_server` passes the system's wall clock.
 
 ```blorp
 import:
@@ -1989,6 +1989,10 @@ function runs on each connection; it reads each request whole with `network/http
 calls `answer` once per request, writes the response, and keeps the connection
 open for the next request when HTTP allows, including a pipelined one.
 
+**Not yet for untrusted clients:** serve only clients you trust, such as on
+loopback, until a review that attacks the server has passed. A hostile client may
+cost the server more time and memory than its settings suggest.
+
 ```blorp
 import:
     bytes: String methods
@@ -2047,7 +2051,8 @@ second signal ends it at once.
   has read a whole request still gets its answer, with `connection: close`, and
   one waiting for a request, or partway through one, is closed with no answer.
   The branch returns once every handler has.
-- **Responses carry no `date`** until the program has a wall clock.
+- **Every final response carries a `date`,** refusals included: the system's wall
+  clock as the response is written. `100 Continue` has none.
 - **`answer` may be impure,** and runs on the same core as every other connection's:
   a long computation stalls them all, so give heavy pure work to `parallel` or a pure
   task. The handler reads the clock, so the program allows `Clock` as well as

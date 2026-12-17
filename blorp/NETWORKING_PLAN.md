@@ -11,8 +11,10 @@ answered a proposal for receive helpers ("Reviews"). N1 and N2 are done
 ("Landings"). `serve` and `serve_at` came early, with admission by `limit`
 only, and were rebuilt on 5g's callback path ("N3, early", now N3a). N5's
 HTTP server followed, all but the response's `date` ("N5's results"), and
-then N4's `wait_for_termination` ("N4's results"). Next: N3b, the rest of
-N3, which waits for 5k's designation of `serve` (NW4 (a)).
+then N4's `wait_for_termination` ("N4's results"). Revision 6 brings the
+rest up to date with what has landed since, and N5b added the response's
+`date` with it ("N5b's results"). Next: N3b, the rest of N3; then a review
+that attacks the server ("Landings", "Order").
 - **Revision 1** was reviewed once for soundness and once for ergonomics.
 - **Soundness:** 3 blockers, all taken:
   - a client could abort the server through an `accept` error;
@@ -42,13 +44,32 @@ N3, which waits for 5k's designation of `serve` (NW4 (a)).
   and rewrites §2's receive loop with `break`. It declines the public
   fold and the generic driver. One review: 0 blockers, 3 should-fixes and
   4 nits, all taken ("Reviews").
+- **Revision 6** (2026-12-17, the coordinator, at Keith's request) brings
+  N3b and the date up to date with what has landed:
+  - **5k designated only the terminal's reads** (`FIBERS_PLAN.md`, "5k
+    Soundness Addendum"), so N3b designates `serve` itself, with an
+    addendum to 5k's proof (§4). `http_handler` becomes a pure function,
+    so that 5k's purity condition admits it as `serve`'s argument.
+  - **Two serves on one listener** in one `first:` need no exclusion, by
+    that proof. 5k's notes asked N3 for one, so NW8 asked Keith, who chose
+    (a) on 2026-12-17: no exclusion.
+  - **The reserve** counts the name lookups and certificate checks that
+    the HTTP client added, each capped at 256 threads (§6).
+  - **The date needs no public wall clock.** Certificate checking added a
+    private one inside `network/` (§7, N5b).
+  - **N3b's line ceilings** are set ("Landings"), and the lines on TLS,
+    DNS and the client are brought up to date. `NEXT.md` also records the
+    client's misleading hint for a reply whose head is too large.
+  - **One soundness review** (Opus): 0 blockers, 6 should-fixes and 5
+    nits, all taken ("Reviews").
 
 This plan owns the networking domain of
 [`LIBRARY_DOMAINS_PLAN.md`](LIBRARY_DOMAINS_PLAN.md) (step 5, "Networking").
 It works within that plan's decisions:
 - **LD2:** sockets are runtime natives in `system_job`, and every wait
   stays under the scheduler;
-- **LD3:** no TLS;
+- **LD3:** no TLS. `HTTP_CLIENT_PLAN.md`'s HC1 and `TLS_PLAN.md` amended
+  it for the client, which speaks TLS 1.3; a server still has none;
 - **LD4 (a):** a `first:` branch may be one call on a lent resource, and
   accepted connections fan out through a library function;
 - **LD7:** the legacy's algorithms are ported, and its OS boundary is
@@ -78,7 +99,7 @@ plan is for:
 | bound a slow client | `first:` and cancellation arrive in 5e. A send cannot be a `first:` branch, because its loss leaves bytes sent. |
 | hold many idle connections | Each waiting read holds a blocking helper thread until landing 8. This macOS host caps a process at 8,192 threads (`kern.num_taskthreads`), and a helper that cannot start aborts the program (`blorp_blocking_fail` in `runtime/blocking.brp`). |
 | stop on SIGTERM | SIGTERM kills the process. Draining on SIGTERM is only proposed (domains plan, "The map"). |
-| write `Date` | There is no wall clock yet (domains plan, step 3), so the writer gets `None`. |
+| write `Date` | There is no wall clock yet (domains plan, step 3), so the writer gets `None`. Superseded: certificate checking added one inside `network/` (§7, N5b). |
 
 ## Background
 
@@ -565,9 +586,10 @@ decision 12). Check reads `handler`'s permissions at the call, as 5g's
      connection to this server.
    - Connections wait meanwhile in the kernel's backlog, which is the
      back-pressure.
-3. **Accept.** It submits one accept job. On a descriptor, it starts a
-   fiber that runs `each(socket)` as a child of `serve`'s scope, and
-   counts it live. If that fiber cannot be made (§6), it closes the
+3. **Accept.** It accepts on its own fiber: the listener is nonblocking,
+   and only an empty listener waits, through a cancellable job that polls
+   for it (N3a). On a descriptor, it starts a fiber that runs
+   `each(socket)` as a child of `serve`'s scope, and counts it live. If that fiber cannot be made (§6), it closes the
    connection, and admission sleeps as for ENOMEM below. It does not
    abort.
 4. **Accept's errors.** The listening socket is nonblocking, and Linux's
@@ -589,11 +611,12 @@ decision 12). Check reads `handler`'s permissions at the call, as 5g's
      are confirmed by N3's test, not assumed.
 
    A test injects each errno through a hook the suite defines.
-5. **Cancellation.** The accept job is withdrawn or cancelled, and a
-   backoff sleep in progress ends. A descriptor the accept returned anyway
-   is closed, with no handler. Every live handler is a
-   child of `serve`'s scope, so each continues cancelled. `serve` returns
-   when the last one ends.
+5. **Cancellation.** The cancel ends the listener's wait and a backoff
+   sleep in progress. The acceptor asks whether it is cancelled before
+   each accept, with no switch between, so it accepts nothing after the
+   cancel (`TCP_ACCEPT_RUNTIME`). Every live handler is a child of
+   `serve`'s scope, so each continues cancelled. `serve` returns when the
+   last one ends.
 
 **Why the socket crosses as plain data.** Only the library sees it, since
 `Socket` is private. `lend` turns it into a `Connection` in the handler's
@@ -641,10 +664,12 @@ func check_echo(listener: Listener) -> Result[Void, ListenError]:
             Ok(void)
 ```
 
-**Why this needs 5k.** `listener.serve(...)` is a call on a lent resource
-inside a `first:` branch, so it needs LD4 (a)'s rule, which 5k brings.
-5k's rule is that a losing call consumes nothing from its resource. Under
-NW4 (a), 5k's addendum admits `serve` on a stated bar:
+**Why this needs 5k's rule.** `listener.serve(...)` is a call on a lent
+resource inside a `first:` branch, so it needs LD4 (a)'s rule, which 5k
+brought: a losing call consumes nothing from its resource. 5k designated
+only `terminal.read_input` and `keys.read_events`, and left `serve` to N3
+(`FIBERS_PLAN.md`, "5k Soundness Addendum", 1). So under NW4 (a), N3b
+designates `serve` itself, on a stated bar:
 - connections still in the kernel's backlog are untouched;
 - each connection `serve` accepted was either served by a handler that
   ended before the branch did, or closed unserved.
@@ -655,6 +680,103 @@ involved, and check infers nothing from a body. HTTP tests pass
 `http_handler(...)` to `serve`, so `serve` is the only designated
 function. The goal program uses `serve_at`, an ordinary call, and needs
 none of this.
+
+#### N3b's addendum to 5k (revision 6)
+
+**1. Designation.** `load` designates `network/tcp.brp` by its library
+path, as it designates `terminal.brp` and `keys.brp` (`designate_homes`),
+and only as a library module, so a program's own `./network/tcp.brp`
+never qualifies. `check`'s `race_safe_resource_functions` adds that
+module's public free function `serve` beside `read_input` and
+`read_events`. Every other `tcp` function stays refused in a branch:
+`receive`, `send`, `finish_sending`, `discard_input`, `local_port` and the
+peer reads. `serve_at` needs no designation, since it opens its own
+listener.
+
+**2. 5k's six conditions apply unchanged.** Three of them shape how a
+program serves in a branch:
+- **One resource call** (4b). The port is read before `first:`, as the
+  example above does: `local_port` in the branch would be a second call.
+- **Pure surroundings** (5). `limit` and `handler` must be pure
+  expressions, and a function value is one. `http_handler` is a `func`
+  today, so `listener.serve(4, http_handler(settings, answer))` would be
+  refused. It only builds a closure, so N3b makes it a `pure func`. A pure
+  function may return an impure callable it builds: probed on 2026-12-17,
+  a `pure func` that returns `func(count: Int) -> Void: print(...)`
+  compiles, and the closure prints when called.
+- **No resource in the handler** (2). A handler that captures one is
+  refused as a nested capture, so §3's diagnostic is for `serve_at` and
+  for `serve` outside `first:`.
+
+**3. Decision 6's three obligations, for `serve`.**
+- **The lender outlives every branch.** A `Listener` comes only from a
+  `with_listener` scope, which closes it after its scoped body returns.
+  `first:` joins every branch before it returns, and a cancelled `serve`
+  returns only after its last handler has ended (§3, step 5). So no
+  accept, and no handler, outlives the listener.
+- **No unsynchronized access to one resource.** A `Listener` holds only
+  its descriptor. Unlike the terminal, whose input buffer console
+  admission guards, it has no state in user space. Each `serve` keeps
+  its acceptor's state (its live count, its limit and its backoff) to
+  itself. The process-wide count and the admission queue (§6) live on
+  the carrier and change only there. The kernel orders the accepts on one
+  descriptor, so each connection reaches exactly one acceptor. So two
+  serves on one listener, in two branches, are safe without an
+  exclusion: each serves the connections it accepts. A losing acceptor
+  gets EAGAIN from the accept and waits again. Keith chose this, NW8 (a).
+- **A losing call leaves only what the bar allows.** When its branch
+  loses, the cancel reaches the acceptor and every handler (§3, step 5).
+  The acceptor asks whether it is cancelled before each accept, with no
+  switch between, so it accepts nothing after the cancel (§3, step 5).
+  Connections still in the backlog stay there for the listener's next
+  user. Each connection accepted before the cancel has its handler, or is
+  closed unserved because its fiber could not be made (§3, step 3). A
+  running handler ends as a cancelled task: an HTTP handler answers the
+  request it has read with `connection: close` (§7).
+- **No window after the call returns.** `serve` returns only when
+  cancelled, so its branch never wins by returning, and 5k's condition on
+  yields after a designated call cannot arise.
+
+**4. Diagnostics.** 5k's help for a refused call names the designated
+functions, and gives the reason that they can be cancelled "without losing
+input or leaving an effect". That reason does not fit `serve`, whose
+handlers' answers are effects, though each is whole. So the help becomes:
+
+> `only terminal.read_input, keys.read_events and tcp.serve can stop when
+> another branch wins without losing input; call one of them directly in
+> first:, or use <name> before or after first:`
+
+5k's tests that assert the old help change with it. The other messages
+stay as 5k wrote them. Under NW8 (b), a second branch that calls `serve`
+is refused with:
+
+> `serve is called in two branches of this first:` / `serve in one branch,
+> and raise its limit for more connections at once, or give each listener
+> serve_at in a branch of its own`
+
+**Docs that change with N3b** (rule 13): `README.md`'s `first:` section and
+`grammar.ebnf`'s note on `first:`, which list the designated calls;
+`serve`'s docstring in `network/tcp.brp`, which says to race `serve_at`;
+and `standard_library/README.md`'s server section, for the ceiling and the
+reserve.
+
+**5. Tests.**
+- **Admitted:** `serve` as a direct, method and module-aliased call; with
+  `http_handler(...)` as its argument; and, under NW8 (a), two branches
+  serving one listener, and two serving two listeners beside
+  `wait_for_termination`. Under NW8 (b) both are refused cases, with
+  (b)'s message.
+- **Refused,** each with its exact message, help and span: `local_port`,
+  `receive` and `send` in a branch; `serve` beside a second resource call;
+  `serve` in a loop; an impure function that makes the handler, as the
+  argument; a handler that captures the listener; a program's own
+  `./network/tcp.brp`.
+- **E2e:** the echo and HTTP servers on a free port, raced against their
+  clients. Under NW8 (a), two serves on one listener: each client is
+  served once, both serves end on the cancel, and no descriptor is left
+  open.
+- **Bites:** with `serve` out of the table, the admitted cases fail; with
+  `http_handler` impure, the HTTP case does not compile.
 
 **`wait_for_termination`** (N4, NW2) goes in a new module, `termination.brp`,
 and needs `Process`. `process.brp` is out, since `src` imports it and a new
@@ -829,10 +951,32 @@ threads term was within two connections of its failure, so any reserve
 above two lands below it. 128 is a chosen margin, not a measured one. It
 covers the threads the program starts after the first `serve`, which no
 term can see:
-- an accept wait for each listener, and the termination wait, each a
+- an accept wait for each serve, and the termination wait, each a
   helper while it waits;
 - console reads, and the blocking jobs a handler starts itself, such as a
-  file read, each a helper while it runs.
+  file read, each a helper while it runs;
+- a handler's own outgoing connections, such as an HTTP client's fetch:
+  each holds what a served connection holds while it connects and
+  receives.
+
+**Capped helpers are added to the reserve** (revision 6). The HTTP client
+brought two kinds of thread that the runtime caps itself, each at 256:
+name lookups (`dns.brp`'s `BLORP_DNS_LOOKUPS_MOST`, abandoned lookups
+included) and, on macOS, certificate checks (`tls.brp`'s
+`BLORP_TLS_JUDGINGS_MOST`). Each holds a thread and its waiter's pipe, and
+on Linux a lookup's stack and guard are two mappings. Either cap exceeds
+the reserve, and neither is tied to a connection the ceiling counts: an
+abandoned lookup outlives the fetch that started it. So a server whose
+handlers fetch could meet N2's soft fail below the ceiling. To prevent
+that, when emit selects a capped kind's fragment, each term's limit is
+reduced by what that kind can hold before it is divided: 256 threads and
+512 descriptors for each kind, and 512 mappings for lookups on Linux. On
+macOS, a program that serves and fetches has a ceiling of about 7,550,
+where it would be 8,062, since any program that imports the client emits
+the certificate check. A program that does neither keeps the formula
+above. Outgoing connections have no cap, so they share the 128; past it, a
+fetch fails softly with `OutOfResources`, and the README says so beside
+`limit`.
 
 Sends need none of it. A send job takes an idle helper, and a
 connection's helper is idle once its receive has returned. Under load,
@@ -917,7 +1061,7 @@ DEFAULT_SERVER_SETTINGS: ServerSettings = {
 The handler that serves HTTP/1.1 on each connection, calling `answer` once per
 request. Pass it to `serve_at` or `serve`.
 ---
-func http_handler(settings: ServerSettings, answer: (Request) -> Response) -> (Connection) -> Void:
+pure func http_handler(settings: ServerSettings, answer: (Request) -> Response) -> (Connection) -> Void:
     func(connection: Connection) -> Void: exchange(connection, settings, answer)
 ```
 
@@ -951,14 +1095,14 @@ function. The probe compiles and runs a function that returns a
      and closes.
 2. **`Expect: 100-continue`.** A `Length` framing over
    `limits.body_bytes` is answered 413 at once, before any 100. Otherwise,
-   when `expects_continue` is set, it sends `write_continue()`.
+   when `expects_continue` is set, it sends `CONTINUE_RESPONSE`.
 3. **The body.** It reads parts until `End`, within what is left of the
    same deadline, appending each in place: `Bytes` is its own builder when uniquely owned
    (`BYTES_PLAN.md`, B2). `Limits.body_bytes` bounds the whole.
 4. **The answer.** It calls `answer(Request { head, body, peer })`, and
    sends `write_response` with `Exchange { head, body_read = True, closing
-   = cancelled() }`, within `send_timeout`. The time is `None` until the
-   wall clock lands.
+   = cancelled() }`, within `send_timeout`. The time is the wall clock's
+   (N5b, below).
 5. **The next request.** If `keeps_connection` holds, it keeps the bytes
    after this request, which may be a pipelined one, and goes back to
    step 1. Otherwise it closes.
@@ -1061,6 +1205,51 @@ README says so.
 **`simulate`.** Servers are not run under `simulate`: there `elapsed()` is
 virtual, but a socket's wait is real.
 
+**The date (N5b, revision 6).** RFC 9110, section 6.6.1, says an origin
+server with a clock must send `date` in its 2xx, 3xx and 4xx responses.
+Certificate checking added the clock N5 waited for: a native,
+`clock.unix_seconds`, under `Clock`. It is kept inside `network/`, since
+the compiler imports `time.brp` and a native there would wait for a seed
+rotation. `_tls.brp` reads it privately today. N5b moves that reading to a
+private module that both use:
+
+```blorp
+-- The wall clock, for the protocols in network/. It is not in `time`, which the
+-- compiler imports: a native there has to wait for a seed that knows it.
+import:
+    _base: Int, Result(Ok, Err)
+    _native_errors: fault
+    time: Instant, from_unix_seconds
+
+
+---
+The moment now, by the system's wall clock.
+---
+func now() -> Instant:
+    match native_unix_seconds():
+        Ok(count): from_unix_seconds(count)
+        Err(_): fault("the runtime could not read the date, which never fails")
+
+
+private func native_unix_seconds() -> Result[Int, Int]:
+    builtin("clock.unix_seconds", Clock)
+```
+
+`respond` writes `write_response(response, state, Some(now()))`, and
+`refuse` writes `write_rejection(rejection, Some(now()))`, so a refusal's
+4xx carries one too. Serving already needs `Clock`. The fault arm cannot
+be reached, since the native runs in place and calls `time(NULL)`. A clock
+set past the calendar's ends is clamped by `date_at`, so the field keeps
+its four-digit year. N5b reports allocations per kept-alive `GET` before
+and after. A public wall clock in `time` stays its own change, with its
+seed rotation.
+
+**Docs that change with N5b:** `standard_library/README.md`, where
+`write_response` says a server passes `None`, and the server section's "no
+`date`" line; and `respond`'s comment in `http_server.brp`. N5b also adds
+to the server section that the server is not yet for untrusted clients,
+until the review under "Order" passes.
+
 ### 8. What the README must teach
 
 - **The goal program,** and the free-port test shape.
@@ -1076,7 +1265,8 @@ virtual, but a socket's wait is real.
 - **Draining,** including the request cut off mid-upload.
 - **Ctrl-C and SIGTERM** both drain, and a second signal ends the process.
 - **The ceiling and memory beside `limit`:** `connection_ceiling()`, the
-  worst-case request memory, and keeping handlers light.
+  worst-case request memory, keeping handlers light, and that a handler's
+  own fetches come out of the reserve.
 - **One core,** with the `parallel` advice.
 - **No shared state** until channels.
 
@@ -1539,9 +1729,10 @@ typing rules.
 | N1 | `network/ip_address.brp` | nothing | +330 (+400) | +450 (+550) |
 | N2 | TCP natives; `network/tcp.brp`'s scopes, `receive`, `send`, `finish_sending`, `discard_input` and ports; the writability wait; network jobs that fail softly, with the submit's undo; `Network` made live | SN1 | +1,150 (+1,350) | +1,100 (+1,750) |
 | N3a | `serve` and `serve_at`, early: the `tcp.accept_each` native on 5g's `FiberEach` path; the peer natives; admission by `limit` only; accept's errors and the drain ("N3, early") | N2, 5g | +587 (actual) | +1,156 (actual) |
-| N3b | the rest of N3, as "N3, early" lists it as owed: `connection_ceiling` and the ceiling; the fallible fiber create and scope start; the capture diagnostic; the free-port tests | 5k's designation of `serve`, under NW4 (a) | set from its own estimate before it starts | set likewise |
+| N3b | the rest of N3, as "N3, early" lists it as owed: `connection_ceiling` and the ceiling, with the capped helpers in the reserve (§6); the fallible fiber create and scope start; the capture diagnostic; `serve`'s designation and a pure `http_handler` (§4's addendum); the free-port tests | N3a; 5k's rule, landed | +450 (+700) | +1,150 (+1,700) |
 | N4 | `termination.brp`, with one signal handler shared with the terminal | 5e; N3 for its e2e test | +200 (+250) | +300 (+380) |
 | N5 | `network/http_server.brp` and the README's server | N3, N4 | +450 (+550) | +1,000 (+1,200) |
+| N5b | the response's `date`, through `network/_clock.brp` (§7) | N5 | +20 (+40); +10 (actual) | +40 (+80); +39 (actual) |
 | 8 | readiness I/O, only if NW7 says so | SN1, N3 | `CONCURRENCY_PLAN.md`'s own | |
 
 **N3 is split** (coordinator correction, 2026-12-11). N3 became N3a, which is
@@ -1550,8 +1741,27 @@ server soon), N3 came before 5g, so it first built its own callback path, at
 +606 production and +1,012 tests. Once 5g landed, N3a was rebuilt on 5g's
 `FiberEach` path (2026-12-14), at +587 production and +1,156 tests against
 `76464a6e0`, under ceilings of +606 and +1,060, the second corrected below.
-N3's estimates were +780 and +950 (ceilings +940 and +1,150). N3b's ceilings
-are set from its own estimate before it starts.
+N3's estimates were +780 and +950 (ceilings +940 and +1,150).
+
+**N3b's estimate** (revision 6). It comes from sketches, not compiled code,
+so passing a ceiling stops the landing for a growth audit.
+- **Production, +450 (ceiling +700):** the ceiling's terms on macOS and
+  Linux, in the runtime's C, +220; admission across serves, its count and
+  queue, +60; the fallible fiber create and scope start, +45; the capture
+  diagnostic, +45; `serve`'s designation and its help, +40;
+  `connection_ceiling` and the capped helpers' share, +30. NW8 (b) would
+  add about +25 for its message. 5k's production sketch grew by 55% once
+  written (+400 to +621), so the ceiling allows the same.
+- **Tests, +1,150 (ceiling +1,700):** the designation's checker cases,
+  about 16 with exact message, help and span, +350; each ceiling term and
+  the reserve from injected readings, in direct C, +250; the free-port e2e
+  servers, +150; admission across serves, +120; the fallible create, +100;
+  the capture diagnostic, +60; a cancelled connect and receive, +60; two
+  serves on one listener, +60. 5k's tests grew by 81%, but a pty harness
+  N3b does not need was part of that, so the ceiling allows about half.
+- **Docs** (the READMEs, `grammar.ebnf` and this plan) are not counted.
+- **Cost:** N2 to N4's, below. Programs that do not call `serve` emit the
+  C they emit today.
 
 **Ceilings.** The line ceilings come from uncompiled sketches. Under
 AGENTS.md, passing one stops the landing for a growth audit.
@@ -1578,8 +1788,17 @@ whose native goes through the same phases.
 - **N1** can land at any time, beside landing 5.
 - **N2** needs SN1, and nothing that has not landed: `Cancellable` bodies
   exist, though nothing cancels them before 5f.
-- **N3a** needs N2 and 5g. **N3b** waits for 5k's designation of `serve`,
-  since its free-port tests race a lent listener (NW4 (a)); 5e2 has landed.
+- **N3a** needs N2 and 5g. **N3b** needs nothing that has not landed:
+  5k's rule is on `main` (`5f21337a4`), and N3b adds `serve` to it (§4).
+  Keith chose NW8 (a), so it has no exclusion and no (b) message.
+- **N5b** is done ("N5b's results").
+- **Before untrusted clients,** once N3b and N5b have landed, a review
+  attacks `http_server` through `serve`, as HTTP client landing 4's review
+  attacked the client. Its brief carries what that review found: work that
+  reads again what has arrived at every arrival (trailer fields, interim
+  responses), clients that send slowly, and memory per connection at the
+  limits. Until it passes, the README says the server is not for untrusted
+  clients; N5b added that line.
 - **N4** waits for 5e, and for N3 only for its e2e test.
 
 **No seed rotation.** `src` imports none of `ip_address`, `tcp`,
@@ -1623,6 +1842,33 @@ importers:
   allocations per request for a kept-alive `GET` on loopback. It measures
   them with a C load generator written for the test fixtures, since no
   third-party tool is used.
+
+**N5b's results** (2026-12-17): the response's `date`, on `ff965b13f`.
+- **The clock:** `network/_clock.brp`'s `now` is the reading `_tls.brp`
+  kept privately, moved as §7 sketches, and `_tls.brp` imports it.
+  `respond` passes `Some(now())` to `write_response`, and `refuse` passes
+  it to `write_rejection`. `100 Continue` stays a constant with no date,
+  as RFC 9110 allows. Programs change nothing: serving already needed
+  `Clock`.
+- **The test:** `http_clients.c` requires every final reply of every
+  check, the 413, the 400 and the closing server's answer included, to
+  carry a `date` that is, byte for byte, the C library's IMF-fixdate of a
+  second from 5 s before the client read it to then. Before the
+  change it failed with `get: expected a date; got none`.
+- **The permissions audit** lists `now` under `Clock`, so 61 public
+  functions of the library need a permission.
+- **Allocations per kept-alive `GET`:** 122 before and 133 after (+11,
+  +9%), all released. The fixture was built with `-O2
+  -DBLORP_MEMORY_DIAGNOSTICS=1` and sent 1, 101 and 201 `GET`s over one
+  loopback connection by curl, by hand; the differences between runs
+  give the same figure at both sizes.
+- **Compiling the fixture** takes 733,108 allocations before and 735,077
+  after (+0.27%), under its ceiling of 808,045.
+- **Lines:** +10 production (estimate +20, ceiling +40) and +39 tests
+  (estimate +40, ceiling +80).
+- **Docs:** `standard_library/README.md`'s `write_response` paragraph and
+  the server section's `date` line, and the warning that the server is not
+  yet for untrusted clients.
 
 **N5's results** (2026-12-11, rebuilt on N3a on 2026-12-14):
 `network/http_server.brp`, all of N5 but the response's `date`.
@@ -2038,8 +2284,8 @@ inventory, `AcceptEachJob`, whose pieces call the callback through the same
   - the fallible fiber create and scope start: a handler fiber that
     cannot be made aborts today;
   - the capture diagnostic (§3, "Its diagnostic must change");
-  - the free-port tests that race `serve` on a lent listener in `first:`
-    (§4, 5k);
+  - the free-port tests that race `serve` on a lent listener in `first:`,
+    with `serve`'s designation and a pure `http_handler` (§4's addendum);
   - a test that a cancelled task's connect and receive end `Cancelled`
     through their submit's cancel ("Before N3").
 - **Lines,** against `76464a6e0`: production +587 (the compiler +188, the
@@ -2139,7 +2385,9 @@ also run TSan.
   - a handler fiber that cannot be made, by `mmap` and by the guard's
     `mprotect`, closes its connection while `serve` goes on;
   - no descriptor leaks after `serve` returns;
-  - the capture diagnostic's exact message, help and span.
+  - the capture diagnostic's exact message, help and span;
+  - `serve`'s designation, as §4's addendum lists (revision 6);
+  - the reserve with and without each capped helper's fragment.
 - **N4:**
   - SIGTERM and SIGINT each end the wait;
   - a second signal ends the process, so its status is a signal;
@@ -2245,6 +2493,20 @@ also run TSan.
   - **(c)** Only for a user's named workload, the concurrency plan's rule.
   - **Recommended:** (a). The numbers are a starting point, which SN1's
     results may revise.
+- **NW8. Two serves on one listener in one `first:`** (revision 6). 5k's
+  notes asked N3 for "mutual-exclusion enforcement for `Listener`, since
+  `serve` is not serialized by console admission" (`FIBERS_PLAN.md`, 5k
+  addendum, 1).
+  - **(a)** Admit it, on §4's proof: a listener has no state in user
+    space, each serve's state is its own, and the kernel hands each
+    connection to one acceptor.
+  - **(b)** Refuse a second branch that calls `serve` in one `first:`,
+    whatever it serves. Two lent listeners could then not be served at
+    once; two `serve_at` calls still could.
+  - A rule by name would not be sound: a function given one listener as
+    two parameters would serve it twice under two names.
+  - **Recommended:** (a).
+  - **Keith, 2026-12-17:** "Allow it (a)".
 
 ## Risks and unknowns
 
@@ -2264,36 +2526,40 @@ also run TSan.
 - **The submit's undo** (§6) changes a path that every fiber program's
   blocking jobs take, though only `tcp` jobs use the undo. N2 gets TSan
   and the race test for it.
-- **5k's addendum** is not yet written. NW4 (a) asks it to admit `serve`
-  by path.
+- **N3b's addendum** (§4) extends 5k's proof to `serve`. It changes what
+  check admits, so it gets its own soundness review.
 - **Linux mappings.** About 32,700 live fibers (4b) can be reached before
   the thread limit, so the ceiling counts mappings.
-- **No TLS** (LD3). A server runs behind a proxy that ends TLS.
+- **No TLS for servers.** The client speaks TLS 1.3 (`TLS_PLAN.md`); a
+  server runs behind a proxy that ends TLS.
 
 ## Not in this plan
 
 Each comes later, on a named need:
-- **DNS and connecting by name.** `getaddrinfo` cannot be cancelled, so a
-  `first:` timeout around it would wait for it to return. It needs a job
-  that its waiter can abandon, a question for its own plan.
+- **DNS and connecting by name:** done by `HTTP_CLIENT_PLAN.md`'s
+  `network/dns`, a lookup on a thread its waiter can leave (HC2).
 - **UDP,** for games.
-- **The HTTP client,** with its own brief, after DNS.
+- **The HTTP client:** done, `HTTP_CLIENT_PLAN.md`, with HTTPS by
+  `TLS_PLAN.md` and `CERTIFICATES_PLAN.md`.
 - **Streaming and chunked bodies,** as lent resources.
 - **WebSockets.** `sha1` and `base64` already cover the handshake.
 - **A public receive helper:** a fold over received bytes, or a driver for
   a parser that reads a value a part at a time. It waits for a second
-  protocol reader, such as the HTTP client's response reader. Its step
+  protocol reader, such as the HTTP client's response reader. That reader
+  came, and the loop both share is the private `network/_reading.brp`; a
+  public helper still waits for a named need. Its step
   would follow `fold_lines`, `scoped (t, Bytes) -> Result[t, e]`, so that
   it can capture the connection and send. Its endings would keep
   `Received`'s names (revision 5, "Reviews").
-- HTTP/2, TLS, `SO_REUSEPORT`, Unix domain sockets, and several carriers
-  (landing 7).
+- HTTP/2, TLS for servers, `SO_REUSEPORT`, Unix domain sockets, and
+  several carriers (landing 7).
 
 ## Acceptance criteria
 
 - [x] A second soundness round checked the three blocker fixes, and its
       findings are taken (revision 3).
-- [x] Keith's answers to NW1 to NW7 are recorded under "Decisions".
+- [x] Keith's answers to NW1 to NW7 are recorded under "Decisions", and
+      NW8's (2026-12-17).
 - [x] SN1's results are recorded, with the ceiling's formula and NW7's
       outcome under each reading of its memory threshold.
 - [x] Keith says which reading NW7's memory threshold meant: a cost per
@@ -2476,6 +2742,35 @@ and a deadline lost across receives.
   kept, not shown unchanged; `CutOff` replaces a name shared with
   `Received`; one status bullet was rewrapped.
 
+**Review of revision 6** (2026-12-17, Opus, soundness; 0 blockers, 6
+should-fixes, 5 nits, all taken). It confirmed against the code that a
+program's own `./network/tcp.brp` cannot be designated, that every way for
+a listener to reach a branch other than a direct call is refused, that a
+pure `http_handler` compiles and an impure one is refused by condition 5,
+that the by-name exclusion would not be sound, and that two acceptors on
+one listener are safe in the runtime. It also checked §6's arithmetic and
+N5b's signatures.
+- **The proof cited an accept after the cancel** that the runtime cannot
+  make: it asks whether it is cancelled before each accept. §3's steps 3
+  and 5 still described N3a's discarded accept job. Both now state what
+  `TCP_ACCEPT_RUNTIME` does.
+- **NW8 (b)** lacked its message, cost and effect on the tests; (a) lacked
+  an e2e case. Both added.
+- **Docs that change with the code** were not named. Each landing now
+  names them.
+- **The ceilings** misread 5k's growth (+55% production, +81% tests).
+  They are now +700 and +1,700, and the checker estimate is +350.
+- **NW8 is a precondition of N3b,** and the server's warning, which
+  neither README carried, lands with N5b.
+- **Nits:** the help gives a reason that fits `serve`, and the change to
+  5k's asserted text is named; §6's wording (each serve, any program that
+  fetches, the formula above, why the caps are subtracted); `_clock.brp`'s
+  imports; the Problem table's `Date` row; the `NEXT.md` client note.
+- **Kept:** the help still lists every designated call whatever the
+  resource, as 5k's does, so a misused `Connection` is also pointed at
+  `tcp.serve`. A help per resource type would be new machinery for one
+  line.
+
 ## Decisions
 
 **Keith, 2026-12-09:** "Approve as recommended": NW1 to NW7, each as
@@ -2514,3 +2809,7 @@ and a deadline lost across receives.
     before N5. The throughput finding ("SN1 results") stays on record as
     the case for revisiting NW7 if busy servers with thousands of
     connections matter sooner.
+
+**Keith, 2026-12-17:** "Allow it (a)": NW8 (a). Two branches of one
+`first:` may serve the same lent listener, with no exclusion, on §4's
+proof. N3b's tests are the (a) cases, and it has no (b) message.

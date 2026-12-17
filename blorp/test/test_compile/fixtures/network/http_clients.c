@@ -16,6 +16,8 @@
  *   closing       once the server reports that it is answering a request for SLOW_PATH, SIGTERM cancels its serve,
  *                 and that request is answered with `connection: close`, and the connection closes.
  *
+ * Every final reply, in every check, must carry a `date` field that is this machine's time as it was sent.
+ *
  * Then it requires that the server returns 0, and copies whatever else the server writes to standard error to its own,
  * for the e2e case to check: nothing, or a strict run's leak report. It prints one line per check and exits 0, or
  * writes what went wrong to standard error and exits CLIENTS_FAILED.
@@ -49,7 +51,12 @@ enum {
     RECEIVE_TIMEOUT_SECONDS = 5,
     /* A byte of content a write, with this pause between them, so the server sees each one alone. */
     BYTE_PAUSE_NANOSECONDS = 5 * 1000 * 1000,
-    CLEAN_CLOSES = 3
+    CLEAN_CLOSES = 3,
+    /* An IMF-fixdate is 29 characters, as `Sun, 06 Nov 1994 08:49:37 GMT`. */
+    DATE_MOST = 64,
+    /* How much older than the client's clock a reply's date may be: the time from the server writing the reply to
+       the client reading its head, which takes milliseconds, and is far below this on any machine the tests run on. */
+    DATE_SLACK_SECONDS = 5
 };
 
 /* The server's limit on content is 64 bytes: this is the length that is over it. */
@@ -152,7 +159,35 @@ static size_t declared_length(const char *head, const char *end) {
     const char *const field = find_text(head, end, name);
     return field == NULL ? 0 : (size_t)strtoul(field + sizeof name - 1, NULL, 10);
 }
-/* Takes the next reply from `reader`, reading as much as it needs. An interim reply (1xx) has no content. */
+/* Copies the value of the `date` field in the head from `head` to the `\r\n\r\n` at `end` to `value`: 1 when there is
+   one, 0 when there is none. */
+static int date_value(const char *head, const char *end, char *value, size_t most, const char *check) {
+    static const char name[] = "\r\ndate: ";
+    const char *const field = find_text(head, end, name);
+    if (field == NULL) return 0;
+    const char *const start = field + sizeof name - 1;
+    /* The field ends at a line end, at `end` itself when it is the last one. */
+    const size_t length = (size_t)((const char *)memchr(start, '\r', (size_t)(end - start) + 1) - start);
+    if (length >= most) fail_expecting(check, "a short date", "a long one");
+    memcpy(value, start, length);
+    value[length] = '\0';
+    return 1;
+}
+/* Whether `value` is the IMF-fixdate (RFC 9110, section 5.6.7) of a second from DATE_SLACK_SECONDS before `now` to
+   `now`, byte for byte as the C library writes one in the C locale. The server wrote it before the reply arrived, by
+   the same clock, so it is no later than `now`. */
+static int is_recent_date(const char *value, time_t now) {
+    for (time_t second = now - DATE_SLACK_SECONDS; second <= now; second++) {
+        struct tm parts;
+        char written[DATE_MOST];
+        if (gmtime_r(&second, &parts) == NULL) fail("gmtime_r");
+        if (strftime(written, sizeof written, "%a, %d %b %Y %H:%M:%S GMT", &parts) == 0) fail("strftime");
+        if (strcmp(written, value) == 0) return 1;
+    }
+    return 0;
+}
+/* Takes the next reply from `reader`, reading as much as it needs. An interim reply (1xx) has no content. A final
+   reply must carry the date it was sent (RFC 9110, section 6.6.1). */
 static void take_reply(struct reader *reader, struct reply *reply, const char *check) {
     const char *end;
     while ((end = header_end(reader)) == NULL)
@@ -167,6 +202,11 @@ static void take_reply(struct reader *reader, struct reply *reply, const char *c
     reply->closing = find_text(reader->bytes, end + 2, CLOSING_FIELD) != NULL;
     const int interim = strncmp(reply->status, "HTTP/1.1 1", 10) == 0;
     reply->content_length = interim ? 0 : declared_length(reader->bytes, end);
+    if (!interim) {
+        char date[DATE_MOST];
+        if (!date_value(reader->bytes, end, date, sizeof date, check)) fail_expecting(check, "a date", "none");
+        if (!is_recent_date(date, time(NULL))) fail_expecting(check, "the date it was sent", date);
+    }
     if (reply->content_length >= sizeof reply->content) fail_expecting(check, "short content", "long content");
     const size_t reply_length = head_length + reply->content_length;
     while (reader->held < reply_length)

@@ -439,7 +439,8 @@ done.
     - blocking and cancellable operations, such as sockets, are runtime
       natives, and prompt platform interfaces were `foreign func` adapters
       (LD2; first-party devices amended to core Blorp builtins by C5);
-    - no TLS for now (LD3);
+    - no TLS for now (LD3), since amended for the HTTP client, which speaks
+      TLS 1.3 (`HTTP_CLIENT_PLAN.md`'s HC1, `TLS_PLAN.md`);
     - a `first:` branch may be one call on a lent resource, and accepted
       connections fan out through a library function (LD4);
     - audio is pushed into a ring buffer that a C-owned device thread
@@ -546,9 +547,19 @@ done.
     SIGTERM and SIGINT that composes with the terminal's ("Add termination:
     wait_for_termination for SIGTERM and SIGINT", 2026-12-14). The HTTP e2e
     server now drains on SIGTERM (the plan's N4 record).
+  - **Revision 6** (2026-12-17) brings N3b and the date up to date. 5k
+    designated only the terminal's reads, so N3b designates `serve` itself,
+    with an addendum to 5k's proof. The reserve counts the client's name
+    lookups and certificate checks, and the date uses the private wall clock
+    that certificate checking added (N5b). Keith chose NW8 (a) on 2026-12-17:
+    two serves on one listener in one `first:` are allowed.
+  - **N5b done:** every final response carries the wall clock's `date`, through
+    `network/_clock.brp`, which certificate checking shares. The README says the
+    server is not yet for untrusted clients (the plan's N5b record).
   - **Next:** N3b: `connection_ceiling` and the ceiling, the fallible fiber
-    create, the capture diagnostic, and the free-port tests, which wait for
-    5k's designation of `serve` (NW4 (a)); and the rest of N5, the date.
+    create, the capture diagnostic, `serve`'s designation, and the free-port
+    tests. Nothing it needs is unlanded. Then a review that attacks the
+    server, before it is called fit for untrusted clients.
 
 - **An HTTP client:** [`HTTP_CLIENT_PLAN.md`](HTTP_CLIENT_PLAN.md).
   - **Status:** approved by Keith on 2026-12-14, HC1 to HC6 as recommended. It
@@ -565,8 +576,10 @@ done.
     stage 1 of [`TLS_PLAN.md`](TLS_PLAN.md), TLS 1.3 in Blorp, with macOS as the judge
     of certificates; and stage 2, [`CERTIFICATES_PLAN.md`](CERTIFICATES_PLAN.md), with
     Blorp as the judge on Linux.
-  - **Next:** stage 3, AES and P-256. Left from landing 4: `MANIFEST_PERMISSIONS_PLAN.md`'s
-    four corrections, whichever of the two lands second.
+  - **Next:** stage 3, AES and P-256, which needs a plan of its own. Left from landing 4:
+    `MANIFEST_PERMISSIONS_PLAN.md`'s four corrections, whichever of the two lands second;
+    and the refusal of a reply whose head passes the client's 64 KiB, which tells the
+    program to raise `header_section_bytes`, a limit the client does not offer.
 
 - **Bytes and `binary`:** [`BYTES_PLAN.md`](BYTES_PLAN.md), the library
   plan's foundation 2.
