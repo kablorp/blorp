@@ -217,8 +217,9 @@ done.
     2026-12-14 to 2026-12-16. Landings 1, Ctrl-C while `blorp run` links, 2,
     `blorp test FILE...` for today's suites, 3, role checks through
     `is_user_code`, 4, test files with `test` and `assert`, 5, `assert` in nested
-    statements, and 6, refusing `?=` in a `test`, are done; landing 10, `test func`
-    with `?=` for any `Result` or `Option`, is next.
+    statements, 6, refusing `?=` in a `test`, and 10, `test func` with `?=` for any
+    `Result` or `Option`, are done; landing 7, finding the test files of a folder, is
+    next.
   - **Later:** binary capture after `Bytes`, and `run` with streaming.
 - **Language server (`blorp lsp`):** [`LSP_PLAN.md`](LSP_PLAN.md).
   - **Status:** the plan was written and revised on 2026-11-10 (name uses

@@ -1,6 +1,7 @@
 ---
 The language server on an open test file: it analyses, its tests are in no list
-of names or hover, and completion works inside one.
+of names or hover, and completion works inside one. And on an open module with a
+`test func`, which only test code is offered.
 ---
 import:
     test: TestSuite
@@ -25,7 +26,7 @@ import:
         probe_outcome,
         probed_completion
     ../support/mock_fs: empty_fs, load_program_with_sources_in_fs
-    ../support/text_search: find_text, replace_first
+    ../support/text_search: find_text, has_text, replace_first
 
 
 private ROOT: String = "/work/billing.test.brp"
@@ -45,22 +46,75 @@ private TEXT: String =
     |
 
 
+-- A module of an application, where `HELPER_HOLE` and `SEND_HOLE` stand in a
+-- `test func` and in an ordinary function.
+private MODULE: String = "/work/billing.brp"
+
+-- What the module and a test file import as `stock`.
+private STOCK: String = "/work/stock.brp"
+
+
+private STOCK_TEXT: String =
+    |pure func count() -> Int:
+    |    1
+    |
+    |pure test func counted() -> Int:
+    |    count()
+    |
+
+
+private IMPORT_STOCK: String =
+    |import:
+    |    ./stock as stock
+    |
+    |
+
+
+private HELPER_HOLE: String = "<in a helper>"
+
+private SEND_HOLE: String = "<in send>"
+
+
+private MODULE_TEXT: String =
+    |record Order {
+    |    quantity: Int
+    |}
+    |
+    |func send(order: Order) -> Int:
+    |    <in send>
+    |    order.quantity
+    |
+    |test func sent_quietly(order: Order) -> Int:
+    |    <in a helper>
+    |    mock send = pure func(_) -> Int: 42:
+    |        order.send()
+    |
+    |pure test func sample() -> Order:
+    |    { quantity = 1 }
+    |
+
+
 private func opened(
+    path: String,
     text: String,
     hole: Option[CompletionHole]
 ) -> Result[LoadedProgram, SourceLoadFailure]:
     load_program_with_sources_in_fs(
         empty_fs(),
-        ROOT,
+        path,
         EmbeddedLibrary,
         EmbeddedPackages,
-        [{ path = ROOT, contents = text }],
+        [{ path = path, contents = text }, { path = STOCK, contents = STOCK_TEXT }],
         hole
     )
 
 
 private func analysis_of(text: String) -> Option[Analysis]:
-    match opened(text, None):
+    ROOT.analysis_at(text)
+
+
+private func analysis_at(path: String, text: String) -> Option[Analysis]:
+    match opened(path, text, None):
         Ok(loaded):
             loaded.program
                 .analyze()
@@ -70,6 +124,10 @@ private func analysis_of(text: String) -> Option[Analysis]:
 
 
 private func labels(marked: String, cached: Option[Analysis]) -> List[String]:
+    ROOT.labels_at(marked, cached)
+
+
+private func labels_at(path: String, marked: String, cached: Option[Analysis]) -> List[String]:
     text = marked.replace_first(CURSOR, "")
     offset = find_text(marked, CURSOR, 0).get_or(0)
 
@@ -79,7 +137,7 @@ private func labels(marked: String, cached: Option[Analysis]) -> List[String]:
         Answered(None):
             []
         Probing(site):
-            probed = opened(text, Some(site.probe_hole()))
+            probed = opened(path, text, Some(site.probe_hole()))
             probed_completion(site, probe_outcome(probed), cached).items
 
     items.map(pure func(item: Offered) -> String: item.label)
@@ -172,11 +230,9 @@ private func test_completion_after_testing_offers_its_checks() -> Bool:
         )
 
 
--- The description is where a test's made-up name is declared.
-private func test_hovering_shows_functions_and_no_test() -> Bool:
-    whole = TEXT.replace_first("    ${CURSOR}\n", "")
-
-    match whole.analysis_of():
+-- What hovering shows of each function, those that `path` declares first.
+private func hovers(path: String, text: String) -> List[String]:
+    match path.analysis_at(text):
         Some(analysis):
             var shown: List[String] = []
 
@@ -184,18 +240,114 @@ private func test_hovering_shows_functions_and_no_test() -> Bool:
                 match referent:
                     FunctionReferent(id):
                         match analysis.function_hover(id):
-                            Some(PureFunctionHover(name)): shown = shown.append(name)
-                            Some(UnreachedImpureHover(name)): shown = shown.append(name)
-                            Some(ImpureFunctionHover(name, _)): shown = shown.append(name)
-                            None: void
+                            Some(PureFunctionHover(declared)):
+                                shown = shown.append("pure ${declared}")
+                            Some(UnreachedImpureHover(declared)):
+                                shown = shown.append(declared)
+                            Some(ImpureFunctionHover(declared, _)):
+                                shown = shown.append(declared)
+                            None:
+                                void
                     _:
                         void
 
             shown
-                .contains("double")
-                .and(shown.shows_no_test())
         None:
-            False
+            []
+
+
+-- The description is where a test's made-up name is declared.
+private func test_hovering_shows_functions_and_no_test() -> Bool:
+    shown = hovers(ROOT, TEXT.replace_first("    ${CURSOR}\n", ""))
+
+    shown
+        .contains("pure func double")
+        .and(
+            shown
+                .any(pure func(declared: String): declared.has_text("<"))
+                .not()
+        )
+
+
+private pure func without_holes(text: String) -> String:
+    text
+        .replace_first("    ${SEND_HOLE}\n", "")
+        .replace_first("    ${HELPER_HOLE}\n", "")
+
+
+-- Its body is checked, though no application has it.
+private func test_hovering_in_a_module_tells_a_test_func() -> Bool:
+    expected = ["func send", "test func sent_quietly", "pure test func sample"]
+    hovers(MODULE, MODULE_TEXT.without_holes()).slice(0, expected.length()) == expected
+
+
+private func offered_at(hole: String, written: String) -> List[String]:
+    MODULE.labels_at(
+        MODULE_TEXT
+            .replace_first(hole, written + CURSOR)
+            .without_holes(),
+        None
+    )
+
+
+private func test_completion_offers_a_test_func_only_to_test_code() -> Bool:
+    to_helper = offered_at(HELPER_HOLE, "")
+    to_send = offered_at(SEND_HOLE, "")
+    helper_members = offered_at(HELPER_HOLE, "order.")
+    send_members = offered_at(SEND_HOLE, "order.")
+
+    ["sample", "sent_quietly", "mock", "send"]
+        .all(pure func(name: String): to_helper.contains(name))
+        .and(to_send.contains("send"))
+        .and(
+            ["sample", "sent_quietly", "mock"]
+                .any(pure func(name: String): to_send.contains(name))
+                .not()
+        )
+        .and(helper_members.contains("sent_quietly"))
+        .and(send_members.contains("send"))
+        .and(
+            send_members
+                .contains("sent_quietly")
+                .not()
+        )
+
+
+-- An alias's names come from the last analysis, which cannot say what is around the
+-- cursor, so a file that is not a test file is offered no `test func` there.
+private func test_completion_after_an_alias_offers_a_test_func_in_a_test_file() -> Bool:
+    test_file = IMPORT_STOCK + TEXT.replace_first("    ${CURSOR}\n", "")
+    module = IMPORT_STOCK + MODULE_TEXT.without_holes()
+
+    in_test = ROOT.labels_at(
+        test_file.replace_first("assert two", "assert stock.${CURSOR}"),
+        ROOT.analysis_at(test_file)
+    )
+
+    in_send = MODULE.labels_at(
+        module.replace_first("    order.quantity", "    stock.${CURSOR}"),
+        MODULE.analysis_at(module)
+    )
+
+    (in_test == ["count", "counted"]).and(in_send == ["count"])
+
+
+private func test_completion_from_the_last_analysis_offers_no_test_func() -> Bool:
+    module = MODULE_TEXT.without_holes()
+    broken = "${module}\nfunc broken() -> Missing:\n    1\n"
+
+    found = MODULE.labels_at(
+        broken.replace_first("    order.quantity", "    ${CURSOR}"),
+        MODULE.analysis_at(module)
+    )
+
+    found
+        .contains("send")
+        .and(
+            found
+                .contains("sample")
+                .not()
+        )
 
 
 TESTS: TestSuite = {
@@ -222,6 +374,19 @@ TESTS: TestSuite = {
             "completion after testing offers its checks",
             test_completion_after_testing_offers_its_checks
         ),
-        ("hovering shows functions and no test", test_hovering_shows_functions_and_no_test)
+        ("hovering shows functions and no test", test_hovering_shows_functions_and_no_test),
+        ("hovering in a module tells a `test func`", test_hovering_in_a_module_tells_a_test_func),
+        (
+            "completion offers a `test func` only to test code",
+            test_completion_offers_a_test_func_only_to_test_code
+        ),
+        (
+            "completion after an alias offers a `test func` in a test file",
+            test_completion_after_an_alias_offers_a_test_func_in_a_test_file
+        ),
+        (
+            "completion from the last analysis offers no `test func`",
+            test_completion_from_the_last_analysis_offers_no_test_func
+        )
     ]
 }

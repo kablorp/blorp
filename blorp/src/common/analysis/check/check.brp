@@ -10,7 +10,7 @@ import:
     ../../syntax/names: NameTable, is_synthesized_name, name_id, name_spelling
     ../../syntax/source:
         ModuleId,
-        ModuleKind(LibraryModule),
+        ModuleKind(LibraryModule, TestModule),
         is_user_code,
         module_number,
         ROOT_MODULE_ID,
@@ -34,7 +34,7 @@ import:
         internal_error,
         or_internal_error
     ../assemble:
-        CompilationMode(ApplicationBuild, TestSuiteBuild),
+        CompilationMode(TestSuiteBuild),
         ParsedBuiltinDeclaration,
         ParsedContents,
         ParsedProgram,
@@ -352,6 +352,7 @@ private record AnalysisContents {
     -- Every module's scope, shared: the names each module can write, which an
     -- editor offers.
     namespace: Namespace,
+    root_is_test_file: Bool,
     -- The program's one spelling table, shared. It spells the namespace's
     -- names, and lexes an editor's text to the same ids.
     names: NameTable,
@@ -370,10 +371,11 @@ private fixed record AnalysisOptions {
     whole_library: Bool,
     collect_uses: Bool,
     for_completion: Bool,
-    -- True for editor `analyze` / `analyze_completion`, which treat a root
-    -- declaring `TESTS: TestSuite` (public or private) as `TestSuiteBuild`.
-    -- False for `check`, which strictly enforces `parsed.compilation_mode`.
-    allow_root_test_suite: Bool
+    -- True for editor `analyze` / `analyze_completion`, which check the body of
+    -- every `test func`, and let a root that declares `TESTS: TestSuite` (public or
+    -- private) use `mock` as `TestSuiteBuild` does. False for `check`, which
+    -- strictly enforces `parsed.compilation_mode`.
+    in_editor: Bool
 }
 
 
@@ -515,7 +517,7 @@ private pure func race_safe_resource_functions(parsed: ParsedContents) -> List[F
         functions
 
 
--- The type and functions of testing.brp that asserts use. They are private, so
+-- The type and functions of testing.brp that `assert` and `?=` use. They are private, so
 -- no test file can reach them, and their names are looked up only when
 -- testing.brp is loaded.
 private pure func designate_testing(
@@ -538,6 +540,9 @@ private pure func designate_testing(
     comparison ?= function_named("comparison_failure")
     condition ?= function_named("condition_failure")
     located ?= function_named("located_failure")
+    placed ?= function_named("placed_failure")
+    error ?= function_named("error_failure")
+    none ?= function_named("none_failure")
     named ?= function_named("named_value")
     none_recorded ?= function_named("none_recorded")
     recorded_result ?= function_named("recorded_result")
@@ -548,6 +553,9 @@ private pure func designate_testing(
         comparison_failure = comparison.id,
         condition_failure = condition.id,
         located_failure = located.id,
+        placed_failure = placed.id,
+        error_failure = error.id,
+        none_failure = none.id,
         named_value = named.id,
         none_recorded = none_recorded.id,
         recorded_result = recorded_result.id
@@ -604,6 +612,12 @@ private pure func root_declares_test_suite(
                         void
 
     found
+
+
+private pure func root_is_test_file(parsed: ParsedContents) -> Bool:
+    match parsed.modules.get(ROOT_MODULE_ID.module_number()):
+        Some(root): root.role == TestModule
+        None: False
 
 
 -- Setting `collect_uses = False` leaves `Analysis.uses` and per-function
@@ -727,18 +741,15 @@ private pure func analyze_program(
     else:
         None
 
-    effective_mode: CompilationMode = match parsed.compilation_mode:
-        TestSuiteBuild:
-            TestSuiteBuild
-        ApplicationBuild:
-            holds_suite = options.allow_root_test_suite.and(
-                root_declares_test_suite(parsed, headers)
-            )
+    runs_tests = parsed.compilation_mode == TestSuiteBuild
 
-            if holds_suite.or(parsed.tests.is_some()):
-                TestSuiteBuild
-            else:
-                ApplicationBuild
+    suites_may_mock = runs_tests.or(
+        options.in_editor.and(
+            parsed
+                .root_is_test_file()
+                .or(root_declares_test_suite(parsed, headers))
+        )
+    )
 
     test_bodies: Option[TestBodies] ?= match parsed.tests:
         None:
@@ -760,7 +771,8 @@ private pure func analyze_program(
             options.whole_library,
             options.collect_uses,
             options.for_completion,
-            effective_mode == TestSuiteBuild,
+            runs_tests.or(options.in_editor),
+            suites_may_mock,
             type_declarations,
             callable_facts,
             parsed.declarations,
@@ -809,7 +821,6 @@ private pure func analyze_program(
 
     permission_summaries ?= parsed
         .check_permissions(
-            effective_mode,
             final.final_traits(),
             callable_facts,
             functions,
@@ -853,6 +864,7 @@ private pure func analyze_program(
             declarations = parsed.declarations,
             builtin_types = parsed.builtin_types,
             namespace = namespace,
+            root_is_test_file = parsed.root_is_test_file(),
             names = parsed.names,
             permissions = permission_summaries,
             mocked_targets = erased.mocked_targets
@@ -881,7 +893,7 @@ pure func analyze(program: ParsedProgram) -> Result[Analysis, CheckFailure]:
         whole_library = False,
         collect_uses = True,
         for_completion = False,
-        allow_root_test_suite = True
+        in_editor = True
     })
 
 
@@ -893,7 +905,7 @@ pure func analyze_completion(program: ParsedProgram) -> Result[CompletionFacts, 
         whole_library = False,
         collect_uses = False,
         for_completion = True,
-        allow_root_test_suite = True
+        in_editor = True
     }):
         Err(failure):
             contents = match failure:
@@ -915,7 +927,7 @@ pure func analyze_whole_library(program: ParsedProgram) -> Result[Analysis, Chec
         whole_library = True,
         collect_uses = True,
         for_completion = False,
-        allow_root_test_suite = False
+        in_editor = False
     })
 
 
@@ -946,6 +958,21 @@ pure func declaration_span(analysis: Analysis, referent: Referent) -> Option[Spa
 pure func analysis_namespace(analysis: Analysis) -> Namespace:
     match analysis:
         Analysis.Underlying(contents): contents.namespace
+
+
+-- What completion leaves out where no probe tells whether the cursor is in test
+-- code. In a test file it may be, so nothing. In any other file it seldom is, so
+-- every `test func`.
+pure func unusable_without_probe(analysis: Analysis) -> List[FunctionId]:
+    match analysis:
+        Analysis.Underlying(contents):
+            if contents.root_is_test_file:
+                []
+            else:
+                contents.declarations
+                    .inventory_functions()
+                    .filter(pure func(row): row.declaration.for_tests)
+                    .map(pure func(row) -> FunctionId: row.id)
 
 
 pure func analysis_names(analysis: Analysis) -> NameTable:
@@ -1018,9 +1045,9 @@ pure func function_permissions(
         Analysis.Underlying(contents): contents.permissions.get(id.function_number())
 
 
--- What hover shows for a declared function: its name, purity, and inferred
--- permissions (distinguishing an unreached impure library function from one
--- inferred to require no permissions).
+-- What hover shows for a declared function: how its name is declared after its
+-- purity, as in `test func load`, and inferred permissions (distinguishing an
+-- unreached impure library function from one inferred to require no permissions).
 union FunctionHover:
     PureFunctionHover(String)
     ImpureFunctionHover(String, FunctionPermissionSummary)
@@ -1068,14 +1095,19 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
                     contents.names
                         .name_spelling(row.declaration.function_name.id)
                         .and_then(pure func(name: String) -> Option[FunctionHover]:
+                            declared: String = if row.declaration.for_tests:
+                                "test func ${name}"
+                            else:
+                                "func ${name}"
+
                             if name.is_synthesized_name():
                                 None
                             else if checked.signature.purity == Pure:
-                                Some(PureFunctionHover(name))
+                                Some(PureFunctionHover(declared))
                             else:
                                 match checked.elaboration:
                                     BodyNotReached:
-                                        Some(UnreachedImpureHover(name))
+                                        Some(UnreachedImpureHover(declared))
                                     _:
                                         contents.permissions
                                             .get(index)
@@ -1083,7 +1115,7 @@ pure func function_hover(analysis: Analysis, id: FunctionId) -> Option[FunctionH
                                                 pure func(
                                                     summary: FunctionPermissionSummary
                                                 ) -> FunctionHover: ImpureFunctionHover(
-                                                    name,
+                                                    declared,
                                                     summary
                                                 )
                                             )
@@ -1100,8 +1132,8 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
 
     -- Only the entry that assembly writes can run tests, even beside a `main`.
     _: Void ?= if (
-        parsed.tests
-            .is_some()
+        parsed
+            .root_is_test_file()
             .and(parsed.synthesized_entry.not())
     ):
         start = { parsed.end | start = 0, end = 0 }
@@ -1113,7 +1145,7 @@ pure func check(program: ParsedProgram) -> Result[CheckedProgram, CheckFailure]:
         whole_library = False,
         collect_uses = False,
         for_completion = False,
-        allow_root_test_suite = False
+        in_editor = False
     })
 
     match analysis:

@@ -1,14 +1,16 @@
 ---
-Parsing of `test`, `pure test` and `assert`: their shapes, `test` as an
-ordinary name, and each rejection with its message, help and span.
+Parsing of `test`, `pure test`, `test func` and `assert`: their shapes, `test` as
+an ordinary name, and each rejection with its message, help and span.
 ---
 import:
     test: TestSuite
     ../../../../src/common/syntax/parse: module_contents
     ../../../../src/common/syntax/syntax:
+        ParsedFunctionGroup(FreeFunction),
         ParsedStatement(AssertStatement),
         ParsedTest,
-        Purity(Impure, Pure)
+        Purity(Impure, Pure),
+        Visibility(Private, Public)
     ./parse_rejection: parse_rejects, parsed
 
 
@@ -185,7 +187,7 @@ private pure func rejects_propagation(marked: String, help: String) -> Bool:
 
 -- A test returns nothing, so it has nowhere to pass a failure on to.
 private pure func test_a_test_cannot_use_propagation() -> Bool:
-    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`"
+    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
     check = "write `assert` in place of `_ ?=`"
 
     rejects_propagation("    x [[?=]] y\n    assert x\n", read)
@@ -198,7 +200,7 @@ private pure func test_a_test_cannot_use_propagation() -> Bool:
 
 -- What to write instead is the same at any depth, so the message is too.
 private pure func test_a_test_cannot_use_propagation_in_a_branch_or_a_loop() -> Bool:
-    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`"
+    read = "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
     check = "write `assert` in place of `_ ?=`"
 
     rejects_propagation("    if a:\n        x [[?=]] y\n        assert x\n", read)
@@ -260,7 +262,110 @@ private pure func test_a_test_file_cannot_be_imported() -> Bool:
     parse_rejects(
         "import:\n    ./billing[[.]]test: total\n",
         "a test file cannot be imported",
-        "move what you share to an ordinary .brp file"
+        "move what you share to an ordinary .brp file, as a `test func` if only tests use it"
+    )
+
+
+-- What a function's header says before its name.
+private record Marks {
+    private_function: Bool,
+    purity: Purity,
+    for_tests: Bool,
+    tail_recursive: Bool
+}
+
+
+private pure func marks(source: String) -> List[Marks]:
+    var found: List[Marks] = []
+
+    groups = match parsed(source):
+        Ok(module): module.module_contents().functions
+        Err(_): []
+
+    for group in groups:
+        match group:
+            FreeFunction(function):
+                private_function = match function.visibility:
+                    Private(_): True
+                    Public: False
+
+                found = found.append({
+                    private_function = private_function,
+                    purity = function.purity,
+                    for_tests = function.for_tests,
+                    tail_recursive = function.tail_annotation.is_some()
+                })
+            _:
+                void
+
+    found
+
+
+private pure func test_a_test_func_keeps_its_marks() -> Bool:
+    source: String =
+        |test func a() -> Int:
+        |    1
+        |
+        |pure test func b() -> Int:
+        |    1
+        |
+        |private pure test func c() -> Int:
+        |    1
+        |
+        |@tail_recursive
+        |private test func d() -> Int:
+        |    d()
+        |
+        |func test() -> Int:
+        |    1
+        |
+
+    plain: Marks = {
+        private_function = False,
+        purity = Impure,
+        for_tests = True,
+        tail_recursive = False
+    }
+
+    expected = [
+        plain,
+        { plain | purity = Pure },
+        { plain | purity = Pure, private_function = True },
+        { plain | private_function = True, tail_recursive = True },
+        { plain | for_tests = False }
+    ]
+
+    marks(source) == expected
+
+
+private pure func test_pure_comes_before_test() -> Bool:
+    message = "`pure` comes before `test`"
+    help = "write `pure test func`, or `pure test \"adds two numbers\":`"
+
+    parse_rejects("test [[pure]] func a() -> Int:\n    1\n", message, help).and(
+        parse_rejects("test [[pure]] \"a\":\n    assert True\n", message, help)
+    )
+
+
+private pure func test_a_method_cannot_be_a_test_func() -> Bool:
+    message = "a method cannot be a `test func`"
+    help = "declare it on its own, as a function that takes the value"
+
+    parse_rejects("trait Shape:\n    [[test]] func area(shape: Self) -> Int\n", message, help).and(
+        parse_rejects(
+            "implements Shape for Square:\n    [[pure]] test func area(shape: Square) -> Int:\n        1\n",
+            message,
+            help
+        )
+    )
+
+
+-- The likeliest first mistake: a check that ends with its last assert.
+private pure func test_a_test_func_that_ends_with_an_assert_is_told_what_to_return() -> Bool:
+    parse_rejects(
+        "test func check(n: Int) -> Result[Void, testing.TestFailure]:\n    [[assert n > 0]]\n",
+        "expected the function's value after the last assert",
+        "return `Result[Void, TestFailure]` and end it with `Ok(void)`, or with `Ok` of the value that it returns"
     )
 
 
@@ -299,6 +404,13 @@ TESTS: TestSuite = {
             test_a_lambda_or_a_task_in_a_test_refuses_propagation
         ),
         ("only the test itself refuses ?=", test_only_the_test_itself_refuses_propagation),
-        ("a test file cannot be imported", test_a_test_file_cannot_be_imported)
+        ("a test file cannot be imported", test_a_test_file_cannot_be_imported),
+        ("a test func keeps its marks", test_a_test_func_keeps_its_marks),
+        ("pure comes before test", test_pure_comes_before_test),
+        ("a method cannot be a test func", test_a_method_cannot_be_a_test_func),
+        (
+            "a test func that ends with an assert is told what to return",
+            test_a_test_func_that_ends_with_an_assert_is_told_what_to_return
+        )
     ]
 }

@@ -2,9 +2,8 @@
 
 Status: revision 9, 2026-12-15, written against `14f4f86c3` after four
 independent reviews of revision 6 and a second round on their serious findings.
-Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 on 2026-12-16
-([Decisions](#decisions)). Landings 1 to 6 are done. Landing 10 is next, since K7
-puts `?=` in it.
+Keith settled D1 to D9 on 2026-12-14, K1 to K6 on 2026-12-15 and K7 and K8 on 2026-12-16
+([Decisions](#decisions)). Landings 1 to 6 and 10 are done. Landing 7 is next.
 
 It completes the `blorp test` half of
 [`RUN_AND_TEST_PLAN.md`](RUN_AND_TEST_PLAN.md), and changes how T5b of
@@ -291,15 +290,25 @@ an ordinary `.brp` file.
   guesses.
 - An application build checks the header and records the body as
   `BodyNotReached`, as it does for library functions that nothing reaches. This
-  is safe only if every production use is an error, so the check covers calls,
-  function values and constants. As a second check, `resolve_functions` ends with
-  an internal error if an application build resolved the body of a `test func`.
-  D3 asked `verify` for this, but no phase after `check` knows the build mode or
-  which functions are tests.
+  is safe only if every production use is an error, so the rule reads the list of
+  what each checked body reaches, the one that decides which bodies are checked
+  next: calls, function values and constants (`refused_test_func`). As a second check,
+  `resolve_functions` ends with an internal error if an application build resolved
+  the body of a `test func` (`reached_test_func`). D3 asked `verify` for this, but no
+  phase after `check` knows the build mode or which functions are tests.
 - `blorp test` and the language server check every `test func` body.
-- It is never a method candidate, so call it as a function. Method candidates are
-  collected for a module, not for a caller, so a `test func` named like a
-  production method would otherwise make the production code ambiguous.
+- It is called like any other function, so `text.expect_order()` works wherever
+  `expect_order(text)` does (K8). A method call from production code is rejected
+  like every other production use.
+- It also clashes like any other function. Importing a type brings the public
+  functions on it, so a public `test func summary(order: Order)` beside `Order`
+  and an ordinary `summary(order: Order)` in a module that imports `Order` give
+  today's error, "two functions named summary can accept the same receiver".
+  Rename one, or make the helper private.
+- In production code, completion and the helps that list methods leave it out. After
+  a module alias, and where the text does not check, completion answers from the last
+  analysis, which cannot say what is around the cursor. There an ordinary file is
+  offered none, even inside its own `test func`s, and a test file is offered all.
 - It cannot be a trait method or stand in an implementation.
 
 ### Private access
@@ -390,12 +399,15 @@ landing 10.
 | `assert (a, b)` | `assert` takes a Bool, not a tuple | write `assert a, b`, without parentheses |
 | `assert parse(x)`, a `Result[Int, e]` | `assert` takes a Bool | compare it with `==`, or write `assert parse(x).is_ok()`; in a `test func`, *or take its value with `n ?= parse(x)`* |
 | `assert total`, an `Int` or another type | `assert` takes a Bool | compare the value, as in `assert total == 3` |
-| `assert` in a lambda, a `concurrent:` task, a `first:` branch, or a block used as a value | `assert` cannot end the test from a function value, a task or a block that gives a value | assert the result after it, in the test |
-| `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]` |
-| `x ?= parse(text)` in a test, a branch or a loop | a test cannot use `?=` | compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`*, or take it out in a `test func`* |
+| `assert` in a lambda, a `concurrent:` task, a `first:` branch, or a block used as a value | `assert` cannot end the test from a function value, a task or a block that gives a value | assert the result after it, directly in the test or `test func` |
+| `assert` in a `test func` that returns `Void` | `assert` needs somewhere to report a failure | return `Result[Void, TestFailure]`, with `TestFailure` from `testing` |
+| `x ?= parse(text)` in a test, a branch or a loop | a test cannot use `?=` | compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`*; steps that need `?=` go in a `test func` that the test asserts* |
 | `_ ?= check` in a test, a branch or a loop | a test cannot use `?=` | write `assert` in place of `_ ?=` |
 | `assert` in an ordinary function | `assert` belongs in a test | move it into a `test` in a file whose name ends in .test.brp*, or declare it `test func`* |
-| `mock` in an ordinary function, from landing 10 | `mock` belongs in a test | declare it `test func` |
+| `expect_order(text)` or `text.expect_order()` in an ordinary function or a constant | `expect_order` is a `test func`, so only tests may use it | use it in a test or in another `test func`, or remove `test` from its declaration |
+| `mock` in an ordinary function | `mock` belongs in a test | put it in a test or a `test func`, or take what it calls as a function parameter |
+| `test func main()` | main cannot be a `test func` | remove `test`: a program starts at main, and only tests use a `test func` |
+| `test func` in a library or a package | a library cannot declare a `test func` | declare it in the module of the program whose tests use it |
 | `order.round_half()`, a private method | `round_half` is private to `./billing` | import it by name |
 
 ## How `assert` is checked
@@ -801,8 +813,20 @@ is written when its turn comes, from the sources of that day.
   fixed input, identical C, the same allocations and peak heap, and +0.04%
   instructions; on own source, the same allocations to 0.01%, +0.01% peak heap and
   +0.01% instructions. `src/` gained 44 lines and lost 28, so 16 net.
-- **Landing 10** comes before 7. Its figure was 600; the `?=` code adds the 117
-  lines it took, and some for asking what the helper returns.
+- **Landing 10** (done) came before 7. Its figure was 600; the `?=` code added the
+  117 lines it took, and some for asking what the helper returns. `testing.brp` is
+  found where any module imports it, not only a test file, and a module with a
+  `test func` keeps its source for the places that failures show.
+  Until landing 13, an ordinary function outside a test file may still `mock` in a
+  program built for tests, since the suites' shared helpers do (`suites_may_mock`).
+  There it can also name a `test func` as what it mocks.
+  The reviews found no way for an application to use or hold a `test func`. They led
+  to one rule for who may `mock`, which constants had escaped, and to clearer helps
+  where following the advice did not fix the program.
+  Cost (`self-compile-cost 227363f41 4f099dfbb --rounds 3`, Apple M4, macOS): on
+  fixed input, identical C, +0.03% allocations, the same peak heap and +0.05%
+  instructions; on own source, +0.48% allocations, +1.17% peak heap and +0.60%
+  instructions. `src/` gained 1,044 lines and lost 526, so 518 net.
 - **Landing 8** also adds `SIGALRM` to the signals on which a program restores
   the terminal (`blorp_terminal_endings` in `runtime/terminal.brp`), and resets
   and unblocks `SIGALRM` before use, in case a parent ignored it.
@@ -883,7 +907,7 @@ programs, with exact messages. Suites live where `blorp/AGENTS.md` puts them:
 | 7 | A directory that fails to compile does not stop the others; a filter that matches nothing exits 1; a file path runs that file alone |
 | 8 | A stack overflow, a pure endless loop and a blocked read are each named; tests before them are counted and those after are "not run"; the next directory runs; the terminal is restored; a report that cannot be written gives 3 and blames no test |
 | 9 | A counting C compiler runs 0 times on an unchanged second run, and again after a change of code, flag or `cc -v`; a missing, truncated or unrunnable program and a read-only directory all still pass; two runs at once both pass; a damaged program is replaced, so the run after links nothing; Ctrl-C during the first launch ends the run |
-| 10 | A production call, function value and constant are each rejected; a production method with the same name still works; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server; a resource and a scoped function in a condition are left out of the `where` line |
+| 10 | A production call, method call, function value and constant are each rejected; a test calls a helper both ways, declared beside it, imported by name and brought by a type; a helper that clashes with a production method gives today's error, and a private one does not clash; production completion and method lists leave helpers out; the helper adds no C to an application; a module with a mocking `test func` opens without errors in the language server; a resource and a scoped function in a condition are left out of the `where` line |
 | 11 | Each kind of private declaration opens, through each row of the table under [Private access](#private-access); each closed case has a failing program, with `ResourceMatchedOutsideModule`'s message for a `match` on a resource union |
 | 12 | The existing LSP suites, with a test file open |
 | 13 | For each directory, the same number of cases before and after, and one broken case that fails in both |
@@ -1005,9 +1029,13 @@ approved K2 to K6 as proposed.
   returns from the function it stands in. The cost: a test that needs a value out of
   a `Result` uses `match` or a helper.
 
-Two smaller changes to D3's details are not confirmed yet, and landing 10 needs
-them: the second check against production use sits at the end of `check`, not in
-`verify`, and a `test func` cannot be called as a method.
+- **K8. A `test func` can be called as a method.** The plan had proposed that it
+  could not, so that a helper never clashes with a production method. Keith:
+  "Seems like method syntax would be less confusing to users -- not having to be
+  aware of some arcane rule." So it has no rule of its own, in calls or clashes.
+
+One detail of D3 changed, as Keith agreed on 2026-12-16: the second check against
+production use sits at the end of `check`, not in `verify`.
 
 ## Handback
 

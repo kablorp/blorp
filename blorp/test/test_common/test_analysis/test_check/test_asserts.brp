@@ -1,6 +1,7 @@
 ---
-Checking `assert` and the values a test drops: each rejection with its message,
-help and place, and what stays accepted. `test_main/cli.brp` runs tests.
+Checking `assert`, `?=` in a `test func` and the values a test drops: each
+rejection with its message, help and place, and what stays accepted.
+`test_main/cli.brp` runs tests.
 ---
 import:
     test: TestSuite
@@ -19,9 +20,18 @@ private TEST_FILE: String = "billing.test.brp"
 private ACCEPTED: String = ""
 
 
+-- A function whose result only its caller gives a type. `lookup.brp` holds it.
+private EMPTY: String =
+    |pure func empty(count: Int) -> Result[List[t], String]:
+    |    Ok([])
+    |
+
+
 -- What `blorp test` reports about a file with `source`, without its directory.
 private func reported(path: String, source: String) -> String:
-    fs = empty_fs().with_file(path, source)
+    fs = empty_fs()
+        .with_file(path, source)
+        .with_file("lookup.brp", EMPTY)
 
     match fs.load_test_program_in_fs(path, [], EmbeddedLibrary, EmbeddedPackages):
         Err(failure):
@@ -59,6 +69,12 @@ private pure func in_test(body: String) -> String:
     "test \"a\":\n    ${body.replace("\n", "\n    ")}\n"
 
 
+-- `body` indented as the body of a `test func`, whose first line is line 2, before
+-- a test that uses nothing.
+private pure func in_test_func(body: String) -> String:
+    "test func a() -> Result[Void, testing.TestFailure]:\n    ${body.replace("\n", "\n    ")}\n    Ok(void)\n\ntest \"a\":\n    assert True\n"
+
+
 private func test_an_assert_takes_a_bool_or_a_result_of_a_check() -> Bool:
     accepts(in_test("assert 1 == 1\nassert [1].is_empty(), \"why\"\nassert True"))
         .and(
@@ -81,7 +97,7 @@ private func test_an_assert_takes_a_bool_or_a_result_of_a_check() -> Bool:
                 in_test("assert Some(3)"),
                 "2:12",
                 "`assert` takes a Bool",
-                "compare the value, as in `assert total == 3`"
+                "compare it with `==`, or write `assert Some(3).is_some()`; a `test func` can take its value with `value ?= Some(3)`"
             )
         )
         .and(
@@ -89,7 +105,7 @@ private func test_an_assert_takes_a_bool_or_a_result_of_a_check() -> Bool:
                 in_test("parsed: Result[Int, String] = Ok(1)\nassert parsed"),
                 "3:12",
                 "`assert` takes a Bool",
-                "compare it with `==`, or write `assert parsed.is_ok()`"
+                "compare it with `==`, or write `assert parsed.is_ok()`; a `test func` can take its value with `value ?= parsed`"
             )
         )
 
@@ -126,7 +142,7 @@ private func test_an_assert_may_stand_in_a_block_that_the_test_opens() -> Bool:
 private CANNOT_END: String = "`assert` cannot end the test from a function value, a task or a block that gives a value"
 
 
-private CANNOT_END_HELP: String = "assert the result after it, in the test"
+private CANNOT_END_HELP: String = "assert the result after it, directly in the test or `test func`"
 
 
 private func cannot_end(body: String, place: String) -> Bool:
@@ -237,7 +253,9 @@ private func test_an_assert_cannot_end_the_test_from_a_task() -> Bool:
 
 
 private OUTSIDE: String = "`assert` belongs in a test"
-private OUTSIDE_HELP: String = "move it into a `test` in a file whose name ends in .test.brp"
+
+
+private OUTSIDE_HELP: String = "move it into a `test` in a file whose name ends in .test.brp, or declare this function `test func`"
 
 
 private func test_an_assert_outside_a_test_says_where_it_belongs() -> Bool:
@@ -331,7 +349,7 @@ private func test_other_dropped_values_have_their_own_messages() -> Bool:
                 ),
                 "5:5",
                 "this Result is not checked",
-                "compare it with `==` in an `assert`, or assert its `.is_ok()`"
+                "compare it with `==` in an `assert`, or assert its `.is_ok()`; a `test func` can take its value with `value ?= ...`"
             )
         )
         .and(
@@ -346,6 +364,129 @@ private func test_other_dropped_values_have_their_own_messages() -> Bool:
 
 private func test_a_dropped_debug_log_stays_legal() -> Bool:
     accepts(EACH + in_test("debug.log(1)\neach([1], pure func(x): debug.log(x))\nassert True"))
+
+
+-- Functions that give a `test func` something to take out, each with its own error type.
+private SOURCES: String =
+    |pure func parsed(text: String) -> Result[Int, String]:
+    |    Ok(text.length())
+    |
+    |pure func found(index: Int) -> Result[Int, Int]:
+    |    Err(index)
+    |
+    |
+
+
+private func test_a_test_func_takes_out_of_any_result_or_option() -> Bool:
+    accepts(
+        (
+            SOURCES
+            + in_test_func(
+                "first ?= parsed(\"a\")\nsecond: Int ?= found(1)\nthird ?= Some(2)\n_ ?= parsed(\"b\")\n_: Int ?= Some(4)\nassert first + second == third"
+            )
+        )
+    ).and(
+        accepts(
+            (
+                SOURCES
+                + in_test_func(
+                    "allow Console:\n    size ?= parsed(\"a\")\n    assert size == 1\nlast ?= allow Console:\n    found(1)\nassert last == 1"
+                )
+            )
+        )
+    )
+
+
+private func test_a_test_func_takes_only_out_of_a_result_or_option() -> Bool:
+    message = "`?=` takes a value out of a Result or an Option"
+    help = "write `=` to name this value"
+
+    rejects(in_test_func("x ?= 3\nassert x == 3"), "2:10", message, help).and(
+        rejects(in_test_func("_ ?= allow Console:\n    [1]"), "2:10", message, help)
+    )
+
+
+-- The payload is checked against the annotation as in an ordinary function, whose
+-- expected type holds the error type too.
+private func test_an_annotation_must_name_the_type_taken_out() -> Bool:
+    rejects(
+        SOURCES + in_test_func("size: UInt8 ?= parsed(\"a\")\nassert size == 1"),
+        "8:20",
+        "expression does not match the expected type",
+        "use an expression of type Result[UInt8, String] here"
+    ).and(
+        rejects(
+            in_test_func("size: String ?= [1].get(0)\nassert size == \"1\""),
+            "2:21",
+            "expression does not match the expected type",
+            "use an expression of type Option[String] here"
+        )
+    )
+
+
+private func test_a_type_that_a_value_needs_is_named_before_a_test_func_takes_it_out() -> Bool:
+    needs_type = func(body: String, place: String) -> Bool:
+        rejects(
+            "import:\n    ./lookup as lookup: empty\n\n" + in_test_func(body),
+            place,
+            "cannot infer the type of this value from its arguments",
+            "name its whole type first, as in `decoded: Result[List[Int], String] = decode(text)`, then write `items ?= decoded`"
+        )
+
+    needs_type("items: List[Int] ?= empty(1)\nassert items == []", "5:25")
+        .and(needs_type("items ?= 1.empty()\nassert items == [1]", "5:16"))
+        .and(needs_type("items ?= lookup.empty(1)\nassert items == [1]", "5:21"))
+        .and(
+            accepts(
+                (
+                    EMPTY
+                    + "\n"
+                    + in_test_func(
+                        "whole: Result[List[Int], String] = empty(1)\nitems ?= whole\nassert items == []"
+                    )
+                )
+            )
+        )
+
+
+-- Naming the type of the whole value would not help a call inside it.
+private func test_a_call_inside_the_value_keeps_its_own_error() -> Bool:
+    rejects(
+        (
+            EMPTY
+            + "\npure func sizes(of: Result[List[t], String]) -> Option[Int]:\n    Some(1)\n\n"
+            + in_test_func("size ?= sizes(empty(1))\nassert size == 1")
+        ),
+        "8:19",
+        "cannot infer the type parameter from the argument",
+        "pass a value whose type determines the declared type parameter; use a concrete helper when no argument can determine it"
+    )
+
+
+-- Only a `test func` takes any Result: its file's functions keep their rule.
+private func test_an_ordinary_function_needs_a_matching_error_type() -> Bool:
+    annotated: String =
+        |pure func twice() -> Result[Int, String]:
+        |    items: List[Int] ?= empty(1)
+        |    Ok(items.length() * 2)
+        |
+        |
+
+    mismatched: String =
+        |pure func twice() -> Result[Int, String]:
+        |    size ?= found(1)
+        |    Ok(size * 2)
+        |
+        |
+
+    accepts(EMPTY + "\n" + annotated + in_test_func("assert twice() == Ok(0)")).and(
+        rejects(
+            SOURCES + mismatched + in_test_func("assert twice() == Ok(0)"),
+            "8:13",
+            "expression does not match the expected type",
+            "use an expression of type Result[Int, String] here"
+        )
+    )
 
 
 private func test_testing_is_in_scope_and_its_name_is_taken() -> Bool:
@@ -461,6 +602,30 @@ TESTS: TestSuite = {
             test_other_dropped_values_have_their_own_messages
         ),
         ("a dropped debug.log stays legal", test_a_dropped_debug_log_stays_legal),
+        (
+            "a `test func` takes a value out of any Result or Option",
+            test_a_test_func_takes_out_of_any_result_or_option
+        ),
+        (
+            "a `test func` takes a value only out of a Result or Option",
+            test_a_test_func_takes_only_out_of_a_result_or_option
+        ),
+        (
+            "an annotation must name the type taken out",
+            test_an_annotation_must_name_the_type_taken_out
+        ),
+        (
+            "a type that a value needs is named before a `test func` takes it out",
+            test_a_type_that_a_value_needs_is_named_before_a_test_func_takes_it_out
+        ),
+        (
+            "a call inside the value keeps its own error",
+            test_a_call_inside_the_value_keeps_its_own_error
+        ),
+        (
+            "an ordinary function in a test file still needs a matching error type",
+            test_an_ordinary_function_needs_a_matching_error_type
+        ),
         (
             "testing is in scope and its name is taken",
             test_testing_is_in_scope_and_its_name_is_taken

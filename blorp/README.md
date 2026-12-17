@@ -1341,7 +1341,8 @@ unwrapped payload type, and `_ ?= expression` discards it. `?=` is allowed only
 among a function body's own top-level statements: not in an `if` or `match`
 block, a loop, a lambda or a [test](#tests), and not with `var` or in
 `@tail_recursive` functions; match in place, or move the nested block into its own
-function.
+function. In a [`test func`](#test-functions-test-func) that returns a
+`TestFailure`, `?=` takes a value out of any `Result` or `Option`.
 
 ### Lambdas and callable values
 
@@ -2825,14 +2826,75 @@ The message is a `String`, evaluated only when the condition fails.
 
 A test cannot use `?=`, at any depth, since it has no result for `?=` to return.
 Compare the whole value, as in `assert parse_int(text) == Some(3)`, assert its
-`.is_ok()` or `.is_some()`, or use `match`. An ordinary function beside the tests can
-use `?=`, so steps that need it go in one that returns `Result[Void, TestFailure]`,
-and a test asserts its result ([testing](standard_library/README.md#testing)).
+`.is_ok()` or `.is_some()`, or use `match`. Steps that need `?=` go in a
+[`test func`](#test-functions-test-func), whose result the test asserts.
 
 A value that a test computes and drops is an error, on its last line and in a
 function value too, since `total == 3` without `assert` would pass either way. In
 a test file nothing else can be called `testing`. No module can import a test
 file, and `blorp run` and `blorp compile` refuse one.
+
+#### Test functions (`test func`)
+
+Steps that tests share, or that need `?=`, go in a `test func`: a function that only
+tests may use.
+
+```blorp
+import:
+    ./orders: Order, parse_order, total
+
+
+pure test func expect_order(text: String) -> Result[Order, testing.TestFailure]:
+    order ?= parse_order(text)
+    assert order.quantity > 0, "an order is never empty"
+    Ok(order)
+
+
+pure test func adds_up(want: Int) -> Result[Void, testing.TestFailure]:
+    pears ?= expect_order("pear 2")
+    figs ?= expect_order("fig x")
+    assert total([pears, figs]) == want
+    Ok(void)
+
+
+pure test "a total counts every order":
+    assert adds_up(7)
+```
+
+```
+  [FAIL] a total counts every order
+         orders.test.brp:6:5: order ?= parse_order(text), in expect_order("fig x"), in adds_up(7)
+         value: Err("not a quantity: x")
+         where: text = "fig x"
+```
+
+It is called as any function is, `expect_order(text)` or `text.expect_order()`. It
+stands in a test file, or in a module of your program, beside what it tests, where
+several test files can import it. A module has no `testing` of its own: import
+`testing: TestFailure` there, and write `TestFailure`.
+
+- To use `assert`, it returns a `Result[_, TestFailure]`. Then `assert` may stand
+  wherever it may in a test, and `?=` takes a value out of any `Result`, whatever the
+  error type, and any `Option`. An `Err` or a `None` ends it with a failure that shows
+  the value found. End it with `Ok(value)`, or with `Ok(void)` when it has no value to
+  give. One with any other return type is an ordinary function that only tests use.
+- Return `Result[Void, TestFailure]` from the one that a test asserts. A value is for
+  another `test func` to take with `?=`, as `adds_up` takes an order above. A test can
+  only compare it, as in `assert expect_order("fig 5") == Ok(fig)`.
+- A last `if` or `match` gives the function its value, so an `assert` cannot stand in
+  it. Write the `assert` before it, or take the value out with `?=` in place of a
+  `match`.
+- `?=` stands where it does in any function: not in a loop, an `if`, a `match` or a
+  function value. There, `assert` the whole value.
+- An annotation, as in `count: Int ?= parse_int(text)`, is checked but gives the right
+  side no type. If the compiler cannot infer that type, name it first:
+  `decoded: Result[List[Int], String] = decode(text)`, then `items ?= decoded`.
+- One that is not `pure` may use [`mock`](#mocking-functions-in-tests-mock).
+
+Only a test or another `test func` may call one or hold it as a value. `blorp compile`
+and `blorp run` refuse any other use, check its header and leave its body out of the
+program. `blorp test` and the editor check its body. `main` cannot be one, and a
+library cannot declare one.
 
 #### Suites
 
@@ -2870,9 +2932,10 @@ only once, and a `private TESTS` constant is accepted only in the first file.
 
 ### Mocking functions in tests (`mock`)
 
-A `test`, and an impure function of a suite, can temporarily replace functions and
-trait methods inside a scoped `mock` block. It needs `blorp test` or
-`blorp compile --test-suite`:
+A `test` or a `test func` that is not `pure` can temporarily replace functions and
+trait methods inside a scoped `mock` block. Outside test files, so can any impure
+function of a program that `blorp test` or `blorp compile --test-suite` builds, which
+the older [suites](#suites) need:
 
 ```blorp
 mock files.read_text = fake_read, http.send = fake_send:
@@ -2923,7 +2986,7 @@ If mocking a target removes every dynamic call that needed a permission
 callee's `allow`), that permission is no longer required inside the `mock`
 block; any remaining unmocked I/O (including unmocked instantiations of the
 same generic function or trait method) still requires its permissions. `mock`
-is a compile-time error in non-test builds, library and package modules, `pure`
+is a compile-time error outside test code, in library and package modules, `pure`
 functions/lambdas/tasks, and constant initializers, and emits zero code in
 application builds. Polymorphic uninstantiated mocks (omitting `[...]` on a
 generic function or trait method, or passing an in-scope type parameter),
@@ -3140,11 +3203,11 @@ shows what the others last reported. An error inside the standard library or a
 first-party package is shown at the start of the open file, led by the file's
 path below its root.
 Modules that import the open file are not part of its program, so their errors
-show only when they are opened themselves. For `mock` blocks, LSP treats an open
-file as a test build when its name ends in `.test.brp`, or when it declares a
-public or `private TESTS: TestSuite` constant; a standalone shared test-helper module without its own `TESTS`
-constant is analyzed as an application root when opened on its own, though it
-checks cleanly when imported by a test suite file.
+show only when they are opened themselves. The body of each `test func` of an open
+file is checked, `mock` and `assert` included, whatever the file's name. An ordinary
+function may hold a `mock` block only when the open file declares a public or
+`private TESTS: TestSuite` constant: a shared helper module of suites shows an error
+there when opened on its own, though it checks cleanly when a suite imports it.
 The server ends with status 0 after `shutdown` then `exit`, and 1 for an
 `exit` without `shutdown` or input that ends without `exit`.
 

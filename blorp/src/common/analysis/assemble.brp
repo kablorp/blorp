@@ -116,8 +116,8 @@ record ParsedModuleRow {
 }
 
 
--- A test file and its tests, in order.
-record TestFile {
+-- A module that holds test code: a test file, or one with a `test func`.
+record TestSource {
     module: ModuleId,
     -- As the command line wrote it, for the positions that failures show.
     path: String,
@@ -125,6 +125,7 @@ record TestFile {
     -- The name of the local where a nested assert records its failure, which no
     -- source can spell.
     recorded: NameId,
+    -- In order. Only a test file has any.
     tests: List[FileTest]
 }
 
@@ -136,20 +137,20 @@ record FileTest {
 }
 
 
--- The tests of a program that has test files.
+-- The test code of a program that has loaded testing.brp.
 record ProgramTests {
     -- The exact configured testing.brp.
     testing: ModuleId,
-    files: List[TestFile],
-    -- The function of every test in `files`.
+    sources: List[TestSource],
+    -- The function of every test in `sources`.
     functions: List[FunctionId]
 }
 
 
--- Where `offset` is in a test file, as diagnostics show a place.
-pure func written_place(file: TestFile, offset: Int) -> String:
-    position = file.lines.position_of(offset, Utf32)
-    "${file.path}:${position.line + 1}:${position.character + 1}"
+-- Where `offset` is in a source of test code, as diagnostics show a place.
+pure func written_place(source: TestSource, offset: Int) -> String:
+    position = source.lines.position_of(offset, Utf32)
+    "${source.path}:${position.line + 1}:${position.character + 1}"
 
 
 -- Whether the program is compiled as a normal application or a `--test-suite`.
@@ -194,9 +195,9 @@ private record ProgramBuilder {
     compilation_mode: CompilationMode,
     synthesized_entry: Bool,
     first_home: Option[ModuleId],
-    -- The exact configured testing.brp, which a program with test files loads.
+    -- The exact configured testing.brp, when loaded.
     testing_home: Option[ModuleId],
-    test_files: List[TestFile],
+    test_sources: List[TestSource],
     terminal_home: Option[ModuleId],
     keys_home: Option[ModuleId],
     builtin_types: List[ParsedBuiltinDeclaration],
@@ -233,7 +234,7 @@ EMPTY_ASSEMBLY: ParsedAssembly = ParsedAssembly.Underlying({
     synthesized_entry = False,
     first_home = None,
     testing_home = None,
-    test_files = [],
+    test_sources = [],
     terminal_home = None,
     keys_home = None,
     builtin_types = [],
@@ -293,46 +294,29 @@ pure func designate_first_home(
     Ok(ParsedAssembly.Underlying({ builder | first_home = Some(id) }))
 
 
-pure func designate_testing_home(
+-- The library modules that checking knows by their configured path, where loaded.
+pure func designate_homes(
     assembly: ParsedAssembly,
-    module: ModuleId
+    terminal: Option[ModuleId],
+    keys: Option[ModuleId],
+    testing: Option[ModuleId]
 ) -> Result[ParsedAssembly, Diagnostic]:
     builder = match assembly:
         ParsedAssembly.Underlying(builder): builder
 
-    id ?= builder.modules.library_module_id(module, "testing")
-    Ok(ParsedAssembly.Underlying({ builder | testing_home = Some(id) }))
+    terminal_home ?= builder.modules.optional_library_module_id(terminal, "terminal")
+    keys_home ?= builder.modules.optional_library_module_id(keys, "keys")
+    testing_home ?= builder.modules.optional_library_module_id(testing, "testing")
 
-
-pure func designate_race_resource_homes(
-    assembly: ParsedAssembly,
-    terminal: Option[ModuleId],
-    keys: Option[ModuleId]
-) -> Result[ParsedAssembly, Diagnostic]:
-    match (terminal, keys):
-        (None, None):
-            Ok(assembly)
-        _:
-            builder = match assembly:
-                ParsedAssembly.Underlying(builder): builder
-
-            builder.modules
-                .optional_library_module_id(terminal, "terminal")
-                .and_then(
-                    pure func(
-                        terminal_home: Option[ModuleId]
-                    ) -> Result[ParsedAssembly, Diagnostic]:
-                        builder.modules
-                            .optional_library_module_id(keys, "keys")
-                            .map(pure func(keys_home: Option[ModuleId]) -> ParsedAssembly:
-                                ParsedAssembly.Underlying(
-                                    { builder |
-                                        terminal_home = terminal_home,
-                                        keys_home = keys_home
-                                    }
-                                )
-                            )
-                )
+    Ok(
+        ParsedAssembly.Underlying(
+            { builder |
+                terminal_home = terminal_home,
+                keys_home = keys_home,
+                testing_home = testing_home
+            }
+        )
+    )
 
 
 private pure func written_value(base: ExpressionBase, span: Span) -> ValueExpression:
@@ -377,10 +361,47 @@ private pure func rejected_test(
     failure
 
 
--- Adds the tests of `parsed`, the module appended last. Each becomes a function
--- that returns `Result[Void, TestFailure]`, so that an assert can end it, under a
--- name no source can spell. It is public because the entry, which belongs to the
--- first root, refers to it. A module without tests needs no call.
+private pure func is_test_func(group: ParsedFunctionGroup) -> Bool:
+    match group:
+        FreeFunction(function): function.for_tests
+        ImplementationGroup(_, _): False
+
+
+-- Whether a module of this `role` needs `append_tests`.
+pure func holds_test_code(parsed: ParsedModule, role: ModuleKind) -> Bool:
+    contents = parsed.module_contents()
+
+    (role == TestModule)
+        .or(
+            contents.tests
+                .is_empty()
+                .not()
+        )
+        .or(contents.functions.any(is_test_func))
+
+
+-- Only the user's own modules hold a `test func`: it serves their tests.
+private pure func refuse_library_test_func(
+    functions: List[ParsedFunctionGroup],
+    role: ModuleKind
+) -> Result[Void, Diagnostic]:
+    match (role.is_user_code(), functions.find(is_test_func)):
+        (False, Some(FreeFunction(function))):
+            Err(
+                diagnostic(
+                    function.start,
+                    "a library cannot declare a `test func`",
+                    "declare it in the module of the program whose tests use it"
+                )
+            )
+        _:
+            Ok(void)
+
+
+-- Adds the test code of `parsed`, the module appended last. Each test becomes a
+-- function that returns `Result[Void, TestFailure]`, so that an assert can end it,
+-- under a name no source can spell. It is public because the entry, which belongs to
+-- the first root, refers to it.
 pure func append_tests(
     assembly: ParsedAssembly,
     parsed: ParsedModule,
@@ -398,7 +419,7 @@ pure func append_tests(
 
     _: Void ?= match contents.tests.rejected_test(row.role, row.stem):
         Some(error): Err(error)
-        None: Ok(void)
+        None: contents.functions.refuse_library_test_func(row.role)
 
     internal = COMPILER_SPAN
     words = builder.names.foundation_words()
@@ -449,6 +470,7 @@ pure func append_tests(
                 visibility = Public,
                 tail_annotation = None,
                 purity = test.purity,
+                for_tests = True,
                 function_name = function,
                 type_parameters = [],
                 parameters = [],
@@ -460,7 +482,7 @@ pure func append_tests(
 
         tests = tests.append({ function = function, description = test.description })
 
-    file: TestFile = {
+    source: TestSource = {
         module = contents.module,
         path = path,
         lines = text.line_index(),
@@ -473,7 +495,7 @@ pure func append_tests(
             { builder |
                 names = interned.names,
                 functions = functions,
-                test_files = builder.test_files.append(file)
+                test_sources = builder.test_sources.append(source)
             }
         )
     )
@@ -488,15 +510,15 @@ private pure func test_statements(body: ParsedBlock) -> List[ParsedStatement]:
 
 private pure func test_functions(
     rows: List[FunctionRow],
-    files: List[TestFile]
+    sources: List[TestSource]
 ) -> List[FunctionId]:
     var found: List[FunctionId] = []
 
-    for file in files:
-        names = file.tests.map(pure func(test: FileTest) -> WrittenName: test.function)
+    for source in sources:
+        names = source.tests.map(pure func(test: FileTest) -> WrittenName: test.function)
 
         for row in rows:
-            if row.declaration.module == file.module:
+            if row.declaration.module == source.module:
                 if names.contains(row.declaration.function_name):
                     found = found.append(row.id)
 
@@ -529,7 +551,9 @@ private pure func root_run(
 ) -> Result[RootRun, Diagnostic]:
     end = row.end
 
-    test_file = builder.test_files.find(pure func(file): file.module == row.module)
+    test_file = builder.test_sources.find(
+        pure func(source): (source.module == row.module).and(row.role == TestModule)
+    )
 
     suite_constant = builder.constants.find(
         pure func(constant): (constant.module == row.module).and(constant.name.id == suite)
@@ -861,6 +885,7 @@ pure func prepare_test_entry(
                 visibility = Private(internal),
                 tail_annotation = None,
                 purity = Impure,
+                for_tests = False,
                 function_name = { id = entry_id, span = root.end },
                 type_parameters = [],
                 parameters = [],
@@ -1032,7 +1057,7 @@ pure func append_module(
             synthesized_entry = builder.synthesized_entry,
             first_home = builder.first_home,
             testing_home = builder.testing_home,
-            test_files = builder.test_files,
+            test_sources = builder.test_sources,
             terminal_home = builder.terminal_home,
             keys_home = builder.keys_home,
             builtin_types = builtin_types,
@@ -1332,19 +1357,23 @@ pure func seal_program(assembly: ParsedAssembly) -> Result[ParsedProgram, SealFa
         Some(None): Err(MalformedBundle(source_bundle_error("the completion hole has no function")))
         None: Ok(None)
 
-    tests: Option[ProgramTests] ?= match (builder.testing_home, builder.test_files):
-        (None, []):
+    -- A test file loads testing.brp. Where nothing does, a `test func` cannot assert.
+    tests: Option[ProgramTests] ?= match (builder.testing_home, builder.test_sources):
+        (_, []):
             Ok(None)
-        (None, _):
-            Err(MalformedBundle(source_bundle_error("test files need testing.brp")))
-        (Some(testing), files):
+        (None, test_sources):
+            if test_sources.all(pure func(source): source.tests.is_empty()):
+                Ok(None)
+            else:
+                Err(MalformedBundle(source_bundle_error("test files need testing.brp")))
+        (Some(testing), test_sources):
             Ok(
                 Some({
                     testing = testing,
-                    files = files,
+                    sources = test_sources,
                     functions = declarations
                         .inventory_functions()
-                        .test_functions(files)
+                        .test_functions(test_sources)
                 })
             )
 

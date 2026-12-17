@@ -15,19 +15,22 @@ import:
         analysis_names,
         analysis_namespace,
         analyze_completion,
+        unusable_without_probe,
         variant_names
     ../common/analysis/check/completion_facts:
         CompletionFacts(NameFacts, MemberFacts, MockTargetFacts),
         CompletionPermissionScope(AllowCompletionScope, UnscopedCompletionScope)
     ../common/analysis/check/render: render_failure
+    ../common/analysis/ids: FunctionId
     ../common/analysis/load/load: LoadedProgram, SourceLoadFailure(LoadingFailed)
     ../common/analysis/namespace/namespace:
         Entity(Alias, Constant, Constructor, Function, Method, Trait, Type),
         Entry,
         NamedType,
-        NamedValue(NamedAlias),
+        NamedValue(NamedAlias, NamedFunction),
         Origin(Declared, Imported, Implicit),
         TypeHead(ListHead, PrimitiveHead, RecordHead, UnionHead),
+        entry_value,
         module_names,
         named_type,
         named_value,
@@ -324,7 +327,7 @@ private pure func qualified_items(analysis: Analysis, qualifier: NameId) -> Opti
             Some(
                 namespace
                     .offered_entries(aliased.target)
-                    .scope_items(spellings)
+                    .scope_items(analysis.unusable_without_probe(), spellings)
             )
         _:
             match namespace.named_type(root, qualifier):
@@ -404,14 +407,14 @@ private pure func permission_items(site: PermissionAt) -> List[Offered]:
 private pure func keyword_allowed_in_scope(
     word: String,
     scope: Option[CompletionPermissionScope],
-    in_test_suite: Bool
+    may_mock: Bool
 ) -> Bool:
     match (word, scope):
         ("allow", Some(UnscopedCompletionScope(_))): True
         ("allow", Some(_)): False
         ("disallow", Some(AllowCompletionScope(active))): active != EMPTY_PERMISSIONS
         ("disallow", Some(_)): False
-        ("mock", Some(UnscopedCompletionScope(_) | AllowCompletionScope(_))): in_test_suite
+        ("mock", Some(UnscopedCompletionScope(_) | AllowCompletionScope(_))): may_mock
         ("mock", _): False
         _: True
 
@@ -474,21 +477,21 @@ pure func probed_completion(
                                 found.locals.named_items(spellings, VariableItem, LocalRank, False),
                                 found.namespace
                                     .module_names(ROOT_MODULE_ID)
-                                    .scope_items(spellings),
+                                    .scope_items(found.unusable, spellings),
                                 Some(found.permission_scope),
-                                found.in_test_suite
+                                found.may_mock
                             )
                         _:
                             ([], analysis.checked_module_items(), None, False)
 
-                    (locals, module_items, scope, in_test_suite) = named
+                    (locals, module_items, scope, may_mock) = named
 
                     keywords = OFFERED_KEYWORDS
                         .filter(
                             pure func(word: String) -> Bool: keyword_allowed_in_scope(
                                 word,
                                 scope,
-                                in_test_suite
+                                may_mock
                             )
                         )
                         .map(
@@ -540,6 +543,7 @@ private pure func checked_module_items(analysis: Option[Analysis]) -> List[Offer
                 .analysis_namespace()
                 .module_names(ROOT_MODULE_ID)
                 .scope_items(
+                    checked.unusable_without_probe(),
                     checked
                         .analysis_names()
                         .name_spellings()
@@ -931,11 +935,22 @@ private pure func in_import_block(tokens: List[Token], reached: Int) -> Bool:
 -- An item for each entry, spelled from `spellings`, the analysis's names by id.
 -- `module_names` and `offered_entries` list each entity once, and each variant
 -- spelling once however many of a module's variants share it, so each label
--- and kind is one item.
-private pure func scope_items(entries: List[Entry], spellings: List[String]) -> List[Offered]:
+-- and kind is one item. The functions in `unusable` have none.
+private pure func scope_items(
+    entries: List[Entry],
+    unusable: List[FunctionId],
+    spellings: List[String]
+) -> List[Offered]:
     var items: List[Offered] = []
 
     for entry in entries:
+        match entry.entry_value():
+            Some(NamedFunction(id, _)):
+                if unusable.contains(id):
+                    continue
+            _:
+                void
+
         match spellings.get(entry.name.id.name_number()):
             Some(label):
                 if label.is_synthesized_name():

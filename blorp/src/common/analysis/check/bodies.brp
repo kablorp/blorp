@@ -9,7 +9,20 @@ import:
     ../../syntax/names: NameId
     ../../syntax/permissions: EMPTY_PERMISSIONS, PermissionSet, add_permission, subtract_permissions
     ../../syntax/positions: written_text
-    ../../syntax/source: ModuleId, is_user_code
+    ../../syntax/source:
+        ModuleId,
+        ModuleKind(
+            FoundationTypesModule,
+            FoundationPreludeModule,
+            FoundationMethodsModule,
+            LibraryModule,
+            InternalLibraryModule,
+            PackageModule,
+            InternalPackageModule,
+            UserModule,
+            TestModule
+        ),
+        is_user_code
     ../../syntax/syntax:
         IntegerFormat(Int64Format),
         ParsedBinding,
@@ -78,6 +91,7 @@ import:
             PatternChar
         ),
         PatternHead(BareHead, QualifiedHead),
+        PostfixOperation(ReceiverInvocation),
         statement_end,
         ParsedStatement(
             TupleBinding,
@@ -154,6 +168,7 @@ import:
         ResolutionContext,
         accept_method_call,
         accepted_function,
+        in_test_code,
         is_direct_runtime_target,
         method_id_contract,
         without_assert_exit
@@ -184,6 +199,8 @@ import:
             ImpureMockLambda,
             ImpureMockReplacement,
             MockLambdaArityMismatch,
+            TestFuncOutsideTest,
+            UninferableTypeParameter,
             UnknownFunction
         ),
         MockBoundFailure,
@@ -203,6 +220,7 @@ import:
         ),
         PureRaceSite(PureFunctionRace, PureLambdaRace, ConstantRace),
         TaskRule(TaskSiblingBinding, TaskAssignment),
+        call_error,
         concurrency_error,
         RecursionError(
             CallableTailRecursionUnsupported,
@@ -228,6 +246,7 @@ import:
             InvalidCheckedUnion,
             InvalidRecordDeclaration,
             InvalidResolvedParameter,
+            TestFuncInApplication,
             UnsupportedPatternReachedResolution,
             LoopControlOutsideLoop,
             NestedPropagation,
@@ -266,9 +285,13 @@ import:
             NonVoidStatement,
             PropagationNeedsReturn,
             AssertOutsideTest,
+            AssertNeedsFailure,
             AssertCannotEndTest,
             AssertedResult,
+            AssertedOption,
             AssertNeedsBool,
+            PropagationNeedsResultOrOption,
+            PropagationNeedsNamedType,
             PropagationNeedsResultValue,
             PropagationOptionInResult,
             PropagationNeedsOptionValue,
@@ -281,6 +304,7 @@ import:
         MockError(
             DuplicateMockTarget,
             MockImpureCallableReturnTarget,
+            MockOutsideTest,
             MockResourceTarget,
             MockRuntimeTarget,
             MockScopedTarget,
@@ -499,7 +523,7 @@ import:
         admit_resource_body,
         admit_resource_constant,
         resource_defaults
-    ./resource_types: TypeRef methods, first_mentioned
+    ./resource_types: TypeRef methods, as_resource, first_mentioned
     ./scope:
         ScopedValue(DataLocal, CallableLocal),
         LocalBinding,
@@ -507,6 +531,7 @@ import:
         bind_local,
         with_literal,
         lookup_binding,
+        scoped_definition,
         CallableBinding
     ./signatures: AcceptedBody(BuiltinBody, MatchBody, ValueBody), AcceptedFunction
     ./traits: TraitAvailability
@@ -2053,6 +2078,11 @@ private pure func resolve_mock_bindings(
     block: ResolvedStatements,
     context: ResolutionContext
 ) -> Result[ResolvedMockBindings, CheckError]:
+    _: Void ?= if context.may_mock:
+        Ok(void)
+    else:
+        Err(mock_error(written.span, MockOutsideTest))
+
     var resolved_bindings: List[CheckedMockBinding] = []
     var setup: List[CheckedStatement] = []
     var lambdas = block.lambdas
@@ -4939,7 +4969,16 @@ private pure func resolve_body(
         scopes = NO_SCOPES
     }
 
-    if context.test.is_some():
+    -- An assert ends the function from this path, which has no tail calls.
+    asserting = context.test
+        .is_some()
+        .and(
+            accepted.declaration.tail_annotation
+                .is_none()
+                .or(accepted.declaration.statements.any(holds_assert))
+        )
+
+    if asserting:
         accepted.finish_propagating_function(0, block, result, context)
     else:
         accepted.resolve_function_prefix(0, block, result, context)
@@ -5132,11 +5171,9 @@ private pure func bind_value(block: ResolvedStatements, value: CheckedExpr) -> B
     }
 
 
--- An assert's condition as its source writes it, for a failure to show.
-private pure func written_condition(test: CheckedTest, written: ParsedAssert) -> String:
-    span = written.condition.span
-
-    test.file.lines
+-- A part of the test as its source writes it, for a failure to show.
+private pure func written_source(test: CheckedTest, span: Span) -> String:
+    test.source.lines
         .written_text(span.start, span.end)
         .on_one_line()
 
@@ -5158,53 +5195,59 @@ private pure func checked_call(
     }
 
 
--- The locals that `condition` names, each once and in order, as `named_value` of
--- testing.brp writes them. One that is a whole side is shown already, and a
--- function has nothing to show.
+-- The locals of `scope` that `value` names, each once and in order, as
+-- `named_value` of testing.brp writes them. One that is a whole side is shown
+-- already, and a function or a resource has nothing to show.
 private pure func named_locals(
-    condition: ResolvedValue,
+    value: ResolvedValue,
     sides: List[CheckedExpr],
-    start: ResolvedStatements,
+    scope: List[ScopedValue],
     test: CheckedTest,
-    body: BodyOwner
-) -> List[CheckedExpr]:
+    context: ResolutionContext
+) -> Result[List[CheckedExpr], CheckError]:
     var shown: List[BindingId] = []
     var written: List[CheckedExpr] = []
+    var failure: Option[CheckError] = None
 
     for side in sides:
         match side.form:
             ReadBinding(id): shown = shown.append(id)
             _: void
 
-    for use in condition.uses:
+    for use in value.uses:
         match use.referent:
             BindingReferent(local):
                 id = local.binding
 
-                if (local.owner == body).and(
+                if (local.owner == context.caller.body).and(
                     shown
                         .contains(id)
                         .not()
                 ):
-                    match start.bindings.definitions.get(id.binding_number()):
+                    match scope.scoped_definition(id):
                         Some(definition):
                             shown = shown.append(id)
                             value_type = definition.value_type
 
-                            match value_type:
-                                CallableType(_, _, _):
+                            match (value_type, value_type.as_resource(context.inventory, use.span)):
+                                (_, Err(error)):
+                                    failure = Some(error)
+                                    break
+                                (CallableType(_, _, _), _) | (_, Ok(Some(_))):
                                     void
-                                _:
+                                (_, Ok(None)):
                                     written = written.append(
                                         test.named_local(id, value_type, use.span)
                                     )
-                        -- A binding that the condition itself makes.
+                        -- A binding that the value itself makes.
                         None:
                             void
             _:
                 void
 
-    written
+    match failure:
+        Some(error): Err(error)
+        None: Ok(written)
 
 
 private pure func named_local(
@@ -5213,7 +5256,7 @@ private pure func named_local(
     value_type: TypeRef,
     span: Span
 ) -> CheckedExpr:
-    name = test.file.lines.written_text(span.start, span.end)
+    name = test.source.lines.written_text(span.start, span.end)
 
     checked_call(
         UserFunction(test.calls.named_value, [value_type]),
@@ -5273,7 +5316,7 @@ private pure func asserted_value(
         Some((_, left, right)): [left, right]
         None: [value]
 
-    locals = condition.named_locals(sides, start, test, context.caller.body)
+    locals ?= condition.named_locals(sides, start.scope, test, context)
 
     match compared:
         Some((call, left, right)):
@@ -5314,14 +5357,13 @@ private pure func asserted_value(
                     failure = UserFunction(test.calls.located_failure, []),
                     locals = locals
                 })
-            else if (
-                value.value_type
-                    .result_payloads(result)
-                    .is_some()
-            ):
-                Err(statement_error(span, AssertedResult(test.written_condition(written))))
             else:
-                Err(statement_error(span, AssertNeedsBool(value.value_type)))
+                shown = test.written_source(span)
+
+                match value.value_type.taken_union(context.designated):
+                    Some(TakenResult(_)): Err(statement_error(span, AssertedResult(shown)))
+                    Some(TakenOption(_)): Err(statement_error(span, AssertedOption(shown)))
+                    None: Err(statement_error(span, AssertNeedsBool(value.value_type)))
 
 
 -- The written message as an `Option[String]`, evaluated at the end of `block`.
@@ -5384,9 +5426,12 @@ private pure func assert_failure(
             value = checked_call(
                 asserted.failure,
                 asserted.shown.concat([
-                    expression(LiteralString(test.written_condition(written)), StringType),
                     expression(
-                        LiteralString(test.file.written_place(written.span.start)),
+                        LiteralString(test.written_source(written.condition.span)),
+                        StringType
+                    ),
+                    expression(
+                        LiteralString(test.source.written_place(written.span.start)),
                         StringType
                     ),
                     locals.value,
@@ -5434,6 +5479,23 @@ private pure func end_on_failure(
     )
 
 
+-- What the assert at `span` needs, where its function can return a failure.
+private pure func asserting_test(
+    context: ResolutionContext,
+    span: Span
+) -> Result[CheckedTest, CheckError]:
+    match context.test:
+        Some(test):
+            Ok(test)
+        None:
+            problem: StatementError = if context.in_test_code():
+                AssertNeedsFailure
+            else:
+                AssertOutsideTest
+
+            Err(statement_error(span, problem))
+
+
 -- An assert directly in a test, or in a scope that the test opens, whose
 -- statements are split around it.
 private pure func resolve_assert(
@@ -5446,7 +5508,7 @@ private pure func resolve_assert(
     context = stream.context
     span = written.span
     result = context.designated.result
-    test ?= context.test.to_result(statement_error(span, AssertOutsideTest))
+    test ?= context.asserting_test(span)
     result_type = result.ok.union_type([VoidType, test.calls.failure])
     asserted ?= written.asserted_value(start, test, context)
     failed ?= written.assert_failure(asserted, test, context)
@@ -5526,7 +5588,7 @@ private pure func resolve_nested_assert(
 ) -> Result[ResolvedStatements, CheckError]:
     span = written.span
     some = context.designated.option.some
-    test ?= context.test.to_result(statement_error(span, AssertOutsideTest))
+    test ?= context.asserting_test(span)
     recorded ?= test.recorded.to_result(statement_error(span, AssertCannotEndTest))
     asserted ?= written.asserted_value(block, test, context)
     failed ?= written.assert_failure(asserted, test, context)
@@ -5653,7 +5715,7 @@ private pure func resolve_asserting_statement(
         context.namespace,
         context.module,
         context.caller.body,
-        { id = test.file.recorded, span = span },
+        { id = test.source.recorded, span = span },
         recorded,
         definition
     )
@@ -5927,9 +5989,14 @@ private record ScopeContinuation {
 }
 
 
+-- What a `?=` takes a value out of, which the enclosing function's return type
+-- decides: a Result with its error type, or an Option.
 private union PropagationTarget:
     ResultPropagation(TypeRef)
     OptionPropagation
+    -- Any Result or Option, in a test. The value alone decides which, and only
+    -- then is its payload checked against the annotation.
+    TestPropagation(CheckedTest, ValueExpectation)
 
 
 private union ScopeFrameKind:
@@ -6039,26 +6106,11 @@ private pure func binding_expectation(
                 uses = []
             })
         None:
-            match written.annotation:
-                None:
-                    Ok({ expectation = UntypedValue, uses = [] })
-                Some(annotation):
-                    match context.resolve_body_type(annotation, []):
-                        Err(error):
-                            Err(error)
-                        Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
-                            Ok({
-                                expectation = CheckedAgainst(
-                                    annotated_type,
-                                    SourceAnnotation(annotation.type_span())
-                                ),
-                                uses = annotation_uses
-                            })
+            written.annotation.annotated_expectation(context)
 
 
-private pure func propagation_expectation(
+private pure func annotated_expectation(
     annotation: Option[TypeSyntax],
-    target: PropagationTarget,
     context: ResolutionContext
 ) -> Result[BindingExpectation, CheckError]:
     match annotation:
@@ -6069,25 +6121,62 @@ private pure func propagation_expectation(
                 Err(error):
                     Err(error)
                 Ok(ResolvedTypeTerm(annotated_type, annotation_uses)):
-                    expected: TypeRef = match target:
-                        ResultPropagation(error_type):
-                            NominalType(
-                                UnionAggregate(context.designated.result.ok.variant_owner()),
-                                [annotated_type, error_type]
-                            )
-                        OptionPropagation:
-                            NominalType(
-                                UnionAggregate(context.designated.option.some.variant_owner()),
-                                [annotated_type]
-                            )
-
                     Ok({
                         expectation = CheckedAgainst(
-                            expected,
+                            annotated_type,
                             SourceAnnotation(written_type.type_span())
                         ),
                         uses = annotation_uses
                     })
+
+
+-- What the value of a `?=` is checked against, when its annotation names the
+-- payload.
+private pure func source_expectation(
+    target: PropagationTarget,
+    annotated: ValueExpectation,
+    designated: DesignatedUnions
+) -> ValueExpectation:
+    match annotated:
+        CheckedAgainst(payload, site):
+            match target:
+                ResultPropagation(error): CheckedAgainst(payload.result_of(error, designated), site)
+                OptionPropagation: CheckedAgainst(payload.option_of(designated), site)
+                TestPropagation(_, _): UntypedValue
+        _:
+            annotated
+
+
+-- The function whose result `written` is, where it is a call.
+private pure func called_function(written: ValueExpression) -> Option[WrittenName]:
+    match written.applications.last():
+        Some(ReceiverInvocation(application)):
+            Some(application.callee)
+        Some(_):
+            None
+        None:
+            match written.base:
+                DirectApplication(name, _): Some(name)
+                QualifiedApplication(qualified, _): Some(qualified.name)
+                _: None
+
+
+-- The error of a `?=` whose value is wrong by itself. Nothing around the value
+-- gives it a type in a test, so a call that needs one for its result is bound
+-- first. A call inside the value, such as an argument, keeps its own error.
+private pure func source_error(
+    target: PropagationTarget,
+    written: ParsedPropagation,
+    error: CheckError
+) -> CheckError:
+    match (target, error.kind, written.value.called_function()):
+        (TestPropagation(_, _), CallRejection(UninferableTypeParameter(_)), Some(callee)):
+            if error.span == callee.span:
+                statement_error(error.span, PropagationNeedsNamedType)
+            else:
+                error
+        _:
+            error
 
 
 private pure func save_outer_scope(
@@ -6212,20 +6301,24 @@ private pure func resolve_scoped_propagation(
     frames: List[ScopeContinuation],
     block: ResolvedStatements
 ) -> Result[ResolvedFunctionValue, CheckError]:
-    returned = stream.accepted.signature.return_type
-    option = stream.context.designated.option
+    context = stream.context
+    return_type = stream.accepted.signature.return_type.value_type
 
-    target: PropagationTarget ?= match returned.value_type.result_payloads(stream.result):
-        Some(payloads):
-            Ok(ResultPropagation(payloads.error))
+    returned: TakenUnion ?= match return_type.taken_union(context.designated):
+        Some(returned): Ok(returned)
+        None: Err(statement_error(written.span, PropagationNeedsReturn(return_type)))
+
+    annotated ?= written.annotation.annotated_expectation(context)
+
+    target: PropagationTarget = match context.test:
+        Some(test):
+            TestPropagation(test, annotated.expectation)
         None:
-            match returned.value_type.option_payload(option):
-                Some(_):
-                    Ok(OptionPropagation)
-                None:
-                    Err(statement_error(written.span, PropagationNeedsReturn(returned.value_type)))
+            match returned:
+                TakenResult(payloads): ResultPropagation(payloads.error)
+                TakenOption(_): OptionPropagation
 
-    prepared ?= written.annotation.propagation_expectation(target, stream.context)
+    expectation = target.source_expectation(annotated.expectation, context.designated)
 
     match written.value.propagating_scope():
         Some(scoped_block):
@@ -6237,19 +6330,19 @@ private pure func resolve_scoped_propagation(
 
             stream.enter_scope_frame(
                 scoped_block,
-                AfterPropagationScope(written, prepared.uses, target, prepared.expectation, next),
+                AfterPropagationScope(written, annotated.uses, target, expectation, next),
                 frames,
                 block
             )
         None:
-            match block.resolve_value(written.value, prepared.expectation, stream.context):
+            match block.resolve_value(written.value, expectation, context):
                 Err(error):
-                    Err(error)
+                    Err(target.source_error(written, error))
                 Ok(source):
-                    with_annotation = if prepared.uses.is_empty():
+                    with_annotation = if annotated.uses.is_empty():
                         source
                     else:
-                        { source | uses = prepared.uses.concat(source.uses) }
+                        { source | uses = annotated.uses.concat(source.uses) }
 
                     stream.finish_propagation(
                         written,
@@ -6676,6 +6769,136 @@ private pure func complete_value_scope(
             Err(checker_invariant(outer_scope_span(outer.kind), InvalidInferenceWorklist))
 
 
+-- The Result or Option that a `?=` takes a value out of, by its payloads.
+private union TakenUnion:
+    TakenResult(ResultPayloads)
+    TakenOption(TypeRef)
+
+
+private pure func taken_union(source: TypeRef, designated: DesignatedUnions) -> Option[TakenUnion]:
+    match source.result_payloads(designated.result):
+        Some(payloads):
+            Some(TakenResult(payloads))
+        None:
+            source
+                .option_payload(designated.option)
+                .map(TakenOption)
+
+
+private pure func result_of(
+    value: TypeRef,
+    error: TypeRef,
+    designated: DesignatedUnions
+) -> TypeRef:
+    designated.result.ok.union_type([value, error])
+
+
+private pure func option_of(value: TypeRef, designated: DesignatedUnions) -> TypeRef:
+    designated.option.some.union_type([value])
+
+
+-- What `source`, the value written at `span`, is taken apart as, where `target`
+-- allows it.
+private pure func accepted_union(
+    target: PropagationTarget,
+    source: CheckedExpr,
+    span: Span,
+    returned: Span,
+    designated: DesignatedUnions
+) -> Result[TakenUnion, CheckError]:
+    source_type = source.value_type
+
+    match source_type.taken_union(designated):
+        None:
+            needed: StatementError = match target:
+                ResultPropagation(_): PropagationNeedsResultValue(source_type)
+                OptionPropagation: PropagationNeedsOptionValue(source_type)
+                TestPropagation(_, _): PropagationNeedsResultOrOption
+
+            Err(statement_error(span, needed))
+        Some(taken):
+            match (target, taken):
+                (ResultPropagation(error), TakenResult(payloads)):
+                    if payloads.error == error:
+                        Ok(taken)
+                    else:
+                        expected = payloads.value.result_of(error, designated)
+                        Err(source.source_mismatch(span, expected, SourceAnnotation(returned)))
+                (ResultPropagation(_), TakenOption(_)):
+                    Err(statement_error(span, PropagationOptionInResult(source_type)))
+                (OptionPropagation, TakenOption(_)):
+                    Ok(taken)
+                (OptionPropagation, TakenResult(_)):
+                    Err(statement_error(span, PropagationResultInOption(source_type)))
+                (TestPropagation(_, CheckedAgainst(annotated, site)), _):
+                    expected = match taken:
+                        TakenResult(payloads): annotated.result_of(payloads.error, designated)
+                        TakenOption(_): annotated.option_of(designated)
+
+                    if expected == source_type:
+                        Ok(taken)
+                    else:
+                        Err(source.source_mismatch(span, expected, site))
+                (TestPropagation(_, _), _):
+                    Ok(taken)
+
+
+-- `source`, the value of a `?=` written at `span`, is not of the `expected` type.
+private pure func source_mismatch(
+    source: CheckedExpr,
+    span: Span,
+    expected: TypeRef,
+    site: ExpectedTypeSite
+) -> CheckError:
+    value_error(
+        span,
+        ExpressionTypeMismatch({
+            expected = expected,
+            actual = { value_type = source.value_type, span = source.span },
+            expected_site = site
+        })
+    )
+
+
+-- The `TestFailure` of a `?=` in a test that finds no value: made of the error it
+-- finds, or of None. A check's own failure is shown as `assert` shows it.
+private pure func taken_failure(
+    test: CheckedTest,
+    written: ParsedPropagation,
+    error: Option[CheckedExpr],
+    locals: List[CheckedExpr]
+) -> CheckedExpr:
+    span = written.span
+    calls = test.calls
+
+    text = pure func(shown: String) -> CheckedExpr:
+        { form = LiteralString(shown), value_type = StringType, span = span }
+
+    failure = pure func(target: CallTarget, found: List[CheckedExpr]) -> CheckedExpr:
+        target.checked_call(
+            found.concat([
+                text(test.source.written_place(span.start)),
+                { form = ConstructList(locals), value_type = ListType(StringType), span = span }
+            ]),
+            calls.failure,
+            span
+        )
+
+    statement = text(test.written_source(span))
+
+    match error:
+        None:
+            failure(UserFunction(calls.none_failure, []), [statement])
+        Some(held):
+            if held.value_type == calls.failure:
+                failure(UserFunction(calls.placed_failure, []), [
+                    held,
+                    text(test.written_source(written.value.span))
+                ])
+            else:
+                failure(UserFunction(calls.error_failure, [held.value_type]), [held, statement])
+
+
 private pure func finish_propagation(
     stream: ScopedStreamContext,
     written: ParsedPropagation,
@@ -6688,69 +6911,17 @@ private pure func finish_propagation(
     tail: Option[ValueExpression]
 ) -> Result[ResolvedFunctionValue, CheckError]:
     returned = stream.accepted.signature.return_type
-    result = stream.result
     context = stream.context
+    result = context.designated.result
     option = context.designated.option
+    source_type = source.value.value_type
+    source_span = written.value.span
 
-    success_type: TypeRef ?= match target:
-        ResultPropagation(error_type):
-            match source.value.value_type.result_payloads(result):
-                Some(payloads):
-                    if payloads.error == error_type:
-                        Ok(payloads.value)
-                    else:
-                        Err(
-                            value_error(
-                                written.value.span,
-                                ExpressionTypeMismatch({
-                                    expected = NominalType(
-                                        UnionAggregate(result.ok.variant_owner()),
-                                        [payloads.value, error_type]
-                                    ),
-                                    actual = {
-                                        value_type = source.value.value_type,
-                                        span = source.value.span
-                                    },
-                                    expected_site = SourceAnnotation(returned.span)
-                                })
-                            )
-                        )
-                None:
-                    match source.value.value_type.option_payload(option):
-                        Some(_):
-                            Err(
-                                statement_error(
-                                    written.value.span,
-                                    PropagationOptionInResult(source.value.value_type)
-                                )
-                            )
-                        None:
-                            Err(
-                                statement_error(
-                                    written.value.span,
-                                    PropagationNeedsResultValue(source.value.value_type)
-                                )
-                            )
-        OptionPropagation:
-            match source.value.value_type.option_payload(option):
-                Some(payload):
-                    Ok(payload)
-                None:
-                    match source.value.value_type.result_payloads(result):
-                        Some(_):
-                            Err(
-                                statement_error(
-                                    written.value.span,
-                                    PropagationResultInOption(source.value.value_type)
-                                )
-                            )
-                        None:
-                            Err(
-                                statement_error(
-                                    written.value.span,
-                                    PropagationNeedsOptionValue(source.value.value_type)
-                                )
-                            )
+    taken ?= target.accepted_union(source.value, source_span, returned.span, context.designated)
+
+    success_type = match taken:
+        TakenResult(payloads): payloads.value
+        TakenOption(payload): payload
 
     -- Keep RHS evaluation as a statement: its match may publish new versions
     -- of mutable prefix bindings before the success continuation reads them.
@@ -6760,11 +6931,16 @@ private pure func finish_propagation(
         origin = BodyLocal,
         mutable = False,
         named = False,
-        value_type = source.value.value_type,
-        span = written.value.span
+        value_type = source_type,
+        span = source_span
     }
 
-    bindings = source.bindings.declare(source_definition)
+    -- A test's failure reads the locals that the value names.
+    read = match target:
+        TestPropagation(_, _): source.bindings.note_reads(source.uses, context.caller.body)
+        _: source.bindings
+
+    bindings = read.declare(source_definition)
     success = bindings.next_binding()
 
     named: Bool = match written.binder:
@@ -6821,164 +6997,110 @@ private pure func finish_propagation(
         scopes = prefix_scopes
     })
 
-    root: CheckedPatternPlace = { value_type = source.value.value_type, route = MatchRoot }
-    continuation_scopes = merge_scopes(prefix_scopes, continuation.scopes)
+    root: CheckedPatternPlace = { value_type = source_type, route = MatchRoot }
+    failure = continuation.bindings.next_binding()
 
-    match target:
-        ResultPropagation(error_type):
-            failure = continuation.bindings.next_binding()
+    selected = pure func(
+        arm: Int,
+        variant: VariantId,
+        fields: List[TypeRef]
+    ) -> patterns.UnionSelectionCase:
+        {
+            arm = match_arm_id(arm),
+            variant = variant,
+            fields = fields,
+            arguments = fields.map(
+                pure func(field: TypeRef) -> CheckedPatternArgument: BorrowPlace({
+                    value_type = field,
+                    route = UnionField(root, variant, 0)
+                })
+            )
+        }
 
-            error_definition: BindingDefinition = {
+    error: Option[CheckedExpr] = match taken:
+        TakenResult(payloads):
+            Some({ form = ReadBinding(failure), value_type = payloads.error, span = source_span })
+        TakenOption(_):
+            None
+
+    cases = match taken:
+        TakenResult(payloads):
+            [selected(0, result.ok, [success_type]), selected(1, result.err, [payloads.error])]
+        TakenOption(_):
+            [selected(0, option.some, [success_type]), selected(1, option.none, [])]
+
+    selection ?= patterns.union_selection(cases, source_type, written.span, context)
+
+    locals: List[CheckedExpr] ?= match target:
+        TestPropagation(test, _): source.named_locals([source.value], block.scope, test, context)
+        ResultPropagation(_) | OptionPropagation: Ok([])
+
+    -- The selected source's variant and the constructed return's share a
+    -- declaration, but their enclosing Result or Option instantiations can differ
+    -- after specialization.
+    returned_form: CheckedForm = match target:
+        ResultPropagation(_) | OptionPropagation:
+            match error:
+                Some(held): ConstructVariant(result.err, [held])
+                None: ConstructVariant(option.none, [])
+        TestPropagation(test, _):
+            ConstructVariant(result.err, [test.taken_failure(written, error, locals)])
+
+    captured = match error:
+        Some(_): [failure]
+        None: []
+
+    ended = match error:
+        None:
+            continuation.bindings
+        Some(held):
+            continuation.bindings.declare({
                 origin = MatchCapture,
                 mutable = False,
                 named = False,
-                value_type = error_type,
-                span = written.value.span
-            }
+                value_type = held.value_type,
+                span = source_span
+            })
 
-            error_value: CheckedExpr = {
-                form = ReadBinding(failure),
-                value_type = error_type,
-                span = written.value.span
-            }
-
-            match patterns.union_selection(
-                [
+    Ok({
+        lambdas = continuation.lambdas,
+        bindings = ended,
+        statements = pre_statements,
+        uses = pre_uses.concat(continuation.uses),
+        scopes = merge_scopes(prefix_scopes, continuation.scopes),
+        propagation_span = Some(written.span),
+        value = {
+            form = Match({
+                scrutinee = {
+                    form = ReadBinding(source_id),
+                    value_type = source_type,
+                    span = source_span
+                },
+                selection = selection,
+                carried = NOTHING_CARRIED,
+                arms = [
                     {
-                        arm = match_arm_id(0),
-                        variant = result.ok,
-                        fields = [success_type],
-                        arguments = [
-                            BorrowPlace({
-                                value_type = success_type,
-                                route = UnionField(root, result.ok, 0)
-                            })
-                        ]
+                        id = match_arm_id(0),
+                        inputs = [success],
+                        statements = continuation.statements,
+                        value = continuation.value
                     },
                     {
-                        arm = match_arm_id(1),
-                        variant = result.err,
-                        fields = [error_type],
-                        arguments = [
-                            BorrowPlace({
-                                value_type = error_type,
-                                route = UnionField(root, result.err, 0)
-                            })
-                        ]
+                        id = match_arm_id(1),
+                        inputs = captured,
+                        statements = [],
+                        value = {
+                            form = returned_form,
+                            value_type = returned.value_type,
+                            span = written.span
+                        }
                     }
-                ],
-                source.value.value_type,
-                written.span,
-                context
-            ):
-                Err(error):
-                    Err(error)
-                Ok(matched_selection):
-                    -- The selected source Err and constructed return Err share a declaration,
-                    -- but their enclosing Result instantiations can differ after specialization.
-                    Ok({
-                        lambdas = continuation.lambdas,
-                        bindings = continuation.bindings.declare(error_definition),
-                        statements = pre_statements,
-                        uses = pre_uses.concat(continuation.uses),
-                        scopes = continuation_scopes,
-                        propagation_span = Some(written.span),
-                        value = {
-                            form = Match({
-                                scrutinee = {
-                                    form = ReadBinding(source_id),
-                                    value_type = source.value.value_type,
-                                    span = written.value.span
-                                },
-                                selection = matched_selection,
-                                carried = NOTHING_CARRIED,
-                                arms = [
-                                    {
-                                        id = match_arm_id(0),
-                                        inputs = [success],
-                                        statements = continuation.statements,
-                                        value = continuation.value
-                                    },
-                                    {
-                                        id = match_arm_id(1),
-                                        inputs = [failure],
-                                        statements = [],
-                                        value = {
-                                            form = ConstructVariant(result.err, [error_value]),
-                                            value_type = returned.value_type,
-                                            span = written.span
-                                        }
-                                    }
-                                ]
-                            }),
-                            value_type = returned.value_type,
-                            span = written.span
-                        }
-                    })
-        OptionPropagation:
-            match patterns.union_selection(
-                [
-                    {
-                        arm = match_arm_id(0),
-                        variant = option.some,
-                        fields = [success_type],
-                        arguments = [
-                            BorrowPlace({
-                                value_type = success_type,
-                                route = UnionField(root, option.some, 0)
-                            })
-                        ]
-                    },
-                    { arm = match_arm_id(1), variant = option.none, fields = [], arguments = [] }
-                ],
-                source.value.value_type,
-                written.span,
-                context
-            ):
-                Err(error):
-                    Err(error)
-                Ok(matched_selection):
-                    -- The selected source None and constructed return None share a declaration,
-                    -- but their enclosing Option instantiations can differ after specialization.
-                    Ok({
-                        lambdas = continuation.lambdas,
-                        bindings = continuation.bindings,
-                        statements = pre_statements,
-                        uses = pre_uses.concat(continuation.uses),
-                        scopes = continuation_scopes,
-                        propagation_span = Some(written.span),
-                        value = {
-                            form = Match({
-                                scrutinee = {
-                                    form = ReadBinding(source_id),
-                                    value_type = source.value.value_type,
-                                    span = written.value.span
-                                },
-                                selection = matched_selection,
-                                carried = NOTHING_CARRIED,
-                                arms = [
-                                    {
-                                        id = match_arm_id(0),
-                                        inputs = [success],
-                                        statements = continuation.statements,
-                                        value = continuation.value
-                                    },
-                                    {
-                                        id = match_arm_id(1),
-                                        inputs = [],
-                                        statements = [],
-                                        value = {
-                                            form = ConstructVariant(option.none, []),
-                                            value_type = returned.value_type,
-                                            span = written.span
-                                        }
-                                    }
-                                ]
-                            }),
-                            value_type = returned.value_type,
-                            span = written.span
-                        }
-                    })
+                ]
+            }),
+            value_type = returned.value_type,
+            span = written.span
+        }
+    })
 
 
 private pure func option_payload(
@@ -7218,30 +7340,130 @@ private pure func race_in(
                     None
 
 
--- The tests of a program, and what their asserts call.
+-- The test code of a program, and what its asserts call.
 record TestBodies {
     calls: DesignatedTesting,
     tests: ProgramTests
 }
 
 
+-- What an assert in the body of `accepted` needs: a test, or a `test func` whose
+-- result can be a failure.
 private pure func checked_test(
+    accepted: AcceptedFunction,
     tests: Option[TestBodies],
-    id: FunctionId,
-    module: ModuleId
+    result: DesignatedResult[VariantId]
 ) -> Option[CheckedTest]:
-    match tests:
-        None:
-            None
-        Some(present):
-            match present.tests.files.find(pure func(file): file.module == module):
-                Some(file):
-                    if present.tests.functions.contains(id):
-                        Some({ calls = present.calls, file = file, recorded = None })
-                    else:
-                        None
-                None:
+    present ?= tests
+
+    failing = accepted.declaration.for_tests.and(
+        (
+            accepted.signature.return_type.value_type
+                .result_payloads(result)
+                .map(pure func(payloads) -> TypeRef: payloads.error)
+            == Some(present.calls.failure)
+        )
+    )
+
+    source ?= if failing:
+        present.tests.sources.find(pure func(source): source.module == accepted.body_types.module)
+    else:
+        None
+
+    Some({ calls = present.calls, source = source, recorded = None })
+
+
+-- `failure`, or else the first use of a `test func` in `body`, where `guarded` says
+-- that it may have none. Every body that is not test code is guarded, so an
+-- application build needs the body of no `test func`.
+private pure func refused_test_func(
+    body: BodyCalls,
+    functions: List[AcceptedFunction],
+    guarded: Bool,
+    failure: Option[CheckError]
+) -> Option[CheckError]:
+    match (guarded, failure):
+        (True, None): body.test_func_use(functions)
+        _: failure
+
+
+private pure func test_func_use(
+    body: BodyCalls,
+    functions: List[AcceptedFunction]
+) -> Option[CheckError]:
+    misused = pure func(id: FunctionId, span: Span) -> Option[CheckError]:
+        match functions.get(id.function_number()):
+            Some(used):
+                if used.declaration.for_tests:
+                    Some(call_error(span, TestFuncOutsideTest(used.declaration.function_name.id)))
+                else:
                     None
+            None:
+                None
+
+    misused_choice = pure func(choice: CallableChoice, span: Span) -> Option[CheckError]:
+        match choice:
+            NamedCallable(id, _): misused(id, span)
+            _: None
+
+    var found: Option[CheckError] = None
+
+    for call in body.calls:
+        found = match call.target:
+            UserFunction(id, _): misused(id, call.span)
+            _: None
+
+        for operand in call.operands:
+            match (found, operand):
+                (None, CallableOperand(_, choice, span)): found = misused_choice(choice, span)
+                _: void
+
+        if found.is_some():
+            break
+
+    for value in body.requests:
+        match (found, value.form):
+            (None, MakeCallable(choice)): found = misused_choice(choice, value.span)
+            _: void
+
+    found
+
+
+-- A second check on `refused_test_func`, which refuses whatever could queue the body of
+-- a `test func` in an application build.
+private pure func reached_test_func(
+    functions: List[AcceptedFunction],
+    elaborations: List[FunctionElaboration]
+) -> Option[CheckError]:
+    reached ?= functions.find(pure func(accepted: AcceptedFunction) -> Bool:
+        match elaborations.get(accepted.id.function_number()):
+            Some(BodyNotReached) | None: False
+            _: accepted.declaration.for_tests
+    )
+
+    Some(checker_invariant(reached.declaration.function_name.span, TestFuncInApplication))
+
+
+-- Whether the place of a body lets it `mock`: in a test file only test code may, and
+-- elsewhere also whatever `suites_may_mock` allows.
+private pure func place_may_mock(
+    module: ModuleId,
+    modules: List[ParsedModuleRow],
+    for_tests: Bool,
+    suites_may_mock: Bool
+) -> Bool:
+    match modules.get(module.module_number()):
+        Some(row):
+            match row.role:
+                UserModule:
+                    for_tests.or(suites_may_mock)
+                TestModule:
+                    for_tests
+                -- Permission checking refuses these, each in its own words.
+                FoundationTypesModule | FoundationPreludeModule | FoundationMethodsModule | LibraryModule | InternalLibraryModule | PackageModule | InternalPackageModule:
+                    True
+        None:
+            False
 
 
 -- Every user body is elaborated, and with `whole_library` every library body
@@ -7252,14 +7474,19 @@ private pure func checked_test(
 -- the first reported is the one checking every body in order finds. A library
 -- body's error is found only when the body is reached, after every user body.
 -- `synthesized_entry` is the entry function assembly wrote, if it wrote one: no
--- source spells its names, so its body records none.
+-- source spells its names, so its body records none, and it runs the tests.
+-- An application build leaves out the body of each `test func`, which nothing in it
+-- may use; `check_test_funcs` checks them too.
 pure func resolve_functions(
     functions: List[AcceptedFunction],
     modules: List[ParsedModuleRow],
     whole_library: Bool,
     collect_uses: Bool,
     for_completion: Bool,
-    in_test_suite: Bool,
+    check_test_funcs: Bool,
+    -- Until every suite is a test file, a program with a `TESTS` suite may mock in
+    -- any function of an ordinary module.
+    suites_may_mock: Bool,
     declarations: CheckedDeclarations,
     callable_facts: NominalCallableFacts,
     inventory: DeclarationInventory,
@@ -7293,14 +7520,22 @@ pure func resolve_functions(
     members = trait_table.member_bodies()
     var pending: List[Int] = []
     var failure: Option[CheckError] = None
+    var has_test_funcs: Bool = False
 
     for accepted in functions:
+        for_tests = accepted.declaration.for_tests
+
+        if for_tests:
+            has_test_funcs = True
+
         match modules.get(accepted.body_types.module.module_number()):
             Some(module):
                 -- A probe's body that holds the completion hole is checked first, so
                 -- that no other body's error stops checking before the hole.
                 if Some(accepted.id) == completion_body:
                     pending = [accepted.id.function_number()].concat(pending)
+                else if for_tests.and(check_test_funcs.not()):
+                    void
                 else if whole_library.or(module.role.is_user_code()):
                     pending = pending.append(accepted.id.function_number())
             None:
@@ -7380,7 +7615,7 @@ pure func resolve_functions(
                     test = None,
                     collect_uses = collect_uses,
                     completion_scope = const_completion_scope,
-                    in_test_suite = False
+                    may_mock = declaration.module.place_may_mock(modules, False, suites_may_mock)
                 }
 
                 empty: ResolvedStatements = {
@@ -7437,6 +7672,12 @@ pure func resolve_functions(
                                     no_origin
                                 )
 
+                                failure = reached.refused_test_func(
+                                    functions,
+                                    has_test_funcs,
+                                    failure
+                                )
+
                                 initializer_reach = initializer_reach.append(reached)
                                 pending = pending.reach_calls(reached, trait_table, members)
                     Err(error):
@@ -7458,6 +7699,8 @@ pure func resolve_functions(
                         mock_scoped_lambdas = mock_scoped_lambdas.append(lambda_id(lambda_position))
 
                     reached = calls_of(lambda.statements, lambda.body, no_origin)
+
+                    failure = reached.refused_test_func(functions, has_test_funcs, failure)
                     lambda_reach = lambda_reach.append(reached)
                     pending = pending.reach_calls(reached, trait_table, members)
                 Some(CollectingLambda(_)) | None:
@@ -7488,6 +7731,8 @@ pure func resolve_functions(
         position = pending.get_or(head, 0)
         head = head + 1
         first_lambda = lambdas.length()
+        -- Whether this body may use no `test func`, and the program has one.
+        var guarded: Bool = False
 
         -- A body is queued once per call that reaches it and elaborated once.
         unelaborated: Option[AcceptedFunction] = match elaborations.get(position):
@@ -7508,8 +7753,13 @@ pure func resolve_functions(
                         )
                     Some(receiver_scope):
                         id = accepted.id
+                        for_tests = accepted.declaration.for_tests
 
-                        test = test_bodies.checked_test(id, accepted.body_types.module)
+                        guarded = has_test_funcs.and(
+                            for_tests
+                                .or(synthesized_entry == Some(id))
+                                .not()
+                        )
 
                         fn_completion_scope: CompletionPermissionScope = if for_completion.not():
                             NotCompletionProbe
@@ -7522,8 +7772,12 @@ pure func resolve_functions(
                                 Some(module): module.role.is_user_code()
                                 None: False
 
+                            is_test: Bool = match test_bodies:
+                                Some(present): present.tests.functions.contains(id)
+                                None: False
+
                             if in_user_module:
-                                UnscopedCompletionScope((entrypoint == Some(id)).or(test.is_some()))
+                                UnscopedCompletionScope((entrypoint == Some(id)).or(is_test))
                             else:
                                 LibraryCompletionScope
 
@@ -7548,10 +7802,14 @@ pure func resolve_functions(
                             designated = designated,
                             race = race.race_in(accepted.body_types.module, modules, first_home),
                             in_source_loop = False,
-                            test = test,
+                            test = accepted.checked_test(test_bodies, result),
                             collect_uses = collect_uses,
                             completion_scope = fn_completion_scope,
-                            in_test_suite = in_test_suite
+                            may_mock = accepted.body_types.module.place_may_mock(
+                                modules,
+                                for_tests,
+                                suites_may_mock
+                            )
                         }
 
                         signature = accepted.signature
@@ -7626,6 +7884,12 @@ pure func resolve_functions(
                                             no_origin
                                         )
 
+                                        failure = reached.refused_test_func(
+                                            functions,
+                                            guarded,
+                                            failure
+                                        )
+
                                         function_reach = function_reach.set(position, reached)
                                         pending = pending.reach_calls(reached, trait_table, members)
                                         lambdas = published.lambdas
@@ -7650,10 +7914,19 @@ pure func resolve_functions(
                         mock_scoped_lambdas = mock_scoped_lambdas.append(lambda_id(lambda_position))
 
                     reached = calls_of(lambda.statements, lambda.body, no_origin)
+
+                    failure = reached.refused_test_func(functions, guarded, failure)
                     lambda_reach = lambda_reach.append(reached)
                     pending = pending.reach_calls(reached, trait_table, members)
                 Some(CollectingLambda(_)) | None:
                     void
+
+    if has_test_funcs.and(
+        check_test_funcs
+            .or(failure.is_some())
+            .not()
+    ):
+        failure = functions.reached_test_func(elaborations)
 
     match failure:
         Some(error):

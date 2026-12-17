@@ -5432,7 +5432,7 @@ private pure func consume_binding(state: ParserState) -> Result[LineForm, Diagno
             TestBody | TestLoop:
                 help = match target.binder:
                     NamedBinder(_):
-                        "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`"
+                        "compare the whole value, as in `assert parse_int(text) == Some(3)`, or use `match`; steps that need `?=` go in a `test func` that the test asserts"
                     DiscardBinder(_):
                         "write `assert` in place of `_ ?=`"
 
@@ -6875,6 +6875,14 @@ private pure func consume_function_lines(start: ParserState) -> Result[Statement
     match ended:
         BodyEnd(body, next):
             Ok({ statements = statements, body = body, next = next.with_context(start.context) })
+        BodyStatement(AssertStatement(written), _):
+            Err(
+                diagnostic(
+                    written.span,
+                    "expected the function's value after the last assert",
+                    "return `Result[Void, TestFailure]` and end it with `Ok(void)`, or with `Ok` of the value that it returns"
+                )
+            )
         BodyStatement(_, next):
             Err(
                 expected_syntax(
@@ -7036,24 +7044,31 @@ private record HeaderResult {
 
 
 -- The shared signature ends before its body colon or requirement newline.
-private pure func consume_signature(start: ParserState) -> Result[HeaderResult, Diagnostic]:
-    purity: Purity = if start.at_pure():
-        Pure
+-- `for_tests` says that `test` stands before `func`.
+private pure func consume_signature(
+    start: ParserState,
+    for_tests: Bool
+) -> Result[HeaderResult, Diagnostic]:
+    (purity, unmarked) = if start.at_pure():
+        (Purity.Pure, start.shifted(1))
     else:
-        Impure
+        (Purity.Impure, start)
+
+    keyword = if for_tests:
+        unmarked.shifted(1)
+    else:
+        unmarked
 
     after_func ?= match purity:
         Pure:
-            after_pure = start.shifted(1)
-
-            after_pure.expect(
-                after_pure.at_func(),
+            keyword.expect(
+                keyword.at_func(),
                 "expected 'func' after 'pure'",
                 "write pure func name() -> Int:"
             )
         Impure:
-            start.expect(
-                start.at_func(),
+            keyword.expect(
+                keyword.at_func(),
                 "expected a function declaration at column 1",
                 "start with func main() -> Int:"
             )
@@ -7083,8 +7098,11 @@ private pure func consume_signature(start: ParserState) -> Result[HeaderResult, 
 
 
 -- Ordinary functions still require their colon and actual indented body.
-private pure func consume_header(start: ParserState) -> Result[HeaderResult, Diagnostic]:
-    signature ?= start.consume_signature()
+private pure func consume_header(
+    start: ParserState,
+    for_tests: Bool
+) -> Result[HeaderResult, Diagnostic]:
+    signature ?= start.consume_signature(for_tests)
 
     after_header ?= signature.next.expect(
         signature.next.at_colon(),
@@ -7114,7 +7132,7 @@ private record ParsedAnnotation {
 
 
 -- `@tail_recursive` takes a line of its own, directly above the function's
--- first keyword: `private`, `pure` or `func`. `next` is at that keyword.
+-- first keyword: `private`, `pure`, `test` or `func`. `next` is at that keyword.
 -- `next_line` and `keyword` mean something only once `after_name` is the
 -- annotation line's end, which the checks below test first.
 private pure func consume_annotation_target(
@@ -7172,6 +7190,7 @@ private pure func consume_annotation_target(
         keyword
             .at_pure()
             .or(keyword.at_func())
+            .or(keyword.at_test_func())
             .and(
                 keyword
                     .at_test()
@@ -7254,7 +7273,7 @@ private pure func holding_hole(
             None
 
 
--- `start` is at `pure` or `func`; the caller has read any annotation and
+-- `start` is at `pure`, `test` or `func`; the caller has read any annotation and
 -- `private` before it.
 private pure func consume_function(
     start: ParserState,
@@ -7263,7 +7282,8 @@ private pure func consume_function(
     visibility: Visibility,
     tail_annotation: Option[Span]
 ) -> Result[FunctionResult, Diagnostic]:
-    header ?= start.consume_header()
+    for_tests = start.at_test_func()
+    header ?= start.consume_header(for_tests)
     body ?= header.next.consume_function_lines()
 
     Ok({
@@ -7273,6 +7293,7 @@ private pure func consume_function(
             visibility = visibility,
             tail_annotation = tail_annotation,
             purity = header.header.purity,
+            for_tests = for_tests,
             function_name = header.header.function_name,
             type_parameters = header.header.type_parameters,
             parameters = header.header.parameters,
@@ -7321,6 +7342,7 @@ private pure func consume_default_trait_method(
         visibility = visibility,
         tail_annotation = None,
         purity = signature.header.purity,
+        for_tests = False,
         function_name = signature.header.function_name,
         type_parameters = signature.header.type_parameters,
         parameters = signature.header.parameters,
@@ -7338,7 +7360,7 @@ private pure func consume_trait_method(
     module: ModuleId,
     visibility: Visibility
 ) -> Result[TraitMethodResult, Diagnostic]:
-    signature ?= state.consume_signature()
+    signature ?= state.consume_signature(False)
     span = { state.parser_span() | end = signature.next.parser_span().start }
 
     if signature.next.at_colon():
@@ -7359,7 +7381,7 @@ private pure func consume_trait_methods(
     methods: List[ParsedTraitMethod],
     hole_owner: Option[WrittenName]
 ) -> Result[ParsedTraitMethods, Diagnostic]:
-    _: Void ?= state.refuse_private_method(PRIVATE_TRAIT_METHOD_HELP)
+    _: Void ?= state.refuse_method_mark(PRIVATE_TRAIT_METHOD_HELP)
     method ?= state.consume_trait_method(module, visibility)
     gathered = methods.append(method.method)
 
@@ -7514,12 +7536,20 @@ private PRIVATE_IMPLEMENTATION_METHOD_HELP: String = "remove private; write priv
 private PRIVATE_TRAIT_METHOD_HELP: String = "remove private; write private before trait to hide the trait and its methods, or use a private free function"
 
 
-private pure func refuse_private_method(
+private pure func refuse_method_mark(
     state: ParserState,
-    help: String
+    private_help: String
 ) -> Result[Void, Diagnostic]:
     if state.at_private():
-        Err(expected_syntax(state, "a method cannot be private", help))
+        Err(expected_syntax(state, "a method cannot be private", private_help))
+    else if state.at_test_func():
+        Err(
+            expected_syntax(
+                state,
+                "a method cannot be a `test func`",
+                "declare it on its own, as a function that takes the value"
+            )
+        )
     else:
         Ok(void)
 
@@ -7534,7 +7564,7 @@ private pure func consume_implementation_methods(
     -- A free function can start at `private`, so the caller names the start; a
     -- method starts at its own first token, its annotation if it has one.
     annotation ?= state.consume_annotation()
-    _: Void ?= annotation.next.refuse_private_method(PRIVATE_IMPLEMENTATION_METHOD_HELP)
+    _: Void ?= annotation.next.refuse_method_mark(PRIVATE_IMPLEMENTATION_METHOD_HELP)
 
     method ?= annotation.next.consume_function(
         state.parser_span(),
@@ -8956,7 +8986,7 @@ private pure func consume_import_row(start: ParserState) -> Result[ImportResult,
             expected_syntax(
                 path.next,
                 "a test file cannot be imported",
-                "move what you share to an ordinary .brp file"
+                "move what you share to an ordinary .brp file, as a `test func` if only tests use it"
             )
         )
     else if path.next.at_dot():
@@ -9207,14 +9237,32 @@ private pure func consume_declaration(
         state.consume_visible_declaration(module, Public)
 
 
--- Whether `state` is at `test` or `pure test`. `test: Int = 5` stays a constant,
--- which then reports its lower-case name, but `test:` alone is an unnamed test.
-private pure func at_test(state: ParserState) -> Bool:
-    word = if state.at_pure():
+-- `state` after `pure`, if it is there.
+private pure func after_purity(state: ParserState) -> ParserState:
+    if state.at_pure():
         state.shifted(1)
     else:
         state
 
+
+-- Whether `state` is at `test func` or `pure test func`.
+private pure func at_test_func(state: ParserState) -> Bool:
+    word = state.after_purity()
+
+    word
+        .at_word(state.recognized_words().test_word)
+        .and(
+            word
+                .shifted(1)
+                .at_func()
+        )
+
+
+-- Whether `state` is at the `test` or `pure test` of a test. `test: Int = 5` stays
+-- a constant, which then reports its lower-case name, but `test:` alone is an
+-- unnamed test.
+private pure func at_test(state: ParserState) -> Bool:
+    word = state.after_purity()
     after = word.shifted(1)
 
     annotated = after
@@ -9228,7 +9276,11 @@ private pure func at_test(state: ParserState) -> Bool:
 
     word
         .at_word(state.recognized_words().test_word)
-        .and(annotated.not())
+        .and(
+            annotated
+                .or(after.at_func())
+                .not()
+        )
 
 
 -- `state` is where a test's description belongs. The help shows the name that
@@ -9253,6 +9305,17 @@ private pure func unnamed_test(state: ParserState) -> Diagnostic:
 
 private pure func test_description(state: ParserState) -> Result[String, Diagnostic]:
     span = state.parser_span()
+
+    _: Void ?= if state.at_pure():
+        Err(
+            expected_syntax(
+                state,
+                "`pure` comes before `test`",
+                "write `pure test func`, or `pure test \"adds two numbers\":`"
+            )
+        )
+    else:
+        Ok(void)
 
     match state.current_token():
         Some(token):

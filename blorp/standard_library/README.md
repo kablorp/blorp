@@ -2676,24 +2676,28 @@ pure test "a third":
 - `expect_err(result)` gives the error, or fails when there is none.
 - `fail(message)` fails.
 
-A function that makes checks of its own returns `Result[Void, TestFailure]`, and a
-test asserts its result. Such a function can use `?=`, which a test cannot, as in
-`error ?= testing.expect_err(parsed)`:
+A [`test func`](../README.md#test-functions-test-func) that makes checks of its own
+returns `Result[Void, TestFailure]`, and a test asserts its result. It can use `?=`,
+which a test cannot, as in `error ?= testing.expect_err(parsed)`:
 
 ```blorp
 import:
     testing: TestFailure
 
-private pure func expect_even(n: Int) -> Result[Void, TestFailure]:
-    testing.expect_equal(n % 2, 0)
 
-pure test "doubles are even":
-    assert expect_even(2 * 3), "twice three"
+pure test func expect_refused(text: String, reason: String) -> Result[Void, TestFailure]:
+    error ?= testing.expect_err(parse_order(text))
+    assert error == reason
+    Ok(void)
+
+
+pure test "an order needs a quantity":
+    assert expect_refused("fig", "write an item and a quantity"), "only an item"
 ```
 
 `TestFailure { message, detail, location }` is what a failed check holds. `detail`
-is the lines below the message. `assert` adds its `where:` line to `detail`, and
-fills `location` in when the failure first passes through one.
+is the lines below the message. `assert` and `?=` add their `where:` line to
+`detail`, and fill `location` in when the failure first passes through one.
 
 ### Test registration
 
